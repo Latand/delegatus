@@ -51,7 +51,7 @@ import { capabilitiesFor } from "@/components/agentCapabilities";
 import { DraftAgentPane, setDraftCwd } from "@/components/DraftAgentPane";
 import { setTeamViewForTests } from "@/components/team/teamClient";
 import { MessageProvenanceProvider, provenanceLookupFor } from "@/components/feed/messageProvenance";
-import { FeedItem } from "@/components/feed/FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { ImageGalleryProvider, Lightbox, type GalleryImage } from "@/components/feed/Lightbox";
 import { ArtifactPreviewHost } from "@/components/preview/ArtifactPreviewHost";
 import { ImagePane } from "@/components/preview/ImagePane";
@@ -80,7 +80,9 @@ import { OWN_STEPS_TOTAL, ownStepsArrival, ownStepsTranscript, type OwnStepsArri
 import { OwnMessageStepControl, readStepState, type OwnSteps } from "./OwnMessageSteps";
 import { UnconfirmedMessageRows } from "./UnconfirmedMessageRows";
 import { UnconfirmedCounter } from "./UnconfirmedCounter";
-import { LiveTurnRows } from "./LiveTurnRows";
+import { engineLines, engineRecord, recordedTurn, type Engine, stepEnd } from "@/components/feed/__fixtures__/engineRecords";
+import { projectRuntimeLiveTurnItem, type RuntimeLiveTurn } from "@/lib/runtime/liveTurn";
+import { REVIEWER, timelineSteps } from "./fixtures/timelineScene";
 import { OperatorMessageRow } from "./OperatorMessageRow";
 import { OutboxBubblesView } from "./OutboxBubbles";
 import {
@@ -97,7 +99,6 @@ import {
 } from "./outbox";
 
 import { messageTextExcerpt } from "@/lib/messageTextAttachment";
-import { ToolDisclosurePolicy } from "@/components/feed/toolDisclosure";
 import { ConversationRoleScope } from "@/components/brand/RoleAvatar";
 import { publishConversationAvailability } from "@/lib/mcp/availability";
 
@@ -160,13 +161,11 @@ export type ConversationWindowCase =
   | "dead-host-resume-failed"
   | "dead-host-telegram-refused"
   | "telegram-refused-composer"
-  | "agent-images"
   | "image-viewers"
   | "own-message-steps"
   | "payload-notice"
   | "memory-cap"
-  | "member-accounts"
-  | "mcp-calls";
+  | "member-accounts";
 
 /* #1846 recurrence: a first turn that died unauthorized produced no assistant
    message at all, so the row the parser makes out of the turn-end record is
@@ -231,7 +230,7 @@ function TerminalFixture({ id }: { id: "auth-terminal" | "clean-terminal" }) {
           You are the Orchestrator. Drive work through the Viewer MCP tools.
         </div>
       </div>
-      <FeedItem item={terminalRow(id === "auth-terminal")} />
+      <TimelineItem item={terminalRow(id === "auth-terminal")} />
     </div>
   );
 }
@@ -1258,11 +1257,7 @@ function installFakeComposerHost(): void {
   resetOutboxForTests();
 }
 
-/* #2075: one conversation per engine, each viewing pictures the way that
-   engine records it, rendered by the production parser and feed rows. Every
-   raster is drawn on a canvas when the page loads, and every path is invented:
-   the driver answers `/api/artifact` for `/w/shot.png` and `/w/live.png` and
-   reports `/w/deleted.png` gone. */
+/** A picture of its own, drawn on a canvas when the page loads. */
 function inventedFrame(width: number, height: number, hue: number, label: string): string {
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -1279,203 +1274,6 @@ function inventedFrame(width: number, height: number, hue: number, label: string
   context.fillStyle = "#111";
   context.fillText(label, width * 0.11, height * 0.2);
   return canvas.toDataURL("image/png").slice("data:image/png;base64,".length);
-}
-
-const IMAGE_FILES = {
-  claude: { path: "/tmp/agent-images-claude.jsonl", engine: "claude", fmt: "claude", activity: "recent" },
-  codex: { path: "/tmp/agent-images-codex.jsonl", engine: "codex", fmt: "codex", activity: "recent" },
-  copilot: { path: "/tmp/agent-images-copilot.jsonl", engine: "copilot", fmt: "copilot", activity: "recent" },
-} as unknown as Record<"claude" | "codex" | "copilot", FileEntry>;
-
-function agentImageFeeds(): { engine: keyof typeof IMAGE_FILES; items: Item[] }[] {
-  const at = "2026-09-20T10:00:00.000Z";
-  const login = inventedFrame(640, 400, 210, "login page");
-  const settings = inventedFrame(640, 400, 140, "settings page");
-  const screenshot = inventedFrame(480, 900, 20, "phone capture");
-  const chart = inventedFrame(800, 450, 280, "chart render");
-  const diagram = inventedFrame(360, 360, 60, "diagram");
-  const claudeRead = (id: string, file: string, data: string, w: number, h: number) => [
-    JSON.stringify({ type: "assistant", timestamp: at, message: { content: [{ type: "tool_use", id, name: "Read", input: { file_path: file } }] } }),
-    JSON.stringify({
-      type: "user", timestamp: at,
-      message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: [{ type: "image", source: { type: "base64", media_type: "image/png", data } }] }] },
-      toolUseResult: { type: "image", file: { base64: data, type: "image/png", originalSize: Math.round((data.length * 3) / 4), dimensions: { originalWidth: w, originalHeight: h } } },
-    }),
-  ];
-  const claude = [
-    JSON.stringify({ type: "assistant", timestamp: at, message: { content: [{ type: "text", text: "Comparing the two captures." }] } }),
-    ...claudeRead("toolu-login", "/w/frames/login.png", login, 640, 400),
-    ...claudeRead("toolu-settings", "/w/frames/settings.png", settings, 640, 400),
-    JSON.stringify({ type: "assistant", timestamp: at, message: { content: [{ type: "tool_use", id: "toolu-shot", name: "mcp__browser__take_screenshot", input: {} }] } }),
-    JSON.stringify({ type: "user", timestamp: at, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu-shot",
-      content: [{ type: "text", text: "Took a screenshot of the current page" }, { type: "image", source: { type: "base64", media_type: "image/png", data: screenshot } }] }] } }),
-  ];
-  const codex = [
-    JSON.stringify({ type: "response_item", timestamp: at, payload: { type: "custom_tool_call", call_id: "exec-chart", name: "exec",
-      input: 'const r = await tools.view_image({path: "/w/out/chart.png", detail: "high"});\nimage(r.image_url);' } }),
-    JSON.stringify({ type: "response_item", timestamp: at, payload: { type: "custom_tool_call_output", call_id: "exec-chart",
-      output: [{ type: "input_text", text: "Script completed" }, { type: "input_image", image_url: `data:image/png;base64,${chart}` }] } }),
-    JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "item_completed", item: { type: "imageView", id: "exec-view-1", path: "/w/shot.png" } } }),
-    JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "item_completed", item: { type: "imageView", id: "exec-view-2", path: "/w/deleted.png" } } }),
-    /* Generated pictures in both 0.164 representations, an attachment-store id alone and the migration's id beside an
-       empty result, and an older inline result; each draws its saved file. */
-    JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "item_completed", item: { type: "imageGeneration", id: "image-file", status: "completed",
-      revisedPrompt: "A compact widget", fileId: "file_generated_1", savedPath: "/w/generated/widget.png" } } }),
-    JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "item_completed", item: { type: "imageGeneration", id: "image-migrated", status: "completed",
-      revisedPrompt: "The same widget, migrated", fileId: "file_generated_2", result: "", savedPath: "/w/generated/migrated.png" } } }),
-    JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "item_completed", item: { type: "imageGeneration", id: "image-inline", status: "completed",
-      revisedPrompt: "An older inline widget", result: chart, savedPath: "/w/generated/inline.png" } } }),
-  ];
-  const copilotRecord = (type: string, data: Record<string, unknown>) => JSON.stringify({ type, data, id: `${type}-1`, timestamp: at, parentId: null });
-  const copilot = [
-    copilotRecord("tool.execution_start", { toolCallId: "call-view", toolName: "view", arguments: { path: "/w/diagram.png" } }),
-    copilotRecord("session.binary_asset", { assetId: "sha256:fixture", type: "image", mimeType: "image/png", byteLength: 1, data: diagram, description: "diagram.png" }),
-    copilotRecord("tool.execution_complete", { toolCallId: "call-view", success: true,
-      result: { content: "Viewed image file successfully.", binaryResultsForLlm: [{ assetId: "sha256:fixture", type: "image", mimeType: "image/png" }] } }),
-  ];
-  return [
-    { engine: "claude", items: buildFeed(IMAGE_FILES.claude, claude, false, "").items },
-    { engine: "codex", items: buildFeed(IMAGE_FILES.codex, codex, false, "").items },
-    { engine: "copilot", items: buildFeed(IMAGE_FILES.copilot, copilot, false, "").items },
-  ];
-}
-
-function AgentImagesFixture() {
-  const feeds = agentImageFeeds();
-  return (
-    <div data-evidence-case="agent-images" className="min-h-dvh bg-canvas px-4 py-6 text-primary">
-      {feeds.map(({ engine, items }) => (
-        <section key={engine} data-evidence-engine={engine} className="mb-6">
-          <div className="mb-1 text-caption font-semibold uppercase text-muted">{engine}</div>
-          {items.map((item, index) => <FeedItem key={index} item={item} />)}
-        </section>
-      ))}
-      <section data-evidence-engine="live" className="mb-6">
-        <div className="mb-1 text-caption font-semibold uppercase text-muted">live turn</div>
-        <LiveTurnRows items={[{
-          itemId: "exec-view-live", text: "", phase: "awaiting-echo", startedAt: "2026-09-20T10:00:00.000Z", completedAt: null,
-          tool: { name: "view_image", engine: "codex", status: "run", args: { path: "/w/live.png" } },
-        }]} />
-      </section>
-    </div>
-  );
-}
-
-/* Viewer MCP calls in a Claude and a Codex conversation, written the way each
-   engine writes them, through the production parser into the production feed
-   rows (docs/design/codex-mcp-call-rendering-brief.md). Each engine renders on
-   the board's policy and in the dock's (collapsed tools, orchestrator role),
-   plus a live Codex spawn. Availability lists the ready child and the seat
-   only, so the starting child has no conversation to open; its spawn is an
-   idempotent replay, the row's densest state. */
-const MCP_FILES = {
-  claude: { path: "/tmp/mcp-calls-claude.jsonl", engine: "claude", fmt: "claude", activity: "recent" },
-  codex: { path: "/tmp/mcp-calls-codex.jsonl", engine: "codex", fmt: "codex", activity: "recent" },
-} as unknown as Record<"claude" | "codex", FileEntry>;
-
-type McpFixtureCall = { id: string; tool: string; args: Record<string, unknown>; result: Record<string, unknown>; failed?: boolean };
-
-const MCP_BATCH_A: McpFixtureCall[] = [
-  { id: "list", tool: "list_tasks", args: { project: "repo-demo", openOnly: true }, result: { count: 4, total: 4 } },
-  { id: "pipe", tool: "get_pipeline", args: { pipelineId: "pipe_parser_lane" }, result: { pipelineId: "pipe_parser_lane", state: "running" } },
-  { id: "lesson", tool: "leave_lesson", args: { rule: "" }, failed: true,
-    result: { ok: false, error: "Input validation error: rule must not be empty", code: "tool_failed", retryable: true } },
-];
-const MCP_BATCH_B: McpFixtureCall[] = [
-  { id: "spawn-starting", tool: "spawn_agent", args: { engine: "codex", model: "gpt-5.6-sol", role: "reviewer", prompt: "Review the parser change" },
-    result: { conversationId: "conversation_child_starting", transcriptPath: null, launchId: "launch_child_starting", state: "starting", initialMessage: "pending", replayed: true, ok: true } },
-  { id: "spawn-ready", tool: "spawn_agent", args: { engine: "claude", model: "opus", role: "builder", prompt: "Build the card states" },
-    result: { conversationId: "conversation_child_ready", transcriptPath: "/sessions/child-ready.jsonl", launchId: "launch_child_ready", state: "running", ok: true } },
-  { id: "send", tool: "send_message", args: { conversationId: "conversation_child_ready", text: "Start with the pending chip" },
-    result: { conversationId: "conversation_child_ready", operationId: "op_send_ready", ok: true } },
-  { id: "seat", tool: "send_message_to_orchestrator", args: { project: "repo-demo", text: "Two lanes are running" },
-    result: { conversationId: "conversation_seat", operationId: "op_seat", ok: true } },
-  { id: "task", tool: "get_task", args: { taskId: "task_parser_lane" }, result: { taskId: "task_parser_lane", task: { id: "task_parser_lane", status: "assigned" } } },
-  { id: "update", tool: "update_task", args: { taskId: "task_parser_lane", status: "done" }, result: { taskId: "task_parser_lane", ok: true } },
-];
-
-function mcpCallFeeds(): { engine: "claude" | "codex"; items: Item[] }[] {
-  let clock = Date.parse("2026-10-30T09:12:14.000Z");
-  const at = () => new Date(clock += 350).toISOString();
-  const resultText = (call: McpFixtureCall) => JSON.stringify(call.result);
-  const claudeText = (text: string) => JSON.stringify({ type: "assistant", timestamp: at(), message: { content: [{ type: "text", text }] } });
-  const claudeCall = (call: McpFixtureCall) => [
-    JSON.stringify({ type: "assistant", timestamp: at(), message: { content: [{ type: "tool_use", id: `toolu-${call.id}`, name: `mcp__viewer__${call.tool}`, input: call.args }] } }),
-    JSON.stringify({ type: "user", timestamp: at(), message: { role: "user", content: [{ type: "tool_result", tool_use_id: `toolu-${call.id}`,
-      content: [{ type: "text", text: resultText(call) }], ...(call.failed ? { is_error: true } : {}) }] } }),
-  ];
-  const claude = [
-    claudeText("Reading the board before I start the lanes."),
-    ...MCP_BATCH_A.flatMap(claudeCall),
-    claudeText("Starting the reviewer and the builder."),
-    ...MCP_BATCH_B.flatMap(claudeCall),
-  ];
-  const codexText = (text: string) => JSON.stringify({ type: "response_item", timestamp: at(), payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } });
-  const nested = (call: McpFixtureCall) => JSON.stringify({ type: "event_msg", timestamp: at(), payload: { type: "item_completed",
-    started_at_ms: clock - 180, completed_at_ms: clock, item: {
-    type: "McpToolCall", id: `exec-${call.id}`, server: "viewer", tool: call.tool, arguments: call.args,
-    status: call.failed ? "failed" : "completed", duration: { secs: 0, nanos: 180_000_000 },
-    result: { content: [{ type: "text", text: resultText(call) }], ...(call.failed ? { isError: true } : {}) },
-  } } });
-  const batch = (callId: string, named: McpFixtureCall[], returned: McpFixtureCall[], output: string) => [
-    JSON.stringify({ type: "response_item", timestamp: at(), payload: { type: "custom_tool_call", call_id: callId, name: "exec",
-      input: named.map((call) => `text(await tools.mcp__viewer__${call.tool}(${JSON.stringify(call.args)}));`).join("\n") } }),
-    ...returned.map(nested),
-    JSON.stringify({ type: "response_item", timestamp: at(), payload: { type: "custom_tool_call_output", call_id: callId, output } }),
-  ];
-  const partial: McpFixtureCall[] = [
-    { id: "partial-list", tool: "list_pipelines", args: { project: "repo-demo" }, result: { count: 2 } },
-    { id: "partial-flow", tool: "get_flow", args: { flowId: "flow_review" }, result: {} },
-  ];
-  const direct: McpFixtureCall = { id: "direct", tool: "get_conversation", args: { conversationId: "conversation_child_ready" }, result: { conversationId: "conversation_child_ready", state: "running" } };
-  const codex = [
-    codexText("Reading the board before I start the lanes."),
-    ...batch("batch_a", MCP_BATCH_A, MCP_BATCH_A, "Script completed"),
-    codexText("Starting the reviewer and the builder."),
-    ...batch("batch_b", MCP_BATCH_B, MCP_BATCH_B, "Script completed"),
-    codexText("One script stopped part way."),
-    ...batch("batch_partial", partial, partial.slice(0, 1), "Script failed\nError: flow_review: request timed out"),
-    codexText("And one direct call."),
-    JSON.stringify({ type: "response_item", timestamp: at(), payload: { type: "function_call", namespace: "mcp__viewer", name: direct.tool, call_id: "call_direct", arguments: JSON.stringify(direct.args) } }),
-    JSON.stringify({ type: "response_item", timestamp: at(), payload: { type: "function_call_output", call_id: "call_direct", output: resultText(direct) } }),
-  ];
-  return [
-    { engine: "claude", items: buildFeed(MCP_FILES.claude, claude, false, "").items },
-    { engine: "codex", items: buildFeed(MCP_FILES.codex, codex, false, "").items },
-  ];
-}
-
-function McpCallsFixture() {
-  const feeds = mcpCallFeeds();
-  useEffect(() => {
-    publishConversationAvailability(new Set(["conversation_child_ready", "conversation_seat"]));
-  }, []);
-  const rows = (items: Item[]) => items.map((item, index) => <FeedItem key={index} item={item} />);
-  return (
-    <div data-evidence-case="mcp-calls" className="min-h-dvh bg-canvas px-4 py-6 text-primary">
-      {feeds.map(({ engine, items }) => (
-        <div key={engine}>
-          <section data-evidence-engine={engine} data-evidence-surface="window" className="mb-6">
-            <div className="mb-1 text-caption font-semibold uppercase text-muted">{engine} · window</div>
-            {rows(items)}
-          </section>
-          <section data-evidence-engine={engine} data-evidence-surface="dock" className="mb-6">
-            <div className="mb-1 text-caption font-semibold uppercase text-muted">{engine} · dock</div>
-            <ConversationRoleScope value="orchestrator">
-              <ToolDisclosurePolicy value="collapsed">{rows(items)}</ToolDisclosurePolicy>
-            </ConversationRoleScope>
-          </section>
-        </div>
-      ))}
-      <section data-evidence-engine="live" className="mb-6">
-        <div className="mb-1 text-caption font-semibold uppercase text-muted">live turn</div>
-        <LiveTurnRows items={[{
-          itemId: "exec-spawn-live", text: "", phase: "streaming", startedAt: "2026-10-30T09:15:33.000Z", completedAt: null,
-          tool: { name: "mcp__viewer__spawn_agent", engine: "codex", status: "run", args: { engine: "codex", role: "auditor", prompt: "Audit the live row" } },
-        }]} />
-      </section>
-    </div>
-  );
 }
 
 /* The two image viewers under real input: `?viewer=pane` mounts the file
@@ -1974,7 +1772,7 @@ function UnconfirmedDeliveryFixture() {
         <div ref={content} className={`mx-auto w-full ${isMobile ? "px-3 py-2" : "max-w-[60rem] px-6 py-4"}`}>
           {history.map((row, index) => (
             <div key={index} data-feed-key={`history-${index}`} data-feed-kind={row.kind} data-own-message={row.kind === "user" ? "" : undefined}>
-              <FeedItem item={row.kind === "prose"
+              <TimelineItem item={row.kind === "prose"
                 ? { kind: "prose", ts: UNCONFIRMED_AT, text: row.text, engine: "claude" }
                 : { kind: "user", ts: UNCONFIRMED_AT, text: row.text }} />
             </div>
@@ -2171,9 +1969,7 @@ function Fixture({ id }: { id: ConversationWindowCase }) {
   if (id === "unconfirmed-acknowledged") return <UnconfirmedAcknowledgedFixture />;
   if (id === "runtime-model-face") return <RuntimeModelFaceFixture />;
   if (id === "runtime-model-face-headers") return <RuntimeModelFaceHeadersFixture />;
-  if (id === "agent-images") return <AgentImagesFixture />;
   if (id === "image-viewers") return <ImageViewersFixture />;
-  if (id === "mcp-calls") return <McpCallsFixture />;
   if (id === "auth-terminal" || id === "clean-terminal") return <TerminalFixture id={id} />;
   if (id === "dead-host-composer") return <DeadComposerFixture file={DEAD_FILE} id={id} />;
   if (id === "dead-host-not-resumable") return <DeadComposerFixture file={ORPHANED_FILE} id={id} />;
@@ -2591,12 +2387,118 @@ function mountFinishedAgent(root: HTMLElement): void {
   createRoot(root).render(<FinishedAgentView file={file} surface={surface} />);
 }
 
+/* The timeline over the same conversation written by either engine:
+   `engine=claude|codex`, `scene=work|done|live`, `surface=pane|orchestrator`.
+   `live` plays back a turn each engine really ran (`recordedTurns.json`), one
+   step every `every` ms through the runtime host's live turn and then the
+   transcript, the way both reach a window. `window.timeline` drives it. */
+export interface TimelineControls {
+  play(every: number): Promise<number>;
+  /** One new thing at the end of the feed. */
+  arrive(kind: "answer" | "end"): void;
+}
+
+function mountTimeline(root: HTMLElement): void {
+  const engine: Engine = params.get("engine") === "codex" ? "codex" : "claude";
+  const lang = params.get("lang") === "uk" ? "uk" : "en";
+  const scene = params.get("scene") ?? "work";
+  const conversationId = "conversation_timeline";
+  const gap = 4000;
+  const pictures = [inventedFrame(390, 640, 210, "184.20"), inventedFrame(1280, 800, 150, "184.19")];
+  const steps = timelineSteps(lang, scene === "done" ? "done" : "work", pictures);
+  /* The last step began a few seconds ago. */
+  const start = Date.now() - steps.slice(0, -1).reduce((at, step) => stepEnd(step, at) + gap, 0) - 9_000;
+  let lines = engineLines(engine, scene === "live" ? steps.slice(0, 7) : steps, start, gap);
+  let liveTurn: RuntimeLiveTurn | null = null;
+  let running = scene !== "done";
+  let revision = 1;
+  const listeners = new Set<() => void>();
+  const store = emptyStore();
+  const path = `/${engine}-timeline.jsonl`;
+  const file = () => ({
+    ...((engine === "claude" ? LIFE_CLAUDE_FILE : LIFE_CODEX_FILE) as unknown as Record<string, unknown>),
+    path, name: path.slice(1), conversationId, title: lang === "uk" ? "Округлення в чеках" : "Rounding in the receipts",
+    model: engine === "claude" ? "claude-opus-5-6" : "gpt-6.3-astra", cwd: "/workspace/demo", userAuthored: true,
+    proc: "running", activity: running ? "live" : "idle", mtime: Date.now() / 1000,
+    lastTurn: { startedAt: start, endedAt: running ? null : Date.now() - 5_000 }, pendingQuestion: null, waitingInput: null,
+  }) as unknown as FileEntry;
+  let state!: RuntimeBusState;
+  let tail!: LogTailState;
+  const announce = () => {
+    revision += 1;
+    store.sessions[conversationId] = {
+      conversationId, sessionKey: { engine, sessionId: "session-timeline" }, hostKind: engine === "claude" ? "claude-broker" : "codex-app-server",
+      host: "hosted", turn: running ? "running" : "idle", provenance: "structured", revision, attentionIds: [], recentReceipts: [], liveTurn,
+      accountId: null, parentConversationId: null, flowId: null, workflowId: null, cwd: "viewer", artifactPath: path,
+      capabilities: { steer: true, structuredAttention: true, imageInput: { supported: true }, runtimeSettings: { perTurnEffort: true, perTurnModel: false } },
+      activeTurnId: running ? "turn-1" : null,
+    } as unknown as RuntimeSession;
+    state = { store: { ...store, sessions: { ...store.sessions } }, connection: "live", resyncedAt: null, lastEventAt: null, enabled: true, structuredHostsEnabled: true };
+    tail = {
+      lines, linesStart: 0, size: lines.length, loading: false, error: null, tickTime: null, paused: false,
+      setPaused() {}, clear() {}, hasMore: false, loadingOlder: false, loadOlder: async () => 0, prependGen: 0,
+    };
+    for (const listener of listeners) listener();
+  };
+  announce();
+  const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
+  setRuntimeBusForTests({
+    getState: () => state, subscribe, subscribeFilesRevision: () => () => undefined,
+    start: () => undefined, stop: () => undefined, refresh: async () => true,
+  });
+  setLogFeedDependenciesForTests({ useLogTail: () => useSyncExternalStore(subscribe, () => tail, () => tail) });
+  installFakeComposerHost();
+  if (params.get("agent") !== "starting") publishConversationAvailability(new Set([REVIEWER]));
+  const add = (more: readonly string[]) => { if (more.length) lines = [...lines, ...more]; };
+  const report = (host: { item: unknown; phase: "started" | "completed" } | null, at: number) => {
+    if (host) liveTurn = projectRuntimeLiveTurnItem(liveTurn, "turn-1", host.item, host.phase, new Date(at).toISOString());
+  };
+  const controls: TimelineControls = {
+    play: async (every) => {
+      const from = start + 200_000;
+      const events = recordedTurn(engine, lang, params.get("thoughts") === "1");
+      const wait = () => new Promise((resolve) => setTimeout(resolve, every));
+      for (const event of events) {
+        const record = engineRecord(engine, event.step, from + event.at, 100 + event.n);
+        if (event.part !== "end") {
+          /* The host tells of a step before its record is on disk. */
+          report(record.live.start ?? record.live.end, from + event.at);
+          announce();
+          await wait();
+          add(record.start);
+        } else {
+          report(record.live.end, from + event.at);
+          announce();
+          await wait();
+          /* The end's record carries its own time, not the one of its start. */
+          add(record.end.map((line) => { const value = JSON.parse(line); value.timestamp = new Date(from + event.at).toISOString(); return JSON.stringify(value); }));
+        }
+        announce();
+        await wait();
+      }
+      return events.length;
+    },
+    arrive: (kind) => {
+      if (kind === "end") running = false;
+      else add(engineLines(engine, [{ say: timelineStepsLast(lang) }], Date.now(), gap));
+      announce();
+      render();
+    },
+  };
+  (window as unknown as { timeline: TimelineControls }).timeline = controls;
+  const surface = params.get("surface") === "orchestrator" ? "orchestrator" : "pane";
+  const reactRoot = createRoot(root);
+  const render = () => reactRoot.render(<FinishedAgentView file={file()} surface={surface} wide />);
+  render();
+}
+const timelineStepsLast = (lang: "en" | "uk") => { const last = timelineSteps(lang, "done", []).at(-1)!; return "say" in last ? last.say : ""; };
+
 /* The finished agent as each surface composes it. The desktop pane is the
    `BranchPane`, the desktop seat the `OrchestratorConversation` in its dock.
    On the phone both are what `MobileFocusView` mounts: the shell's bar with
    `ChatBarTitle` over a `BranchPane` with its chrome in the menu, the seat
    with its own placeholder. */
-function FinishedAgentView({ file, surface }: { file: FileEntry; surface: "pane" | "orchestrator" }) {
+function FinishedAgentView({ file, surface, wide = false }: { file: FileEntry; surface: "pane" | "orchestrator"; wide?: boolean }) {
   const { t } = useLocale();
   const phone = useIsMobile();
   const seat = surface === "orchestrator";
@@ -2629,7 +2531,7 @@ function FinishedAgentView({ file, surface }: { file: FileEntry; surface: "pane"
   }
   return (
     <main data-evidence-case="finished-agent" className="flex h-dvh min-h-0 flex-col bg-canvas p-3 text-primary">
-      <div className="mx-auto flex min-h-0 w-full max-w-[720px] flex-1">
+      <div className={`mx-auto flex min-h-0 w-full flex-1 ${wide ? "" : "max-w-[720px]"}`}>
         {seat ? (
           <div data-link-path={file.path} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[10px] border border-border bg-card">
             <OrchestratorConversation file={file} projectName="delegatus" />
@@ -2777,6 +2679,7 @@ else if (root && requested === "document-links") {
 else if (root && requested === "seat-inbox") createRoot(root).render(<InboxFixture />);
 else if (root && requested === "attention-answer") mountAttentionAnswer(root);
 else if (root && requested === "finished-agent") mountFinishedAgent(root);
+else if (root && requested === "timeline") mountTimeline(root);
 else if (root && requested === "parallel-failure") createRoot(root).render(<ParallelFailureFixture />);
 else if (root && requested === "retired-orchestrator") mountRetiredOrchestrator(root);
 else if (root && requested === "lifecycle") mountLifecycle(root);
@@ -2890,7 +2793,7 @@ function InboxFixture() {
   const feed = splitInboxBatchFeed(parsed, id => data.messages[id]);
   const lookup = provenanceLookupFor({ messages: data.messages }, feed.items.map(e => e.item));
   return <main data-evidence-case="seat-inbox" className="mx-auto max-w-3xl space-y-4 bg-canvas px-3 py-5 text-primary">
-    <MessageProvenanceProvider value={lookup}>{feed.items.map(e => <div key={e.key} data-inbox-member><FeedItem item={e.item} /></div>)}</MessageProvenanceProvider>
+    <MessageProvenanceProvider value={lookup}>{feed.items.map(e => <div key={e.key} data-inbox-member><TimelineItem item={e.item} /></div>)}</MessageProvenanceProvider>
   </main>;
 }
 

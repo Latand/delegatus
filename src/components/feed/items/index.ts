@@ -1,11 +1,12 @@
 import type { RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
 
 import { createFeedSession, splitInboxBatchFeed, type FeedSessionConfig, type Item } from "../parse";
-import { withLive } from "./live";
-import { projectItems } from "./project";
+import { projectRows } from "./project";
 import type { ConversationItem } from "./types";
 
+export { callEvent, projectItems, projectRows, recordOf, type Projected, type Source } from "./project";
 export { markBlocks, type Block, type Row } from "./blocks";
+export { pageStart } from "./window";
 export { callDetail, type CallDetail, type CallInput } from "./detail";
 export { blockTitle, callTitle, noticeTitle, unknownTitle } from "./titles";
 export type * from "./types";
@@ -34,7 +35,7 @@ export function createItemsSession(cfg: Omit<FeedSessionConfig, "items">): Items
       const parsed = session.feed(lines, start, running);
       const snapshot = messageFor ? splitInboxBatchFeed(parsed, messageFor) : parsed;
       return {
-        items: withLive(projectItems(snapshot.items, { running, resolve }), live),
+        items: projectRows([...snapshot.items.map((entry) => ({ entry })), ...live.map((live) => ({ live }))], { running, resolve }).items,
         hidden: snapshot.hiddenServiceCount,
       };
     },

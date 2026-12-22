@@ -4,7 +4,6 @@ import type { FileEntry } from "@/lib/types";
 
 import { codexExecStderrLines, claudeExecFailLines } from "./__fixtures__/readableTools";
 import { buildFeed, type CmdGroupItem, type ToolEvent } from "./parse";
-import { coalesceFollowUps, groupNestedCalls } from "./toolBlocks";
 
 const codexFile = { path: "/tmp/x.jsonl", engine: "codex", fmt: "codex", activity: "recent" } as FileEntry;
 const claudeFile = { path: "/tmp/x.jsonl", engine: "claude", fmt: "claude", activity: "recent" } as FileEntry;
@@ -73,7 +72,7 @@ test("an unknown tool keeps its generic typed fallback and never a command block
   expect(event.summary).toContain("SomeFutureTool");
 });
 
-test("a wait/write_stdin run nests as follow-ups of the exec that owns them", () => {
+test("a wait/write_stdin run keeps the session of the exec that owns it, each call with its own state", () => {
   const line = (payload: Record<string, unknown>, ts: string) => JSON.stringify({ type: "response_item", timestamp: ts, payload });
   const lines = [
     line({ type: "function_call", call_id: "e1", name: "exec_command", arguments: JSON.stringify({ cmd: "npm run dev", workdir: "/w" }) }, "2026-07-10T10:00:00Z"),
@@ -85,15 +84,12 @@ test("a wait/write_stdin run nests as follow-ups of the exec that owns them", ()
   ];
   const group = buildFeed(codexFile, lines, false, "").items.find((item): item is CmdGroupItem => item.kind === "cmd-group");
   if (!group) throw new Error("expected a cmd-group");
-  const blocks = groupNestedCalls(group.calls);
-  expect(blocks).toHaveLength(1);
-  expect(blocks[0].parent.tool).toBe("exec_command");
-  expect(blocks[0].children.map((c) => c.tool)).toEqual(["wait", "write_stdin"]);
-  // Each nested call preserves its own individual state.
-  expect(blocks[0].children.every((c) => c.status === "ok")).toBe(true);
+  expect(group.calls.map((call) => call.tool)).toEqual(["exec_command", "wait", "write_stdin"]);
+  expect(group.calls.map((call) => call.session)).toEqual(["8479", "8479", "8479"]);
+  expect(group.calls.every((call) => call.status === "ok")).toBe(true);
 });
 
-test("redacted session-label collisions retain separate ownership and poll runs", () => {
+test("session labels are redacted on every call that carries one", () => {
   const line = (payload: Record<string, unknown>, ts: string) => JSON.stringify({ type: "response_item", timestamp: ts, payload });
   const sensitiveKey = String.fromCharCode(116, 111, 107, 101, 110);
   const firstSession = `${sensitiveKey}=opaque-first-session`;
@@ -115,20 +111,13 @@ test("redacted session-label collisions retain separate ownership and poll runs"
   const group = buildFeed(codexFile, lines, false, "").items.find((item): item is CmdGroupItem => item.kind === "cmd-group");
   if (!group) throw new Error("expected a cmd-group");
 
-  const blocks = groupNestedCalls(group.calls);
-  expect(blocks.map((block) => block.parent.id)).toEqual(["eA", "eB"]);
-  expect(blocks[0].children.map((child) => child.id)).toEqual(["pA1", "pA2"]);
-  expect(blocks[1].children.map((child) => child.id)).toEqual(["pB1", "pB2"]);
-  expect(coalesceFollowUps(blocks[0].children)).toHaveLength(1);
-  expect(coalesceFollowUps(blocks[1].children)).toHaveLength(1);
-
   const serialized = JSON.stringify(group);
   expect(serialized).not.toContain(firstSession);
   expect(serialized).not.toContain(secondSession);
   expect(group.calls.every((call) => call.session === `${sensitiveKey}=[redacted]`)).toBe(true);
 });
 
-test("metadata-wrapped in-flight stdin retains private session ownership", () => {
+test("metadata-wrapped in-flight stdin never shows its private session", () => {
   const line = (payload: Record<string, unknown>, ts: string) => JSON.stringify({ type: "response_item", timestamp: ts, payload });
   const sensitiveKey = String.fromCharCode(116, 111, 107, 101, 110);
   const firstSession = `${sensitiveKey}=metadata-first-session`;
@@ -148,10 +137,6 @@ test("metadata-wrapped in-flight stdin retains private session ownership", () =>
   const group = buildFeed(codexFile, lines, false, "").items.find((item): item is CmdGroupItem => item.kind === "cmd-group");
   if (!group) throw new Error("expected a cmd-group");
 
-  const blocks = groupNestedCalls(group.calls);
-  expect(blocks.map((block) => block.parent.id)).toEqual(["eA", "eB"]);
-  expect(blocks[0].children.map((child) => child.id)).toEqual(["pA"]);
-  expect(blocks[1].children.map((child) => child.id)).toEqual(["pB"]);
   expect(JSON.stringify(group)).not.toContain(firstSession);
   expect(JSON.stringify(group)).not.toContain(secondSession);
 });

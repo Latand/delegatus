@@ -64,6 +64,7 @@ export function callTitle(item: Pick<CallItem, "facts" | "viewer">, t: TFunction
     case "question": return more(t("conversation.call.question"), facts.what);
     case "skill": return more(t("conversation.call.skill"), facts.name);
     case "script": {
+      if (facts.shell && facts.does) return t("conversation.call.command", { command: facts.does });
       const title = more(t("conversation.call.script"), facts.does);
       return facts.more ? `${title} ${t("conversation.call.moreSteps", { count: facts.more })}` : title;
     }

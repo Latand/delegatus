@@ -6,7 +6,7 @@ import { isToolSchemaLoader } from "../tools";
 import { boundedToolArguments } from "../toolRedaction";
 import { claudeCall } from "./claude";
 import { codexCall } from "./codex";
-import { agentLinks, placeByStart, viewerCall } from "./project";
+import { agentLinks, viewerCall } from "./facts";
 import type { CallItem, CallState, ConversationItem } from "./types";
 
 /* The turn as the engine streams it, brought to the same items as the
@@ -36,28 +36,13 @@ export function liveItem(source: RuntimeLiveTurnItem, index: number): Conversati
   const at = timestampMilliseconds(source.startedAt);
   const base = { anchorKey: null, at };
   let item: ConversationItem | null = null;
-  if (source.omittedItems) {
+  if (source.omittedItems && !source.tool && !source.text.trim()) {
     item = { ...base, kind: "notice", key: `l:${id}`, event: "earlier", text: "", label: "", failure: null, count: source.omittedItems, entry: null };
   } else if (source.tool) {
     item = isToolSchemaLoader(source.tool.name) ? null : liveCall(source, source.tool, at, id);
   } else if (source.text.trim()) {
-    item = { ...base, kind: "answer", key: `a:${id}`, text: source.text, turnMs: null, streaming: source.phase === "streaming" };
+    item = { ...base, kind: "answer", key: `a:${id}`, text: source.text, turnMs: null, streaming: source.phase === "streaming", ...(source.omittedChars ? { omitted: source.omittedChars } : {}) };
   }
   items.set(source, item);
   return item;
-}
-
-/** The recorded items followed by the live ones the record does not have yet. */
-export function withLive(recorded: readonly ConversationItem[], live: readonly RuntimeLiveTurnItem[]): ConversationItem[] {
-  if (!live.length) return recorded as ConversationItem[];
-  const known = new Set(recorded.map((item) => item.key));
-  const arriving = live.flatMap((source, index) => {
-    const item = liveItem(source, index);
-    return item && !known.has(item.key) ? [item] : [];
-  });
-  if (!arriving.length) return recorded as ConversationItem[];
-  /* A running Codex script gives way to its operations here too. */
-  const operations = arriving.some((item) => item.kind === "call" && item.id.startsWith("exec-"));
-  const kept = operations ? recorded.filter((item) => !(item.kind === "call" && item.facts.kind === "script" && item.state === "running")) : recorded;
-  return placeByStart([...kept, ...arriving]);
 }

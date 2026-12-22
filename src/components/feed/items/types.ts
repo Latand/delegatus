@@ -42,8 +42,13 @@ export type MessageItem = Base & {
   pictures: readonly ImageSource[];
   /** Pictures attached as files: name and path. */
   files: readonly { name: string; path: string }[];
-  /** The reader's row, which delivery states and copies are joined through. */
-  entry: FeedEntry;
+  /** The reader's row; null while only this browser knows the message. */
+  entry: FeedEntry | null;
+  /** The surface's own record of a message it sent, with its delivery. */
+  sent?: object;
+  /** The agent has not taken the message yet: it stands after the work it
+      waits for, and does not count as coming after it. */
+  waiting?: true;
 };
 
 export type AnswerItem = Base & {
@@ -53,6 +58,8 @@ export type AnswerItem = Base & {
   turnMs: number | null;
   /** Text is still arriving. */
   streaming: boolean;
+  /** Characters the live turn dropped before this text. */
+  omitted?: number;
 };
 
 export type ThoughtItem = Base & { kind: "thought"; text: string };
@@ -115,5 +122,9 @@ export type UnknownItem = Base & {
   count: number;
 };
 
+/** Something the surface draws itself in its place: a launch's state, a
+    parallel self's block. */
+export type PlaceItem = Base & { kind: "place"; place: object };
+
 export type ConversationItem =
-  | MessageItem | AnswerItem | ThoughtItem | CallItem | NoticeItem | PicturesItem | CardItem | UnknownItem;
+  | MessageItem | AnswerItem | ThoughtItem | CallItem | NoticeItem | PicturesItem | CardItem | UnknownItem | PlaceItem;

@@ -159,6 +159,18 @@ describe("one scene, two engines", () => {
     }
   });
 
+  test("a script replaced by the call it made stays in the same block", () => {
+    const names = new Map<string, string>();
+    const say = codex.text(0, "Looking.");
+    const before = blocksOf(markBlocks(read("codex", [say, codex.command(1, 2, "script", "bun test", "ok")], { running: true }), true, names));
+    const after = blocksOf(markBlocks(read("codex", [say, codex.command(1, 2, "made", "bun test", "ok")], { running: true }), true, names));
+    expect(after[0]!.calls[0]!.id).not.toBe(before[0]!.calls[0]!.id);
+    expect(after.map((block) => block.key)).toEqual(before.map((block) => block.key));
+    /* The next block follows other words, so it is another one. */
+    const next = blocksOf(markBlocks(read("codex", [say, codex.command(1, 2, "made", "bun test", "ok"), codex.text(3, "Now."), codex.command(4, 5, "more", "ls", "a")], { running: true }), true, names));
+    expect(new Set(next.map((block) => block.key)).size).toBe(2);
+  });
+
   test("the live turn gives the items the transcript will give", () => {
     const live = (engine: Engine, itemId: string, name: string, args: Record<string, unknown>, at: number): RuntimeLiveTurnItem =>
       ({ itemId, text: "", phase: "awaiting-echo", startedAt: clock(at), completedAt: null, tool: { name, engine, status: "run", args } });

@@ -27,7 +27,7 @@ describe("orderedConversationTail", () => {
     expect(orderedConversationTail({ launch: false, outbox: false, delta: false })).toEqual([]);
   });
 
-  test("the canonical order is launch → outbox → delta", () => {
-    expect(CONVERSATION_TAIL_ORDER).toEqual(["launch", "outbox", "delta"]);
+  test("a message waiting for the running turn stands under the work it waits for", () => {
+    expect(CONVERSATION_TAIL_ORDER).toEqual(["launch", "outbox", "delta", "waiting"]);
   });
 });

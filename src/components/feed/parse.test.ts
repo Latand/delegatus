@@ -6,7 +6,6 @@ import path, { join } from "node:path";
 import type { FileEntry } from "@/lib/types";
 
 import { buildFeed, createFeedSession, parseRealtimeDelegation, rawUserTextFor, type Item } from "./parse";
-import { groupNestedCalls } from "./toolBlocks";
 
 const claudeFile = { path: "/tmp/x.jsonl", engine: "claude", fmt: "claude", activity: "recent" } as FileEntry;
 const codexFile = { path: "/tmp/x.jsonl", engine: "codex", fmt: "codex", activity: "recent" } as FileEntry;
@@ -363,13 +362,6 @@ describe("feed session parity with one-shot parse", () => {
     expect(byId.get("wA")?.session).toBe("100");
     expect(byId.get("sB")?.session).toBe("200");
     expect(byId.get("wZ")?.session).toBe("999");
-    // Grouping folds each follow-up under the exec that owns its actual session,
-    // and leaves the unmatched orphan standalone.
-    const blocks = groupNestedCalls(group.calls);
-    expect(blocks.map((b) => b.parent.id)).toEqual(["eA", "eB", "wZ"]);
-    expect(blocks[0].children.map((c) => c.id)).toEqual(["wA"]);
-    expect(blocks[1].children.map((c) => c.id)).toEqual(["sB"]);
-    expect(blocks[2].children).toHaveLength(0);
     assertParity(codexFile, lines, { chunks: [1] });
   });
 
@@ -1314,7 +1306,7 @@ describe("Codex functions.exec orchestration", () => {
     expect(event.outputPreview).not.toContain("Script completed");
   });
 
-  test("metadata-wrapped empty polls group under the exec session that owns them", () => {
+  test("metadata-wrapped empty polls name the exec session that owns them", () => {
     const lines = [
       orch('const r = await tools.exec_command({cmd:"docker ps"}); text(r.output);', "exec", "t1"),
       orchOutput("exec", "Script running with session ID 27292\nWall time 1.0 seconds\nOutput:\nfaststream_app"),
@@ -1325,11 +1317,9 @@ describe("Codex functions.exec orchestration", () => {
     ];
     const item = buildFeed(codexFile, lines, false, "").items[0];
     if (item?.kind !== "cmd-group") throw new Error("expected grouped interactive run");
-    const blocks = groupNestedCalls(item.calls);
-    expect(blocks).toHaveLength(1);
-    expect(blocks[0].parent.session).toBe("27292");
-    expect(blocks[0].children.map((event) => event.tool)).toEqual(["write_stdin", "write_stdin"]);
-    expect(blocks[0].children.every((event) => event.poll === true && event.orchestration === undefined)).toBe(true);
+    expect(item.calls.map((event) => event.session)).toEqual(["27292", "27292", "27292"]);
+    expect(item.calls.slice(1).map((event) => event.tool)).toEqual(["write_stdin", "write_stdin"]);
+    expect(item.calls.slice(1).every((event) => event.poll === true && event.orchestration === undefined)).toBe(true);
   });
 
   test("keeps runtime stdin argument expressions visible in nested summaries", () => {

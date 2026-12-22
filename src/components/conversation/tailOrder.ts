@@ -5,13 +5,14 @@
  *
  * After the flushed transcript items, the window tail renders — in this exact
  * order — the launch/delivery status chips, then the operator's own pending
- * user bubbles (the PROMPT), then the streaming assistant delta (the REPLY).
+ * messages (the PROMPT), then the running turn's calls (the REPLY), then the
+ * messages sent into that running turn, which the agent has not taken yet.
  * Rendering the delta after the pending prompt keeps prompt→reply order even
  * during launch, when the file path is still `spawn:<launchId>` and the
  * transcript has not flushed a single item.
  */
 
-export const CONVERSATION_TAIL_ORDER = ["launch", "outbox", "delta"] as const;
+export const CONVERSATION_TAIL_ORDER = ["launch", "outbox", "delta", "waiting"] as const;
 
 export type ConversationTailSection = (typeof CONVERSATION_TAIL_ORDER)[number];
 

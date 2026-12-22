@@ -696,7 +696,7 @@ function reduceKnown(store: RuntimeStore, env: RuntimeEnvelope, revision: number
             turnId,
             p.item,
             phase,
-            // Ordering evidence for the tail fence; LiveTurnRows does not
+            // Ordering evidence for the tail fence; the live rows do not
             // display this transport timing as tool duration.
             env.occurredAt ?? env.recordedAt ?? null,
           ),

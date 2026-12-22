@@ -20,7 +20,7 @@ import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 import { messageTextDigest } from "@/lib/team/events";
 import { heldDeliveryOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
-import { FeedItem } from "@/components/feed/FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, provenanceLookupFor } from "@/components/feed/messageProvenance";
 import { createFeedSession } from "@/components/feed/parse";
 import { setLocale } from "@/lib/i18n";
@@ -1178,16 +1178,16 @@ test("Codex MCP authors keep admitted identity and historical inline provenance"
   for (const locale of ["uk", "en"] as const) {
     setLocale(locale);
     const html = items.map((item) => renderToStaticMarkup(createElement(
-      MessageProvenanceProvider, { value: lookup }, createElement(FeedItem, { item }),
+      MessageProvenanceProvider, { value: lookup }, createElement(TimelineItem, { item }),
     )));
-    expect(html[1]).toContain("bg-user");
+    expect(html[1]).toContain("data-user-bubble");
     expect(html[1]).not.toContain("data-agent-author");
     for (const agentHtml of html.slice(2)) {
       expect(agentHtml).toContain("data-agent-author");
       expect(agentHtml).toContain("data-agent-role=\"builder\"");
       expect(agentHtml).toContain("wardrobe-agent");
       expect(agentHtml).toContain("#c=conversation_builder");
-      expect(agentHtml).not.toContain("bg-user");
+      expect(agentHtml).not.toContain("data-user-bubble");
     }
   }
 }, 30_000);
@@ -1221,12 +1221,12 @@ test("a legacy Codex delivery treats a compact marker in its content as literal 
   const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0, false).items.map((entry) => entry.item);
   const lookup = provenanceLookupFor({ occurrences: heldDeliveryOccurrences(transcriptPath, registry.readOnlySnapshot()) }, items);
   const html = renderToStaticMarkup(createElement(
-    MessageProvenanceProvider, { value: lookup }, createElement(FeedItem, { item: items[0]! }),
+    MessageProvenanceProvider, { value: lookup }, createElement(TimelineItem, { item: items[0]! }),
   ));
   expect(html).toContain("data-agent-role=\"builder\"");
   expect(html).toContain("wardrobe-agent");
   expect(html).toContain("#c=conversation_builder");
-  expect(html).not.toContain("bg-user");
+  expect(html).not.toContain("data-user-bubble");
 }, 30_000);
 
 test("a member's identical turn keeps its name beside a real agent delivery on every MCP page", async () => {

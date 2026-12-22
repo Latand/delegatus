@@ -243,13 +243,11 @@ function reading(host: HTMLElement) {
        list (a «start of conversation» line, a header). */
     position: wrapper ? [...host.querySelectorAll("[data-feed-kind]")].indexOf(wrapper) : -1,
     /* The reader's own state on the node: an opened long message. */
-    expanded: Boolean(row?.querySelector("details[open]")),
+    expanded: Boolean(row?.querySelector('.tl-text-button[aria-expanded="true"]')),
     progress: host.querySelectorAll("[data-outbox-progress], [data-outbox-entry] [data-outbox-check]").length,
-    /* The copy control beside the bubble, or Copy in the menu of a bubble
-       that carries its delivery indicator: one either way. */
-    copy: [...host.querySelectorAll("button")]
-      .filter((button) => button.getAttribute("aria-label") === translate("en", "feed.copyMd")
-        || button.hasAttribute("data-message-copy")).length,
+    /* The one Copy of the block, beside its words in every delivery state. */
+    copy: [...host.querySelectorAll("[data-user-bubble] button")]
+      .filter((button) => button.getAttribute("aria-label") === translate("en", "feed.copyMd")).length,
   };
 }
 
@@ -268,8 +266,7 @@ test("the transcript's own record is adopted into the row the operator already h
   expect(first.progress).toBe(1);
   /* The reader opens the long message. This is the state the old replacement
      threw away, so it is the state the whole claim is measured against. */
-  const disclosure = first.row!.querySelector("details") as HTMLDetailsElement;
-  await settle(() => { disclosure.open = true; });
+  await settle(() => first.row!.querySelector<HTMLButtonElement>('.tl-text-button[aria-expanded="false"]')!.click());
   expect(reading(host).expanded).toBe(true);
 
   /* Every receipt an ordinary send passes through, projected by the production
@@ -551,8 +548,7 @@ test("a lost acknowledgement keeps its one row, and the transcript's record land
   expect(host.querySelector("[data-outbox-check]")).not.toBeNull();
   expect(host.querySelector("[data-receipt-uncertain-retry], [data-receipt-discard], [data-outbox-operation-retry], [data-outbox-discard], [data-outbox-retry], [data-outbox-clear]")).toBeNull();
   const opened = reading(host);
-  const disclosure = opened.row!.querySelector("details") as HTMLDetailsElement;
-  await settle(() => { disclosure.open = true; });
+  await settle(() => opened.row!.querySelector<HTMLButtonElement>('.tl-text-button[aria-expanded="false"]')!.click());
   expect(reading(host).expanded).toBe(true);
 
   /* The transcript carries the message. That is the engine's own record of
@@ -885,17 +881,13 @@ test("an image-only record lands in its row and keeps its place while the read i
   expect(after[0]!.row).toBe(before[0]!.row);
   expect(after[0]!.bubble).toBe(before[0]!.bubble);
   expect(after[0]!.bubbleClass).toBe(before[0]!.bubbleClass);
-  /* The row did not move down the conversation: the picture follows it. */
   expect(after[0]!.position).toBe(before[0]!.position);
   expect(after[0]!.phase).toBe("unknown");
   expect(after[0]!.adopted).toBe(true);
-  const kinds = [...host.querySelectorAll("[data-feed-kind]")].map((row) => row.getAttribute("data-feed-kind"));
-  const messageAt = after[0]!.position;
-  /* Exactly one copy of the picture, and it sits below the message. */
+  /* Exactly one copy of the picture, inside the message that carried it. */
   expect(host.querySelectorAll("[data-own-message]")).toHaveLength(0);
-  const attachments = kinds.filter((kind) => kind === "image");
-  expect(attachments).toHaveLength(1);
-  expect(kinds.indexOf("image")).toBeGreaterThan(messageAt);
+  expect(host.querySelectorAll("[data-pictures]")).toHaveLength(1);
+  expect(after[0]!.row.querySelectorAll("[data-pictures] img")).toHaveLength(1);
   for (const state of watch.seen) expect(state.attached).toBe(true);
   await act(async () => root.unmount());
   host.remove();
@@ -1063,7 +1055,7 @@ for (const [name, recordLine] of [
   /* The reference the operator attached rides the record into the row. */
   expect(after.row!.textContent).toContain("Release lane");
   /* No system card beside it either: the record has no row of its own. */
-  expect(host.querySelectorAll("[data-feed-kind='sysmsg']")).toHaveLength(0);
+  expect(host.querySelectorAll("[data-feed-kind='notice']")).toHaveLength(0);
   for (const state of watch.seen) expect(state).toEqual({ bubbles: 1, attached: true });
   await act(async () => root.unmount());
   host.remove();
@@ -1230,7 +1222,7 @@ for (const [name, recordLine] of [
   const observer = new MutationObserver(() => {
     seen.push({
       bubbles: host.querySelectorAll("[data-user-bubble]").length,
-      systemRows: host.querySelectorAll("[data-feed-kind='sysmsg']").length,
+      systemRows: host.querySelectorAll("[data-feed-kind='notice']").length,
       attached: Boolean(before.row && host.contains(before.row)),
     });
   });
@@ -1244,7 +1236,7 @@ for (const [name, recordLine] of [
   expect(held.bubbles).toBe(1);
   expect(held.row).toBe(before.row);
   expect(held.phase).toBe("unknown");
-  expect(host.querySelectorAll("[data-feed-kind='sysmsg']")).toHaveLength(0);
+  expect(host.querySelectorAll("[data-feed-kind='notice']")).toHaveLength(0);
 
   await settle(() => provenance.answer({ messages: { [uuid]: { origin: "operator", submissionId: "key-claude-held" } } }));
   await settle(() => root.render(feed()));

@@ -4,7 +4,10 @@ import type { RuntimeLiveTurn } from "@/lib/runtime/liveTurn";
 import { appendRuntimeLiveTurnDelta, projectRuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
 import { mergeAssistantRows, projectAssistantHandoff, retainedAssistantItems } from "./assistantRows";
 import { runtimeLiveTurnItems } from "@/lib/runtime/liveTurn";
-import { liveTurnTail } from "./LiveTurnRows";
+import type { RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
+
+/** Every reply is accounted for once: drawn, or counted among the earlier ones. */
+const accounted = (items: readonly RuntimeLiveTurnItem[]) => items.reduce((sum, item) => sum + (item.omittedItems ?? 1), 0);
 
 const later: FeedEntry = { key: "later", anchorKey: "row:1:0", item: {
   kind: "user", ts: "2026-10-02T10:00:05Z", text: "Next request",
@@ -234,9 +237,7 @@ test.each([true, false])("folded transport descriptors count retained replies on
     state = projectAssistantHandoff(state, live, [], claims);
   }
   const descriptors = runtimeLiveTurnItems(live);
-  const tail = liveTurnTail(retainedAssistantItems(state, live, descriptors.filter(item => item.tool || !item.text.trim())));
-  expect(tail.rows).toHaveLength(8);
-  expect(tail.earlier).toBe(542);
+  expect(accounted(retainedAssistantItems(state, live, descriptors.filter(item => item.tool || !item.text.trim())))).toBe(550);
   live = projectRuntimeLiveTurnItem(live, "lagging-turn", { type: "assistant", uuid: "omitted-batch",
     message: { content: [], omittedToolCalls: 10 } }, "completed", new Date(1760000001000).toISOString());
   state = projectAssistantHandoff(state, live, [], claims);
@@ -275,9 +276,7 @@ test("a fresh runtime window keeps old cached replies separate from its own unse
   state = projectAssistantHandoff(state, fresh, [], claims);
   const retained = retainedAssistantItems(state, fresh, runtimeLiveTurnItems(fresh).filter(item => item.tool || !item.text.trim()))
     .sort((a, b) => Date.parse(a.startedAt ?? "") - Date.parse(b.startedAt ?? ""));
-  const tail = liveTurnTail(retained);
-  expect(tail.rows).toHaveLength(8);
-  expect(tail.earlier).toBe(552);
+  expect(accounted(retained)).toBe(560);
 });
 
 
@@ -418,9 +417,7 @@ test("folded identical replies preserve new keys and exclude canonical ownership
   expect(state.sequence).toBe(550);
   const retained = retainedAssistantItems(state, live, runtimeLiveTurnItems(live).filter(item => item.tool || !item.text.trim()))
     .sort((a, b) => Date.parse(a.startedAt ?? "") - Date.parse(b.startedAt ?? ""));
-  const tail = liveTurnTail(retained);
-  expect(tail.rows).toHaveLength(8);
-  expect(tail.earlier).toBe(541);
+  expect(accounted(retained)).toBe(549);
 });
 
 

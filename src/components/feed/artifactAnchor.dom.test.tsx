@@ -8,8 +8,7 @@ import { previewTarget } from "@/components/preview/ArtifactPreviewHost";
 import { onArtifactPreview } from "@/components/preview/previewBus";
 
 import { MdDocumentContext, MdMessageSourceContext, md } from "./markdown";
-import { FeedItem } from "./FeedItem";
-import { LiveTurnRows } from "@/components/conversation/LiveTurnRows";
+import { Timeline, TimelineItem } from "@/components/feed/timeline/Timeline";
 import { DeputyInkContext } from "@/components/conversation/deputyInk";
 import { UserMessageRow } from "./UserMessageRow";
 
@@ -237,10 +236,10 @@ test("source CWD belongs only to native prose; deputy, relay and user rows stay 
   const prose = { kind: "prose" as const, text, engine: "codex" as const, ts: "2026-10-20T10:00:00.000Z" };
   const live = [{ text, itemId: "document", phase: "awaiting-echo" as const, startedAt: null, completedAt: null }];
   await act(async () => root!.render(<>
-    <section data-source="native"><FeedItem item={prose} sourceCwd="/workspace/source" /></section>
-    <section data-source="deputy"><DeputyInkContext.Provider value><FeedItem item={prose} /><LiveTurnRows items={live} /></DeputyInkContext.Provider></section>
-    <section data-source="relay"><FeedItem sourceCwd="/workspace/receiver" item={{ kind: "tmsg", ts: prose.ts, dir: "in", peer: "agent", summary: "", text, internal: true }} /></section>
-    <section data-source="user"><FeedItem sourceCwd="/workspace/receiver" item={{ kind: "user", text, ts: prose.ts }} /></section>
+    <section data-source="native"><TimelineItem item={prose} cwd="/workspace/source" /></section>
+    <section data-source="deputy"><DeputyInkContext.Provider value><TimelineItem item={prose} /><Timeline entries={[]} live={live} running /></DeputyInkContext.Provider></section>
+    <section data-source="relay"><TimelineItem cwd="/workspace/receiver" item={{ kind: "tmsg", ts: prose.ts, dir: "in", peer: "agent", summary: "", text, internal: true }} /></section>
+    <section data-source="user"><TimelineItem cwd="/workspace/receiver" item={{ kind: "user", text, ts: prose.ts }} /></section>
   </>));
   const own = dom.document.querySelector('[data-source="native"] a')!;
   expect(new URL(own.getAttribute("href")!, "http://localhost").searchParams.get("path")).toBe("/workspace/source/docs/report.md");

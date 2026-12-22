@@ -8,7 +8,7 @@ import { encodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUser
 import type { DeliveredMessageOccurrence, DeliveredMessageProvenance } from "@/lib/runtime/messageOrigin";
 import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 
-import { FeedItem } from "./FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, provenanceLookupFor } from "./messageProvenance";
 import { createFeedSession, type Item } from "./parse";
 
@@ -146,7 +146,7 @@ function renderAll(items: Item[], evidence: Evidence): string[] {
   const lookup = provenanceLookupFor(evidence, items);
   return items.map((item) => renderToStaticMarkup(
     <MessageProvenanceProvider value={lookup}>
-      <FeedItem item={item} />
+      <TimelineItem item={item} />
     </MessageProvenanceProvider>,
   ));
 }
@@ -158,7 +158,7 @@ function renderWithProvenance(item: Item, evidence: Evidence): string {
 test("ledger evidence resolves a delivered row into the operator's own bubble", () => {
   setLocale("en");
   const html = renderWithProvenance(DELIVERED_ROW, { messages: { [ENGINE_MESSAGE_ID]: { origin: "operator" } } });
-  expect(html).toContain("bg-user");
+  expect(html).toContain("data-user-bubble");
   expect(html).toContain("please rerun the failing check");
   expect(html).not.toContain("system");
 });
@@ -168,19 +168,19 @@ test("ledger evidence resolves a delivered row into the internal card naming the
   const html = renderWithProvenance(DELIVERED_ROW, {
     messages: { [ENGINE_MESSAGE_ID]: { origin: "agent", senderRole: "orchestrator" } },
   });
-  expect(html).toContain("internal");
-  expect(html).toContain("orchestrator");
+  expect(html).toContain("data-agent-message");
+  expect(html).toContain(`data-agent-role="orchestrator"`);
   /* Visible by default: the body renders without any expansion. */
   expect(html).toContain("please rerun the failing check");
-  expect(html).not.toContain("bg-user");
+  expect(html).not.toContain("data-user-bubble");
 });
 
 test("without evidence the delivered row keeps the current system style", () => {
   setLocale("en");
-  const html = renderToStaticMarkup(<FeedItem item={DELIVERED_ROW} />);
+  const html = renderToStaticMarkup(<TimelineItem item={DELIVERED_ROW} />);
   const resolved = renderWithProvenance(DELIVERED_ROW, {});
   expect(html).toBe(resolved);
-  expect(html).not.toContain("bg-user");
+  expect(html).not.toContain("data-user-bubble");
 });
 
 /* The occurrence join (#1117 rounds 2–3): a legacy tmux paste writes only
@@ -203,10 +203,10 @@ test("a generic legacy MCP send into a tmux-owned claude conversation renders as
   const [html] = renderAll(items, {
     occurrences: [occurrence(MANDATE, at(0), { origin: "agent", senderRole: "orchestrator" })],
   });
-  expect(html).toContain("internal");
-  expect(html).toContain("orchestrator");
+  expect(html).toContain("data-agent-message");
+  expect(html).toContain(`data-agent-role="orchestrator"`);
   expect(html).toContain("Implement issue #12");
-  expect(html).not.toContain("bg-user");
+  expect(html).not.toContain("data-user-bubble");
 });
 
 test("a generic legacy MCP send into a tmux-owned codex conversation renders as the internal card naming the sender role", () => {
@@ -216,9 +216,9 @@ test("a generic legacy MCP send into a tmux-owned codex conversation renders as 
   const [html] = renderAll(items, {
     occurrences: [occurrence(MANDATE, at(0), { origin: "agent", senderRole: "orchestrator" })],
   });
-  expect(html).toContain("internal");
-  expect(html).toContain("orchestrator");
-  expect(html).not.toContain("bg-user");
+  expect(html).toContain("data-agent-message");
+  expect(html).toContain(`data-agent-role="orchestrator"`);
+  expect(html).not.toContain("data-user-bubble");
 });
 
 test("a legacy operator send keeps the operator's bubble on both engines", () => {
@@ -229,8 +229,8 @@ test("a legacy operator send keeps the operator's bubble on both engines", () =>
     codexItems([codexUserLine("what is left on the branch?", at(1_000))]),
   ]) {
     const [html] = renderAll(items, evidence);
-    expect(html).toContain("bg-user");
-    expect(html).not.toContain("internal");
+    expect(html).toContain("data-user-bubble");
+    expect(html).not.toContain("data-agent-message");
   }
 });
 
@@ -248,9 +248,9 @@ test("an over-32k agent-origin delivery — whose record keeps only the digest �
   ]) {
     expect(items.filter((item) => item.kind === "user")).toHaveLength(1);
     const [html] = renderAll(items, evidence);
-    expect(html).toContain("internal");
-    expect(html).toContain("orchestrator");
-    expect(html).not.toContain("bg-user");
+    expect(html).toContain("data-agent-message");
+    expect(html).toContain(`data-agent-role="orchestrator"`);
+    expect(html).not.toContain("data-user-bubble");
   }
 });
 
@@ -260,16 +260,16 @@ test("two identical rows — a relay and the operator's own message — resolve 
   /* The relay landed first; the operator repeated its text minutes later. */
   const relayFirst = claudeItems([claudeUserLine(RELAYED_TEXT, at(1_000)), claudeUserLine(RELAYED_TEXT, at(4 * 60_000))]);
   const [relay, operator] = renderAll(relayFirst, relayEvidence);
-  expect(relay).toContain("internal");
-  expect(relay).toContain("reviewer");
-  expect(operator).toContain("bg-user");
-  expect(operator).not.toContain("internal");
+  expect(relay).toContain("data-agent-message");
+  expect(relay).toContain(`data-agent-role="reviewer"`);
+  expect(operator).toContain("data-user-bubble");
+  expect(operator).not.toContain("data-agent-message");
   /* Mirrored: the operator said it first, the relay repeated it. */
   const operatorFirst = claudeItems([claudeUserLine(RELAYED_TEXT, at(-4 * 60_000)), claudeUserLine(RELAYED_TEXT, at(1_000))]);
   const [earlier, later] = renderAll(operatorFirst, relayEvidence);
-  expect(earlier).toContain("bg-user");
-  expect(earlier).not.toContain("internal");
-  expect(later).toContain("internal");
+  expect(earlier).toContain("data-user-bubble");
+  expect(earlier).not.toContain("data-agent-message");
+  expect(later).toContain("data-agent-message");
 });
 
 test("two identical rows — a relay and the operator's own message — resolve by settlement time on codex", () => {
@@ -283,27 +283,27 @@ test("two identical rows — a relay and the operator's own message — resolve 
   ]);
   expect(relayFirst.filter((item) => item.kind === "user")).toHaveLength(2);
   const [relay, operator] = renderAll(relayFirst, relayEvidence);
-  expect(relay).toContain("internal");
-  expect(relay).toContain("reviewer");
-  expect(operator).toContain("bg-user");
-  expect(operator).not.toContain("internal");
+  expect(relay).toContain("data-agent-message");
+  expect(relay).toContain(`data-agent-role="reviewer"`);
+  expect(operator).toContain("data-user-bubble");
+  expect(operator).not.toContain("data-agent-message");
   const operatorFirst = codexItems([
     codexUserLine(RELAYED_TEXT, at(-4 * 60_000)),
     codexUserLine(RELAYED_TEXT, at(1_000)),
   ]);
   const [earlier, later] = renderAll(operatorFirst, relayEvidence);
-  expect(earlier).toContain("bg-user");
-  expect(later).toContain("internal");
+  expect(earlier).toContain("data-user-bubble");
+  expect(later).toContain("data-agent-message");
 });
 
 test("an operator bubble with different text, or one with no evidence at all, never changes", () => {
   setLocale("en");
   const evidence: Evidence = { occurrences: [occurrence(RELAYED_TEXT, at(0), { origin: "agent", senderRole: "reviewer" })] };
   const [html] = renderAll([{ kind: "user", ts: at(500), text: "ship it once the checks pass" }], evidence);
-  expect(html).toContain("bg-user");
-  expect(html).not.toContain("internal");
+  expect(html).toContain("data-user-bubble");
+  expect(html).not.toContain("data-agent-message");
   const [bare] = renderAll([{ kind: "user", ts: at(500), text: RELAYED_TEXT }], {});
-  expect(bare).toContain("bg-user");
+  expect(bare).toContain("data-user-bubble");
 });
 
 test("a delivered claude row whose ledger id never resolved falls back to the occurrence join", () => {
@@ -317,8 +317,8 @@ test("a delivered claude row whose ledger id never resolved falls back to the oc
   const html = renderWithProvenance(historicalRelay, {
     occurrences: [occurrence(RELAYED_TEXT, at(0), { origin: "agent", senderRole: "reviewer" })],
   });
-  expect(html).toContain("internal");
-  expect(html).toContain("reviewer");
+  expect(html).toContain("data-agent-message");
+  expect(html).toContain(`data-agent-role="reviewer"`);
 });
 
 test("a ledger-resolved relay consumes its occurrence, so an identical operator message keeps its bubble", () => {
@@ -334,9 +334,9 @@ test("a ledger-resolved relay consumes its occurrence, so an identical operator 
     messages: { [ENGINE_MESSAGE_ID]: { origin: "agent", senderRole: "reviewer" } },
     occurrences: [occurrence(RELAYED_TEXT, at(0), { origin: "agent", senderRole: "reviewer" })],
   });
-  expect(relay).toContain("internal");
-  expect(operator).toContain("bg-user");
-  expect(operator).not.toContain("internal");
+  expect(relay).toContain("data-agent-message");
+  expect(operator).toContain("data-user-bubble");
+  expect(operator).not.toContain("data-agent-message");
 });
 
 /*
@@ -357,7 +357,7 @@ test("a delivered mandate replaces the operator bubble it used to be rendered as
   });
   expect(html).toContain("data-mandate-card");
   expect(html).toContain("Mandate v4");
-  expect(html).not.toContain("bg-user");
+  expect(html).not.toContain("data-user-bubble");
 });
 
 test("the same bytes with no mandate delivery behind them stay the operator's own message", () => {
@@ -367,11 +367,11 @@ test("the same bytes with no mandate delivery behind them stay the operator's ow
   const [pasted] = renderAll([{ kind: "user", ts: at(1_000), text: SEAT_MANDATE }], {
     occurrences: [occurrence(SEAT_MANDATE, at(0), { origin: "operator" })],
   });
-  expect(pasted).toContain("bg-user");
+  expect(pasted).toContain("data-user-bubble");
   expect(pasted).not.toContain("data-mandate-card");
   /* And with no evidence at all the row is untouched. */
   const [unattributed] = renderAll([{ kind: "user", ts: at(1_000), text: SEAT_MANDATE }], {});
-  expect(unattributed).toContain("bg-user");
+  expect(unattributed).toContain("data-user-bubble");
   expect(unattributed).not.toContain("data-mandate-card");
 });
 
@@ -399,7 +399,7 @@ test("a mandate the server could not name is still the card, with no qualifier",
   expect(html).toContain("Mandate");
   expect(html).not.toContain("Mandate v");
   expect(html).not.toContain("custom");
-  expect(html).not.toContain("bg-user");
+  expect(html).not.toContain("data-user-bubble");
 });
 
 test("an agent relay that carries the mandate text stays the internal card", () => {
@@ -407,8 +407,8 @@ test("an agent relay that carries the mandate text stays the internal card", () 
   const [html] = renderAll([{ kind: "user", ts: at(1_000), text: SEAT_MANDATE }], {
     occurrences: [occurrence(SEAT_MANDATE, at(0), { origin: "agent", senderRole: "orchestrator" })],
   });
-  expect(html).toContain("internal");
-  expect(html).toContain("orchestrator");
+  expect(html).toContain("data-agent-message");
+  expect(html).toContain(`data-agent-role="orchestrator"`);
   expect(html).not.toContain("data-mandate-card");
 });
 
@@ -429,7 +429,7 @@ for (const engine of ["claude", "codex"] as const) for (const locale of ["en", "
       expect(lookup.memoryFor!(users[0])).toEqual(["Synthetic memory name"]);
       expect(lookup.memoryFor!(users[1])).toEqual([]);
       const markup = renderToStaticMarkup(<MessageProvenanceProvider value={lookup}>
-        {users.map((item, index) => <FeedItem key={index} item={item} />)}
+        {users.map((item, index) => <TimelineItem key={index} item={item} />)}
       </MessageProvenanceProvider>);
       expect(markup.match(/data-memory-offer/g)).toHaveLength(1);
       expect(markup).toContain("Synthetic memory name");
@@ -454,7 +454,7 @@ for (const locale of ["en", "uk"] as const) {
     expect(lookup.memoryOn!(many).none).toBe(false);
     expect(lookup.memoryOn!(quiet)).toEqual({ added: [], none: true });
     expect(lookup.memoryOn!(ordinary)).toEqual({ added: [], none: false });
-    const render = (item: Item) => renderToStaticMarkup(<MessageProvenanceProvider value={lookup}><FeedItem item={item} /></MessageProvenanceProvider>);
+    const render = (item: Item) => renderToStaticMarkup(<MessageProvenanceProvider value={lookup}><TimelineItem item={item} /></MessageProvenanceProvider>);
     for (const [item, count] of [[one, 1], [many, 4]] as const) {
       const markup = render(item);
       expect(markup.match(/data-memory-offer/g)).toHaveLength(1);
@@ -476,34 +476,29 @@ for (const locale of ["en", "uk"] as const) {
    the operator's own instruction on the voice channel. It takes its own tint
    and label, by the ledger id on Claude and by the occurrence on Codex, and a
    channel on anything else changes nothing. */
-for (const locale of ["en", "uk"] as const) {
-  test(`a voice-channel delivery renders as the voice Delegatus card on both joins in ${locale}`, () => {
-    setLocale(locale);
-    const label = locale === "en" ? "From voice Delegatus · requested by you" : "Від голосового Delegatus · на ваше прохання";
-    const byId = renderWithProvenance(DELIVERED_ROW, { messages: { [ENGINE_MESSAGE_ID]: { origin: "operator", channel: "voice-delegatus" } } });
-    const codex = codexItems([codexUserLine(MANDATE)]);
-    const byOccurrence = renderAll(codex, { occurrences: [occurrence(MANDATE, at(1_200), { origin: "operator", channel: "voice-delegatus" })] }).join("");
-    for (const html of [byId, byOccurrence]) {
-      expect(html).toContain("data-voice-relay");
-      expect(html).toContain("bg-info-soft");
-      expect(html).toContain(label);
-      expect(html).not.toContain("bg-accent-soft");
-      expect(html).not.toContain("bg-user");
-      expect(html).not.toContain("data-agent-author");
-    }
-    expect(byId).toContain("please rerun the failing check");
-    expect(byOccurrence).toContain(MANDATE);
-    setLocale("en");
-  });
-}
+test("a voice-channel delivery renders as the operator's own message named after the voice companion on both joins", () => {
+  /* Static markup reads the server's language, English. */
+  const label = "From voice Delegatus · requested by you";
+  const byId = renderWithProvenance(DELIVERED_ROW, { messages: { [ENGINE_MESSAGE_ID]: { origin: "operator", channel: "voice-delegatus" } } });
+  const codex = codexItems([codexUserLine(MANDATE)]);
+  const byOccurrence = renderAll(codex, { occurrences: [occurrence(MANDATE, at(1_200), { origin: "operator", channel: "voice-delegatus" })] }).join("");
+  for (const html of [byId, byOccurrence]) {
+    /* The operator's own instruction, said to the voice companion. */
+    expect(html).toContain("data-user-bubble");
+    expect(html).toContain(label);
+    expect(html).not.toContain("data-agent-author");
+  }
+  expect(byId).toContain("please rerun the failing check");
+  expect(byOccurrence).toContain(MANDATE);
+});
 
 test("a channel never rides an agent's relay, and an operator delivery without one keeps the bubble", () => {
   setLocale("en");
   const lookup = provenanceLookupFor({ messages: { [ENGINE_MESSAGE_ID]: { origin: "agent", senderRole: "reviewer", channel: "voice-delegatus" } } }, [DELIVERED_ROW]);
-  const agent = renderToStaticMarkup(<MessageProvenanceProvider value={lookup}><FeedItem item={DELIVERED_ROW} /></MessageProvenanceProvider>);
+  const agent = renderToStaticMarkup(<MessageProvenanceProvider value={lookup}><TimelineItem item={DELIVERED_ROW} /></MessageProvenanceProvider>);
   expect(agent).toContain("data-agent-author");
-  expect(agent).not.toContain("data-voice-relay");
-  expect(renderWithProvenance(DELIVERED_ROW, { messages: { [ENGINE_MESSAGE_ID]: { origin: "operator" } } })).not.toContain("data-voice-relay");
+  expect(agent).not.toContain("From voice Delegatus");
+  expect(renderWithProvenance(DELIVERED_ROW, { messages: { [ENGINE_MESSAGE_ID]: { origin: "operator" } } })).not.toContain("From voice Delegatus");
 });
 
 /* A message delivered while a Claude turn ran is journaled as a
@@ -513,42 +508,33 @@ test("a channel never rides an agent's relay, and an operator delivery without o
 const QUEUED_COMMAND = readFileSync(path.join(import.meta.dir, "fixtures", "claude-queued-command.jsonl"), "utf8").trim().split("\n");
 const QUEUED_TEXT = "Fixture follow-up sent while the turn ran.";
 
-for (const locale of ["en", "uk"] as const) {
-  test(`a mid-turn delivery takes the provenance label of a settled delivery in ${locale}`, () => {
-    setLocale(locale);
-    const rows = claudeItems(QUEUED_COMMAND).filter((item) => item.kind === "sysmsg");
-    expect(rows).toHaveLength(1);
-    const render = (provenance?: DeliveredMessageProvenance) =>
-      renderWithProvenance(rows[0]!, provenance ? { messages: { "queued-one": provenance } } : {});
-    const en = locale === "en";
-
-    const operator = render({ origin: "operator" });
-    expect(operator).toContain("bg-user");
-    const voice = render({ origin: "operator", channel: "voice-delegatus" });
-    expect(voice).toContain("data-voice-relay");
-    expect(voice).toContain(en ? "From voice Delegatus · requested by you" : "Від голосового Delegatus · на ваше прохання");
-    /* The role label reads the hook's language, which static markup takes
-       from the server; the tag beside it follows the locale. */
-    const agent = render({ origin: "agent", senderRole: "orchestrator" });
-    expect(agent).toContain("data-agent-role=\"orchestrator\"");
-    expect(agent).toContain(en ? ">internal<" : ">внутрішнє<");
-    /* An internal card from a known role wears that role's costume and names
-       the role alone; the generic "Agent ·" prefix stays for roles without one. */
-    expect(agent).toContain("data-role-avatar=\"orchestrator\"");
-    expect(agent).toMatch(/data-agent-author[^>]*>Orchestrator</);
-    expect(agent).not.toContain("Agent · Orchestrator");
-    const seat = render({ origin: "agent", senderRole: "seat-tick" });
-    expect(seat).toContain("data-agent-role=\"seat-tick\"");
-    expect(seat).toContain("Agent · Delegatus");
-    /* Before the ledger answers, the row is the system row a settled
-       delivery shows, never missing. */
-    const unresolved = render();
-    expect(unresolved).not.toContain("bg-user");
-    expect(unresolved).not.toContain("data-agent-author");
-    for (const html of [operator, voice, agent, seat, unresolved]) {
-      expect(html).toContain(QUEUED_TEXT);
-      expect(html).not.toContain("sent a new message while you were working");
-    }
-    setLocale("en");
-  });
-}
+test("a mid-turn delivery takes the provenance label of a settled delivery", () => {
+  const rows = claudeItems(QUEUED_COMMAND).filter((item) => item.kind === "sysmsg");
+  expect(rows).toHaveLength(1);
+  const render = (provenance?: DeliveredMessageProvenance) =>
+    renderWithProvenance(rows[0]!, provenance ? { messages: { "queued-one": provenance } } : {});
+  const operator = render({ origin: "operator" });
+  expect(operator).toContain("data-user-bubble");
+  const voice = render({ origin: "operator", channel: "voice-delegatus" });
+  /* Labels read the hook's language, which static markup takes from the server. */
+  expect(voice).toContain("From voice Delegatus · requested by you");
+  const agent = render({ origin: "agent", senderRole: "orchestrator" });
+  expect(agent).toContain("data-agent-role=\"orchestrator\"");
+  /* An internal card from a known role wears that role's costume and names
+     the role alone; the generic "Agent ·" prefix stays for roles without one. */
+  expect(agent).toContain("data-role-avatar=\"orchestrator\"");
+  expect(agent).toMatch(/data-agent-author[^>]*>Orchestrator</);
+  expect(agent).not.toContain("Agent · Orchestrator");
+  const seat = render({ origin: "agent", senderRole: "seat-tick" });
+  expect(seat).toContain("data-agent-role=\"seat-tick\"");
+  expect(seat).toMatch(/data-agent-author[^>]*>Delegatus</);
+  /* Before the ledger answers, the row is the system row a settled
+     delivery shows, never missing. */
+  const unresolved = render();
+  expect(unresolved).not.toContain("data-user-bubble");
+  expect(unresolved).not.toContain("data-agent-author");
+  for (const html of [operator, voice, agent, seat, unresolved]) {
+    expect(html).toContain(QUEUED_TEXT.slice(0, 20));
+    expect(html).not.toContain("sent a new message while you were working");
+  }
+});

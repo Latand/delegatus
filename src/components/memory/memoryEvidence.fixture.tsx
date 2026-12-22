@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { renderMemoryMessageCase } from "./memoryMessageCases";
 import { MemoryPanel, MemoryReadingProvider } from "@/components/memory/MemoryPage";
-import { FeedItem } from "@/components/feed/FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, provenanceLookupFor } from "@/components/feed/messageProvenance";
 import { createFeedSession, type Item } from "@/components/feed/parse";
 
@@ -23,6 +23,6 @@ createRoot(document.getElementById("root")!).render(<main className="mx-auto w-f
     <MemoryReadingProvider project="fixture-project"><MemoryPanel /></MemoryReadingProvider>
   </section>
   <MessageProvenanceProvider value={lookup}>
-    {items.map((entry, i) => <FeedItem key={i} item={entry} />)}
+    {items.map((entry, i) => <TimelineItem key={i} item={entry} />)}
   </MessageProvenanceProvider>
 </main>);

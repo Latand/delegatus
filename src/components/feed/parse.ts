@@ -1886,7 +1886,7 @@ function sameCodexTextAtTime(leftTs: unknown, leftText: unknown, rightTs: unknow
  * (tool_result attaching to its call, teammate delivery echoes, compaction
  * summaries, prose/echo dedup) mutate copy-on-write: the affected entry gets
  * a new item object while every other entry keeps its identity — that is what
- * lets memoized FeedItems skip markdown re-render on every tail tick.
+ * lets memoized feed rows skip markdown re-render on every tail tick.
  */
 function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | null = null, partial = false): FeedSession {
   const { showSvc, lineFilter } = cfg;

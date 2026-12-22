@@ -1,5 +1,10 @@
 # Mobile v2 — the phone experience, prototype-first (issue #1439)
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](../conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 > **Originating requirement.** Operator directive, 2026-09-02, given from a phone screenshot of the production board and recorded in the #1439 pipeline specification: *"UI/UX on mobile has to be fixed, almost redone from scratch, but agree the picture / prototype with me first."*
 >
 > Issue #1439 (opened by the operator the same day; read in full on 2026-09-02) carries the observations and the acceptance list. Quoted verbatim:

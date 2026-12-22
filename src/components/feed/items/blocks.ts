@@ -18,6 +18,16 @@ export type Block = {
 export type Row = { kind: "item"; key: string; item: ConversationItem } | Block;
 
 const blocks = new WeakMap<CallItem, Block>();
+const singles = new WeakMap<ConversationItem, Row>();
+
+/** An unchanged item is the same row, so its drawing is not repeated. */
+function rowOf(item: ConversationItem): Row {
+  const known = singles.get(item);
+  if (known) return known;
+  const row: Row = { kind: "item", key: item.key, item };
+  singles.set(item, row);
+  return row;
+}
 
 function blockOf(key: string, calls: readonly CallItem[], open: boolean): Block {
   const known = blocks.get(calls[0]!);
@@ -52,18 +62,29 @@ function blockOf(key: string, calls: readonly CallItem[], open: boolean): Block 
   return block;
 }
 
+const isWaiting = (item: ConversationItem): boolean => item.kind === "message" && item.waiting === true;
+
 /**
  * Which calls are folded. One rule for every conversation and both engines:
  * the last block of calls is open while it is the last thing in the feed and
  * the turn runs. Anything after it, or the end of the turn, folds it into one
  * line. Nothing but the order of the items and `running` is asked.
+ *
+ * `names` remembers the block each call was drawn in, and the item each block
+ * followed. An older page, or a call recorded late, can put another item or
+ * another call at the front of a block that is on the page, and Codex replaces
+ * a script by the calls it made: it stays the same block.
  */
-export function markBlocks(items: readonly ConversationItem[], running: boolean): Row[] {
+export function markBlocks(items: readonly ConversationItem[], running: boolean, names: Map<string, string> = new Map()): Row[] {
   const rows: Row[] = [];
+  const taken = new Set<string>();
+  /* A message the agent has not taken yet is not after anything. */
+  let end = items.length;
+  while (end > 0 && isWaiting(items[end - 1]!)) end -= 1;
   for (let i = 0; i < items.length;) {
     const item = items[i]!;
     if (item.kind !== "call" || item.alone) {
-      rows.push({ kind: "item", key: item.key, item });
+      rows.push(rowOf(item));
       i += 1;
       continue;
     }
@@ -74,9 +95,13 @@ export function markBlocks(items: readonly ConversationItem[], running: boolean)
       if (call.kind !== "call" || call.alone) break;
       calls.push(call);
     }
-    /* Named after what stands before it: a call that arrives late can become
-       the first of the block without making it another block. */
-    rows.push(blockOf(`b:${items[i - 1]?.key ?? "start"}`, calls, running && next === items.length));
+    const place = i ? `\0${items[i - 1]!.key}` : null;
+    const known = [...calls.map((call) => names.get(call.id)), place ? names.get(place) : undefined].find((name) => name && !taken.has(name));
+    const key = known ?? `b:${calls[0]!.id}`;
+    taken.add(key);
+    for (const call of calls) names.set(call.id, key);
+    if (place) names.set(place, key);
+    rows.push(blockOf(key, calls, running && next === end));
     i = next;
   }
   return rows;

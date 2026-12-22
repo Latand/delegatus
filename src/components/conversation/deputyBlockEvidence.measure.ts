@@ -38,12 +38,8 @@ export interface DeputyBlockReading {
   chevronOnFirstLine: boolean | null;
   /** Every entity chip's text in the block. */
   chipTexts: string[];
-  /** Phone captions of the block's prose rows. */
+  /** Who the heads of the block's answers name. */
   rowSpeakers: string[];
-  /** The left edges of the chip lines of the block's MCP rows, px. */
-  chipLineLefts: number[];
-  /** The block's streaming caret: whose ink it wears. */
-  caret: string | null;
   /** Collapsed: the name the line gives the participant. */
   collapsedSpeaker: string | null;
   /** Computed font size of the block's prose, px: in-flight and settled rows. */
@@ -60,10 +56,9 @@ export interface DeputyEvidenceReading {
   /** Keyed order of the window: seat rows and blocks as they sit. */
   order: string[];
   seatLiveLast: boolean;
-  /** The seat's live turn: its speaker line and its caret's ink. */
-  seatLive: { speaker: string | null; caret: string | null } | null;
-  /** Every seat row of the window, in order, with the speaker names its own
-      headers carry: the phone's message header and the seat's participant line. */
+  /** Who the head of the seat's live answer names. */
+  seatLive: { speaker: string | null } | null;
+  /** Every seat row of the window, in order, with the names its heads carry. */
   seatRowSpeakers: string[][];
   /** Computed font size of the seat's own prose, px: in-flight and settled. */
   seatProseSizes: ProseSizes;
@@ -118,31 +113,20 @@ export const MEASURE_DEPUTY_BLOCKS = `(() => {
   };
   const content = document.querySelector("[data-feed-state]");
   const children = content ? [...content.children] : [];
-  /* The seat's live turn: its in-flight tool rows share one group, and a reply
-     is a keyed conversation row of its own that carries data-live-turn until
-     its transcript record adopts the node. */
-  const seatLive = (child) => child.hasAttribute("data-live-turn-group") || child.hasAttribute("data-live-turn");
-  const seatRows = children.filter((child) => !child.hasAttribute("data-deputy-block") && (child.hasAttribute("data-feed-key") || child.hasAttribute("data-live-turn-group")));
+  /* The seat's live rows are ordinary rows that carry data-live-turn until
+     their record adopts the node; the point at the end of the line is last. */
+  const seatLive = (child) => child.hasAttribute("data-live-turn") || child.hasAttribute("data-live-point");
+  const seatRows = children.filter((child) => !child.hasAttribute("data-deputy-block") && child.hasAttribute("data-feed-key"));
   const seatInk = seatRows.map(ink);
   const order = children.flatMap((child) => child.hasAttribute("data-deputy-block") ? ["block:" + child.getAttribute("data-deputy-block")]
     : seatLive(child) ? ["seat-live"]
     : child.hasAttribute("data-feed-key") ? ["seat"] : []);
   const round = (value) => Math.round(value * 10) / 10;
-  const speakersOf = (row) => [...row.querySelectorAll("[data-seat-speaker], [data-mobile-message-header]")]
-    .filter((header) => !header.closest("[data-deputy-block]"))
-    .map((header) => {
-      const name = header.querySelector("[data-seat-speaker-name], [data-mobile-message-speaker]");
-      return (name ? name.textContent : header.textContent).trim();
-    });
+  const speakersOf = (row) => [...row.querySelectorAll("[data-answer-name]")].map((name) => name.textContent.trim());
   const sizeOf = (element) => round(parseFloat(getComputedStyle(element).fontSize));
   const proseSizes = (root, inside) => ({
-    /* A reply row wraps its speaker line and its text: the text is what is sized. */
-    live: [...root.querySelectorAll("[data-live-turn]:not([data-live-tool])")].filter(inside).map((row) => {
-      const caret = row.querySelector("[data-live-turn-caret]");
-      const body = row.querySelector("[data-tts-body]");
-      return sizeOf(row.hasAttribute("data-feed-key") ? caret?.parentElement ?? body?.parentElement ?? row : row);
-    }),
-    settled: [...root.querySelectorAll("[data-tts-body]")].filter(inside).map((body) => sizeOf(body.parentElement)),
+    live: [...root.querySelectorAll("[data-live-turn] [data-tts-body]")].filter(inside).map(sizeOf),
+    settled: [...root.querySelectorAll("[data-tts-body]")].filter((body) => inside(body) && !body.closest("[data-live-turn]")).map(sizeOf),
   });
   const lastGlyphRight = (element) => {
     const rects = [];
@@ -164,7 +148,8 @@ export const MEASURE_DEPUTY_BLOCKS = `(() => {
     const next = index >= 0 ? children[index + 1] : null;
     if (!next) return { after: "end", caption: null };
     if (next.hasAttribute("data-deputy-block")) return { after: "block", caption: null };
-    if (next.getAttribute("data-feed-kind") === "user") return { after: "head", caption: null };
+    if (next.hasAttribute("data-own-message")) return { after: "head", caption: null };
+    if (next.hasAttribute("data-live-point")) return { after: "end", caption: null };
     const caption = next.querySelector('[data-seat-speaker="resumes"]');
     return caption ? { after: "resumes", caption: caption.textContent } : { after: "unnamed", caption: null };
   };
@@ -183,15 +168,6 @@ export const MEASURE_DEPUTY_BLOCKS = `(() => {
     const collapsedLine = block.querySelector("[data-deputy-collapsed]");
     const chevron = collapsedLine ? collapsedLine.lastElementChild : null;
     const firstText = collapsedLine ? collapsedLine.querySelector("[data-deputy-short]") : null;
-    const mcpRows = [...block.querySelectorAll('[data-testid="mcp-call-card"], [data-live-mcp]')];
-    const chipLineLefts = mcpRows.flatMap((row) => {
-      const title = row.querySelector("[data-mcp-title], [data-live-mcp-title]");
-      const chip = row.querySelector('[data-testid^="mcp-link-"], [data-live-mcp-link]');
-      if (!title || !chip) return [];
-      const titleBox = title.getBoundingClientRect(), chipBox = chip.getBoundingClientRect();
-      return chipBox.top >= titleBox.bottom - 1 ? [round(chipBox.left)] : [];
-    });
-    const caret = block.querySelector("[data-live-turn-caret]");
     const next = afterOf(block);
     return {
       askId: block.getAttribute("data-deputy-block"),
@@ -210,22 +186,18 @@ export const MEASURE_DEPUTY_BLOCKS = `(() => {
       resultToChipGap: glyph && sameLine.length ? round(Math.min(...sameLine.map((rect) => rect.left)) - glyph.right) : null,
       resultWhole: result ? result.scrollWidth <= result.clientWidth + 1 && result.scrollHeight <= result.clientHeight + 1 : null,
       chevronOnFirstLine: chevron && firstText ? chevron.getBoundingClientRect().top < firstText.getBoundingClientRect().bottom && chevron.getBoundingClientRect().bottom > firstText.getBoundingClientRect().top : null,
-      chipTexts: [...block.querySelectorAll('[data-testid^="mcp-link-"], [data-live-mcp-link]')].map((chip) => chip.textContent.trim()),
-      rowSpeakers: [...block.querySelectorAll("[data-mobile-message-speaker]")].map((speaker) => speaker.textContent.trim()),
-      chipLineLefts,
-      caret: caret ? caret.getAttribute("data-live-turn-caret") + ":" + getComputedStyle(caret).backgroundColor : null,
+      chipTexts: [...block.querySelectorAll("[data-entity-link], [data-agent-link]")].map((chip) => chip.textContent.trim()),
+      rowSpeakers: speakersOf(block),
       collapsedSpeaker: firstText ? firstText.textContent.trim() : null,
       proseSizes: proseSizes(block, () => true),
     };
   });
-  const seatLiveGroup = children.find((child) => !child.hasAttribute("data-deputy-block") && seatLive(child));
-  const seatCaret = seatLiveGroup ? seatLiveGroup.querySelector("[data-live-turn-caret]") : null;
-  const seatSpeaker = seatLiveGroup ? seatLiveGroup.querySelector("[data-seat-speaker]") : null;
+  const seatAnswer = children.find((child) => child.hasAttribute("data-live-turn") && child.querySelector("[data-tts-body]"));
   return {
     blocks,
     order,
     seatLiveLast: order.at(-1) === "seat-live",
-    seatLive: seatLiveGroup ? { speaker: seatSpeaker ? seatSpeaker.textContent.trim() : null, caret: seatCaret ? seatCaret.getAttribute("data-live-turn-caret") + ":" + getComputedStyle(seatCaret).backgroundColor : null } : null,
+    seatLive: seatAnswer ? { speaker: speakersOf(seatAnswer)[0] ?? null } : null,
     seatRowSpeakers: seatRows.map(speakersOf),
     seatProseSizes: content ? proseSizes(content, (element) => !element.closest("[data-deputy-block]")) : { live: [], settled: [] },
     scrollWidth: document.documentElement.scrollWidth,
@@ -253,20 +225,14 @@ export function deputyEvidenceFailures(reading: DeputyEvidenceReading, label: st
       const english = block.chipTexts.filter((chip) => /^Open /.test(chip));
       if (english.length) failures.push(`${name}: English chips in the Ukrainian interface (${english.join(", ")})`);
     }
-    if (options.phone) {
-      const bare = block.rowSpeakers.filter((speaker) => /^(Claude|Codex|Copilot|OpenClaw)$/.test(speaker));
-      if (bare.length) failures.push(`${name}: a row inside the block is captioned with the bare engine name (${bare.join(", ")})`);
-    }
-    if (block.chipLineLefts.length > 1 && Math.max(...block.chipLineLefts) - Math.min(...block.chipLineLefts) > 2) {
-      failures.push(`${name}: the block's chip lines start at ${block.chipLineLefts.join(", ")}`);
-    }
+    const bare = block.rowSpeakers.filter((speaker) => /^(Claude|Codex|Copilot|OpenClaw)$/.test(speaker));
+    if (bare.length) failures.push(`${name}: an answer inside the block is named as the seat's own (${bare.join(", ")})`);
     if (!block.open) {
       const name = options.lang === "uk" ? "паралельне я" : "parallel self";
       if (!block.collapsedSpeaker || !block.collapsedSpeaker.toLowerCase().includes(name)) {
         failures.push(`${label} ${block.askId}: the collapsed line does not name the parallel self (${block.collapsedSpeaker})`);
       }
     }
-    if (block.caret && !block.caret.startsWith("deputy:")) failures.push(`${name}: the block's caret wears the seat's ink (${block.caret})`);
     if (block.open) {
       if (block.titleWidth === null || block.titleWidth < 120) failures.push(`${name}: the caption's title is ${block.titleWidth}px`);
       if (!block.edge) failures.push(`${name}: an open block has no dashed edge over its rows`);
@@ -287,23 +253,16 @@ export function deputyEvidenceFailures(reading: DeputyEvidenceReading, label: st
       }
     }
   }
-  if (options.phone) {
-    const stacked = reading.seatRowSpeakers.filter((names) => names.length > 1);
-    if (stacked.length) failures.push(`${label}: a seat row carries two speaker names (${stacked.map((names) => names.join(" / ")).join("; ")})`);
-    const names = [...new Set(reading.seatRowSpeakers.flat())];
-    if (names.length > 1) failures.push(`${label}: the seat is named ${names.join(" and ")}`);
-  }
+  const stacked = reading.seatRowSpeakers.filter((names) => names.length > 1);
+  if (stacked.length) failures.push(`${label}: a seat row carries two speaker names (${stacked.map((names) => names.join(" / ")).join("; ")})`);
+  const names = [...new Set(reading.seatRowSpeakers.flat())];
+  if (names.length > 1) failures.push(`${label}: the seat is named ${names.join(" and ")}`);
   const sizes = [reading.seatProseSizes, ...reading.blocks.map((block) => block.proseSizes)];
   const live = [...new Set(sizes.flatMap((set) => set.live))];
   const settled = [...new Set(sizes.flatMap((set) => set.settled))];
   if (live.length && settled.length && [...new Set([...live, ...settled])].length > 1) {
     failures.push(`${label}: live prose is ${live.join("/")}px, settled prose ${settled.join("/")}px`);
   }
-  if (reading.blocks.some((block) => block.caret) && reading.seatLive) {
-    if (!reading.seatLive.speaker) failures.push(`${label}: the seat's live turn streams beside a parallel self without naming its participant`);
-    if (!reading.seatLive.caret?.startsWith("seat:")) failures.push(`${label}: the seat's live caret is ${reading.seatLive.caret}`);
-    const deputyCaret = reading.blocks.find((block) => block.caret)?.caret?.split(":")[1];
-    if (deputyCaret && deputyCaret === reading.seatLive.caret?.split(":")[1]) failures.push(`${label}: both live carets wear the same ink (${deputyCaret})`);
-  }
+  if (reading.seatLive && !reading.seatLive.speaker) failures.push(`${label}: the seat's live answer does not name who writes it`);
   return failures;
 }

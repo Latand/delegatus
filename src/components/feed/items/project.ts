@@ -1,11 +1,14 @@
-import { describeMcpCall, isViewerMcpServer, mcpCallStandsAlone } from "@/lib/mcp/presentation";
+import type { RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
 
 import { splitRound } from "../contextTokens";
 import { timestampMilliseconds } from "../duration";
 import type { FeedEntry, ImageSource, Item, ToolEvent } from "../parse";
 import { humanCommand, label, type CallFacts } from "./call";
 import { claudeCall } from "./claude";
-import type { AgentLink, CallItem, CallState, ConversationItem, MessageItem, NoticeEvent, PicturesItem } from "./types";
+import { agentLinks, NONE } from "./facts";
+import { liveItem } from "./live";
+import { ownPicture } from "./pictures";
+import type { CallItem, CallState, ConversationItem, MessageItem, NoticeEvent, PicturesItem } from "./types";
 
 /* From the reader's rows to conversation items. Pure and linear: an unchanged
    row gives the same item object, so a long feed re-reads only its tail. */
@@ -17,8 +20,6 @@ export type ProjectOptions = {
   resolve?: (item: Item) => Item;
 };
 
-/** Most calls name no agent, carry no link and no picture. */
-const NONE: never[] = [];
 const CAUSE_MAX = 240;
 const CAUSE_LINE = /\b(?:error|failed|failure|fatal|exception|denied|not found|cannot|refused|timed? ?out)\b|^\s*(?:✗|×|FAIL)|^E\s/i;
 const NOT_A_CAUSE = /^(?:exit code \d+|process exited with code \d+)$/i;
@@ -28,31 +29,6 @@ export function failureCause(output: string): string {
   const lines = output.slice(-12_000).replace(/<\/?tool_use_error>/g, "").split("\n").map((line) => line.trim())
     .filter((line) => line && !NOT_A_CAUSE.test(line));
   return label(lines.find((line) => CAUSE_LINE.test(line)) ?? lines.at(-1) ?? "", CAUSE_MAX);
-}
-
-const NO_LINKS = { agents: NONE, links: NONE, alone: false };
-
-export function agentLinks(facts: CallFacts, viewer: CallItem["viewer"], nativeId: string | null): Pick<CallItem, "agents" | "links" | "alone"> {
-  if (viewer) {
-    const links = describeMcpCall(viewer.tool, viewer.args, viewer.result ?? undefined).links;
-    const alone = mcpCallStandsAlone(viewer.tool);
-    return {
-      links, alone,
-      agents: alone ? links.filter((link) => link.kind === "conversation").map((link): AgentLink => ({
-        conversationId: link.id, nativeId: null, name: "", creates: link.creates === true,
-      })) : NONE,
-    };
-  }
-  if (facts.kind !== "agent") return NO_LINKS;
-  return {
-    agents: nativeId || facts.name ? [{ conversationId: null, nativeId, name: facts.name, creates: facts.act === "start" }] : NONE,
-    links: NONE,
-    alone: facts.act === "start" || facts.act === "message",
-  };
-}
-
-export function viewerCall(facts: CallFacts, args: Record<string, unknown>, result: Record<string, unknown> | null): CallItem["viewer"] {
-  return facts.kind === "mcp" && isViewerMcpServer(facts.server) ? { tool: facts.tool, args, result } : null;
 }
 
 const events = new WeakMap<CallItem, ToolEvent>();
@@ -66,7 +42,9 @@ const withEvent = (item: CallItem, event: ToolEvent | undefined): CallItem => {
 /** What a script says it will do, when none of it was recorded. */
 function scriptFacts(event: ToolEvent, facts: CallFacts): CallFacts {
   const steps = (event.orchestration?.calls ?? []).filter((call) => !["text", "image", "store", "notify"].includes(call.tool));
-  return facts.kind === "script" && steps.length ? { kind: "script", does: humanCommand(steps[0]!.summary), more: steps.length - 1 } : facts;
+  const [first] = steps;
+  if (facts.kind !== "script" || !first) return facts;
+  return { kind: "script", does: humanCommand(first.summary), more: steps.length - 1, ...(steps.length === 1 && first.family === "shell" ? { shell: true as const } : {}) };
 }
 
 function callItem(entry: FeedEntry, event: ToolEvent, key: string): CallItem {
@@ -79,10 +57,9 @@ function callItem(entry: FeedEntry, event: ToolEvent, key: string): CallItem {
     context: event.contextTokens ? { tokens: event.contextTokens.n, estimated: event.contextTokens.basis !== "measured" } : null,
     cause: state === "failed" ? failureCause([event.outputPreview, event.stderr].filter(Boolean).join("\n")) : "",
     ...agentLinks(facts, viewer, event.agentId ?? null),
-    pictures: !event.outputBlocks ? NONE : event.outputBlocks.flatMap((block): ImageSource[] => {
-      if (block.type !== "image") return [];
+    pictures: !event.outputBlocks ? NONE : event.outputBlocks.filter((block) => block.type === "image").map((block, at): ImageSource => {
       const { type: _type, ...source } = block;
-      return [source as ImageSource];
+      return ownPicture(source as ImageSource, event, at);
     }),
     viewer, line: event.srcCall,
   }, event);
@@ -110,10 +87,10 @@ function read(entry: FeedEntry, item: Item, key: string): ConversationItem | nul
     });
     case "image": {
       const { kind: _kind, own, ...source } = item;
-      const pictures = [source as ImageSource];
+      const pictures = [ownPicture(source as ImageSource, item)];
       return own ? message({ pictures }) : { ...base, kind: "pictures", pictures };
     }
-    case "inbox-image": return message({ files: [{ name: item.name, path: item.path }] });
+    case "inbox-image": return message({ files: [ownPicture({ name: item.name, path: item.path }, item)] });
     /* An engine that gave no readable text gives no thought. */
     case "think": return item.text.trim() ? { ...base, kind: "thought", text: item.text } : null;
     case "tool": return callItem(entry, item, key);
@@ -136,6 +113,11 @@ function read(entry: FeedEntry, item: Item, key: string): ConversationItem | nul
   }
 }
 
+const records = new WeakMap<ConversationItem, Item>();
+/** The feed's own record of an item, which owns the pictures in its text. */
+export const recordOf = (item: ConversationItem): Item | null =>
+  records.get(item) ?? ("entry" in item ? item.entry?.item : null) ?? null;
+
 type Known = { item: Item; key: string; turnMs: number | undefined; result: ConversationItem | null };
 const known = new WeakMap<Item, Known>();
 
@@ -145,6 +127,7 @@ function readOnce(entry: FeedEntry, resolve: ProjectOptions["resolve"], key: str
   if (before && before.key === key && before.turnMs === entry.responseDurationMs
     && (before.item === item || (item !== entry.item && same(before.item, item)))) return before.result;
   const result = read(entry, item, key);
+  if (result) records.set(result, entry.item);
   known.set(entry.item, { item, key, turnMs: entry.responseDurationMs, result });
   return result;
 }
@@ -174,15 +157,18 @@ type MessagePart = MessageItem | PicturesItem;
 const merged = new WeakMap<MessageItem, { parts: MessagePart[]; item: MessageItem }>();
 function mergeMessage(parts: MessagePart[]): MessageItem {
   const words = parts.filter((part) => part.kind === "message");
-  const head = words.find((part) => part.text) ?? words[0]!;
+  /* The row that was on the page first keeps its place on it. */
+  const head = words.find((part) => part.sent) ?? words.find((part) => part.text) ?? words[0]!;
   const before = merged.get(head);
   if (before && before.parts.length === parts.length && before.parts.every((part, index) => part === parts[index])) return before.item;
   const item = {
-    ...head, key: parts[0]!.key, anchorKey: parts[0]!.anchorKey,
+    ...head, key: head.sent ? head.key : parts[0]!.key, anchorKey: head.sent ? head.anchorKey : parts[0]!.anchorKey,
+    text: head.text || words.find((part) => part.text)?.text || "",
     at: head.at ?? parts.find((part) => part.at !== null)?.at ?? null,
     pictures: parts.flatMap((part) => part.pictures), files: words.flatMap((part) => part.files),
   };
-  merged.set(head, { parts, item });
+  /* A copy: the caller goes on adding to its own list. */
+  merged.set(head, { parts: [...parts], item });
   return item;
 }
 
@@ -265,28 +251,71 @@ export function placeByStart(items: readonly ConversationItem[]): ConversationIt
   return out;
 }
 
-export function projectItems(entries: readonly FeedEntry[], options: ProjectOptions): ConversationItem[] {
+/** One row to read: a transcript entry, a row of the running turn, or a row the
+    surface already holds as an item. `key` pins the identity of a row that was
+    on the page under it before its record arrived. */
+export type Source = {
+  entry?: FeedEntry;
+  live?: RuntimeLiveTurnItem;
+  item?: ConversationItem;
+  key?: string;
+  /** The transcript line behind `item`, when it has one. */
+  src?: number;
+};
+
+const pinned = new WeakMap<RuntimeLiveTurnItem, ConversationItem>();
+/** A live row under the key it is drawn with. */
+function liveRow(live: RuntimeLiveTurnItem, index: number, key: string | undefined): ConversationItem | null {
+  const item = liveItem(live, index);
+  if (!item || !key || key === item.key) return item;
+  const before = pinned.get(live);
+  if (before?.key === key) return before;
+  const next = { ...item, key, anchorKey: key };
+  pinned.set(live, next);
+  return next;
+}
+
+export type Projected<Row extends Source = Source> = {
+  items: ConversationItem[];
+  /** The row each item came from; the first one, when several became one. */
+  sources: ReadonlyMap<string, Row>;
+};
+
+export function projectRows<Row extends Source>(rows: readonly Row[], options: ProjectOptions): Projected<Row> {
   const out: ConversationItem[] = [];
+  const sources = new Map<string, Row>();
   const keys = new Map<string, number>();
+  const live = new Set(rows.flatMap((row, index) => row.live ? [liveItem(row.live, index)?.key] : []));
+  /* A live row and the record that replaces it have one key: the record wins. */
+  const recorded = new Set(live.size ? rows.flatMap((row) => row.entry ? [identity(row.entry, row.entry.item)] : []) : []);
   let messageLine: number | undefined;
   let messageParts: MessagePart[] = [];
-  for (const entry of entries) {
-    const own = identity(entry, entry.item);
-    const seen = keys.get(own) ?? 0;
-    keys.set(own, seen + 1);
-    const item = readOnce(entry, options.resolve, seen ? `${own}:${seen}` : own);
+  for (const [index, row] of rows.entries()) {
+    const { entry } = row;
+    let item: ConversationItem | null;
+    if (entry) {
+      const own = identity(entry, entry.item);
+      const seen = keys.get(own) ?? 0;
+      keys.set(own, seen + 1);
+      item = readOnce(entry, options.resolve, row.key ?? (seen ? `${own}:${seen}` : own));
+    } else if (row.live) {
+      item = liveRow(row.live, index, row.key);
+      if (item && !row.key && recorded.has(item.key)) item = null;
+    } else item = row.item ?? null;
     if (!item) continue;
+    const line = entry ? entry.src : row.src;
     const last = out.at(-1);
-    const joins = last?.kind === "message" && messageLine !== undefined && messageLine === entry.src;
+    const joins = last?.kind === "message" && messageLine !== undefined && messageLine === line;
     if (item.kind === "message") {
       if (joins && item.from === last.from && (!item.text || messageParts.every((part) => part.kind === "pictures" || !part.text))) {
         messageParts.push(item);
         out[out.length - 1] = mergeMessage(messageParts);
+        if (item.sent) sources.set(item.key, row);
         continue;
       }
-      messageLine = entry.src;
+      messageLine = line;
       messageParts = [item];
-    } else if (item.kind === "pictures" && joins && entry.deliveryId) {
+    } else if (item.kind === "pictures" && joins && entry?.deliveryId) {
       /* A delivered message from another agent carries its pictures too. */
       messageParts.push(item);
       out[out.length - 1] = mergeMessage(messageParts);
@@ -298,7 +327,14 @@ export function projectItems(entries: readonly FeedEntry[], options: ProjectOpti
       out[out.length - 1] = { ...last, count: last.count + item.count };
       continue;
     }
+    sources.set(item.key, row);
     out.push(item);
   }
-  return settle(placeByStart(unwrapScripts(out)), options.running);
+  /* A running Codex script gives way to its operations as they arrive too. */
+  const operations = [...live].some((key) => key?.startsWith("c:exec-"));
+  const kept = operations ? out.filter((item) => !(isScript(item) && item.state === "running")) : out;
+  return { items: settle(placeByStart(unwrapScripts(kept)), options.running), sources };
 }
+
+export const projectItems = (entries: readonly FeedEntry[], options: ProjectOptions): ConversationItem[] =>
+  projectRows(entries.map((entry) => ({ entry })), options).items;

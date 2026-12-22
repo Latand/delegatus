@@ -5,8 +5,10 @@ the full-screen viewer, on the desktop and the phone. The operator chose
 variant 3 of three prototypes in December 2026. The prototypes stay on their own
 branch; only this record is here.
 
-Status: the common ground (`src/components/feed/items/`) is built. Nothing in
-the product draws it yet.
+Status: the common ground (`src/components/feed/items/`) and the feed
+(`src/components/feed/timeline/`) are built. Every conversation is drawn by
+them: the agent window, the orchestrator panel, Legatus and the phone. The
+message field and the full-screen viewer are still to come.
 
 ## What was chosen
 
@@ -59,6 +61,45 @@ later. Codex records an operation when it ends: 0.8% of 81,000 sampled calls
 arrived after text that began later. Such a call goes back to where it began.
 It joins the folded block there, and neither opens nor splits it. A block is
 named after the item before it, so a late first call keeps the block the same.
+
+## The feed
+
+`Timeline.tsx` draws a list of rows from the items; `LogFeed.tsx` keeps the
+scroll, the outbox, the sender of each message and the reader's place.
+
+- **Edges.** The column is at most 960 px and text lines at most 760 px; tables,
+  code and pictures take the whole column. Rows are 28 px on the desktop and
+  44 px on the phone, where text starts 32 px from the edge.
+- **The head of an answer** stays in view while its answer is read. It names
+  the engine, or "Orchestrator · parallel self" in a parallel self's block.
+- **A block keeps its element** while calls join it, when it folds, when an
+  older page or a late call lands in front of it, and when Codex replaces a
+  script by the calls it made. A live row keeps its element when its record
+  arrives.
+- **Folding while following** leaves the text where it is: the freed height
+  stays as a blank under the last row and the next rows fill it. A block whose
+  rows the reader is in stays open until the reader leaves it.
+- **One call is one line**, open or folded. A block of several folds into
+  "3 steps, 1 error", and its failed calls stay under it with their cause. On
+  a narrow row the title gives way before the cause does.
+- **A message sent into a running turn** waits under the live calls and does
+  not fold them, because the agent has not taken it yet.
+- **The live point** ends the line: what the agent does and for how long this
+  step runs. A press says how long the turn runs and names the step.
+- **"n new"** counts what arrived below the reader, without the reader's own
+  messages.
+
+The browser cases are in `conversationWindow.browser.test.tsx`, "the timeline
+feed": one invented conversation written as Claude and as Codex records and
+compared row by row, what a press opens, and a turn each engine really ran
+(order, times and lengths only) played back with every painted frame checked.
+
+| Removed | Its place |
+| --- | --- |
+| `FeedItem`, `ToolCard`, `CmdGroupCard`, `RecordCard`, `SysMsgCard`, `ImageCard`, `WakeupCard`, `OrchestrationCard`, `McpCallCard` | `timeline/TimelineRow.tsx`, `Calls.tsx`, `Messages.tsx`, `Pictures.tsx` |
+| `LiveTurnRows`, `toolBlocks` | the same rows, from `items/live.ts` and `items/blocks.ts` |
+| `TurnStatusBar`, the live-tail pill | `timeline/LivePoint.tsx` |
+| `toolDisclosure` | `timeline/opened.ts` |
 
 ## Records and items
 

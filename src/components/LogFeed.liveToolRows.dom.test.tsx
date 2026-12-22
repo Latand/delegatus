@@ -250,26 +250,24 @@ function render(deputies?: SeatDeputyView[], sourceFile = file): { host: HTMLEle
 }
 
 function liveRows(host: HTMLElement): string[] {
-  return [...host.querySelectorAll<HTMLElement>("[data-live-turn]")].map((row) =>
-    row.dataset.liveTool ? `tool:${row.dataset.liveTurnItemId}:${row.dataset.liveToolStatus}` : `prose:${row.dataset.liveTurnItemId ?? "streaming"}`);
+  return [...host.querySelectorAll<HTMLElement>("[data-live-turn], [data-live-call]")].map((row) =>
+    row.dataset.call ? `tool:${row.dataset.call}:${row.dataset.callState}` : `prose:${row.dataset.liveTurnItemId || "streaming"}`);
 }
 
 test("the first live turn shows tool calls interleaved with prose before the transcript has read anything", () => {
   const { host } = render();
   /* No transcript rows at all: this is the launch window, tail unread. */
-  expect(host.querySelectorAll("[data-feed-kind]").length).toBe(0);
-  /* Every tool call of the turn is on screen, in response order, with its outcome. */
-  expect(liveRows(host)).toEqual([
-    "prose:uuid-text-1",
-    "tool:toolu_read:ok",
-    "tool:toolu_bash:err",
-    "prose:streaming",
-  ]);
-  const bash = host.querySelector<HTMLElement>('[data-live-turn-item-id="toolu_bash"]')!;
+  /* The answer went on after both calls: they are one folded line, and the
+     failed one stays in view with it. */
+  const block = host.querySelector<HTMLElement>('[data-feed-kind="block"]')!;
+  expect(liveRows(host)).toEqual(["prose:uuid-text-1", "tool:toolu_bash:failed", "prose:streaming"]);
+  const bash = block.querySelector<HTMLElement>('[data-call="toolu_bash"]')!;
   expect(bash.textContent).toContain("gh issue view 1100");
-  expect(bash.textContent).toContain("error");
-  const read = host.querySelector<HTMLElement>('[data-live-turn-item-id="toolu_read"]')!;
-  expect(read.textContent).toContain("AGENTS.md");
+  expect(bash.textContent).toContain("failed");
+  /* A press on the line brings back every call, in response order. */
+  flushSync(() => block.querySelector<HTMLElement>('[aria-expanded="false"]')!.click());
+  expect(liveRows(host)).toEqual(["prose:uuid-text-1", "tool:toolu_read:done", "tool:toolu_bash:failed", "prose:streaming"]);
+  expect(block.querySelector('[data-call="toolu_read"]')!.textContent).toContain("AGENTS.md");
 });
 
 test("once the transcript echoes the calls, the live tool rows yield without duplicates and the order stays stable", () => {
@@ -277,13 +275,12 @@ test("once the transcript echoes the calls, the live tool rows yield without dup
   const { host } = render();
   /* The canonical rows now carry the calls (a folded run of two tool cards). */
   const canonicalToolIds = [...host.querySelectorAll<HTMLElement>("[data-feed-kind]")]
-    .filter((row) => row.dataset.feedKind === "tool" || row.dataset.feedKind === "cmd-group");
+    .filter((row) => row.dataset.feedKind === "block");
   expect(canonicalToolIds.length).toBeGreaterThan(0);
   /* Nothing is shown twice: the prose and both tool rows were claimed, only the
      still-streaming prose remains in the live tail, below the transcript. */
   expect(liveRows(host)).toEqual(["prose:streaming"]);
-  expect(host.querySelectorAll('[data-live-turn-item-id="toolu_read"]').length).toBe(0);
-  expect(host.querySelectorAll('[data-live-turn-item-id="toolu_bash"]').length).toBe(0);
+  expect(host.querySelectorAll("[data-live-call]").length).toBe(0);
   const all = [...host.querySelectorAll<HTMLElement>("[data-feed-kind], [data-live-turn]")];
   expect(all.at(-1)?.hasAttribute("data-live-turn")).toBeTrue();
 });
@@ -295,8 +292,8 @@ test("a live tool row newer than every transcript record still yields to the row
   tailState.lines = TRANSCRIPT_ECHO.slice(0, -1);
   const { host } = render();
   expect(liveRows(host)).toEqual(["prose:streaming"]);
-  const rows = [...host.querySelectorAll<HTMLElement>("[data-feed-kind]")];
-  expect(rows.some((row) => row.textContent?.includes("gh issue view 1100"))).toBeTrue();
+  flushSync(() => host.querySelector<HTMLElement>('[data-feed-kind="block"] [aria-expanded="false"]')!.click());
+  expect(host.querySelector('[data-call="toolu_bash"]')!.textContent).toContain("gh issue view 1100");
 });
 
 /* Two calls issued in one message run in parallel: the Read settles first, the
@@ -320,9 +317,11 @@ function parallelTurn(): RuntimeLiveTurn {
 test("issue 1100 review: the status bar names the newest RUNNING tool, not a later parallel call that already settled", () => {
   sessionState.session = { ...session, activeTurnId: "turn-parallel", liveTurn: parallelTurn() };
   const { host } = render();
-  expect(liveRows(host)).toEqual(["tool:toolu_sleep:run", "tool:toolu_read_2:ok"]);
+  expect(liveRows(host)).toEqual(["tool:toolu_sleep:running", "tool:toolu_read_2:done"]);
   const bar = host.querySelector<HTMLElement>('[data-turn-status="running"]');
-  expect(bar?.textContent).toContain("running sleep");
+  expect(bar?.textContent).toContain("Running a command");
+  flushSync(() => bar!.querySelector<HTMLElement>("button")!.click());
+  expect(bar?.textContent).toContain("sleep 30");
 });
 
 
@@ -343,7 +342,7 @@ test("issue 1565: streamed old tools leave the tail when a later turn owns the t
   }
   sessionState.session = store.sessions[CONVERSATION_ID];
   const first = render();
-  expect(first.host.querySelectorAll("[data-live-tool]").length).toBe(2);
+  expect(first.host.querySelectorAll("[data-live-call]").length).toBe(2);
   flushSync(() => first.root.unmount()); roots.delete(first.root); first.host.remove();
   ingest("item", { conversationId: CONVERSATION_ID, turnId: "later-turn", phase: "started",
     item: { type: "commandExecution", id: "current-command", command: "echo current", status: "inProgress" } }, AT(20));
@@ -352,7 +351,7 @@ test("issue 1565: streamed old tools leave the tail when a later turn owns the t
     message: { role: "assistant", content: [{ type: "text", text: "Later turn response" }] } })];
   const { host } = render();
   expect(host.textContent).toContain("Later turn response");
-  expect([...host.querySelectorAll("[data-live-turn-item-id]")].map(row => row.getAttribute("data-live-turn-item-id"))).toEqual(["current-command"]);
+  expect([...host.querySelectorAll("[data-live-call]")].map(row => row.getAttribute("data-call"))).toEqual(["current-command"]);
 });
 
 
@@ -409,7 +408,7 @@ test("one host message keeps prose before its same-timestamp tool", () => {
     ] },
   }, "completed", AT(1));
   sessionState.session = { ...session, liveTurn };
-  expect(liveRows(render().host)).toEqual(["prose:one-message-prose", "tool:one-message-tool:run"]);
+  expect(liveRows(render().host)).toEqual(["prose:one-message-prose", "tool:one-message-tool:running"]);
 });
 
 test("an idle snapshot retains observed text until its own echo arrives", () => {
@@ -418,12 +417,10 @@ test("an idle snapshot retains observed text until its own echo arrives", () => 
   }] } };
   const { host, paint } = render();
   const original = host.querySelector("[data-live-turn]");
-  expect(host.querySelector("[data-live-turn-caret]")).not.toBeNull();
   sessionState.session = { ...sessionState.session, turn: "idle", liveTurn: null };
   tailState.lines = [JSON.stringify({ type: "user", timestamp: AT(5), message: { content: "Later request" } })];
   paint();
   expect(host.querySelector("[data-live-turn]")).toBe(original);
-  expect(host.querySelector("[data-live-turn-caret]")).toBeNull();
   tailState.lines = [...tailState.lines, JSON.stringify({ type: "assistant", uuid: "settled-draft", timestamp: AT(3), message: { content: [{ type: "text", text: "Partial draft completed" }] } })];
   paint();
   expect(host.querySelector('[data-feed-source-id="settled-draft"]')).toBe(original);
@@ -440,7 +437,7 @@ test("canonical text-tool-text fragments retain their source order at handoff", 
   const { host, paint } = render();
   tailState.lines = [JSON.stringify(record)];
   paint();
-  expect([...host.querySelectorAll<HTMLElement>("[data-feed-kind]")].map(row => row.dataset.feedKind === "tool" ? "tool" : row.textContent?.includes("Before call") ? "before" : "after"))
+  expect([...host.querySelectorAll<HTMLElement>("[data-feed-kind]")].map(row => row.dataset.feedKind === "block" ? "tool" : row.textContent?.includes("Before call") ? "before" : "after"))
     .toEqual(["before", "tool", "after"]);
 });
 
@@ -450,7 +447,6 @@ test("all unclaimed replies remain readable in the shared scroller", () => {
   })) } };
   const { host } = render();
   expect(host.querySelectorAll("[data-live-turn]")).toHaveLength(40);
-  expect(host.querySelector("[data-live-turn-earlier]")).toBeNull();
 });
 
 test("streaming markdown holds unfinished fences and tables until completion", () => {
@@ -486,7 +482,7 @@ test("an event-first Codex echo shows one reply through reconnect and its identi
     const original = host.querySelector("[data-live-turn]")!;
     const event = JSON.stringify({ type: "event_msg", timestamp: AT(1),
       payload: { type: "agent_message", message: "Event-first reply" } });
-    const copies = () => [...host.querySelectorAll('[data-live-turn], [data-feed-kind="prose"]')]
+    const copies = () => [...host.querySelectorAll('[data-feed-kind="answer"]')]
       .filter(node => node.textContent?.includes("Event-first reply"));
     tailState.lines = [event];
     paint();
@@ -570,11 +566,11 @@ test.each([false, true])("pending replies retain the seat continuation after a d
   expect(row.querySelectorAll('[data-seat-speaker="resumes"]')).toHaveLength(1);
 });
 
-test("a pending seat reply keeps the live speaker lead while a deputy is active", () => {
+test("a pending seat reply is named by its own head while a deputy is active", () => {
   tailState.lines = [0, 2].map(second => JSON.stringify({ type: "user", timestamp: AT(second), message: { content: `Request ${second}` } }));
   sessionState.session = { ...session, liveTurn: appendRuntimeLiveTurnDelta(null, "active-deputy", "Seat reply", AT(3)) };
   const { host } = render([{ askId: "deputy", startedAt: AT(1), state: "active" } as SeatDeputyView]);
-  expect(host.querySelector('[data-live-turn] [data-seat-speaker="live"]')).not.toBeNull();
+  expect(host.querySelectorAll("[data-live-turn] [data-answer-head]")).toHaveLength(1);
 });
 
 test("runtime text omission does not duplicate an answer already retained by this pane", () => {
@@ -602,7 +598,7 @@ test("a missed completion adopts a citation-bearing streamed answer", () => {
     sessionState.session = { ...session, turn: "unknown", liveTurn: null };
     tailState.lines = [JSON.stringify({type:"response_item",timestamp:AT(1),payload:{type:"message",id:"citation-answer",role:"assistant",content:[{type:"output_text",text:answer}]}})];
     paint();
-    const copies = [...host.querySelectorAll('[data-live-turn], [data-feed-kind="prose"]')].filter(node => node.textContent?.includes("Citation answer"));
+    const copies = [...host.querySelectorAll('[data-feed-kind="answer"]')].filter(node => node.textContent?.includes("Citation answer"));
     expect(copies).toHaveLength(1);
     expect(host.querySelector('[data-feed-source-id="citation-answer"]')).toBe(original);
   } finally { file.engine="claude"; file.fmt="claude"; }
@@ -617,15 +613,15 @@ test("event-first citation-bearing completion shows one reply", () => {
     const original = host.querySelector("[data-live-turn]");
     tailState.lines = [JSON.stringify({type:"event_msg",timestamp:AT(1),payload:{type:"agent_message",message:answer}})];
     paint();
-    const copies = [...host.querySelectorAll('[data-live-turn], [data-feed-kind="prose"]')].filter(node => node.textContent?.includes("Event citation answer"));
+    const copies = [...host.querySelectorAll('[data-feed-kind="answer"]')].filter(node => node.textContent?.includes("Event citation answer"));
     expect(copies).toHaveLength(1);
-    expect(host.querySelector('[data-feed-kind="mem-citation"]')).toBeNull();
+    expect(host.querySelector('[data-feed-kind="card"]')).toBeNull();
     tailState.lines = [...tailState.lines, JSON.stringify({ type: "response_item", timestamp: AT(1), payload: { type: "message",
       id: "event-citation-answer", role: "assistant", content: [{ type: "output_text", text: answer }] } })];
     paint();
-    expect(host.querySelector('[data-feed-kind="prose"]')).toBe(original);
-    expect(host.querySelectorAll('[data-feed-kind="prose"]')).toHaveLength(1);
-    expect(host.querySelectorAll('[data-feed-kind="mem-citation"]')).toHaveLength(1);
+    expect(host.querySelector('[data-feed-kind="answer"]')).toBe(original);
+    expect(host.querySelectorAll('[data-feed-kind="answer"]')).toHaveLength(1);
+    expect(host.querySelectorAll('[data-feed-kind="card"]')).toHaveLength(1);
   } finally { file.engine="claude"; file.fmt="claude"; }
 });
 
@@ -681,8 +677,8 @@ test("an observed reply survives later tool calls and reconnect until its own ec
     expect(original.isConnected).toBe(true);
     expect(original.textContent).toContain("Already read reply");
   }
-  expect(host.querySelectorAll("[data-live-tool]")).toHaveLength(8);
-  expect(host.querySelector("[data-live-turn-earlier]")?.getAttribute("data-live-turn-earlier")).toBe("1");
+  /* The block the agent is at shows every call. */
+  expect(host.querySelectorAll("[data-live-call]")).toHaveLength(9);
   sessionState.session = { ...session, liveTurn: null };
   paint();
   expect(original.isConnected).toBe(true);
@@ -719,7 +715,7 @@ test("an event-first review hydrates from redacted capped display text", () => {
       payload: { type: "message", id: "display-review-answer", role: "assistant", content: [{ type: "output_text", text }] } })];
     paint();
     expect(host.querySelector('[data-feed-source-id="display-review-answer"]')).toBe(original);
-    expect(host.querySelectorAll('[data-feed-kind="review"]')).toHaveLength(1);
+    expect(host.querySelectorAll('[data-feed-kind="card"]')).toHaveLength(1);
     expect(host.textContent).not.toContain(privateValue);
   } finally { file.engine = "claude"; file.fmt = "claude"; }
 });
@@ -730,7 +726,7 @@ const oldReplies = (): RuntimeLiveTurn => [1, 2, 3].reduce<RuntimeLiveTurn | nul
   type: "assistant", uuid: `old-reply-${second}`, message: { role: "assistant", content: [{ type: "text", text: `Old reply ${second}` }] },
 }, "completed", AT(second)), null)!;
 const feedRows = (host: HTMLElement) => [...host.querySelectorAll<HTMLElement>("[data-feed-kind], [data-live-turn]")]
-  .map(row => row.dataset.feedKind ?? `live:${row.dataset.liveTurnItemId ?? ""}`);
+  .map(row => row.dataset.liveTurnItemId === undefined ? row.dataset.feedKind : `live:${row.dataset.liveTurnItemId}`);
 
 test("a fresh mount leaves replies the loaded window has moved past to their transcript records", () => {
   sessionState.session = { ...session, turn: "idle", liveTurn: oldReplies() };
@@ -739,13 +735,13 @@ test("a fresh mount leaves replies the loaded window has moved past to their tra
     JSON.stringify({ type: "assistant", uuid: "latest-answer", timestamp: AT(31), message: { content: [{ type: "text", text: "Latest answer" }] } }),
   ];
   const { host, paint } = render();
-  expect(feedRows(host)).toEqual(["user", "prose"]);
+  expect(feedRows(host)).toEqual(["user", "answer"]);
   expect(host.textContent).not.toContain("Old reply");
   // Later projections of the same snapshot keep them out as well.
   sessionState.session = { ...sessionState.session, revision: 10 };
   tailState.lines = [...tailState.lines, JSON.stringify({ type: "user", timestamp: AT(40), message: { content: "One more" } })];
   paint();
-  expect(feedRows(host)).toEqual(["user", "prose", "user"]);
+  expect(feedRows(host)).toEqual(["user", "answer", "user"]);
 });
 
 test("a fresh mount does not wedge an unrecorded old reply between loaded transcript rows", () => {
@@ -756,7 +752,7 @@ test("a fresh mount does not wedge an unrecorded old reply between loaded transc
     .map(([second, type, text]) => JSON.stringify({ type, uuid: `record-${second}`, timestamp: AT(second as number),
       message: { content: type === "user" ? text : [{ type: "text", text }] } }));
   const { host } = render();
-  expect(feedRows(host)).toEqual(["user", "prose", "user", "prose"]);
+  expect(feedRows(host)).toEqual(["user", "answer", "user", "answer"]);
   expect(host.textContent).not.toContain("Unrecorded reply");
 });
 
@@ -817,25 +813,8 @@ test("the seat is named once above an uninterrupted run of its live rows", () =>
   }, "completed", AT(second));
   sessionState.session = { ...session, liveTurn };
   const { host } = render([{ askId: "deputy", startedAt: AT(1), state: "active" } as SeatDeputyView]);
-  expect(liveRows(host)).toEqual(["prose:seat-run-reply", "tool:seat-run-tool-3:run", "tool:seat-run-tool-4:run", "tool:seat-run-tool-5:run"]);
+  expect(liveRows(host)).toEqual(["prose:seat-run-reply", "tool:seat-run-tool-3:running", "tool:seat-run-tool-4:running", "tool:seat-run-tool-5:running"]);
   expect([...host.querySelectorAll<HTMLElement>("[data-seat-speaker]")].map(line => line.dataset.seatSpeaker)).toEqual(["resumes"]);
-});
-
-test("a run of live tool rows alone carries one seat line, above its first row", () => {
-  tailState.lines = [JSON.stringify({ type: "user", timestamp: AT(2), message: { content: "Review the queue" } })];
-  let liveTurn: RuntimeLiveTurn | null = null;
-  for (let index = 0; index < 12; index += 1) liveTurn = projectRuntimeLiveTurnItem(liveTurn, "tool-run", {
-    type: "assistant", uuid: `tool-run-${index}`,
-    message: { role: "assistant", content: [{ type: "tool_use", id: `tool-run-call-${index}`, name: "Read", input: { file_path: `/repo/file-${index}.ts` } }] },
-  }, "completed", AT(3 + index));
-  sessionState.session = { ...session, liveTurn };
-  const { host } = render([{ askId: "deputy", startedAt: AT(1), state: "active" } as SeatDeputyView]);
-  expect(host.querySelectorAll("[data-live-turn]")).toHaveLength(8);
-  expect(host.querySelector("[data-live-turn-earlier]")?.getAttribute("data-live-turn-earlier")).toBe("4");
-  const lines = [...host.querySelectorAll<HTMLElement>("[data-seat-speaker]")];
-  expect(lines.map(line => line.dataset.seatSpeaker)).toEqual(["live"]);
-  const first = host.querySelector("[data-live-turn-earlier]")!;
-  expect(lines[0]!.compareDocumentPosition(first) & dom.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
 test("a reply painted in flight keeps its node when it completes before the window's first line", () => {
@@ -876,7 +855,7 @@ test.each([["stays loaded", false], ["leaves the loaded window", true]] as const
       expect(liveRows(host)).toEqual(["prose:long-reply"]);
       tailState.lines = [...tailState.lines, codexLine(1, { type: "message", id: "long-reply", role: "assistant", content: [{ type: "output_text", text: reply }] })];
       paint();
-      const copies = () => [...host.querySelectorAll<HTMLElement>('[data-live-turn], [data-feed-kind="prose"]')].filter(node => node.textContent?.includes(reply));
+      const copies = () => [...host.querySelectorAll<HTMLElement>('[data-feed-kind="answer"]')].filter(node => node.textContent?.includes(reply));
       expect(copies()).toHaveLength(1);
       for (let step = 1; step <= 600; step += 1) {
         const second = 1 + step;

@@ -18,7 +18,7 @@ import { useEffectiveFlows } from "@/components/flows/flowModel";
 import { WorkLinksProvider } from "@/components/workLinks/workLinksContext";
 import { useFiles } from "@/hooks/useFiles";
 import { ServerReachProvider, useDerivedServerReach } from "@/hooks/serverReach";
-import { publishConversationAvailability } from "@/lib/mcp/availability";
+import { nativeConversationId, publishConversationAvailability } from "@/lib/mcp/availability";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useViewPresence } from "@/hooks/useViewPresence";
 import { OVERVIEW_CONTEXT, OVERVIEW_SLICE, viewBus } from "@/hooks/viewPresenceBus";
@@ -454,7 +454,13 @@ function ViewerApp() {
     if (loaded) rememberProjectNames(polledProjectDisplayNames);
   }, [loaded, polledProjectDisplayNames]);
   useEffect(() => {
-    publishConversationAvailability(new Set(allFiles.flatMap((file) => file.conversationId ? [file.conversationId] : [])));
+    publishConversationAvailability(
+      new Set(allFiles.flatMap((file) => file.conversationId ? [file.conversationId] : [])),
+      new Map(allFiles.flatMap((file) => {
+        const native = file.conversationId ? nativeConversationId(file.path) : null;
+        return native ? [[native, file.conversationId!]] : [];
+      })),
+    );
   }, [allFiles]);
   /* This tab's optimistic flow closes apply before anything renders: the X
      on a flow strip clears the reviewer side of the scheme instantly. */

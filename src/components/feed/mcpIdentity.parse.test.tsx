@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import type { FileEntry } from "@/lib/types";
 
-import { FeedItem } from "./FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { buildFeed, createFeedSession, type Item } from "./parse";
 
 /* Issue #650: a Claude assistant record carries the MCP tool that produced the
@@ -114,21 +114,16 @@ test("the incremental session classifies the same way as a one-shot parse", () =
   expect(calls.get("call-viewer")!.mcp).toMatchObject({ serverName: "viewer", toolName: "pipeline_action" });
 });
 
-test("the feed renders the Bash call as a shell card and the viewer call as an MCP card", () => {
-  const calls = toolItems(buildFeed(claudeFile, conversation, false, "").items);
+test("the feed titles the Bash call by what it runs and the viewer call by what it does", () => {
+  const session = createFeedSession({ engine: "claude", fmt: "claude", cwd: null, showSvc: false, lineFilter: "", items: true });
+  const calls = toolItems(session.feed(conversation, 0, false).items.map((entry) => entry.item));
+  const title = (id: string) => renderToStaticMarkup(<TimelineItem item={calls.get(id)!} />).match(/data-call-title="">([^<]*)</)![1]!;
 
-  const bashHtml = renderToStaticMarkup(<FeedItem item={calls.get("call-bash")!} />);
-  expect(bashHtml).not.toContain("mcp-call-card");
-  expect(bashHtml).not.toContain("Updating pipeline");
-  expect(bashHtml).toContain("bun test src/components/feed/parse.test.ts");
-
-  const browseHtml = renderToStaticMarkup(<FeedItem item={calls.get("call-browse")!} />);
-  expect(browseHtml).not.toContain("mcp-call-card");
-  expect(browseHtml).not.toContain("Updating pipeline");
-
-  const viewerHtml = renderToStaticMarkup(<FeedItem item={calls.get("call-viewer")!} />);
-  expect(viewerHtml).toContain("mcp-call-card");
-  expect(viewerHtml).toContain("Updating pipeline");
+  expect(title("call-bash")).toContain("Run the feed parser tests");
+  expect(title("call-browse")).not.toContain("pipeline");
+  expect(title("call-viewer").toLowerCase()).toContain("pipeline");
+  /* Neither is titled by the name the engine calls the tool. */
+  for (const id of ["call-browse", "call-viewer"]) expect(title(id)).not.toContain("mcp__");
 });
 
 /* Codex conversations write the same Viewer calls in their own shapes
@@ -353,7 +348,7 @@ test("a script that stopped part way names its unfinished calls and drops its wr
   expect(calls[1].outputPreview).toBe("Error: flow_review: request timed out");
   expect(calls[2].outputPreview).toBe("The script stopped before this call");
   expect(groups[0].errCount).toBe(2);
-  const html = renderToStaticMarkup(<FeedItem item={groups[0]} />);
+  const html = renderToStaticMarkup(<TimelineItem item={groups[0]} />);
   expect(html).not.toContain("viewer · list_pipelines");
 });
 

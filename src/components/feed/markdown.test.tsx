@@ -133,6 +133,18 @@ describe("feed markdown lists", () => {
     expect(out).toContain("---");
   });
 
+  test("a block keeps its own distance: blank lines after it add no empty line", () => {
+    const table = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+    for (const block of [table, "```\ncode\n```", "![shot](/w/a.png)"]) {
+      const text = `Before.\n\n${block}\n\n\nAfter.\n\nLast.`;
+      const drawn = renderToStaticMarkup(mdBlocks(text));
+      expect(drawn).toMatch(/>After\.\n\nLast\.$/);
+      const stream = createMdStream();
+      for (let end = 1; end <= text.length; end += 1) advanceMdStream(stream, text.slice(0, end), true);
+      expect(renderToStaticMarkup(advanceMdStream(stream, text, false))).toBe(drawn);
+    }
+  });
+
   test("the streaming machine settles on the same markup as the one-shot pass", () => {
     const text = "Plan:\n- one\n- two\n\ndone";
     const state = createMdStream();

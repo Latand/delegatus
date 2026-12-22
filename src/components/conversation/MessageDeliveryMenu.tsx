@@ -142,10 +142,10 @@ export function MessageDeliveryMenu({ scope, messageKey, text, icon: Icon, iconC
   ) : entry.label;
 
   return (
-    <div data-operator-delivery={state} className="absolute bottom-0 right-0 text-primary">
+    <div data-operator-delivery={state} className="inline-flex text-primary">
       <button ref={indicator} type="button" popoverTarget={phone ? undefined : menuId} title={hint} aria-label={hint}
         aria-haspopup={phone ? "dialog" : "menu"} aria-expanded={open} {...indicatorAttrs}
-        className="flex size-11 items-center justify-center rounded-xl text-secondary hover:text-accent focus-visible:ring-2 focus-visible:ring-accent sm:size-9"
+        className="tl-icon"
         onClick={() => {
           if (phone) setOpen(true);
           else if (!menu.current?.matches(":popover-open")) { mode.current = null; place(); }

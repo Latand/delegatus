@@ -1,7 +1,7 @@
 "use client";
 
 import { Minus, Plus } from "lucide-react";
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { ChevronLeft, ChevronRight, X } from "@/components/icons";
@@ -20,6 +20,8 @@ interface Props {
   at?: number;
   /** Told each picture the viewer moves to, so the surface that opened it can follow. */
   onShow?: (image: GalleryImage) => void;
+  /** What the surface that opened the picture can do with that one picture. */
+  action?: ReactNode;
   onClose: () => void;
 }
 
@@ -86,7 +88,7 @@ function openAt(images: readonly GalleryImage[], opened: GalleryImage, owner: un
  * A picture with an original carries a two-way switch at the bottom of the
  * screen: the original takes the picture's place at the same zoom and pan.
  */
-export function Lightbox({ src, alt, caption, detail, at, onShow, onClose }: Props) {
+export function Lightbox({ src, alt, caption, detail, at, onShow, action, onClose }: Props) {
   const { t } = useLocale();
   const gallery = useContext(GalleryContext);
   const owner = useContext(OwnerContext);
@@ -193,6 +195,7 @@ export function Lightbox({ src, alt, caption, detail, at, onShow, onClose }: Pro
           <span data-lightbox-caption className="min-w-0 truncate text-[12.5px] font-semibold text-white/85">{showing.caption ?? showing.alt}</span>
         )}
         <span className="ml-auto flex items-center gap-1.5">
+          {index === start ? action : null}
           <button
             className={`${tool} px-2.5 py-1`}
             aria-label={t("lightbox.zoomOut")}

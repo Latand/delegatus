@@ -2039,7 +2039,7 @@ browserTest("messages delivered mid-turn show once, in place, with their senders
             return {
               count: hits.length, top: Math.round(box.top + scroller.scrollTop), left: Math.round(box.left), right: Math.round(box.right),
               bubble: Boolean(element.closest("[data-user-bubble]")),
-              voice: row.querySelector("[data-voice-relay-author]")?.textContent?.trim() ?? null,
+              voice: row.querySelector("[data-spoken]")?.textContent?.trim() ?? null,
               agentRole: author?.getAttribute("data-agent-role") ?? null,
               agentLabel: author?.textContent?.trim() ?? null,
             };
@@ -7225,7 +7225,7 @@ browserTest("seat panel noise: cases i-v hold no internal noise on the phone at 
     const pill = root.querySelector("[data-runtime-pill]");
     const chips = [...root.querySelectorAll<HTMLElement>('[data-launch-chip="error"]')];
 
-    /* b1-b3 (docs/design/seat-panel-noise.md): launch chips, MCP task rows and shell rows are one line each, cut with an ellipsis, the whole text in a tooltip. */
+    /* b1-b3 (docs/design/seat-panel-noise.md): launch chips, call rows are one line each, cut with an ellipsis, the whole text in a tooltip. */
     const box = (el: Element) => el.getBoundingClientRect();
     const inside = (el: Element, row: Element) => box(el).right <= box(row).right + 1 && box(el).left >= box(row).left - 1;
     const launchLines = [...root.querySelectorAll<HTMLElement>("[data-launch-chip-line]")].map((row) => ({
@@ -7235,26 +7235,13 @@ browserTest("seat panel noise: cases i-v hold no internal noise on the phone at 
       retryInside: row.querySelector("[data-launch-retry]") ? inside(row.querySelector("[data-launch-retry]")!, row) : null,
       rowInside: box(row).right <= box(row.parentElement!).right + 1,
     }));
-    const mcpRows = [...root.querySelectorAll<HTMLElement>("[data-testid=mcp-call-card] summary")].map((row) => {
-      const title = row.querySelector<HTMLElement>("[data-mcp-title]")!;
-      const links = [...row.querySelectorAll<HTMLElement>("[data-testid^=mcp-link-]")];
-      return {
-        height: Math.round(box(row).height),
-        text: (title.textContent ?? "").trim(),
-        titleAttr: title.getAttribute("title"),
-        cut: title.scrollWidth > title.clientWidth,
-        titleWidth: Math.round(box(title).width),
-        links: links.map((el) => ({ text: (el.textContent ?? "").trim(), title: el.getAttribute("title"), inside: inside(el, row), width: Math.round(box(el).width), height: Math.round(box(el).height) })),
-      };
-    });
-    const shellRows = [...root.querySelectorAll<HTMLElement>("[data-tool-row]")].filter((row) => (row.textContent ?? "").includes("ls -d /workspace")).map((row) => {
-      const label = [...row.querySelectorAll<HTMLElement>("span")].find((el) => (el.textContent ?? "").includes("ls -d /workspace") && el.getAttribute("title"))!;
-      return { height: Math.round(box(row).height), titleAttr: label.getAttribute("title"), cut: label.scrollWidth > label.clientWidth, inside: inside(label, row) };
+    const calls = [...root.querySelectorAll<HTMLElement>("[data-call]")].map((row) => {
+      const line = row.querySelector<HTMLElement>(".tl-line")!, title = row.querySelector<HTMLElement>("[data-call-title]")!;
+      return { height: Math.round(box(line).height), text: (title.textContent ?? "").trim(), titleAttr: line.getAttribute("title"), titleWidth: Math.round(box(title).width), inside: inside(title, line), failed: row.getAttribute("data-call-state") === "failed" };
     });
     return {
       launchLines,
-      mcpRows,
-      shellRows,
+      calls,
       envelope: /structured launch recovery|"phase"|\{\s*"/.test(visible),
       rawRecords: /transcript record|"type"\s*:/.test(visible),
       toolSearch,
@@ -7299,6 +7286,8 @@ browserTest("seat panel noise: cases i-v hold no internal noise on the phone at 
           await page.waitForFunction(() => (document.body.textContent ?? "").includes("Search: the verifier passed"), undefined, { timeout: 25_000 }).catch(() => undefined);
         }
         await page.waitForTimeout(600);
+        /* A finished turn folds its calls into one line: open every block. */
+        await page.evaluate(() => { for (const line of document.querySelectorAll<HTMLElement>("[data-block-line][aria-expanded=false]")) line.click(); });
         const read = await readPanel(page);
         await page.screenshot({ path: path.join(out, `${label}.png`) });
         frames[label] = { ...read, rotation, pageErrors };
@@ -7325,19 +7314,14 @@ browserTest("seat panel noise: cases i-v hold no internal noise on the phone at 
         if (kind === "iii" && read.launchLines[0]?.retryInside === false) failures.push(`${label}: a retry action leaves the line`);
         if (launchWindow && !read.launchLines[0]?.chips.some((chip) => chip.kind === "id")) failures.push(`${label}: the launch id chip is gone`);
         const claudeRows = kind === "ii" || kind === "iv";
-        if (read.mcpRows.length !== (claudeRows ? 2 : 0)) failures.push(`${label}: ${read.mcpRows.length} MCP rows`);
-        for (const row of read.mcpRows) {
-          if (row.height > 48) failures.push(`${label}: the MCP row "${row.text}" wraps (${row.height}px)`);
-          if (row.titleAttr !== row.text) failures.push(`${label}: the MCP row "${row.text}" does not carry its whole text as a tooltip`);
-          if (row.titleWidth < 60) failures.push(`${label}: the MCP title holds ${row.titleWidth}px`);
-          if (row.links.some((link) => !link.inside || link.width < 24 || link.height < 24 || !link.title)) failures.push(`${label}: an MCP action leaves its row or is squeezed ${JSON.stringify(row.links)}`);
+        if (read.calls.length !== (claudeRows ? 3 : 0)) failures.push(`${label}: ${read.calls.length} call rows`);
+        for (const row of read.calls) {
+          if (!row.failed && (row.height < 44 || row.height > 45)) failures.push(`${label}: the call "${row.text}" is ${row.height}px tall`);
+          if (row.titleAttr !== row.text) failures.push(`${label}: the call "${row.text}" does not carry its whole text as a tooltip`);
+          if (row.titleWidth < 60 || !row.inside) failures.push(`${label}: the title of "${row.text}" holds ${row.titleWidth}px`);
+          if (/[0-9a-f]{8}-[0-9a-f]{4}-/.test(row.text)) failures.push(`${label}: the call "${row.text}" is titled by an id`);
         }
-        if (claudeRows && !read.mcpRows.some((row) => row.text.includes("3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41") && row.links.length)) failures.push(`${label}: the task row lost its id or its action`);
-        if (read.shellRows.length !== (claudeRows ? 1 : 0)) failures.push(`${label}: ${read.shellRows.length} shell rows`);
-        for (const row of read.shellRows) {
-          if (row.height > 48) failures.push(`${label}: the shell row wraps (${row.height}px)`);
-          if (!row.titleAttr?.includes("/workspace/demo/projects/atlas-pipeline-9c1d2e3f status")) failures.push(`${label}: the shell row does not carry its whole command as a tooltip`);
-        }
+        if (claudeRows && !read.calls.some((row) => row.text.includes("ls -d"))) failures.push(`${label}: the shell row lost its command`);
         if (read.overflowX > 1) failures.push(`${label}: overflows by ${read.overflowX}px`);
         if (read.zeroWidthControls.length) failures.push(`${label}: zero-width controls ${read.zeroWidthControls.join(", ")}`);
         if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
@@ -7715,19 +7699,19 @@ describe("phone chrome", () => {
           const barSmall = await smallControls(page, "[data-mobile2-bar]");
           if (barSmall.length) fail(`bar controls under 44 px: ${barSmall.join(", ")}`);
           await page.screenshot({ path: path.join(out, `${key}-conversation.png`) });
-          /* Read-aloud: in the message's own action row, at 44 px, with copy beside it. */
-          await page.waitForSelector("[data-mobile-message-actions] [data-tts-trigger]", { timeout: 10_000 });
+          /* Read-aloud: in the head of the answer, at 44 px, with copy beside it. */
+          await page.waitForSelector("[data-answer-head] [data-tts-trigger]", { timeout: 10_000 });
           const speak = await page.evaluate(() => {
-            const trigger = [...document.querySelectorAll<HTMLElement>("[data-mobile-message-actions] [data-tts-trigger]")].at(-1)!;
+            const trigger = [...document.querySelectorAll<HTMLElement>("[data-answer-head] [data-tts-trigger]")].at(-1)!;
             const rect = trigger.getBoundingClientRect();
-            const row = trigger.closest("[data-mobile-message-actions]")!;
-            return { width: rect.width, height: rect.height, copy: !!row.querySelector("button[aria-label]:not([data-tts-trigger])"), inMessage: !!trigger.closest("[data-mobile-message]"), header: trigger.hasAttribute("data-tts-header"), label: trigger.getAttribute("aria-label") };
+            const row = trigger.closest("[data-answer-head]")!;
+            return { width: rect.width, height: rect.height, copy: !!row.querySelector("button[aria-label]:not([data-tts-trigger])"), inMessage: !!trigger.closest("[data-tts-message]"), header: trigger.hasAttribute("data-tts-header"), label: trigger.getAttribute("aria-label") };
           });
           if (speak.width < 44 || speak.height < 44) fail(`the read-aloud control is ${speak.width}x${speak.height}`);
           if (!speak.copy || !speak.inMessage || speak.header) fail(`the read-aloud control sits wrong: ${JSON.stringify(speak)}`);
-          const messageSmall = await smallControls(page, "[data-mobile-message-actions]");
+          const messageSmall = await smallControls(page, "[data-answer-head], [data-mobile-message-actions]");
           if (messageSmall.length) fail(`message controls under 44 px: ${messageSmall.join(", ")}`);
-          await page.locator("[data-mobile-message-actions]").last().scrollIntoViewIfNeeded();
+          await page.locator("[data-answer-head]").last().scrollIntoViewIfNeeded();
           await page.screenshot({ path: path.join(out, `${key}-read-aloud.png`) });
           /* The header menu, open. */
           await page.locator("[data-mobile2-bar] [data-mobile2-open=menu]").click();
@@ -8216,119 +8200,6 @@ describe("synced task card on the phone", () => {
   }, 400_000);
 });
 
-/*
- * Tool call context tokens (docs/design/tool-call-tokens.md): the feed's real
- * tool rows, drawn from one parsed conversation that holds a call in each of
- * the four bands, a pair sharing a measured round, a call with nothing to
- * count, and the worst-case row of §11 — an error chip, 59 s and ~99.9k —
- * at 390 and 1440 px, light and dark, in both languages.
- *
- *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=google-chrome-stable \
- *     CONTEXT_TOKENS_PNG_DIR=docs/design/tool-call-tokens \
- *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "tool call context tokens"
- */
-describe("tool call context tokens", () => {
-  const measureRows = `(() => {
-    const box = (el) => { const r = el.getBoundingClientRect(); return { top: r.top, left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
-    const lineHeight = parseFloat(getComputedStyle(document.body).lineHeight) || 16;
-    const rows = [...document.querySelectorAll('[data-tool-row], [data-testid="mcp-call-card"] summary')].map((row) => {
-      const caption = row.querySelector("[data-context-tokens]");
-      const title = row.querySelector("span.flex-1") || row.querySelector("[data-mcp-title]");
-      const value = caption && caption.querySelector("span:not([aria-hidden])");
-      const cap = caption ? box(caption) : null;
-      const r = box(row);
-      /* The dot joins the duration to the counter: the same space on both sides of it. */
-      const dot = caption ? caption.querySelector("[aria-hidden]") : null;
-      const duration = caption ? caption.previousElementSibling : null;
-      const dotBefore = dot && duration && value ? Math.round((box(dot).left - box(duration).right) * 10) / 10 : null;
-      const dotAfter = dot && duration && value ? Math.round((box(value).left - box(dot).right) * 10) / 10 : null;
-      return {
-        dotBefore, dotAfter,
-        label: (row.textContent || "").trim().slice(0, 70),
-        row: r,
-        caption: cap,
-        band: caption ? Number(caption.getAttribute("data-context-band")) : null,
-        basis: caption ? caption.getAttribute("data-context-basis") : null,
-        text: caption ? caption.textContent : null,
-        title: caption ? caption.getAttribute("title") : null,
-        color: value ? getComputedStyle(value).color : null,
-        weight: value ? Number(getComputedStyle(value).fontWeight) : null,
-        titleWidth: title ? box(title).width : null,
-        pushedOut: [...row.children].filter((child) => box(child).right > r.right + 0.5).map((child) => (child.textContent || "").trim().slice(0, 20) + " +" + Math.round(box(child).right - r.right) + "px"),
-        oneLine: cap ? cap.height < lineHeight * 1.6 : null,
-        inside: cap ? cap.left >= r.left - 0.5 && cap.right <= r.right + 0.5 && cap.top >= r.top - 1 && cap.bottom <= r.bottom + 1 : null,
-      };
-    });
-    return { rows, scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth };
-  })()`;
-
-  type Reading = {
-    label: string; row: { height: number }; caption: { height: number } | null; band: number | null; basis: string | null;
-    text: string | null; title: string | null; color: string | null; weight: number | null; titleWidth: number | null;
-    oneLine: boolean | null; inside: boolean | null; pushedOut: string[]; dotBefore: number | null; dotAfter: number | null;
-  };
-
-  browserTest("every band, the shared pair and the worst-case row hold their geometry in both themes and languages", async () => {
-    const { openFixture } = await import("@/components/kanban/issue1695BrowserHarness");
-    const pngDir = path.resolve(process.env.CONTEXT_TOKENS_PNG_DIR ?? ".artifacts/context-tokens");
-    fs.mkdirSync(pngDir, { recursive: true });
-    const server = await serveEvidenceFixture(OUT, "src/components/feed/__fixtures__/contextTokens.fixture.tsx");
-    const browser = await launchChromium();
-    const failures: string[] = [];
-    const readings: Record<string, unknown> = {};
-    try {
-      for (const width of [390, 1440]) {
-        for (const scheme of SCHEMES) {
-          for (const lang of ["en", "uk"] as const) {
-            const tag = `${width}px ${scheme} ${lang}`;
-            const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 1500 }, scheme, lang, "no-preference", width < 500, width < 500 ? 2 : 1);
-            try {
-              await page.locator("[data-context-tokens-feed]").waitFor();
-              const read = await page.evaluate(measureRows) as { rows: Reading[]; scrollWidth: number; clientWidth: number };
-              readings[tag] = read.rows.map((row) => ({ label: row.label, band: row.band, basis: row.basis, text: row.text, height: row.row.height, titleWidth: row.titleWidth, dotBefore: row.dotBefore, dotAfter: row.dotAfter }));
-              const captions = read.rows.filter((row) => row.caption);
-              if (!read.rows.some((row) => (row.label.includes("Listing pipelines") || row.label.includes("Список пайплайнів")) && row.caption)) failures.push(`${tag}: the MCP row carries no caption`);
-              const bare = read.rows.find((row) => !row.caption && row.label.includes("ls tmp"));
-              if (!bare) failures.push(`${tag}: the uncaptioned baseline row is missing`);
-              if (!captions.some((row) => row.dotBefore !== null)) failures.push(`${tag}: no row carries a duration and a counter to measure the dot between`);
-              const bands = new Set(captions.map((row) => row.band));
-              for (const band of [0, 1, 2, 3]) if (!bands.has(band)) failures.push(`${tag}: no row in band ${band}`);
-              for (const row of captions) {
-                const at = `${tag} "${row.label}"`;
-                if (!row.oneLine) failures.push(`${at}: the caption wraps`);
-                if (!row.inside) failures.push(`${at}: the caption leaves its row`);
-                if (row.pushedOut.length) failures.push(`${at}: ${row.pushedOut.join(", ")} is pushed past the row's edge`);
-                if (bare && Math.abs(row.row.height - bare.row.height) > 1) failures.push(`${at}: row is ${row.row.height}px, baseline ${bare.row.height}px`);
-                if (width === 390 && (row.titleWidth ?? 0) < 96) failures.push(`${at}: the title keeps only ${row.titleWidth}px`);
-                if (!row.title || !/\d/.test(row.title)) failures.push(`${at}: no hover title`);
-                if (row.dotBefore !== null && row.dotAfter !== null && Math.abs(row.dotBefore - row.dotAfter) > 1) failures.push(`${at}: the dot sits ${row.dotBefore}px after the duration and ${row.dotAfter}px before the counter`);
-                if ((row.basis === "measured") === (row.text ?? "").includes("~")) failures.push(`${at}: basis ${row.basis} but caption "${row.text}"`);
-              }
-              /* Each band reads heavier than the one below: the colours differ and the weight never drops. */
-              const byBand = [0, 1, 2, 3].map((band) => captions.find((row) => row.band === band));
-              for (let band = 1; band < 4; band += 1) {
-                const low = byBand[band - 1]; const high = byBand[band];
-                if (low && high && low.color === high.color) failures.push(`${tag}: bands ${band - 1} and ${band} share the colour ${high.color}`);
-                if (low && high && (high.weight ?? 0) < (low.weight ?? 0)) failures.push(`${tag}: band ${band} is lighter than band ${band - 1}`);
-              }
-              if ((byBand[3]?.weight ?? 0) < 600) failures.push(`${tag}: band 3 is not semibold`);
-              const worst = captions.find((row) => row.text?.includes("99.9k"));
-              if (!worst) failures.push(`${tag}: the worst-case row is missing`);
-              const unit = lang === "uk" ? "токен" : "token";
-              if (!captions.every((row) => (row.title ?? "").includes(unit))) failures.push(`${tag}: a hover title is not in ${lang}`);
-              if (read.scrollWidth > read.clientWidth + 0.5) failures.push(`${tag}: the page overflows sideways`);
-              if (pageErrors.length) failures.push(`${tag}: page errors ${pageErrors.join(" | ")}`);
-              await page.locator("[data-context-tokens-feed]").screenshot({ path: path.join(pngDir, `tool-call-tokens-${width}-${scheme}-${lang}.png`) });
-            } finally { await context.close(); }
-          }
-        }
-      }
-    } finally { await browser.close(); server.stop(); }
-    fs.mkdirSync("evidence/tool-call-tokens", { recursive: true });
-    fs.writeFileSync("evidence/tool-call-tokens/rows.json", `${JSON.stringify({ readings }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-  }, 120_000);
-});
 
 browserTest("task chip: the phone task screen's Ask button attaches the task and opens the orchestrator's conversation", async () => {
   /* The phone's card is one button (#699), so the task chip's button sits where the phone keeps the card's

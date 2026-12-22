@@ -41,6 +41,14 @@ export function hhmm(ts: unknown): string {
   return formatter.format(d);
 }
 
+/** The clock of a message: hours and minutes. */
+export function clockTime(ts: unknown): string {
+  if (typeof ts !== "string" && typeof ts !== "number") return "";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString(getLocale() === "uk" ? "uk-UA" : "en-US", { hour12: false, hour: "2-digit", minute: "2-digit" });
+}
+
 /** Same activity encoding everywhere: green pulse, amber, red, gray. */
 export function activityDot(activity: FileEntry["activity"]): string {
   if (activity === "live") return "animate-pulse bg-success";

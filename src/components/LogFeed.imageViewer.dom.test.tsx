@@ -132,6 +132,14 @@ const position = () => viewer()!.querySelector("[data-lightbox-position]")?.text
 const step = (which: "previous" | "next") => viewer()!.querySelector<HTMLButtonElement>(`[data-lightbox-step=${which}]`);
 const thumb = (host: Element, src: string) => host.querySelector<HTMLImageElement>(`[data-log-feed-scroller] img[src="${src}"]`);
 
+/** Opens every folded block, then every call: a call's pictures stand with
+    its output. */
+function unfold(host: Element): void {
+  for (const closed of ['[data-block-line][aria-expanded="false"]', '[data-tool-row] .tl-line[aria-expanded="false"]']) {
+    for (const button of host.querySelectorAll<HTMLElement>(closed)) flushSync(() => button.click());
+  }
+}
+
 function fire(target: Element, event: Event): void {
   flushSync(() => target.dispatchEvent(event));
 }
@@ -263,6 +271,7 @@ test("every copy opens at its own place, in bold, a table, a picture row, a tool
     line({ type: "user", uuid: "u-teammate", timestamp: at(4), message: { role: "user", content:
       '<teammate-message teammate_id="lead" summary="See ![six](/work/same.png)">and again ![seven](/work/same.png)</teammate-message>' } }),
   ] }]);
+  unfold(host!);
   const opened: (string | null)[][] = [];
   for (const src of [SAME, FRAME]) {
     const copies = [...host!.querySelectorAll(`[data-log-feed-scroller] img[src="${src}"]`)];
@@ -285,7 +294,7 @@ const around = (...rows: string[]) => [answer("a-x", 1, "First ![x](/work/x.png)
 const sdkDelivery = (uuid: string, text: string) => line({ type: "user", uuid, timestamp: at(2), promptSource: "sdk",
   sessionId: "fixture-delivered", message: { role: "user", content: text } });
 /* The pictures a feed draws, by alt; the product's own mark is no picture. */
-const drawn = (host: Element) => [...host.querySelectorAll("[data-log-feed-scroller] img:not([data-brand-mark])")].map((img) => img.getAttribute("alt"));
+const drawn = (host: Element) => [...host.querySelectorAll("[data-log-feed-scroller] img:not([data-brand-mark], [data-role-avatar])")].map((img) => img.getAttribute("alt"));
 
 /* Opens `x`, walks right to the end, and names each stop by place and alt. */
 async function walkFromX(host: Element): Promise<string[]> {
@@ -402,6 +411,7 @@ test("a click on the dimmed area around the picture closes the viewer, and a cli
 
 test("a pan that ends off the picture keeps the viewer open, and a still click there then closes it", async () => {
   const [host] = await mount([{ path: "/fixture/gallery", lines: GALLERY }]);
+  unfold(host!);
   await open(host!, FRAME);
   fire(viewer()!.querySelector('[aria-label="Zoom in"]')!, clickAt(1300, 20));
   const area = shown().parentElement!;

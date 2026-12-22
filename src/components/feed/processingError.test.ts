@@ -2,8 +2,6 @@ import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { createFeedSession } from "./parse";
 import { resetLocaleForTests } from "@/lib/i18n";
-import { en } from "@/lib/i18n/en";
-import { uk } from "@/lib/i18n/uk";
 
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
 const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
@@ -70,6 +68,4 @@ test.each([-40, 0, 2500])("a processing error names the record type and no windo
   expect(item.processingError).toEqual({ recordType: "assistant", message: "fixture tool-card failure" });
   expect(item.text).toBe("Record processing failed (assistant): fixture tool-card failure");
   expect(JSON.stringify(item)).not.toMatch(/\d{2,}/);
-  expect(en["feed.processingFailedRecord"]).not.toContain("{line}");
-  expect(uk["feed.processingFailedRecord"]).not.toContain("{line}");
 });

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 
-import { FeedItem } from "@/components/feed/FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, provenanceLookupFor } from "@/components/feed/messageProvenance";
 import { createFeedSession, type Item } from "@/components/feed/parse";
 import { ArtifactPreviewHost } from "@/components/preview/ArtifactPreviewHost";
@@ -83,8 +83,8 @@ function MemoryMessageCase({ outcome, codex, team, live }: { outcome: Outcome; c
   return (
     <main data-memory-case={outcome} className="mx-auto w-full max-w-3xl p-4 text-primary">
       <MessageProvenanceProvider value={lookup}>
-        <FeedItem item={turn} />
-        <FeedItem item={answer} />
+        <TimelineItem item={turn} />
+        <TimelineItem item={answer} />
       </MessageProvenanceProvider>
       <ArtifactPreviewHost mobile={mobile} />
     </main>

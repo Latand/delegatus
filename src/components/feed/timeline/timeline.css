@@ -1,0 +1,179 @@
+/* The conversation's feed: one line runs down its left side, and everything the
+   agent does is a point on it (docs/design/conversation-rewrite). The person's
+   own messages interrupt the line. Tokens only; no colour is named here. */
+
+.tl { container: timeline / inline-size; box-sizing: border-box; width: 100%; max-width: 960px; margin: 0 auto; color: var(--color-primary); font-size: var(--text-body); line-height: 21px; }
+.tl > * { --rail: 24px; --rail-gap: 12px; --rail-edge: 24px; --rail-end: 24px; --tl-hit: 28px; --tl-head: 32px; }
+@container timeline (max-width: 560px) { .tl > * { --rail-edge: 10px; --rail-gap: 8px; --rail-end: 12px; } }
+.tl[data-phone] { font-size: 15px; line-height: 22px; }
+.tl[data-phone] > * { --rail: 16px; --rail-gap: 8px; --rail-edge: 7px; --rail-end: 14px; --tl-hit: 44px; --tl-head: 44px; }
+/* What the feed shows beside its rows keeps the column's own edges. */
+.tl-inset { padding-left: var(--rail-edge); padding-right: var(--rail-end); }
+
+/* ── Points ───────────────────────────────────────────────────────────── */
+
+.tl-point { position: relative; display: flex; gap: var(--rail-gap); padding: 0 var(--rail-end) 0 var(--rail-edge); }
+.tl-point::before { content: ""; position: absolute; top: 0; bottom: 0; left: calc(var(--rail-edge) + var(--rail) / 2 - 1px); width: 2px; background: var(--color-strong); }
+.tl-point[data-end]::before { bottom: auto; height: calc(var(--tl-hit) / 2); }
+.tl-node { flex: none; position: relative; z-index: 1; width: var(--rail); height: var(--tl-hit); display: flex; align-items: center; justify-content: center; }
+.tl-body { flex: 1 1 0; min-width: 0; }
+.tl-dot { flex: none; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--color-muted); box-shadow: 0 0 0 3px var(--color-canvas); }
+.tl-dot[data-tone="small"] { width: 5px; height: 5px; background: var(--color-strong); }
+.tl-dot[data-tone="running"], .tl-dot[data-tone="live"] { background: var(--color-success); }
+.tl-dot[data-tone="live"] { animation: tl-breathe 2.4s ease-in-out infinite; }
+.tl-dot[data-tone="danger"] { background: var(--color-danger); }
+.tl-dot[data-tone="warning"] { background: var(--color-warning); }
+.tl-dot[data-tone="agent"] { background: var(--color-info); }
+@keyframes tl-breathe { 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .tl-dot[data-tone="live"] { animation: none; } }
+
+.tl-cut { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tl-whole { min-width: 0; overflow-wrap: anywhere; }
+
+/* ── One line per call, one line per folded block ─────────────────────── */
+
+/* The board resets every button inside it (kanbanBoard.css), so the two
+   selectors name the feed. */
+.tl .tl-line { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: var(--tl-hit); padding: 0; text-align: left; font-size: var(--text-body); line-height: 20px; color: var(--color-secondary); border-radius: 6px; }
+.tl[data-phone] .tl-line { line-height: 20px; }
+.tl .tl-line[aria-expanded="true"] { color: var(--color-primary); }
+.tl .tl-block { gap: 6px; color: var(--color-primary); }
+.tl .tl-failed { color: var(--color-primary); }
+.tl-chevron { flex: none; width: 15px; height: 15px; color: var(--color-muted); transition: transform var(--motion-fast) var(--ease-standard); }
+[aria-expanded="true"] > .tl-chevron { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) { .tl-chevron { transition: none; } }
+@media (hover: hover) { .tl button.tl-line:hover { color: var(--color-primary); } }
+.tl :is(button, a):focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+.tl-link { color: var(--color-accent); }
+@media (hover: hover) { a:hover > .tl-link { text-decoration: underline; text-underline-offset: 2px; } }
+.tl-figures { flex: none; margin-left: auto; padding-left: 4px; white-space: nowrap; font-size: var(--text-ui); color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.tl-tokens[data-band="1"] { color: var(--color-warning); }
+.tl-tokens[data-band="2"] { color: var(--color-caution); font-weight: 500; }
+.tl-tokens[data-band="3"] { color: var(--color-danger); font-weight: 600; }
+.tl-row { display: flex; align-items: flex-start; min-width: 0; }
+.tl .tl-row > .tl-line { flex: 1 1 0; width: auto; }
+.tl:not([data-phone]) .tl-row > .tl-failed { flex: 0 1 auto; }
+/* On the phone the cause has its own lines under the title. */
+.tl-why { display: flex; min-width: 0; }
+.tl-why > :first-child { flex: 0 1000 auto; min-width: 9em; }
+.tl-why > * { flex: none; }
+.tl-why > .tl-cause { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tl[data-phone] .tl-why { flex-wrap: wrap; }
+.tl[data-phone] .tl-why > :first-child { min-width: 0; max-width: calc(100% - 1em); }
+.tl[data-phone] .tl-why > .tl-cause { flex: 1 0 100%; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.tl[data-phone] .tl-failed > .tl-cut { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.tl[data-phone] .tl-row { margin-right: -13px; }
+.tl .tl-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: var(--tl-hit); height: var(--tl-hit); padding: 0; border: 0; border-radius: var(--radius-control); color: var(--color-muted); }
+.tl .tl-icon > svg { width: 15px; height: 15px; }
+.tl[data-phone] .tl-icon > svg { width: 18px; height: 18px; }
+@media (hover: hover) { .tl .tl-icon:hover { color: var(--color-primary); background: var(--color-sunken); } }
+
+/* The menu of a failed step. It opens under its button and is never cut: the
+   browser draws it above the page. */
+.tl-menu { position: fixed; inset: auto; margin: 0; padding: 4px; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-raised); color: var(--color-primary); font-size: var(--text-ui); line-height: 18px; box-shadow: var(--shadow-2); white-space: nowrap; }
+.tl-menu button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 0 12px 0 8px; border-radius: 6px; text-align: left; }
+.tl[data-phone] .tl-menu button { min-height: 44px; font-size: var(--text-body); }
+.tl-menu button:hover { background: var(--color-sunken); }
+.tl-menu svg { flex: none; width: 14px; height: 14px; color: var(--color-muted); }
+
+/* ── What a call opens to ─────────────────────────────────────────────── */
+
+.tl-detail { margin: 2px 0 8px; border-radius: var(--radius-control); background: var(--color-card); overflow: hidden; }
+.tl-detail > section + section { border-top: 1px solid var(--color-border); }
+.tl-detail-head { display: flex; align-items: center; justify-content: space-between; min-height: max(30px, var(--tl-hit)); padding: 0 2px 0 12px; font-size: var(--text-ui); color: var(--color-muted); }
+.tl-detail pre { margin: 0; padding: 0 12px 10px; max-height: 420px; overflow: auto; font: 12px/18px var(--font-mono); color: var(--color-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tl-detail dl { margin: 0; padding: 0 12px 10px; display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 4px 12px; font-size: var(--text-ui); line-height: 18px; }
+.tl-detail dt { max-width: 160px; color: var(--color-muted); overflow-wrap: anywhere; }
+.tl-detail dd { margin: 0; min-width: 0; max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--color-primary); }
+.tl[data-phone] .tl-detail dl { display: block; }
+.tl[data-phone] .tl-detail dd { margin-bottom: 8px; }
+.tl-detail-note { padding: 8px 12px; font-size: var(--text-ui); color: var(--color-muted); }
+.tl .tl-detail-more { display: block; width: 100%; min-height: max(30px, var(--tl-hit)); padding: 0 12px; text-align: left; font-size: var(--text-ui); font-weight: 600; color: var(--color-accent); }
+.tl-detail .tl-pictures { padding: 0 12px 10px; }
+.tl-links { display: flex; flex-wrap: wrap; gap: 0 16px; }
+.tl-links a { display: inline-flex; align-items: center; min-height: var(--tl-hit); font-size: var(--text-ui); color: var(--color-accent); }
+
+/* ── Answers and thoughts ─────────────────────────────────────────────── */
+
+.tl-point[data-answer] > .tl-node { position: sticky; top: 0; z-index: 6; height: var(--tl-head); }
+.tl-point[data-answer] > .tl-node > * { background-color: var(--color-canvas); }
+.tl-point[data-answer] > .tl-node > img { flex: none; margin: 0 -4px; padding: 3px 0; box-sizing: content-box; }
+.tl-point[data-answer] > .tl-body { padding-bottom: 10px; }
+.tl-point[data-answer][data-continues] > .tl-node { position: relative; height: 21px; }
+.tl-head { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 6px; height: var(--tl-head); min-width: 0; background: var(--color-canvas); font-size: var(--text-ui); line-height: 18px; color: var(--color-muted); white-space: nowrap; }
+.tl-head b { font-weight: 600; color: var(--color-primary); }
+.tl-head time, .tl-turn { font-variant-numeric: tabular-nums; }
+.tl[data-phone] .tl-head-actions { margin-left: auto; margin-right: -13px; }
+.tl-head-actions { flex: none; display: inline-flex; align-items: center; }
+.tl-prose { padding-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 760px; }
+/* A table, a chart, a picture and code take the whole column. */
+.tl-prose:has(table, pre, figure, img) { max-width: none; }
+.tl-prose:has(table, pre, figure, img) > :is(p, span) { max-width: 760px; }
+.tl-prose > :has(> table), .tl-prose > div:has(> pre) { margin-top: 8px; margin-bottom: 8px; }
+.tl-prose pre { border: 0; background: var(--color-card); }
+/* A table is ruled between its rows and has no box. */
+.tl-prose table { width: 100%; font-size: inherit; }
+.tl-prose :is(th, td) { border-width: 0 0 1px; padding: 5px 16px 5px 0; background: none; }
+.tl-prose :is(th, td):last-child { padding-right: 0; }
+/* A word or a number stays whole; a table wider than the column scrolls in itself. */
+.tl-prose :is(th, td) { overflow-wrap: break-word; }
+.tl[data-phone] .tl-prose td { font-size: 14px; line-height: 21px; }
+.tl[data-phone] .tl-prose :is(th, td) { padding-right: 12px; }
+.tl-prose th { font-weight: 400; font-size: var(--text-ui); color: var(--color-muted); }
+.tl-prose tr:last-child > td { border-bottom-width: 0; }
+.tl-ink-second { color: var(--color-secondary); }
+
+.tl-thought { max-width: 760px; padding: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--text-body); line-height: 20px; color: var(--color-muted); }
+.tl[data-phone] .tl-thought { padding: 11px 0; font-size: 14px; line-height: 21px; }
+
+/* ── The person's own messages ────────────────────────────────────────── */
+
+.tl-own-root { padding: 10px var(--rail-end) 10px var(--rail-edge); }
+.tl[data-phone] .tl-own-root { padding: 6px 0; }
+.tl-own { position: relative; padding: 4px 4px 8px var(--rail); border-radius: var(--radius-surface); background: var(--color-user); }
+.tl[data-phone] .tl-own { padding: 2px 0 8px var(--rail-end); border-radius: 0; }
+.tl-own[data-context] { outline: 1px dashed color-mix(in srgb, var(--color-info) 45%, transparent); outline-offset: -1px; }
+.tl-own-main { display: flex; align-items: flex-start; min-width: 0; }
+.tl-own-body { flex: 1 1 0; min-width: 0; padding-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tl[data-phone] .tl-own-body { padding-top: 11px; }
+.tl-own-side { flex: none; display: inline-flex; align-items: center; min-height: var(--tl-hit); }
+.tl-own-time { margin-left: 10px; font-size: var(--text-label); line-height: 16px; color: var(--color-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tl-own-under { margin: 2px 0 0 -10px; }
+.tl-own-spoken { display: flex; align-items: center; gap: 5px; font-size: var(--text-ui); line-height: 18px; color: var(--color-secondary); }
+.tl-own-spoken svg { width: 12px; height: 12px; }
+.tl-own-transcript > summary { display: flex; align-items: center; min-height: var(--tl-hit); cursor: pointer; font-size: var(--text-ui); font-weight: 600; color: var(--color-accent); }
+.tl-own-transcript > pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; color: var(--color-secondary); }
+.tl-own-below { padding: 4px 0 0 var(--rail); }
+.tl[data-phone] .tl-own-below { padding: 4px var(--rail-end) 0; }
+.tl-own .tl-pictures { padding: 4px 8px 0 0; max-width: 718px; }
+.tl[data-phone] .tl-own .tl-pictures { padding-right: var(--rail-end); max-width: none; }
+
+/* ── Pictures: always whole, nothing lies on one ──────────────────────── */
+
+.tl-pictures { display: flex; flex-direction: column; gap: 4px; }
+.tl-picture-row { display: flex; align-items: flex-start; gap: 4px; }
+.tl .tl-tile { display: block; min-width: 0; padding: 0; border: 0; cursor: zoom-in; }
+.tl-tile img { display: block; width: 100%; height: auto; border-radius: var(--radius-control); object-fit: contain; }
+.tl-tile-number { display: block; height: 16px; font-size: var(--text-label); font-weight: 600; line-height: 16px; text-align: center; color: var(--color-secondary); font-variant-numeric: tabular-nums; }
+.tl-picture-gone { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; min-height: var(--tl-hit); font-size: var(--text-ui); color: var(--color-muted); }
+
+/* ── Another agent's message, events, cards ───────────────────────────── */
+
+.tl-message { padding-bottom: 8px; }
+.tl-message-text { max-width: 760px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--color-secondary); }
+.tl .tl-text-button { min-height: var(--tl-hit); padding: 0; font-size: var(--text-ui); font-weight: 600; color: var(--color-accent); }
+.tl-notice-text { max-width: 760px; padding-bottom: 8px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--color-secondary); }
+.tl-notice-body { margin: 2px 0 8px; max-height: 420px; overflow: auto; padding: 10px 12px; border-radius: var(--radius-control); background: var(--color-card); font: 12px/18px var(--font-mono); color: var(--color-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tl-card { padding: 6px 0; }
+
+/* ── The live point ───────────────────────────────────────────────────── */
+
+.tl .tl-status { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-width: 0; min-height: var(--tl-hit); padding: 0; font-size: var(--text-body); line-height: 20px; color: var(--color-primary); }
+.tl-elapsed { flex: none; color: var(--color-muted); font-size: var(--text-ui); font-variant-numeric: tabular-nums; }
+.tl-status-more { width: fit-content; max-width: 100%; margin-bottom: 6px; padding: 8px 12px; border-radius: var(--radius-control); background: var(--color-raised); box-shadow: 0 0 0 1px var(--color-border); font-size: var(--text-ui); line-height: 18px; color: var(--color-secondary); }
+.tl-status-more > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ── The way back to the end ──────────────────────────────────────────── */
+
+.tl-down { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px 0 10px; border-radius: var(--radius-control); border: 1px solid var(--color-accent); background: var(--color-card); color: var(--color-accent); font-size: var(--text-ui); font-weight: 600; line-height: 18px; white-space: nowrap; box-shadow: var(--shadow-1); }
+.tl-down svg { width: 14px; height: 14px; }

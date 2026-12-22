@@ -1,6 +1,6 @@
 "use client";
 
-import type { FeedEntry, FeedSnapshot, ToolEvent } from "@/components/feed/parse";
+import type { FeedEntry, FeedSnapshot, ReasoningMember, ToolEvent } from "@/components/feed/parse";
 import { rasterImagePath } from "@/lib/imagePolicy";
 import { newestTranscriptInstant } from "@/components/feed/transcriptOrder";
 import type { RuntimeTurnAxis } from "@/lib/runtime/contracts";
@@ -39,6 +39,12 @@ function toolIdsOf({ item }: FeedEntry): string[] {
   if (item.kind === "tool") return item.id ? [item.id] : [];
   if (item.kind === "cmd-group") return item.ids.filter((id) => typeof id === "string" && id.length > 0);
   return [];
+}
+
+/** The thoughts a reasoning row holds: its members, or itself. */
+function thoughtsOf({ item, anchorKey }: FeedEntry): ReasoningMember[] {
+  if (item.kind !== "think") return [];
+  return item.members ?? (item.sourceId ? [{ sourceId: item.sourceId, anchorKey: anchorKey ?? "", text: item.text, availability: item.text ? "available" : "unavailable" }] : []);
 }
 
 /** Every durable identity a canonical row can claim a live row with. */
@@ -205,14 +211,13 @@ export function enrichCanonicalReasoning(
   const exposed = new Map(runtimeLiveTurnItems(liveTurn)
     .filter((item) => item.itemId && !item.tool && item.text.trim())
     .map((item) => [item.itemId!, item.text.trim()]));
-  const retained = new Map(previous.flatMap(({ item }) => item.kind === "think"
-    ? (item.members ?? []).map((member) => [member.sourceId, member] as const) : []));
+  const retained = new Map(previous.flatMap((entry) => thoughtsOf(entry).map((member) => [member.sourceId, member] as const)));
   let changed = false;
   const enriched = feed.map((entry) => {
-    if (entry.item.kind !== "think" || !entry.item.members) return entry;
+    if (entry.item.kind !== "think") return entry;
     const item = entry.item;
     let memberChanged = false;
-    const members = item.members!.map((member) => {
+    const members = thoughtsOf(entry).map((member) => {
       if (member.text) return member;
       const old = retained.get(member.sourceId);
       const text = exposed.get(member.sourceId)
@@ -223,7 +228,7 @@ export function enrichCanonicalReasoning(
     });
     if (!memberChanged) return entry;
     changed = true;
-    return { ...entry, item: { ...item, members, availability: "available" as const,
+    return { ...entry, item: { ...item, ...(item.members ? { members } : {}), availability: "available" as const,
       text: members.map((member) => member.text).filter(Boolean).join("\n\n") } };
   });
   return changed ? enriched : feed;
@@ -262,8 +267,7 @@ export function visibleRuntimeLiveTurnItems(
   if (!overlay.length) return overlay;
   const canonical = canonicalAssistantItems(feed);
   const currentClaims = new Set(canonical.flatMap((item) => item.sourceId ? [item.sourceId] : []));
-  const reasoningClaims = new Set(feed.flatMap(({ item }) => item.kind === "think"
-    ? (item.members ?? []).map((member) => member.sourceId) : []));
+  const reasoningClaims = new Set(feed.flatMap((entry) => thoughtsOf(entry).map((member) => member.sourceId)));
   const transcriptAt = newestTranscriptInstant(feed);
   const pathClaims = viewedPathClaims(feed);
   const claimed = new Set<number>();

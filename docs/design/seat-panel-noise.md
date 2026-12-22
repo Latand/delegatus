@@ -1,5 +1,10 @@
 # Seat panel noise: launch-recovery text, the composer's effort, operator-irrelevant rows
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 ## Originating requirement
 
 Operator, 2026-09-29 ~21:10 UTC, in Ukrainian, about a screenshot of an

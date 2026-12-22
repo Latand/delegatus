@@ -472,7 +472,9 @@ function lineNode(line: string, key: number | string, drawn?: Drawn): ReactNode 
    newlines survive as text; tables group into real <table>, headings and
    blockquotes are styled per line, everything else goes through the inline pass.
    This is the settled rendering — the one a transcript row shows and the one
-   the streaming machine below has to arrive at exactly. `first` counts the
+   the streaming machine below has to arrive at exactly. A block keeps its own
+   distance, so blank lines after one (or before the first word) add nothing;
+   both renderings drop them. `first` counts the
    pictures the row drew before this text. */
 export function mdBlocks(text: string, first = 0): ReactNode {
   const lines = text.split("\n");
@@ -512,6 +514,10 @@ export function mdBlocks(text: string, first = 0): ReactNode {
       /* The row is a block element: drop the pending newline before it. */
       if (out[out.length - 1] === "\n") out.pop();
       out.push(<MdImageRow key={`i${start}`} images={images} />);
+      continue;
+    }
+    if (!lines[i].trim() && out[out.length - 1] !== "\n") {
+      i++;
       continue;
     }
     out.push(lineNode(lines[i], i, drawn));
@@ -765,6 +771,7 @@ function consume(state: MdStreamState, line: string, from: number): void {
     paintRun(state, false);
     return;
   }
+  if (!state.sep && !line.trim()) return;
   const image = line.match(IMAGE_LINE_RE);
   if (image) {
     state.run = {

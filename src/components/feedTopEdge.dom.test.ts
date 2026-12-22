@@ -87,3 +87,27 @@ test("a rest on a row boundary reads the rows beside the edge, however many rows
      more reads, not ten times as many. */
   expect(many).toBeLessThanOrEqual(few + 6);
 });
+
+test("an answer's text rests at the lower edge of the head that stays at the top", () => {
+  const box = (top: number, height: number) => ({ top, bottom: top + height, height, left: 0, right: 390, width: 390 }) as DOMRect;
+  const scroller = document.createElement("div") as unknown as HTMLElement;
+  Object.defineProperty(scroller, "scrollHeight", { value: 2_000 });
+  Object.defineProperty(scroller, "clientHeight", { value: VIEWPORT_PX });
+  scroller.getBoundingClientRect = () => box(0, VIEWPORT_PX);
+  const answer = document.createElement("div") as unknown as HTMLElement;
+  answer.setAttribute("data-feed-key", "answer");
+  answer.innerHTML = '<div data-answer-head=""><button>Copy</button></div><ul><li>one</li><li>two</li></ul>';
+  answer.getBoundingClientRect = () => box(-100, 1_200);
+  answer.querySelector<HTMLElement>("[data-answer-head]")!.getBoundingClientRect = () => box(0, 44);
+  answer.querySelector("button")!.getBoundingClientRect = () => box(0, 44);
+  const [one, two] = [...answer.querySelectorAll("li")];
+  /* The first bullet is half under the head, which would read as a cut line. */
+  one!.getBoundingClientRect = () => box(24, 40);
+  two!.getBoundingClientRect = () => box(64, 40);
+  scroller.append(answer);
+  expect(rowEdgeCut(scroller)).toEqual({ hidden: 20, shown: 20 });
+  /* With the bullet's top at the head's lower edge nothing is cut. */
+  one!.getBoundingClientRect = () => box(44, 40);
+  two!.getBoundingClientRect = () => box(84, 40);
+  expect(rowEdgeCut(scroller)).toEqual({ hidden: 0, shown: 0 });
+});

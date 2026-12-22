@@ -21,6 +21,9 @@
 /* Turbo's «Форсаж» switch and its mark (docs/design/turbo-mode.md §6). */
 @import "../components/orchestrator/turbo.css";
 
+/* The conversation's feed on every surface (docs/design/conversation-rewrite). */
+@import "../components/feed/timeline/timeline.css";
+
 /* The setup guide's two explainer shows (docs/design/onboarding-explainers). */
 @import "../components/onboarding/explainers/explainers.css";
 

@@ -8,7 +8,7 @@ import { agentMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { encodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText.server";
 import { readStructuredUserProvenance } from "@/lib/selection/structuredUserMetadata";
 import { setLocale } from "@/lib/i18n";
-import { FeedItem } from "./FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, NO_PROVENANCE } from "./messageProvenance";
 import { createFeedSession, type FeedEntry } from "./parse";
 import { structuredProvenanceForItem } from "./structuredUserProvenance";
@@ -40,7 +40,7 @@ function render(entries: FeedEntry[]): string {
   const records = readStructuredUserProvenance(refs);
   return renderToStaticMarkup(<MessageProvenanceProvider value={{ ...NO_PROVENANCE,
     forItem: (item) => structuredProvenanceForItem(item, records),
-  }}>{entries.map(({ item, key }) => <FeedItem key={key} item={item} />)}</MessageProvenanceProvider>);
+  }}>{entries.map(({ item, key }) => <TimelineItem key={key} item={item} />)}</MessageProvenanceProvider>);
 }
 
 test("compact operator records render the admitted selected card after canonical echoes", async () => {
@@ -65,11 +65,11 @@ test("agent records preserve their sender through marked and unmarked echoes", a
     const entries = parse(wire, echo);
     expect(entries.filter(({ item }) => item.kind === "tmsg")).toHaveLength(1);
     const html = render(entries);
-    expect(html.replace(/<[^>]*>/g, "")).toContain("Orchestrator · wardrobe-agent");
+    expect(html).toMatch(/data-agent-author=""[^>]*>Orchestrator</);
     expect(html.replace(/<[^>]*>/g, "")).not.toContain("Agent · Orchestrator");
     expect(html).toContain('data-agent-role="orchestrator"');
-    expect(html).toMatch(/whitespace-nowrap[^>]*data-agent-project[^>]*> · wardrobe-agent<\/span>/);
-    expect(html).toContain('href="#c=conversation_sender" aria-label="Open sender conversation"');
+    expect(html).toMatch(/data-agent-project=""[^>]*>wardrobe-agent</);
+    expect(html).toContain('href="#c=conversation_sender"');
     expect(html).not.toContain("llv:structured-user");
   }
 });
@@ -90,7 +90,7 @@ test("a spawn completion notice renders as the child's message, never the operat
   expect(entries.filter(({ item }) => item.kind === "tmsg")).toHaveLength(1);
   const html = render(entries);
   expect(html).toContain('data-agent-role="reviewer"');
-  expect(html).toContain(`href="#c=${child}" aria-label="Open sender conversation"`);
+  expect(html).toContain(`href="#c=${child}"`);
   expect(html.replace(/<[^>]*>/g, "")).toContain("Verdict: pass");
 });
 

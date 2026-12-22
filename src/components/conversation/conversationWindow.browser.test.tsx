@@ -1123,14 +1123,12 @@ describe("send latency slice 3: one message, one row", () => {
     viewportWidth: number;
   }
 
-  /** Read in the page. The bubble is found by its own surface class, so the
-      same reading works against a build that predates this work. */
+  /** Read in the page. The bubble is the block the message is drawn in. */
   const READ = (state: string) => {
     const row = document.querySelector("[data-message-row]")
       ?? document.querySelector("[data-outbox-entry]")
       ?? document.querySelector('[data-feed-kind="user"]');
-    const bubbles = [...document.querySelectorAll("div")].filter((node) =>
-      node.className.includes("bg-user"));
+    const bubbles = [...document.querySelectorAll("[data-user-bubble]")];
     const bubble = bubbles[bubbles.length - 1];
     const painted = bubble ? getComputedStyle(bubble) : null;
     const rect = bubble?.getBoundingClientRect();
@@ -1213,13 +1211,13 @@ describe("send latency slice 3: one message, one row", () => {
       ?? document.querySelector("[data-outbox-entry]")
       ?? document.querySelector('[data-feed-kind="user"]');
     if (row) (row as HTMLElement).dataset.observedRow = "1";
-    const bubbles = [...document.querySelectorAll("div")].filter((node) => node.className.includes("bg-user"));
+    const bubbles = [...document.querySelectorAll("[data-user-bubble]")];
     const bubble = bubbles[bubbles.length - 1];
     if (bubble) (bubble as HTMLElement).dataset.observedBody = "1";
     const watch = { batches: 0, maxBubbles: 0, minBubbles: Number.MAX_SAFE_INTEGER, rowDetached: false, bodyDetached: false };
     const sample = () => {
       watch.batches += 1;
-      const copies = [...document.querySelectorAll("div")].filter((node) => node.className.includes("bg-user")).length;
+      const copies = [...document.querySelectorAll("[data-user-bubble]")].length;
       watch.maxBubbles = Math.max(watch.maxBubbles, copies);
       watch.minBubbles = Math.min(watch.minBubbles, copies);
       if (row && !document.contains(row)) watch.rowDetached = true;
@@ -1751,7 +1749,7 @@ describe("send latency slice 3: one message, one row", () => {
     });
     return {
       state,
-      bubbles: [...document.querySelectorAll("div")].filter((node) => node.className.includes("bg-user")).length,
+      bubbles: [...document.querySelectorAll("[data-user-bubble]")].length,
       rows,
     };
   };
@@ -1764,7 +1762,7 @@ describe("send latency slice 3: one message, one row", () => {
     const watch = { batches: 0, minBubbles: Number.MAX_SAFE_INTEGER, maxBubbles: 0, detached: [] as string[] };
     const sample = () => {
       watch.batches += 1;
-      const copies = [...document.querySelectorAll("div")].filter((node) => node.className.includes("bg-user")).length;
+      const copies = [...document.querySelectorAll("[data-user-bubble]")].length;
       watch.minBubbles = Math.min(watch.minBubbles, copies);
       watch.maxBubbles = Math.max(watch.maxBubbles, copies);
       for (const row of marked) {
@@ -1889,519 +1887,6 @@ describe("send latency slice 3: one message, one row", () => {
   }, 600_000);
 });
 
-describe("#2075 every image an agent looks at", () => {
-  /*
-   * Rendered evidence for #2075: one conversation per engine viewing pictures
-   * the way that engine records it (Claude Read and an MCP screenshot, a Codex
-   * code-mode exec, two app-server imageView items and three generated images
-   * in their fileId, migration and inline forms, a Copilot view) and a live
-   * view_image row. Every picture is a thumbnail under its line at both
-   * widths, with no "show" chip and no "[image output]" text; a tap opens the
-   * viewer; a file gone from disk is a pill naming it.
-   *
-   * The pictures on disk are served by the route stub below from rasters
-   * encoded here. Frames go to `LLV_AGENT_IMAGES_OUT` (default
-   * `.artifacts/agent-images/`), which is not committed.
-   */
-
-  const OUT = path.resolve(process.env.LLV_AGENT_IMAGES_OUT ?? ".artifacts/agent-images");
-  const FRAMES = [
-    { name: "phone-390", width: 390, height: 844, touch: true, scheme: "dark" },
-    { name: "phone-390", width: 390, height: 844, touch: true, scheme: "light" },
-    { name: "phone-430", width: 430, height: 932, touch: true, scheme: "dark" },
-    { name: "desktop-1280", width: 1280, height: 800, touch: false, scheme: "dark" },
-  ] as const;
-  const LANGS = ["en", "uk"] as const;
-  const SERVED = new Set(["/w/shot.png", "/w/live.png", "/w/generated/widget.png", "/w/generated/migrated.png", "/w/generated/inline.png"]);
-
-  /* A flat two-tone PNG, encoded in place so no raster is committed. */
-  function png(width: number, height: number): Buffer {
-    const chunk = (type: string, data: Buffer) => {
-      const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
-      const length = Buffer.alloc(4);
-      length.writeUInt32BE(data.length);
-      const crc = Buffer.alloc(4);
-      crc.writeUInt32BE(Bun.hash.crc32(body) >>> 0);
-      return Buffer.concat([length, body, crc]);
-    };
-    const header = Buffer.alloc(13);
-    header.writeUInt32BE(width, 0);
-    header.writeUInt32BE(height, 4);
-    header[8] = 8;
-    header[9] = 2;
-    const rows = Buffer.alloc((width * 3 + 1) * height);
-    for (let y = 0; y < height; y += 1) {
-      for (let x = 0; x < width; x += 1) {
-        const at = y * (width * 3 + 1) + 1 + x * 3;
-        const band = (x + y) % 80 < 40;
-        rows[at] = band ? 60 : 200;
-        rows[at + 1] = band ? 130 : 90;
-        rows[at + 2] = 170;
-      }
-    }
-    return Buffer.concat([
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-      chunk("IHDR", header),
-      chunk("IDAT", deflateSync(rows)),
-      chunk("IEND", Buffer.alloc(0)),
-    ]);
-  }
-
-  interface ImagesReading {
-    thumbnails: number;
-    drawn: number;
-    insideClosedDisclosure: number;
-    chips: number;
-    placeholderText: number;
-    unavailable: string[];
-    commandGroups: number;
-    smallControls: number;
-    /* The live picture and the settled pictures start at the same x, so a
-       picture does not move sideways when its canonical row lands. */
-    liveLeft: number | null;
-    settledLeft: number[];
-    overflowX: number;
-  }
-
-  browserTest("every engine's picture is a thumbnail under its line, and a gone file is a pill", async () => {
-    fs.mkdirSync(OUT, { recursive: true });
-    const served = await serveEvidenceFixture(OUT, FIXTURE);
-    const raster = png(320, 200);
-    let browser: Browser | null = null;
-    try {
-      browser = await chromium.launch(LAUNCH);
-      for (const frame of FRAMES) {
-        for (const lang of LANGS) {
-          const url = `${served.base}?case=agent-images&lang=${lang}`;
-          const { context, page, pageErrors } = await openFixture(
-            browser, url, { width: frame.width, height: frame.height }, frame.scheme, lang, "no-preference", frame.touch,
-          );
-          try {
-            await context.route("**/api/artifact?**", (route) => {
-              const query = new URL(route.request().url()).searchParams;
-              const file = query.get("path") ?? "";
-              if (!SERVED.has(file)) {
-                return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "file not found", code: "not-found" }) });
-              }
-              return route.fulfill({ status: 200, contentType: "image/png", body: raster });
-            });
-            await page.reload();
-            await page.waitForSelector('[data-evidence-case="agent-images"]');
-            await page.waitForSelector("[data-image-unavailable]");
-            await page.waitForFunction(() => [...document.querySelectorAll("img")].every((img) => img.complete));
-            const reading: ImagesReading = await page.evaluate(() => {
-              const imgs = [...document.querySelectorAll("img")];
-              const text = document.body.textContent ?? "";
-              return {
-                thumbnails: imgs.length,
-                drawn: imgs.filter((img) => img.naturalWidth > 0).length,
-                insideClosedDisclosure: imgs.filter((img) => img.closest("details:not([open])")).length,
-                chips: [...document.querySelectorAll("button")].filter((button) => /\b(show|показати)\b/i.test(button.textContent ?? "")).length,
-                placeholderText: (text.match(/\[(image output|вивід зображення)\]/g) ?? []).length,
-                unavailable: [...document.querySelectorAll("[data-image-unavailable]")].map((pill) => pill.textContent ?? ""),
-                commandGroups: document.querySelectorAll('[data-tool-row="group"]').length,
-                smallControls: [...document.querySelectorAll("[data-tool-images] button, [data-live-tool-image] button")]
-                  .filter((button) => button.getBoundingClientRect().height < 44).length,
-                liveLeft: document.querySelector("[data-live-tool-image] img")?.getBoundingClientRect().left ?? null,
-                settledLeft: [...document.querySelectorAll("[data-tool-images] img")].map((img) => img.getBoundingClientRect().left),
-                overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
-              };
-            });
-            await page.screenshot({ path: path.join(OUT, `${frame.name}-${frame.scheme}-${lang}.png`), fullPage: true });
-            expect(pageErrors).toEqual([]);
-            /* Claude ×3, Codex exec + one served imageView + three generated, Copilot, the live row. */
-            expect(reading.thumbnails).toBe(10);
-            expect(reading.drawn).toBe(10);
-            expect(reading.insideClosedDisclosure).toBe(0);
-            expect(reading.chips).toBe(0);
-            expect(reading.placeholderText).toBe(0);
-            expect(reading.commandGroups).toBe(0);
-            expect(reading.unavailable).toHaveLength(1);
-            expect(reading.unavailable[0]).toContain("deleted.png");
-            expect(reading.unavailable[0]).toContain(translate(lang, "render.imageGone"));
-            expect(reading.overflowX).toBe(0);
-            if (frame.touch) expect(reading.smallControls).toBe(0);
-            expect(reading.liveLeft).not.toBeNull();
-            expect(reading.settledLeft).toHaveLength(9);
-            for (const left of reading.settledLeft) expect(Math.abs(left - reading.liveLeft!)).toBeLessThanOrEqual(1);
-            /* The desktop keeps the feed's avatar-column indent: 36 px gutter plus the 22 px glyph inset. */
-            if (!frame.touch) expect(Math.round(reading.liveLeft!)).toBe(16 + 36 + 22);
-            /* A tap opens the full-screen viewer on the picture it tapped. */
-            const first = page.locator("[data-tool-images] img").first();
-            const source = await first.getAttribute("src");
-            await first.click();
-            const viewer = page.locator("[role=dialog] img");
-            await viewer.waitFor();
-            expect(await viewer.getAttribute("src")).toBe(source);
-            await page.screenshot({ path: path.join(OUT, `${frame.name}-${frame.scheme}-${lang}-viewer.png`) });
-          } finally {
-            await context.close();
-          }
-        }
-      }
-    } finally {
-      await browser?.close();
-      served.stop();
-    }
-  }, 240_000);
-});
-
-describe("Viewer MCP calls read the same in Claude and Codex conversations", () => {
-  /*
-   * Rendered evidence for docs/design/codex-mcp-call-rendering-brief.md: the
-   * same Viewer calls written as Claude tool_use/tool_result records and as
-   * Codex code-mode batches (plus a partial batch and a direct call), through
-   * the production parser into the production rows, on the board's policy and
-   * in the dock's. A Codex batch keeps its group with its count, an opened
-   * group draws the named card per call, the agent calls stand alone with
-   * their link, and a spawn whose conversation is not listed yet reads as
-   * starting. Readings go to `evidence/mcp-calls/frames.json`; frames to
-   * `.artifacts/mcp-calls/`, which is not committed.
-   */
-  const OUT = path.resolve(process.env.LLV_MCP_CALLS_OUT ?? ".artifacts/mcp-calls");
-  const EVIDENCE = path.resolve("evidence/mcp-calls");
-  const FRAMES = [
-    { name: "desktop-1440", width: 1440, height: 900, touch: false },
-    { name: "desktop-1000", width: 1000, height: 700, touch: false },
-    { name: "desktop-900", width: 900, height: 900, touch: false },
-    { name: "tablet-645", width: 645, height: 900, touch: true },
-    { name: "phone-390", width: 390, height: 844, touch: true },
-  ] as const;
-  const LANGS = ["en", "uk"] as const;
-  const SCHEMES = ["light", "dark"] as const;
-  /* The calls the fixture folds in a Codex batch, as (tool, args, result); the
-     partial batch's call the script never finished has no result. */
-  const FOLDED: Array<[string, Record<string, unknown>, Record<string, unknown> | null]> = [
-    ["list_tasks", { project: "repo-demo", openOnly: true }, { count: 4, total: 4 }],
-    ["get_pipeline", { pipelineId: "pipe_parser_lane" }, { pipelineId: "pipe_parser_lane", state: "running" }],
-    ["leave_lesson", { rule: "" }, { ok: false, error: "Input validation error: rule must not be empty", code: "tool_failed", retryable: true }],
-    ["get_task", { taskId: "task_parser_lane" }, { taskId: "task_parser_lane", task: { id: "task_parser_lane", status: "assigned" } }],
-    ["update_task", { taskId: "task_parser_lane", status: "done" }, { taskId: "task_parser_lane", ok: true }],
-    ["list_pipelines", { project: "repo-demo" }, { count: 2 }],
-    ["get_flow", { flowId: "flow_review" }, null],
-  ];
-
-  interface McpCallsReading {
-    sections: Array<{
-      engine: string;
-      surface: string;
-      groups: Array<{ block: boolean; header: string; counted: number | null; members: number; cards: number; errorCards: number; titles: string[]; failedRows: number }>;
-      standaloneTitles: string[];
-      agentCardsInGroups: number;
-    }>;
-    readyHrefs: string[];
-    pendingChips: string[];
-    startingAnchors: number;
-    errorLines: string[];
-    liveLinks: number;
-    viewerPrefixed: number;
-    cutTitles: string[];
-    cutRowParts: string[];
-    wholeOutcomes: Record<string, number>;
-    droppedMeta: number;
-    replayedStarting: Array<{ titleWidth: number; badge: string; chip: string; outcome: string; time: string; glyphs: number }>;
-    shortTargets: string[];
-    titleCutBeforeMeta: string[];
-    dotGaps: { header: number[]; card: number[] };
-    overflowX: number;
-  }
-
-  browserTest("named calls, kept groups, agent links and a starting spawn in every frame", async () => {
-    const { describeMcpCall } = await import("@/lib/mcp/presentation");
-    fs.mkdirSync(OUT, { recursive: true });
-    fs.mkdirSync(EVIDENCE, { recursive: true });
-    const served = await serveEvidenceFixture(OUT, FIXTURE);
-    const readings: Record<string, McpCallsReading> = {};
-    let browser: Browser | null = null;
-    try {
-      browser = await chromium.launch(LAUNCH);
-      for (const frame of FRAMES) for (const lang of LANGS) for (const scheme of SCHEMES) {
-        const t = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate(lang, key, params);
-        const folded = FOLDED.map(([tool, args, result]) => describeMcpCall(tool, args, result, t).title);
-        const { context, page, pageErrors } = await openFixture(
-          browser, `${served.base}?case=mcp-calls&lang=${lang}`, { width: frame.width, height: frame.height }, scheme, lang, "no-preference", frame.touch,
-        );
-        try {
-          await page.waitForSelector('[data-evidence-case="mcp-calls"]');
-          await page.waitForSelector('a[data-testid="mcp-link-conversation"][href="#c=conversation_child_ready"]');
-          const key = `${frame.name}-${lang}-${scheme}`;
-          await page.screenshot({ path: path.join(OUT, `${key}-closed.png`), fullPage: true });
-          /* Open every closed group: a details summary, the phone's fold row, the phone's failed block. */
-          await page.evaluate(() => {
-            for (const summary of document.querySelectorAll<HTMLElement>("summary[data-tool-row=group]")) {
-              const details = summary.parentElement as HTMLDetailsElement;
-              if (!details.open) summary.click();
-            }
-            for (const button of document.querySelectorAll<HTMLButtonElement>("button[data-tool-row=group], [data-mobile-run=failed] > button")) {
-              if (button.getAttribute("aria-expanded") === "false") button.click();
-            }
-          });
-          await page.waitForFunction(() => document.querySelectorAll("[data-tool-row=group], [data-mobile-run=failed]").length > 0);
-          const reading: McpCallsReading = await page.evaluate(() => {
-            const groupOf = (element: Element) => element.closest("details:has(> summary[data-tool-row=group]), [data-mobile-run]");
-            const sections = [...document.querySelectorAll<HTMLElement>("section[data-evidence-surface]")].map((section) => {
-              const groups = [...section.querySelectorAll("details:has(> summary[data-tool-row=group]), [data-mobile-run=done], [data-mobile-run=failed]")]
-                .filter((group) => group.matches("[data-mobile-run=failed]") || group.querySelector("[data-tool-row=group]"))
-                .map((group) => {
-                  /* The phone's failed block of Viewer calls is their cards, one per
-                     call, with no header; a group header counts its MCP calls. */
-                  const block = group.matches("[data-mobile-run=failed]");
-                  const header = block ? "" : group.querySelector("summary[data-tool-row=group] span.truncate, button[data-tool-row=group] span.truncate")?.textContent ?? "";
-                  const match = /(\d+) MCP calls?|викликів MCP: (\d+)/.exec(header);
-                  const list = block ? group : group.querySelector("ol");
-                  const cards = list ? [...list.querySelectorAll("[data-testid=mcp-call-card]")] : [];
-                  return {
-                    block,
-                    header,
-                    counted: match ? Number(match[1] ?? match[2]) : null,
-                    members: block ? cards.length + group.querySelectorAll("[data-mobile-run-row]").length : list ? list.children.length : 0,
-                    cards: cards.length,
-                    errorCards: cards.filter((card) => card.getAttribute("data-state") === "error").length,
-                    titles: cards.map((card) => card.querySelector("[data-mcp-title]")?.textContent ?? ""),
-                    failedRows: block
-                      ? group.querySelectorAll("[data-mobile-run-row=failed]").length
-                      : list ? [...list.querySelectorAll(":scope > li")].filter((li) => !li.querySelector("[data-testid=mcp-call-card]") && /err|failed|danger/.test(li.innerHTML)).length : 0,
-                  };
-                });
-              const cards = [...section.querySelectorAll("[data-testid=mcp-call-card]")];
-              return {
-                engine: section.dataset.evidenceEngine ?? "",
-                surface: section.dataset.evidenceSurface ?? "",
-                groups,
-                standaloneTitles: cards.filter((card) => !groupOf(card)).map((card) => card.querySelector("[data-mcp-title]")?.textContent ?? ""),
-                agentCardsInGroups: cards.filter((card) => card.querySelector("[data-testid=mcp-link-conversation]") && groupOf(card)).length,
-              };
-            });
-            const visible = (element: Element) => element.getBoundingClientRect().height > 0;
-            const cutTitles: string[] = [];
-            for (const title of document.querySelectorAll<HTMLElement>("[data-mcp-title]")) {
-              if (!visible(title)) continue;
-              if (title.scrollWidth > title.clientWidth + 1 && title.getAttribute("title") !== title.textContent) cutTitles.push(title.textContent ?? "");
-            }
-            for (const chip of document.querySelectorAll<HTMLElement>("[data-link-pending]")) {
-              if (chip.scrollWidth > chip.clientWidth + 1) cutTitles.push(`pending chip: ${chip.textContent}`);
-            }
-            /* Every text range and glyph of a card's one-line row is measured against
-               each clipping ancestor and the window: it is whole on screen, or, only
-               inside the trailing metadata or the server label, wholly out of view.
-               A title or chip label that ends in an ellipsis is judged by its own
-               box; screen-reader-only text is not drawn. */
-            const cutRowParts: string[] = [];
-            const wholeOutcomes: Record<string, number> = {};
-            let droppedMeta = 0;
-            /* The window's side edges; the frames are full-page, so its height is not an edge. */
-            const viewport = { left: 0, right: innerWidth, top: -Infinity, bottom: Infinity } as DOMRect;
-            for (const summary of document.querySelectorAll<HTMLElement>("[data-testid=mcp-call-card] > details > summary")) {
-              if (!visible(summary)) continue;
-              const clipsOf = (element: Element) => {
-                const clips: DOMRect[] = [];
-                for (let node: Element | null = element; node && node !== document.documentElement; node = node.parentElement) {
-                  if (getComputedStyle(node).overflowX !== "visible") clips.push(node.getBoundingClientRect());
-                  if (node === summary) break;
-                }
-                return clips;
-              };
-              const judge = (box: DOMRect, element: Element, label: string) => {
-                if (box.width === 0 && box.height === 0) return "empty";
-                const clips = [...clipsOf(element), viewport];
-                const inside = clips.every((clip) => box.left >= clip.left - 0.5 && box.right <= clip.right + 0.5 && box.top >= clip.top - 0.5 && box.bottom <= clip.bottom + 0.5);
-                if (inside) return "whole";
-                const outside = clips.some((clip) => box.right <= clip.left + 0.5 || box.left >= clip.right - 0.5 || box.bottom <= clip.top + 0.5 || box.top >= clip.bottom - 0.5);
-                /* The trailing metadata and the server label leave whole, onto the
-                   hidden second line of their own one-line box. */
-                if (outside && element.closest("[data-mcp-meta], [data-mcp-server]")) { droppedMeta += 1; return "dropped"; }
-                cutRowParts.push(`${label} [${box.left.toFixed(2)}–${box.right.toFixed(2)}] in «${summary.textContent?.slice(0, 50)}»`);
-                return "cut";
-              };
-              const walker = document.createTreeWalker(summary, NodeFilter.SHOW_TEXT);
-              while (walker.nextNode()) {
-                const node = walker.currentNode;
-                const host = node.parentElement!;
-                if (!node.textContent?.trim()) continue;
-                const style = getComputedStyle(host);
-                if (style.position === "absolute" && host.getBoundingClientRect().width <= 1) continue;
-                const ellipsis = host.closest<HTMLElement>("[data-mcp-title], .truncate");
-                if (ellipsis && summary.contains(ellipsis)) {
-                  judge(ellipsis.getBoundingClientRect(), ellipsis, `ellipsis «${ellipsis.textContent}»`);
-                  continue;
-                }
-                const range = document.createRange();
-                range.selectNodeContents(node);
-                for (const rect of range.getClientRects()) judge(rect, host, `text «${node.textContent}»`);
-              }
-              for (const glyph of summary.querySelectorAll("svg")) judge(glyph.getBoundingClientRect(), glyph, `glyph ${glyph.getAttribute("class")?.split(" ").find((name) => name.startsWith("lucide-")) ?? "svg"}`);
-              const outcome = summary.querySelector<HTMLElement>("[data-mcp-outcome]");
-              if (outcome && judge(outcome.getBoundingClientRect(), outcome, `outcome ${outcome.dataset.mcpOutcome}`) === "whole") {
-                const state = outcome.dataset.mcpOutcome ?? "";
-                wholeOutcomes[state] = (wholeOutcomes[state] ?? 0) + 1;
-              }
-            }
-            /* The replayed spawn whose child is not listed yet is the row's densest
-               state: replay badge, starting word, outcome glyph and the time. */
-            const replayedStarting = [...document.querySelectorAll<HTMLElement>("[data-testid=mcp-call-card] > details > summary:has([data-testid=mcp-replay]):has([data-link-pending])")]
-              .filter(visible)
-              .map((summary) => {
-                const state = (element: Element | null) => {
-                  if (!element) return "absent";
-                  const box = element.getBoundingClientRect();
-                  let left = Math.max(0, box.left), right = Math.min(innerWidth, box.right), top = box.top, bottom = box.bottom;
-                  for (let node = element.parentElement; node && node !== summary.parentElement; node = node.parentElement) {
-                    const style = getComputedStyle(node);
-                    const clip = node.getBoundingClientRect();
-                    if (style.overflowX !== "visible") { left = Math.max(left, clip.left); right = Math.min(right, clip.right); }
-                    if (style.overflowY !== "visible") { top = Math.max(top, clip.top); bottom = Math.min(bottom, clip.bottom); }
-                  }
-                  if (right - left <= 0.5 || bottom - top <= 0.5) return "hidden";
-                  return left <= box.left + 0.5 && right >= box.right - 0.5 && top <= box.top + 0.5 && bottom >= box.bottom - 0.5 ? "whole" : "cut";
-                };
-                const time = [...summary.querySelectorAll("[data-mcp-meta] span")].find((span) => /^\d\d:\d\d(:\d\d)?$/.test(span.textContent ?? "")) ?? null;
-                return {
-                  titleWidth: summary.querySelector("[data-mcp-title]")!.getBoundingClientRect().width,
-                  badge: state(summary.querySelector("[data-testid=mcp-replay]")),
-                  chip: state(summary.querySelector("[data-link-pending]")),
-                  outcome: state(summary.querySelector("[data-mcp-outcome]")),
-                  time: state(time),
-                  glyphs: summary.querySelectorAll("svg").length,
-                };
-              });
-            /* A title cut by its ellipsis while any part of its metadata or the
-               server label is still drawn gave its width to a lower-value fact. */
-            const titleCutBeforeMeta: string[] = [];
-            for (const summary of document.querySelectorAll<HTMLElement>("[data-testid=mcp-call-card] > details > summary")) {
-              if (!visible(summary)) continue;
-              const title = summary.querySelector<HTMLElement>("[data-mcp-title]")!;
-              if (title.scrollWidth <= title.clientWidth + 0.5) continue;
-              const drawn = (element: HTMLElement | null, clip: HTMLElement) => {
-                if (!element || getComputedStyle(element).display === "none") return false;
-                const box = element.getBoundingClientRect();
-                const area = clip.getBoundingClientRect();
-                return box.width > 0.5 && box.left < area.right - 0.5 && box.right > area.left + 0.5 && box.top < area.bottom - 0.5 && box.bottom > area.top + 0.5;
-              };
-              const meta = summary.querySelector<HTMLElement>("[data-mcp-meta]");
-              const metaLeft = meta ? [...meta.querySelectorAll<HTMLElement>("span")].filter((span) => span.childElementCount === 0 && span.textContent?.trim() && drawn(span, meta)).map((span) => span.textContent!.trim()) : [];
-              const server = summary.querySelector<HTMLElement>("[data-mcp-server]");
-              if (drawn(server, summary.querySelector<HTMLElement>("[data-mcp-heading]") ?? summary)) metaLeft.push(server!.textContent!.trim());
-              if (metaLeft.length) titleCutBeforeMeta.push(`«${title.textContent}» beside ${metaLeft.join(", ")}`);
-            }
-            /* The dot between a duration and its tokens sits as far from each on a
-               group header as on the cards under it. */
-            const dotGap = (row: Element) => {
-              const tokens = row.querySelector<HTMLElement>("[data-context-tokens]");
-              const dot = tokens?.querySelector<HTMLElement>("[aria-hidden]");
-              const duration = tokens?.previousElementSibling;
-              if (!tokens || !dot || !duration || !visible(dot)) return null;
-              return Math.round((dot.getBoundingClientRect().left - duration.getBoundingClientRect().right) * 100) / 100;
-            };
-            const dotGaps = {
-              header: [...document.querySelectorAll("summary[data-tool-row=group]")].map(dotGap).filter((gap): gap is number => gap !== null),
-              card: [...document.querySelectorAll("[data-testid=mcp-call-card] [data-mcp-meta]")].map(dotGap).filter((gap): gap is number => gap !== null),
-            };
-            const coarse = matchMedia("(pointer: coarse)").matches;
-            const shortTargets = coarse
-              ? [...document.querySelectorAll<HTMLElement>("[data-testid=mcp-call-card] summary, summary[data-tool-row=group], button[data-tool-row=group]")]
-                .filter((target) => visible(target) && target.getBoundingClientRect().height < 44)
-                .map((target) => target.textContent?.slice(0, 60) ?? "")
-              : [];
-            return {
-              sections,
-              readyHrefs: [...document.querySelectorAll('a[data-testid="mcp-link-conversation"]')].map((link) => link.getAttribute("href") ?? ""),
-              pendingChips: [...document.querySelectorAll("[data-link-pending]")].map((chip) => chip.textContent ?? ""),
-              startingAnchors: document.querySelectorAll('a[href*="conversation_child_starting"]').length,
-              errorLines: [...document.querySelectorAll('[data-testid=mcp-call-card][data-state=error] > div')].map((line) => line.textContent ?? ""),
-              liveLinks: document.querySelectorAll("[data-evidence-engine=live] a").length,
-              /* A Viewer call never reads as the generic «viewer · tool» summary, in its
-                 card, a group header or a source-parsed row of a stopped script. */
-              viewerPrefixed: [...document.querySelectorAll("[data-mcp-title], [data-tool-row=group], [data-evidence-surface] li")]
-                .filter((node) => /(^|\s)viewer · /.test(node.textContent ?? "")).length,
-              cutTitles,
-              cutRowParts,
-              wholeOutcomes,
-              droppedMeta,
-              replayedStarting,
-              shortTargets,
-              titleCutBeforeMeta,
-              dotGaps,
-              overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
-            };
-          });
-          readings[key] = reading;
-          await page.screenshot({ path: path.join(OUT, `${key}-open.png`), fullPage: true });
-          expect(pageErrors).toEqual([]);
-
-          for (const section of reading.sections) {
-            const where = `${key} ${section.engine} ${section.surface}`;
-            // The agent calls of both engines are their own rows, never inside a group.
-            expect(section.agentCardsInGroups, where).toBe(0);
-            if (section.engine === "claude") {
-              // Claude writes no batches: no group holds a Viewer call.
-              expect(section.groups.reduce((sum, group) => sum + group.cards, 0), where).toBe(0);
-              expect(section.standaloneTitles.length, where).toBe(9);
-              continue;
-            }
-            // Codex: batch A (3, one failed), batch B's two reads, the stopped script's
-            // returned call and the call it never finished, each one named card.
-            expect(section.groups.map((group) => group.cards), where).toEqual([3, 2, 2]);
-            for (const group of section.groups) expect(group.counted, `${where} ${group.header}`).toBe(group.block ? null : group.cards);
-            for (const group of section.groups) expect(group.members, `${where} ${group.header}`).toBe(group.cards);
-            expect(section.groups.flatMap((group) => group.titles), where).toEqual(folded);
-            expect(section.groups.map((group) => group.errorCards), where).toEqual([1, 0, 1]);
-            expect(section.groups.map((group) => group.failedRows), where).toEqual([0, 0, 0]);
-            // Two spawns, a message, the seat message and the direct call stand alone.
-            expect(section.standaloneTitles.length, where).toBe(5);
-          }
-          // The ready child links in every section, the seat in every section; the starting child never does.
-          expect(reading.readyHrefs.filter((href) => href === "#c=conversation_child_ready").length).toBe(4 * 2 + 2);
-          expect(reading.readyHrefs.filter((href) => href === "#c=conversation_seat").length).toBe(4);
-          expect(reading.startingAnchors).toBe(0);
-          expect(reading.pendingChips).toEqual(Array(4).fill(t("mcp.link.pending")));
-          // The rejected lesson in all four sections, the stopped script's call in the two Codex ones.
-          expect(reading.errorLines.length).toBe(6);
-          expect(reading.errorLines.filter((line) => line.includes("Input validation error: rule must not be empty")).length).toBe(4);
-          expect(reading.errorLines.filter((line) => line.includes("flow_review: request timed out")).length).toBe(2);
-          expect(reading.liveLinks).toBe(0);
-          expect(reading.viewerPrefixed).toBe(0);
-          expect(reading.cutTitles).toEqual([]);
-          // No part of a row is cut by its own edge: the starting spawn's word and glyph and the
-          // retryable failure's badge and glyph are whole in every section, metadata leaves whole.
-          expect(reading.cutRowParts).toEqual([]);
-          // The starting chip is the row's one clock: no outcome glyph repeats it.
-          expect(reading.wholeOutcomes.starting ?? 0).toBe(0);
-          expect(reading.wholeOutcomes.error).toBe(6);
-          // A wide window keeps every row whole; narrower ones give the title its width first.
-          if (frame.width >= 1000) expect(reading.droppedMeta).toBe(0);
-          // The replayed starting spawn keeps its title floor, badge, word and glyph whole in
-          // every section, and its time is whole or wholly out of view, never a fragment.
-          expect(reading.replayedStarting.length).toBe(4);
-          for (const row of reading.replayedStarting) {
-            expect(row.titleWidth).toBeGreaterThanOrEqual(95.5);
-            expect([row.badge, row.chip, row.outcome]).toEqual(["whole", "whole", "absent"]);
-            // The tool's own icon and the chip's clock.
-            expect(row.glyphs).toBe(2);
-            expect(["whole", "hidden"]).toContain(row.time);
-          }
-          expect(reading.shortTargets).toEqual([]);
-          // A title keeps its natural width until the metadata and the server label have left.
-          expect(reading.titleCutBeforeMeta).toEqual([]);
-          // Header and cards space «880ms · ~4» alike.
-          expect(reading.dotGaps.header.length).toBeGreaterThan(0);
-          expect(reading.dotGaps.card.length).toBeGreaterThan(0);
-          expect(new Set([...reading.dotGaps.header, ...reading.dotGaps.card]).size, JSON.stringify(reading.dotGaps)).toBe(1);
-          expect(reading.overflowX).toBe(0);
-
-          // The ready chip opens the child's conversation.
-          await page.locator('a[data-testid="mcp-link-conversation"][href="#c=conversation_child_ready"]').first().click();
-          expect(new URL(page.url()).hash).toBe("#c=conversation_child_ready");
-        } finally {
-          await context.close();
-        }
-      }
-      fs.writeFileSync(path.join(EVIDENCE, "frames.json"), `${JSON.stringify(readings, null, 2)}\n`);
-    } finally {
-      await browser?.close();
-      served.stop();
-    }
-  }, 480_000);
-});
 
 describe("older history of a long conversation keeps its rows, its frames and its text", () => {
   /*
@@ -4725,7 +4210,7 @@ describe("own-message step row", () => {
     const rows = Array.from(scroller.querySelectorAll<HTMLElement>("[data-own-message]"));
     const current = rows[rows.length - 1 - fromEnd];
     let reply: Element | null = current?.nextElementSibling ?? null;
-    while (reply && reply.getAttribute("data-feed-kind") !== "prose") reply = reply.nextElementSibling;
+    while (reply && reply.getAttribute("data-feed-kind") !== "answer") reply = reply.nextElementSibling;
     const replyTop = reply?.getBoundingClientRect().top ?? Infinity;
     const row = document.querySelector("[data-own-steps]");
     const strip = document.querySelector("[data-feed-jump-strip]");
@@ -4739,7 +4224,7 @@ describe("own-message step row", () => {
       place: !row ? null : row.closest("[data-composer-row-controls]") ? "bottom-row" : row.closest("[data-composer-status-line]") ? "phone-line" : "own-row",
       wayBackFloats: strip && pill ? getComputedStyle(strip).position === "absolute" && cut(pill, feed) > 1 : null,
       own: rows.length,
-      machine: scroller.querySelectorAll('[data-feed-kind="tmsg"]').length,
+      machine: scroller.querySelectorAll('[data-agent-message]').length,
       landedAt: current ? Math.round(current.getBoundingClientRect().top - feed.top) : null,
       atFeedEnd: scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1,
       replyOnScreen: replyTop >= feed.top && replyTop < feed.bottom,
@@ -5445,7 +4930,7 @@ describe("own-message step row", () => {
               const rows = Array.from(document.querySelectorAll<HTMLElement>("[data-own-message]"));
               const last = rows.at(-1);
               let reply = last?.nextElementSibling;
-              while (reply && !reply.matches('[data-feed-kind="prose"]')) reply = reply.nextElementSibling;
+              while (reply && !reply.matches('[data-feed-kind="answer"]')) reply = reply.nextElementSibling;
               return reply?.textContent ?? "";
             });
             if (!reply.includes("Agreed: the search lane merges as soon as the browser check passes")) failures.push(`${size.name} ${engine}: the answer was trimmed: ${reply.slice(0, 80)}`);
@@ -5461,7 +4946,7 @@ describe("own-message step row", () => {
           await arrive(page, "voice", 1);
           await arrive(page, "replies", 20);
           await page.waitForTimeout(650);
-          const voice = page.locator('[data-feed-kind="voice"]');
+          const voice = page.locator("[data-own-message]:has([data-spoken])");
           if (await voice.getAttribute("data-own-message") === null) failures.push(`${size.name}: voice has no own-message marker`);
           const atTail = await place(page);
           if (atTail.count !== "8 / 8+") failures.push(`${size.name}: voice count ${atTail.count}`);
@@ -6628,8 +6113,8 @@ describe("Codex history paging rendered parity", () => {
           expect(await page.locator(`[data-feed-key="${openKey}"][data-original-open-call]`).count()).toBe(1);
           await page.screenshot({ path: path.join(out, `start-${width}-${locale}.png`) });
           expect(await page.locator('[data-user-bubble]').filter({ hasText: "Inspect the fixture" }).count()).toBe(1);
-          const group = page.locator('[data-feed-kind="cmd-group"]').last();
-          await group.locator('[data-tool-row="group"]').first().click();
+          const group = page.locator('[data-feed-kind="block"]').last();
+          await group.locator('[data-block-line], [data-call] > .tl-body > button').first().click();
           await group.evaluate(node => node.scrollIntoView({ block: "start" }));
           expect(await group.innerText()).toContain("second");
           await page.evaluate(() => { for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = 0; } });
@@ -8636,3 +8121,253 @@ const UNCONFIRMED_TEXT = {
     "Розклад нічних перевірок лиши як є.",
   ],
 } as const;
+
+/* The conversation as one line of points (docs/design/conversation-rewrite):
+   the same talk written by Claude Code and by Codex, on the desktop and on the
+   phone, and a turn each engine really ran, played back. Frames go to
+   `$LLV_EVIDENCE_DIR/timeline`. */
+describe("the timeline feed", () => {
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "timeline");
+  const NOW = new Date("2026-12-22T09:30:00.000Z");
+  const SIZES = [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 568 }];
+  const LOOKS = [["en", "light"], ["uk", "dark"], ["en", "dark"], ["uk", "light"]] as const;
+  const FEED = "[data-log-feed-scroller]";
+  const rest = (page: import("playwright-core").Page) => page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+
+  /** What a frame must hold at every place the feed can rest. */
+  const measure = (page: import("playwright-core").Page) => page.evaluate((selector) => {
+    const scroller = document.querySelector<HTMLElement>(selector)!;
+    const phone = window.innerWidth < 768;
+    const faults: string[] = [];
+    const box = (element: Element) => element.getBoundingClientRect();
+    const name = (element: Element) => `${element.className || element.tagName} "${(element.textContent ?? "").slice(0, 40)}"`;
+    if (document.documentElement.scrollWidth > window.innerWidth) faults.push(`the page scrolls sideways to ${document.documentElement.scrollWidth}`);
+    if (scroller.scrollWidth > scroller.clientWidth) faults.push(`the feed scrolls sideways to ${scroller.scrollWidth}`);
+    for (const element of scroller.querySelectorAll<HTMLElement>(".tl-line, .tl-head, .tl-own, .tl-prose, .tl-thought, .tl-figures, .tl-icon, .tl-status")) {
+      const { left, right, width } = box(element);
+      if (width && (left < box(scroller).left - 0.5 || right > box(scroller).left + scroller.clientWidth + 0.5)) faults.push(`${name(element)} leaves the feed`);
+    }
+    for (const line of scroller.querySelectorAll<HTMLElement>(".tl-line")) {
+      const cut = line.querySelector(".tl-cut, .tl-whole"), figures = line.querySelector(".tl-figures");
+      if (cut && figures && box(cut).right > box(figures).left + 0.5) faults.push(`${name(line)} runs into its figures`);
+      if (!line.querySelector(".tl-whole") && !line.matches(".tl-failed") && box(line).height > (phone ? 44.5 : 28.5)) faults.push(`${name(line)} takes ${box(line).height} px`);
+    }
+    for (const row of scroller.querySelectorAll<HTMLElement>(".tl-row, .tl-head, .tl-own-main")) {
+      const parts = [...row.children].filter((part) => box(part).width && getComputedStyle(part).position !== "absolute");
+      for (let i = 1; i < parts.length; i += 1) if (box(parts[i - 1]!).right > box(parts[i]!).left + 0.5 && box(parts[i - 1]!).bottom > box(parts[i]!).top + 0.5) faults.push(`${name(parts[i - 1]!)} covers ${name(parts[i]!)}`);
+    }
+    for (const cause of scroller.querySelectorAll<HTMLElement>(".tl-cause")) if (cause.scrollWidth > cause.clientWidth + 1 || cause.scrollHeight > cause.clientHeight + 1) faults.push(`${name(cause)} is cut`);
+    for (const cell of scroller.querySelectorAll<HTMLElement>(".tl-prose :is(th, td)")) for (const text of cell.childNodes) {
+      if (/\s/.test(text.textContent ?? "")) continue;
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      if (range.getClientRects().length > 1) faults.push(`a table breaks "${text.textContent}" in two`);
+    }
+    if (phone) for (const button of scroller.querySelectorAll<HTMLElement>(".tl button:not(.tl-tile), .tl a.tl-line")) {
+      const { width, height } = box(button);
+      if (width && (height < 43.5 || width < 43.5)) faults.push(`${name(button)} is ${Math.round(width)}×${Math.round(height)}`);
+    }
+    if (phone) for (const prose of scroller.querySelectorAll<HTMLElement>(".tl-prose")) if (box(prose).left > 32.5) faults.push(`an answer starts ${box(prose).left} px from the edge`);
+    const ground = getComputedStyle(document.documentElement).getPropertyValue("--color-canvas").trim();
+    let under: HTMLElement | null = scroller;
+    while (under && /^(transparent|rgba\(.*, 0\))$/.test(getComputedStyle(under).backgroundColor)) under = under.parentElement;
+    const probe = document.createElement("i");
+    probe.style.background = "var(--color-canvas)";
+    document.body.append(probe);
+    if (under && getComputedStyle(under).backgroundColor !== getComputedStyle(probe).backgroundColor) faults.push(`the feed lies on ${getComputedStyle(under).backgroundColor}, not on the canvas ${ground}`);
+    probe.remove();
+    return {
+      faults,
+      rows: [...scroller.querySelectorAll<HTMLElement>("[data-row-key]")].map((row) => `${row.dataset.feedKind}: ${[...row.querySelectorAll("[data-call-title], [data-block-line] > .tl-cut, [data-tts-body], .tl-thought, .tl-own-body > span, [data-context-tokens], [data-duration]")].map((part) => part.textContent).join(" / ")}`),
+      height: scroller.scrollHeight, view: scroller.clientHeight,
+    };
+  }, FEED);
+
+  for (const { width, height } of SIZES) browserTest(`Claude and Codex read alike at ${width}×${height}`, async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-timeline-")), FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    const faults: string[] = [];
+    try {
+      const looks = (["work", "done"] as const).flatMap((scene) => LOOKS.flatMap(([lang, theme]) => (["pane", "orchestrator"] as const)
+        .filter((surface) => surface === "pane" || (scene === "work" && theme === "dark")).map((surface) => ({ scene, lang, theme, surface }))));
+      /* Every look is a page of its own, so they are drawn side by side. */
+      await Promise.all(looks.map(async ({ scene, lang, theme, surface }) => {
+        const read: string[][] = [];
+        for (const engine of ["claude", "codex"] as const) {
+          const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&engine=${engine}&scene=${scene}&lang=${lang}&surface=${surface}`,
+            { width, height }, theme, lang, "reduce", width < 768, 1, NOW);
+          try {
+            const at = `${engine}-${surface}-${scene}-${width}-${lang}-${theme}`;
+            await page.locator("[data-live-point], [data-answer]").last().waitFor();
+            await rest(page);
+            const { faults: found, rows, height: tall, view } = await measure(page);
+            faults.push(...found.map((fault) => `${at}: ${fault}`), ...pageErrors.map((error) => `${at}: ${error}`));
+            read.push(rows);
+            /* The end first, then a screen at a time up to the start. */
+            const screens = surface === "orchestrator" ? 1 : width === 1440 ? 3 : 5;
+            for (let shot = 0; shot < screens; shot += 1) {
+              await page.evaluate(([selector, top]) => {
+                const scroller = document.querySelector(selector as string)!;
+                /* The reader's own hand lets go of the end first. */
+                if (scroller.scrollHeight - scroller.clientHeight - (top as number) > 4) scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
+                scroller.scrollTop = top as number;
+              }, [FEED, Math.max(0, tall - view - shot * view * 0.86)] as const);
+              await rest(page);
+              await page.screenshot({ path: path.join(OUT, `${at}-${shot}.png`) });
+            }
+          } finally { await context.close(); }
+        }
+        /* The two engines count context in their own way; everything a reader reads is the same. */
+        const words = (rows: string[]) => rows.map((row) => row.replace(/\s\/\s[^/]*(tok|ток)[^/]*/g, "").replace(/, (lines|рядки) 1–200/, ""));
+        const [claude, codex] = [words(read[0]!), words(read[1]!)];
+        claude.forEach((row, at) => { if (row !== codex[at]) faults.push(`${surface}-${scene}-${lang}: Claude reads "${row}", Codex "${codex[at]}"`); });
+        if (claude.length !== codex.length) faults.push(`${surface}-${scene}-${lang}: ${claude.length} rows in Claude, ${codex.length} in Codex`);
+      }));
+    } finally { await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
+  }, 240_000);
+
+  browserTest("what a press opens fits its row, and new rows are counted below a reader", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-timeline-")), FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    const faults: string[] = [];
+    try {
+      const looks = SIZES.flatMap((size) => ([["en", "light", "claude"], ["uk", "dark", "codex"]] as const).map(([lang, theme, engine]) => ({ ...size, lang, theme, engine })));
+      await Promise.all(looks.map(async ({ width, height, lang, theme, engine }) => {
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&engine=${engine}&scene=work&lang=${lang}`, { width, height }, theme, lang, "reduce", width < 768, 1, NOW);
+        const at = `${engine}-${width}-${lang}-${theme}`;
+        const frame = async (state: string) => {
+          await rest(page);
+          const { faults: found } = await measure(page);
+          faults.push(...found.map((fault) => `${at} ${state}: ${fault}`));
+          await page.screenshot({ path: path.join(OUT, `open-${at}-${state}.png`) });
+        };
+        /** The row pressed stays under the finger while it opens. */
+        const press = async (selector: string, state: string) => {
+          const target = page.locator(selector).last();
+          /* At the end the feed is followed; further up the reader's own hand let go of it. */
+          if (state !== "end") await target.evaluate((row, feed) => {
+            row.closest(feed)!.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
+            row.scrollIntoView({ block: "center" });
+          }, FEED);
+          await page.waitForTimeout(400);
+          const before = (await target.boundingBox())!.y;
+          await target.click();
+          await rest(page);
+          const moved = Math.round((await target.boundingBox())!.y - before);
+          if (Math.abs(moved) > 1) faults.push(`${at} ${state}: the pressed row moved ${moved} px`);
+          await frame(state);
+        };
+        try {
+          await page.locator("[data-live-point]").waitFor();
+          await rest(page);
+          await press("[data-call]:not([data-failed]):not([data-agent-row]) > .tl-body > button", "end");
+          await press("[data-block-line]", "block");
+          if (await page.locator("[data-block=open]").count() !== 1) faults.push(`${at}: the pressed block did not open`);
+          await press("[data-failed] .tl-failed", "failure");
+          if (!/184[.,]20/.test(await page.locator("[data-detail-output]").last().innerText())) faults.push(`${at}: the opened failure does not show its output`);
+          await press("[data-call]:not([data-failed]):not([data-agent-row]) > .tl-body > button[aria-expanded=false]", "command");
+          await page.locator("[data-step-menu]").last().scrollIntoViewIfNeeded();
+          await page.locator("[data-step-menu]").last().click();
+          const menu = (await page.locator(".tl-menu:popover-open").boundingBox())!;
+          if (menu.x < 0 || menu.y < 0 || menu.x + menu.width > width || menu.y + menu.height > height) faults.push(`${at}: the step's menu leaves the window`);
+          await frame("menu");
+          await page.keyboard.press("Escape");
+          /* A reader further up is told how much came, and is left in place. */
+          await page.evaluate((selector) => {
+            const scroller = document.querySelector(selector)!;
+            scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
+            scroller.scrollTop = 200;
+          }, FEED);
+          await page.waitForTimeout(700);
+          const before = await page.locator(FEED).evaluate((node) => node.scrollTop);
+          await page.evaluate(() => (window as unknown as { timeline: { arrive(kind: string): void } }).timeline.arrive("say"));
+          await rest(page);
+          if (await page.locator(FEED).evaluate((node) => node.scrollTop) !== before) faults.push(`${at}: an arriving answer moved the reader`);
+          const pill = (await page.locator("[data-feed-jump-pill]").innerText()).trim();
+          if (pill !== translate(lang, "feed.newCount", { count: 1 })) faults.push(`${at}: the way back reads "${pill}"`);
+          await frame("new");
+          faults.push(...pageErrors.map((error) => `${at}: ${error}`));
+        } finally { await context.close(); }
+      }));
+    } finally { await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
+  }, 120_000);
+
+  for (const engine of ["claude", "codex"] as const) for (const width of [1440, 390]) browserTest(`a recorded ${engine} turn plays back without a jump at ${width} px`, async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-timeline-")), FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const thoughts of [0, 1]) for (const reader of ["end", "middle"] as const) {
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&engine=${engine}&scene=live&lang=en&thoughts=${thoughts}`,
+          { width, height: width === 390 ? 844 : 900 }, "light", "en", "no-preference", width < 768);
+        try {
+          await page.locator("[data-live-point]").waitFor();
+          await rest(page);
+          if (reader === "middle") {
+            await page.locator(FEED).hover();
+            await page.mouse.wheel(0, -500);
+            await page.waitForTimeout(400);
+          }
+          /* Every painted frame of the playback, read in the page: which row
+             stands where, and whether a row became another element. */
+          const read = await page.evaluate(async ({ selector, following }) => {
+            const scroller = document.querySelector<HTMLElement>(selector)!;
+            const nodes = new Map<string, Element>(), born = new Map<string, string>();
+            const out = { frames: 0, remounted: [] as string[], left: [] as string[], offEnd: -Infinity, moved: [] as string[], down: [] as string[], blank: 0 };
+            let before: Map<string, number> | null = null;
+            let on = true;
+            const top = scroller.getBoundingClientRect().top;
+            const watch = () => {
+              out.frames += 1;
+              const now = new Map<string, number>();
+              for (const row of scroller.querySelectorAll<HTMLElement>("[data-row-key]")) {
+                const key = row.dataset.rowKey!;
+                const known = nodes.get(key);
+                if (known && known !== row && known.isConnected) out.remounted.push(`two ${key}`);
+                else if (known && known !== row) out.remounted.push(key);
+                nodes.set(key, row);
+                born.set(key, row.dataset.feedKind!);
+                now.set(key, row.getBoundingClientRect().top - top);
+              }
+              for (const key of before?.keys() ?? []) if (!now.has(key)) out.left.push(`${born.get(key)} ${key}`);
+              const visible = [...now].filter(([key, at]) => at > -40 && at < scroller.clientHeight && before?.has(key));
+              if (!now.size) out.blank += 1;
+              if (following) {
+                /* The end is the live point; the phone may rest a few pixels of
+                   the blank under it short, so that its first line is whole. */
+                const point = scroller.querySelector("[data-live-point]");
+                if (point) out.offEnd = Math.max(out.offEnd, Math.round(point.getBoundingClientRect().bottom - top - scroller.clientHeight));
+                /* A follower's feed only ever goes up. */
+                for (const [key, at] of visible) if (at - before!.get(key)! > 1) out.down.push(`${key} +${Math.round(at - before!.get(key)!)}`);
+              } else for (const [key, at] of visible) if (Math.abs(at - before!.get(key)!) > 1) out.moved.push(`${key} ${Math.round(at - before!.get(key)!)}`);
+              before = now;
+            };
+            /* The feed settles its place in a resize observer, after layout and
+               before paint. One made later reads what that frame paints. */
+            const beat = document.body.appendChild(document.createElement("i"));
+            beat.style.cssText = "position:fixed;left:-9px;top:0;height:1px;width:1px";
+            const seen = new ResizeObserver(watch);
+            seen.observe(beat);
+            const tick = () => { beat.style.width = beat.style.width === "1px" ? "2px" : "1px"; if (on) requestAnimationFrame(tick); };
+            requestAnimationFrame(tick);
+            const steps = await (window as unknown as { timeline: { play(every: number): Promise<number> } }).timeline.play(60);
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            on = false;
+            seen.disconnect();
+            return { ...out, steps, rows: nodes.size };
+          }, { selector: FEED, following: reader === "end" });
+          await page.screenshot({ path: path.join(OUT, `play-${engine}-${width}-${reader}${thoughts ? "-thoughts" : ""}.png`) });
+          fs.writeFileSync(path.join(OUT, `play-${engine}-${width}-${reader}${thoughts ? "-thoughts" : ""}.json`), JSON.stringify(read, null, 1));
+          expect(read.steps).toBeGreaterThan(40);
+          expect(read.frames).toBeGreaterThan(100);
+          expect({ thoughts, reader, remounted: read.remounted, left: read.left, blank: read.blank, down: read.down, moved: read.moved, atEnd: reader === "middle" || read.offEnd <= 0, pageErrors })
+            .toEqual({ thoughts, reader, remounted: [], left: [], blank: 0, down: [], moved: [], atEnd: true, pageErrors: [] });
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); served.stop(); }
+  }, 120_000);
+});

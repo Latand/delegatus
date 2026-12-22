@@ -5,7 +5,7 @@ import { setLocale } from "@/lib/i18n";
 import { encodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText.legacy.fixture";
 import { captureSelectedContext, taskReferencePrelude, withSelectedTasks } from "@/lib/selection/selectedContext";
 
-import { FeedItem } from "./FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { createFeedSession, type Item } from "./parse";
 
 /**
@@ -51,7 +51,7 @@ test("the transcript row renders the same badge the composer showed", () => {
   setLocale("en");
   const items = userItems(encodeCodexStructuredUserText("Look at that one.", undefined, REFERENCE));
   const user = items.find((item) => item.kind === "user")!;
-  const html = renderToStaticMarkup(<FeedItem item={user} />);
+  const html = renderToStaticMarkup(<TimelineItem item={user} />);
   expect(html).toContain("Worker A");
   expect(html).toMatch(/aria-label="[^"]*Worker A[^"]*"/);
   expect(html).toContain("Look at that one.");
@@ -73,7 +73,7 @@ test("a row sent with an explicit empty selection carries the reference and show
      reference survives the round trip — while the row itself stays clean: a chip
      repeating that over every bare operator message is the noise of #1148. */
   expect(user.kind === "user" && user.selectedContext).toEqual(empty);
-  const html = renderToStaticMarkup(<FeedItem item={user} />);
+  const html = renderToStaticMarkup(<TimelineItem item={user} />);
   expect(html).toContain("Anything running?");
   expect(html).not.toContain("data-selected-context");
   expect(html.toLowerCase()).not.toContain("nothing selected");
@@ -83,7 +83,7 @@ test("a row with no reference renders no badge markup at all", () => {
   setLocale("en");
   const items = userItems(encodeCodexStructuredUserText("Look at that one."));
   const user = items.find((item) => item.kind === "user")!;
-  expect(renderToStaticMarkup(<FeedItem item={user} />)).not.toContain("data-selected-context");
+  expect(renderToStaticMarkup(<TimelineItem item={user} />)).not.toContain("data-selected-context");
 });
 
 /* Task chips (the card's «Ask» button): the references the operator attached
@@ -100,7 +100,7 @@ test("a sent message with task chips shows them in the history and hides the sea
   const items = userItems(encodeCodexStructuredUserText(seatText, undefined, reference));
   const user = items.find((item) => item.kind === "user")!;
   expect(user.kind === "user" && user.selectedContext).toEqual(reference);
-  const html = renderToStaticMarkup(<FeedItem item={user} />);
+  const html = renderToStaticMarkup(<TimelineItem item={user} />);
   expect(html).toContain(`data-task-badge="${TASK_A}"`);
   expect(html).toContain(`data-task-badge="${TASK_B}"`);
   expect(html).toContain("Fix the mobile board");
@@ -118,7 +118,7 @@ test("task chips on a message sent with no selected conversation still render", 
   });
   const tasks = [{ id: TASK_A, title: "Fix the mobile board" }];
   const items = userItems(encodeCodexStructuredUserText(`${taskReferencePrelude(tasks)}\nStart this.`, undefined, withSelectedTasks(empty, tasks)));
-  const html = renderToStaticMarkup(<FeedItem item={items.find((item) => item.kind === "user")!} />);
+  const html = renderToStaticMarkup(<TimelineItem item={items.find((item) => item.kind === "user")!} />);
   expect(html).toContain(`data-task-badge="${TASK_A}"`);
   expect(html).not.toContain("data-selected-context");
 });
@@ -126,7 +126,7 @@ test("task chips on a message sent with no selected conversation still render", 
 test("a message whose text merely mentions a task id keeps its text whole", () => {
   setLocale("en");
   const items = userItems(encodeCodexStructuredUserText(`What happened to ${TASK_A}?`, undefined, REFERENCE));
-  const html = renderToStaticMarkup(<FeedItem item={items.find((item) => item.kind === "user")!} />);
+  const html = renderToStaticMarkup(<TimelineItem item={items.find((item) => item.kind === "user")!} />);
   expect(html).toContain(TASK_A);
   expect(html).not.toContain("data-task-badge");
 });
@@ -140,7 +140,7 @@ for (const engine of ["codex", "claude"] as const) {
     const record = engine === "codex" ? { timestamp: "2026-10-02T09:00:00.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } }
       : { type: "user", uuid: "legacy-task", timestamp: "2026-10-02T09:00:00.000Z", message: { role: "user", content: text } };
     const item = session.feed([JSON.stringify(record)], 0, false).items.find((row) => row.item.kind === "user")!.item;
-    const html = renderToStaticMarkup(<FeedItem item={item} />);
+    const html = renderToStaticMarkup(<TimelineItem item={item} />);
     expect(html).toContain(`data-task-badge="${TASK_A}"`);
     expect(html).toContain("Fix __init__.py (#42)");
     expect(html).toContain("start this one");

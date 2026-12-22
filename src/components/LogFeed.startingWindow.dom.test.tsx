@@ -348,12 +348,15 @@ function rerender(root: Root, file: FileEntry): void {
 /** Every rendering of the prompt the window can show: the optimistic launch
     bubble, the transcript's relay card, a transcript user bubble. */
 function promptRenderings(host: HTMLElement): number {
-  return [...host.querySelectorAll('[data-outbox-entry], [data-feed-kind="tmsg"], [data-feed-kind="user"]')]
-    .filter((row) => !row.parentElement?.closest('[data-outbox-entry], [data-feed-kind="tmsg"], [data-feed-kind="user"]')).length;
+  return [...host.querySelectorAll('[data-outbox-entry], [data-feed-kind="message"], [data-feed-kind="user"]')]
+    .filter((row) => !row.parentElement?.closest('[data-outbox-entry], [data-feed-kind="message"], [data-feed-kind="user"]')).length;
 }
 
 function footerTimer(host: HTMLElement): string | null {
-  return host.querySelector('[data-turn-status="running"] [role="timer"]')?.textContent ?? null;
+  /* The point counts its step; a press says how long the turn runs. */
+  const status = host.querySelector<HTMLButtonElement>('[data-turn-status="running"] .tl-status[aria-expanded="false"]');
+  if (status) flushSync(() => status.click());
+  return host.querySelector("[data-status-more] > span")?.textContent?.replace("This turn: ", "") ?? null;
 }
 
 function headerActivity(host: HTMLElement): string | null {
@@ -387,14 +390,14 @@ test("issue 1398: the stage's INTERNAL prompt renders exactly once before and af
   /* The scanned transcript adopts the launch: still exactly one. */
   now = T0 + 60_000;
   rerender(root, adopted(conversationId, launchId));
-  expect(host.querySelectorAll('[data-feed-kind="tmsg"]')).toHaveLength(1);
+  expect(host.querySelectorAll('[data-feed-kind="message"]')).toHaveLength(1);
   expect(promptRenderings(host)).toBe(1);
 
   /* The agent answers and the launch facts retire from the row: still one. */
   tailLines = answeredRecords;
   now = T0 + 70_000;
   rerender(root, answered(conversationId, launchId));
-  expect(host.querySelectorAll('[data-feed-kind="tmsg"]')).toHaveLength(1);
+  expect(host.querySelectorAll('[data-feed-kind="message"]')).toHaveLength(1);
   expect(promptRenderings(host)).toBe(1);
 });
 
@@ -407,7 +410,7 @@ test("issue 1397: working… carries the elapsed time from the launch admission 
      working… with a running duration; the header carries the working dot. */
   const { host, root } = render(placeholder(conversationId, launchId));
   const footer = host.querySelector('[data-turn-status="running"]');
-  expect(footer?.textContent).toContain("working…");
+  expect(footer?.textContent).toContain("Working");
   expect(footerTimer(host)).toBe("45s");
   expect(headerActivity(host)).toBe("working");
 
@@ -848,14 +851,14 @@ test("seat confirm, Claude SDK record: one mandate card and no mandate text outs
     now = RECORD_AT + 1_000;
     rerender(root, claudeAdopted());
     expect(host.querySelectorAll("[data-mandate-card]")).toHaveLength(1);
-    expect(host.querySelectorAll('[data-feed-kind="sysmsg"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-feed-kind="notice"]')).toHaveLength(0);
     expect(mandateTextOutsideCard(host)).toBe(false);
 
     answerEvidence();
     for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0));
     /* The record is now the card itself, and the held one has stepped aside. */
     expect(host.querySelectorAll("[data-mandate-card]")).toHaveLength(1);
-    expect(host.querySelectorAll('[data-feed-kind="sysmsg"] [data-mandate-card]')).toHaveLength(1);
+    expect(host.querySelectorAll('[data-feed-kind="card"] [data-mandate-card]')).toHaveLength(1);
     expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(0);
     expect(mandateTextOutsideCard(host)).toBe(false);
   } finally {
@@ -902,7 +905,7 @@ test("seat confirm: a mandate opened before the hand-over is still open on the t
     now = RECORD_AT + 1_000;
     rerender(root, { ...adopted(conversationId, launchId), engine: "claude", fmt: "claude", root: "claude-projects" } as FileEntry);
     for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0));
-    const handedOver = host.querySelector('[data-feed-kind="sysmsg"] [data-mandate-card]');
+    const handedOver = host.querySelector('[data-feed-kind="card"] [data-mandate-card]');
     expect(handedOver).not.toBeNull();
     expect(handedOver!.querySelector("details")!.hasAttribute("open")).toBe(true);
     expect(handedOver!.textContent).toContain("Pinned mandate");
@@ -953,7 +956,7 @@ test(`seat hand-over: the opened mandate survives the answered row with instant 
     now = RECORD_AT + 1_000;
     rerender(root, { ...answered(conversationId, launchId), engine: "claude", fmt: "claude", root: "claude-projects" } as FileEntry);
     for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0));
-    const handedOver = host.querySelector('[data-feed-kind="sysmsg"] [data-mandate-card]');
+    const handedOver = host.querySelector('[data-feed-kind="card"] [data-mandate-card]');
     expect(handedOver).not.toBeNull();
     expect(handedOver!.querySelector("details")!.hasAttribute("open")).toBe(true);
     expect(handedOver!.textContent).toContain("Pinned mandate");
@@ -1196,7 +1199,7 @@ test("rotation mandate survives live adoption, warm reopen and cold catalog open
     resetHeldMandatesForTests(); resetMessageProvenanceCacheForTests();
     const cold = render(file);
     expect(cold.host.querySelectorAll("[data-user-bubble]")).toHaveLength(0);
-    expect(cold.host.querySelectorAll('[data-feed-kind="sysmsg"]')).toHaveLength(0);
+    expect(cold.host.querySelectorAll('[data-feed-kind="notice"]')).toHaveLength(0);
     await settleEvidence(); assertCard(cold.host);
     tailLines = [record("paste-uuid", ANSWER_AT)]; tailStart = 500;
     rerender(cold.root, { ...file, size: 4 }); await settleEvidence();
@@ -1218,7 +1221,7 @@ test("a cold SDK row waits for its first provenance read without a pending outbo
   globalThis.fetch = (async () => { await gate; return { ok: true, status: 200, json: async () => ({ messages: { "cold-sdk-uuid": { origin: "operator" } }, occurrences: [] }) } as Response; }) as unknown as typeof fetch;
   try {
     const { host } = render({ ...answered("conversation_cold_sdk", "cold-sdk-launch"), engine: "claude", fmt: "claude", launch: undefined } as FileEntry);
-    expect(host.querySelectorAll('[data-feed-kind="sysmsg"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-feed-kind="notice"]')).toHaveLength(0);
     expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(0);
     release();
     for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1242,11 +1245,11 @@ test("an ordinary cold SDK row renders after the first empty provenance answer",
   }) as unknown as typeof fetch;
   try {
     const { host } = render({ ...answered("conversation_ordinary_sdk", "ordinary-sdk-launch"), engine: "claude", fmt: "claude", launch: undefined } as FileEntry);
-    expect(host.querySelectorAll('[data-feed-kind="sysmsg"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-feed-kind="notice"]')).toHaveLength(0);
     release();
     for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0));
     expect(reads).toBe(1);
-    expect(host.querySelectorAll('[data-feed-kind="sysmsg"]')).toHaveLength(1);
+    expect(host.querySelectorAll('[data-feed-kind="notice"]')).toHaveLength(1);
     expect(host.textContent).toContain(text);
     expect(host.querySelectorAll("[data-user-bubble], [data-mandate-card]")).toHaveLength(0);
   } finally { release(); globalThis.fetch = realFetch; }
@@ -1275,12 +1278,12 @@ for (const firstRead of ["503", "network rejection", "malformed JSON", "empty su
     try {
       for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0));
       if (firstRead !== "immediate success") {
-        expect(host.querySelectorAll('[data-feed-kind="sysmsg"]')).toHaveLength(1);
+        expect(host.querySelectorAll('[data-feed-kind="notice"]')).toHaveLength(1);
         expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(0);
       }
       await new Promise((resolve) => setTimeout(resolve, 150));
       expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
-      expect(host.querySelectorAll('[data-feed-kind="sysmsg"] summary, [data-mandate-card]')).toHaveLength(0);
+      expect(host.querySelectorAll('[data-feed-kind="notice"] [aria-expanded], [data-mandate-card]')).toHaveLength(0);
       expect(host.textContent).toContain(text);
       expect(reads).toBe(firstRead === "immediate success" ? 1 : 2);
     } finally {
@@ -1325,9 +1328,9 @@ test("provenance recovery preserves human input, agent relays, scaffold, tool re
     expect(bubbles.some((text) => text?.includes("Recover this operator delivery"))).toBe(true);
     expect(bubbles.some((text) => text?.includes("Explicit human input"))).toBe(true);
     expect(bubbles.some((text) => text?.includes("Typed human input"))).toBe(true);
-    expect(host.querySelectorAll('[data-feed-kind="sysmsg"] summary')).toHaveLength(2);
-    expect(host.querySelectorAll('[data-feed-kind="tool"]')).toHaveLength(1);
-    expect(host.textContent).toContain("internal");
+    expect(host.querySelectorAll('[data-feed-kind="notice"] [aria-expanded]')).toHaveLength(2);
+    expect(host.querySelectorAll('[data-tool-row]')).toHaveLength(1);
+    expect(host.querySelectorAll("[data-agent-message]")).toHaveLength(1);
     expect(host.textContent).toContain("Check this internal relay");
     expect(reads).toBe(3);
   } finally {
@@ -1358,10 +1361,10 @@ test("a pending outbox keeps its SDK record hidden after an empty answer until t
     for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0));
     const bubble = host.querySelector("[data-user-bubble]");
     expect(bubble).not.toBeNull();
-    expect(host.querySelectorAll('[data-feed-kind="sysmsg"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-feed-kind="notice"]')).toHaveLength(0);
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(reads).toBe(2);
-    expect(host.querySelectorAll('[data-feed-kind="sysmsg"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-feed-kind="notice"]')).toHaveLength(0);
     expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
     release();
     for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0));

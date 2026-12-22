@@ -524,7 +524,6 @@ test("the jump-to-latest control clears the durable disarm and restores live-tai
   expect(scroller.scrollTop).toBe(1_000);
   expect(followChanges).toEqual([false, true]);
   expect(host.querySelector('button[aria-label="Back to the live tail"]')).toBeNull();
-  expect(host.querySelector("[data-live-tail-pill]")).toBeTruthy();
 });
 
 test("growth before an upward wheel survives resize glue and stays released through the next append", () => {
