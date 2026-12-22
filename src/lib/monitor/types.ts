@@ -1338,6 +1338,9 @@ export interface SeatTickProjectState {
       credit nothing; they are still asked after, still taken back where that
       is still possible, and still carried on the board. */
   retiredWakes: SeatTickRetiredWake[];
+  /** The retired attempt asked about last, by client message id. The next check
+      starts behind it, so a slow answer never holds up the others. */
+  retiredWakeCursor?: string;
   /**
    * The last attempt a check released as proven never executed (#1672), or
    * null. Its key is bound in the runtime journal to the operation the journal
@@ -1579,8 +1582,8 @@ export interface SeatTickCheckInput {
       owed the check ends `error` rather than quiet. The token names which
       condition stands (#1465); when several do, the most severe is carried. */
   childrenUnavailable: SeatTickChildrenGap | null;
-  /** Catch-up polling still has snapshot tickets to visit, independent of the
-      single highest-priority child source gap shown to the seat. */
+  /** Set while catching up when this check did not reach every owed child
+      outcome. The wake names it and still goes out. */
   childrenCatchUpPending?: boolean;
   /**
    * Digest of everything a wake could change, in two parts separated by a dot:
