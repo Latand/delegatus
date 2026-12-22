@@ -8107,7 +8107,9 @@ describe("the timeline feed", () => {
       for (let i = 1; i < parts.length; i += 1) if (box(parts[i - 1]!).right > box(parts[i]!).left + 0.5 && box(parts[i - 1]!).bottom > box(parts[i]!).top + 0.5) faults.push(`${name(parts[i - 1]!)} covers ${name(parts[i]!)}`);
     }
     for (const cause of scroller.querySelectorAll<HTMLElement>(".tl-cause")) if (cause.scrollWidth > cause.clientWidth + 1 || cause.scrollHeight > cause.clientHeight + 1) faults.push(`${name(cause)} is cut`);
-    for (const cell of scroller.querySelectorAll<HTMLElement>(".tl-prose :is(th, td)")) for (const text of cell.childNodes) {
+    /* The words themselves: a sortable heading holds them in its button. */
+    for (const cell of scroller.querySelectorAll<HTMLElement>(".tl-prose :is(th, td)")) for (const words = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT); words.nextNode();) {
+      const text = words.currentNode;
       if (/\s/.test(text.textContent ?? "")) continue;
       const range = document.createRange();
       range.selectNodeContents(text);

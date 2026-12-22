@@ -815,7 +815,11 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
         const press = async (column: number, times = 1) => {
           const header = page.locator(`[data-md-table-sort="${column}"]`);
           await header.scrollIntoViewIfNeeded();
-          for (let i = 0; i < times; i++) await header.click();
+          for (let i = 0; i < times; i++) {
+            const before = await header.getAttribute("data-sorted");
+            await header.click();
+            await page.waitForFunction(([at, was]) => document.querySelector(`[data-md-table-sort="${at}"]`)!.getAttribute("data-sorted") !== was, [String(column), before] as const, { timeout: 10_000 });
+          }
         };
         const lanes: Record<string, unknown>[] = [];
         const check = async (label: string) => {
