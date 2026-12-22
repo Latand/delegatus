@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { DeploymentWorkVerdict } from "@/lib/runtime/contracts";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { FileTransactionAdmissionError, withFileTransactionAttempt } from "@/lib/state/fileTransaction";
-import { inventoryName, readInventory, summarizeInventory, type WorkInventory } from "./protectedWorkInventory";
+import { inventoryName, readInventory, summarizeInventory, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
 
 export const pendingDirectory = (dir: string) => join(dir, "protected-work", "pending");
 export const pendingFile = (dir: string, id: string) => join(pendingDirectory(dir), encodeURIComponent(id) + ".json");
@@ -87,8 +87,10 @@ export function handoffDirectory(dir: string, id: string) {
   return join(dir, "protected-work", "handoffs", "deployment-" + encodeURIComponent(id));
 }
 
+/** Runs until the inventory settles: a cut found after the seal, for a row the
+    seal left undecided, still reaches its row. */
 export function mergeHandoff(dir: string, report: WorkInventory) {
-  if (!report.discoveryOpen) return;
+  if (report.settledAt) return;
   const path = handoffDirectory(dir, report.deploymentId);
   if (!existsSync(path)) return;
   // Read the seal before listing. A writer that closes during this read
@@ -100,16 +102,17 @@ export function mergeHandoff(dir: string, report: WorkInventory) {
   const indexed = new Set<string>();
   const hostIdentity = (row: WorkInventory["rows"][number]) => JSON.stringify([row.conversationId, row.hostKey, row.claimEpoch]);
   const stageIdentity = (row: WorkInventory["rows"][number]) => JSON.stringify([row.conversationId, row.stage?.pipelineId, row.stage?.stageId, row.stage?.attempt]);
-  for (const row of report.rows) {
+  const index = (row: WorkInventory["rows"][number]) => {
     if (row.turnRef) turns.set(JSON.stringify([row.hostKey, row.claimEpoch, row.turnRef]), row);
     if (row.obligationId) indexed.add(row.obligationId);
     if (!row.hostKey && row.stage) byStage.set(stageIdentity(row), row);
-    if (!row.hostKey) continue;
+    if (!row.hostKey) return;
     const key = hostIdentity(row);
     const group = byHost.get(key) ?? [];
     group.push(row);
     byHost.set(key, group);
-  }
+  };
+  report.rows.forEach(index);
   for (const name of readdirSync(path)) {
     if (name.endsWith(".completed")) {
       try {
@@ -117,6 +120,25 @@ export function mergeHandoff(dir: string, report: WorkInventory) {
         const row = turns.get(JSON.stringify([hostKey, epoch, turnRef]));
         if (row) row.completedAtHandoff = true;
       } catch { report.inventoryError = "A terminal turn record is unreadable"; }
+      continue;
+    }
+    if (name.endsWith(".undecided")) {
+      try {
+        const identity: CutIdentity = JSON.parse(readFileSync(join(path, name), "utf8"));
+        if (!identity.conversationId || !identity.hostKey) throw new Error("Invalid handoff identity");
+        const undecided = { ...identity, obligationId: null, undecidedAtHandoff: true as const,
+          state: "owed" as const, reason: "Awaiting restart cut recognition" };
+        const group = byHost.get(hostIdentity(undecided));
+        if (!group) {
+          report.rows.push(undecided);
+          index(undecided);
+        } else for (const row of group) {
+          // Once per row: startup releasing it later settles it again.
+          if (row.undecidedAtHandoff) continue;
+          row.undecidedAtHandoff = true;
+          if (row.state === "not_interrupted") Object.assign(row, { state: undecided.state, reason: undecided.reason });
+        }
+      } catch { report.inventoryError = "An undecided handoff row is unreadable"; }
       continue;
     }
     if (!name.endsWith(".json") || name.startsWith(".") || name === "closed.json") continue;
@@ -132,10 +154,13 @@ export function mergeHandoff(dir: string, report: WorkInventory) {
       if (prior && !prior.obligationId) {
         Object.assign(prior, { ...cut, turnRef: cut.turnRef ?? prior.turnRef, stage: prior.stage ?? cut.stage,
           owner: prior.stage || prior.reviewer ? prior.owner : cut.owner, process: prior.process ?? cut.process });
-      } else report.rows.push(cut);
+      } else {
+        report.rows.push(cut);
+        index(cut);
+      }
     } catch { report.inventoryError = "A release handoff record is unreadable"; }
   }
-  if (sealed) {
+  if (sealed && report.discoveryOpen) {
     report.discoveryOpen = false;
     try {
       if (JSON.parse(readFileSync(join(path, "closed.json"), "utf8")).complete === true) return;

@@ -1450,12 +1450,14 @@ export async function bindStructuredDeliveryQueue(
             status === "uncertain" ? "failed" : status,
             details?.reason ?? null,
             /* The disposition the record has to keep: actuation began, so a
-               resend can duplicate it. The dead-stage refusal proves loss only
-               with its queued-only journal fence and no earlier unverified
-               actuation. Other failures carry no new disposition. */
+               resend can duplicate it. A failure proves loss only with a
+               journal fence that found the send still queued and no earlier
+               unverified actuation, of this send or of the one it retries.
+               Other failures carry no new disposition. */
             status === "uncertain" ? "unverified"
               : status === "failed" && (details?.reason === DEAD_STAGE_HOST_REASON
-                || details?.reason?.startsWith(STAGE_ATTEMPT_SETTLED_PREFIX) === true)
+                || details?.reason?.startsWith(STAGE_ATTEMPT_SETTLED_PREFIX) === true
+                || options?.requirePristineAdmission === true && !result.receipt.presentationOperationId)
                 && options?.fromStatuses?.length && options.fromStatuses.every(value => value === "pending" || value === "queued")
                 && result.receipt.deliveryUnverified !== true ? "lost" : undefined,
             /* The journal receipt, not these details: it carries the route the
@@ -1981,6 +1983,10 @@ export async function bindStructuredDeliveryQueue(
   requestDrain = () => {
     if (state.activeQueue === queue) scheduleDrain();
   };
+  const wakeRecipient = (conversationId: string) => {
+    if (stopped || superseded()) return;
+    void queue.wakeConversation(conversationId).catch(() => scheduleDrain());
+  };
   scheduleAutomaticRetry = () => {
     if (state.activeQueue === queue) scheduleDrain(DELIVERY_DRAIN_MAX_BACKOFF_MS);
   };
@@ -2381,6 +2387,9 @@ export async function bindStructuredDeliveryQueue(
         // The drain checks the current writer and host state before dispatch.
         deliveryState = nextDeliveryState;
         requestDrain();
+        /* The recipient's own messages do not wait for the general pass, which
+           lists every conversation and may be running already. */
+        if (publicationConversationId && state.status === "idle") wakeRecipient(publicationConversationId);
         if (publicationConversationId) wakeRecordedChecks(undefined, true, publicationConversationId);
       }
       const nextProjectedState = hostProjectionKey(state);

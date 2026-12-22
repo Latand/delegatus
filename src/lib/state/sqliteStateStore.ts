@@ -37,6 +37,7 @@ import { installPipelineEvidenceIndex, installPipelineTaskMembership, pipelineEv
 import { databaseFileIdentity, databaseSwapMarker, databaseSwapInProgress, DatabaseReplacedError, openCurrentDatabase } from "./currentDatabase";
 import { collectionReadCache, rememberCollectionReadCache, type ReadCacheSlot } from "./collectionReadCache";
 import { FileTransactionBusyError } from "./fileTransaction";
+import { forgetStateStamps } from "./stateStamp";
 import { noteWriterAdmitted } from "./admissionWitness";
 import { isDiskFullError, noteStateCommit, noteStateDiskFull, StateDiskFullError, stateFreeBytes, STATE_DISK_FULL_FLOOR_BYTES } from "./diskFull";
 
@@ -1112,8 +1113,10 @@ function withImmediateTransaction<T>(
       assertOperationLease();
       db.exec("COMMIT");
     };
-    if (withCommit) withCommit(commit, db.filename);
-    else commit();
+    try {
+      if (withCommit) withCommit(commit, db.filename);
+      else commit();
+    } finally { forgetStateStamps(); }
     if (after > before) noteStateCommit();
     return result;
   } catch (error) {

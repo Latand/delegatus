@@ -1,4 +1,5 @@
 import type { AgentRegistry } from "@/lib/agent/registry";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 import type { AgentLivenessRecord } from "@/lib/lifecycle/liveness";
 import type { SeatCommandResult } from "./seatCommand";
 
@@ -25,4 +26,20 @@ export function automaticReplacementHold(conversationId: string, sources: {
       return JSON.stringify(currentTurn) === observedTurn && activity?.turnState === "idle" ? null : held;
     } catch { return held; }
   })();
+}
+
+const RECOVERY_EVIDENCE_BUDGET_MS = 5_000;
+
+/** The same fence for a launch settled without the controller that asked for
+    it. A row's turn is refreshed only by a complete transcript read, so one
+    taken mid-turn stays busy until the next. Only a transcript that went on
+    past that read and ended says the turn is over: an end the row already
+    covers cannot override it. */
+export function recoveredReplacementHold(conversationId: string, registry: () => Pick<AgentRegistry, "seatTickConversation">) {
+  return automaticReplacementHold(conversationId, { registry, liveness: async request => {
+    const observedAt = Date.parse(registry().seatTickConversation(conversationId)?.turn.observedAt ?? "");
+    const { agentLivenessSnapshot, productionLivenessSources } = await import("@/lib/lifecycle/liveness");
+    const { conversations } = await agentLivenessSnapshot({ ...request, answerBudgetMs: RECOVERY_EVIDENCE_BUDGET_MS }, productionLivenessSources());
+    return conversations.filter(row => row.evidenceSource === "transcript" && Date.parse(row.lastRecordAt ?? "") > observedAt);
+  } }, DEFAULT_STALL_AFTER_MS);
 }
