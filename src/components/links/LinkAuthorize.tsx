@@ -119,8 +119,8 @@ export function LinkAuthorize() {
       </ul> : null}
       {blocked ? <div role="alert" data-link-authorize-blocked={blocked} className="flex flex-col gap-1 rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">
         <p className="font-semibold">{t("links.confirm.blocked")}</p>
-        <p>{blocked === "staging" ? t("links.error.staging") : t(`links.state.${blocked}` as MessageKey)}</p>
-        <p>{t("links.confirm.fix")}</p>
+        <p>{blocked === "staging" ? t("links.error.staging") : blocked === "label-taken" ? t("links.confirm.labelTaken", { peer, name: view.labelHolder ?? "?" }) : t(`links.state.${blocked}` as MessageKey)}</p>
+        {blocked === "label-taken" ? null : <p>{t("links.confirm.fix")}</p>}
       </div> : null}
       {error === "unavailable" ? <p role="alert" className="text-ui text-danger">{t("links.confirm.failed")}</p> : null}
       <div className="flex flex-wrap gap-2">

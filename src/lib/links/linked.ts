@@ -15,7 +15,7 @@ import { installPrefix } from "./stamp";
 import { linkFile, readGrants, readPeers, sharedProjects } from "./state";
 
 export type LinkedPeer = { key: string; side: "peer" | "grant"; id: string; install: string; prefix: string; label: string; projects: ReadonlySet<string> };
-export type LinkedContext = { self: { id: string; prefix: string } | null; all: ReadonlySet<string>; links: readonly LinkedPeer[]; labels: ReadonlyMap<string, string> };
+export type LinkedContext = { self: { id: string; prefix: string; label?: string } | null; all: ReadonlySet<string>; links: readonly LinkedPeer[]; labels: ReadonlyMap<string, string> };
 
 const EMPTY: LinkedContext = { self: null, all: new Set(), links: [], labels: new Map() };
 let cached: { signature: string; context: LinkedContext } | null = null;
@@ -24,10 +24,11 @@ const stat = (file: string) => {
   try { const value = fs.statSync(file); return `${value.size}:${value.mtimeMs}:${value.ino}`; } catch { return "-"; }
 };
 
-function readInstallId(): string | null {
+function readIdentity(): { id: string; label?: string } | null {
   try {
-    const value = JSON.parse(fs.readFileSync(statePath("links/self.json"), "utf8")) as { v?: unknown; installId?: unknown };
-    return value.v === 1 && typeof value.installId === "string" && /^[0-9a-f-]{36}$/.test(value.installId) ? value.installId : null;
+    const value = JSON.parse(fs.readFileSync(statePath("links/self.json"), "utf8")) as { v?: unknown; installId?: unknown; label?: unknown };
+    return value.v === 1 && typeof value.installId === "string" && /^[0-9a-f-]{36}$/.test(value.installId)
+      ? { id: value.installId, ...(typeof value.label === "string" ? { label: value.label } : {}) } : null;
   } catch { return null; }
 }
 
@@ -40,7 +41,7 @@ export function linkedContext(): LinkedContext {
   if (shared === "-" && selfStat === "-") return EMPTY;
   const signature = [statePath(), shared, selfStat, stat(linkFile("peers")), stat(linkFile("grants")), projectStoreSignature("project-remotes.json"), boardLinksRevision()].join("|");
   if (cached?.signature === signature) return cached.context;
-  const installId = readInstallId();
+  const identity = readIdentity();
   const local = new Set(sharedProjects().map((project) => project.key));
   const links: LinkedPeer[] = [];
   const labels = new Map<string, string>();
@@ -56,7 +57,7 @@ export function linkedContext(): LinkedContext {
     links.push({ key: `grant:${grant.id}`, side: "grant", id: grant.id, install: grant.install, prefix: installPrefix(grant.install), label: grant.label, projects });
   }
   const all = new Set(links.flatMap((link) => [...link.projects]));
-  const context: LinkedContext = { self: installId ? { id: installId, prefix: installPrefix(installId) } : null, all, links, labels };
+  const context: LinkedContext = { self: identity ? { ...identity, prefix: installPrefix(identity.id) } : null, all, links, labels };
   cached = { signature, context };
   return context;
 }

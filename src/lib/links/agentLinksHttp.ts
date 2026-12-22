@@ -24,6 +24,7 @@ import { requestWorkspaceScope } from "@/lib/team/workspaceRoute";
 import { LinkError, projectLinkStates, syncPeer } from "./client";
 import { cancelProposal, listProposals, proposalView, startLinkProposal, type ProposalView } from "./linkProposals";
 import { answerOwedHere, publishLinkProposalForm } from "./linkProposalSeat";
+import { labelRefusalText } from "./labels";
 import { grantRows, peerRows, standingRefusal } from "./protocol";
 import { proxyAdvice } from "./proxySnippet";
 import { checkSavedAddress, currentSelf } from "./self";
@@ -159,7 +160,7 @@ export async function agentLinksPOST(request: NextRequest, source: AgentLinksWor
   } catch (error) {
     if (error instanceof PrototypeError && error.status === 403) error = new Refusal("not_permitted", 403);
     const code = error instanceof Refusal || error instanceof LinkError ? error.code : "links_unavailable";
-    return NextResponse.json({ error: MESSAGES[code] ?? "Linked installs are unavailable.", code },
+    return NextResponse.json({ error: (error instanceof LinkError ? labelRefusalText(code, error.detail) : null) ?? MESSAGES[code] ?? "Linked installs are unavailable.", code },
       { status: error instanceof Refusal ? error.status : error instanceof LinkError ? 409 : 503 });
   }
 }

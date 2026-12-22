@@ -13,8 +13,10 @@ import { TASK_WIRE_VERSION } from "./taskWire";
 import { acceptAgents, agentPart, decodeCursor, dropAgents, touchAgents } from "./agentFeed";
 import { acceptSeatMessages, validSeatMessagePart } from "./seatMessages";
 import { recordSeatMessages } from "./boardLinks";
-import { linkedPeer } from "./linked";
+import { linkedContext, linkedPeer, type LinkedContext } from "./linked";
 import { linkStoreStep } from "./syncFailure";
+import { peerLabel } from "./handoff";
+import { labelHolder, settleLabel } from "./labels";
 
 const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const encode = (bytes: Uint8Array, count: number) => [...bytes].slice(0, count).map((value) => alphabet[value & 31]).join("");
@@ -115,9 +117,12 @@ export function pairIncoming(value: unknown): { status: number; body: object } {
   if (!process.env.LLV_TOKEN || !pairable(currentSelf().state)) return { status: 401, body: { error: "unauthorized" } };
   const self = readSelf();
   if (!self) return { status: 401, body: { error: "unauthorized" } };
+  // The code stays unspent, so the other install can rename itself and retry.
+  const label = peerLabel(input.label) || input.install.slice(0, 8);
+  if (labelHolder(label, input.install)) return { status: 409, body: { error: "label-taken" } };
   const storeId = ownBoardStoreId();
   const token = randomBytes(32).toString("base64url");
-  const grant: Grant = { id: randomUUID(), hash: sha(token), install: input.install, label: input.label.slice(0, 100), scopes: code.scopes,
+  const grant: Grant = { id: randomUUID(), hash: sha(token), install: input.install, label, scopes: code.scopes,
     created: Date.now(), lastUsed: null, requests: 0, movedAt: null, flushedAt: null };
   code.used = true;
   file.grants.push(grant);
@@ -152,6 +157,8 @@ export function revokeGrant(id: string): boolean {
   writeGrants(file);
   forgetGrantCount(id);
   grantSync.delete(id);
+  settledUnder.delete(`grant:${id}`);
+  toldName.delete(id);
   partialShared.delete(id);
   return true;
 }
@@ -185,10 +192,50 @@ export function putPeer(peer: Link): void {
   if (index < 0) file.peers.push(peer); else file.peers[index] = peer;
   writePeers(file);
 }
+/** The link state each row's label was last judged under, so an idle call reads no file for it. */
+const settledUnder = sharedLinkState("protocol.settledUnder", () => new Map<string, LinkedContext>());
+/** The name of this machine each grant's caller was last told. */
+const toldName = sharedLinkState("protocol.toldName", () => new Map<string, string>());
+/** Takes the name a synced peer reports for itself (`n` on the wire); writes only a change. */
+function settleRow(row: Link | Grant | undefined, reported: unknown): boolean {
+  const settled = row && settleLabel(row, reported);
+  if (!settled) return false;
+  row.label = settled.label;
+  if (settled.labelClash) row.labelClash = settled.labelClash; else delete row.labelClash;
+  if (settled.labelClash) console.warn("[linked installs] a peer's own name is taken here; its link keeps a distinct label");
+  return true;
+}
+function unlessSettled(key: string, reported: unknown, settle: () => void): LinkedContext {
+  const held = linkedContext();
+  if (reported === undefined && settledUnder.get(key) === held) return held;
+  settle();
+  const context = linkedContext();
+  settledUnder.set(key, context);
+  return context;
+}
+export function refreshPeerLabel(id: string, reported: unknown): void {
+  unlessSettled(`peer:${id}`, reported, () => {
+    const file = readPeers();
+    if (settleRow(file.peers.find((row) => row.id === id), reported)) writePeers(file);
+  });
+}
+export function refreshGrantLabel(id: string, reported: unknown): LinkedContext {
+  return unlessSettled(`grant:${id}`, reported, () => {
+    const file = readGrants();
+    if (settleRow(file.grants.find((row) => row.id === id), reported)) writeGrants(file);
+  });
+}
+/** This machine's name for the answer: to a caller that sent its own, which
+    it repeats until it hears one back, and once after a rename here. */
+function nameFor(grant: Grant, label: string | undefined, asked: boolean): { n?: string } {
+  if (label === undefined || (!asked && toldName.get(grant.id) === label)) return {};
+  toldName.set(grant.id, label);
+  return { n: label };
+}
 export function removePeer(id: string): Link | undefined {
   const file = readPeers();
   const peer = file.peers.find((row) => row.id === id);
-  if (peer) { rememberRevokedSeatLink("peer", id, peer.install, peer.label); file.peers = file.peers.filter((row) => row.id !== id); dropRemoteProjects(id); dropAgents(`peer:${id}`); writePeers(file); peerCalls.delete(id); }
+  if (peer) { rememberRevokedSeatLink("peer", id, peer.install, peer.label); file.peers = file.peers.filter((row) => row.id !== id); dropRemoteProjects(id); dropAgents(`peer:${id}`); writePeers(file); peerCalls.delete(id); settledUnder.delete(`peer:${id}`); }
   return peer;
 }
 
@@ -252,6 +299,7 @@ export async function incomingSync(grant: Grant, input: unknown): Promise<{ stat
   const stillGranted = () => readGrants().grants.some(row => row.id === grant.id && row.hash === grant.hash && row.install === grant.install && row.scopes.includes("board:sync"))
     && sharedDigest(sharedProjects()) === localHash && sharedDigest(remoteProjects(grant.id)) === remoteHash;
   if (!stillGranted()) return changed;
+  const ownLabel = refreshGrantLabel(grant.id, wire.n).self?.label;
   const projects = linkedPeer("grant", grant.id)?.projects ?? new Set<string>();
   await linkStoreStep("seat-capability", () => recordSeatMessages(`grant:${grant.id}`, wire.sm !== undefined));
   const messageMoved = agreed && wire.sm !== undefined ? await linkStoreStep("seat-messages", () => {
@@ -270,7 +318,7 @@ export async function incomingSync(grant: Grant, input: unknown): Promise<{ stat
   if (!stillGranted()) return changed;
   // M.10: an idle call writes no grant file; a page with rows counts as movement.
   usedGrant(grant, !!messageMoved || served.moved || Boolean((pushAgents as { rows?: unknown[] } | undefined)?.rows?.length) || Boolean(agents && "rows" in agents));
-  return { status: 200, agreed, body: { v: 1, sm: { v: 1 }, now: Date.now(), store: ownStore, s: localHash, taskWireVersion: TASK_WIRE_VERSION,
+  return { status: 200, agreed, body: { v: 1, ...nameFor(grant, ownLabel, wire.n !== undefined), sm: { v: 1 }, now: Date.now(), store: ownStore, s: localHash, taskWireVersion: TASK_WIRE_VERSION,
     ...(wire.s !== remoteHash ? { need: true } : {}),
     ...(sendLocal ? { shared: local.slice(want, want + 100), index: want, total: local.length } : {}), ...served.parts,
     ...(agents ? { agents } : {}), ...(agentAck !== undefined ? { agentAck } : {}) } };

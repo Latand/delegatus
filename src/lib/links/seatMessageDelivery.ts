@@ -4,6 +4,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { deliverConversationMessage } from "@/lib/delivery";
 import { resolveOrchestratorRelay } from "@/lib/orchestrator/relay";
 import { linkedSeatRelayMessageText } from "@/lib/orchestrator/relayText";
+import { withInstall } from "@/lib/links/labels";
 import type { LinkedSeatOrigin } from "@/lib/runtime/messageOrigin";
 import { sendReceiptFor } from "@/lib/runtime/sendSettlement";
 import { enqueueStructuredMessage, type StructuredMessageRequest, type StructuredMessageResult } from "@/lib/runtime/structuredMessageDelivery";
@@ -16,10 +17,11 @@ export function linkedSeatMessageLabel(label: string, fallback: string): string 
 }
 
 /** The sender name every consumer reads (origin.project, the feed chip) must
- * name the source installation. Keep the label whole within the 120-unit
+ * name the source installation: its label and the first 8 characters of its
+ * id, since two labels can read alike. Keep the label whole within the 120-unit
  * origin grammar by shortening the project display name first. */
-export function linkedSeatAuthor(display: string, installationLabel: string): string {
-  const suffix = ` on ${installationLabel}`;
+export function linkedSeatAuthor(display: string, installationLabel: string, install: string): string {
+  const suffix = ` on ${withInstall(installationLabel, install)}`;
   const project = linkedSeatMessageLabel(display, "Shared project").slice(0, Math.max(1, 120 - suffix.length)).trim() || "Shared project";
   return linkedSeatMessageLabel(`${project}${suffix}`, "Shared project on linked machine");
 }

@@ -257,7 +257,7 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
       tx.put({ key, dir: "in", id: message.id, link: link.install, connection: connection(link), p: malformed ? "" : message.p, at: malformed ? Date.now() : message.at,
         k: malformed ? "" : message.k, receivedAt: Date.now(), digest: sha(JSON.stringify(message)),
         ...(code ? { st: "refused", code, ackPending: true } : {
-          st: "received", t: message.t, prelude: linkedSeatAuthor(display, installationLabel), linkedSeat,
+          st: "received", t: message.t, prelude: linkedSeatAuthor(display, installationLabel, link.install), linkedSeat,
         }) }); moved++;
     });
   }

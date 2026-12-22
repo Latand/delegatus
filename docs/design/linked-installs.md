@@ -2638,7 +2638,7 @@ the request its own address names. A stranger would have to hand B's operator
 that address and have them press Link past a label and a match code their own
 machine does not show. A grant alone shares nothing, except on an install set to
 share every project, as today. The refusal a stranger gets says only
-`not-ready`.
+`not-ready`, or `label-taken` for a name in use here (M.15).
 
 **The seat's tools.** `link_check_address`, `link_propose` and
 `link_share_project` admit the project's designated seat or the operator's own
@@ -2652,6 +2652,38 @@ opens the confirmation on B; answering "Do not link" withdraws it. Neither the
 link nor a code is returned to the agent. The seat hears the outcome as a
 message. On the connecting side the poller asks every 3 s while a proposal
 waits and resumes it after a restart.
+
+### M.15 Machine labels
+
+Added 2026-12-22. Requirement: two linked installs whose labels differed only by
+letter case could not agree which of them should do a job.
+
+- **A peer's label is the name it gives itself.** `boards/sync` carries it as
+  `n`, and each side stores the other's on its link or grant. The caller sends
+  its name until the answer brings one back, which an older peer never does;
+  the accepting side answers a name with its own and tells a rename once. After
+  that an idle call carries neither. A failed call starts over.
+- **Labels are unique**, ignoring letter case and spaces, over this machine, its
+  live links and its grants. A revoked link holds no name, so a reinstalled
+  machine can link again. Several rows of one install are one machine. The rule is
+  `labelHolder` in `src/lib/links/labels.ts`.
+- **Where someone can answer, a clash is refused** and the refusal names the
+  machine: saving this machine's name, proposing a link, connecting with a code
+  and confirming a request. The connecting side answers with a name for the peer
+  (`label-taken`) or a new name for itself (`own-label-taken`). The name typed
+  while linking stays only while the peer's own name is taken here.
+- **A sync never fails on a clash.** The link keeps its previous distinct label,
+  or takes the name with the first 8 characters of the installation id, and
+  `labelClash` on the row records the reported name and the machine holding it.
+- **A peer without the field** keeps its stored label. If that clashes, it takes
+  the short id at the next sync; its own name arrives once it is updated.
+- **Relayed seat messages** name the sender as "{project} on {label} ({short
+  id})", with the id of the authenticated link.
+
+`POST /api/peer/v1/link/request` answers `label-taken` to a request whose name is
+in use here. This tells a stranger one thing beyond `not-ready`: that a name they
+sent is taken. Each refusal counts against the ten requests in ten minutes, and
+the answer does not say which machine has it.
 
 ## 10. Later phase: projects and work on a linked install
 

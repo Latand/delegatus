@@ -191,12 +191,14 @@ test("an idle install without message storage reuses its absence until the datab
 });
 
 test("a linked sender name always ends with the whole source installation label within the origin grammar", () => {
-  expect(linkedSeatAuthor("widget", "Machine A")).toBe("widget on Machine A");
-  expect(linkedSeatAuthor("", "Machine A")).toBe("Shared project on Machine A");
-  const long = linkedSeatAuthor("p".repeat(120), "M".repeat(100));
-  expect(long).toBe(`${"p".repeat(16)} on ${"M".repeat(100)}`);
+  expect(linkedSeatAuthor("widget", "Machine A", peerId)).toBe("widget on Machine A (00112233)");
+  expect(linkedSeatAuthor("", "Machine A", peerId)).toBe("Shared project on Machine A (00112233)");
+  // A label that already carries its id is not given it twice.
+  expect(linkedSeatAuthor("widget", "Machine A (00112233)", peerId)).toBe("widget on Machine A (00112233)");
+  const long = linkedSeatAuthor("p".repeat(120), "M".repeat(100), peerId);
+  expect(long).toBe(`${"p".repeat(5)} on ${"M".repeat(100)} (00112233)`);
   expect(messageOriginProject(long)).toBe(long);
-  const marked = linkedSeatAuthor("<b>widget</b>", "Machine\nA");
-  expect(marked).toBe("b widget /b on Machine A");
+  const marked = linkedSeatAuthor("<b>widget</b>", "Machine\nA", peerId);
+  expect(marked).toBe("b widget /b on Machine A (00112233)");
   expect(messageOriginProject(marked)).toBe(marked);
 });

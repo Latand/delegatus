@@ -6,7 +6,9 @@ import https from "node:https";
 import net from "node:net";
 
 import { ensureSelf } from "./self";
-import { findPeer, grantRows, markPeerCall, peerRows, putPeer, remoteProjects, removePeer, sharedDigest, updateRemoteProjects } from "./protocol";
+import { peerLabel } from "./handoff";
+import { labelHolder } from "./labels";
+import { findPeer, grantRows, markPeerCall, peerRows, putPeer, refreshPeerLabel, remoteProjects, removePeer, sharedDigest, updateRemoteProjects } from "./protocol";
 import { isSharedProject, readPeers, sharedProjects, type Link, type SharedProject } from "./state";
 import { LOOPBACK_PROBE_HOSTS } from "@/runtime-host/deploymentProxy";
 import { ownBoardStoreId, recordSeatMessages } from "./boardLinks";
@@ -36,6 +38,9 @@ const lastSent = sharedLinkState("client.lastSent", () => new Map<string, string
     push-only payload, which its task parser would reject. */
 const agentCapable = sharedLinkState("client.agentCapable", () => new Set<string>());
 const remoteAgentEpoch = sharedLinkState("client.remoteAgentEpoch", () => new Map<string, string>());
+/** The name of this machine the peer has confirmed by answering with its own.
+    A call that failed forgets it, since the answer may have carried a new name. */
+const toldName = sharedLinkState("client.toldName", () => new Map<string, string>());
 const syncQueues = sharedLinkState("client.syncQueues", () => new Map<string, Promise<void>>());
 const sameLink = (current: Link | undefined, expected: Link): current is Link => !!current &&
   current.id === expected.id && current.grantId === expected.grantId && current.token === expected.token &&
@@ -86,6 +91,12 @@ export async function call(target: Target, route: string, method: "GET" | "POST"
   });
 }
 
+/** Refuses a name another machine here already has, and says which one. */
+export function refuseTakenLabel(label: string, install: string | null): void {
+  const holder = labelHolder(label, install);
+  if (holder) throw new LinkError("label-taken", holder);
+}
+
 /** `keepFailedSync` answers with the link even when its first sync fails: the
     link exists once the code is redeemed, and its row says what failed. */
 export async function connectPeer(input: { url: string; code: string; name?: string }, options: { keepFailedSync?: boolean } = {}): Promise<Link> {
@@ -94,6 +105,9 @@ export async function connectPeer(input: { url: string; code: string; name?: str
   if (!/^[0-9A-HJKMNP-TV-Z]{16}$/.test(code)) throw new LinkError("invalid-code");
   const self = ensureSelf();
   if (!self) throw new LinkError("this-install-unset");
+  const name = peerLabel(input.name ?? "");
+  // A name typed here is judged before the code is spent on it.
+  refuseTakenLabel(name, readPeers().peers.find((peer) => peer.url === target.url.origin)?.install ?? null);
   const ownStore = await linkStoreStep("own-store", ownBoardStoreId);
   const id = code.slice(0, 6);
   const port = target.url.port || (target.url.protocol === "https:" ? "443" : "80");
@@ -104,17 +118,18 @@ export async function connectPeer(input: { url: string; code: string; name?: str
     } catch (error) { if (error instanceof LinkError && error.code === "peer-open") throw error; }
   }
   const answer = await call(target, "/api/peer/v1/pair", "POST", { code: input.code, install: self.installId, label: self.label });
+  if (answer.status === 409 && answer.body.error === "label-taken") throw new LinkError("own-label-taken", target.url.host);
   if (answer.status !== 200) throw new LinkError(typeof answer.body.error === "string" ? answer.body.error : "not-delegatus");
   const remote = answer.body.install as { id?: unknown; label?: unknown } | undefined;
   const grant = answer.body.grant as { id?: unknown; token?: unknown; scopes?: unknown } | undefined;
   if (typeof remote?.id !== "string" || !/^[0-9a-f-]{36}$/.test(remote.id) || typeof remote.label !== "string" || typeof grant?.id !== "string" || !/^[0-9a-f-]{36}$/.test(grant.id) || typeof grant.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(grant.token) || !Array.isArray(grant.scopes)) throw new LinkError("not-delegatus");
   const credential = { "x-delegatus-peer": `${grant.id}.${grant.token}` };
-  const rejectGrant = async (code: string): Promise<never> => {
+  const rejectGrant = async (code: string, detail?: string): Promise<never> => {
     try {
       const removed = await call(target, "/api/peer/v1/grant", "DELETE", undefined, credential);
       if (removed.status !== 200) throw new Error("grant revocation unconfirmed");
     } catch { throw new LinkError("grant-cleanup-needed"); }
-    throw new LinkError(code);
+    throw new LinkError(code, detail);
   };
   let info: Awaited<ReturnType<typeof call>>;
   try { info = await call(target, "/api/peer/v1/info", "GET", undefined, credential); }
@@ -128,8 +143,11 @@ export async function connectPeer(input: { url: string; code: string; name?: str
   if (remote.id === self.installId || answer.body.storeId === ownStore || readPeers().peers.some((peer) => peer.install === remote.id || peer.store === answer.body.storeId)) {
     return rejectGrant("already-linked");
   }
+  const label = name || peerLabel(remote.label) || remote.id.slice(0, 8);
+  const holder = labelHolder(label, remote.id);
+  if (holder) return rejectGrant("label-taken", holder);
   const link: Link = { id: remote.id, url: target.url.origin, token: grant.token, grantId: grant.id, install: remote.id,
-    label: input.name?.trim().slice(0, 100) || remote.label.slice(0, 100), store: answer.body.storeId, state: "active", lastCall: null, error: null };
+    label, store: answer.body.storeId, state: "active", lastCall: null, error: null };
   putPeer(link);
   try { await syncPeer(link.id); }
   catch (error) { if (!options.keepFailedSync) throw error; }
@@ -239,7 +257,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       if (sharedDigest(sharedProjects()) !== currentHash || sharedDigest(remoteProjects(id)) !== currentRemoteHash) throw new LinkError("sharing-changed");
       const pushAgents = outboundAgents && ("rows" in outboundAgents || "reset" in outboundAgents) ? outboundAgents : null;
       const push = pushAgents ? { ...(taskParts.push ?? {}), agents: pushAgents } : taskParts.push;
-      const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, ...seatExchange, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,
+      const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, ...(toldName.get(id) === self?.label ? {} : { n: self?.label }), ...seatExchange, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,
         ...(batch ? { shared: batch, index: sent, total: local.length } : {}),
         ...(remoteTotal !== null ? { want: received.length } : {}), ...taskParts,
         ...(linked.size ? { agents: encodeCursor(agentState.pull), ...(agentState.pullOffset ? { agentPage: agentState.pullOffset } : {}) } : {}), ...(push ? { push } : {}) }, { "x-delegatus-peer": `${peer.grantId}.${peer.token}` }, undefined, SYNC_CALL_TIMEOUT_MS);
@@ -257,6 +275,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       if (answer.status === 400 && answer.body.error === "malformed") throw new LinkError("malformed", answer.limit ?? "peer-refusal");
       if ((answer.status === 503 && answer.body.error === "busy") || (answer.status === 409 && answer.body.error === "sharing-changed")) {
         // Nothing was acknowledged, so the next call carries the same cursors.
+        toldName.delete(id);
         if (retries >= SYNC_RETRY_DELAYS_MS.length) throw new LinkError(answer.body.error as string);
         await new Promise(resolve => setTimeout(resolve, SYNC_RETRY_DELAYS_MS[retries++]));
         continue;
@@ -269,12 +288,15 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
         // M.8: a recreated store on B is rebuilt by a resync in both directions.
         peer = { ...live, store: answer.body.store };
         putPeer(peer);
+        toldName.delete(id);
         exchange = self ? taskExchange({ id, install: peer.install, store: peer.store }, self) : null;
         exchange?.begin();
         store = answer.body.store;
         continue;
       }
       store = answer.body.store;
+      refreshPeerLabel(id, answer.body.n);
+      if (answer.body.n !== undefined && self?.label !== undefined) toldName.set(id, self.label);
       let publicationMore = false;
       if (answer.body.tp !== undefined && !validTelegramPublicationPart(answer.body.tp)) throw new LinkError("malformed", "tp");
 
@@ -401,6 +423,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
     markPeerCall(id, current.lastCall);
     return { peer: current, remote };
   } catch (error) {
+    toldName.delete(id);
     if (error instanceof LinkError && error.code === "revoked") throw error;
     const live = findPeer(id);
     // Anything this machine raised itself is said as its own, by a fixed cause.
@@ -429,6 +452,7 @@ export async function removeConnectedPeer(id: string): Promise<{ warned: boolean
     removePeer(id);
     agentCapable.delete(id);
     remoteAgentEpoch.delete(id);
+    toldName.delete(id);
     lastSent.delete(`${peer.url}:${id}`);
   }
   return { warned };

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { labelHolder, labelKey } from "@/lib/links/labels";
 import { currentSelf, saveAddress, checkSavedAddress } from "@/lib/links/self";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { accessKeyWithheld } from "@/lib/team";
@@ -46,7 +47,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
   if (body.action === "save" && typeof body.publicUrl === "string" &&
       (body.label === undefined || typeof body.label === "string")) {
-    const saved = await saveAddress(body.publicUrl, body.label as string | undefined);
+    // Only a new name is judged: an address stays savable while an old clash waits for a sync.
+    const { self } = currentSelf();
+    const label = body.label as string | undefined;
+    const holder = label && labelKey(label) !== labelKey(self?.label ?? "") ? labelHolder(label, self?.installId ?? null) : null;
+    if (holder) return NextResponse.json({ error: "label-taken", detail: holder }, { status: 409 });
+    const saved = await saveAddress(body.publicUrl, label);
     if (saved.refusal) return NextResponse.json({ error: saved.refusal }, { status: 409 });
     return NextResponse.json(view());
   }

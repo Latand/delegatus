@@ -105,7 +105,7 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
           // Every project-bearing part was built before delivery awaited. A
           // changed boundary starts a fresh handshake; no old page is exported.
           result.agreed = false;
-          result.body = { v: 1, now: Date.now(), store: body.store, s: digest, taskWireVersion: body.taskWireVersion,
+          result.body = { v: 1, n: body.n, now: Date.now(), store: body.store, s: digest, taskWireVersion: body.taskWireVersion,
             shared: local.slice(0, 100), index: 0, total: local.length, need: true, tasks: { wait: true } };
         }
         if (result.agreed && telegramPublicationAvailable((input as { tp?: unknown }).tp)) {

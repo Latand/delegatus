@@ -17,6 +17,7 @@ import { statePath } from "@/lib/configDir";
 import { isStagingMode } from "@/lib/staging";
 
 import { CHALLENGE, challengeOf, LINK_REQUEST_PROJECTS, LINK_REQUEST_TTL_MS, matchCode, peerLabel, REQUEST_ID, VERIFIER } from "./handoff";
+import { labelHolder } from "./labels";
 import { cancelCode, mintCode, standingRefusal, type MintRefusal } from "./protocol";
 import { checkSavedAddress, readSelf } from "./self";
 import { atomicWrite, isSharedProject, safeEqual, shareable, sharedProjects, knownProjects, type SharedProject } from "./state";
@@ -90,6 +91,11 @@ export function createLinkRequest(value: unknown, now = Date.now()): Answer {
     if (input.install === self.installId) return answer(409, { error: "not-ready" });
     if (rows.filter((entry) => now - entry.created < LINK_REQUEST_TTL_MS).length >= CREATE_LIMIT
       || rows.filter((entry) => open(entry, now)).length >= OPEN_LIMIT) return answer(429, { error: "rate-limited" });
+    // The refused row counts against the creation limit, so labels here cannot be guessed freely.
+    if (labelHolder(row.label, row.install)) {
+      writeRequests([...rows, { ...row, status: "refused" }]);
+      return answer(409, { error: "label-taken" });
+    }
     writeRequests([...rows, row]);
   }
   return answer(200, { v: 1, request: row.id, expiresAt: row.expires, match: matchCode(challenge) });
@@ -102,7 +108,9 @@ export type LinkRequestView = {
   /** What the request proposes to share; `here` says this machine has it. */
   projects: { key: string; name: string; here: boolean; shared: boolean }[];
   /** Why this install cannot hand out a code as things stand. */
-  refusal: MintRefusal | "staging" | null;
+  refusal: MintRefusal | "staging" | "label-taken" | null;
+  /** The machine here that already has the asking one's name. */
+  labelHolder?: string;
 };
 
 function stateOf(row: IncomingRequest, now: number): LinkRequestState {
@@ -114,12 +122,13 @@ function stateOf(row: IncomingRequest, now: number): LinkRequestState {
 
 function view(row: IncomingRequest, now: number): LinkRequestView {
   const self = readSelf();
+  const holder = labelHolder(row.label, row.install);
   const shared = new Set(sharedProjects().map((project) => project.key));
   const known = new Map(knownProjects().map((project) => [project.key, project.name]));
   return { id: row.id, state: stateOf(row, now), peer: row.label, peerId: row.install.slice(0, 8), match: matchCode(row.challenge), expiresAt: row.expires,
     here: { label: self?.label ?? "", url: self?.publicUrl ?? null },
     projects: row.projects.map((project) => ({ key: project.key, name: known.get(project.key) ?? project.name, here: known.has(project.key), shared: shared.has(project.key) })),
-    refusal: isStagingMode() ? "staging" : standingRefusal() };
+    refusal: isStagingMode() ? "staging" : standingRefusal() ?? (holder ? "label-taken" : null), ...(holder ? { labelHolder: holder } : {}) };
 }
 
 /** The confirm page's read: only the request its address names. */
@@ -158,6 +167,7 @@ export async function decideLinkRequest(id: string, decision: "link" | "refuse",
   if (after) return after;
   if (decision === "refuse") row!.status = "refused";
   else {
+    if (labelHolder(row!.label, row!.install)) return refused(409, "label-taken");
     const proposed = new Set(row!.projects.map((project) => project.key));
     row!.share = [...new Set(share)].filter((key) => proposed.has(key) && shareable(key));
     row!.status = "approved";

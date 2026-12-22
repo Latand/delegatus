@@ -21,10 +21,12 @@ export type Shared = { v: 1; all: boolean; projects: string[] };
 export type PairCode = { id: string; hash: string; expires: number; attempts: number; failures: number[]; scopes: Scope[]; used: boolean; burned?: boolean;
   /** Set on a code one confirmed link request collected (M.14). */
   install?: string; share?: string[] };
-export type Grant = { lastCall?: number | null; syncError?: string | null; syncDetail?: string; id: string; hash: string; install: string; label: string; scopes: Scope[]; created: number; lastUsed: number | null; requests: number; days?: Record<string, number>; movedAt: number | null; flushedAt: number | null };
+/** Why a link shows another label than its peer reports: the name, and who has it here. */
+export type LabelClash = { reported: string; holder: string };
+export type Grant = { labelClash?: LabelClash; lastCall?: number | null; syncError?: string | null; syncDetail?: string; id: string; hash: string; install: string; label: string; scopes: Scope[]; created: number; lastUsed: number | null; requests: number; days?: Record<string, number>; movedAt: number | null; flushedAt: number | null };
 export type Link = { id: string; url: string; token: string; grantId: string; install: string; label: string; store: string; state: "active" | "failing" | "revoked"; lastCall: number | null; error: string | null;
   /** The limit, field or cause behind `error`, when there is one to name. */
-  detail?: string };
+  detail?: string; labelClash?: LabelClash };
 type Grants = { v: 1; codes: PairCode[]; grants: Grant[] };
 type Peers = { v: 1; peers: Link[] };
 
@@ -114,7 +116,7 @@ export function grantView(grant: Grant) {
   const now = Date.now();
   const today = new Date(now).toISOString().slice(0, 10);
   const oldest = new Date(now - 6 * 86_400_000).toISOString().slice(0, 10);
-  return { id: grant.id, label: grant.label, scopes: grant.scopes, created: grant.created,
+  return { id: grant.id, label: grant.label, ...(grant.labelClash ? { labelClash: grant.labelClash } : {}), scopes: grant.scopes, created: grant.created,
     lastUsed: current?.lastUsed ?? grant.lastUsed, requests: current?.requests ?? grant.requests,
     today: days[today] ?? 0, sevenDays: Object.entries(days).reduce((count, [day, value]) => count + (day >= oldest && day <= today ? value : 0), 0) };
 }

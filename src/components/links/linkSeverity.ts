@@ -43,7 +43,7 @@ export function linkSeverity(code: string, localVouches: boolean | undefined): L
 export const SYNC_ERRORS: ReadonlySet<string> = new Set(["malformed", "busy", "peer-failed", "local-busy", "local-failed", "sharing-changed"]);
 
 /** The sentence for a link proposal that could not be made or did not end in a link. */
-export function proposalErrorMessage(t: TFunction, error: string): string {
+export function proposalErrorMessage(t: TFunction, error: string, detail?: string | null): string {
   switch (error) {
     case "peer-old": return t("links.proposeError.peerOld");
     case "peer-not-ready": return t("links.proposeError.peerNotReady");
@@ -51,13 +51,15 @@ export function proposalErrorMessage(t: TFunction, error: string): string {
     case "cannot-share": return t("links.cannotShare");
     case "interrupted": return t("links.proposeError.interrupted");
     case "request-lost": return t("links.proposeError.requestLost");
-    default: return connectErrorMessage(t, error);
+    default: return connectErrorMessage(t, error, detail);
   }
 }
 
 /** The sentence for a failed connect. An unknown code is named, never swallowed. */
-export function connectErrorMessage(t: TFunction, error: string): string {
+export function connectErrorMessage(t: TFunction, error: string, detail?: string | null): string {
   switch (error) {
+    case "label-taken": return t("links.error.labelTaken", { name: detail ?? "?" });
+    case "own-label-taken": return t("links.error.ownLabelTaken", { name: detail ?? "?" });
     case "invalid-code": return t("links.error.invalidCode");
     case "peer-open": return t("links.error.peerOpen");
     case "unreachable": return t("links.error.unreachable");
