@@ -1185,6 +1185,15 @@ function acknowledgeUpdate(merge: PipelineMerge, head: string): boolean {
   return first;
 }
 
+/** Names the attempt that issued the newest update on a record from an older
+    runner. A null `head` there means a retry this runner has not read yet, so
+    the update belongs to the attempt before it. Persisted with the read, the
+    answer survives a retry that waits for another lane's update. */
+function stampUpdateAttempt(merge: PipelineMerge, retried: boolean): void {
+  const update = merge.updates.at(-1);
+  if (update && update.attempt === undefined) update.attempt = retried ? Math.max(0, merge.attempts - 1) : merge.attempts;
+}
+
 /** Admits a retained update issued by an older runner, which recorded no
     commit: it has two parents, the first the chain's tip, committed by GitHub
     (`web-flow`); a web-UI edit is `web-flow` too, with one parent. */
@@ -1370,7 +1379,7 @@ async function updateBehindBase(read: Pipeline, merge: PipelineMerge, view: Pull
     }
     // Recorded before the push: a crash replays this exact commit, and the
     // PR head equal to it is admitted as the runner's own.
-    live.updates = [...merge.updates, { requestedAt: iso(now), head: null, commit: plan.commit, base }];
+    live.updates = [...merge.updates, { requestedAt: iso(now), head: null, commit: plan.commit, base, attempt: merge.attempts }];
     live.state = "updating";
     live.reason = failedBase?.reason ?? null;
     live.headSeenAt = null;
@@ -1639,6 +1648,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
     view = parsePullRequestView(await ports.run(["pr", "view", String(merge.prNumber), "--repo", merge.repository, "--json", PR_FIELDS]));
     if (!view) throw new Error("gh returned no parsable pull request");
     updateLanded = acknowledgeUpdate(merge, view.headRefOid);
+    stampUpdateAttempt(merge, read.merge!.head === null);
     // The checks clock starts here, even if a later part of this read fails.
     if (updateLanded) Object.assign(merge, { head: view.headRefOid, headSeenAt: iso(now), lastChecks: null });
     if (view.state === "OPEN") admitLocalOutputHead(read, merge, view.headRefOid);
@@ -1729,8 +1739,10 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
       && ports.startRefresh && refreshAdmission(read, ports.loadPipelines(), ports.setting(read.project))
       ? await machineRefreshParent(merge, view.headRefOid, ports) : null;
     // A red check on the runner's own update is final for this attempt: main
-    // moving again must not hand the slot back to it. A retry clears `head`.
-    const updateFailed = failedCheck && read.merge!.head !== null && merge.updates.at(-1)?.head === view.headRefOid;
+    // moving again must not hand the slot back to it. A retry is a new attempt,
+    // however many reads it waits for another lane's update.
+    const updated = merge.updates.at(-1);
+    const updateFailed = failedCheck && updated?.head === view.headRefOid && updated.attempt === merge.attempts;
     const needsRefresh = machineParent !== null || (failedCheck && !updateFailed) || decision.kind === "refresh" || (decision.kind === "block" && decision.reason === MERGE_REASONS.conflict);
     const refreshRefusal = decision.kind === "refresh"
       ? "Delegatus could not start the refresh: the PR is behind its base and has no eligible delivery refresh"

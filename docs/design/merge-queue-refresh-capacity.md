@@ -605,7 +605,10 @@ Rules since then, in `src/lib/forge/autoMerge.ts`:
   persists it with the start of the checks clock. An older entry left without a
   head keeps a commit the chain proves landed and is dropped otherwise.
 - A failed check on the runner's own updated head blocks the lane for that
-  attempt and releases the slot, also when main has moved since.
+  attempt and releases the slot, also when main has moved since. The update
+  entry records the `attempt` that issued it, so a lane retried with
+  `retry-merge` keeps its right to one new update while it waits for another
+  owner. An entry from an older runner gets its `attempt` on the next read.
 - A closed PR's updated head joins the chain, so a batch landing of that head
   is recognised.
 

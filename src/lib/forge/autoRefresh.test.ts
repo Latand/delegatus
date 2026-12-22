@@ -27,6 +27,7 @@ const {
 const { ForgeAppWriteRefused } = await import("./appWrite");
 const { BaseUpdateError } = await import("./baseUpdate");
 const { checkFailedReason } = await import("./mergeReasons");
+const { isPipelineMerge } = await import("@/lib/pipelines/storedRecord");
 
 afterAll(() => {
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
@@ -2353,6 +2354,60 @@ test("update slot: main moving under a red updated head does not hand the slot b
   expect(h.merge("queued-0")!.state).toBe("updating");
   expect(pushes.map(push => push.commit)).toEqual([updated, h.merge("queued-0")!.updates[1]!.commit!]);
   expect(h.creates).toEqual([]);
+});
+
+test.each(["recorded", "legacy"] as const)("update slot: a retried red lane waits several polls for another holder, then updates once; its new red head is final (%s)", async kind => {
+  const { h, pushes } = await heldSlot(pr => { pr.checks = pr.number === 11 ? [red("ci")] : [{ name: "ci", status: "IN_PROGRESS", conclusion: "" }]; }, 1);
+  const lanePushes = () => pushes.filter(push => push.branch === "refs/heads/topic-0").length;
+  const blocked = { state: "blocked", reason: checkFailedReason("ci") };
+  h.setMergeBase(MAIN_1);
+  await h.sweep();
+  expect(h.merge("queued-0")).toMatchObject({ ...blocked, updates: [{ attempt: 0 }] });
+  h.setBase(MAIN_2);
+  Object.assign(h.prs.get(12)!, { mergeStateStatus: "BEHIND" });
+  h.advance(MERGE_POLL_MS);
+  await h.sweep();
+  expect(h.merge("queued-1")!.updates.at(-1)!.base).toBe(MAIN_2);
+  // Main moved and nobody retried: the red head stays blocked.
+  expect(h.merge("queued-0")).toMatchObject(blocked);
+  if (kind === "legacy") delete h.merge("queued-0")!.updates[0]!.attempt;
+  // What retry-merge writes.
+  Object.assign(h.merge("queued-0")!, { state: "queued", attempts: 1, reason: null, blockedAt: null, readFailures: 0,
+    nextReadAt: null, head: null, headSeenAt: null, lastChecks: null });
+  for (let poll = 0; poll < 5; poll++) {
+    await h.sweep();
+    expect(h.merge("queued-0")).toMatchObject({ state: "checking", reason: expect.stringContaining("waiting for the update of PR #12"), updates: [{ attempt: 0 }] });
+    h.advance(MERGE_POLL_MS);
+  }
+  expect(lanePushes()).toBe(1);
+  h.prs.get(12)!.state = "CLOSED";
+  await h.run(4 * MERGE_POLL_MS, () => lanePushes() === 2);
+  expect(h.merge("queued-0")).toMatchObject({ state: "updating", updates: [{ attempt: 0 }, { base: MAIN_2, attempt: 1 }] });
+  // The retry bought one update: its red head is final although main moves again.
+  h.setMergeBase(MAIN_2);
+  h.setBase("e".repeat(40));
+  await h.run(5 * MERGE_POLL_MS);
+  expect(h.merge("queued-0")).toMatchObject(blocked);
+  expect(lanePushes()).toBe(2);
+  expect(h.creates).toEqual([]);
+  // The stored-record check accepts what the runner wrote, with or without the attempt.
+  const written = h.merge("queued-0")!;
+  const withAttempt = (attempt: unknown) => ({ ...written, updates: written.updates.map(update => ({ ...update, attempt })) });
+  expect(isPipelineMerge(written)).toBe(true);
+  expect([undefined, 0, 1].map(attempt => isPipelineMerge(withAttempt(attempt)))).toEqual([true, true, true]);
+  expect([null, -1, 0.5, "0"].map(attempt => isPipelineMerge(withAttempt(attempt)))).toEqual([false, false, false, false]);
+});
+
+test("update slot: a red head from an older runner's update is final without a retry", async () => {
+  const { h, pushes } = await heldSlot(inProgress, 0);
+  await h.sweep();
+  delete h.merge("queued-0")!.updates[0]!.attempt;
+  h.prs.get(11)!.checks = [red("ci")];
+  h.setMergeBase(MAIN_1);
+  h.setBase(MAIN_2);
+  await h.run(3 * MERGE_POLL_MS);
+  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: checkFailedReason("ci"), updates: [{ attempt: 0 }] });
+  expect(pushes).toHaveLength(1);
 });
 
 test.each(["CLOSED", "MERGED"] as const)("update slot: a PR %s outside releases it at the next poll", async state => {
