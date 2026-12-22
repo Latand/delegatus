@@ -103,6 +103,10 @@ export interface StructuredDeliveryQueuePort {
   /** Startup owns recovery for hosts it has not registered yet. Leave their
    * original operations pending while already registered hosts keep serving. */
   deferTarget?(conversationId: string): boolean | Promise<boolean>;
+  /** Whether this process already owns the recipient's live host and has not
+   * registered it here yet. Recovery starts nothing then, and the message
+   * waits for the registration within its settlement window. */
+  hostAwaitsRegistration?(conversationId: string): boolean;
   /** After restart-cut recognition, explicit sends may use normal keyed
    * recovery without waiting for unrelated startup rows. This grants no
    * engine-write authority and never admits automatic idle continuations. */
@@ -4210,10 +4214,11 @@ export class StructuredDeliveryQueue {
         this.rerun = true;
         return false;
       }
-      if (await this.port.deferTarget?.(effect.conversationId)) {
+      if (await this.port.deferTarget?.(effect.conversationId) || this.port.hostAwaitsRegistration?.(effect.conversationId)) {
         releaseAdmissionWait();
-        // A live predecessor may still be on its way to registration. A
-        // refused competing recovery must not fail its original message.
+        // A live predecessor, or a host a startup pass has just claimed, may
+        // still be on its way to registration. A refused competing recovery
+        // must not fail its original message.
         this.noteWait(effect, "startup", { wake: "retry" });
         this.retrySoon();
         return true;

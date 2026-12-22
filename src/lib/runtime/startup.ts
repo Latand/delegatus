@@ -3810,8 +3810,10 @@ async function adoptStructuredHostsPass(
   }
   if (released) wakeHeldDeliveries();
   /* A queued message's on-demand recovery waits for these rows as well, until
-     the re-probe decides them or reaches its cap. */
-  for (const key of heldHostKeys) holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork.has(key) });
+     the re-probe decides them or reaches its cap. A row this pass may take at
+     its cap stays held until the pass is over: recovery asked in the middle
+     would meet a host that is claimed and not published yet. */
+  for (const key of heldHostKeys) holdRestartCutRow(key);
   const stamps = recognition.stamps;
   const self = captureProcessIdentity(process.pid);
   const withdrawMovedProposals = (key: string, stamp: RestartCutStamp): void => {
@@ -3845,7 +3847,7 @@ async function adoptStructuredHostsPass(
     console.error("[structured hosts] restart cut evidence moved after it was decided; holding the row", { key });
     withdrawMovedProposals(key, stamp);
     heldHostKeys.add(key);
-    holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork.has(key) });
+    holdRestartCutRow(key);
     return true;
   };
   const controllerBoundEarly = client !== null;
@@ -5199,8 +5201,8 @@ async function reprobeDeferredStructuredStartup(
     });
   }
   /* Whatever the pass did, a row past its cap no longer refuses a send. */
-  if (decided?.admitted.size) {
-    for (const key of decided.admitted) if (deferredStartup?.held.has(key)) holdRestartCutRow(key, { admitPendingWork: true });
+  if (admitted.size) {
+    for (const key of admitted) if (deferredStartup?.held.has(key)) holdRestartCutRow(key, { admitPendingWork: true });
     wakeHeldDeliveries();
   }
   /* A pass that answered replaced the deferral, or took its rows out of it.

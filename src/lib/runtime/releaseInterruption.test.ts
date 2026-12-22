@@ -3704,6 +3704,11 @@ async function waitThroughProbes(done: () => boolean, limitMs: number, beforeEac
   return waited;
 }
 
+/** The deferral no longer holds these rows. Delivery follows in real time, so
+    the added-up waits are read here and the delivery is awaited after them. */
+const noneHeld = (...rows: CutConversation[]) => () =>
+  !rows.some(row => structuredStartupDeferral()?.hostKeys.includes(row.hostKey));
+
 test("after a restart one live agent that keeps writing delays no ended agent, and a message to one of them arrives once", async () => {
   await withJournal(async (journal) => {
     const engine = Bun.spawn(["sleep", "120"], { stdout: "ignore", stderr: "ignore" });
@@ -3721,7 +3726,8 @@ test("after a restart one live agent that keeps writing delays no ended agent, a
       const answered = performance.now();
       expect((await successorBoot(live.registryFile, journal, ledger, { registry })).error).toBeNull();
       const messages = () => continuationsIn(ledger).filter(text => text === "status after the restart?");
-      const waited = await waitThroughProbes(() => messages().length > 0 && restartContinuations(ledger).length > 0, 60_000, write);
+      const waited = await waitThroughProbes(noneHeld(...ended, cut), 60_000, write);
+      await settle(() => messages().length > 0 && restartContinuations(ledger).length > 0, 20_000);
       expect(waited + performance.now() - answered).toBeLessThan(30_000);
       expect(messages()).toHaveLength(1);
       expect(restartContinuations(ledger)).toHaveLength(1);
@@ -3759,8 +3765,9 @@ test("a held row that can be decided is decided on its own cadence while another
     await waitThroughProbes(() => false, 3_000, write);
     expect(ledger.writes).toEqual([]);
     fs.writeFileSync(cut.artifactPath, whole);
-    const waited = await waitThroughProbes(() => ledger.writes.length > 0, 60_000, write);
+    const waited = await waitThroughProbes(noneHeld(cut), 60_000, write);
     expect(waited).toBeLessThanOrEqual(8_000);
+    await settle(() => ledger.writes.length > 0, 10_000);
     expect(restartContinuations(ledger)).toHaveLength(1);
     expect(restartCuts(cut.registryFile)).toMatchObject([{ hostKey: cut.hostKey }]);
     await settle(() => structuredStartupDeferral()?.hostKeys.length === 1);
@@ -3779,12 +3786,34 @@ test("a held row reaches its own cap while another held row keeps moving", async
     const ledger = createFakeDeliveryLedger();
     const registry = new AgentRegistry(torn.registryFile);
     expect((await successorBoot(torn.registryFile, journal, ledger, { registry })).error).toBeNull();
-    const waited = await waitThroughProbes(() => ledger.writes.length > 0, 180_000, () => fs.appendFileSync(moving.artifactPath, "x"));
-    /* 1 + 2 + 4 + 8 + 16 + 30 seconds, as for a row held alone. */
+    const waited = await waitThroughProbes(noneHeld(torn), 180_000, () => fs.appendFileSync(moving.artifactPath, "x"));
+    await settle(() => ledger.writes.length > 0, 10_000);
+    /* 1 + 2 + 4 + 8 + 16 + 30 seconds, as for a row held alone, less what the
+       probes themselves took and what waits close together share. */
     expect(waited).toBeGreaterThanOrEqual(60_000);
     expect(waited).toBeLessThanOrEqual(75_000);
     expect(continuationsIn(ledger)).toEqual(["are you there?"]);
     expect(obligationsFor(torn.registryFile)).toEqual([]);
+  });
+}, 60_000);
+
+test("a drain that runs while a held row is being taken keeps its message for the host that is about to publish", async () => {
+  await withJournal(async (journal) => {
+    const torn = incumbentConversation("claude", cutSessionId(411), deadEngine(2_000_001_411));
+    fs.appendFileSync(torn.artifactPath, '{"type":"assist');
+    runtimeSession(journal, torn);
+    expect(operatorSend(journal, torn, "send-during-adoption", "are you there?").status).not.toBe("rejected");
+    const ledger = createFakeDeliveryLedger();
+    const registry = new AgentRegistry(torn.registryFile);
+    let drained = 0;
+    /* The row is claimed and its host has no registration yet. */
+    const duringAdoption = async () => { drained += 1; await kickStructuredDeliveryQueue(true); };
+    expect((await successorBoot(torn.registryFile, journal, ledger, { registry, duringAdoption })).error).toBeNull();
+    await waitThroughProbes(noneHeld(torn), 180_000);
+    await settle(() => ledger.writes.length > 0, 10_000);
+    expect(drained).toBe(1);
+    expect(journal.operationResult("send-during-adoption-operation")?.receipt.status).not.toBe("failed");
+    expect(continuationsIn(ledger)).toEqual(["are you there?"]);
   });
 }, 60_000);
 
@@ -3797,7 +3826,8 @@ test("a message to a row whose evidence never comes to rest is taken up within a
     const ledger = createFakeDeliveryLedger();
     const registry = new AgentRegistry(moving.registryFile);
     expect((await successorBoot(moving.registryFile, journal, ledger, { registry })).error).toBeNull();
-    const waited = await waitThroughProbes(() => ledger.writes.length > 0, 420_000, () => fs.appendFileSync(moving.artifactPath, "x"));
+    const waited = await waitThroughProbes(noneHeld(moving), 420_000, () => fs.appendFileSync(moving.artifactPath, "x"));
+    await settle(() => ledger.writes.length > 0, 10_000);
     expect(waited).toBeGreaterThanOrEqual(5 * 60_000);
     expect(waited).toBeLessThanOrEqual(6 * 60_000);
     expect(continuationsIn(ledger)).toEqual(["are you there?"]);

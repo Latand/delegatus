@@ -579,7 +579,10 @@ a minute in all) and the row still cannot be decided, pending work adopts it as
 #1281 allows today, and nothing is recorded: the retry has happened, and the
 pending message is what takes the conversation up. The cap is the row's own. A
 row whose evidence never comes to rest, or that no probe can read, admits
-pending work after five minutes in all. A row without pending work stays held
+pending work after five minutes in all. The hold stands until the pass that
+takes the row is over, so a queue drain in between finds no host that is
+claimed and not published; if it meets one, the message waits for the
+registration within its settlement window. A row without pending work stays held
 and re-probed for as long as this process lives, and the next Viewer asks it
 again, since it is still the predecessor's.
 

@@ -61,6 +61,7 @@ import { actingOperation } from "@/lib/deliveryActuation";
 import { agentRegistry, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForEntryKey } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
+import { structuredClaimIdentity } from "@/lib/agent/structuredClaimIdentity";
 import { forEachStartupBatch } from "./startupWork";
 import { hostlessConversations, hostlessConversationEvidence } from "./hostlessRegistryEvidence";
 import { BRANCH_SHARED_HOST_ERROR, branchSharesRootHost } from "@/lib/conversation/branchControl";
@@ -366,6 +367,14 @@ function invalidateStagedHostFiles(client: RuntimeHostClient): void {
   });
 }
 
+function currentHostEntry(registry: AgentRegistry, conversationId: string): AgentRegistryEntry | null {
+  const conversation = registry.conversation(conversationId as ViewerConversationId);
+  const generation = conversation?.generations.at(-1);
+  return conversation && generation
+    ? registry.hostEntry({ engine: conversation.engine, sessionId: generation.id }) ?? null
+    : null;
+}
+
 function hostResolver(
   registry: AgentRegistry,
   hosts: ReadonlyMap<string, EngineHost>,
@@ -394,10 +403,7 @@ function structuredHostClaim(
   registry: AgentRegistry,
 ): (conversationId: string) => string | null {
   return (conversationId) => {
-    const conversation = registry.conversation(conversationId as `conversation_${string}`);
-    const generation = conversation?.generations.at(-1);
-    if (!conversation || !generation) return null;
-    const entry = registry.hostEntry({ engine: conversation.engine, sessionId: generation.id });
+    const entry = currentHostEntry(registry, conversationId);
     if (!entry?.claimOwner || !entry.structuredHost) return null;
     return `${entry.claimOwner}:${entry.structuredHost.writerClaimEpoch}`;
   };
@@ -1216,6 +1222,15 @@ export async function bindStructuredDeliveryQueue(
         }
         return hostResolver(registry, hosts)(conversationId) === null
           && (startupPending || await pipelineDeferred(conversationId) && hostResolver(registry, hosts)(conversationId) === null);
+      },
+      hostAwaitsRegistration: (conversationId) => {
+        if (hostResolver(registry, hosts)(conversationId)) return false;
+        const entry = currentHostEntry(registry, conversationId);
+        const owner = entry?.claimOwner ? structuredClaimIdentity(entry.claimOwner) : null;
+        const engineProcess = entry?.structuredHost?.process;
+        return Boolean(entry && owner && engineProcess && entry.status !== "dead" && entry.status !== "unhosted"
+          && sameRecordedProcessIdentity(captureProcessIdentity(process.pid), owner)
+          && processIdentityStatus(engineProcess) !== "dead");
       },
       canRecoverDeferredTarget: async (conversationId) => (startupRecoveryReady || startupPending)
         && !await pipelineDeferred(conversationId),
