@@ -83,6 +83,17 @@ if (mode === "job") {
     raw.conversations.conversation_fixture.engine = "codex";
     fs.writeFileSync(file("registry.json"), JSON.stringify(raw));
   }
+  /* A case that needs automatic retirement records the agent scope the native
+     host ran in; systemd has already collected it. */
+  const contained = fs.existsSync(file("contained"));
+  if (contained) {
+    const raw = JSON.parse(fs.readFileSync(file("registry.json"), "utf8"));
+    for (const entry of Object.values(raw.entries) as Array<{ structuredHost?: { process?: { bootEpoch?: string | null } | null; scope?: unknown } }>) {
+      if (entry.structuredHost) entry.structuredHost.scope = { unit: "delegatus-agent-planned-succession.scope", bootEpoch: entry.structuredHost.process?.bootEpoch ?? null };
+    }
+    fs.writeFileSync(file("registry.json"), JSON.stringify(raw));
+  }
+  const orphanStop = contained ? { scopeLoadState: async () => "not-found" } : {};
   const registry = new AgentRegistry(file("registry.json"), undefined, undefined, { sqliteMode: "off" });
   fs.writeFileSync(file("runtime-host.sock.lock"), JSON.stringify({
     ...captureProcessIdentity(process.pid), acquisitionId: "00000000-0000-0000-0000-000000000002",
@@ -97,15 +108,15 @@ if (mode === "job") {
     await adoptClaudeRegistryHosts(registry, () => {
       optionsCalls++;
       throw new Error("fixture refuses a replacement engine");
-    }, { NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" });
+    }, { NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, undefined, undefined, { orphanStop });
   } else if (mode === "codex-adoption") {
     await adoptCodexRegistryHosts(registry, () => { throw new Error("fixture refuses a replacement engine"); },
-      { NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" });
+      { NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, undefined, undefined, { orphanStop });
   } else if (mode === "demotion") {
-    await demoteSkippedStructuredRegistryHosts(registry, () => false);
+    await demoteSkippedStructuredRegistryHosts(registry, () => false, undefined, orphanStop);
   } else if (mode === "terminal") {
     registry.claimStructuredHost(key, captureProcessIdentity(process.pid), { allowUnhosted: true, decision: claimDecision });
-    await stopTerminalStructuredOrphan(registry, key, {}, claimDecision);
+    await stopTerminalStructuredOrphan(registry, key, orphanStop, claimDecision);
   } else throw new Error("unknown fixture mode");
   const entry = registry.readOnlySnapshot().entries[`${mode === "codex-adoption" ? "codex" : "claude"}:planned-succession`]!;
   console.log(JSON.stringify({ optionsCalls, claimRefusal: claimDecision.refusal,

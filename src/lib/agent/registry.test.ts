@@ -75,6 +75,25 @@ test.each(["cleared", "missing"] as const)("resume setup claims %s host entries 
   expect(current().structuredHost).toBeNull();
 });
 
+test.skipIf(process.platform !== "linux").each(["native", "writer"] as const)(
+  "a recycled local PID cannot replace a structured %s in another namespace", role => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "registry-foreign-pid-namespace-"));
+    const store = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+    try {
+      const owner = captureProcessIdentity(process.pid);
+      const previous = { ...owner, startIdentity: "foreign-start", bootEpoch: owner.bootEpoch!.replace(/pid:\[\d+\]$/, "pid:[0]") };
+      const claimOwner = role === "writer" ? `structured-host:${JSON.stringify(previous)}` : null;
+      store.upsert({ ...spawnEntry(path.join(directory, `${KEY.sessionId}.jsonl`)), claimOwner, claimEpoch: 7,
+        structuredHost: { kind: "codex-app-server", endpoint: "stdio:fixture", process: role === "native" ? previous : null,
+          writerClaimEpoch: 7, eventCursor: 3, protocolVersion: null, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
+      const decision: import("./registry").StructuredHostClaimDecision = { refusal: null };
+      expect(store.claimStructuredHost(KEY, owner, { allowUnhosted: true, decision })).toBeNull();
+      expect(decision.refusal).toBe(role === "native" ? "live-native" : "writer-owned");
+      expect(store.hostEntry(KEY)).toMatchObject({ claimOwner, claimEpoch: 7 });
+    } finally { store.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+  },
+);
+
 for (const sqliteMode of ["off", "sqlite"] as const) test(`resume setup writer output agrees with the persisted reader in ${sqliteMode} mode`, () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "registry-setup-replay-"));
   const filename = path.join(directory, "registry.json");
@@ -4103,6 +4122,96 @@ for (const evidence of ["withheld", "permitted", "reused-pid", "unknown"] as con
     }
   });
 }
+
+test.each(["covered", "on-demand", "unverified", "new-writer", "empty-same-boot",
+  ...(["linux", "darwin"].includes(process.platform) ? ["reboot", "empty-reboot"] : []),
+  ...(process.platform === "linux" ? ["namespace"] : []),
+])("reopening a resume releases only its proven setup and exact writer (%s)", async mode => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "failed-resume-"));
+  const open = () => new AgentRegistry(path.join(dir, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  let store = open();
+  const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+  try {
+    const artifactPath = path.join(dir, KEY.sessionId + ".jsonl");
+    const conversation = store.ensureConversation("codex", artifactPath, "default");
+    const key = { engine: "codex" as const, sessionId: conversation.generations.at(-1)!.id };
+    const target = { conversationId: conversation.id };
+    const setupHost = {
+      kind: "codex-app-server" as const, endpoint: "stdio:pending", process: null, eventCursor: 0,
+      protocolVersion: null, writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [],
+    };
+    const setupEntry = { ...spawnEntry(artifactPath, "default"), launchProfile: emptyLaunchProfile({ cwd: dir }) };
+    const { launchId, admissionOwner } = beginLegacySpawnFixture(store, {
+      engine: "codex", cwd: dir, transport: "structured", accountId: "default",
+      conversationId: conversation.id, purpose: "resume-successor", expectedArtifactPath: artifactPath,
+    }).receipt;
+    const owner = admissionOwner!;
+    const claimed = store.claimStructuredHost(key, owner, { allowUnhosted: true, setupHost, setupEntry })!;
+    expect(claimed.pendingAction).toBe("resume");
+    const native = captureProcessIdentity(child.pid);
+    store.beginStructuredHostSetup(launchId, owner, Date.parse("2026-11-18T12:00:00Z"));
+    store.recordStructuredHostSetup(launchId, owner);
+    if (!mode.startsWith("empty-")) {
+      store.recordStructuredHostSetup(launchId, owner, native);
+      expect(store.failStructuredSpawn(launchId, "engine discovery failed", {
+        releaseSetupOwner: owner, resumeClaimEpoch: claimed.claimEpoch,
+        setupCleanupEvidence: ["unverified", "reboot", "namespace"].includes(mode) ? { cleanupTreeUnverified: true } : captureStructuredSetupCleanupTree([native]),
+      }).claimed).toBe(true);
+    }
+    if (mode.endsWith("reboot") || mode === "namespace") {
+      const priorEpoch = mode === "namespace" ? native.bootEpoch!.replace(/pid:\[\d+\]$/, "pid:[0]")
+        : native.bootEpoch!.replace(/^linux:[^:]+|^darwin:.+$/, process.platform === "darwin" ? "darwin:1:0"
+          : "linux:" + ["00000000", "0000", "4000", "8000", "000000000001"].join("-"));
+      store.agentStateWrite(file => {
+        const failed = file.receipts[launchId]!;
+        if (failed.hostSetup!.processes[0]) failed.hostSetup!.processes[0]!.bootEpoch = priorEpoch;
+        failed.hostSetup!.cleanupUnresolvedPids = [process.pid];
+        failed.admissionOwner!.bootEpoch = priorEpoch;
+        file.entries[`codex:${key.sessionId}`]!.claimOwner = `structured-host:${JSON.stringify({ ...owner, bootEpoch: priorEpoch })}`;
+      });
+    }
+    store.close();
+    store = open();
+    const decision: import("./registry").StructuredHostClaimDecision = { refusal: null };
+    if (mode.endsWith("reboot")) {
+      const next = store.claimStructuredHost(key, owner, { allowUnhosted: true, decision });
+      expect(next?.claimEpoch).toBe(claimed.claimEpoch + 1);
+      expect(store.spawnReceipt(launchId)).toMatchObject({ state: "failed", admissionOwner: null, hostSetup: { cleanupConfirmed: true } });
+      expect(store.claimStructuredHost(key, owner, { allowUnhosted: true })).toBeNull();
+      return;
+    }
+    expect(store.claimStructuredHost(key, owner, { allowUnhosted: true, decision })).toBeNull();
+    expect(decision.detail).toContain(launchId);
+    expect(await conversationDeliverabilityFromRecord(store.conversationDeliverabilitySnapshot(target), target))
+      .toMatchObject({ condition: "synchronizing", reason: decision.detail });
+    if (mode === "namespace" || mode === "empty-same-boot") {
+      expect(decision.refusal).toBe("resume-cleanup");
+      return;
+    }
+    if (mode === "new-writer") {
+      store.upsert({ ...claimed, claimEpoch: claimed.claimEpoch + 1,
+        structuredHost: { ...claimed.structuredHost!, writerClaimEpoch: claimed.claimEpoch + 1 } });
+    }
+    child.kill("SIGTERM");
+    await child.exited;
+    if (mode === "on-demand") {
+      expect(await conversationDeliverabilityFromRecord(store.conversationDeliverabilitySnapshot(target), target))
+        .toMatchObject({ condition: "reclaimed", resumeRequired: true });
+    } else await store.reconcileFailedLaunchSetup(Date.now() + 5000);
+    if (mode === "covered") {
+      expect(store.hostEntry(key)?.pendingAction).toBeNull();
+      expect(await conversationDeliverabilityFromRecord(store.conversationDeliverabilitySnapshot(target), target))
+        .toMatchObject({ condition: "reclaimed", resumeRequired: true });
+    }
+    expect(store.hostEntry(key)?.claimOwner).toBe(mode === "covered" ? null : claimed.claimOwner);
+    expect(store.claimStructuredHost(key, owner, { allowUnhosted: true }) !== null).toBe(mode === "covered" || mode === "on-demand");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await child.exited;
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("the failure mutation persists cleanup custody and releases its exact owner", async () => {
   const store = jsonRegistry();

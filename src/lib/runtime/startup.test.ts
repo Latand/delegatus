@@ -6016,7 +6016,7 @@ test("startup keeps a delivered spawn host dead while settling its receipt", asy
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
-test("startup terminalizes a delivered Claude spawn whose unverifiable host claim survived reboot", async () => {
+test("startup terminalizes a delivered Claude spawn whose writer identity was replaced", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-runtime-startup-delivered-claude-reboot-"));
   const sessionId = crypto.randomUUID();
   const artifactPath = path.join(directory, `${sessionId}.jsonl`);
@@ -6066,7 +6066,7 @@ test("startup terminalizes a delivered Claude spawn whose unverifiable host clai
       activeFlags: [],
     },
     claimEpoch: 3,
-    claimOwner: `structured-host:${JSON.stringify({ pid: process.pid, startIdentity: null })}`,
+    claimOwner: `structured-host:${JSON.stringify({ pid: process.pid, startIdentity: "previous-writer" })}`,
     pendingAction: "spawn",
   });
   if (staged.kind !== "settled") throw new Error("spawn identity was unavailable");
@@ -6139,7 +6139,7 @@ test("startup settles a delivered pipeline retry and collapses its rebooted pred
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
   const client = runtimeClient(journal);
   const profile = emptyLaunchProfile({ cwd: directory, model: "gpt-5.6-sol", title: "Reconcile a delivered pipeline retry" });
-  const staleClaimOwner = `structured-host:${JSON.stringify({ pid: process.pid, startIdentity: null })}`;
+  const staleClaimOwner = `structured-host:${JSON.stringify({ pid: process.pid, startIdentity: "previous-writer" })}`;
   const predecessor = registry.beginSpawnRequest({
     engine: "codex",
     cwd: directory,
@@ -7170,8 +7170,11 @@ test("D1 records the seat cut before reaping a proven-dead Claude host's survivi
   const native = await orphanWriterTree();
   const nativeIdentity = native.engine;
   const entry = registry.readOnlySnapshot().entries[`claude:${sessionId}`]!;
+  /* Automatic Claude retirement needs whole-tree custody: the engine ran in
+     its own agent scope, which systemd has already collected. */
   registry.upsert({ ...entry, claimOwner: `structured-host:${JSON.stringify({ pid: 2_000_000_001, startIdentity: "dead-viewer" })}`,
-    structuredHost: { ...entry.structuredHost!, process: nativeIdentity } });
+    structuredHost: { ...entry.structuredHost!, process: nativeIdentity,
+      scope: { unit: "delegatus-agent-seat-before-reap.scope", bootEpoch: nativeIdentity.bootEpoch ?? null } } });
   expect(registry.recordStructuredTerminationSurvivors(key, nativeIdentity, [native.tool])).toBeTrue();
   native.child.kill("SIGTERM");
   await waitFor(() => !native.engineAlive(), 5_000);
@@ -7187,7 +7190,7 @@ test("D1 records the seat cut before reaping a proven-dead Claude host's survivi
     adoptClaude: (store, optionsFor, env, shouldAdopt, processed, hooks) => adoptClaudeRegistryHosts(store, optionsFor,
       { ...env, NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, shouldAdopt, processed, {
         ...hooks,
-        orphanStop: { signal: (identity, signal) => {
+        orphanStop: { scopeLoadState: async () => "not-found", signal: (identity, signal) => {
           reaping.cuts ??= cuts();
           process.kill(identity, signal);
         } },

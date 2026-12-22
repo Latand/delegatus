@@ -13,7 +13,7 @@ import type { AgentMemoryCell } from "./agentMemory";
 import { STDERR_READ_BYTES, startupStderrText, withoutUnterminatedSecret } from "./startupStderr";
 import { bindHostExitWriter } from "./hostExit";
 import { spawnNativeWaitOwner } from "./nativeWaitOwner";
-import { beforeStructuredSetupExecOffLoop, recordStructuredSetupExecAckWithheld, retainStructuredSetupProcessOffLoop, structuredSetupCustodyActive, structuredSetupWaiter } from "./structuredSetupCustody";
+import { beforeStructuredSetupExecOffLoop, recordStructuredSetupContainment, recordStructuredSetupExecAckWithheld, retainStructuredSetupProcessOffLoop, structuredSetupCustodyActive, structuredSetupWaiter } from "./structuredSetupCustody";
 
 export interface AgentSignalDomain {
   policyVersion: 1;
@@ -42,6 +42,7 @@ const BOUNDARY_REASON_MAX_CHARS = 500;
 
 type SignalDomainHandle = { pid?: number };
 const domains = new WeakMap<SignalDomainHandle, AgentSignalDomain>();
+const managedLaunchers = new WeakMap<SignalDomainHandle, ProcessIdentity>();
 const pendingReceipts = new WeakMap<SignalDomainHandle, string>();
 const boundaryOff = new WeakMap<SignalDomainHandle, SignalBoundaryOff>();
 const reapedGuardedFallbacks = new WeakSet<SignalDomainHandle>();
@@ -79,7 +80,15 @@ export async function spawnManagedEngine(command: string, args: string[], option
   const capabilityEnv = sourceEnv.LLV_GATE_SLOT_LEASE ? { ...(options.env ?? process.env), LLV_GATE_SLOT_LEASE: sourceEnv.LLV_GATE_SLOT_LEASE } : undefined;
   try {
     const child = await spawnSignalSandbox(command, args, { ...options, stdio: ["pipe", "pipe", "pipe"] }, base as typeof spawn, scope, capabilityEnv, assertCurrent) as ChildProcessWithoutNullStreams;
-    for (const waiter of waiters) waiter.retainExit(!signalDomain(child));
+    const domain = signalDomain(child);
+    if (domain) {
+      // The validated handle can be the launcher outside the monitor's scope.
+      const waiter = waiters.find(handle => handle === child);
+      const launcher = managedLaunchers.get(child);
+      recordStructuredSetupContainment([domain.native, ...(waiter ? [waiter.waiterIdentity] : [])],
+        [domain.monitor, domain.bubblewrap, domain.init, domain.native, ...(launcher ? [launcher] : [])]);
+    }
+    for (const waiter of waiters) waiter.retainExit(!domain);
     return child;
   } catch (error) {
     // Setup owns cleanup and its refusal. No host row will retain these slots.
@@ -179,7 +188,7 @@ function launcherEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 
 /** `handle` is the process the caller started: the monitor itself, or the
  * launcher that waits outside the transient scope the monitor runs in. */
-type SignalReceipt = { domain: AgentSignalDomain; handle: number } | { off: string; execAck: boolean };
+type SignalReceipt = { domain: AgentSignalDomain; handle: number; launcher?: ProcessIdentity } | { off: string; execAck: boolean };
 function readReceipt(file: string): SignalReceipt {
   const value = JSON.parse(fs.readFileSync(file, "utf8"));
   if (value?.policyVersion === 1 && value.boundary === "off") {
@@ -189,10 +198,11 @@ function readReceipt(file: string): SignalReceipt {
   const launcher = value.launcher as ProcessIdentity | undefined;
   if (launcher === undefined) return { domain, handle: domain.monitor.pid };
   if (!Number.isSafeInteger(launcher?.pid) || launcher.pid <= 1 || launcher.bootEpoch !== domain.monitor.bootEpoch
+    || typeof launcher.startIdentity !== "string" || !launcher.startIdentity
     || [domain.monitor, domain.bubblewrap, domain.init, domain.native].some(identity => identity.pid === launcher.pid)) {
     throw new Error("agent signal sandbox launcher identity is contradictory");
   }
-  return { domain, handle: launcher.pid };
+  return { domain, handle: launcher.pid, launcher };
 }
 
 /** Reject malformed persisted authority. */
@@ -559,11 +569,14 @@ export async function spawnSignalSandbox(command: string, args: string[], option
           }
           return child;
         }
-        const domain = parsed.domain;
-        if (parsed.handle !== child.pid || domain.directory !== directory || !agentSignalDomainAlive(domain)) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
+        const { domain, launcher } = parsed;
+        const verifiedLaunch = () => parsed.handle === child.pid && domain.directory === directory
+          && (!launcher || processIdentityStatus(launcher) === "alive") && agentSignalDomainAlive(domain);
+        if (!verifiedLaunch()) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
         domains.set(child, domain);
         await retainStructuredSetupProcessOffLoop(domain.native.pid, scope);
-        if (!agentSignalDomainAlive(domain)) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
+        if (!verifiedLaunch()) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
+        if (launcher) managedLaunchers.set(child, launcher);
         if (env.LLV_HOST_EXIT_RECEIPTS === "1") bindHostExitWriter(directory, domain.native, domain.monitor);
         assertCurrent?.();
         fs.writeFileSync(path.join(directory, "exec.json"), "true", { mode: 0o600 });

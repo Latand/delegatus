@@ -8,7 +8,7 @@ import { resolveContinuityAccount } from "@/lib/accounts/manager";
 import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import type { ResumeSpec } from "@/lib/agent/cli";
-import { conversationIdsResolvingTo, agentRegistry, storedPaneAgentRuns, type AgentRegistry, type ProcessIdentity, type RegistryFile, type SpawnBeginResult } from "@/lib/agent/registry";
+import { conversationIdsResolvingTo, agentRegistry, storedPaneAgentRuns, structuredDeployStopped, type AgentRegistry, type ProcessIdentity, type RegistryFile, type SpawnBeginResult } from "@/lib/agent/registry";
 import { livenessProbe, receiptProcessEvidence } from "@/lib/agent/accountLiveness";
 import { entryOwners } from "@/lib/lifecycle/owners";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
@@ -32,7 +32,7 @@ import { forgetOrphanedHostGrace, ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOS
 import { restartCutEvidenceHolds } from "./restartCutHold";
 import { assertPipelineTurnAllowed } from "./accountCreditGuard";
 import { assertStageAttemptNotSettled, StageAttemptSettledError, stageGitEnvironment } from "./stageGitEnvironment";
-import { StructuredRecoveryContendedError } from "./structuredRecoveryContention";
+import { StructuredRecoveryContendedError, StructuredSetupCleanupPendingError } from "./structuredRecoveryContention";
 import { stagedLaunchRecovery } from "./stagedRecovery";
 import {
   failStagedResume,
@@ -43,6 +43,7 @@ import {
 } from "./structuredSpawn";
 import { runtimeSwitchRetirementReason } from "@/lib/pipelines/runtimeSwitchFence";
 import { structuredTransportAvailable } from "./spawnTransport";
+import { SEND_SETTLEMENT_WINDOW_MS } from "./sendSettlement";
 import { statePath } from "@/lib/configDir";
 import { recipientPipelineEvidenceRevision } from "@/lib/state/sqliteStateStore";
 import { loadPipelineOwnershipForStartupAsync, pipelineStartupAttemptMatches, findPipelineRecord, withPipelineStartupAdmission } from "@/lib/pipelines/store";
@@ -93,6 +94,13 @@ export function deadStageHostReason(registry: AgentRegistry, conversationId: str
     if (!entry || !published || entry.claimEpoch < 1 || entry.pendingAction !== null
       || entry.status === "starting" || entry.status === "handoff"
       || processIdentityStatus(published) !== "dead") return null;
+    // Delivery itself stopped the predecessor to perform this resume. Give
+    // the same operation its recovery window before handing it to the stage.
+    const recovery = entry.orphanRecovery;
+    if (recovery?.stopped && recovery.claimEpoch === entry.claimEpoch
+      && Date.now() < recovery.observedAt + SEND_SETTLEMENT_WINDOW_MS) return null;
+    // The drain can arrive before a receipt reader has recorded the cut.
+    if (recovery?.claimEpoch !== entry.claimEpoch && structuredDeployStopped(entry)) return null;
     const probe = livenessProbe();
     if (entryOwners(entry, probe).owners.some(owner => owner.identities.some(identity => processIdentityStatus(identity) !== "dead"))) return null;
     // A launch still publishing, or any surviving receipt owner, keeps custody.
@@ -1032,6 +1040,7 @@ async function recoverCandidate(
       if (!claimed) admissionGuard?.();
       await ownership?.authorizeAccount?.(account.accountId ?? null);
       assertAuthority();
+      if (error instanceof StructuredSetupCleanupPendingError) throw error;
       const snapshot = registry.structuredRecoveryFacts(current.key, { launchId: begun.receipt.launchId });
       const receipt = snapshot.receipts[begun.receipt.launchId];
       const entry = snapshot.entries[sessionKeyId(current.key)];

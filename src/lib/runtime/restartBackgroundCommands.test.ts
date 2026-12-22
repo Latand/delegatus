@@ -278,7 +278,9 @@ test("a resume does not take a claim whose earlier launch is still open", async 
   try {
     const before = s.row();
     const resumed = await resume(s);
-    expect(resumed.outcome).toBe("structured resume host claim is unavailable");
+    // The refusal names the live owner and the epoch it holds.
+    const holder = JSON.parse(before.claimOwner!.slice("structured-host:".length)) as { pid: number };
+    expect(resumed.outcome).toBe(`Viewer process ${holder.pid} holds the host claim at epoch ${before.claimEpoch}. Wait for host setup or cleanup to finish, then retry.`);
     expect(resumed.startedHost).toEqual([]);
     expect(s.row()).toMatchObject({ claimOwner: before.claimOwner, claimEpoch: before.claimEpoch });
   } finally { s.journal.close(); s.registry.close(); }

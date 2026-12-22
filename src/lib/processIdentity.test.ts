@@ -35,11 +35,16 @@ test("a matching pid and start token from an earlier boot is provably dead", () 
   }, probe())).toBe("dead");
 });
 
-test("a PID namespace change on the same Linux boot keeps a live process unverified", () => {
+test("local PID absence, reuse and exit cannot retire a process in a different namespace on the same boot", () => {
   const previous = "linux:boot-a:pidns:pid:[4026531836]";
   const current = "linux:boot-a:pidns:pid:[4026532999]";
   expect(bootEpochProvesExit(previous, current)).toBeFalse();
-  expect(processIdentityStatus({ pid: 42, startIdentity: "42:start", bootEpoch: previous }, probe({ bootEpoch: () => current }))).toBe("unverified");
+  const identity = { pid: 42, startIdentity: "42:start", bootEpoch: previous };
+  for (const local of [{}, { pidAlive: () => false }, { processIdentity: () => "42:reused" }, { processExited: () => true }]) {
+    const observation = probe({ ...local, bootEpoch: () => current });
+    expect(processIdentityStatus(identity, observation)).toBe("unverified");
+    expect(processIdentityMayRun(identity, observation)).toBeTrue();
+  }
   expect(bootEpochProvesExit(previous, "linux:boot-b:pidns:pid:[4026531836]")).toBeTrue();
 });
 

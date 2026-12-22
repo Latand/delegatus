@@ -1,5 +1,5 @@
 import { relayBinding, relayPayload } from "@/lib/monitor/legatusRelay";
-import { protectsSeatRecipient } from "./orphanedHost";
+import { protectsSeatRecipient, structuredHostOrphaned } from "./orphanedHost";
 import { relaySeatRevocation } from "@/lib/orchestrator/seatStore";
 import fs from "node:fs";
 import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTransport, runtimeControlFacts } from "@/lib/agentState/control";
@@ -13,6 +13,7 @@ import { SEND_SEAT_REVOKED_REASON, seatChannelRecord } from "@/lib/orchestrator/
 export { SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import {
   agentRegistry,
+  structuredDeployStopped,
   structuredClaimIdentity,
   conversationRegistryEntries,
   deliveryRegistryEntriesForKey,
@@ -878,6 +879,25 @@ function failedSwitchDeadlineAt(acceptedAt: number, ports: Pick<SendSettlementPo
   return Math.min(acceptedAt + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS), ports.absoluteDeadline ?? Infinity);
 }
 
+function recipientEntry(file: RegistryFile, id: ViewerConversationId) {
+  const conversation = file.conversations[resolveConversationAlias(file, id)];
+  const generation = conversation?.generations.at(-1);
+  return generation ? file.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })] : undefined;
+}
+
+/** Recovery is part of delivering the original send. Give the orphan and its
+    first successor one ordinary settlement window measured from observation.
+    An explicit kill and a failed account switch retain their own deadlines. */
+function orphanRecoveryDeadline(file: RegistryFile, subject: SettlementSubject, ports: SendSettlementPorts, now: number): number | null {
+  if (subject.failedSwitch) return null;
+  const entry = recipientEntry(file, subject.conversationId);
+  const marker = entry?.orphanRecovery;
+  if (!entry || !marker || entry.claimEpoch < marker.claimEpoch || entry.claimEpoch > marker.claimEpoch + 1
+    || !Number.isSafeInteger(marker.observedAt) || marker.observedAt > now) return null;
+  const until = Math.min(marker.observedAt + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS), ports.absoluteDeadline ?? Infinity);
+  return now < until ? until : null;
+}
+
 /** The current conversation can still owe a writer after its old process exits. */
 function recipientProvenDead(file: RegistryFile, conversationId: ViewerConversationId): boolean {
   const conversation = file.conversations[resolveConversationAlias(file, conversationId)];
@@ -909,8 +929,9 @@ function pastSettlementDeadline(
   /* The model-only replacement barrier owns pristine context until the new
      writer publishes (or the switch is cancelled), even after admission age. */
   if (subject.kind === "inject" && conversation?.reconfigure?.status === "applying") return false;
-  if (recipientProvenDead(file, subject.conversationId)) return true;
   const now = (ports.now ?? Date.now)();
+  if (orphanRecoveryDeadline(file, subject, ports, now) !== null) return false;
+  if (recipientProvenDead(file, subject.conversationId)) return true;
   if (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline) return true;
   const acceptedAt = parseTime(subject.acceptedAt);
   if (subject.failedSwitch) return acceptedAt === null || now >= failedSwitchDeadlineAt(acceptedAt, ports);
@@ -955,6 +976,9 @@ function settlementDeadline(
   const boundary = settlementProgress(ports, subject.operationId);
   const boundaryDeadline = boundary?.deadlinePolicy === "turn-boundary" ? parseTime(boundary.deadlineAt) : null;
   const ordinaryDeadline = dead ? now : Math.max(acceptedAt + span, boundaryDeadline ?? 0);
+  const recoveringUntil = orphanRecoveryDeadline(file, subject, ports, now);
+  if (recoveringUntil !== null && recoveringUntil > ordinaryDeadline)
+    return { deadlineAt: new Date(recoveringUntil).toISOString(), policy: "settlement-window" };
   const deadline = ports.absoluteDeadline === undefined ? ordinaryDeadline : Math.min(ordinaryDeadline, ports.absoluteDeadline);
   return { deadlineAt: new Date(deadline).toISOString(), policy: boundaryDeadline !== null && boundaryDeadline >= acceptedAt + span ? "turn-boundary" : inTurn ? "in-turn-ceiling" : "settlement-window" };
 }
@@ -1119,6 +1143,9 @@ export function settlementDeadlineForRow(
   const span = inTurn
     ? ports.inTurnCeilingMs ?? SEND_SETTLEMENT_IN_TURN_CEILING_MS
     : ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS;
+  const recoveringUntil = orphanRecoveryDeadline(recipient, subject, ports, Date.now());
+  if (recoveringUntil !== null && (recoveringUntil > acceptedAt + span || recipientProvenDead(recipient, subject.conversationId)))
+    return { deadlineAt: new Date(recoveringUntil).toISOString(), policy: "settlement-window" };
   return { deadlineAt: new Date(acceptedAt + span).toISOString(), policy: inTurn ? "in-turn-ceiling" : "settlement-window" };
 }
 
@@ -1445,8 +1472,30 @@ async function settleSendReceipt(
   const verdict = journalVerdict(status, receipt?.reason, receipt?.primaryFailure);
   if (verdict) return settleProjection(registry, operationId, projected, verdict, "delivery-journal", deliveryRouteOf(receipt), ports.assertActive);
 
-  const file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
-  const subject = settlementSubject(file, operationId, ports);
+  const canRecoverFromCut = (file: RegistryFile): boolean => {
+    if (receipt) return pristineJournalAdmission(receipt);
+    const reservation = deliveryForOperation(file, operationId);
+    return !!reservation && reservation.command.operationId === operationId
+      && !retryAttemptOwner(file, operationId) && pristineReservation(reservation);
+  };
+  let file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
+  let subject = settlementSubject(file, operationId, ports);
+  const now = (ports.now ?? Date.now)();
+  if (subject?.settleable && !subject.failedSwitch) {
+    const entry = recipientEntry(file, subject.conversationId);
+    if (entry && entry.orphanRecovery?.claimEpoch !== entry.claimEpoch) {
+      const ordinaryDue = now >= (parseTime(subject.acceptedAt) ?? 0) + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS);
+      const orphan = entry.pendingAction === null && ordinaryDue && structuredHostOrphaned(entry);
+      const checkCut = !orphan && canRecoverFromCut(file) && structuredDeployStopped(entry);
+      if (orphan || checkCut) {
+        if (orphan) await registry.observeOrphanRecovery(entry, now);
+        else await registry.observeDeployStop(entry, now);
+        ports.assertActive?.();
+        file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
+        subject = settlementSubject(file, operationId, ports);
+      }
+    }
+  }
   /* Still in flight: the journal's receipt already says how this send is
      reaching a running turn, recorded when its delivery began. */
   if (!subject) return { ...projected, ...routeFields(receipt) };
@@ -1470,6 +1519,12 @@ async function settleSendReceipt(
     const current = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
     const currentSubject = settlementSubject(current, operationId, ports);
     const forced = ports.absoluteDeadline !== undefined && (ports.now ?? Date.now)() >= ports.absoluteDeadline;
+    const entry = recipientEntry(current, subject.conversationId);
+    if (!forced && !currentSubject?.failedSwitch && entry && entry.orphanRecovery?.claimEpoch !== entry.claimEpoch
+      && canRecoverFromCut(current) && structuredDeployStopped(entry)) {
+      recipientChanged = true;
+      return false;
+    }
     if (!forced && currentSubject && !recipientProvenDead(current, subject.conversationId)
       && (currentSubject.failedSwitch !== subject.failedSwitch
         || (observedRecipient && (recipientObservation(current) !== observedRecipient.publication

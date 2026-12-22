@@ -62,6 +62,8 @@ function runtimeJournalClient(journal: RuntimeJournal): RuntimeHostClient {
 function fixture(name: string, sessionId: string, options: {
   engine: ProcessIdentity; owner: ProcessIdentity; activeTurnRef?: string | null;
   kind?: "claude" | "codex"; endpoint?: string;
+  /** The engine ran in its own agent scope, already collected by systemd. */
+  contained?: boolean;
 }) {
   const kind = options.kind ?? "claude";
   const directory = fs.mkdtempSync(path.join(sandbox, `${name}-`));
@@ -78,6 +80,7 @@ function fixture(name: string, sessionId: string, options: {
     structuredHost: {
       kind: kind === "claude" ? "claude-broker" : "codex-app-server", endpoint: options.endpoint ?? "stdio:orphaned", process: options.engine, eventCursor: 5, protocolVersion: "fixture",
       writerClaimEpoch: 1, activeTurnRef: options.activeTurnRef ?? null, pendingAttention: [], activeFlags: [],
+      ...(options.contained ? { scope: { unit: `delegatus-agent-${kind}-${name}.scope`, bootEpoch: options.engine.bootEpoch ?? null } } : {}),
     },
   });
   const scheduled: { callback: () => void | Promise<void>; delay: number }[] = [];
@@ -403,6 +406,8 @@ test.each([
   const owner = ownerState === "live" ? child() : null;
   const rows = fixture(`startup-deferral-${suffix}`, `25300000-0000-0000-0000-0000000001${suffix}`, {
     engine: engineIdentity, owner: owner ? captureProcessIdentity(owner.pid!) : await ended(), activeTurnRef: "turn-cut-by-handover",
+    // Automatic retirement after the grace needs whole-tree custody.
+    contained: true,
   });
   if (ownerState !== "dead" && ownerState !== "live") {
     const id = `claude:${rows.key.sessionId}`;
@@ -428,7 +433,7 @@ test.each([
         recoveries.push(request.conversationId ?? request.path);
         const recovered = await recoverDeadStructuredConversation(request, {
           ...dependencies, transportAvailable: () => true, park: () => null,
-          orphanStop: { graceMs: 200, deadlineMs: 3_000 },
+          orphanStop: { graceMs: 200, deadlineMs: 3_000, scopeLoadState: async () => "not-found" },
           resolveAccount: () => ({ engine: "claude", accountId: "default", kind: "legacy", home: sandbox, transcriptRoot: sandbox, env: { NODE_ENV: "test" } }),
           spawn: async input => {
             spawns += 1;

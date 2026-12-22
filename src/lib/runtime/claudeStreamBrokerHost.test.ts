@@ -46,6 +46,7 @@ import {
 } from "./claudeStreamBrokerHost";
 
 import { FileRuntimeEventStore, type RuntimeEventStore } from "./eventStore";
+import { withStructuredSetupCustody } from "./structuredSetupCustody";
 import { StructuredDeliveryQueue } from "./structuredDeliveryQueue";
 import { DeliveryProgressStore } from "./deliveryProgress";
 import { observeDeliveryEcho, releaseStructuredDeliveryHostsForDemotion, retainUnpublishedStructuredLaunchHost } from "./structuredDeliveryController";
@@ -549,15 +550,20 @@ test("Claude refuses fresh and adopted launches with missing or empty Viewer too
       const child = new FakeClaude(new RecordingDeliveryLedger());
       child.viewerStatus = status;
       const store = new MemoryEventStore();
+      const captures: Array<{ ended: boolean; signals: number }> = [];
       const options: ClaudeStreamBrokerHostOptions = { cwd: home, claudeConfigDir: home, eventStore: store,
         deliveryLedger: new RecordingDeliveryLedger(), readTranscript: () => [],
+        signalProcess: () => { throw new Error("fixture process group"); },
         readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }), spawnProcess: fakeSpawn(child, {}) };
       let host: ClaudeStreamBrokerHost | null = null;
-      const error = await (resume ? ClaudeStreamBrokerHost.adopt("00000000-0000-0000-0000-000000000000", options)
+      const error = await withStructuredSetupCustody({ record() {}, beforeExec() {},
+        captureBeforeStop: () => { captures.push({ ended: child.stdin.writableEnded, signals: child.signals.length }); },
+      }, () => resume ? ClaudeStreamBrokerHost.adopt("00000000-0000-0000-0000-000000000000", options)
         : ClaudeStreamBrokerHost.start({ ...options, sessionId: "00000000-0000-0000-0000-000000000000" }))
         .then(value => { host = value; return null; }, reason => reason);
       try {
         expect(String(error)).toContain("Viewer MCP launch failed");
+        expect(captures).toEqual([{ ended: false, signals: 0 }]);
         expect(child.inputs.some(input => input.type === "user")).toBe(false);
         expect(store.load("00000000-0000-0000-0000-000000000000").some(event => event.kind === "session-status" && event.status === "idle")).toBe(false);
       } finally { if (host) await (host as ClaudeStreamBrokerHost).release(); }
@@ -956,6 +962,46 @@ describe("ClaudeStreamBrokerHost", () => {
       action: "use-durable-tail",
     })]);
     await host.release();
+  });
+
+  test("managed resume closes the interrupted turn around discovery output and sends the next input once", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-discovery-resume-"));
+    const sessionId = "discovery-resume";
+    const store = new FileRuntimeEventStore(path.join(directory, "events"));
+    store.append(sessionId, { kind: "turn-started", turnId: "interrupted", seq: 1 });
+    const ledger = new RecordingDeliveryLedger();
+    const child = new FakeClaude(ledger);
+    child.stdin.prependOnceListener("data", () => {
+      child.emitJson({ type: "stream_event", session_id: sessionId,
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: "startup" } } });
+    });
+    let host: ClaudeStreamBrokerHost | undefined;
+    let capturedBeforeBinding = false;
+    try {
+      host = await withStructuredSetupCustody({ record() {}, beforeExec() {},
+        captureBeforeStop: () => { capturedBeforeBinding = !child.stdin.writableEnded && child.signals.length === 0; },
+      }, () => ClaudeStreamBrokerHost.adopt(sessionId, {
+        cwd: directory, claudeConfigDir: directory, eventStore: store, deliveryLedger: ledger, initialEventCursor: 0,
+        readTranscript: () => [], env: { NODE_ENV: "test" },
+        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+        spawnProcess: fakeSpawn(child, {}), signalProcess: () => { throw new Error("fixture process group"); },
+      }));
+      const events = store.load(sessionId);
+      // Discovery output and the closed interrupted turn share one contiguous ledger.
+      expect(events.map(event => event.seq)).toEqual(events.map((_, index) => index + 1));
+      expect(events.some(event => event.kind === "turn-ended" && event.turnId === "interrupted")).toBe(true);
+      expect(events.some(event => event.kind === "delta")).toBe(true);
+      const next = { id: "after-deploy", text: "continue the review" };
+      const sent = host.send(next);
+      await child.userFrameWritten;
+      child.emitJson({ type: "user", isReplay: true, session_id: sessionId, uuid: "after-deploy-echo",
+        message: { role: "user", content: [{ type: "text", text: next.text }] } });
+      expect(await sent).toMatchObject({ outcome: "turn-started" });
+      expect(await host.send(next)).toMatchObject({ outcome: "turn-started" });
+      expect(child.inputs.filter(input => input.type === "user")).toHaveLength(1);
+      await host.release();
+      expect(capturedBeforeBinding).toBe(true);
+    } finally { await host?.release(); fs.rmSync(directory, { recursive: true, force: true }); }
   });
 
   test.each([
@@ -7532,6 +7578,9 @@ describe("ClaudeStreamBrokerHost", () => {
     const nativePath = path.join(directory, "native.jsonl");
     fs.writeFileSync(nativePath, [...records.open, ...records.close].map(row => JSON.stringify(row)).join("\n") + "\n");
     const source = fixtureRegistry(directory, "claude", identity, null);
+    /* Automatic Claude retirement needs whole-tree custody: this host ran in
+       its own agent scope, which systemd has already collected. */
+    source.entries[`claude:${FIXTURE_SESSION}`]!.structuredHost!.scope = { unit: "delegatus-agent-settled-orphan-fixture.scope", bootEpoch: identity.bootEpoch ?? null };
     fs.writeFileSync(registryPath, JSON.stringify(source));
     const registry = new AgentRegistry(registryPath, undefined, undefined, { sqliteMode: "off" });
     let clock = Date.now();
@@ -7573,7 +7622,7 @@ describe("ClaudeStreamBrokerHost", () => {
         return { cwd: directory, eventStore: new MemoryEventStore(), deliveryLedger: ledger,
           readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai" as const, subscriptionType: "max" }),
           readTranscript: () => [], spawnProcess: fakeSpawn(replacement, {}) };
-      }, { NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, () => true);
+      }, { NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, () => true, undefined, { orphanStop: { scopeLoadState: async () => "not-found" } });
       expect(adopted, JSON.stringify({ row: registry.hostEntry(key), orphan: procBackend.processIdentity(orphan.pid!) })).toHaveLength(1);
       expect(optionsSawOrphanGone).toBe(true);
       const pendingReceipt = adopted[0]!.host.send({ id: deliveryId, text: message });
@@ -7714,7 +7763,7 @@ describe("ClaudeStreamBrokerHost", () => {
      refuses the claim, so neither a successor nor a lost identity follows. */
   async function terminalRowOverWriterTree(
     sessionId: string,
-    options: { engineIgnoresTerm?: boolean; toolIgnoresTerm?: boolean } = {},
+    options: { engineIgnoresTerm?: boolean; toolIgnoresTerm?: boolean; contained?: boolean } = {},
   ) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-orphan-tree-"));
     const registry = new AgentRegistry(path.join(directory, "agent-registry.json"));
@@ -7741,6 +7790,7 @@ describe("ClaudeStreamBrokerHost", () => {
         activeTurnRef: null,
         pendingAttention: [],
         activeFlags: [],
+        ...(options.contained ? { scope: { unit: `delegatus-agent-${sessionId}.scope`, bootEpoch: tree.engine.bootEpoch ?? null } } : {}),
       },
       claimEpoch: 1,
       claimOwner: `structured-host:${JSON.stringify(goneViewer)}`,
@@ -7753,28 +7803,32 @@ describe("ClaudeStreamBrokerHost", () => {
   /* The tool outlives the ladder: it ignores SIGTERM and the deadline comes
      before the escalation would. */
   const incompleteCleanup = { graceMs: 60_000, deadlineMs: 300 };
+  /* Automatic Claude retirement needs whole-tree custody. The contained
+     fixtures record an agent scope that systemd has already collected; an
+     uncontained tree stays fenced (orphanedHostRecovery.test.ts). */
+  const collectedScope = { scopeLoadState: async () => "not-found" };
   const successor = () => captureProcessIdentity(process.pid);
 
   test("terminal cleanup of a living root refuses unreadable background evidence before capturing or signalling", async () => {
-    const fixture = await terminalRowOverWriterTree("orphan-tree-unreadable");
+    const fixture = await terminalRowOverWriterTree("orphan-tree-unreadable", { contained: true });
     const transcript = fixture.row().artifactPath!;
     try {
       fs.writeFileSync(transcript, '{"toolUseResult":{"backgroundTaskId":BROKEN}}\n');
-      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key)).toBe(false);
+      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key, collectedScope)).toBe(false);
       expect({ engine: fixture.tree.engineAlive(), tool: fixture.tree.toolAlive() }).toEqual({ engine: true, tool: true });
       expect(fixture.row().structuredTerminationSurvivors).toBeUndefined();
       fs.writeFileSync(transcript, "");
-      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key)).toBe(true);
+      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key, collectedScope)).toBe(true);
       expect({ engine: fixture.tree.engineAlive(), tool: fixture.tree.toolAlive() }).toEqual({ engine: false, tool: false });
     } finally { await fixture.stop(); }
   }, 15_000);
 
   for (const engineIgnoresTerm of [false, true]) {
     test(`a terminal-row orphan stop ends its detached writer before a successor claims the row${engineIgnoresTerm ? " (engine forced down)" : ""}`, async () => {
-      const fixture = await terminalRowOverWriterTree(`orphan-tree-stop-${engineIgnoresTerm}`, { engineIgnoresTerm });
+      const fixture = await terminalRowOverWriterTree(`orphan-tree-stop-${engineIgnoresTerm}`, { engineIgnoresTerm, contained: true });
       try {
         expect(fixture.registry.claimStructuredHost(fixture.key, successor(), { allowUnhosted: true })).toBeNull();
-        expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key)).toBe(true);
+        expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key, collectedScope)).toBe(true);
         expect({ engine: fixture.tree.engineAlive(), tool: fixture.tree.toolAlive() }).toEqual({ engine: false, tool: false });
         expect(await fixture.tree.stillWriting()).toBe(false);
         /* The stopped root stays recorded; only the settled capture leaves. */
@@ -7788,9 +7842,9 @@ describe("ClaudeStreamBrokerHost", () => {
   }
 
   test("a writer that outlives the orphan stop stays captured on the row and refuses every successor claim", async () => {
-    const fixture = await terminalRowOverWriterTree("orphan-tree-incomplete", { toolIgnoresTerm: true });
+    const fixture = await terminalRowOverWriterTree("orphan-tree-incomplete", { toolIgnoresTerm: true, contained: true });
     try {
-      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key, incompleteCleanup)).toBe(false);
+      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key, { ...incompleteCleanup, ...collectedScope })).toBe(false);
       expect({ engine: fixture.tree.engineAlive(), tool: fixture.tree.toolAlive() }).toEqual({ engine: false, tool: true });
       expect(fixture.row().structuredHost?.process).toEqual(fixture.tree.engine);
       expect(fixture.row().structuredTerminationSurvivors).toContainEqual(fixture.tree.tool);
@@ -7798,7 +7852,7 @@ describe("ClaudeStreamBrokerHost", () => {
 
       /* With the engine gone, only the retained capture still names the tool.
          The next stop ends it from there and then lets the claim through. */
-      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key)).toBe(true);
+      expect(await stopTerminalStructuredOrphan(fixture.registry, fixture.key, collectedScope)).toBe(true);
       expect(fixture.tree.toolAlive()).toBe(false);
       expect(await fixture.tree.stillWriting()).toBe(false);
       expect(fixture.row().structuredTerminationSurvivors).toBeUndefined();
