@@ -45,7 +45,9 @@ export function runtimeEventStream(client: RuntimeHostClient, after: number, sig
             if (!allowed || allowed(event)) frames.push(messageFrame(event, event.seq));
             cursor = event.seq;
           }
-          controller.enqueue(encoder.encode(frames.join("") || ": heartbeat\n\n"));
+          // A busy foreign workspace may keep every wait nonempty. EventSource
+          // drops comments, so the member watchdog needs a named heartbeat.
+          controller.enqueue(encoder.encode(frames.join("") || controlFrame("heartbeat", {})));
         } else {
           controller.enqueue(encoder.encode(`: heartbeat published=${cursor}\n${controlFrame("heartbeat", { publishedSeq: cursor })}`));
         }

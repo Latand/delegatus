@@ -13,6 +13,18 @@ export function workspaceFiles(scope: Scope, source: FilesResponse): FilesRespon
   const paths = new Set(files.map(row => row.path));
   const ids = new Set(files.flatMap(row => row.conversationId ? [row.conversationId] : []));
   const keyed = <T>(rows: Record<string, T> | undefined) => Object.fromEntries(Object.entries(rows ?? {}).filter(([project]) => allowed(project)));
+  // A workspace placement survives a cold or capped transcript inventory.
+  // Keep the project navigable even before the first conversation is scanned.
+  const projectCatalog = source.projectCatalog?.filter(row => allowed(row.project)) ?? [];
+  const listed = new Set(projectCatalog.map(row => row.project));
+  for (const workspace of scope.workspaces) {
+    for (const project of workspace.projects) {
+      if (!listed.has(project) && allowed(project)) {
+        projectCatalog.push({ project, conversations: 0, smt: 0 });
+        listed.add(project);
+      }
+    }
+  }
   const tasks = source.tasks.filter(row => allowed(row.project));
   const taskIds = new Set(tasks.map(row => row.id));
   return {
@@ -21,7 +33,7 @@ export function workspaceFiles(scope: Scope, source: FilesResponse): FilesRespon
     flows: source.flows.filter(row => allowed(row.project)),
     pipelines: source.pipelines.filter(row => allowed(row.project)),
     workflows: source.workflows.filter(row => allowed(row.project)),
-    projectCatalog: source.projectCatalog?.filter(row => allowed(row.project)),
+    projectCatalog,
     projectCwds: keyed(source.projectCwds),
     projectDisplayNames: keyed(source.projectDisplayNames),
     projectAliases: Object.fromEntries(Object.entries(source.projectAliases ?? {}).filter(([from, to]) => allowed(from) && allowed(to))),

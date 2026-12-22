@@ -19,7 +19,11 @@ export function createWorkspaceFilesResponder(
 ) {
   const cache = new MeasuredCache<string, Entry>("responses", "team/workspaceFilesResponse", entry => entry.bytes.byteLength, "encoded-json");
   let retainedBytes = 0;
-  const signature = (scope: Scope | null) => JSON.stringify(scope && [scope.memberId, scope.owner, scope.projectFilter]);
+  // A manager can still read an unplaced project after it leaves the
+  // workspace. Placement affects the fallback catalog even then.
+  const signature = (scope: Scope | null) => JSON.stringify(scope && [
+    scope.memberId, scope.owner, scope.projectFilter, scope.workspaces.map(workspace => workspace.projects),
+  ]);
   return async (request: Request, scope: Scope, after: AfterResponse): Promise<Response> => {
     const authority = signature(scope);
     const key = JSON.stringify([request.url, authority]);

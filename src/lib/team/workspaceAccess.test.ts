@@ -61,6 +61,7 @@ import { POST as pipelinesPOST } from "@/app/api/pipelines/route";
 import { POST as preflightPOST } from "@/app/api/pipelines/preflight/route";
 import * as scanCache from "@/lib/scanner/scanCache";
 import { GET as conversationsGET } from "@/app/api/conversations/route";
+import { createFilesClientCache } from "@/hooks/useFiles";
 import { GET as filesGET } from "@/app/api/files/route";
 import { createFilesProjectionQueue, type FilesProjectionQueue } from "@/app/api/files/projectionQueue";
 import { setFilesResponseWorkerRuntimeForTests, shutdownFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
@@ -126,6 +127,42 @@ afterEach(() => {
   else process.env.LLV_STATE_DIR = previous;
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test("the browser summary opens each member's own board and refuses foreign targets", async () => {
+  store.putWorkspaceMember(W2, outsider.id, "member", owner.id, new Date(now).toISOString());
+  // The worker opens the per-test directory after the parent imported the task store.
+  saveTasks(structuredClone([...loadTasksForList()]), path.join(root, "tasks.json"));
+  scanCache.resetFilesRouteCacheForTests();
+  scanCache.setFileScanRunnerForTests(async () => ({
+    files: [], complete: true,
+    projectCatalog: [{ project: "repo-alpha", conversations: 1, smt: 100 }],
+  }));
+  setFilesResponseWorkerRuntimeForTests({ launch: { executable: process.execPath, workerPath: path.join(process.cwd(), "src/lib/filesResponse.worker.ts") }, timeoutMs: 30_000 });
+  try {
+    for (const [actor, own, foreign] of [[member, "repo-alpha", "repo-beta"], [outsider, "repo-beta", "repo-alpha"]] as const) {
+      const cache = createFilesClientCache(async (url, init) => {
+        const req = request(url, actor);
+        new Headers(init?.headers).forEach((value, key) => req.headers.set(key, value));
+        expect(teamGate(req, { bearerAuthenticated: false })).toBeNull();
+        return filesGET(req);
+      });
+      try {
+        const board = await cache.revalidate();
+        expect(board.loaded).toBe(true);
+        expect(board.projectCatalog.map(row => row.project)).toEqual([own]);
+        expect(board.tasks.map(row => row.project)).toEqual([own]);
+      } finally { cache.dispose(); }
+      for (const query of [`project=${foreign}`, `project=${own}&project=${foreign}`, "view=storage-health"]) {
+        expect((await filesGET(request(`/api/files?${query}`, actor))).status).toBe(403);
+      }
+    }
+  } finally {
+    scanCache.setFileScanRunnerForTests(null);
+    scanCache.resetFilesRouteCacheForTests();
+    setFilesResponseWorkerRuntimeForTests(null);
+    shutdownFilesResponseWorker("test");
+  }
+}, 30_000);
 
 describe("workspace authority", () => {
   test("raw session, log and search reads keep the Legatus transcript private after workspace placement", async () => {

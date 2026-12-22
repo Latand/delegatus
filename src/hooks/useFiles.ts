@@ -7,7 +7,8 @@ import { FLOWS_CHANGED_EVENT } from "@/components/flows/flowModel";
 import { PIPELINES_CHANGED_EVENT, PIPELINES_PATCHED_EVENT } from "@/components/pipelines/pipelineEvents";
 import { SESSION_TITLES_CHANGED_EVENT } from "@/components/session/sessionTitleApi";
 import { TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
-import { readTeamAuthority, subscribeTeamAuthority } from "@/components/team/teamClient";
+import { OVERVIEW } from "@/components/projectModel";
+import { readTeamAuthority, subscribeTeamAuthority, useWorkspaceMember } from "@/components/team/teamClient";
 import { readConfirmedWorkspaces, subscribeConfirmedWorkspaces } from "@/components/team/workspacesClient";
 import { FILES_BUILT_HEADER, filesBuiltBefore, filesBuiltSuperseded, parseFilesBuilt, type FilesBuilt } from "@/lib/filesBuilt";
 import { applyBoardDelta, BOARD_PROTOCOL_HEADER, BOARD_SCOPE_HEADER, type BoardDelta } from "@/lib/boardDelta";
@@ -105,6 +106,7 @@ export interface FilesData {
       and only a certified payload may make scope-specific claims such as
       "the pinned transcript is not in the feed". */
   scopeCertified: boolean;
+  workspaceDenied?: boolean;
   /** Consecutive `/api/files` failures since the last success (issue #696).
       Non-zero means everything above is unconfirmed: an empty catalog is a
       failed fetch, and the UI must say so instead of presenting the affirmative
@@ -456,7 +458,7 @@ export function createFilesClientCache(
     } else {
       for (const entry of creations.values()) { entry.stored = undefined; entry.card = { id: entry.locator.id, status: "restoring" }; }
     }
-    if (old) {
+    if (old || snapshot.workspaceDenied) {
       pipelineOverlays.clear();
       taskOverlays.clear();
       spawnedOverlays.clear();
@@ -1098,6 +1100,8 @@ export function createFilesClientCache(
        document was served: the stored snapshot is cleared (`accessDenied`),
        and a restored answer this document never certified leaves the screen. */
     if (response.status === 401 || response.status === 403) {
+      const refusal = response.status === 403 ? await response.json().catch(() => null) : null;
+      if (disposed || accessGeneration !== authorityGeneration) return snapshot;
       authorityGeneration++;
       for (const controller of reservationControllers) controller.abort();
       reserved = 0;
@@ -1111,7 +1115,10 @@ export function createFilesClientCache(
       spawnedOverlays.clear();
       serverPipelines = [];
       serverTasks = [];
-      snapshot = { ...EMPTY };
+      // Discard all prior rows before switching back from an inaccessible
+      // deep link. The unpinned collection must earn its own fresh answer.
+      snapshot = refusal?.code === "workspace_forbidden" ? { ...EMPTY, requestScope: url, workspaceDenied: true } : { ...EMPTY };
+      cancelCompletionRetry(url);
       shownBuilt = undefined;
       representations.clear();
       publish(undefined, "urgent");
@@ -1771,10 +1778,11 @@ export function boardPresenceUrl(project: string): string {
 }
 
 export function useFiles(project?: string | null, pinnedPath?: string | null): FilesData {
+  const member = useWorkspaceMember();
   // Catalog requests remain global. Presence has its own cheap HEAD heartbeat
   // because a quiet live runtime stream performs no recurring catalog GET.
   useEffect(() => {
-    if (!project) return;
+    if (!project || project === OVERVIEW || member) return;
     const controller = new AbortController();
     const heartbeat = () => {
       if (documentHidden()) return;
@@ -1788,7 +1796,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       clearInterval(timer);
       document.removeEventListener("visibilitychange", heartbeat);
     };
-  }, [project]);
+  }, [project, member]);
   const [data, setData] = useState<FilesData>(() => filesClientCache.readScope(pinnedPath));
   const requestScope = filesApiUrl(undefined, pinnedPath);
   // A pin changes the subscription scope, while runtime turn settlements
@@ -1856,7 +1864,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
     /* Work that came due while hidden and must run when the tab returns. */
     let owedWhileHidden = false;
     const performLoad = async (revision?: number): Promise<boolean> => {
-      if (!alive) return true;
+      if (!alive || cache.readScope(pinnedPath).workspaceDenied) return true;
       if (hiddenTrafficSuspended()) {
         owedWhileHidden = true;
         return false;
@@ -1870,6 +1878,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
         persistAfterFirstLoad();
         return true;
       } catch {
+        if (cache.readScope(pinnedPath).workspaceDenied) return true;
         /* keep previous list; a read the hiding tab cancelled is owed */
         if (hiddenTrafficSuspended()) owedWhileHidden = true;
         return false;
@@ -2008,7 +2017,9 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
     if (bus) {
       const applyConnection = (frame?: RuntimeFrame) => {
         const runtime = bus.getState();
-        setCadence(filesPollCadence(runtime.connection));
+        // The member stream carries session events only. Poll the scoped
+        // summary for board revisions and skip installation storage health.
+        setCadence(member ? "poll" : filesPollCadence(runtime.connection));
         // Session turn events carry status independently of files.revision and
         // its coalesced inventory scan. Every useFiles surface sees this frame.
         if (projectStatus.updateRuntime(runtime, frame)) publishBackgroundData(cache.readScope(pinnedPath));
@@ -2081,7 +2092,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       window.removeEventListener(SESSION_TITLES_CHANGED_EVENT, onChanged);
       window.removeEventListener(FILES_CHANGED_EVENT, onChanged);
     };
-  }, [pinnedPath, projectStatus]);
+  }, [member, pinnedPath, projectStatus]);
   if (data.requestScope === requestScope) return data;
   const scopedFallback = filesClientCache.readScope(pinnedPath);
   const bus = isRuntimeUiEnabled() && typeof window !== "undefined" ? getRuntimeBus() : null;

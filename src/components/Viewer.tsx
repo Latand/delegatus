@@ -101,7 +101,7 @@ import { workingAgentCounts } from "./workingAgents";
 import { ProjectRail, RAIL_HIDDEN_STORAGE_KEY } from "./ProjectRail";
 import { writeProjectPresentation } from "./projectActions/presentationClient";
 import type { ProjectRowActions } from "./projectActions/rights";
-import { useTeamView } from "./team/teamClient";
+import { useTeamView, useViewerReady, workspaceMember } from "./team/teamClient";
 import { WorkspaceDot, type WorkspaceRailState } from "./team/WorkspaceSwitch";
 import { ALL_WORKSPACES, effectiveWorkspace, followSelection, workspaceScope } from "./team/workspaceFilter";
 import { placeProject, useStoredWorkspace, useWorkspaces } from "./team/workspacesClient";
@@ -217,16 +217,6 @@ const LINK_PENDING_NOTICE_MS = 1_000;
     put lands the tab back on the silent default view this fix exists to kill. */
 const UNKNOWN_FRAGMENT_NOTICE_MS = 6_000;
 
-const noSubscription = () => () => {};
-
-/* Client-mount gate for everything that reads the browser (#2071, D1). The
-   server and the hydration render agree on `false` and draw the boot shell;
-   the client re-renders with `true` right after hydrating and mounts the app,
-   whose state then starts from the hash and storage instead of from a guess. */
-function useMounted(): boolean {
-  return useSyncExternalStore(noSubscription, () => true, () => false);
-}
-
 /** The storage the first frame reads, or null in private mode. */
 function readStored(key: string): string | null {
   try {
@@ -238,7 +228,7 @@ function readStored(key: string): string | null {
 
 
 export function Viewer() {
-  return useMounted() ? <ViewerApp /> : <BootShell />;
+  return useViewerReady() ? <ViewerApp /> : <BootShell />;
 }
 
 function ViewerApp() {
@@ -251,15 +241,17 @@ function ViewerApp() {
   /* The one presence publisher for the whole app: it reads the shared view bus
      that the board/scheme/mobile components report into and ships an ephemeral
      per-tab snapshot to the server. Renders nothing. */
-  const reloadTo = useViewPresence();
+  const teamView = useTeamView({ load: false });
+  const member = workspaceMember(teamView);
+  const reloadTo = useViewPresence(!member);
   /* The interface language is the operator's, and agents write reports and
      board task text in it, so the server learns it from here once per load
      (docs/design/orchestrator-reports.md §4.2). */
-  useEffect(() => { void syncOperatorLocale(); }, []);
+  useEffect(() => { if (!member) void syncOperatorLocale(); }, [member]);
   /* This tree only ever renders in the browser (the server draws the boot
      shell), so the first frame already stands on the hash or the stored
      project: no Overview frame before the project, no restore effect. */
-  const [project, setProject] = useState<string>(() => initialProjectFromState(location.hash, readStored(PROJECT_KEY)));
+  const [project, setProject] = useState<string>(() => initialProjectFromState(location.hash, member ? null : readStored(PROJECT_KEY)));
   /* The Legatus screen (docs/design/legatus/build-plan.md, slice 4) stands
      where the Overview is drawn: opening it puts the page on the Overview's
      key, so a phone conversation opened from it stacks over it as one opened
@@ -279,7 +271,8 @@ function ViewerApp() {
   /* The link that has waited long enough to be announced, held by identity: a
      new link starts its own wait. */
   const [pendingNoticeFor, setPendingNoticeFor] = useState<ConversationHash | null>(null);
-  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
+  const requestedPin = filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin);
+  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt, workspaceDenied } = useFiles(project, requestedPin);
   /* A dismissal is drawn the moment a card's Dismiss is clicked: layered over
      the polled rows here, the one place they are read, so the cards, the
      phone's ⚠ count and the queue stop flagging it in the same frame
@@ -764,7 +757,6 @@ function ViewerApp() {
      least one, the rail, the phone's project sheet and the Overview show the
      chosen workspace's projects. Nothing else is filtered. Without one, none
      of them receives anything and each draws what it always drew. */
-  const teamView = useTeamView({ load: false });
   const workspacesView = useWorkspaces({ enabled: teamView?.mode === "team" });
   const teamWorkspaces = workspacesView?.mode === "team" && workspacesView.workspaces.length ? workspacesView : null;
   const [storedWorkspace, setStoredWorkspace] = useStoredWorkspace();
@@ -990,6 +982,13 @@ function ViewerApp() {
   }, []);
 
   /* eslint-disable react-hooks/set-state-in-effect */
+  useEffect(() => {
+    if (!workspaceDenied || !requestedPin) return;
+    setPendingHash(null);
+    dispatchCatalogPin({ kind: "release" });
+    setFocusRequest(null);
+    setStaleFocusNotice(true);
+  }, [workspaceDenied, requestedPin]);
   useEffect(() => {
     if (!pendingHash || allFiles.length === 0) return;
     /* Resolves against the UNFILTERED payload (finding 6): a legacy `#f=` path
@@ -1954,11 +1953,11 @@ function ViewerApp() {
           disabled, so on the landing page it is inert. Docked bottom-left, clear
           of the bottom-right CornerStatus and the top-right attention anchor. */}
       {isMobile ? null : <ConnectionPill />}
-      <DeploymentStatusPill />
+      {!member && <DeploymentStatusPill />}
       {/* #688: polls the attention record for this device and renders the
           root agent's focus handoff when there is one to answer. Renders
           nothing at all the rest of the time. */}
-      <AttentionHost mobile={isMobile} projectAliases={projectAliases} />
+      {!member && <AttentionHost mobile={isMobile} projectAliases={projectAliases} />}
       <ReviewHistoryHost files={allFiles} />
       {/* A short toast for each event sound that plays, beside the needs-you
           chip. Fixed at the toast layer so an opened task does not cover it;
@@ -1990,9 +1989,9 @@ function ViewerApp() {
       {/* #2166 §3.8: the interface walk, once when the first seat turns live and from the menu's "Interface walk". */}
       <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} />
       {/* #2007: the Update surface, opened from the menus' "Update" row. */}
-      <SelfUpdateHost />
+      {!member && <SelfUpdateHost />}
       <LinkedSettingsHost />
-      <TelemetrySettingsHost />
+      {!member && <TelemetrySettingsHost />}
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
       <SettingsWindowHost project={project === OVERVIEW ? null : project} />
       {/* Role memory's rules window, opened from the board's ⋯ and from a stage report's rule line. */}
