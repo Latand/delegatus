@@ -32,6 +32,24 @@ export function hasFinishedPageEvidence(frameNames, label, log) {
 export function exited(child) { return child.exitCode !== null || child.signalCode !== null; }
 export function alive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
 
+// Delegatus 1.11.0's launcher stops its server and exits when the first answer
+// takes longer than that release's fixed 15 s. A slow runner then has no old
+// server for the app to find, so the stand-in starts again inside the caller's
+// one deadline. Any other exit is a broken stand-in and fails at once.
+export const releasedStartLimit = "The server didn't respond within 15 seconds.";
+/** @param {{ launch: () => { closed: () => boolean, output: () => string }, answered: () => Promise<boolean>, until: (label: string, check: () => Promise<boolean>, timeout?: number, diagnostics?: () => string) => Promise<void>, timeout?: number }} options @returns {Promise<number>} how many starts it took */
+export async function startReleased({ launch, answered, until, timeout = 180_000 }) {
+  let current = launch(), starts = 1;
+  await until("released legacy root", async () => {
+    if (current.closed()) {
+      if (!current.output().includes(releasedStartLimit)) throw new Error(`released launcher exited before it answered\n${current.output()}`);
+      current = launch(); starts += 1;
+    }
+    return answered();
+  }, timeout, () => `start ${starts}\n${current.output()}`);
+  return starts;
+}
+
 export function processCensus(pids) {
   return [...pids].sort((a, b) => a - b).map(pid => ({ pid, running: alive(pid) }));
 }

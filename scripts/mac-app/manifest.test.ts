@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Window } from "happy-dom";
 import { bunArchives, digest, releasePackage, validatePackage, verifiedBun } from "./manifest";
-import { alive, appSessionData, commandFailure, comparablePath, end, exited, hasFinishedPageEvidence, hasRenderedEvidence, intelIsTranslated, processCensus, reapEvidenceFilters, runCommand, smokeEnvironment, smokeStdio, plainFailureMessage } from "./smoke-platform.mjs";
+import { alive, appSessionData, commandFailure, comparablePath, end, exited, hasFinishedPageEvidence, hasRenderedEvidence, intelIsTranslated, processCensus, reapEvidenceFilters, runCommand, releasedStartLimit, smokeEnvironment, smokeStdio, startReleased, plainFailureMessage } from "./smoke-platform.mjs";
 
 describe("launcher platform archives", () => {
   test("keeps Darwin as the default", () => {
@@ -397,6 +397,53 @@ describe("Mac smoke plain failure verdict", () => {
     "STATE failed Open Logs\nLISTENER refused fixture", "STATE failed Open Logs\nSTART timed out",
   ])("rejects missing or technical window text %#", log => {
     expect(() => plainFailureMessage(log)).toThrow();
+  });
+});
+
+describe("Mac smoke released stand-in", () => {
+  // Each step is one poll of the driver's wait; no clock is involved.
+  function released(launches: { exitsAt?: number; answersAt?: number; output: string }[], polls = 10) {
+    let started = 0, poll = 0, launchedAt = 0;
+    const current = () => launches[started - 1];
+    const age = () => poll - launchedAt;
+    return {
+      starts: () => started,
+      run: () => startReleased({
+        launch: () => {
+          const own = launches[started];
+          assert(own, "no further start was expected");
+          started += 1; launchedAt = poll;
+          return { closed: () => own.exitsAt !== undefined && age() >= own.exitsAt, output: () => own.output };
+        },
+        answered: async () => current().answersAt !== undefined && age() >= current().answersAt!,
+        until: async (label: string, check: () => Promise<boolean>, _timeout?: number, diagnostics = () => "") => {
+          for (; poll < polls; poll += 1) if (await check()) return;
+          throw new Error(`Timed out: ${label}\n${diagnostics()}`);
+        },
+      }),
+    };
+  }
+
+  test("starts the old release again after its own 15 s limit stopped it", async () => {
+    const fixture = released([{ exitsAt: 3, output: `journal\n${releasedStartLimit}\n` }, { answersAt: 2, output: "" }]);
+    expect(await fixture.run()).toBe(2);
+    expect(fixture.starts()).toBe(2);
+  });
+
+  test("keeps one start while the old release is only slow", async () => {
+    const fixture = released([{ answersAt: 8, output: releasedStartLimit }]);
+    expect(await fixture.run()).toBe(1);
+  });
+
+  test("fails at once with the output when the old release exits for another reason", async () => {
+    const fixture = released([{ exitsAt: 1, output: "port in use" }]);
+    await expect(fixture.run()).rejects.toThrow("released launcher exited before it answered\nport in use");
+    expect(fixture.starts()).toBe(1);
+  });
+
+  test("stays inside the caller's one deadline when no start ever answers", async () => {
+    const fixture = released(Array.from({ length: 4 }, () => ({ exitsAt: 3, output: releasedStartLimit })));
+    await expect(fixture.run()).rejects.toThrow("Timed out: released legacy root\nstart 4");
   });
 });
 
