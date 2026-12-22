@@ -593,7 +593,7 @@ export const ORCHESTRATOR_SECRET_DIRECTIVE = "Secrets: request_secret only.";
 /** v81 (docs/design/operator-decisions-table.md §3.8): a decision given in chat
     joins the form answers in the decisions table. Terse for the same reason;
     `orchestratorMandateUpgraded` inserts it the same way. */
-export const ORCHESTRATOR_CHAT_DECISION_DIRECTIVE = "When the operator decides something in chat, call record_operator_decision that turn.";
+export const ORCHESTRATOR_CHAT_DECISION_DIRECTIVE = "Operator decides in chat: call record_operator_decision that turn.";
 /** Where an upgraded mandate takes the secret line: before the attention paragraph. */
 const SECRET_DIRECTIVE_ANCHOR = "\nAttention. request_attention moves";
 /** The decision paragraph v64 shipped, with the blanket form-first sentence.

@@ -265,7 +265,7 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   78: "9512d2db79ca4b9e268400ca77a599010ffbcac98f66b9d40c98273a89ffb024",
   79: "2abb471dbb7233967d5711224c76a185102b2aa5fbfd9c29c64cf3fb6bb1ec9e",
   80: "e2463c80242e05c14424f95ffc6f972341426e37137223cc307a61f1b7dd2a72",
-  81: "19c1cf856d45f63dc0665061fa7c5abddd5edcc1af2b18e497b5affb7300ab3f",
+  81: "784ba8a9cf6f0ebfb9b1a364b9bd7be9e46a1e3fc42e8a24b800001d7f9cd88c",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what
@@ -690,8 +690,9 @@ test("the role table keeps the delivered default inside the structured envelope"
      same 536 bytes take from a rotation's history. */
   /* v59 adds the correction duty once in rule 13, spending 250 bytes of the
      reserved history room; the actual structured envelope remains the bound. */
+  /* v81 adds the chat-decision line, 67 bytes; the spawn reserve had 2 left. */
   expect(Buffer.byteLength(delivered)).toBeLessThan(MAX_STRUCTURED_TEXT_BYTES - 1_600);
-  expect(Buffer.byteLength(delivered) + launchOverheadBytes("spawn", { mode: "standard" })).toBeLessThan(MAX_STRUCTURED_TEXT_BYTES - 1_400);
+  expect(Buffer.byteLength(delivered) + launchOverheadBytes("spawn", { mode: "standard" })).toBeLessThan(MAX_STRUCTURED_TEXT_BYTES - 1_400 + 67);
 });
 
 /* docs/design/model-sizing-tiers.md §4: the seat sizes every lane, reads each
