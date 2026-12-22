@@ -43,11 +43,11 @@ when a worker is stopped or a Viewer restarts mid-request
 (`src/lib/scanner/filesResponseResults.ts`, report
 `state/files-response-sweep-report.json`). It keys on the exact names those
 two write (`<pid>-<uuid>.json`, `.delta.json`, `.base.json`,
-`delta-base-<scope>.json.<pid>.tmp`, `seat-agenda-<uuid>.json`), a regular
+`delta-base-<scope>.digests.json.<pid>.tmp`, `seat-agenda-<uuid>.json`), a regular
 file of this user older than an hour, and, for a name with a pid, a writer
 proven gone: no live process at that pid, a process there that started after
-the file last changed, or a file from before this boot. `delta-base-<scope>.json`
-stays under the worker's own `DELTA_BASES_KEPT` rule. Every reader reads a
+the file last changed, or a file from before this boot. `delta-base-<scope>.digests.json`
+stays under the worker's own `DELTA_BASE_LIMITS` rule. Every reader reads a
 whole file within its request, which ends within the worker's 60-second cap,
 so an hour leaves sixty such windows. `LLV_TEMP_SWEEP=off` and `dry-run`
 apply to it too.
