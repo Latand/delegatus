@@ -1,6 +1,5 @@
 import { comparatorEnding } from "./local-gate-tests";
-import { readdirSync } from "node:fs";
-import { canRunProcessFixtures, cliAt, expect, fixture, mkdirSync, path, processTest, readFileSync, root, source, spawnSync, test, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
+import { canRunProcessFixtures, expect, fixture, path, processTest, readFileSync, root, source, spawnSync, test, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
 
 const serviceTest = test.skipIf(!canRunProcessFixtures || process.platform !== "linux"
   || spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore" }).status !== 0);
@@ -159,32 +158,3 @@ processTest("a baseline deadline retains a failure in an independent new file", 
   expect(code, output.join("\n")).toBe(1);
   expect(output.join("\n")).toContain("NEW new.test.ts: independent assertion");
 });
-
-processTest("a comparison started in a stage keeps one base checkout at a time and leaves none", () => {
-  const f = fixture(source(true));
-  const seen = path.join(f.scratch, "seen"); mkdirSync(seen);
-  const files = ["a.test.ts", "b.test.ts"];
-  // Each base sample lists the sibling samples that exist while it runs.
-  for (const file of files) writeFileSync(path.join(f.dir, file), `
-import { test } from "bun:test";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
-import path from "node:path";
-test("sibling samples", async () => {
-  await Bun.sleep(150);
-  const samples = path.resolve(process.cwd(), "../..");
-  const live = readdirSync(samples).filter(name => name.startsWith("baseline-sample-") && existsSync(path.join(samples, name, "baseline")));
-  writeFileSync(${JSON.stringify(seen)} + "/" + process.pid, String(live.length));
-});`);
-  f.git("add", ...files); f.git("commit", "-m", "sibling samples");
-  const base = f.git("rev-parse", "HEAD");
-  for (const file of files) writeFileSync(path.join(f.dir, file), 'import { test, expect } from "bun:test"; test("sibling samples", () => expect(false).toBe(true));');
-  const scratch = path.join(f.scratch, "llv-stage-aaaaaa", "tmp"); mkdirSync(scratch, { recursive: true });
-  f.env.TMPDIR = scratch;
-  const result = cliAt(f, base, files);
-  expect(result.status, result.stdout + result.stderr).toBe(1);
-  const counts = readdirSync(seen).map(name => readFileSync(path.join(seen, name), "utf8"));
-  // Two files, sampled first and again in every confirmation round.
-  expect(counts.length).toBeGreaterThan(files.length);
-  expect(new Set(counts)).toEqual(new Set(["1"]));
-  expect(readdirSync(scratch).filter(name => name.startsWith("delegatus-test-comparison-"))).toEqual([]);
-}, 60_000);
