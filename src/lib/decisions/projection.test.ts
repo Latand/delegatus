@@ -20,23 +20,15 @@ import type { PrototypeDecision, PrototypeReviewRound, PublishPrototypeInput } f
 import { questions } from "@/lib/prototypeReview/questionnaire.fixture";
 import { matchPrototypeAnswer, prototypeCopyLine } from "@/lib/prototypeReview/telegramAnswer";
 import { runPrototypeAnswer } from "@/lib/externalRelay/prototypeAnswer";
+import { legatusLogPage } from "./legatusLog";
 import { operatorDecisionSchema, OPERATOR_DECISION_PROJECTION_TRIGGERS } from "./schema";
-import { CREATED, at, count, decisionRows, fixtureDecision, fixtureRound, putRow, roundId, scratchState } from "./decisions.fixture";
+import { CREATED, at, count, decisionRows, fixtureDecision, fixtureRound, putRow, resetDecisionTables, roundId, scratchState } from "./decisions.fixture";
 
 const roots: string[] = [];
 const live = () => new Database(statePath("state.sqlite"));
 function task(): BoardTask {
   return { id: "task-prototype", project: "project-a", status: "inbox", placement: "unplaced", text: "Review layout", assignments: [], sources: [],
     createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-01T00:00:00Z" } as BoardTask;
-}
-/* Each case starts with empty decision tables: the append-only trigger
-   refuses a DELETE of a live revision, so the tables are rebuilt. */
-function resetDecisionTables(): void {
-  const db = live();
-  try {
-    db.exec("DROP TABLE IF EXISTS operator_decision_revisions; DROP TABLE IF EXISTS operator_decisions; DROP TABLE IF EXISTS operator_decision_imports;");
-    for (const sql of operatorDecisionSchema) db.exec(sql);
-  } finally { db.close(); }
 }
 function liveRows(reviewId?: string) {
   const db = live();
@@ -47,7 +39,8 @@ beforeEach(async () => {
   await resetPrototypeDeliveryWorkerForTests();
   saveTasks([task()]);
   clearSeatRoundsForTests();
-  resetDecisionTables();
+  const db = live();
+  try { resetDecisionTables(db); } finally { db.close(); }
 });
 afterEach(async () => {
   await resetPrototypeDeliveryWorkerForTests();
@@ -146,9 +139,12 @@ test("a Legatus answer and the operator's replacement are two revisions of each 
     ["legatus", "legatus", '["Existing review"]', "r_fixture", 1, null],
     ["operator", "viewer", '["New window"]', null, 2, "Keep it separate."],
   ]);
-  /* The Legatus log keeps recording Legatus's first answer, as before. */
+  /* The Legatus log shows Legatus's first answer, and nothing copies it to the retired table. */
   const db = live();
-  try { expect(db.query("SELECT review_id FROM legatus_decision_log WHERE review_id = ?").all(roundId(1))).toEqual([{ review_id: roundId(1) }]); }
+  try {
+    expect(legatusLogPage(db, CREATED, undefined, 10)).toEqual([{ review_id: roundId(1), at: at(10) }]);
+    expect(db.query("SELECT review_id FROM legatus_decision_log").all()).toEqual([]);
+  }
   finally { db.close(); }
 });
 

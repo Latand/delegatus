@@ -23,6 +23,8 @@ import { withWorkspaceMcpFence } from "@/lib/mcp/workspaceFence";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { findPrototypeRound, mutatePrototypeRound, publishPrototype } from "@/lib/prototypeReview/store";
 import { questions } from "@/lib/prototypeReview/questionnaire.fixture";
+import { cloneLegatusAnswers } from "@/lib/decisions/decisions.fixture";
+import { legatusLogPage } from "@/lib/decisions/legatusLog";
 import { loadTasks, saveTasks } from "@/lib/tasks/store";
 import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
@@ -1229,7 +1231,7 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
     expect(await log()).toEqual({ decisions: [], nextBefore: null });
 
     using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
-    db.exec(`CREATE TRIGGER refuse_legatus_log_fixture BEFORE INSERT ON legatus_decision_log
+    db.exec(`CREATE TRIGGER refuse_legatus_log_fixture BEFORE INSERT ON operator_decision_revisions
       BEGIN SELECT RAISE(ABORT, 'fixture log write refused'); END`);
     try {
       expect(await run(round.id, "log-rollback")).toMatchObject({ ok: false });
@@ -1273,12 +1275,9 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
     expect((await decisionsPOST(browser("/api/projects/decisions", "POST", { ...answer, reviewId: round.id }))).status).toBe(200);
     expect(findPrototypeRound(null, round.id)?.decision?.decidedBy).toEqual({ kind: "member", memberId: ownerId });
     expect((await log()).decisions.map((row: { decidedBy: unknown }) => row.decidedBy)).toEqual([author, author]);
-    db.query(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000)
-      INSERT INTO legatus_decision_log
-      SELECT 'pr_' || printf('%032d', i), ?, project, task_id, subject, author, answers, questions
-      FROM n, legatus_decision_log WHERE review_id = ?`).run(AT, round.id);
+    cloneLegatusAnswers(db, 2_000, { at: AT, project: destination, conversationId: LEGATUS });
     expect(await run((await form("Trim oldest decisions")).id, "trim-log")).toMatchObject({ ok: true });
-    expect(db.query<{ total: number }, []>("SELECT COUNT(*) AS total FROM legatus_decision_log").get()).toEqual({ total: 2000 });
+    expect(legatusLogPage(db, AT, undefined, 5_000)).toHaveLength(2_000);
     expect((await switchTo(false)).status).toBe(200);
     expect(await run((await form("Switch off again")).id, "after-off")).toMatchObject({ ok: false, error: expect.stringContaining("off") });
     setSystemTime(new Date(Date.parse(AT) + 91 * 24 * 60 * 60 * 1000));

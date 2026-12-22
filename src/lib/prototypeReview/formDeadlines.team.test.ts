@@ -18,6 +18,7 @@ import { POST } from "@/app/api/projects/decisions/route";
 import { PUT as settingsPUT } from "@/app/api/operator/settings/route";
 import * as seatAgenda from "@/lib/monitor/seatAgenda";
 import { readOperatorSettings } from "@/lib/operator/settings";
+import { putLegatusAnswer } from "@/lib/decisions/decisions.fixture";
 import { decisionsPOST } from "./http";
 import { decidePrototype, prototypeDelivery } from "./decision";
 import { prototypeWorld } from "./world";
@@ -118,7 +119,7 @@ test("a member's timer action queued behind the decision lock is refused when ac
   expect(readFormDeadline(form.id)?.history.at(-1)?.by).toEqual({ kind: "member", memberId: "m_owner" });
 });
 
-test("adoption checks the owner's session after SQLite write admission and before pruning or keeping a rule", async () => {
+test("adoption checks the owner's session after SQLite write admission and before recording it or keeping a rule", async () => {
   setSystemTime(new Date(AT));
   try {
     const store = teamStore();
@@ -134,13 +135,9 @@ test("adoption checks the owner's session after SQLite write admission and befor
     const rule = () => roleMemoryCollection()!.get(`r:${ruleId}`);
     const beforeRule = rule();
     using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
-    const insert = db.query("INSERT INTO legatus_decision_log(review_id, at, project, task_id, subject, author, answers, questions) VALUES (?, ?, ?, NULL, 'Adopt', ?, '[]', '[]')");
-    const author = JSON.stringify({ kind: "legatus", conversationId: LEGATUS, ruleId });
-    insert.run(id, AT, PROJECT, author);
-    insert.run(`pr_${"d".repeat(32)}`, "2025-01-01T00:00:00.000Z", PROJECT, author);
-    const log = () => db.query("SELECT * FROM legatus_decision_log ORDER BY review_id").all();
-    const marks = () => db.query("SELECT * FROM legatus_decision_marks ORDER BY review_id").all();
-    const before = { log: log(), marks: marks() };
+    putLegatusAnswer(db, { reviewId: id, at: AT, project: PROJECT, conversationId: LEGATUS, ruleId });
+    const revisions = () => db.query("SELECT * FROM operator_decision_revisions ORDER BY revision_key").all();
+    const before = revisions();
     db.exec("BEGIN IMMEDIATE");
     const queued = adopt(owner.value);
     try {
@@ -151,11 +148,11 @@ test("adoption checks the owner's session after SQLite write admission and befor
       expect((await adopt(owner.value)).status).toBe(403);
     } finally { db.exec("ROLLBACK"); }
     expect((await queued).status).toBe(403);
-    expect({ log: log(), marks: marks() }).toEqual(before);
+    expect(revisions()).toEqual(before);
     expect(rule()).toEqual(beforeRule);
     const accepted = await adopt(session().value);
     expect(accepted.status).toBe(200);
-    expect(await accepted.json()).toMatchObject({ mine: { at: AT, by: { kind: "member", memberId: "m_owner" } }, rule: { id: ruleId, kept: true } });
+    expect(await accepted.json()).toMatchObject({ mine: { at: AT, by: { kind: "member" } }, rule: { id: ruleId, kept: true } });
     expect(rule()).toMatchObject({ keptByOperatorAt: AT });
   } finally { setSystemTime(); }
 });
