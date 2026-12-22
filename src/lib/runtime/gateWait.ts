@@ -25,6 +25,17 @@ export function logTail(log: string): string {
   } finally { fs.closeSync(fd); }
 }
 
+/** The log holds the run's output and the exit file holds its verdict. A
+ * stage can delete the log while the ticket and its exit stay intact. A missing log reads as an empty tail;
+ * every other refusal (symlink, hard link, foreign owner) still stands. */
+function tailUnlessRemoved(log: string): string {
+  try { return logTail(log); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return "";
+  }
+}
+
 type Snapshot = { state: string; code: number; tail: string; reason?: string; evidence?: GateTerminal; outcome?: "unknown" | "interrupted" };
 
 function readExit(dir: string): number | undefined {
@@ -57,9 +68,11 @@ function snapshot(log: string, binding: ReturnType<typeof terminalBinding>): Sna
   const dir = directory(log);
   const owner = readEnvelope(path.join(dir, "owner.json")) as ReturnType<typeof identitySchema.parse>;
   const ownerAlive = cpuOwnerStatus(owner) === "alive" && !cpuOwnerExited(owner);
-  const tail = logTail(log);
+  // Read the durable exit before the tail so a published verdict is never
+  // hidden behind an output file that disappeared after it was written.
   const exit = readExit(dir);
   const evidence = binding ? readGateTerminal(binding) : null;
+  const tail = tailUnlessRemoved(log);
   if (evidence && (exit !== undefined || !ownerAlive)) {
     // The durable runner receipt owns the result. A wrapper exit can describe
     // loss of transport while its bound command remains alive.

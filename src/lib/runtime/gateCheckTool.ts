@@ -103,7 +103,7 @@ export function prepareGateCheckTool(args: unknown, binding: GateCheckRoot | nul
     throw new Error(`gate log is outside this stage's temporary root (root=${JSON.stringify(root)}, log=${JSON.stringify(input.log)}, resolvedRoot=${JSON.stringify(ownerRoot)}, resolvedLog=${JSON.stringify(log)})`);
   validateGateCheckRoot(binding);
   const { runId, publishedRunId } = gateCompletionIdentity(log);
-  if (!record && publishedRunId) {
+  if (!record && publishedRunId && fs.lstatSync(path.join(ownerRoot, ".gate-runs", `${publishedRunId}.json`), { throwIfNoEntry: false })) {
     record = resolveGateRun(ownerRoot, publishedRunId);
     if (record.log !== log) throw new Error("ambiguous gate completion run identity");
   }

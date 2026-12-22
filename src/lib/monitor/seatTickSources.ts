@@ -18,7 +18,7 @@ import { deepFreeze } from "@/lib/deepFreeze";
 import { projectAliasResolver, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { shortId } from "@/lib/shortIds";
-import { seatTickCatchUp, seatTickSignalVersion } from "./seatTick";
+import { childFactsSkipReason, seatTickCatchUp, seatTickSignalVersion } from "./seatTick";
 import { pendingAutonomyReports } from "./autonomy";
 import { withdrawRuntimeWake } from "@/lib/orchestrator/seatChannel";
 import { defaultSeatTickAdmissionSources } from "./seatTickAdmissionSources";
@@ -45,7 +45,7 @@ import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
 import path from "node:path";
-import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, type AccountingChild, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
+import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
 import { OUTCOME_LIMIT, readChildLedger } from "./seatTickChildLedger";
 
 import {
@@ -1791,6 +1791,22 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
       const names = `: ${subjects.slice(0, 3).map(subject => subject.label).join("; ")}${more}`;
       found.push({ id: "host-retirement", actionable: true, label: redactBounded(`host retirement: ${failed.length} failed, ${unknown.length} undetermined${names}`, 800) });
     }
+    /* Agent scopes still holding processes after their agent ended, or holding
+       a runaway number of tasks. A scope no row records has no conversation,
+       so it goes to the seat of the Viewer's own project, as machine signals do. */
+    const machineSeat = viewerOwnProjectKeys().includes(project);
+    const scopes = (Array.isArray(report.leftoverScopes) ? report.leftoverScopes : []).flatMap(leftover => {
+      const conversation = subject(leftover.conversationId);
+      if (!conversation && !(leftover.conversationId === null && machineSeat)) return [];
+      const title = conversation ? `${redactBounded(conversation.generations.at(-1)?.launchProfile.title ?? "agent", 60)} (${conversation.id})` : "no recorded agent";
+      const why = leftover.reason === "task-count" ? "runaway task count" : leftover.reason === "agent-ended" ? "agent exited" : "agent gone";
+      return [`${leftover.unit} ${leftover.tasks} tasks, ${why}: ${title}`];
+    });
+    if (scopes.length > 0) {
+      const more = scopes.length > 3 ? `; and ${scopes.length - 3} more` : "";
+      found.push({ id: "agent-scope-leftovers", actionable: true,
+        label: redactBounded(`agent scopes left running or runaway: ${scopes.slice(0, 3).join("; ")}${more}`, 800) });
+    }
   }
   const stalled = sources.retirementJournal
     ? stalledRetirementClause(sources.retirementJournal(sources.now() - RETIREMENT_STALL_WINDOW_MS))
@@ -2454,6 +2470,11 @@ const CHILD_LEDGER_BYTES = 16 * 1024 * 1024;
 export const POLL_VISITS = 40;
 const PROJECTION_LIMIT = 60;
 const READY_PAGE = 20;
+/** Ready outcomes one catch-up check projects, by count and by time (at most a
+    quarter of what is left of the check). A catch-up that walked the whole
+    queue outran its check, and the next one started again from zero. */
+export const CATCH_UP_READY_PAGE = 100;
+export const CATCH_UP_READY_MS = 10_000;
 const POLL_PROJECTION_LIMIT = PROJECTION_LIMIT - READY_PAGE;
 /** Lineage edges one discovery page reads. */
 const DISCOVERY_PAGE = 20;
@@ -2676,7 +2697,10 @@ function accountingGap(gap: string | null): SeatTickChildrenGap | null {
  *   re-queued — at the tail once read to the end, at the head when the budget
  *   cut the read, so the next check resumes it first. Every child is reached
  *   in turn; none is ever skipped for being past a page bound.
- * - **Ready.** Owed outcomes are handed to the decision in ready order.
+ * - **Ready.** Owed outcomes are handed to the decision in ready order, one
+ *   bounded page per check. The queue is its own durable position: a landed
+ *   wake removes what it showed, and while more wait behind the page an
+ *   outcome this seat is never shown moves to the tail, still owed.
  *
  * What a check could not account for leaves as a token, never as silence:
  * each condition has its own name in {@link SeatTickChildrenGap}, and the
@@ -2907,19 +2931,8 @@ async function childWork(
       observedRunning.add(child.key);
     }
     await seatTickMutation("rotateRunning", () => accounting.rotateRunning(running.slice(0, RUNNING_ROTATE)));
-    const catchUpPollThrough = catchingUp && !gaps.has("discovery-incomplete")
-      ? await seatTickMutation("beginCatchUpPoll", () => accounting.beginCatchUpPoll())
-      : null;
-    const pollTickets = accounting.pollPage(POLL_VISITS).filter(ticket => {
-      if (!catchingUp || catchUpPollThrough === null) return true;
-      if (ticket.kind !== "poll") return false;
-      // Priority tickets represent a ledger read cut during this same outage.
-      // Keep following them even though their replacement ticket has a newer
-      // sequence than the frozen snapshot.
-      if (ticket.key.startsWith(`poll/${encodeURIComponent(project)}/!`)) return true;
-      return Number(ticket.key.slice(ticket.key.lastIndexOf("/") + 1)) <= catchUpPollThrough;
-    });
-    for (const ticket of pollTickets) {
+    let unvisited = catchingUp ? accounting.page("poll", POLL_VISITS + 1).length : 0;
+    for (const ticket of accounting.pollPage(POLL_VISITS)) {
       await yieldToRuntime();
       if (bytesLeft <= 0) break;
       if (ticket.kind !== "poll") throw new Error("invalid poll ticket");
@@ -2927,7 +2940,7 @@ async function childWork(
       if (!child || child.kind !== "child") throw new Error("missing child provenance");
       const observedChild = child;
       child = await seatTickMutation("adoptPoll", () => accounting.adoptPoll(observedChild, ticket.key));
-      if (child.pollKey !== ticket.key) { await seatTickMutation("drop", () => accounting.drop(ticket)); continue; }
+      if (child.pollKey !== ticket.key) { await seatTickMutation("drop", () => accounting.drop(ticket)); unvisited--; continue; }
       // Reserve one uncached projection per ready outcome. If the required
       // refresh would spend that reserve, leave this ticket in place.
       if (projectedRows >= POLL_PROJECTION_LIMIT && !pages.has(`${child.owner}/${child.rowKey}`)) break;
@@ -2936,50 +2949,25 @@ async function childWork(
       const projected = classify(page, child.rowKey);
       if (projectedRows >= POLL_PROJECTION_LIMIT && needsRefresh(projected)) break;
       await poll(child, page, projected);
+      unvisited--;
       // A cold child re-instructed since its last poll contributes immediately.
       if (child.input.status === "running" && !observedRunning.has(child.key)) {
         children.push(child.input);
         observedRunning.add(child.key);
       }
     }
-    // Cold visits count as covered by this pass too; rotate their ticket
-    // before checking the frozen snapshot so an unchanged ledger does not
-    // force an unnecessary extra catch-up check.
     await seatTickMutation("rotateCold", () => accounting.rotateCold(coldVisits));
-    if (catchUpPollThrough !== null) {
-      const next = accounting.page("poll", 1)[0];
-      const pending = next?.kind === "poll" && (next.key.startsWith(`poll/${encodeURIComponent(project)}/!`)
-        || Number(next.key.slice(next.key.lastIndexOf("/") + 1)) <= catchUpPollThrough);
-      catchUpPending = !!pending || readablePageLimited;
-      if (catchUpPending) gaps.add("ledger-pending");
-      else await seatTickMutation("endCatchUpPoll", () => accounting.endCatchUpPoll());
-    }
-    // Page the persisted ready queue, yielding between pages. The cutoff is
-    // the snapshot gathered by this check; deliveries acknowledge its exact ids.
-    const ready = async function* () {
-      if (!catchingUp) {
-        yield* await seatTickMutation("ready", () => accounting.ready(READY_PAGE)); return;
-      }
-      let after: string | undefined;
-      const cutoff = accounting.row()!.sequence;
-      for (;;) {
-        const page = accounting.page("ready", 64, after);
-        for (const ticket of page) {
-          if (Number(ticket.key.slice(ticket.key.lastIndexOf("/") + 1)) > cutoff) return;
-          if (ticket.kind !== "ready") throw new Error("invalid ready ticket");
-          const outcome = accounting.get(ticket.target);
-          if (!outcome || outcome.kind !== "outcome") throw new Error("missing ready outcome");
-          if (outcome.status === "owed" && !outcome.gap) yield outcome;
-        }
-        if (page.length < 64) return;
-        after = page.at(-1)!.key;
-        await new Promise<void>(resolve => setTimeout(resolve, 0));
-      }
-    };
-    for await (const outcome of ready()) {
+    // One page of the persisted ready queue. Deliveries acknowledge its exact
+    // ids; whatever waits behind it is the next check's.
+    const readyPage = catchingUp ? CATCH_UP_READY_PAGE : READY_PAGE;
+    let readyMore = accounting.page("ready", readyPage + 1).length > readyPage;
+    const readyFrom = seatTickWorkRemainingMs() ?? Number.POSITIVE_INFINITY;
+    const readyUntil = readyFrom - Math.min(CATCH_UP_READY_MS, readyFrom / 4);
+    const passedOver: AccountingOutcome[] = [];
+    for (const [index, outcome] of (await seatTickMutation("ready", () => accounting.ready(readyPage))).entries()) {
+      if (catchingUp && index > 0 && (seatTickWorkRemainingMs() ?? Number.POSITIVE_INFINITY) < readyUntil) { readyMore = true; break; }
       await yieldToRuntime();
       if (catchingUp && projectedRows >= POLL_PROJECTION_LIMIT) {
-        await new Promise<void>(resolve => setTimeout(resolve, 0));
         pages.clear();
         projectedRows = 0;
       }
@@ -3003,7 +2991,7 @@ async function childWork(
          test. The child as it stands now is what the test must read. */
       const { terminalAt, lastRecordAt, transcript, transcriptReason, transcriptPath, engine, spawnedAt } = projected.input;
       const { transcriptReason: _frozen, transcriptPath: _frozenPath, ...frozen } = outcome.input;
-      children.push({
+      const owed: SeatTickChildInput = {
         ...frozen,
         terminalAt: terminalAt ?? outcome.input.terminalAt,
         lastRecordAt,
@@ -3012,8 +3000,14 @@ async function childWork(
         ...(transcriptPath ? { transcriptPath, engine } : {}),
         ...(spawnedAt ? { spawnedAt } : {}),
         ...(child.harvestedEpoch === undefined ? {} : { harvestedEpoch: child.harvestedEpoch }),
-      });
+      };
+      children.push(owed);
+      if (childFactsSkipReason(owed, seat)) passedOver.push(outcome);
     }
+    // No wake to this seat can acknowledge these, so at the head of the queue
+    // they would hold back every outcome behind them for good.
+    if (readyMore && passedOver.length) await seatTickMutation("defer", () => accounting.defer(...passedOver));
+    catchUpPending = catchingUp && (readyMore || readablePageLimited || unvisited > 0);
   } catch { gaps.add("registry-unreadable"); }
   return { children, unavailable: worstChildrenGap(gaps), catchUpPending, ledgerWarnings: [...ledgerWarnings.values()] };
 }

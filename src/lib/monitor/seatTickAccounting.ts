@@ -12,7 +12,7 @@ type Base = { key: string; schemaVersion: 1; project: string };
     not changed is not read again, and one that could not be read keeps saying
     so until it changes. */
 type OwnerScan = { identity: string; gap: boolean };
-export type AccountingProject = Base & { kind: "project"; revision: number; sequence: number; catchUpPollThrough?: number | null; ownerScan?: OwnerScan; state: SeatTickProjectState; migration: "ready" | "pending" | "unknown"; gap: string | null };
+export type AccountingProject = Base & { kind: "project"; revision: number; sequence: number; /** Written by older versions only; nothing reads it. */ catchUpPollThrough?: number | null; ownerScan?: OwnerScan; state: SeatTickProjectState; migration: "ready" | "pending" | "unknown"; gap: string | null };
 /** A seat that owns children: the active one and every predecessor the seat
     file records. `after` is where its discovery sweep stands, and `pollKey`
     its ticket in the owner queue, so discovery can move the ticket without a
@@ -281,18 +281,6 @@ export class SeatTickAccounting {
     const row = this.get(key("project", this.project));
     if (row && row.kind !== "project") throw new Error("invalid project accounting row");
     return row;
-  }
-  /** Freeze the child tickets visible to one outage recovery. Tickets created
-      by successful polls move beyond this sequence, so later passes cover each
-      known child once while a cut ledger can still return at the priority head. */
-  beginCatchUpPoll(): number {
-    return this.mutate((_tx, row) => {
-      row.catchUpPollThrough ??= row.sequence;
-      return row.catchUpPollThrough;
-    });
-  }
-  endCatchUpPoll(): void {
-    this.mutate((_tx, row) => { row.catchUpPollThrough = null; });
   }
   page(kind: AccountingRow["kind"], limit: number, after?: string): AccountingRow[] {
     const prefix = key(kind, this.project);
@@ -643,14 +631,16 @@ export class SeatTickAccounting {
       return outcome.status === "owed" && !outcome.gap ? [outcome] : [];
     });
   }
-  defer(outcome: AccountingOutcome): void {
+  /** Move owed outcomes to the tail of the ready queue, still owed. */
+  defer(...outcomes: AccountingOutcome[]): void {
     this.mutate((tx, row) => {
-      const held = tx.get(outcome.key);
-      if (!held || held.kind !== "outcome" || held.status !== "owed" || held.readyKey !== outcome.readyKey) return;
-      tx.delete(held.readyKey);
-      held.readyKey = key("ready", this.project, String(row.sequence + 1).padStart(16, "0"));
-      this.ticket(tx, row, "ready", held.key);
-      tx.put(held);
+      for (const outcome of outcomes) {
+        const held = tx.get(outcome.key);
+        if (!held || held.kind !== "outcome" || held.status !== "owed" || held.readyKey !== outcome.readyKey) continue;
+        tx.delete(held.readyKey);
+        held.readyKey = this.ticket(tx, row, "ready", held.key);
+        tx.put(held);
+      }
     });
   }
   /** Freeze the attempt on the row, or refuse without touching it: a refusal

@@ -3,13 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Delegatus: delegate everything</title>
+  <title>Delegatus · A software factory that learns</title>
   <meta name="description" content="Tell one agent what you want shipped. It runs Claude Code and Codex on a board to build and review it. Free and open source, on your machine.">
   <meta name="theme-color" content="#111218">
+  <meta name="theme-color" content="#fbebdd" media="(prefers-color-scheme: light)">
   <link rel="icon" href="../../public/brand/delegatus-mark.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geologica:wght@300..600&family=Martian+Mono:wght@400;500&family=Unbounded:wght@600;700&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geologica:wght@300..600&family=Martian+Mono:wght@400;500&family=Unbounded:wght@500..700&display=swap">
   <link rel="stylesheet" href="styles.css">
   <script>
     // Pick the language before first paint so a Ukrainian visitor never sees English flash.
@@ -28,63 +29,101 @@
 <body>
   <a class="skip" href="#main" data-i18n="nav.skip">Skip to content</a>
 
-  <header class="nav">
-    <a class="brand" href="#top">
-      <img src="../../public/brand/delegatus-mark.svg" alt="" width="22" height="22">
-      <span>Delegatus</span>
-    </a>
-    <nav class="nav-links" aria-label="Delegatus">
-      <a class="nav-gh" href="https://github.com/Latand/delegatus">
-        <span>GitHub</span>
-      </a>
-      <a href="https://github.com/Latand/delegatus#readme"><span class="long" data-i18n="nav.docs">Docs</span><span class="short" data-i18n="nav.docsShort">Docs</span></a>
-      <div class="lang" role="group" data-i18n-aria="nav.lang" aria-label="Language">
-        <button type="button" data-lang="en" lang="en">EN</button>
-        <button type="button" data-lang="uk" lang="uk">UK</button>
-      </div>
-    </nav>
+  <header class="mast wrap">
+    <a class="brand" href="#main"><img src="../../public/brand/delegatus-mark.svg" width="36" height="36" alt="">Delegatus</a>
+    <nav data-i18n-aria="nav.label" aria-label="Navigation"><a href="#merge" data-i18n="nav.why">Why Delegatus</a><a href="#board" data-i18n="nav.board">Board</a><a href="#install" data-i18n="nav.install">Install</a>
+      <span class="langs" role="group" data-i18n-aria="nav.lang" aria-label="Language"><button type="button" data-lang="en" lang="en">EN</button> <button type="button" data-lang="uk" lang="uk">UK</button></span></nav>
   </header>
 
   <main id="main">
-    <!-- 1. The handoff: the headline, the install box, and the product itself -->
-    <section class="hero" id="top" data-section="hero">
-      <div class="hero-head">
-        <div class="hero-copy">
-          <h1 data-i18n="hero.title">Delegate everything.</h1>
-          <p class="sub" data-i18n="hero.sub">One agent runs your board. Claude Code and Codex build and review. You see every agent and can step in.</p>
-          <p class="promise" data-i18n="hero.promise">Free and open source. Runs the official CLIs on your machine, with your own logins.</p>
-        </div>
-        <div class="install-slot" data-install="hero">
-          <span class="catcher" data-mascot="catching"></span>
-          <div class="share">
-            <button type="button" class="copy-btn share-btn" data-share>
-              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>
-              <span data-i18n="share.btn">Send the link to my computer</span></button>
-            <p data-i18n="share.note">Delegatus runs on your computer. The prompt below is for an agent there.</p>
+    <!-- 1. The approved round-3 page: the headline and the film, its chapters,
+         what you can leave to Delegatus and the Board -->
+    <section class="hero wrap" id="top" data-section="hero">
+      <div class="intro"><h1><span data-i18n="hero.title">A software factory</span> <span data-i18n="hero.titleEnd">that learns</span></h1><p data-i18n="hero.sub">Delegatus agents write and review code. On a new task, a Builder can use a lesson from an earlier fix to avoid the same bug.</p></div>
+      <figure class="cinema" data-film>
+        <div class="screen">
+          <video playsinline preload="none" data-i18n-aria="film.label" aria-label="Delegatus short film"></video>
+          <div class="poster map" aria-hidden="true">
+            <svg class="wires" viewBox="0 0 800 450" fill="none">
+                          <defs>
+                            <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                              <path d="M0 0 10 5 0 10Z"/>
+                            </marker>
+                          </defs>
+                          <g stroke-width="2" marker-end="url(#arrow)">
+                            <path d="M163 112C220 112 199 195 253 195"/>
+                            <path d="M163 291C213 291 209 253 253 253"/>
+                            <path d="M540 202H620"/>
+                          </g>
+                        </svg>
+            <div class="node builder"><i></i><span data-i18n="film.builder">Builder</span></div>
+            <div class="node orchestrator"><i></i><span data-i18n="film.orchestrator">Orchestrator</span></div>
+            <div class="notebook">
+              <svg viewBox="0 0 260 220" fill="none" stroke-linecap="round">
+                              <rect x="18" y="14" width="236" height="201" rx="10" fill="var(--stage-muted)"/>
+                              <rect x="13" y="8" width="236" height="201" rx="10" fill="var(--paper)"/>
+                              <path d="M6 40h15M6 75h15M6 110h15M6 145h15M6 180h15" stroke="var(--stage-muted)" stroke-width="5"/>
+                              <path d="M38 66h184" stroke="currentColor" opacity=".32"/>
+                              <path d="M46 101l6 6 12-16M46 153l6 6 12-16" stroke="currentColor" stroke-width="4"/>
+                              <path d="M83 94h131M83 108h87M83 146h131M83 160h59" stroke="currentColor" stroke-width="6" opacity=".55"/>
+                            </svg>
+              <strong data-i18n="film.memory">Shared memory</strong>
+            </div>
+            <div class="node builder next"><i></i><span data-i18n="film.next">Next Builder</span></div>
           </div>
         </div>
-      </div>
+        <figcaption>
+          <div class="controls">
+            <button class="watch" type="button"><span class="play" aria-hidden="true">▶</span><span data-i18n="film.watch">Watch film</span></button>
+            <span><span data-i18n="film.lang">English</span><span class="length" data-film-length> · 1:38</span></span>
+            <button class="toggle" type="button" aria-expanded="false" aria-controls="chapters" data-i18n="film.chapters">Chapters and captions</button>
+          </div>
+          <p class="film-error" role="alert" data-film-error></p>
+        </figcaption>
+      </figure>
+      <ol id="chapters" hidden>
+        <li><button type="button" data-chapter="0"><time></time><span data-i18n="film.ch1">Set up the Orchestrator</span></button><p></p></li>
+        <li><button type="button" data-chapter="1"><time></time><span data-i18n="film.ch2">Split work on the Board</span></button><p></p></li>
+        <li><button type="button" data-chapter="2"><time></time><span data-i18n="film.ch3">You let it pick where to search</span></button><p></p></li>
+        <li><button type="button" data-chapter="3"><time></time><span data-i18n="film.ch4">Build and review</span></button><p></p></li>
+        <li><button type="button" data-chapter="4"><time></time><span data-i18n="film.ch5">Nobody has to chase the report</span></button><p></p></li>
+        <li><button type="button" data-chapter="5"><time></time><span data-i18n="film.ch6">Verified report and merge</span></button><p></p></li>
+        <li><button type="button" data-chapter="6"><time></time><span data-i18n="film.ch7">Lessons saved for next time</span></button><p></p></li>
+      </ol>
+    </section>
 
-      <div class="stage-wrap demo-wrap">
-        <span class="catcher" data-mascot="catching"></span>
-        <div class="demo" data-demo role="img" data-i18n-aria="demo.alt" aria-label="An autoplaying demo with invented data: a new project gets its orchestrator, a request becomes three tasks on the board, and one of them passes Build, Review and Verify on its way to Done.">
-          <div class="demo-stage" aria-hidden="true"></div>
+    <section class="merge wrap" id="merge" data-section="merge">
+      <h2 data-i18n="merge.title">What you can leave to Delegatus</h2>
+      <article>
+        <h3 data-i18n="merge.h1">Merge ready changes even when one conflicts</h3>
+        <p data-i18n="merge.p1">Set up your project to merge compatible changes together. Auto-merge updates branches and stops on unexpected last-minute edits. A separate Reviewer checks conflict fixes.</p>
+      </article>
+      <article>
+        <h3 data-i18n="merge.h2">Choose a different model for an independent review</h3>
+        <p data-i18n="merge.p2">Ask Codex to review code written by Claude. Each round, a fresh Reviewer gets the current changes without the Builder’s chat.</p>
+      </article>
+      <article>
+        <h3 data-i18n="merge.h3">Routine progress checks cost no model tokens</h3>
+        <p data-i18n="merge.p3">The Tick checks saved progress and can wake the Orchestrator if work stalls. Delegatus can retry interrupted work after it restarts or a usage limit resets.</p>
+      </article>
+      <article>
+        <h3 data-i18n="merge.h4">Keep your agents’ rules up to date</h3>
+        <p data-i18n="merge.p4">The Curator reviews the lessons saved for each role, combines duplicates and archives rules that no longer apply.</p>
+      </article>
+      <details>
+        <summary data-i18n="merge.compare">Compare with Claude Code Review</summary>
+        <div class="sources">
+          <h3 data-i18n="merge.vsTitle">Follow-up review after a fix</h3>
+          <p><strong>Delegatus</strong> <span data-i18n="merge.vsUs">Each new review round gives a fresh Reviewer the whole change.</span></p>
+          <p><a lang="en" href="https://code.claude.com/docs/en/code-review-pull-requests#what-a-later-review-covers">Claude Code Review</a> <span data-i18n="merge.vsThem">Automatic follow-ups focus on edits since the last review. Request a full review with a comment.</span></p>
         </div>
-        <div class="demo-rail" data-demo-rail>
-          <ol class="demo-steps" data-i18n-aria="demo.steps" aria-label="What the demo shows">
-            <li><span class="chip"><i class="on"></i><i class="fill"></i><b>1</b><span class="lbl" data-i18n="demo.s1">New project</span></span><span class="cap" data-i18n="demo.c1">A new project: an empty board and no orchestrator yet.</span></li>
-            <li><span class="chip"><i class="on"></i><i class="fill"></i><b>2</b><span class="lbl" data-i18n="demo.s2">Orchestrator</span></span><span class="cap" data-i18n="demo.c2">One click creates its orchestrator, the agent that runs the board.</span></li>
-            <li><span class="chip"><i class="on"></i><i class="fill"></i><b>3</b><span class="lbl" data-i18n="demo.s3">Request</span></span><span class="cap" data-i18n="demo.c3">You tell it what you want, in your own words.</span></li>
-            <li><span class="chip"><i class="on"></i><i class="fill"></i><b>4</b><span class="lbl" data-i18n="demo.s4">Tasks</span></span><span class="cap" data-i18n="demo.c4">It turns the request into tasks on the board.</span></li>
-            <li><span class="chip"><i class="on"></i><i class="fill"></i><b>5</b><span class="lbl" data-i18n="demo.s5">Pipeline</span></span><span class="cap" data-i18n="demo.c5">The orchestrator starts the work: Claude Code builds, a fresh Codex reviewer checks.</span></li>
-            <li><span class="chip"><i class="on"></i><i class="fill"></i><b>6</b><span class="lbl" data-i18n="demo.s6">Done</span></span><span class="cap" data-i18n="demo.c6">Merging on a passed review is on here, so the PR merges and the card moves to Done.</span></li>
-          </ol>
-          <p class="demo-note" data-i18n="demo.note">Demo, invented data</p>
-          <button type="button" class="demo-pause" data-demo-pause aria-pressed="false" aria-label="Pause the demo">
-            <svg class="i i-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
-            <svg class="i i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13a1 1 0 0 0 1.5.86l11-6.5a1 1 0 0 0 0-1.72l-11-6.5A1 1 0 0 0 7 5.5z"/></svg>
-          </button>
-        </div>
+      </details>
+    </section>
+
+    <section class="interface" id="board" data-section="board">
+      <div class="wrap">
+        <div class="section-head"><h2 data-i18n="board.title">See what’s holding up work</h2><p data-i18n="board.text">The Board shows what agents are working on and why a task is waiting. You can check progress without asking for a report.</p></div>
+        <img class="board" width="1200" height="590" loading="lazy" src="board-en.svg" data-lang-src="board-{lang}.svg" data-i18n-alt="board.alt" alt="Project Board with four active tasks. Two others wait for finance to confirm a rounding rule and for merchants to switch versions.">
       </div>
     </section>
 
@@ -189,8 +228,8 @@
       <div class="sec-head">
         <h2 data-i18n="use.title">Know what each task spent.</h2>
         <ul class="caps caps-grid">
-          <li><i class="dot"></i><span data-i18n="use.c1">Every card estimates how much of your weekly Claude and Codex limits its task used, within about 30%.</span></li>
-          <li><i class="dot"></i><span data-i18n="use.c2">Open the marks for each account: the task’s share and how much of the week is gone.</span></li>
+          <li><i class="dot"></i><span data-i18n="use.c1">Once agents work on a task, its card shows the tokens they used, Claude and Codex counted apart.</span></li>
+          <li><i class="dot"></i><span data-i18n="use.c2">Open a mark or the One task view to see what that would cost at API prices.</span></li>
           <li><i class="dot"></i><span data-i18n="use.c3">On a computer, the account in use draws its week and its 5 hours against an even pace.</span></li>
         </ul>
       </div>
@@ -204,7 +243,7 @@
         </div>
         <div class="live live-use" data-live="use" data-lw="1444" data-lh="760" data-pw="390" data-ph="740"
              data-query="step=5&view=spend" data-phone-query="step=5&phone=1&view=spend"
-             role="region" data-i18n-aria="use.alt" aria-label="The Delegatus board with invented data: each task’s estimated share of the weekly Claude and Codex limits, one task’s accounts, and an account’s weekly burndown.">
+             role="region" data-i18n-aria="use.alt" aria-label="The Delegatus board with invented data: the Claude or Codex tokens on the cards of tasks agents worked on, one task’s tokens with their cost at API prices, and an account’s weekly burndown.">
           <div class="live-frame"></div>
         </div>
       </div>
@@ -261,34 +300,51 @@
           <p data-i18n="faq.a6">Delegatus is free and open source under the MIT license. The agents run on your own Claude, Codex and Copilot accounts, within the plans you already have.</p></details>
       </div>
     </section>
+
+    <!-- 9. Start: the approved closing text and its two commands, the agent
+         install prompts and the app downloads -->
+    <section class="start" id="install" data-section="install">
+      <div class="start-head">
+        <div><h2 data-i18n="start.title">Start with one real bug</h2><p data-i18n="start.text">Launch Delegatus locally in two commands. Hand the Orchestrator a reproducible bug in your project and ask for a tested fix.</p></div>
+        <pre><code>bun add -g delegatus-cli
+delegatus</code></pre>
+      </div>
+      <div class="band-inner">
+        <div class="band-copy">
+          <p class="band-line" data-i18n="foot.line">Free and open source. Runs on your machine with your own Claude Code or Codex.</p>
+          <p class="band-does" data-i18n="foot.does">Give the prompt to your own Claude Code or Codex. It installs and starts Delegatus on this machine, connects itself to it and ends with a link to open. There you pick a project and create its orchestrator.</p>
+        </div>
+        <div class="install-slot" data-install="footer">
+          <div class="share">
+            <button type="button" class="copy-btn share-btn" data-share>
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>
+              <span data-i18n="share.btn">Send the link to my computer</span></button>
+            <p data-i18n="share.note">Delegatus runs on your computer. The prompt below is for an agent there.</p>
+          </div>
+        </div>
+        <div class="get-app">
+          <p class="get-app-lead" data-i18n="app.lead">Prefer an app? On its first launch it installs Bun and Delegatus for your user and opens the setup guide.</p>
+          <ul class="get-app-list" data-i18n-aria="app.downloads" aria-label="Download the app">
+            <li>
+              <a class="dl-btn" data-download="mac" href="https://github.com/Latand/delegatus/releases/download/v2.7.0/Delegatus-2.7.0-mac.dmg">
+                <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3"/><path d="m7 10 5 5 5-5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/></svg>
+                <span data-i18n="app.mac">Download for macOS (.dmg)</span></a>
+              <span class="dl-needs" data-i18n="app.macNeeds">macOS 13 or later, on Apple silicon or Intel</span>
+            </li>
+            <li>
+              <a class="dl-btn" data-download="deb" href="https://github.com/Latand/delegatus/releases/download/v2.7.0/delegatus_2.7.0_all.deb">
+                <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3"/><path d="m7 10 5 5 5-5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/></svg>
+                <span data-i18n="app.deb">Download for Debian/Ubuntu (.deb)</span></a>
+              <span class="dl-needs" data-i18n="app.debNeeds">Ubuntu 24.04 or 26.04, Debian 13, on amd64 or arm64</span>
+            </li>
+          </ul>
+          <p class="get-app-note"><a href="https://github.com/Latand/delegatus#run" data-i18n="app.firstOpen">How to open it the first time</a></p>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="band">
-    <div class="band-inner">
-      <div class="band-copy">
-        <p class="band-line" data-i18n="foot.line">Free and open source. Runs on your machine with your own Claude Code or Codex.</p>
-        <p class="band-does" data-i18n="foot.does">Give the prompt to your own Claude Code or Codex. It installs and starts Delegatus on this machine, connects itself to it and ends with a link to open. There you pick a project and create its orchestrator.</p>
-      </div>
-      <div class="install-slot" data-install="footer"></div>
-      <div class="get-app">
-        <p class="get-app-lead" data-i18n="app.lead">Prefer an app? On its first launch it installs Bun and Delegatus for your user and opens the setup guide.</p>
-        <ul class="get-app-list" data-i18n-aria="app.downloads" aria-label="Download the app">
-          <li>
-            <a class="dl-btn" data-download="mac" href="https://github.com/Latand/delegatus/releases/download/v2.7.0/Delegatus-2.7.0-mac.dmg">
-              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3"/><path d="m7 10 5 5 5-5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/></svg>
-              <span data-i18n="app.mac">Download for macOS (.dmg)</span></a>
-            <span class="dl-needs" data-i18n="app.macNeeds">macOS 13 or later, on Apple silicon or Intel</span>
-          </li>
-          <li>
-            <a class="dl-btn" data-download="deb" href="https://github.com/Latand/delegatus/releases/download/v2.7.0/delegatus_2.7.0_all.deb">
-              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3"/><path d="m7 10 5 5 5-5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/></svg>
-              <span data-i18n="app.deb">Download for Debian/Ubuntu (.deb)</span></a>
-            <span class="dl-needs" data-i18n="app.debNeeds">Ubuntu 24.04 or 26.04, Debian 13, on amd64 or arm64</span>
-          </li>
-        </ul>
-        <p class="get-app-note"><a href="https://github.com/Latand/delegatus#run" data-i18n="app.firstOpen">How to open it the first time</a></p>
-      </div>
-    </div>
     <div class="band-meta">
       <a href="https://github.com/Latand/delegatus">GitHub</a>
       <a href="https://www.npmjs.com/package/delegatus-cli">npm <code>delegatus-cli</code></a>
@@ -296,7 +352,7 @@
       <span data-released></span>
       <a class="changelog" href="https://github.com/Latand/delegatus/blob/main/CHANGELOG.md" data-i18n="foot.changelog">Changelog</a>
     </div>
-    <p class="band-analytics" data-i18n="foot.analytics">This site counts visits with Cloudflare Web Analytics (no cookies), clicks on its copy buttons, demo starts and full-screen opens.</p>
+    <p class="band-analytics" data-i18n="foot.analytics">This site counts visits with Cloudflare Web Analytics (no cookies), clicks on its copy buttons and full-screen opens.</p>
   </footer>
 
   <template id="install-template">
@@ -342,7 +398,8 @@
   </template>
 
   <script src="copy.js"></script>
-  <script src="boardDemo.js"></script>
+  <script src="film-data.js"></script>
+  <script src="film.js"></script>
   <script src="mascot.js"></script>
   <script src="main.js"></script>
 </body>
