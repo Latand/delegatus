@@ -209,9 +209,9 @@ and waits as before. `projectTotal` replaces the validation read.
 
 | MCP call, conversations keep starting | Before | After |
 | --- | ---: | ---: |
-| Query, 8,000 conversations | 29.75 s, failed | 3.75–3.89 s |
+| Query, 8,000 conversations | 29.75 s, failed | 3.31–3.89 s |
 | Query, 30,000 conversations | 29.75 s, failed | 3.35–3.51 s |
-| Project list without a query, 8,000 | 29.76 s, failed | 13.57 s |
+| Project list without a query, 8,000 | 29.75–29.76 s, failed | 13.54–13.57 s |
 
 The query rows cover an idle event loop and one blocked 40% of the time, over
 the same corpus and scan length. Every failed call used two attempts; every

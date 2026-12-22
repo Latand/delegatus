@@ -242,7 +242,7 @@ test("production list_conversations answers a query in one attempt while a scan 
   Date.now = realNow;
   try {
     const listed = await viewerMcpBindings().list_conversations(
-      { query: "catalog-fixture", limit: 100 },
+      { query: projectForCwd(projectDir)!, limit: 100 },
       { deadlineAt: Date.now() + 30_000 },
     ) as { conversations: Array<{ transcriptPath: string }>; catalogRefreshing?: true; hint?: string };
     expect(listed).toMatchObject({ catalogRefreshing: true, hint: expect.any(String) });

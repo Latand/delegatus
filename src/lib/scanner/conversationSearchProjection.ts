@@ -71,8 +71,8 @@ export class ConversationSearchProjection {
   constructor(private filename: string, private limits = { entries: MAX_ENTRIES, bytes: MAX_BYTES }) {}
 
   /** Searches the whole catalog or rejects. */
-  async search(catalog: readonly Entry[], query: string, options: SearchOptions = {}): Promise<Entry[]> {
-    return (await this.run(catalog, query, options)).matches;
+  search(catalog: readonly Entry[], query: string, options: SearchOptions = {}): Promise<Entry[]> {
+    return this.run(catalog, query, options, progress => progress.matches);
   }
 
   /** Searches in catalog order until the budget runs out and reports how far it
@@ -80,10 +80,10 @@ export class ConversationSearchProjection {
    * that reached its turn examines at least one batch, so a caller that resumes
    * from `examined` always advances. */
   searchWithin(catalog: readonly Entry[], query: string, budgetMs: number, options: Omit<SearchOptions, "prepareOnly"> = {}): Promise<ConversationSearchProgress> {
-    return this.run(catalog, query, options, Math.max(0, budgetMs));
+    return this.run(catalog, query, options, progress => progress, Math.max(0, budgetMs));
   }
 
-  private run(catalog: readonly Entry[], query: string, options: SearchOptions, budgetMs?: number): Promise<ConversationSearchProgress> {
+  private run<T>(catalog: readonly Entry[], query: string, options: SearchOptions, answer: (progress: ConversationSearchProgress) => T, budgetMs?: number): Promise<T> {
     if (this.retiring) return Promise.reject(new Error("conversation search projection retired"));
     if (this.pending >= 64) return Promise.reject(new Error("conversation search queue is full"));
     this.pending++;
@@ -96,112 +96,114 @@ export class ConversationSearchProjection {
     const result = this.tail.then(() => withViewerOperation("catalog.search", async () => {
       if (abandoned) return { matches, examined };
       started = true;
-      signal.throwIfAborted();
-      await this.open(signal);
-      this.db!.exec("CREATE TEMP TABLE IF NOT EXISTS search_unvisited(path TEXT PRIMARY KEY)");
-      this.db!.exec("DELETE FROM search_unvisited");
-      for (let offset = 0; offset < catalog.length; offset += 500) {
-        const paths = catalog.slice(offset, offset + 500).map(entry => entry.path);
-        this.db!.query(`INSERT OR IGNORE INTO search_unvisited(path) VALUES ${paths.map(() => "(?)").join(",")}`).run(...paths);
-      }
-      const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-      let attempted = false;
-      for (let start = 0; start < catalog.length; start += BATCH) {
-        if (attempted && performance.now() >= cutAt) break;
-        attempted = true;
+      try {
         signal.throwIfAborted();
-        try {
-          const batch = catalog.slice(start, start + BATCH);
-          const placeholders = batch.map(() => "?").join(",");
-          const previous = new Map(this.db!.query<Metadata, string[]>(`SELECT path,size,mtime,engine,sourceTitle,kind,title,displayed,project FROM texts WHERE path IN (${placeholders})`).all(...batch.map(entry => entry.path)).map(row => [row.path, row]));
-          const hydration = await Promise.allSettled(batch.map(async entry => {
-            const old = previous.get(entry.path);
-            const valid = old && old.size === entry.size && old.mtime === entry.mtime && old.engine === entry.engine && old.sourceTitle === entry.title && old.kind === entry.kind;
-            return valid ? null : { entry, text: await (options.readText ?? readText)(entry) };
-          }));
-          // Await every owned file read/close before rejecting a failed batch.
-          const failure = hydration.find(result => result.status === "rejected");
-          if (failure?.status === "rejected") throw failure.reason;
-          const hydrated = hydration.map(result => (result as PromiseFulfilledResult<Hydrated | null>).value);
-          signal.throwIfAborted();
-          const changed = hydrated.filter((row): row is Hydrated => row !== null);
-          const textByPath = new Map(changed.map(row => [row.entry.path, row.text]));
-          const baseTitles = new Map<string, string>();
-          const displayed = new Map<string, string>();
-          for (const entry of batch) {
-            const old = previous.get(entry.path);
-            const text = textByPath.get(entry.path);
-            const title = text ? (entry.kind === "session" && text.title ? cleanTitle(text.title, 120) : entry.title) : old!.title;
-            baseTitles.set(entry.path, title);
-            const display = catalogEntryToFileEntry({ ...entry, title });
-            options.projectTitle?.(display);
-            displayed.set(entry.path, display.title);
-          }
-          const changedPaths = new Set(changed.map(row => row.entry.path));
-          const updated = batch.filter(entry => {
-            const old = previous.get(entry.path);
-            return !changedPaths.has(entry.path) && (old!.displayed !== displayed.get(entry.path) || old!.project !== entry.project);
-          });
-          const select = () => {
-            const rows = this.db!.query<Metadata & { matched: number }, string[]>(conversationSearchMatchSql(batch.length)).all(JSON.stringify(terms), ...batch.map(entry => entry.path));
-            // Another Viewer generation may have replaced a row while hydration
-            // or async writer admission yielded. Validate in the same statement
-            // that matches the text; never return that other version's result.
-            const current = new Map(rows.map(row => [row.path, row]));
-            for (const entry of batch) {
-              const row = current.get(entry.path);
-              if (!row || row.size !== entry.size || row.mtime !== entry.mtime || row.engine !== entry.engine || row.sourceTitle !== entry.title || row.kind !== entry.kind || row.displayed !== displayed.get(entry.path) || row.project !== entry.project) throw new ProjectionChanged();
-            }
-            const paths = new Set(rows.filter(row => row.matched).map(row => row.path));
-            return batch.filter(entry => paths.has(entry.path)).map(entry => ({ ...entry, title: displayed.get(entry.path)!, firstPrompt: "" }));
-          };
-          if (changed.length || updated.length) {
-              const found = await this.write(signal, () => {
-              for (const { entry, text } of changed) {
-                const title = baseTitles.get(entry.path)!;
-                const prompt = (text.firstPrompt ?? "").toLocaleLowerCase();
-                const display = displayed.get(entry.path)!;
-                this.db!.query(`INSERT INTO texts(path,size,mtime,engine,sourceTitle,kind,title,displayed,project,displayFold,promptFold,projectFold,bytes,seq)
-                  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT sequence FROM meta)) ON CONFLICT(path) DO UPDATE SET
-                  size=excluded.size,mtime=excluded.mtime,engine=excluded.engine,sourceTitle=excluded.sourceTitle,kind=excluded.kind,title=excluded.title,
-                  displayed=excluded.displayed,project=excluded.project,displayFold=excluded.displayFold,promptFold=excluded.promptFold,projectFold=excluded.projectFold,bytes=excluded.bytes,seq=excluded.seq`)
-                  .run(entry.path, entry.size, entry.mtime, entry.engine, entry.title, entry.kind, title, display, entry.project, display.toLocaleLowerCase(), prompt, entry.project.toLocaleLowerCase(), Buffer.byteLength(prompt) + 2 * Buffer.byteLength(entry.path + entry.title + title + display + entry.project) + 256);
-                this.db!.exec("UPDATE meta SET sequence=sequence+1");
-              }
-              for (const entry of updated) {
-                const display = displayed.get(entry.path)!;
-                this.db!.query("UPDATE texts SET bytes=bytes+2*(length(CAST(? AS BLOB))-length(CAST(displayed AS BLOB))+length(CAST(? AS BLOB))-length(CAST(project AS BLOB))),displayed=?,displayFold=?,project=?,projectFold=? WHERE path=?")
-                  .run(display, entry.project, display, display.toLocaleLowerCase(), entry.project, entry.project.toLocaleLowerCase(), entry.path);
-              }
-              const found = select();
-              this.db!.query(`DELETE FROM search_unvisited WHERE path IN (${placeholders})`).run(...batch.map(entry => entry.path));
-              this.trim();
-              return found;
-            });
-            if (!options.prepareOnly) matches.push(...found);
-          } else {
-            this.db!.query(`DELETE FROM search_unvisited WHERE path IN (${placeholders})`).run(...batch.map(entry => entry.path));
-            if (!options.prepareOnly) matches.push(...withViewerOperation("catalog.search", select));
-          }
-          examined = start + batch.length;
-          // Hydration and SQLite both have bounded slices, even on a warm cache.
-          await new Promise<void>(resolve => setImmediate(resolve));
-        } catch (error) {
-          if (!(error instanceof ProjectionChanged)) throw error;
-          start -= BATCH;
-          await new Promise<void>(resolve => setImmediate(resolve));
+        await this.open(signal);
+        this.db!.exec("CREATE TEMP TABLE IF NOT EXISTS search_unvisited(path TEXT PRIMARY KEY)");
+        this.db!.exec("DELETE FROM search_unvisited");
+        for (let offset = 0; offset < catalog.length; offset += 500) {
+          const paths = catalog.slice(offset, offset + 500).map(entry => entry.path);
+          this.db!.query(`INSERT OR IGNORE INTO search_unvisited(path) VALUES ${paths.map(() => "(?)").join(",")}`).run(...paths);
         }
+        const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+        let attempted = false;
+        for (let start = 0; start < catalog.length; start += BATCH) {
+          if (attempted && performance.now() >= cutAt) break;
+          attempted = true;
+          signal.throwIfAborted();
+          try {
+            const batch = catalog.slice(start, start + BATCH);
+            const placeholders = batch.map(() => "?").join(",");
+            const previous = new Map(this.db!.query<Metadata, string[]>(`SELECT path,size,mtime,engine,sourceTitle,kind,title,displayed,project FROM texts WHERE path IN (${placeholders})`).all(...batch.map(entry => entry.path)).map(row => [row.path, row]));
+            const hydration = await Promise.allSettled(batch.map(async entry => {
+              const old = previous.get(entry.path);
+              const valid = old && old.size === entry.size && old.mtime === entry.mtime && old.engine === entry.engine && old.sourceTitle === entry.title && old.kind === entry.kind;
+              return valid ? null : { entry, text: await (options.readText ?? readText)(entry) };
+            }));
+            // Await every owned file read/close before rejecting a failed batch.
+            const failure = hydration.find(result => result.status === "rejected");
+            if (failure?.status === "rejected") throw failure.reason;
+            const hydrated = hydration.map(result => (result as PromiseFulfilledResult<Hydrated | null>).value);
+            signal.throwIfAborted();
+            const changed = hydrated.filter((row): row is Hydrated => row !== null);
+            const textByPath = new Map(changed.map(row => [row.entry.path, row.text]));
+            const baseTitles = new Map<string, string>();
+            const displayed = new Map<string, string>();
+            for (const entry of batch) {
+              const old = previous.get(entry.path);
+              const text = textByPath.get(entry.path);
+              const title = text ? (entry.kind === "session" && text.title ? cleanTitle(text.title, 120) : entry.title) : old!.title;
+              baseTitles.set(entry.path, title);
+              const display = catalogEntryToFileEntry({ ...entry, title });
+              options.projectTitle?.(display);
+              displayed.set(entry.path, display.title);
+            }
+            const changedPaths = new Set(changed.map(row => row.entry.path));
+            const updated = batch.filter(entry => {
+              const old = previous.get(entry.path);
+              return !changedPaths.has(entry.path) && (old!.displayed !== displayed.get(entry.path) || old!.project !== entry.project);
+            });
+            const select = () => {
+              const rows = this.db!.query<Metadata & { matched: number }, string[]>(conversationSearchMatchSql(batch.length)).all(JSON.stringify(terms), ...batch.map(entry => entry.path));
+              // Another Viewer generation may have replaced a row while hydration
+              // or async writer admission yielded. Validate in the same statement
+              // that matches the text; never return that other version's result.
+              const current = new Map(rows.map(row => [row.path, row]));
+              for (const entry of batch) {
+                const row = current.get(entry.path);
+                if (!row || row.size !== entry.size || row.mtime !== entry.mtime || row.engine !== entry.engine || row.sourceTitle !== entry.title || row.kind !== entry.kind || row.displayed !== displayed.get(entry.path) || row.project !== entry.project) throw new ProjectionChanged();
+              }
+              const paths = new Set(rows.filter(row => row.matched).map(row => row.path));
+              return batch.filter(entry => paths.has(entry.path)).map(entry => ({ ...entry, title: displayed.get(entry.path)!, firstPrompt: "" }));
+            };
+            if (changed.length || updated.length) {
+                const found = await this.write(signal, () => {
+                for (const { entry, text } of changed) {
+                  const title = baseTitles.get(entry.path)!;
+                  const prompt = (text.firstPrompt ?? "").toLocaleLowerCase();
+                  const display = displayed.get(entry.path)!;
+                  this.db!.query(`INSERT INTO texts(path,size,mtime,engine,sourceTitle,kind,title,displayed,project,displayFold,promptFold,projectFold,bytes,seq)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT sequence FROM meta)) ON CONFLICT(path) DO UPDATE SET
+                    size=excluded.size,mtime=excluded.mtime,engine=excluded.engine,sourceTitle=excluded.sourceTitle,kind=excluded.kind,title=excluded.title,
+                    displayed=excluded.displayed,project=excluded.project,displayFold=excluded.displayFold,promptFold=excluded.promptFold,projectFold=excluded.projectFold,bytes=excluded.bytes,seq=excluded.seq`)
+                    .run(entry.path, entry.size, entry.mtime, entry.engine, entry.title, entry.kind, title, display, entry.project, display.toLocaleLowerCase(), prompt, entry.project.toLocaleLowerCase(), Buffer.byteLength(prompt) + 2 * Buffer.byteLength(entry.path + entry.title + title + display + entry.project) + 256);
+                  this.db!.exec("UPDATE meta SET sequence=sequence+1");
+                }
+                for (const entry of updated) {
+                  const display = displayed.get(entry.path)!;
+                  this.db!.query("UPDATE texts SET bytes=bytes+2*(length(CAST(? AS BLOB))-length(CAST(displayed AS BLOB))+length(CAST(? AS BLOB))-length(CAST(project AS BLOB))),displayed=?,displayFold=?,project=?,projectFold=? WHERE path=?")
+                    .run(display, entry.project, display, display.toLocaleLowerCase(), entry.project, entry.project.toLocaleLowerCase(), entry.path);
+                }
+                const found = select();
+                this.db!.query(`DELETE FROM search_unvisited WHERE path IN (${placeholders})`).run(...batch.map(entry => entry.path));
+                this.trim();
+                return found;
+              });
+              if (!options.prepareOnly) matches.push(...found);
+            } else {
+              this.db!.query(`DELETE FROM search_unvisited WHERE path IN (${placeholders})`).run(...batch.map(entry => entry.path));
+              if (!options.prepareOnly) matches.push(...withViewerOperation("catalog.search", select));
+            }
+            examined = start + batch.length;
+            // Hydration and SQLite both have bounded slices, even on a warm cache.
+            await new Promise<void>(resolve => setImmediate(resolve));
+          } catch (error) {
+            if (!(error instanceof ProjectionChanged)) throw error;
+            start -= BATCH;
+            await new Promise<void>(resolve => setImmediate(resolve));
+          }
+        }
+        this.db!.exec("DELETE FROM search_unvisited");
+        signal.throwIfAborted();
+        return { matches, examined };
+      } catch (error) {
+        // A budgeted search keeps what it matched when a lock or its own deadline
+        // stops it. The caller's cancellation and real failures still reject.
+        if (budgetMs !== undefined && !options.signal?.aborted
+          && (error instanceof FileTransactionBusyError || signal.aborted)) return { matches, examined };
+        throw error;
       }
-      this.db!.exec("DELETE FROM search_unvisited");
-      signal.throwIfAborted();
-      return { matches, examined };
-    })).catch((error: unknown) => {
-      // A budgeted search keeps what it matched when a lock or its own deadline
-      // stops it. The caller's cancellation and real failures still reject.
-      if (budgetMs !== undefined && !options.signal?.aborted
-        && (error instanceof FileTransactionBusyError || signal.aborted)) return { matches, examined };
-      throw error;
-    }).finally(() => { this.pending--; });
+    })).finally(() => { this.pending--; });
     this.tail = result.catch(() => undefined);
     return new Promise((resolve, reject) => {
       const aborted = () => {
@@ -214,11 +216,11 @@ export class ConversationSearchProjection {
         if (started) return;
         abandoned = true;
         cleanup();
-        resolve({ matches: [], examined: 0 });
+        resolve(answer({ matches: [], examined: 0 }));
       }, budgetMs);
       const cleanup = () => { clearTimeout(cut); signal.removeEventListener("abort", aborted); };
       signal.addEventListener("abort", aborted, { once: true });
-      void result.then(value => { cleanup(); resolve(value); }, error => { cleanup(); reject(error); });
+      void result.then(value => { cleanup(); resolve(answer(value)); }, error => { cleanup(); reject(error); });
       if (signal.aborted) aborted();
     });
   }

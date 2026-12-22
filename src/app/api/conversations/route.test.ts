@@ -30,7 +30,6 @@ afterEach(() => {
   setFileCatalogMembershipProbeForTests(null);
   replaceConversationCatalog([]);
   setAgentRegistryForTests(null);
-  fs.rmSync(path.join(sandbox, "session-titles.json"), { force: true });
   fs.rmSync(path.join(sandbox, "registry.json"), { force: true });
 });
 afterAll(() => {
