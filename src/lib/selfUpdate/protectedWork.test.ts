@@ -107,6 +107,67 @@ test("a native switch with no interrupted turns carries an empty inventory throu
   expect(compactDeployment(receipt).protectedWork).toEqual(viewerDeploymentSummary(receipt).protectedWork);
 });
 
+function stageHost(n: number, pipelineId: string, stageId: string, attempt: number | null): CutIdentity {
+  return { ...host(n), stage: { pipelineId, stageId, attempt }, owner: "pipeline controller", watching: true };
+}
+
+test("the inventory drops completed and closed lanes, including archived stage hosts", () => {
+  const hosts = [stageHost(1, "done", "build", 1), stageHost(2, "closed", "fix", 2)];
+  const archived = { id: "done", state: "completed", runs: [{ stageId: "build", attempts: [
+    { n: 1, state: "failed", conversationId: hosts[0].conversationId }, { n: 3, state: "passed", verdict: { status: "pass" } },
+  ] }] } as unknown as Pipeline;
+  const closed = { id: "closed", state: "closed", runs: [{ stageId: "fix", attempts: [
+    { n: 2, state: "running", conversationId: hosts[1].conversationId },
+  ] }] } as Pipeline;
+  const evidence = checkoutWorkEvidence({
+    hosts: () => hosts, pipelines: () => [closed], pipeline: id => id === archived.id ? archived : null,
+    cuts: () => [], delivered: () => false, recognitionComplete: () => true,
+  });
+  expect(evidence.capture()).toEqual({ identities: [] });
+});
+
+test("a running lane protects its live host once and skips superseded and settled review hosts", () => {
+  const old = stageHost(1, "lane", "build", 1);
+  const review = stageHost(2, "lane", "review", 2);
+  const live = stageHost(3, "lane", "build", 3);
+  const f = fixture([old, review, live]);
+  f.stages.push({ id: "lane", state: "running", cursor: { stageId: "build", state: "running" }, runs: [
+    { stageId: "review", attempts: [{ n: 2, conversationId: review.conversationId, state: "failed", verdict: { status: "fail" } }] },
+    { stageId: "build", attempts: [
+      { n: 1, conversationId: old.conversationId, state: "failed" },
+      { n: 3, conversationId: live.conversationId, state: "running", verdict: null },
+      { n: 4, historical: true, state: "passed", verdict: { status: "pass" } },
+    ] },
+  ] } as Pipeline);
+  f.deploy("checkout-active");
+  expect(f.inventory("checkout-active").rows).toMatchObject([{ ...live, watching: false, state: "owed" }]);
+});
+
+test("a missing round uses conversation evidence and an unknown lane stays protected", () => {
+  const review = stageHost(1, "lane", "review", null);
+  const unknown = stageHost(2, "unknown", "build", 1);
+  const f = fixture([review, unknown]);
+  f.stages.push({ id: "lane", state: "running", cursor: { stageId: "review", state: "running" }, runs: [
+    { stageId: "review", attempts: [{ n: 1, conversationId: review.conversationId, state: "reviewing", verdict: { status: "fail" } }] },
+  ] } as Pipeline);
+  expect(f.evidence.capture()).toEqual({ identities: [unknown] });
+});
+
+test("an unreadable archive retains the host and still inventories unregistered live stages", () => {
+  const unknown = stageHost(1, "unknown", "build", 1);
+  const lane = { id: "active", state: "running", cursor: { stageId: "build", state: "running" }, runs: [
+    { stageId: "build", attempts: [{ n: 1, conversationId: host(2).conversationId, state: "running" }] },
+  ] } as Pipeline;
+  const evidence = checkoutWorkEvidence({
+    hosts: () => [unknown], pipelines: () => [lane], pipeline: () => { throw Error("unreadable"); },
+    cuts: () => [], delivered: () => false, recognitionComplete: () => true,
+  });
+  expect(evidence.capture()).toMatchObject({
+    identities: [unknown, { hostKey: null, stage: { pipelineId: "active", stageId: "build", attempt: 1 } }],
+    inventoryError: "Stage cut inventory is unreadable",
+  });
+});
+
 test("the cut reads a live registry generation and retains a separate stage with no registered host", () => {
   const f = fixture([]);
   const { registry, sessionId, conversation } = structuredRestartFixture(f.root, "claude");
