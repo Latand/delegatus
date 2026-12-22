@@ -227,6 +227,21 @@ function validEvent(value: unknown): value is RuntimeEvent {
   }
 }
 
+/**
+ * Streamed text and usage snapshots are not worth a disk sync each. The write
+ * reaches the kernel either way, so a process crash loses nothing. A power loss
+ * can drop such records only from the end of the file, after the last synced
+ * record, because the next synced record carries every earlier byte of the file
+ * with it. The completed item repeats the streamed text and is synced, a usage
+ * snapshot is superseded by the next one, and a registry cursor ahead of the
+ * shortened ledger resumes from the ledger ({@link reconcileRuntimeEventCursor}).
+ * A delta that carries a silence receipt is evidence of its own and stays synced,
+ * as does every turn, item, attention, status, voice and queue record.
+ */
+function requiresDiskSync(event: RuntimeEvent): boolean {
+  return event.kind === "delta" ? event.codexSilence !== undefined : event.kind !== "limits";
+}
+
 /** Bytes per backwards step while looking for a record boundary. This bounds
     the read, never the record: the scan keeps stepping until it finds the
     newline, so a record larger than one step is found rather than missed. */
@@ -1172,7 +1187,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       if ((beforeStat.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
       const written = fs.writeSync(fd, lines);
       if (written !== Buffer.byteLength(lines)) throw new Error("runtime event ledger short write");
-      fs.fsyncSync(fd);
+      if (events.some(requiresDiskSync)) fs.fsyncSync(fd);
       if (pin) { pin.appended.update(lines); pin.appendedBytes += written; pin.lastSeq = lastSeq; }
       for (const event of events) {
         if (!(event.kind === "turn-started" || event.kind === "turn-ended" || event.kind === "item") || !event.accountingAt) continue;
