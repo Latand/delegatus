@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type ComponentProps } from "react";
-import { CircleAlert, Clock3, Hourglass, Pencil, RefreshCw, SkipForward, CircleHelp, RotateCcw, Undo2, X } from "lucide-react";
+import { CircleAlert, Clock3, Hourglass, Pencil, RefreshCw, SkipForward, RotateCcw, Undo2, X } from "lucide-react";
 import { Trash2 } from "@/components/icons";
 import { useMessageProvenance } from "@/components/feed/messageProvenance";
 import { MessageDeliveryPresentation, useOperatorMessage } from "@/hooks/useDeliveryProgress";
@@ -9,7 +9,7 @@ import { useLocale } from "@/lib/i18n";
 import { messageRowModel, messageRowOperationId, UNCONFIRMED_RECEIPT_PREFIX } from "./messageRow";
 import { operatorMessageCopy } from "./operatorMessageCopy";
 import { FeedMessageRow } from "./OutboxBubbles";
-import { MessageDeliveryMenu, type MessageMenuAction } from "./MessageDeliveryMenu";
+import { MessageDeliveryMenu, UnconfirmedDot, type MessageMenuAction } from "./MessageDeliveryMenu";
 import { isWaitingHead, useReportUnconfirmedRow, useWaitingHead } from "./unconfirmedDeliveries";
 
 /** Keep the same feed renderer from draft through adoption. Only the
@@ -42,7 +42,7 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
     : null;
   const [interrupting, setInterrupting] = useState(false);
   const waiting = delivery.state === "accepted" && delivery.wait === "awaiting-turn";
-  const Icon = waiting ? Hourglass : delivery.state === "lost" ? CircleAlert : delivery.state === "unknown" ? CircleHelp : Clock3;
+  const Icon = waiting ? Hourglass : delivery.state === "lost" ? CircleAlert : Clock3;
   // The composer's counter counts exactly the bubbles that read unconfirmed.
   useReportUnconfirmedRow(menuScope, key, (projected || localRetry) && !readOnly && delivery.state === "unknown" ? entry?.at ?? 0 : null);
   /* Only the oldest waiting message is the one the next turn takes; the
@@ -88,10 +88,11 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
       attrs: { "data-outbox-cancel": key }, onSelect: () => actions.onCancel(entry.id) });
   }
   /* A proven failure says its reason in the interface language; the
-     runtime's own sentence is one tap behind it, in the menu. */
+     runtime's own sentence is behind "Details" in the menu. */
   const failure = delivery.state === "lost" ? row?.failure ?? null : null;
   const label = failure ? failure.reason : copy.label;
-  const detail = failure ? (failure.selfExplaining ? undefined : failure.detail ?? undefined) : copy.detail || undefined;
+  const detail = failure ? undefined : copy.detail || undefined;
+  const technical = failure && !failure.selfExplaining ? failure.detail ?? undefined : undefined;
   if (!readOnly && entry && actions?.onDiscard && row?.discardable && delivery.state === "accepted") actionsList.push({
     id: "discard", label: t("runtime.receipt.discard"), icon: Trash2, danger: true, disabled: handover,
     note: handover ? t("composer.deliveryDiscardHandover") : undefined,
@@ -103,10 +104,11 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
       <strong data-outbox-status>{label}</strong>{detail && <span data-delivery-evidence> · {detail}</span>}
     </span>
   ) : (
-    <MessageDeliveryMenu scope={menuScope} messageKey={key} text={text} icon={Icon} state={delivery.state}
-      iconClassName={waiting ? "text-accent" : delivery.state === "lost" ? "text-danger" : delivery.state === "unknown" ? "text-warning" : ""}
+    <MessageDeliveryMenu scope={menuScope} messageKey={key} text={text} state={delivery.state}
+      sign={delivery.state === "unknown" ? <UnconfirmedDot />
+        : <Icon aria-hidden size={15} className={waiting ? "text-accent" : delivery.state === "lost" ? "text-danger" : ""} />}
       indicatorAttrs={{ "data-waiting-turn": waiting ? "" : undefined }}
-      label={label} detail={detail} actions={actionsList} />
+      label={label} detail={detail} technical={technical} actions={actionsList} />
   );
   const presentation = projected || localRetry ? {
     controls, state: delivery.state, sender: provenance.senderForSubmission(key),

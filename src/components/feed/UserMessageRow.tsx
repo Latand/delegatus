@@ -33,8 +33,7 @@ import { PictureRows } from "./timeline/Pictures";
  * The outbox draws it from the moment Send is pressed and the transcript's own
  * record keeps it, so there is nothing to differ: width, type, markdown, the
  * long-message disclosure and the place of its controls are written once. The
- * delivery dot stands beside Copy, in a place of its own, so confirming a
- * message moves no word of it. Only a proven failure adds a line under it.
+ * delivery sign stands left of Copy, and Copy never leaves its place. Only a proven failure adds a line under it.
  */
 
 /** Longer than this opens at its beginning. */
@@ -85,8 +84,6 @@ export function UserMessageRow({
   const { t } = useLocale();
   const [whole, setWhole] = useState(false);
   const delivery = useContext(MessageDeliveryPresentation);
-  /* A delivered message carries no dot: it is drawn like every other. */
-  const indicated = !!delivery && delivery.state !== "confirmed";
   if (delivery) {
     action = undefined;
     below = undefined;
@@ -116,15 +113,12 @@ export function UserMessageRow({
      follow, so it stands under it. */
   const inline = Boolean(text) && !attachment && !long && !/\n|[#>|`]|^\s*[-*\d]/.test(text);
   const side = (
-    <span className="tl-own-side" data-indicated={indicated ? "" : undefined} data-mobile-message-actions={isMobile ? "" : undefined}>
+    <span className="tl-own-side" data-mobile-message-actions={isMobile ? "" : undefined}>
       {delivery?.controls(copyText ?? body)}
       {action}
-      {indicated && isMobile ? null : <CopyIcon text={copyText ?? body} label={tr("feed.copyMd")} />}
+      <CopyIcon text={copyText ?? body} label={tr("feed.copyMd")} />
     </span>
   );
-  /* A desktop indicator stands in the block's lower corner, so its menu, which
-     opens under the block, opens beside it. */
-  const sideUnder = indicated && !isMobile && Boolean(pictures?.length);
   return (
     <div className="tl-own-root" data-message-row-root="" {...rowAttributes}>
       <div className="tl-own" data-user-bubble="" data-mobile-message={isMobile ? "user" : undefined} data-context={tone === "context" ? "" : undefined}>
@@ -179,14 +173,10 @@ export function UserMessageRow({
             ) : pictures?.length ? null : bubbleFooter}
             {inline ? null : clock ? <div className="tl-own-under">{clock}</div> : null}
           </div>
-          {sideUnder ? null : side}
+          {side}
         </div>
         {pictures?.length ? <PictureRows pictures={pictures} /> : null}
-        {sideUnder ? <div className="flex justify-end">{side}</div> : null}
       </div>
-      {/* The room the open menu stands in when nothing beside its dot is clear
-          (`MessageDeliveryMenu`); empty otherwise. */}
-      {indicated && !isMobile ? <div data-message-menu-room="" aria-hidden className="w-full shrink-0" /> : null}
       {below ? <div className="tl-own-below">{below}</div> : null}
     </div>
   );

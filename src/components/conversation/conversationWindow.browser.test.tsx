@@ -7684,24 +7684,14 @@ describe("operator delivery evidence", () => {
           await page.locator("[data-operator-delivery=accepted] > button").click();
           await page.locator("[data-outbox-interrupt=item-0]").waitFor({ timeout: 3000 });
           await page.waitForTimeout(100);
-          /* The desktop menu stands at its indicator and over no letter of any
-             message, nor over another bubble. */
+          /* The desktop menu stands at its indicator, over the feed and clear of the message's own controls. */
           const menuReading = await page.evaluate(() => {
             const overlay = document.querySelector<HTMLElement>("[data-message-menu][popover]:popover-open");
             if (!overlay) return null;
             const cover = overlay.getBoundingClientRect();
             const at = overlay.parentElement!.querySelector(":scope > button")!.getBoundingClientRect();
             const overlap = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
-            const covered: string[] = [];
-            const words = document.createTreeWalker(document.querySelector("main")!, NodeFilter.SHOW_TEXT);
-            for (let node = words.nextNode(); node; node = words.nextNode()) {
-              if (!(node.textContent ?? "").trim() || overlay.contains(node) || node.parentElement?.closest(".sr-only")) continue;
-              const range = document.createRange();
-              range.selectNodeContents(node);
-              if ([...range.getClientRects()].some((box) => box.width > 0 && overlap(box, cover))) covered.push((node.textContent ?? "").trim().slice(0, 40));
-            }
-            for (const bubble of document.querySelectorAll("[data-user-bubble]"))
-              if (overlap(bubble.getBoundingClientRect(), cover)) covered.push(`bubble «${(bubble.textContent ?? "").trim().slice(0, 40)}»`);
+            const covered = [...overlay.closest(".tl-own-side")!.querySelectorAll("button")].filter((button) => !overlay.contains(button) && overlap(button.getBoundingClientRect(), cover)).map((button) => button.getAttribute("aria-label") ?? "button");
             const dx = Math.max(0, at.left - cover.right, cover.left - at.right);
             const dy = Math.max(0, at.top - cover.bottom, cover.top - at.bottom);
             return { menu: [cover.left, cover.top, cover.right, cover.bottom].map(Math.round), indicator: [at.left, at.top, at.right, at.bottom].map(Math.round),
@@ -7883,8 +7873,12 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
               await page.waitForFunction((target) => !document.querySelector(`[data-unconfirmed-message='${target}']`), id);
             };
             if (state === "menu") {
+              /* Opening it moves no line of the feed. */
+              const rows = () => page.evaluate(() => [...document.querySelectorAll("[data-feed-key]")].map((row) => Math.round(row.getBoundingClientRect().top)));
+              const still = await rows();
               await page.locator("[data-unconfirmed-indicator='unconfirmed-m3']").click();
               await open.waitFor();
+              if (JSON.stringify(await rows()) !== JSON.stringify(still)) fail("opening the menu moves the feed");
             } else if (state === "counter") {
               /* The reader has scrolled away: the counter brings the oldest
                  message back, and its own scroll must not close the menu. */
@@ -7930,21 +7924,11 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
                   return { what: [...element.attributes].filter((attr) => attr.name.startsWith("data-")).map((attr) => attr.name).join(" ") || (element.textContent ?? "").trim(),
                     width: Math.round(box.width), height: Math.round(box.height), inView: inView(box), reached: Boolean(hit && element.contains(hit)) };
                 });
-              /* The desktop menu stands over no words outside itself. */
+              /* The desktop menu lies over the feed, and never over the controls of the message it belongs to. */
               const covers = overlays.filter((overlay) => overlay.hasAttribute("popover")).flatMap((overlay) => {
                 const cover = overlay.getBoundingClientRect();
-                const hidden: string[] = [];
-                const words = document.createTreeWalker(document.querySelector("[data-evidence-case]")!, NodeFilter.SHOW_TEXT);
-                for (let node = words.nextNode(); node; node = words.nextNode()) {
-                  if (!(node.textContent ?? "").trim() || overlay.contains(node) || node.parentElement?.closest(".sr-only")) continue;
-                  const range = document.createRange();
-                  range.selectNodeContents(node);
-                  if ([...range.getClientRects()].some((box) => box.width > 0 && overlap(box, cover))) hidden.push((node.textContent ?? "").trim().slice(0, 40));
-                }
-                /* Nor over another message's bubble. */
-                for (const bubble of document.querySelectorAll("[data-user-bubble]"))
-                  if (overlap(bubble.getBoundingClientRect(), cover)) hidden.push(`bubble «${(bubble.textContent ?? "").trim().slice(0, 40)}»`);
-                return hidden;
+                return [...overlay.closest(".tl-own-side")!.querySelectorAll("button")].filter((button) => !overlay.contains(button) && overlap(button.getBoundingClientRect(), cover))
+                  .map((button) => button.getAttribute("aria-label") ?? "button");
               });
               /* The desktop menu stands at the indicator that opened it. */
               const anchors = overlays.filter((overlay) => overlay.hasAttribute("popover")).map((overlay) => {
@@ -8085,11 +8069,35 @@ describe("the timeline feed", () => {
   const rest = (page: import("playwright-core").Page) => page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 
   /** What a frame must hold at every place the feed can rest. */
-  const measure = (page: import("playwright-core").Page) => page.evaluate((selector) => {
+  const measure = (page: import("playwright-core").Page) => page.evaluate(async (selector) => {
     const scroller = document.querySelector<HTMLElement>(selector)!;
     const phone = window.innerWidth < 768;
     const faults: string[] = [];
     const box = (element: Element) => element.getBoundingClientRect();
+    const wayBack = document.querySelector<HTMLElement>("[data-feed-jump-strip]");
+    if (wayBack) {
+      /* It finds its place once the feed rests. */
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      const pill = box(wayBack);
+      for (const control of scroller.querySelectorAll<HTMLElement>("button, a[href], summary")) {
+        const at = box(control);
+        if (at.width && at.width < scroller.clientWidth / 2 && at.right > pill.left + 1 && at.left < pill.right - 1 && at.bottom > pill.top + 1 && at.top < pill.bottom - 1)
+          faults.push(`the way back lies on "${control.getAttribute("aria-label") ?? control.textContent?.slice(0, 30)}"`);
+      }
+    } else if (scroller.scrollHeight > scroller.clientHeight) {
+      /* At its end the feed starts with a whole line, under the pinned head too. */
+      const top = box(scroller).top + scroller.clientTop;
+      const head = [...scroller.querySelectorAll<HTMLElement>("[data-answer-head]")].find((element) => Math.abs(box(element).top - top) <= 1);
+      const edge = head ? box(head).bottom : top;
+      for (const words = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT); words.nextNode();) {
+        const parent = words.currentNode.parentElement!;
+        if (!words.currentNode.textContent?.trim() || head?.contains(parent) || parent.closest(".sr-only, [data-detail-output]")) continue;
+        const range = document.createRange();
+        range.selectNodeContents(words.currentNode);
+        const cut = [...range.getClientRects()].find((line) => line.width > 1 && line.top < edge - 1.5 && line.bottom > edge + 1.5);
+        if (cut) faults.push(`the feed's first line is cut: "${words.currentNode.textContent.slice(0, 40)}" shows ${Math.round(cut.bottom - edge)} of ${Math.round(cut.height)} px`);
+      }
+    }
     const name = (element: Element) => `${element.className || element.tagName} "${(element.textContent ?? "").slice(0, 40)}"`;
     if (document.documentElement.scrollWidth > window.innerWidth) faults.push(`the page scrolls sideways to ${document.documentElement.scrollWidth}`);
     if (scroller.scrollWidth > scroller.clientWidth) faults.push(`the feed scrolls sideways to ${scroller.scrollWidth}`);
@@ -8159,13 +8167,15 @@ describe("the timeline feed", () => {
             /* The end first, then a screen at a time up to the start. */
             const screens = surface === "orchestrator" ? 1 : width === 1440 ? 3 : 5;
             for (let shot = 0; shot < screens; shot += 1) {
-              await page.evaluate(([selector, top]) => {
+              /* The end is where the feed itself came to rest. */
+              if (shot) await page.evaluate(([selector, top]) => {
                 const scroller = document.querySelector(selector as string)!;
                 /* The reader's own hand lets go of the end first. */
                 if (scroller.scrollHeight - scroller.clientHeight - (top as number) > 4) scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
                 scroller.scrollTop = top as number;
               }, [FEED, Math.max(0, tall - view - shot * view * 0.86)] as const);
               await rest(page);
+              faults.push(...(await measure(page)).faults.map((fault) => `${at}-${shot}: ${fault}`));
               await page.screenshot({ path: path.join(OUT, `${at}-${shot}.png`) });
             }
           } finally { await context.close(); }

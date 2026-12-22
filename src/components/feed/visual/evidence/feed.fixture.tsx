@@ -28,6 +28,7 @@ import type { RuntimeSessionView } from "@/hooks/useRuntime";
 import { setRuntimeBusForTests, setRuntimeUiEnabledForTests, type RuntimeBusState } from "@/hooks/runtimeBus";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { BranchPane } from "@/components/BranchPane";
+import { ConversationRoleScope } from "@/components/brand/RoleAvatar";
 import { MobileBarTitle, MobileShell } from "@/components/mobile/MobileShell";
 import { capabilitiesFor } from "@/components/agentCapabilities";
 import { setLogFeedDependenciesForTests } from "@/components/logFeedDependencies";
@@ -83,6 +84,7 @@ function transcript(turns: Turn[]): string[] {
     lines.push(JSON.stringify(ENGINE === "codex"
       ? { type: "event_msg", timestamp: stamp(i * 2), payload: { type: "user_message", message: turn.ask } }
       : { type: "user", uuid: `u-${i}`, timestamp: stamp(i * 2), message: { role: "user", content: turn.ask } }));
+    if (ENGINE === "codex") lines.push(JSON.stringify({ type: "event_msg", timestamp: stamp(i * 2), payload: { type: "task_started", turn_id: `turn-${i}` } }));
     const parts = turn.answer === null ? [] : partsOf(turn.answer);
     parts.forEach((part, n) => {
       const last = n === parts.length - 1;
@@ -91,6 +93,7 @@ function transcript(turns: Turn[]): string[] {
         ? { type: "response_item", timestamp: at, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: part.text }] } }
         : { type: "assistant", uuid: `a-${i}-${n}`, timestamp: at, requestId: `req_${i}`, message: { id: `msg_${i}-${n}`, role: "assistant", stop_reason: last ? "end_turn" : "tool_use", usage: USAGE, content: [{ type: "text", text: part.text }] } }));
     });
+    if (ENGINE === "codex" && turn.answer !== null) lines.push(JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "task_complete", turn_id: `turn-${i}` } }));
   });
   return lines;
 }
@@ -266,14 +269,14 @@ function Pane() {
           back
           renderSheet={() => null}
         >
-          <BranchPane file={file} tasks={[]} isRoot chromeInMenu onClose={noop} />
+          <ConversationRoleScope value="orchestrator"><BranchPane file={file} tasks={[]} isRoot chromeInMenu onClose={noop} /></ConversationRoleScope>
         </MobileShell>
       </div>
     );
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-canvas p-3 text-primary">
-      <BranchPane file={file} tasks={[]} isRoot onClose={noop} onToggleExpand={noop} />
+      <ConversationRoleScope value="orchestrator"><BranchPane file={file} tasks={[]} isRoot onClose={noop} onToggleExpand={noop} /></ConversationRoleScope>
     </div>
   );
 }

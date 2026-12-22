@@ -2534,7 +2534,10 @@ function FinishedAgentView({ file, surface, wide = false }: { file: FileEntry; s
             <OrchestratorConversation file={file} projectName="delegatus" />
           </div>
         ) : (
-          <BranchPane file={file} tasks={[]} isRoot onClose={noop} onToggleExpand={noop} />
+          /* As the board's reader opens it. */
+          <ConversationRoleScope value={conversationFrameRole({ stage: null, file })}>
+            <BranchPane file={file} tasks={[]} isRoot onClose={noop} onToggleExpand={noop} />
+          </ConversationRoleScope>
         )}
       </div>
     </main>

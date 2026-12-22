@@ -2354,7 +2354,11 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       quiet.length = 0;
       return null;
     }
-    const code = output.match(/exited with code (\d+)/)?.[1];
+    /* Claude Code opens a failed command's result with its code; Codex reports
+       it in the preamble. Both are the row's own fact, so neither stays in the text. */
+    const failedWith = errFlag === true && callRec.event.family === "shell" ? output.match(/^Exit code (\d+)(?:\n+|$)/) : null;
+    if (failedWith && output.length > failedWith[0].length) output = output.slice(failedWith[0].length);
+    const code = failedWith?.[1] ?? output.match(/exited with code (\d+)/)?.[1];
     /* Codex interactive-shell wall time, read before the preamble is stripped, so
        an empty `wait` can render a compact "waiting Ns" line (issue #141). Matches
        both `Wall time: 30 seconds` and the bare `Wall time 10.0 seconds` wrapper. */

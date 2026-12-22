@@ -454,7 +454,8 @@ New keys go in the `inject.*` block of `src/lib/i18n/en.ts:3184` and
 | Row: in context (bound) | Same node, `confirmed`, chip kept. | Same. |
 | Row: unconfirmed | Chip, `outbox.context.unconfirmed`, **Check status**. | Same, with a 44 px action target. |
 | Row: failed | Chip, reason, **Edit**. | Same. |
-| Claude / tmux conversation | No toggle. Layout identical to today. | Same. |
+| Claude conversation (2026-12-22) | The same toggle, disabled; a press and ⋯ say Claude answers every message. | The sheet's switch, disabled with the same words. |
+| tmux conversation | No toggle. | Same. |
 
 ## 9. Tests and rendered evidence
 
@@ -489,7 +490,7 @@ Run every file below by path, with a fresh
 - **New `src/components/TmuxComposer.contextMode.dom.test.tsx`**, built on the
   `TmuxComposer.inject.dom.test.tsx` harness:
   - Toggle visibility: shown on Codex with inject, disabled with reason
-    without inject or without a host, hidden for Claude.
+    without inject or without a host, and disabled with its reason for Claude.
   - Enter, the Send click and dictation's stop-and-send in context mode post
     only to `/api/runtime/inject` and never to `/api/runtime/send`.
   - Alt+Enter still queues for Codex.

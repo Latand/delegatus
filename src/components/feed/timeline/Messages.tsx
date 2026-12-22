@@ -103,7 +103,7 @@ export function AnswerRow({ item, speakText, speechId, continues = false, whole,
 
 /** A figure the agent showed with a call, drawn as the same block in an answer is. */
 export const VisualRow = ({ item }: { item: VisualItem }) => (
-  <Point tone="small" data-visual={item.visual.kind}>
+  <Point data-visual={item.visual.kind}>
     <div className="tl-prose tl-figure"><VisualFigure visual={item.visual} /></div>
   </Point>
 );

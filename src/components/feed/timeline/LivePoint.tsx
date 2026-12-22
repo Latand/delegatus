@@ -2,18 +2,20 @@
 
 import { useEffect, useState } from "react";
 
+import { useAccountName } from "@/hooks/useEngineAccounts";
 import { BOARD_CLOCK_MS, useNowSeconds } from "@/hooks/useNowSeconds";
+import { accountIdFromPath } from "@/lib/accounts/badge";
 import { fileAgentActivity } from "@/lib/lifecycle/agentActivity";
 import { useLocale, type MessageKey } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 
-import { clockDuration, humanizeDuration, turnIsRunning } from "../../turnDuration";
+import { clockDuration, turnIsRunning } from "../../turnDuration";
 import { workingSince } from "../../workingSince";
-import { callTitle, type CallItem } from "../items";
-import { Point } from "./parts";
+import type { CallItem } from "../items";
+import { Point, spellDuration } from "./parts";
 
 /* The end of the line: what the agent does now, in a few words, and for how
-   long. A press says how long the whole turn runs and names the step. */
+   long. A press says how long it is at this message, and on which account. */
 
 export type LiveState = "running" | "checking" | "silent" | "waiting" | "limit" | "done" | "returned";
 /** What the agent is at: a call, or what it writes. */
@@ -43,7 +45,7 @@ function Elapsed({ since, label }: { since: number; label: string }) {
 }
 
 export type LiveFile = Parameters<typeof turnIsRunning>[0] & Parameters<typeof workingSince>[0]
-  & Partial<Pick<FileEntry, "mtime" | "pendingQuestion" | "waitingInput" | "rateLimit" | "proc" | "agentActivity" | "lastTurn">>;
+  & Partial<Pick<FileEntry, "mtime" | "pendingQuestion" | "waitingInput" | "rateLimit" | "proc" | "agentActivity" | "lastTurn" | "engine" | "path" | "spawn">>;
 
 function waitingSince(file: LiveFile): number | null {
   if (file.pendingQuestion) {
@@ -74,8 +76,8 @@ export function LivePoint({ file, running, step, ended }: { file: LiveFile; runn
     : state === "silent" ? t("conversation.live.silent", { n: Math.floor((activity?.idleForMs ?? 0) / 60_000) })
     : t(`conversation.live.${state}`);
   const took = file.lastTurn?.endedAt ? file.lastTurn.endedAt - file.lastTurn.startedAt : null;
-  const name = step.call ? callTitle(step.call, t) : "";
-  const pressable = running ? turnSince !== null || Boolean(name) : took !== null && took >= 1000;
+  const account = file.path ? file.spawn?.accountId ?? accountIdFromPath(file.path) : null;
+  const pressable = running ? turnSince !== null : took !== null && took >= 1000;
   const words = (
     <>
       <span className="tl-cut" data-status-words="">{phrase}</span>
@@ -90,9 +92,9 @@ export function LivePoint({ file, running, step, ended }: { file: LiveFile; runn
         : <span className="tl-status">{words}</span>}
       {open && pressable ? (
         <div className="tl-status-more" data-status-more="">
-          {running ? turnSince !== null ? <span><TurnLength since={turnSince} /></span> : null
-            : <span>{t("conversation.live.tookTurn", { d: humanizeDuration(took! / 1000, locale) })}</span>}
-          {name ? <span title={name}>{name}</span> : null}
+          {running ? <span><TurnLength since={turnSince!} /></span>
+            : <span>{t("conversation.live.tookTurn", { d: spellDuration(took!, locale, t) })}</span>}
+          {account ? <Where engine={file.engine === "codex" ? "codex" : "claude"} account={account} /> : null}
         </div>
       ) : null}
     </Point>
@@ -102,5 +104,11 @@ export function LivePoint({ file, running, step, ended }: { file: LiveFile; runn
 function TurnLength({ since }: { since: number }) {
   const { t, locale } = useLocale();
   const now = useNowSeconds(1000);
-  return <>{t("conversation.live.thisTurn", { d: humanizeDuration(Math.max(0, now - since / 1000), locale) })}</>;
+  return <>{t("conversation.live.thisTurn", { d: spellDuration(Math.max(1000, now * 1000 - since), locale, t) })}</>;
+}
+
+/** The account the agent works on, by the name every other surface gives it. */
+function Where({ engine, account }: { engine: "claude" | "codex"; account: string }) {
+  const { t } = useLocale();
+  return <span data-status-where="">{t("conversation.live.where", { account: useAccountName(engine)(account) })}</span>;
 }

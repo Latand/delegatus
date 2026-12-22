@@ -402,12 +402,16 @@ test("a host without injection shows the toggle disabled and never enters contex
   root.unmount();
 });
 
-test("a Claude conversation has no toggle and no announcement region", async () => {
+test("a Claude conversation shows the same toggle, says why it cannot be used, and has no announcement region", async () => {
   engine = "claude";
   turn = "running";
   observed = { engine: "claude", fmt: "claude" } as Partial<FileEntry>;
   const { host, root } = await mount();
-  expect(toggle(host)).toBeNull();
+  expect(toggle(host)!.getAttribute("aria-disabled")).toBe("true");
+  await settle(() => toggle(host)!.click());
+  expect(toggle(host)!.getAttribute("aria-pressed")).toBe("false");
+  expect(modeOf(host)).toBeNull();
+  expect(host.textContent).toContain(translate("en", "composer.context.claude"));
   expect(host.querySelector("[data-testid=composer-context-announcement]")).toBeNull();
   root.unmount();
 });

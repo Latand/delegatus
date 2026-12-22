@@ -356,7 +356,7 @@ function footerTimer(host: HTMLElement): string | null {
   /* The point counts its step; a press says how long the turn runs. */
   const status = host.querySelector<HTMLButtonElement>('[data-turn-status="running"] .tl-status[aria-expanded="false"]');
   if (status) flushSync(() => status.click());
-  return host.querySelector("[data-status-more] > span")?.textContent?.replace("This turn: ", "") ?? null;
+  return host.querySelector("[data-status-more] > span")?.textContent?.match(/^Working for (.+) on this message$/)?.[1]?.replaceAll("\u00a0", " ") ?? null;
 }
 
 function headerActivity(host: HTMLElement): string | null {
@@ -411,7 +411,7 @@ test("issue 1397: working… carries the elapsed time from the launch admission 
   const { host, root } = render(placeholder(conversationId, launchId));
   const footer = host.querySelector('[data-turn-status="running"]');
   expect(footer?.textContent).toContain("Working");
-  expect(footerTimer(host)).toBe("45s");
+  expect(footerTimer(host)).toBe("45 s");
   expect(headerActivity(host)).toBe("working");
 
   /* The first transcript record lands eight seconds after the admission, the
@@ -424,14 +424,14 @@ test("issue 1397: working… carries the elapsed time from the launch admission 
   now = T0 + 60_000;
   rerender(root, answered(conversationId, launchId));
   expect(host.querySelector("[data-launch-chips]")).toBeNull();
-  expect(footerTimer(host)).toBe("1m");
-  expect(footerTimer(host)).not.toBe("52s");
+  expect(footerTimer(host)).toBe("1 min");
+  expect(footerTimer(host)).not.toBe("52 s");
   expect(headerActivity(host)).toBe("working");
 
   /* Ticking on, still from the admission. */
   now = T0 + 61_000;
   rerender(root, answered(conversationId, launchId));
-  expect(footerTimer(host)).toBe("1m 1s");
+  expect(footerTimer(host)).toBe("1 min 1 s");
   expect(headerActivity(host)).toBe("working");
 });
 
@@ -440,7 +440,7 @@ test("issue 1397: a poll that still carries the launch chips on the open turn is
   const launchId = "launch_elapsed_chips";
   now = T0 + 45_000;
   const { host, root } = render(placeholder(conversationId, launchId));
-  expect(footerTimer(host)).toBe("45s");
+  expect(footerTimer(host)).toBe("45 s");
   expect(headerActivity(host)).toBe("working");
 
   /* The board caught the scanned row before the agent answered: the launch
@@ -449,7 +449,7 @@ test("issue 1397: a poll that still carries the launch chips on the open turn is
   now = T0 + 53_000;
   rerender(root, adopted(conversationId, launchId));
   expect(host.querySelector("[data-launch-chips]")).not.toBeNull();
-  expect(footerTimer(host)).toBe("53s");
+  expect(footerTimer(host)).toBe("53 s");
   expect(headerActivity(host)).toBe("working");
 
   /* The agent answers and the chips retire, same open turn: still the admission. */
@@ -457,7 +457,7 @@ test("issue 1397: a poll that still carries the launch chips on the open turn is
   now = T0 + 60_000;
   rerender(root, answered(conversationId, launchId));
   expect(host.querySelector("[data-launch-chips]")).toBeNull();
-  expect(footerTimer(host)).toBe("1m");
+  expect(footerTimer(host)).toBe("1 min");
   expect(headerActivity(host)).toBe("working");
 });
 

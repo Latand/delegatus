@@ -1,6 +1,6 @@
 "use client";
 
-import { CircleAlert, CircleHelp, RefreshCw, RotateCcw } from "lucide-react";
+import { RefreshCw, RotateCcw } from "lucide-react";
 
 import { UserMessageRow } from "@/components/feed/UserMessageRow";
 import { useMessageProvenance } from "@/components/feed/messageProvenance";
@@ -8,7 +8,7 @@ import { Trash2 } from "@/components/icons";
 import { MessageDeliveryPresentation } from "@/hooks/useDeliveryProgress";
 import { useLocale } from "@/lib/i18n";
 
-import { MessageDeliveryMenu, type MessageMenuAction } from "./MessageDeliveryMenu";
+import { MessageDeliveryMenu, UnconfirmedDot, type MessageMenuAction } from "./MessageDeliveryMenu";
 import { usePaintUnconfirmedDeliveries, useReportUnconfirmedRow, type UnconfirmedDelivery } from "./unconfirmedDeliveries";
 
 /**
@@ -63,7 +63,7 @@ function UnconfirmedMessageRow({ conversation, item }: { conversation: string; i
       state: "unknown", local: false, sender,
       controls: (text) => (
         <MessageDeliveryMenu scope={conversation} messageKey={item.key} text={text}
-          icon={item.failure ? CircleAlert : CircleHelp} iconClassName={item.failure ? "text-danger" : "text-warning"}
+          sign={<UnconfirmedDot failed={Boolean(item.failure)} />}
           state="unknown" label={item.status} detail={item.failure ?? undefined} actions={actions}
           indicatorAttrs={{ "data-unconfirmed-indicator": item.operationId }} />
       ),

@@ -68,6 +68,9 @@ it is too large, there are too many, the type is not supported, or drawing took 
 - A chart holds 300 px from its open fence to its drawing.
 - A diagram's height is known only after layout. Its row waits at an estimate read from the text with 26 px to
   spare, and the drawing keeps that height when it is shorter by up to 52 px.
+- A diagram is laid out for the width it gets: a wide one is drawn closer, then turned to run down. One that is still
+  wider opens at its start, at a size its labels can be read at, and scrolls.
+- While a block is written, waits or failed, its place says so in one line. Its text is behind "Show as text".
 - What still changes above the reader is corrected by the feed's own anchor. When a figure's top is off the screen
   the anchor is the words under it (`underFigure` in `src/components/feed/readerAnchor.ts`): its own block would keep
   its top and push those words away.

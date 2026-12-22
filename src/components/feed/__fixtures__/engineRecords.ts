@@ -38,8 +38,9 @@ function claude(step: Step, at: number, n: number): EngineRecord {
   if ("think" in step) return { start: [JSON.stringify(assistant([{ type: "thinking", thinking: step.think, signature: "s" }]))], end: [], live: { start: null, end: null } };
   const call = assistant([{ type: "tool_use", id: step.id, ...("run" in step ? { name: "Bash", input: { command: step.run } }
     : "read" in step ? { name: "Read", input: { file_path: step.read } } : { name: `mcp__viewer__${step.mcp}`, input: step.args }) }]);
-  const out = "mcp" in step ? step.result && JSON.stringify(step.result) : step.out;
-  const result = { type: "user", uuid: `u-${n}-end`, timestamp: iso(stepEnd(step, at)), message: { role: "user", content: [{ type: "tool_result", tool_use_id: step.id, is_error: "run" in step && Boolean(step.failed), content: out }] } };
+  const failed = "run" in step && Boolean(step.failed);
+  const out = "mcp" in step ? step.result && JSON.stringify(step.result) : failed && step.out !== null ? `Exit code 1\n${step.out}` : step.out;
+  const result = { type: "user", uuid: `u-${n}-end`, timestamp: iso(stepEnd(step, at)), message: { role: "user", content: [{ type: "tool_result", tool_use_id: step.id, is_error: failed, content: out }] } };
   return {
     start: [JSON.stringify(call)], end: out === null ? [] : [JSON.stringify(result)],
     live: { start: { item: call, phase: "completed" }, end: out === null ? null : { item: result, phase: "completed" } },

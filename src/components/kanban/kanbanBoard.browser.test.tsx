@@ -36468,9 +36468,9 @@ describe("compact card menu and overflow menus: today and built", () => {
           await page.waitForTimeout(300);
           await capture(page, where, SHEET, "phone-conversation", "rest");
           if (BUILT) {
-            /* Interrupt is urgent while the agent works: it is never behind a section. */
+            /* Stop stands beside Send in this conversation's field; the menu does not offer it a second time. */
             const atRest = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mobile2-chat-menu] [data-mobile2-menu-row]")].filter((row) => row.getBoundingClientRect().height > 0).map((row) => row.dataset.mobile2MenuRow!));
-            if (!atRest.includes("stop")) failures.push(`${keyOf(where)} phone-conversation rest: Interrupt is not at rest (${JSON.stringify(atRest)})`);
+            if (atRest.includes("stop")) failures.push(`${keyOf(where)} phone-conversation rest: Stop is offered twice (${JSON.stringify(atRest)})`);
             const sections = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mobile2-chat-menu] [data-mobile2-menu-section]")].map((row) => row.dataset.mobile2MenuSection!));
             if (!sections.length) failures.push(`${keyOf(where)} phone-conversation rest: no section to open`);
             for (const id of sections) {

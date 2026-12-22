@@ -76,7 +76,7 @@ function rowsAtEdge(scroller: HTMLElement, feed: HTMLElement[], under: HTMLEleme
    that text comes to rest at the head's lower edge. The answer's own row is
    still aligned to the feed's: `answer` is that row, null while no head
    covers the edge. */
-function topEdge(scroller: HTMLElement): { bare: number; edge: number; answer: HTMLElement | null; head: HTMLElement | null; rows: HTMLElement[] } {
+function topEdge(scroller: HTMLElement): { bare: number; edge: number; answer: HTMLElement | null; head: HTMLElement | null; rows: HTMLElement[]; pushed?: EdgeCut } {
   const bare = scroller.getBoundingClientRect().top + scroller.clientTop;
   const feed = readingRows(scroller);
   const under = firstRowPastTop(feed, bare + SLIVER_PX) ?? null;
@@ -84,6 +84,8 @@ function topEdge(scroller: HTMLElement): { bare: number; edge: number; answer: H
   const head = under?.querySelector<HTMLElement>("[data-answer-head]");
   if (under && head && under.getBoundingClientRect().top < bare - EXACT) {
     const box = head.getBoundingClientRect();
+    /* The end of its answer pushes the head out: the head is what is cut. */
+    if (box.top < bare - SLIVER_PX && box.bottom > bare + SLIVER_PX) return { bare, edge: box.bottom, answer: under, head, rows, pushed: { hidden: backPx(bare - box.top), shown: Math.ceil(box.bottom - bare - EXACT) } };
     if (box.top <= bare + SLIVER_PX && box.bottom > bare) return { bare, edge: box.bottom, answer: under, head, rows };
   }
   return { bare, edge: bare, answer: null, head: null, rows };
@@ -95,6 +97,7 @@ function topEdge(scroller: HTMLElement): { bare: number; edge: number; answer: H
 export function rowEdgeCut(scroller: HTMLElement): EdgeCut | null {
   if (scroller.scrollHeight <= scroller.clientHeight) return null;
   const top = topEdge(scroller);
+  if (top.pushed) return top.pushed;
   const fit = scroller.clientHeight * ROW_FIT;
   /* Crossing rows too tall to align: the rows around the one that fits. */
   const around: number[] = [];
@@ -296,9 +299,11 @@ export type TailPlan = { back: number } | { spacer: number } | null;
     height between the last row and the viewport's bottom. */
 export function tailPlan(scroller: HTMLElement, slack: number): TailPlan {
   const row = rowEdgeCut(scroller);
-  if (row === ON_BOUNDARY) return null;
-  const whole = row && (row.hidden <= Math.min(slack, TAIL_BACK_MAX_PX) || row.shown <= TAIL_BLANK_MAX_PX);
-  const cut = whole ? row : inkEdgeCut(scroller);
+  /* A row that starts just under the edge does not make it clear: the last
+     line of the answer it stands in can still be cut above it. */
+  const starts = row === ON_BOUNDARY;
+  const whole = !starts && row && (row.hidden <= Math.min(slack, TAIL_BACK_MAX_PX) || row.shown <= TAIL_BLANK_MAX_PX);
+  const cut = whole ? row : inkEdgeCut(scroller, !starts);
   if (!cut) return null;
   if (cut.hidden <= Math.min(slack, TAIL_BACK_MAX_PX)) return { back: cut.hidden };
   return cut.shown > 0 && cut.shown !== Infinity ? { spacer: cut.shown } : null;

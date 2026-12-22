@@ -8,7 +8,7 @@ import { projectRuntimeLiveTurnItem, runtimeLiveTurnItems, type RuntimeLiveTurnI
 import { VISUAL_CALL_MAX } from "@/lib/visual/tool";
 
 import {
-  blockTitle, callDetail, callTitle, createItemsSession, markBlocks, noticeTitle, unknownTitle,
+  blockTitle, blockWork, callDetail, callTitle, createItemsSession, markBlocks, noticeTitle, unknownTitle,
   type Block, type CallItem, type ConversationItem, type MessageItem, type ReadOptions, type Row,
 } from "./index";
 
@@ -485,6 +485,23 @@ describe("titles", () => {
     expect(callTitle(item!, en)).not.toContain("task-one");
     expect(item!.links).toMatchObject([{ kind: "task", id: "task-one" }]);
     expect(item!.alone).toBe(false);
+  });
+});
+
+describe("a folded block's work", () => {
+  test.each(["claude", "codex"] as const)("%s: counted by kind, the most of it first, in the reader's grammar", (engine) => {
+    const command = (at: number, name: string, words: string) => engine === "claude"
+      ? [claude.call(at, name, "Bash", { command: words }), claude.result(at, name, "ok")] : [codex.command(at, at, name, words, "ok")];
+    const items = read(engine, [
+      ...command(1, "a", "bun test"), ...command(2, "b", "cat src/a.ts"), ...command(3, "c", "cat src/b.ts"), ...command(4, "d", "rg -n total src"),
+      ...(engine === "claude"
+        ? [claude.call(5, "t", "mcp__viewer__update_task", { taskId: "task-one", status: "done" }), claude.result(5, "t", "{}")]
+        : [codex.item(5, 5, { type: "McpToolCall", id: "t", server: "viewer", tool: "update_task", arguments: { taskId: "task-one", status: "done" }, status: "completed", result: { content: [{ type: "text", text: "{}" }] } })]),
+    ]);
+    const [block] = markBlocks(items, false) as Extract<Row, { kind: "block" }>[];
+    expect(blockWork(block!, en)).toBe("2 reads, 1 search, 1 command, 1 task");
+    expect(blockWork(block!, uk)).toBe("2 читання, 1 пошук, 1 команда, 1 задача");
+    expect(blockTitle(block!, en)).toBe("5 steps");
   });
 });
 

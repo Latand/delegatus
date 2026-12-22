@@ -213,7 +213,6 @@ export function ConversationMessageRow({
         type="button"
         data-outbox-reason
         aria-expanded={open}
-        title={row.failure.detail ?? undefined}
         onClick={() => setOpen((was) => !was)}
         className="min-w-0 whitespace-normal break-words text-left text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
       >

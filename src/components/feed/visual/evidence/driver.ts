@@ -261,8 +261,27 @@ async function reading(page: Page, phone: boolean) {
         }
       }
     }
+    /* The ground between a figure and the words over and under it, and what stands beside it on the line. */
+    const words = [...document.querySelectorAll("[data-tts-body]")].flatMap((body) => {
+      const lines: DOMRect[] = [];
+      const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) if (!node.parentElement!.closest(".tl-fig, table") && (node.textContent ?? "").trim()) lines.push(...textRects(node));
+      return lines;
+    });
+    const placed = [...document.querySelectorAll<HTMLElement>(".tl-fig")].map((figure, index, all) => {
+      const box = figure.getBoundingClientRect();
+      const over = Math.max(...words.filter((line) => line.bottom <= box.top + 1).map((line) => line.bottom));
+      const under = Math.min(...words.filter((line) => line.top >= box.bottom - 1).map((line) => line.top));
+      return {
+        over: Number.isFinite(over) && box.top - over < 60 ? Math.round((box.top - over) * 10) / 10 : null,
+        under: Number.isFinite(under) && under - box.bottom < 60 ? Math.round((under - box.bottom) * 10) / 10 : null,
+        /* From the figure right before it, with no words between. */
+        next: index > 0 && box.top - over > box.top - all[index - 1]!.getBoundingClientRect().bottom ? Math.round((box.top - all[index - 1]!.getBoundingClientRect().bottom) * 10) / 10 : null,
+        dot: figure.closest(".tl-point")?.querySelector(":scope > .tl-node > .tl-dot") !== null,
+      };
+    });
     return {
-      faint, small, cutWords,
+      faint, small, cutWords, placed,
       caption: document.querySelector("[data-proto-caption]")?.textContent?.trim() ?? "",
       pageScrollsSideways: document.documentElement.scrollWidth > innerWidth,
       subjects,
@@ -629,6 +648,12 @@ export async function captureFrames(browser: Browser, server: VisualEvidenceServ
       failures.push(`${file}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
     } finally { await context.close(); }
   });
+  /* A figure stands the same way in both paths: no dot of its own, and one distance to the words over it and one to the words under it. */
+  for (const width of WIDTHS) for (const side of ["over", "under", "next"] as const) {
+    const seen = new Set(readings.filter((entry) => String(entry.file).includes(`-${width}-`)).flatMap((entry) => ((entry.placed ?? []) as Record<typeof side, number | null>[]).map((at) => at[side])).filter((gap) => gap !== null));
+    if (seen.size && Math.max(...seen) - Math.min(...seen) > 1.5) failures.push(`${width}: figures stand ${[...seen].sort((a, b) => a - b).join(", ")} px ${{ over: "under the words over them", under: "over the words under them", next: "under the figure before them" }[side]}`);
+  }
+  for (const entry of readings) if (((entry.placed ?? []) as { dot: boolean }[]).some((at) => at.dot)) failures.push(`${String(entry.file)}: a figure has a dot of its own on the line`);
   return { frames, failures, readings };
 }
 

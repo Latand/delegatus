@@ -74,6 +74,7 @@ import { TimelineContext } from "./feed/timeline/surface";
 import { DiagramFrameScope } from "./feed/visual/diagramScope";
 import { openedIn } from "./feed/timeline/Timeline";
 import { stickHeadsNearTop } from "./feed/timeline/stuckHeads";
+import { useWayBackPlace } from "./feed/wayBackPlace";
 import { TimelineRow } from "./feed/timeline/TimelineRow";
 import { FileGrantContext, useConversationFileGrant } from "./feed/fileGrant";
 import { heldMandateFor, heldMandateMatches, holdMandate } from "./conversation/heldMandate";
@@ -494,6 +495,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   const rampHandleRef = useRef<number | null>(null);
   /* Moves the rendered count toward `target` REVEAL_RAMP_ROWS per animation
      frame, instead of mounting every row in one commit. */
+  const [rampsDone, setRampsDone] = useState(0);
   const rampVisibleTo = useCallback((target: number) => {
     if (rampTargetRef.current !== null) {
       rampTargetRef.current = Math.max(rampTargetRef.current, target);
@@ -511,6 +513,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
          committed item count cannot stop a requested reveal here. */
       if (next >= goal) {
         rampTargetRef.current = null;
+        setRampsDone((count) => count + 1);
       } else {
         rampHandleRef.current = typeof requestAnimationFrame === "function"
           ? requestAnimationFrame(advance)
@@ -584,8 +587,9 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     }
   };
 
-  /* #1978: on the phone the feed never rests with its first visible row
-     sliced by the top edge (the pane's task strip sits right on it).
+  /* #1978: the feed never rests at its tail with its first visible row sliced
+     by the top edge (the pane's task strip or a pinned answer head sits right
+     on it).
      Following the tail, the bottom is pinned, so there are two levers: step
      back into the blank space under the last row, which reveals the cut row
      whole and keeps the tail inside the follow band, or grow a spacer under
@@ -609,7 +613,10 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     const hadSpacer = spacer.style.height !== "" && spacer.style.height !== "0px";
     spacer.style.height = "0px";
     if (hadSpacer) el.scrollTop = el.scrollHeight;
-    if (!onPhoneLayout()) return;
+    /* A pane drawn at another scale measures in other pixels than it scrolls. */
+    if (Math.abs(layoutScale(el) - 1) > 0.001) return;
+    /* The head that will cover the edge has to stand there before it is read. */
+    if (onPhoneLayout()) stickHeadsNearTop(el, true);
     const last = content.current?.lastElementChild;
     const viewportBottom = el.getBoundingClientRect().top + el.clientTop + el.clientHeight;
     const slack = last ? Math.max(0, viewportBottom - last.getBoundingClientRect().bottom) : 0;
@@ -1038,6 +1045,11 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     }
     if (magnet) glue();
   }, [feed.items, magnet, tail.prependGen]); // eslint-disable-line react-hooks/exhaustive-deps
+  /* All older rows stand: the followed tail is aligned as it is now, however
+     the field or the last rows grew while they were being mounted. */
+  useLayoutEffect(() => {
+    if (rampsDone && magnetRef.current) glue();
+  }, [rampsDone]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* Height also changes without the item list changing — images decode, the
      working/question rows toggle. Re-glue on any content resize while glued. */
@@ -1898,6 +1910,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     return () => el.removeEventListener("scroll", mark);
   }, [phone, rows]);
   const awayFromTail = Boolean(file && feed.items.length && !magnet);
+  const wayBackStrip = useRef<HTMLDivElement>(null);
+  useWayBackPlace(awayFromTail, wayBackStrip, scroller, content);
   /* The way back to the tail floats at the feed's bottom right (operator,
      2026-10-11): it takes no row from the transcript. While it shows, the
      feed's last band fades out under it, so the pill lies on the faded edge
@@ -1931,7 +1945,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     <AgentMemoryCapNote cap={file?.memoryCap ?? launch?.memoryCap} />
     <div className="relative flex min-h-0 flex-1 flex-col bg-canvas">
       {awayFromTail ? (
-        <div data-feed-jump-strip className="pointer-events-none absolute bottom-0 right-2 z-20 flex">
+        <div ref={wayBackStrip} data-feed-jump-strip className="pointer-events-none absolute bottom-0 right-2 z-20 flex">
           {wayBack}
         </div>
       ) : null}

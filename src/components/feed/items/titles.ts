@@ -73,7 +73,27 @@ export function callTitle(item: Pick<CallItem, "facts" | "viewer">, t: TFunction
   }
 }
 
-/** The one line of a folded block. A block of one call keeps that call's title. */
+type Work = "read" | "command" | "change" | "search" | "task" | "web" | "agent" | "plan" | "picture" | "question" | "tool";
+const WORK: Record<CallItem["facts"]["kind"], Work> = {
+  read: "read", list: "read", search: "search", edit: "change", command: "command", script: "command", background: "command", web: "web",
+  agent: "agent", plan: "plan", picture: "picture", question: "question", mcp: "tool", skill: "tool", other: "tool",
+};
+const ORDER = Object.values({ ...WORK, task: "task" as const }).filter((work, at, all) => all.indexOf(work) === at);
+
+function workOf({ facts, viewer }: CallItem): Work {
+  if (facts.kind === "script" && facts.edits) return "change";
+  return viewer && /(?:^|_)tasks?(?:_|$)/.test(viewer.tool) ? "task" : WORK[facts.kind];
+}
+
+/** A folded block's work by kind, the most of it first: "3 reads, 2 changes, 1 task". */
+export function blockWork(block: Pick<Block, "calls">, t: TFunction): string {
+  const counts = new Map<Work, number>();
+  for (const call of block.calls) counts.set(workOf(call), (counts.get(workOf(call)) ?? 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1] || ORDER.indexOf(a[0]) - ORDER.indexOf(b[0]))
+    .map(([work, count]) => t(`conversation.block.${work}`, { count })).join(", ");
+}
+
+/** The one line of a folded block on a phone. A block of one call keeps that call's title. */
 export function blockTitle(block: Pick<Block, "calls" | "failed">, t: TFunction): string {
   if (block.calls.length === 1) return callTitle(block.calls[0]!, t);
   const steps = t("conversation.block.steps", { count: block.calls.length });

@@ -32,11 +32,12 @@ function walk(row: Element, step: "previousElementSibling" | "nextElementSibling
   return at;
 }
 
-export function stickHeadsNearTop(scroller: HTMLElement): void {
+/** `landed` is for a feed put in its place at once: it is not in flight. */
+export function stickHeadsNearTop(scroller: HTMLElement, landed = false): void {
   const top = scroller.scrollTop;
   const before = flight.get(scroller);
   if (before?.slowed) clearTimeout(before.slowed);
-  const flying = before !== undefined && Math.abs(top - before.top) > FLYING_PX;
+  const flying = !landed && before !== undefined && Math.abs(top - before.top) > FLYING_PX;
   flight.set(scroller, { top, slowed: flying ? setTimeout(() => stickHeadsNearTop(scroller), SLOWED_MS) : null });
   if (flying) return;
   const row = firstRowPastTop(readingRows(scroller), scroller.getBoundingClientRect().top);

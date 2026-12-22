@@ -87,7 +87,7 @@ function installFetch(): void {
 let roots: Root[] = [];
 let closes = 0;
 
-function open(): HTMLElement {
+function open(shown: FileEntry = file): HTMLElement {
   const host = dom.document.createElement("div");
   dom.document.body.append(host);
   const root = createRoot(host as unknown as Element);
@@ -95,7 +95,7 @@ function open(): HTMLElement {
   act(() => {
     root.render(
       <MobileConversationMenu
-        file={file}
+        file={shown}
         stage={null}
         crowned={false}
         hostTaskCount={0}
@@ -185,9 +185,9 @@ test("a Kill whose transport is dead says so rather than reporting a kill", asyn
 });
 
 test("a refused Stop answers on the sheet's own status line, which is still on screen to be read", async () => {
-  const host = open();
+  /* This conversation has no field to stop it from, so the menu does it, at rest. */
+  const host = open({ ...file, root: "copilot-sessions", engine: "copilot" } as unknown as FileEntry);
   answer = () => ({ ok: false, error: "interrupt refused: no live pane" });
-  /* Interrupt is at rest: no section stands between a working agent and it. */
   expect(host.querySelector('[data-mobile2-chat-menu="rest"]')).not.toBeNull();
   await tap(host, "stop");
 
@@ -199,6 +199,13 @@ test("a refused Stop answers on the sheet's own status line, which is still on s
   expect(status?.getAttribute("data-mobile2-menu-status")).toBe("err");
   expect(status?.textContent).toContain("interrupt refused: no live pane");
   expect(receipts.getState()).toBeNull();
+});
+
+test("Stop is not offered a second time where the field has it beside Send", () => {
+  for (const activity of ["live", "idle"] as const) {
+    const host = open({ ...file, activity } as FileEntry);
+    expect(row(host, "stop")).toBeNull();
+  }
 });
 
 test("an accepted Compact answers on the same line: one tap, no arming step, and a result", async () => {

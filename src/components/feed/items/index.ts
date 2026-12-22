@@ -8,7 +8,7 @@ export { callEvent, projectItems, projectRows, recordOf, type Projected, type So
 export { markBlocks, type Block, type Row } from "./blocks";
 export { pageStart } from "./window";
 export { callDetail, type CallDetail, type CallInput } from "./detail";
-export { blockTitle, callTitle, noticeTitle, unknownTitle } from "./titles";
+export { blockTitle, blockWork, callTitle, noticeTitle, unknownTitle } from "./titles";
 export type * from "./types";
 
 export type ReadOptions = {

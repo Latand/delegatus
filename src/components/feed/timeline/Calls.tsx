@@ -8,7 +8,7 @@ import { DecisionPointer, decisionPointerOf } from "@/components/decisions/Decis
 import { useLocale } from "@/lib/i18n";
 import { conversationAvailabilitySnapshot, subscribeConversationAvailability, type ConversationAvailabilitySnapshot } from "@/lib/mcp/availability";
 
-import { blockTitle, callDetail, callEvent, callTitle, type AgentLink, type Block, type CallItem } from "../items";
+import { blockTitle, blockWork, callDetail, callEvent, callTitle, type AgentLink, type Block, type CallItem } from "../items";
 import { CallDetailView } from "./CallDetail";
 import { CopyIcon, Figures, Point, type Tone } from "./parts";
 import { useTimeline } from "./surface";
@@ -28,18 +28,21 @@ const attributes = (call: CallItem) => ({
 });
 
 /** One call. `within` is the block it was opened from: opening its detail
-    while the block still runs keeps that block open afterwards. */
-function CallRow({ call, open, tone, within }: { call: CallItem; open: boolean; tone?: Tone; within?: readonly CallItem[] }) {
+    while the block still runs keeps that block open afterwards. `nested` calls
+    stand under their block's own line, right of the rail. */
+function CallRow({ call, open, nested = false, within }: { call: CallItem; open: boolean; nested?: boolean; within?: readonly CallItem[] }) {
   const { t } = useLocale();
   const { toggle } = useTimeline();
-  if (call.state === "failed") return <FailedRow call={call} open={open} within={within} />;
+  if (call.state === "failed") return <FailedRow call={call} open={open} nested={nested} within={within} />;
   const title = callTitle(call, t);
   const state = call.state === "running" || call.state === "done" ? "" : t(`conversation.state.${call.state}`);
   return (
-    <Point tone={tone ?? TONES[call.state]} {...attributes(call)}>
-      <button type="button" className="tl-line" aria-expanded={open} title={title}
+    <Point tone={nested ? "small" : TONES[call.state]} data-nested={nested ? "" : undefined} {...attributes(call)}>
+      <button type="button" className="tl-line" aria-expanded={open} title={state ? `${title} · ${state}` : title}
         onClick={() => toggle([detailKey(call), ...(open ? [] : (within ?? []).map(blockKey))], !open)}>
-        <span className={open ? "tl-whole" : "tl-cut"} data-call-title="">{title}{state ? <span className="tl-elapsed"> · {state}</span> : null}</span>
+        <span className={open ? "tl-whole" : "tl-cut"} data-call-title="">{title}</span>
+        {/* Whole at every width: the title gives way first. */}
+        {state ? <span className="tl-elapsed tl-after" data-call-outcome="">· {state}</span> : null}
         {call.state === "running" ? <span className="sr-only">{t("conversation.state.running")}</span> : null}
         <Figures durationMs={call.durationMs} context={call.context} />
       </button>
@@ -49,14 +52,14 @@ function CallRow({ call, open, tone, within }: { call: CallItem; open: boolean; 
 }
 
 /** What failed and why, on the line, with one Copy and ⋯. */
-function FailedRow({ call, open, within }: { call: CallItem; open: boolean; within?: readonly CallItem[] }) {
+function FailedRow({ call, open, nested, within }: { call: CallItem; open: boolean; nested: boolean; within?: readonly CallItem[] }) {
   const { t } = useLocale();
   const { toggle } = useTimeline();
   const title = callTitle(call, t);
   const whole = call.cause ? `${title}: ${call.cause}` : `${title} · ${t("conversation.state.failed")}`;
   const flip = () => toggle([detailKey(call), ...(open ? [] : (within ?? []).map(blockKey))], !open);
   return (
-    <Point tone="danger" {...attributes(call)} data-failed="">
+    <Point tone="danger" data-nested={nested ? "" : undefined} {...attributes(call)} data-failed="">
       <div className="tl-row">
         <button type="button" className="tl-line tl-failed" aria-expanded={open} title={whole} onClick={flip}>
           {call.cause ? <span className="sr-only">{t("conversation.state.failed")}: </span> : null}
@@ -168,18 +171,20 @@ export function AloneCall({ call, open }: { call: CallItem; open: boolean }) {
     says the reader is among them, so they stay until the reader leaves. */
 export function BlockRows({ block, opened, held = false }: { block: Block; opened: ReadonlySet<string>; held?: boolean }) {
   const { t } = useLocale();
-  const { toggle } = useTimeline();
+  const { toggle, phone } = useTimeline();
   const { calls } = block;
   /* One call reads the same in both states, so it is never folded and never
      drawn anew when the agent goes on. */
   const plain = block.open || calls.length === 1;
   const open = plain || held || calls.some((call) => opened.has(blockKey(call)));
-  const title = plain ? "" : blockTitle(block, t);
+  /* The wide line names the work; the phone's has room for a count of it. */
+  const steps = plain ? "" : blockTitle(block, t);
+  const title = plain || phone ? steps : blockWork(block, t);
   return (
     <>
       {plain ? null : (
         <Point tone="done" data-block={open ? "open" : "folded"}>
-          <button type="button" className="tl-line tl-block" aria-expanded={open} title={title} data-block-line=""
+          <button type="button" className="tl-line tl-block" aria-expanded={open} title={phone ? title : `${steps}: ${title}`} data-block-line=""
             onClick={() => toggle(open ? calls.flatMap((call) => [blockKey(call), detailKey(call)]) : calls.map(blockKey), !open)}>
             <span className="tl-cut">{title}</span>
             <ChevronRight className="tl-chevron" aria-hidden />
@@ -188,7 +193,7 @@ export function BlockRows({ block, opened, held = false }: { block: Block; opene
         </Point>
       )}
       {(open ? calls : calls.filter((call) => call.state === "failed")).map((call) => (
-        <CallRow key={call.key} call={call} open={opened.has(detailKey(call))} tone={plain ? undefined : "small"}
+        <CallRow key={call.key} call={call} open={opened.has(detailKey(call))} nested={!plain && open}
           within={block.open && calls.length > 1 ? calls : undefined} />
       ))}
     </>

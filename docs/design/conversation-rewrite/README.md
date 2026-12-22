@@ -38,7 +38,8 @@ line; opened work shows as nested points.
   only while a turn runs.
 - **Pictures** are always whole and numbered under or beside the picture, never
   on it. One is removed in the full-screen viewer.
-- **"↓ 2 new"** is the only thing that floats over the feed.
+- **"↓ 2 new"** is the only thing that floats over the feed. Once the feed
+  rests it steps left of any small control it would lie on (`wayBackPlace.ts`).
 - **An unconfirmed message** has a dot that opens Send again, Discard and Copy.
   It never blocks the field.
 
@@ -75,7 +76,8 @@ scroll, the outbox, the sender of each message and the reader's place.
   the engine, or "Orchestrator · parallel self" in a parallel self's block. The
   phone lays out every row, so there only the heads around the top edge are
   sticky (`timeline/stuckHeads.ts`); while the feed flies they are left alone.
-- **A followed phone feed** never starts with a sliced line. It steps back into
+- **A followed feed** never starts with a sliced line, at the edge or under a
+  pinned answer head. It steps back into
   the blank under the last row, or a blank of at most one row pushes the slice
   out (`tailPlan` in `feedTopEdge.ts`).
 - **A block keeps its element** while calls join it, when it folds, when an
@@ -91,13 +93,19 @@ scroll, the outbox, the sender of each message and the reader's place.
   follows it stay where they were when it is pressed.
 - **Away from the end the page keeps its first row**, however much arrives
   below, so the row being read is never dropped and "n new" counts them all.
-- **One call is one line**, open or folded. A block of several folds into
-  "3 steps, 1 error", and its failed calls stay under it with their cause. On
-  a narrow row the title gives way before the cause does.
+- **One call is one line**, open or folded. A folded block names its work on
+  the desktop, "3 reads, 2 changes, 1 task", and counts it on the phone, "3
+  steps, 1 error". Its failed calls stay under it with their cause. Opened, its
+  calls stand a step in from the line. On a narrow row the title gives way
+  before the cause or "result unknown" does.
+- **A figure shown by a tool** stands in its answer as one written in the text:
+  no dot, the same distance to the words and to the next figure. The rows carry
+  that as `data-next`; `:has()` there doubled the time older rows take to mount.
 - **A message sent into a running turn** waits under the live calls and does
   not fold them, because the agent has not taken it yet.
 - **The live point** ends the line: what the agent does and for how long this
-  step runs. A press says how long the turn runs and names the step.
+  step runs. A press says in words how long the agent is at this message and on
+  which account. It holds no command text.
 - **"n new"** counts what arrived below the reader, without the reader's own
   messages.
 
@@ -121,9 +129,15 @@ a task's form. `field.css` holds its look; `composerScroll.ts` its heights.
 **Desktop.** One frame with the text and a row of tools under it. At the left:
 attach, the model with its reasoning as bars, the context mode. At the right:
 the unconfirmed count, own-message steps, ⋯, dictation, Stop and Send. Nothing
-stands between the feed and the field.
+stands between the feed and the field. The row is the same for Claude and Codex.
+What Claude cannot do (context mode, a live voice conversation) keeps its place
+and says so there and in ⋯.
 
-- Send is the only filled button. Stop stands beside it only while a turn runs.
+- Send is the only filled button. Stop stands beside it only while a turn runs,
+  and no menu repeats it. The phone's ⋯ has it only for a conversation without a
+  field, or for a turn the host runs and the bar has not seen yet.
+- Talking to the agent by voice starts from ⋯. Its End button is in the row only
+  while the call runs.
 - A pane under 640 px with undelivered messages, and any pane under 560 px,
   drops the words of Stop and Send. Under 460 px it drops the reasoning bars
   and the count beside the steps.
@@ -151,8 +165,9 @@ over a live call, it is the round head of
 
 **An unconfirmed message** keeps its dot on the message. A press opens Send
 again, Discard and Copy: a menu on the desktop, a sheet on the phone. The count
-in the field goes to the next such message. A failed one says its whole cause
-in the menu.
+in the field goes to the next such message. A failed one says its cause in the
+menu in plain words; the technical text is behind "Details". The menu floats and
+moves no row. On the phone Copy always stands beside the message.
 
 A message the feed has no row for (a record from another device, a send that was
 refused before it had a row) is counted in the field, and a press opens the

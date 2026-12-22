@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { MoreHorizontal } from "lucide-react";
+import { MoreHorizontal, Phone } from "lucide-react";
 import { ArrowUpToLine, Check, FoldVertical, Loader2, Play, RotateCw, Square, SquareTerminal } from "@/components/icons";
 
 import { Hint } from "@/components/Hint";
@@ -17,6 +17,7 @@ import type { FileEntry } from "@/lib/types";
 import { humanReceiptReasonKey, mintIdempotencyKey, type RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import { turnIsRunning } from "./turnDuration";
 import { useAgentCapabilities } from "./useAgentCapabilities";
+import type { ConversationTalk } from "./voice/conversationTalk";
 import {
   stripHasVisibleControls,
   type Capability,
@@ -394,6 +395,8 @@ export interface AgentControlActions {
   stopBusy: boolean;
   compactBusy: boolean;
   recheckBusy: boolean;
+  /** The host itself says a turn runs, whatever the board has seen of it. */
+  turnRunning: boolean;
   status: { kind: "ok" | "info" | "err"; text: string } | null;
   stop: () => void;
   /** Desktop arms first, then compacts; the phone acts on the tap it names
@@ -569,6 +572,7 @@ export function useAgentControlActionsWith(
     stopBusy,
     compactBusy,
     recheckBusy,
+    turnRunning: structuredSession?.session.turn === "running",
     status: interruptNoteActive
       ? interrupt.outcome === "done"
         ? resolvedStatus({ kind: "interrupt", turnStartedAt: interruptTurn.current }, file, t)
@@ -605,8 +609,8 @@ function modeWord(t: TFunction, surface: StripSurface): string | null {
  * a separate button rather than Send turning into Stop): there only while the
  * agent works, so Send stays Send and a message typed meanwhile queues behind
  * the turn. The strip's own Stop rules apply: hidden where the surface has no
- * Stop, disabled with its reason where it has one it cannot use. «⋯ More
- * actions» keeps the same action for a turn the board does not see running.
+ * Stop, disabled with its reason where it has one it cannot use. No menu
+ * repeats it (operator, 2026-12-22).
  */
 export function AgentInterruptButton({ actions, working }: { actions: AgentControlActions; working: boolean }) {
   const { t } = useLocale();
@@ -636,14 +640,16 @@ export function AgentInterruptButton({ actions, working }: { actions: AgentContr
 }
 
 /**
- * «⋯ More actions» at the end of the composer's bottom row: Interrupt the
- * turn, Compact, Re-check and the terminal command, each a labelled row
+ * «⋯ More actions» at the end of the composer's bottom row: Talk,
+ * Compact, Re-check and the terminal command, each a labelled row
  * (operator, 2026-10-11, answer 4a), and then the other ways to send. The mode the strip's chip named rides in
  * the menu's heading, where it still says where a message goes.
  */
-export function AgentMoreMenu({ actions, delivery = [] }: {
+export function AgentMoreMenu({ actions, talk = null, delivery = [] }: {
   /** Absent where the agent's own actions have another place (the phone's ⋯). */
   actions: AgentControlActions | null;
+  /** Talking to the agent by voice, or why this one cannot. */
+  talk?: ConversationTalk | null;
   /** The other ways to send the draft, after the agent's own actions. */
   delivery?: readonly SendMenuAction[];
 }) {
@@ -651,14 +657,7 @@ export function AgentMoreMenu({ actions, delivery = [] }: {
   const mode = actions ? modeWord(t, actions.caps.surface) : null;
   const controls = actions?.caps.controls;
   const items: SendMenuAction[] = !actions || !controls || actions.empty ? [] : [
-    ...(visible(controls.stop) ? [{
-      id: "interrupt",
-      icon: Square,
-      label: t("composer.interruptTurn"),
-      description: controls.stop.state === "disabled" ? t(controls.stop.reason) : "Esc",
-      disabled: controls.stop.state === "disabled" || actions.stopBusy,
-      onSelect: actions.stop,
-    }] : []),
+    ...(talk ? [{ id: "talk", icon: Phone, label: talk.label, description: talk.reason, disabled: Boolean(talk.reason), onSelect: talk.start }] : []),
     ...(visible(controls.compact) ? [{
       id: "compact",
       icon: FoldVertical,

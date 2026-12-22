@@ -320,8 +320,8 @@ test("issue 1100 review: the status bar names the newest RUNNING tool, not a lat
   expect(liveRows(host)).toEqual(["tool:toolu_sleep:running", "tool:toolu_read_2:done"]);
   const bar = host.querySelector<HTMLElement>('[data-turn-status="running"]');
   expect(bar?.textContent).toContain("Running a command");
-  flushSync(() => bar!.querySelector<HTMLElement>("button")!.click());
-  expect(bar?.textContent).toContain("sleep 30");
+  /* In words: the command itself stands in its row above, never here. */
+  expect(bar?.textContent).not.toContain("sleep 30");
 });
 
 

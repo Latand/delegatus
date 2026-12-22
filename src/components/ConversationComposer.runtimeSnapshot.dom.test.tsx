@@ -408,11 +408,12 @@ test("structured recovery state is bounded and exposes retry details", async () 
     } as Response);
     for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setTimeout(resolve, 1));
   });
-  /* The error's own sentence lives in the bubble's one delivery indicator:
-     its name, and the detail line of the menu it opens. */
+  /* The error's own sentence stands behind "Details" in the menu of the
+     bubble's one delivery sign, and nowhere before that press. */
   const indicator = host.querySelector<HTMLButtonElement>("[data-operator-delivery=lost] > button");
-  expect(indicator?.getAttribute("title")).toContain("recovery attempt failed; retry is available");
-  expect(host.querySelector("[data-message-menu] [data-menu-detail]")?.textContent).toBe("recovery attempt failed; retry is available");
+  expect(indicator?.getAttribute("title")).not.toContain("recovery attempt failed");
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-message-menu] [data-menu-details]")!.click());
+  expect(host.querySelector("[data-message-menu] [data-menu-technical]")?.textContent).toBe("recovery attempt failed; retry is available");
   /* Queue-first: the recovery draft is not stranded in the composer — it is the
      durable outbox bubble, marked failed and retryable, so nothing is lost. */
   const failed = readOutbox("conv-snapshot").find((entry) => entry.state === "failed");

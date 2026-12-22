@@ -100,7 +100,7 @@ for (const engine of ["claude", "codex"] as const) {
       draw([...end(6, "c3", "+1"), ...say(7, "All green.")], true);
       expect(calls(host)).toEqual([]);
       expect(folded(host)).toHaveLength(1);
-      expect(folded(host)[0]).toContain("3 steps");
+      expect(folded(host)[0]).toContain("3 commands");
     });
 
     for (const [what, after] of [["a thought", think(9, "Now the second part.")], ["an answer", say(9, "Done.")], ["a message", ask(9, "And the docs?")]] as const) {
@@ -126,6 +126,8 @@ for (const engine of ["claude", "codex"] as const) {
       draw([...say(0, "Looking."), ...twoCalls, ...say(5, "Next.")], true);
       press(host.querySelector("[data-block-line]"));
       expect(calls(host)).toEqual(["Command git status", "Command bun test"]);
+      /* Opened, they stand under the line that opened them. */
+      expect([...host.querySelectorAll("[data-tool-row]")].map((row) => row.hasAttribute("data-nested"))).toEqual([true, true]);
       draw([...run(6, "c4", "git push"), ...end(7, "c4", "ok"), ...say(8, "Pushed.")], false);
       expect(calls(host).slice(0, 2)).toEqual(["Command git status", "Command bun test"]);
       press(host.querySelector('[data-block-line][aria-expanded="true"]'));
@@ -148,11 +150,33 @@ for (const engine of ["claude", "codex"] as const) {
     test("a failed call keeps its cause in view when its block folds, and opens to its output", () => {
       const { host, draw } = feed(engine);
       draw([...say(0, "Looking."), ...run(1, "c1", "git status"), ...end(2, "c1", "clean"), ...run(3, "c2", "bun test"), ...end(4, "c2", "1 fail\nerror: the total is wrong", true), ...say(5, "I see.")], true);
-      expect(folded(host)[0]).toContain("1 error");
+      /* The line names the work; how many failed stands in its title, and the failed row under it. */
+      expect(folded(host)[0]).toContain("2 commands");
+      expect(host.querySelector("[data-block-line]")!.getAttribute("title")).toBe("2 steps, 1 error: 2 commands");
       expect(calls(host)).toEqual(["Command bun test: error: the total is wrong"]);
       press(call(host, "c2")!.querySelector(".tl-failed"));
       expect(call(host, "c2")!.querySelector("[data-detail-output]")!.textContent).toContain("1 fail");
       expect(call(host, "c2")!.querySelector("[data-detail-input]")!.textContent).toContain("bun test");
+    });
+
+    test("a call that never answered says so apart from its title, so a long title cannot cut it", () => {
+      const { host, draw } = feed(engine);
+      const command = `bun test ${"src/receipts ".repeat(12)}`.trim();
+      draw([...say(0, "Looking."), ...run(1, "c1", command)], false);
+      const row = call(host, "c1")!;
+      expect(row.querySelector("[data-call-outcome]")!.textContent).toBe("· result unknown");
+      expect(row.querySelector("[data-call-title]")!.textContent).not.toContain("result unknown");
+      expect(row.querySelector("button")!.title).toEndWith(" · result unknown");
+    });
+
+    test("an opened failure says its exit code", () => {
+      const { host, draw } = feed(engine);
+      const failed = engine === "claude" ? "Exit code 1\n1 fail" : "1 fail";
+      draw([...say(0, "Looking."), ...run(1, "c1", "bun test"), ...end(2, "c1", failed, true)], true);
+      press(call(host, "c1")!.querySelector(".tl-failed"));
+      const detail = call(host, "c1")!;
+      expect(detail.textContent).toContain("exit code 1");
+      expect(detail.querySelector("[data-detail-output]")!.textContent).not.toContain("Exit code");
     });
 
     test("a thought is plain text with nothing to press, before and after the work goes on", () => {

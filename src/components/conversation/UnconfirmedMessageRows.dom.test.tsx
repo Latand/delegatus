@@ -219,7 +219,7 @@ test("a Discard that did not take is said in its message's menu and turns the in
   const { root } = await render(<Surface receipts={[unknown("refused", 10)]} discardFailures={new Map([["refused", sentence]])} onDiscard={() => {}} />);
   try {
     expect(items("refused")[1]!.textContent).toContain(sentence);
-    expect(indicator("refused")!.querySelector("svg")!.getAttribute("class")).toContain("text-danger");
+    expect(indicator("refused")!.querySelector("[data-delivery-dot]")!.getAttribute("data-delivery-dot")).toBe("failed");
   } finally { await act(async () => root.unmount()); }
 });
 

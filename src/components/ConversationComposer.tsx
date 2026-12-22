@@ -61,6 +61,7 @@ import { documentHidden } from "@/lib/client/hiddenTraffic";
 import { DormantView } from "./conversation/DormantView";
 import { ComposerBar, RECEIPTS_FIRST_ROW_CLOSING, type SendMenuAction } from "./ComposerBar";
 import { publishPhoneVoiceSlot } from "./voiceCompanion/phoneVoiceStore";
+import { canMessageWithoutPane } from "./agentCapabilities";
 import { AgentControlStatus, AgentInterruptButton, AgentMoreMenu, useAgentControlActionsWith } from "./AgentControlStrip";
 import { AttachTerminalDialog } from "./AttachTerminalDialog";
 import { publishComposerStepsSlot } from "./conversation/composerStepsSlot";
@@ -155,6 +156,7 @@ import {
   rememberBridgeAcknowledgement,
 } from "@/lib/bridge/pendingAcknowledgements";
 
+import { usePublishedTalk } from "./voice/conversationTalk";
 import { VoiceFloatButton } from "./voice/VoiceFloatButton";
 import { isCachedDesignatedManagerConversation, isDesignatedManagerConversation } from "./voice/managerIdentity";
 import { viewerContextPrelude } from "./voice/viewerContextPrelude";
@@ -1831,13 +1833,6 @@ function readSent(id: string): SentEntry[] {
   }
 }
 
-/** Conversations that accept a message without a live pane: root sessions
-    reopen through resume; subagents relay through their root conversation. */
-function canMessageWithoutPane(file: FileEntry): boolean {
-  if (file.root === "claude-projects") return file.kind === "session" || file.kind === "subagent";
-  return file.root === "codex-sessions";
-}
-
 /* The retained store also holds the panel's own unanswered controls, which are
    not hand-offs and have no words to give back: a control names an entry the
    journal still holds, and pressing it again is its own recovery. Only an `add`
@@ -2401,7 +2396,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const [reconcilingSend, setReconcilingSend] = useState(() =>
     typeof window !== "undefined" && readPendingDeliveries(cardId).some((entry) => entry.reconciling));
   const contextEngine = structuredSession?.session.sessionKey?.engine ?? file.engine;
-  const contextOffered = contextEngine === "codex" && (caps.surface === "structured" || caps.surface === "dead");
+  const agentHosted = caps.surface === "structured" || caps.surface === "dead";
+  const contextOffered = contextEngine === "codex" && agentHosted;
+  /* Claude has neither: the same places say so, instead of standing empty. */
+  const claudeHosted = contextEngine === "claude" && agentHosted;
   const contextSupported = Boolean(structuredSession?.session.capabilities?.inject);
   const contextMachine = useContextMode({
     cardId,
@@ -2416,6 +2414,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const attachmentDraftHydrated = useRef(false);
   const attachmentDraftOwner = useRef<string | null>(null);
   const isMobile = useIsMobile(viewActive);
+  /* Talking to the agent starts from ⋯; the call's own button is in the row only while it runs. */
+  const callActive = voiceEnabled && ["connecting", "live", "stopping"].includes(voice.phase);
+  const talk = claudeHosted
+    ? { label: t("voice.talk"), reason: t("voice.talkClaude"), start: () => undefined }
+    : voiceEnabled && !callActive ? { label: t("voice.talk"), start: () => void voice.start() } : null;
+  usePublishedTalk(cardId, talk);
   /* The runtime's own connection, for the phone's Queue slot (§4.2): while the
      bus is off this reads inert, so nothing changes on the landing-disabled
      path. */
@@ -6132,6 +6136,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         onSelect: () => contextMachine.controller.setAuto(!contextMachine.snapshot.autoEnabled),
       } as const]
       : []),
+    ...(claudeHosted && !isMobile
+      ? [{ id: "context", label: t("composer.context.only"), description: t("composer.context.claude"), disabled: true, onSelect: () => undefined } as const]
+      : []),
     ...(seatProject
       ? [{
         id: "ask-in-parallel",
@@ -6195,7 +6202,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       : []),
   ];
   /* On the phone the context mode is chosen where the next message is set up. */
-  const contextToggle = contextOffered ? {
+  const contextToggle = claudeHosted ? {
+    on: false,
+    auto: false,
+    disabledReason: t("composer.context.claude"),
+    onPress: () => setStatus({ kind: "info", text: t("composer.context.claude") }),
+  } : contextOffered ? {
     on: contextShown,
     auto: contextMachine.snapshot.followsAgent,
     /* A mode already on screen can always be left. */
@@ -6230,7 +6242,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const stopControl = <AgentInterruptButton actions={agentActions} working={working && !(isMobile && runtimeOffline)} />;
   /* The phone has the agent's actions in the conversation's own ⋯ and the ways
      to send in the model's sheet; with no model to choose they get a menu. */
-  const moreMenu = <AgentMoreMenu actions={isMobile ? null : agentActions} delivery={delivery} />;
+  const moreMenu = <AgentMoreMenu actions={isMobile ? null : agentActions} talk={isMobile ? null : talk} delivery={delivery} />;
   const rowControls = isMobile ? undefined : (
     <span
       className="fld-side"
@@ -6292,7 +6304,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       /* ArrowUp/ArrowDown in an empty composer walk what is queued and what
          was already sent, newest first (issue #561). */
       history={composerHistory}
-      voiceControl={voiceEnabled ? (
+      voiceControl={callActive ? (
         <>
           <VoiceConversationButton
             phase={voice.phase}

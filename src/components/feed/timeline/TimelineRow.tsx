@@ -22,6 +22,8 @@ export interface RowProps {
   continues?: boolean;
   whole?: string;
   wholeMs?: number | null;
+  /** The row below, where a figure meets an answer or another figure. */
+  next?: "answer" | "visual";
   /** What Read aloud says for this answer, and the answer it belongs to. */
   speakText?: string;
   speechId?: string;
@@ -67,6 +69,7 @@ export const TimelineRow = memo(function TimelineRow(props: RowProps) {
       data-row-key={prefix + row.key}
       data-feed-kind={row.kind === "block" ? "block" : item!.kind === "message" && item!.from === "person" ? "user" : item!.kind}
       data-feed-tool-sources={calls?.some((call) => call.line !== null) ? calls.flatMap((call) => call.line ?? []).join(" ") : undefined}
+      data-next={props.next}
       data-own-message={own ? "" : undefined}
       data-live-turn={item?.kind === "answer" && liveId !== undefined ? "" : undefined}
       data-live-turn-item-id={item?.kind === "answer" ? liveId : undefined}
