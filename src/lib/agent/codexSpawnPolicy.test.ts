@@ -204,9 +204,16 @@ test("native app-server threads deny hostile legacy aliases and never request a 
     const config = headlessCodexThreadConfig(configRead, false, [], [], "stdio", inventory);
     const started = await rpc("thread/start", { cwd: root, config, approvalPolicy: "never", approvalsReviewer: "user", sandbox: "read-only" }) as { thread: { id: string } };
     const threadId = started.thread.id;
-    const listed = await rpc("experimentalFeature/list", { threadId, limit: 200 }) as { data: Array<{ name: string; enabled: boolean }>; nextCursor: string | null };
-    expect(listed.nextCursor).toBeNull();
-    for (const name of ["memories", "chronicle", "apps"]) expect(listed.data.find((feature) => feature.name === name)?.enabled).toBe(false);
+    // The inventory outgrew one page of 200 rows.
+    const listed: Array<{ name: string; enabled: boolean }> = [];
+    let cursor: string | null = null;
+    do {
+      const page = await rpc("experimentalFeature/list", { threadId, limit: 200, cursor }) as { data: typeof listed; nextCursor: string | null };
+      listed.push(...page.data);
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    expect(listed.length).toBe(inventory.length);
+    for (const name of ["memories", "chronicle", "apps"]) expect(listed.find((feature) => feature.name === name)?.enabled).toBe(false);
     await rpc("turn/start", { threadId, input: [{ type: "text", text: "Return fixture complete." }] });
     await turnDone;
     expect(subagentHeaders).toHaveLength(1);
