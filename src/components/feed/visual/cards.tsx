@@ -26,16 +26,19 @@ function amount(locale: Locale, value: number, unit?: string): string {
 
 /** Words that already compare: the card adds its own only when none stands there. */
 const COMPARES = /^(vs\.?|versus|than|from|against|over|since|compared|проти|порівняно|ніж|від|щодо)(?=\s|$)/iu;
-/* A Ukrainian name fits after the comparing word only in one case: these stand in it, any other is set off by a colon. */
-const FITS_AFTER = /^(\S*(ого|ої|их)|позавчора|[ву]чора|торік)(?=\s|$)/iu;
 
-/** What a metric's change is measured against, as words that say it is a comparison. */
+/**
+ * What a metric's change is measured against, on a line of its own under the
+ * change. English has a word that fits before any name. In Ukrainian every
+ * such word asks for a case the agent's words may not come in, so they stand
+ * as written.
+ */
 export function comparison(against: string, t: TFunction): string {
   const words = against.trim();
   if (COMPARES.test(words)) return words;
   /* Inside a phrase a plain word begins small; a name or an abbreviation keeps its letters. */
   const [first = "", second = ""] = words;
-  return t(FITS_AFTER.test(words) ? "visual.metrics.against" : "visual.metrics.againstNamed", { what: second === second.toLowerCase() && second.trim() ? first.toLowerCase() + words.slice(first.length) : words });
+  return t("visual.metrics.against", { what: second === second.toLowerCase() && second.trim() ? first.toLowerCase() + words.slice(first.length) : words });
 }
 
 const STATE_DOT: Record<string, string> = { done: "bg-success", running: "bg-accent", failed: "bg-danger", waiting: "bg-muted" };
@@ -100,10 +103,10 @@ export function Metrics({ source, fallback }: { source: string; fallback: ReactN
               <div className="mt-0.5 text-[20px] font-semibold leading-tight">{amount(locale, item.value, item.unit)}</div>
               {delta !== undefined ? (
                 <div className="tl-fig-note mt-0.5">
-                  <span className={good === null ? "text-secondary" : good ? "text-success" : "text-danger"}>
+                  <span data-metric-change="" className={good === null ? "text-secondary" : good ? "text-success" : "text-danger"}>
                     {delta === 0 ? t("visual.metrics.same") : `${delta > 0 ? "↑" : "↓"} ${amount(locale, Math.abs(delta), item.deltaUnit)}`}
                   </span>
-                  {item.against ? ` ${comparison(item.against, t)}` : ""}
+                  {item.against ? <span data-metric-against="" className="block text-muted">{comparison(item.against, t)}</span> : null}
                 </div>
               ) : null}
             </div>

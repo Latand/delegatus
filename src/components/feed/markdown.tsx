@@ -438,6 +438,19 @@ interface TableEdges extends ScrollEdges {
   /** How many of its columns are not whole in it. */
   hidden: number;
 }
+/** A table at most this much wider than its box is tried with its cells wrapped; a wider one keeps whole lines and scrolls. */
+const WRAP_UP_TO = 1.45;
+
+/** Sets a table's cells to wrap when only their one-line width keeps the last columns out of sight. Read with the layout already done, before it is painted. */
+function wrapTable(element: HTMLElement): void {
+  element.removeAttribute("data-md-table-wrapped");
+  element.style.removeProperty("--md-table-end");
+  const box = element.clientWidth;
+  if (element.scrollWidth <= box + 1 || element.scrollWidth > box * WRAP_UP_TO) return;
+  element.setAttribute("data-md-table-wrapped", "");
+  if (element.scrollWidth > box + 1) element.removeAttribute("data-md-table-wrapped");
+}
+
 const WHOLE_TABLE: TableEdges = { overflows: false, hidden: 0, start: false, end: false };
 
 /* What of a sortable table its box hides, kept current as it scrolls and resizes. */
@@ -468,8 +481,14 @@ function useTableEdges(watch: unknown, enabled: boolean): { ref: RefObject<HTMLD
       setEdges((now) => (now.overflows === overflows && now.hidden === hidden && now.start === next.start && now.end === next.end ? now : next));
     };
     element.addEventListener("scroll", read, { passive: true });
-    /* It also reads once as it starts, with the layout already done. */
-    const observer = new ResizeObserver(read);
+    /* It also reads once as it starts, with the layout already done. The
+       cells wrap or not by the box's width alone, so what wrapping does to
+       the table is never a reason to ask again. */
+    let box = -1;
+    const observer = new ResizeObserver(() => {
+      if (element.clientWidth !== box) { box = element.clientWidth; wrapTable(element); }
+      read();
+    });
     observer.observe(element);
     /* The columns too: the first can widen while the table keeps its width. */
     for (const child of element.querySelectorAll("table, thead th")) observer.observe(child);

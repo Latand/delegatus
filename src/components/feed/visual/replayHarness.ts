@@ -116,7 +116,7 @@ export interface SettledRow {
 /** The transcript lines of the same turn after a fresh read: the feed reducer's items and what each assistant row draws. */
 export function replayTranscript(lines: string[], engine: "claude" | "codex"): SettledRow[] {
   const session = createFeedSession({ engine, fmt: engine, cwd: "/workspace/orbit", showSvc: false, lineFilter: "" } as Parameters<typeof createFeedSession>[0]);
-  return session.feed(lines, 0, true).items.map(({ item }) => ({
+  return session.feed(lines, 0).items.map(({ item }) => ({
     kind: item.kind,
     drawn: item.kind === "prose" ? drawnBlocks(mdBlocks(item.text, 0, { components: true })) : [],
   }));

@@ -7,6 +7,7 @@ import type { Browser, LaunchOptions } from "playwright-core";
 import type { VisualEvidenceServer } from "@/components/feed/visual/evidence/driver";
 
 import { translate } from "@/lib/i18n";
+import { KIND_TOKENS } from "./fixtures/timelineScene";
 import { browserCase, caseChromium as chromium, openFixture, serveEvidenceFixture, ownedBrowserSocketEnvironment } from "@/components/kanban/issue1695BrowserHarness";
 
 /*
@@ -8081,16 +8082,12 @@ describe("the timeline feed", () => {
     const box = (element: Element) => element.getBoundingClientRect();
     const wayBack = document.querySelector<HTMLElement>("[data-feed-jump-strip]");
     if (wayBack) {
-      /* It finds its place once the feed rests. */
-      await new Promise((resolve) => setTimeout(resolve, 180));
-      const pill = box(wayBack);
-      for (const control of scroller.querySelectorAll<HTMLElement>("button, a[href], summary")) {
-        /* An open menu lies over the page, the way back included, until it is closed. */
-        if (control.closest("[popover]")) continue;
-        const at = box(control);
-        if (at.width && at.width < scroller.clientWidth / 2 && at.right > pill.left + 1 && at.left < pill.right - 1 && at.bottom > pill.top + 1 && at.top < pill.bottom - 1)
-          faults.push(`the way back lies on "${control.getAttribute("aria-label") ?? control.textContent?.slice(0, 30)}"`);
-      }
+      /* One place, and nothing of the feed drawn under it: the band it floats in is clear. */
+      const pill = box(wayBack.querySelector("[data-feed-jump-pill]")!), feed = box(scroller);
+      const [right, bottom] = [Math.round(feed.right - pill.right), Math.round(feed.bottom - pill.bottom)];
+      if (right !== 12 || bottom !== 6) faults.push(`the way back stands ${right} px from the right and ${bottom} px from the bottom`);
+      const clear = Number(getComputedStyle(scroller).maskImage.match(/rgba\(0, 0, 0, 0\) calc\(100% - ([\d.]+)px\)\)$/)?.[1]);
+      if (!(feed.bottom - clear <= pill.top + 0.5)) faults.push(`the feed is drawn ${pill.bottom - pill.top - clear} px under the way back (${getComputedStyle(scroller).maskImage})`);
     } else if (scroller.scrollHeight > scroller.clientHeight) {
       /* At its end the feed starts with a whole line, under the pinned head too. */
       const top = box(scroller).top + scroller.clientTop;
@@ -8161,6 +8158,7 @@ describe("the timeline feed", () => {
       /* Every look is a page of its own, so they are drawn side by side. */
       await Promise.all(looks.map(async ({ scene, lang, theme, surface }) => {
         const read: string[][] = [];
+        const fields: number[] = [];
         for (const engine of ["claude", "codex"] as const) {
           const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&engine=${engine}&scene=${scene}&lang=${lang}&surface=${surface}`,
             { width, height }, theme, lang, "reduce", width < 768, 1, NOW);
@@ -8171,6 +8169,7 @@ describe("the timeline feed", () => {
             const { faults: found, rows, height: tall, view } = await measure(page);
             faults.push(...found.map((fault) => `${at}: ${fault}`), ...pageErrors.map((error) => `${at}: ${error}`));
             read.push(rows);
+            fields.push(await page.locator(".fld-form .fld-frame").evaluate((field) => Math.round(field.getBoundingClientRect().top)));
             /* The end first, then a screen at a time up to the start. */
             const screens = surface === "orchestrator" ? 1 : width === 1440 ? 3 : 5;
             for (let shot = 0; shot < screens; shot += 1) {
@@ -8187,6 +8186,7 @@ describe("the timeline feed", () => {
             }
           } finally { await context.close(); }
         }
+        if (fields[0] !== fields[1]) faults.push(`${surface}-${scene}-${lang}: the field starts at ${fields[0]} in Claude, at ${fields[1]} in Codex`);
         /* The two engines count context in their own way; everything a reader reads is the same. */
         const words = (rows: string[]) => rows.map((row) => row.replace(/\s\/\s[^/]*(tok|ток)[^/]*/g, "").replace(/, (lines|рядки) 1–200/, ""));
         const [claude, codex] = [words(read[0]!), words(read[1]!)];
@@ -8196,6 +8196,66 @@ describe("the timeline feed", () => {
     } finally { await browser.close(); served.stop(); }
     expect(faults).toEqual([]);
   }, 240_000);
+
+  browserTest("every kind of call is one line in both engines, folded under the heaviest one's colour", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-timeline-")), FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    const faults: string[] = [];
+    try {
+      const looks = SIZES.flatMap((size) => LOOKS.map(([lang, theme]) => ({ ...size, lang, theme })));
+      const draw = async ({ width, height, lang, theme }: (typeof looks)[number]) => {
+        const read: Record<string, string[]>[] = [];
+        for (const engine of ["claude", "codex"] as const) {
+          const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&engine=${engine}&scene=kinds&lang=${lang}`, { width, height }, theme, lang, "reduce", width < 768, 1, NOW);
+          const at = `kinds-${engine}-${width}-${lang}-${theme}`;
+          const frame = async (state: string) => {
+            await rest(page);
+            faults.push(...(await measure(page)).faults.map((fault) => `${at} ${state}: ${fault}`));
+            await page.screenshot({ path: path.join(OUT, `${at}-${state}.png`) });
+          };
+          try {
+            const line = page.locator("[data-block-line]");
+            await line.waitFor();
+            const total = line.locator("[data-context-tokens]");
+            const red = await total.evaluate((node) => {
+              const probe = document.createElement("i");
+              probe.style.color = "var(--color-danger)";
+              document.body.append(probe);
+              const same = getComputedStyle(node).color === getComputedStyle(probe).color;
+              probe.remove();
+              return same;
+            });
+            if (!red) faults.push(`${at}: the folded total is not in the heaviest call's red`);
+            await frame("folded");
+            await line.click();
+            await page.waitForTimeout(400);
+            const calls = page.locator("[data-row-key]:has([data-block-line]) [data-call]");
+            read.push(await page.evaluate(() => ({
+              alone: [...document.querySelectorAll<HTMLElement>("[data-row-key]:not(:has([data-block-line])) :is([data-call-title], .tl-cut)")].map((node) => node.textContent!.replace(/ · \{.*$/, "")),
+              titles: [...document.querySelectorAll<HTMLElement>("[data-row-key]:has([data-block-line]) [data-call-title]")].map((node) => node.textContent!.replace(/, (lines|рядки) 1–200$/, "")),
+              figures: [...document.querySelectorAll<HTMLElement>("[data-row-key]:has([data-block-line]) [data-call] [data-figures]")].map((node) => `${node.textContent} ${node.querySelector<HTMLElement>("[data-band]")?.dataset.band}`),
+            })));
+            const last = read.at(-1)!;
+            const bands = new Set(last.figures!.map((words) => words.at(-1)));
+            if (await calls.count() !== Object.keys(KIND_TOKENS).length || last.titles!.length !== Object.keys(KIND_TOKENS).length) faults.push(`${at}: ${await calls.count()} rows and ${last.titles!.length} titles`);
+            if (["0", "1", "2", "3"].some((band) => !bands.has(band))) faults.push(`${at}: the calls stand in bands ${[...bands].join(", ")} only`);
+            await frame("open");
+            /* What the window could not hold, a screen further. */
+            if (!await calls.last().evaluate((row, selector) => row.getBoundingClientRect().bottom <= document.querySelector(selector)!.getBoundingClientRect().bottom, FEED)) {
+              await calls.last().evaluate((row) => row.scrollIntoView({ block: "center" }));
+              await page.waitForTimeout(200);
+              await frame("open-end");
+            }
+            faults.push(...pageErrors.map((error) => `${at}: ${error}`));
+          } finally { await context.close(); }
+        }
+        if (JSON.stringify(read[0]) !== JSON.stringify(read[1])) faults.push(`kinds-${width}-${lang}: Claude reads ${JSON.stringify(read[0])}, Codex ${JSON.stringify(read[1])}`);
+      };
+      await Promise.all(looks.map(draw));
+    } finally { await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
+  }, 120_000);
 
   browserTest("what a press opens fits its row, and new rows are counted below a reader", async () => {
     fs.mkdirSync(OUT, { recursive: true });

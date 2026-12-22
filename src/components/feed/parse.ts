@@ -2772,7 +2772,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     if (id.startsWith("exec-") && frontier.execWindow && !frontier.execWindow.seen.has(id)) {
       const method = kind === "commandexecution" ? "exec_command" : kind === "filechange" ? "apply_patch"
         : kind === "mcptoolcall" ? `mcp__${textPart(item.server)}__${textPart(item.tool)}`
-        : kind === "extension" && textPart(item.kind).startsWith("web.") ? "web__run" : "";
+        : kind === "imageview" ? "view_image" : kind === "extension" && textPart(item.kind).startsWith("web.") ? "web__run" : "";
       const index = frontier.execWindow.remaining.indexOf(method);
       if (index >= 0) { frontier.execWindow.remaining.splice(index, 1); frontier.execWindow.seen.add(id); execChildren?.set(id, true); }
       else if (method) setExecWindow(null); // extra operations: preserve the wrapper

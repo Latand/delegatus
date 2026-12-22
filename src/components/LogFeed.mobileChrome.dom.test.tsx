@@ -223,8 +223,8 @@ const conversation = (name: string): FileEntry => ({
  * edge, over a line of text. It then took its own 44 px row below the feed.
  * The operator's decision of 2026-10-11 (round 1) floats it again, at the
  * transcript's bottom right, so it costs the transcript no row: while it
- * shows, the feed's last 44 px band fades out under it, so the pill lies on
- * the faded edge and covers no line the reader is reading.
+ * shows, the feed's last band is clear under it, so the pill keeps one
+ * place and covers no line, link or control.
  */
 async function releaseTail(host: HTMLElement): Promise<{ scroller: HTMLElement; jump: HTMLButtonElement }> {
   const scroller = host.querySelector("[data-log-feed-scroller]") as HTMLElement;
@@ -255,10 +255,10 @@ for (const surface of ["phone", "desktop"] as const) {
     expect(scroller.parentElement!.contains(strip)).toBe(true);
     expect(strip!.className.split(/\s+/)).toEqual(expect.arrayContaining(["absolute", "bottom-0", "right-2"]));
     expect(scroller.nextElementSibling?.matches("[data-feed-jump-strip]") ?? false).toBe(false);
-    /* The edge under it fades out, as tall as its 44 px target. */
+    /* The band under it is clear, and the lines above fade into it. */
     expect(scroller.hasAttribute("data-feed-faded")).toBe(true);
     expect(scroller.style.maskImage).toContain(`calc(100% - ${JUMP_FADE_PX}px)`);
-    expect(JUMP_FADE_PX).toBe(44);
+    expect(JUMP_FADE_PX).toBeGreaterThanOrEqual(44);
     /* A 44 px target around the 32 px pill, which still says where it goes. */
     expect(jump.className.split(/\s+/)).toEqual(expect.arrayContaining(["h-11", "min-w-11", "pointer-events-auto"]));
     expect(jump.querySelector("[data-feed-jump-pill]")).not.toBeNull();

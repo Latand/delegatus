@@ -83,7 +83,7 @@ import { UnconfirmedMessageRows } from "./UnconfirmedMessageRows";
 import { UnconfirmedCounter } from "./UnconfirmedCounter";
 import { engineLines, engineRecord, recordedTurn, type Engine, stepEnd } from "@/components/feed/__fixtures__/engineRecords";
 import { projectRuntimeLiveTurnItem, type RuntimeLiveTurn } from "@/lib/runtime/liveTurn";
-import { REVIEWER, timelineSteps } from "./fixtures/timelineScene";
+import { KIND_TOKENS, kindSteps, REVIEWER, timelineSteps } from "./fixtures/timelineScene";
 import { OperatorMessageRow } from "./OperatorMessageRow";
 import { OutboxBubblesView } from "./OutboxBubbles";
 import {
@@ -2347,7 +2347,7 @@ function mountFinishedAgent(root: HTMLElement): void {
 }
 
 /* The timeline over the same conversation written by either engine:
-   `engine=claude|codex`, `scene=work|done|live`, `surface=pane|orchestrator`.
+   `engine=claude|codex`, `scene=work|done|live|kinds`, `surface=pane|orchestrator`.
    `live` plays back a turn each engine really ran (`recordedTurns.json`), one
    step every `every` ms through the runtime host's live turn and then the
    transcript, the way both reach a window. `window.timeline` drives it. */
@@ -2364,12 +2364,12 @@ function mountTimeline(root: HTMLElement): void {
   const conversationId = "conversation_timeline";
   const gap = 4000;
   const pictures = [inventedFrame(390, 640, 210, "184.20"), inventedFrame(1280, 800, 150, "184.19")];
-  const steps = timelineSteps(lang, scene === "done" ? "done" : "work", pictures);
+  const steps = scene === "kinds" ? kindSteps(lang, pictures[0]!) : timelineSteps(lang, scene === "done" ? "done" : "work", pictures);
   /* The last step began a few seconds ago. */
   const start = Date.now() - steps.slice(0, -1).reduce((at, step) => stepEnd(step, at) + gap, 0) - 9_000;
-  let lines = engineLines(engine, scene === "live" ? steps.slice(0, 7) : steps, start, gap);
+  let lines = engineLines(engine, scene === "live" ? steps.slice(0, 7) : steps, start, gap, scene === "kinds" ? KIND_TOKENS : undefined);
   let liveTurn: RuntimeLiveTurn | null = null;
-  let running = scene !== "done";
+  let running = scene !== "done" && scene !== "kinds";
   let revision = 1;
   const listeners = new Set<() => void>();
   const store = emptyStore();
@@ -2407,7 +2407,7 @@ function mountTimeline(root: HTMLElement): void {
   });
   setLogFeedDependenciesForTests({ useLogTail: () => useSyncExternalStore(subscribe, () => tail, () => tail) });
   installFakeComposerHost();
-  if (params.get("agent") !== "starting") publishConversationAvailability(new Set([REVIEWER]));
+  if (params.get("agent") !== "starting") publishConversationAvailability(new Set([REVIEWER]), new Map([["native-1", REVIEWER]]));
   /* `owed=1`: a message nobody could confirm. `refuse=1`: the server refuses the next send. */
   if (params.has("owed")) {
     fakeHost.receipts = [{

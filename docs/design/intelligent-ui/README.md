@@ -68,8 +68,11 @@ it is too large, there are too many, the type is not supported, or drawing took 
 - A chart holds 300 px from its open fence to its drawing.
 - A diagram's height is known only after layout. Its row waits at an estimate read from the text with 26 px to
   spare, and the drawing keeps that height when it is shorter by up to 52 px.
-- A diagram is laid out for the width it gets: a wide one is drawn closer, then turned to run down. One that is still
-  wider opens at its start, at a size its labels can be read at, and scrolls.
+- A diagram is laid out for the width it gets: a wide one is drawn closer, then turned to run down, then drawn with
+  the smallest gaps and wrapped labels. One that is still wider opens on whole boxes near its top, at a size its labels
+  can be read at, and scrolls. A group's title stands in a strip of its own that no line crosses.
+- A metric's change stands alone, and the words the agent measured it against are a line under it, as written. In
+  Ukrainian they come in any case, so no sentence is built around them.
 - While a block is written, waits or failed, its place says so in one line. Its text is behind "Show as text".
 - What still changes above the reader is corrected by the feed's own anchor. When a figure's top is off the screen
   the anchor is the words under it (`underFigure` in `src/components/feed/readerAnchor.ts`): its own block would keep

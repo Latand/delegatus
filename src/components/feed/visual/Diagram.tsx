@@ -1,7 +1,7 @@
 "use client";
 
 import { Maximize2 } from "lucide-react";
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 
 import { Lightbox } from "@/components/feed/Lightbox";
 import { useLocale } from "@/lib/i18n";
@@ -56,6 +56,8 @@ const SPARE = 26;
 const HINT = 18;
 /** How far a drawing fades out at an edge that hides more of it. */
 const FADE = 24;
+/** The card's own padding at a side. A drawing carries its margin with it, so it takes this too. */
+const PAD = 12;
 /** What the pane keeps clear beside a drawing that takes its free width. */
 const BESIDE = 24;
 
@@ -120,22 +122,22 @@ export function Diagram({ source, raw, failed }: { source: string; raw: ReactNod
   const url = useMemo(() => (drawn ? URL.createObjectURL(new Blob([drawn.svg], { type: "image/svg+xml" })) : null), [drawn]);
   useEffect(() => () => { if (url) URL.revokeObjectURL(url); }, [url]);
 
-  /* Read while the row is still queued. The card's own margin is what it takes of the free width, so it is given back. */
+  /* Read while the row is still queued. What the card takes of the free width is given back. */
   useLayoutEffect(() => {
     const element = box.current;
     if (!element) return;
-    const pane = scrollRoot(element), holder = element.parentElement!;
+    const pane = scrollRoot(element);
     const read = () => {
-      const column = holder.clientWidth;
+      const column = element.clientWidth - (parseFloat(element.style.getPropertyValue("--tl-more")) || 0);
       /* A refused diagram gives its place to one line; the card that left measures nothing more. */
       if (column <= 0 || !element.isConnected) return;
-      const right = holder.getBoundingClientRect().left + column;
-      const next = { room: Math.floor(Math.min(column, element.clientWidth) - 24), free: pane ? Math.max(0, Math.floor(pane.getBoundingClientRect().left + pane.clientWidth - right - BESIDE)) : 0 };
+      const right = element.getBoundingClientRect().left + column;
+      const next = { room: Math.floor(column), free: pane ? Math.max(0, Math.floor(pane.getBoundingClientRect().left + pane.clientWidth - right - BESIDE)) : 0 };
       setPlace((now) => (now.room === next.room && now.free === next.free ? now : next));
     };
     read();
     const observer = new ResizeObserver(read);
-    observer.observe(holder);
+    observer.observe(element);
     if (pane) observer.observe(pane);
     return () => observer.disconnect();
   }, []);
@@ -144,11 +146,16 @@ export function Diagram({ source, raw, failed }: { source: string; raw: ReactNod
   const layout = drawn && room !== null ? shownScale(drawn.width, room) : null;
   const wide = layout && !layout.fits && !asText ? Math.min(free, Math.ceil(drawn!.width * layout.scale) - room!) : 0;
   const { scale, fits } = drawn && room !== null ? shownScale(drawn.width, room + wide) : { scale: 1, fits: true };
+  /* Where it opens, and how far that goes past the drawing's end: room the scroller is given. */
+  const opening = useMemo(() => {
+    if (!drawn || fits || room === null) return { left: 0, past: 0 };
+    const view = (room + wide) / scale;
+    const left = openingLeft(drawn.boxes, drawn.width, view, FADE / scale, view / 5);
+    return { left: Math.round(left * scale), past: Math.max(0, Math.round((left + view - drawn.width) * scale)) };
+  }, [drawn, fits, room, wide, scale]);
   useLayoutEffect(() => {
-    const element = scroller.current;
-    if (!element || !drawn || fits || asText) return;
-    element.scrollTo({ left: openingLeft(drawn.boxes, drawn.width, element.clientWidth / scale, FADE / scale) * scale, behavior: "instant" });
-  }, [scroller, drawn, fits, asText, scale, wide]);
+    if (!fits && !asText) scroller.current?.scrollTo({ left: opening.left, behavior: "instant" });
+  }, [scroller, fits, asText, opening, url]);
 
   if (refused) return failed(failureOf(refused));
   if (outcome?.state === "raw") return failed(failureOf(outcome.reason));
@@ -188,8 +195,8 @@ export function Diagram({ source, raw, failed }: { source: string; raw: ReactNod
             data-diagram-scroll
             data-diagram-scale={scale}
             data-diagram-fits={fits ? "" : undefined}
-            className={`flex max-w-full items-center pt-1 ${fits ? "overflow-hidden" : "overflow-x-auto"}`}
-            style={{ minHeight: kept, ...(fits ? {} : edgeFade(edges, FADE)) }}
+            className={`flex items-start ${fits ? "overflow-hidden" : "overflow-x-auto"}`}
+            style={{ minHeight: kept, marginInline: -PAD, ...(fits ? {} : edgeFade(edges, FADE)) }}
             tabIndex={fits ? undefined : 0}
           >
             {/* eslint-disable-next-line @next/next/no-img-element -- an inert blob: SVG image; next/image cannot serve it */}
@@ -201,7 +208,7 @@ export function Diagram({ source, raw, failed }: { source: string; raw: ReactNod
               draggable={false}
               onClick={() => setExpanded(true)}
               className={`block max-w-none shrink-0 cursor-zoom-in select-none ${fits ? "mx-auto" : ""}`}
-              style={{ width, height }}
+              style={{ width, height, marginRight: opening.past || undefined }}
             />
           </div>
         )}
@@ -215,10 +222,12 @@ export function Diagram({ source, raw, failed }: { source: string; raw: ReactNod
     state = manual ? "manual" : "queued";
     content = (
       <>
-        <div className={HEAD}>
+        <div className={HEAD} data-says={manual ? "" : undefined}>
           <span className="tl-fig-note min-w-0 flex-1">{manual ? `${t("visual.notDrawn.mermaid")}: ${t("visual.cause.slow")}` : t("visual.diagram.waiting")}</span>
-          {manual ? <VisualButton data-diagram-draw onClick={() => setAsked((n) => n + 1)}>{t("visual.diagram.draw")}</VisualButton> : null}
-          <VisualButton data-diagram-text-toggle aria-expanded={asText} onClick={() => setAsText((on) => !on)}>{t(asText ? "visual.hideText" : "visual.diagram.showText")}</VisualButton>
+          <span className="tl-fig-acts">
+            {manual ? <VisualButton data-diagram-draw onClick={() => setAsked((n) => n + 1)}>{t("visual.diagram.draw")}</VisualButton> : null}
+            <VisualButton data-diagram-text-toggle aria-expanded={asText} onClick={() => setAsText((on) => !on)}>{t(asText ? "visual.hideText" : "visual.diagram.showText")}</VisualButton>
+          </span>
         </div>
         {asText ? <div className="whitespace-pre-wrap">{raw}</div> : manual ? null : <div style={{ height: queuedHeight }} />}
       </>
@@ -233,7 +242,7 @@ export function Diagram({ source, raw, failed }: { source: string; raw: ReactNod
       data-diagram-estimate={estimate}
       data-diagram-wide={wide > 0 ? "" : undefined}
       className="tl-fig tl-fig-card tl-fig-diagram"
-      style={wide > 0 ? { maxWidth: "none", marginRight: -wide } : undefined}
+      style={wide > 0 ? { "--tl-more": `${wide}px` } as CSSProperties : undefined}
     >
       {content}
     </figure>

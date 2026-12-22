@@ -65,7 +65,7 @@ export function ComponentSource({ lang, cause, children }: { lang: ComponentLang
   const [open, setOpen] = useState(false);
   return (
     <div data-feed-component-failed={lang} data-component-failure={cause} className="tl-fig tl-fig-card">
-      <div className="tl-fig-head">
+      <div className="tl-fig-head" data-says="">
         <span className="tl-fig-note min-w-0 flex-1" data-component-why="">{`${t(`visual.notDrawn.${lang}`)}: ${t(`visual.cause.${cause}`)}`}</span>
         <VisualButton data-component-text-toggle aria-expanded={open} onClick={() => setOpen(!open)}>{t(open ? "visual.hideText" : "visual.diagram.showText")}</VisualButton>
       </div>

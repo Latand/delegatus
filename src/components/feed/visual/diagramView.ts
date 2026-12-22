@@ -31,24 +31,35 @@ export function readBoxes(value: unknown, width: number, height: number): Diagra
   ));
 }
 
+/** A view begins at the drawing's top when a whole box stands within this many px of it. */
+const TOP = 40;
+
 /**
- * Where a view narrower than the drawing opens: at the place that shows the
- * most whole boxes, cuts the fewest, and has nothing cut at its left edge.
- * `soft` is what an edge that hides more covers with its fade.
+ * Where a view narrower than the drawing opens. Its first whole box stands at
+ * the drawing's top, so the reader's first screen is no blank strip; of such
+ * places, the one that shows the most whole boxes, cuts the fewest, and has
+ * nothing cut at its left edge. `soft` is what an edge that hides more covers
+ * with its fade; `spare` is how far the view may go past the drawing's right
+ * side to leave a cut box out at its left.
  */
-export function openingLeft(boxes: readonly DiagramBox[], width: number, view: number, soft = 0): number {
-  const last = Math.max(0, width - view);
-  let best = { left: 0, score: -Infinity };
-  for (const start of [0, last, ...boxes.map(([left]) => left - soft - 6)]) {
+export function openingLeft(boxes: readonly DiagramBox[], width: number, view: number, soft = 0, spare = 0): number {
+  const end = Math.max(0, width - view);
+  const last = end > 0 ? end + spare : 0;
+  const top = Math.min(...boxes.map(([, y]) => y));
+  let best = { left: 0, high: false, score: -Infinity };
+  for (const start of [0, end, ...boxes.flatMap(([x, , wide]) => [x - soft - 6, x + wide - soft + 1, x + wide + soft + 6 - view])]) {
     const left = Math.round(Math.max(0, Math.min(last, start)));
     const from = left > 0 ? left + soft : 0;
-    const to = left < last ? left + view - soft : width;
+    const to = left < end ? left + view - soft : width;
     let score = 0;
-    for (const [x, , wide] of boxes) {
+    let high = false;
+    for (const [x, y, wide] of boxes) {
       if (x + wide <= from || x >= to) continue;
-      score += x >= from && x + wide <= to ? 2 : x < from ? -4 : -1;
+      const whole = x >= from && x + wide <= to;
+      score += whole ? 2 : x < from ? -4 : -1;
+      high ||= whole && y - top <= TOP;
     }
-    if (score > best.score || (score === best.score && left < best.left)) best = { left, score };
+    if (high !== best.high ? high : score > best.score || (score === best.score && left < best.left)) best = { left, high, score };
   }
   return best.left;
 }

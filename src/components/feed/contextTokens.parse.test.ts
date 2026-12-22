@@ -315,6 +315,26 @@ describe("Codex", () => {
       expect(list.find((event) => event.id === "exec-shell")?.contextTokens).toBeUndefined();
     });
 
+    test("a script that opens a picture is measured on the picture, and so is the call after it", () => {
+      const script = (id: string, input: string) => codexItem({ type: "custom_tool_call", name: "exec", call_id: id, input });
+      const output = (id: string) => codexItem({ type: "custom_tool_call_output", call_id: id, output: "Script completed\nOutput:\n" });
+      const list = parse(codexFile, [
+        script("look", 'text(await tools.view_image({path:"/w/shot.png"}));'),
+        codexEvent({ type: "item_completed", turn_id: "t1", item: { type: "ImageView", id: "exec-look", path: "/w/shot.png", status: "completed" }, started_at_ms: 1789898400000, completed_at_ms: 1789898400240 }),
+        output("look"),
+        tokenCount(1_000, 50, 1_050),
+        script("next", 'text(await tools.exec_command({cmd:"echo a"}));'),
+        nested("exec-next", "ok"),
+        output("next"),
+        tokenCount(1_450, 50, 2_550),
+        finalMessage(),
+        tokenCount(4_500, 10, 7_060),
+      ]);
+      expect(list.map((event) => [event.id, event.contextTokens])).toEqual([
+        ["exec-look", { n: 400, basis: "measured" }], ["exec-next", { n: 3_000, basis: "measured" }],
+      ]);
+    });
+
     test("an exec that stays visible carries the number and its nested rows carry none", () => {
       const lines = [
         exec('text(await tools.exec_command({cmd:"echo a"}));'),

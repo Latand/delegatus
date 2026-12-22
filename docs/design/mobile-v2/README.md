@@ -297,7 +297,7 @@ The prototype's 29 key screens, by their `screens.js` id. Both frames and both s
 
 ### 4.4 Next message (`chat-model`)
 
-The chip inside the box opens one sheet: "Applies to your next message: Opus · high", then Model rows, Reasoning rows (`low · medium · high · xhigh · max`), and for Codex a Speed group (standard / fast — priority tier). When the account is at its limit, an Account group comes first: the blocked account with `limit · resets 16:40`, the other authenticated accounts as `ready` rows; choosing one launches the next message there. An account that is not signed in shows `sign in →` and opens the device sign-in, exactly as on the Accounts screen; it never becomes the launch target until it returns, and the limit stays until an authenticated account is chosen. Selection closes the sheet and the chip updates. One vocabulary, the operator's (Q5).
+The chip inside the box opens one sheet: "Applies to your next message: Opus · High", then Model rows, Reasoning rows in the desktop list's words and in the interface's language, and for Codex a Speed group (standard / fast — priority tier). When the account is at its limit, an Account group comes first: the blocked account with `limit · resets 16:40`, the other authenticated accounts as `ready` rows; choosing one launches the next message there. An account that is not signed in shows `sign in →` and opens the device sign-in, exactly as on the Accounts screen; it never becomes the launch target until it returns, and the limit stays until an authenticated account is chosen. Selection closes the sheet and the chip updates. One vocabulary, the operator's (Q5).
 
 ### 4.5 Orchestrator seat (`seat`, `seat-rotate`)
 
@@ -368,7 +368,7 @@ Each was recommended in the first pass and the round-1 critic agreed, with two a
 2. **Keep the board footer "Tell the orchestrator…".** Yes, as a launcher into the orchestrator conversation with the keyboard open. It never sends from the board (the reply lands in the conversation). With no seat it launches the create draft.
 3. **Hide the badge at zero; the banner collapses after ~6 s.** Yes to both, amended: no arrival banner on the board at all, and the collapse is prototyped (a timer in `app.js`) before lane 8 inherits it.
 4. **Kill and Close act on the tap.** Yes, no arm step anywhere. The safety net is the receipt with its inverse action (Kill → Respawn, Close → Reopen), which the prototype now carries and the capture's flow exercises.
-5. **One reasoning vocabulary, the tier ids.** Yes. `low · medium · high · xhigh · max` are the operator's own words. This is a deliberate departure from the 2026-08 audit's friendly names.
+5. **One reasoning vocabulary, the tier ids.** Yes. `low · medium · high · xhigh · max` are the operator's own words. This is a deliberate departure from the 2026-08 audit's friendly names. (Superseded on 2026-12-22: the phone's sheet uses the desktop list's words, in the interface's language.)
 
 ---
 

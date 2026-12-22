@@ -112,18 +112,6 @@ export function reasoningTierLabel(t: TFunction, tier: string): string {
   return key ? t(key) : tier;
 }
 
-/**
- * The tier as the surface says it. One vocabulary per surface (mobile v2 §7
- * Q5): the phone uses the operator's own words, which ARE the tier ids —
- * `low · medium · high · xhigh · max` — the same tokens the conversation bar's
- * meta line already renders from `file.effort`. A chip reading «Extra High»
- * beside a bar reading «xhigh» is the third vocabulary the 2026-08 audit's
- * finding 9 named. Desktop keeps the friendly labels it has always had.
- */
-export function tierWord(t: TFunction, tier: string, phone: boolean): string {
-  return phone ? tier : reasoningTierLabel(t, tier);
-}
-
 /** A speed row's choice: Standard, Fast (the priority tier) or Ultra (ultrafast). */
 export type SpeedTier = "default" | "priority" | typeof ULTRA_TIER;
 
@@ -885,7 +873,7 @@ export function RuntimePill({
   /* No model known: the chip says so with the group's own name, never a model nobody ran. */
   const faceModelShort = face.model ? modelShortLabel(engine, face.model) : unlistedName || t("composer.modelGroup");
   const faceModelLong = face.model ? modelLabel(engine, face.model) : unlistedName || t("composer.modelGroup");
-  const faceTier = tierWord(t, face.effort, isMobile);
+  const faceTier = reasoningTierLabel(t, face.effort);
   /* A tier is named once the conversation reports one or a choice set one; a
      plain fast flag stays «Fast». */
   const serviceTier = engine === "codex" && (face.serviceTier || faceSpeed === ULTRA_TIER) && faceSpeed !== "default" ? faceSpeed : null;
@@ -1695,8 +1683,8 @@ export function RuntimeSheet({
                 {heading?.summary ?? (immediate
                   ? t("mobile2.composer.stageNow")
                   : (face.model || modelName)
-                    ? t("mobile2.composer.nextMessage", { model: face.model ? modelShortLabel(engine, face.model) : modelName!, effort: `${tierWord(t, face.effort, true)}${tierName ? ` · ${tierName}` : ""}` })
-                    : t("mobile2.composer.nextMessageNoModel", { effort: `${tierWord(t, face.effort, true)}${tierName ? ` · ${tierName}` : ""}` }))}
+                    ? t("mobile2.composer.nextMessage", { model: face.model ? modelShortLabel(engine, face.model) : modelName!, effort: `${reasoningTierLabel(t, face.effort)}${tierName ? ` · ${tierName}` : ""}` })
+                    : t("mobile2.composer.nextMessageNoModel", { effort: `${reasoningTierLabel(t, face.effort)}${tierName ? ` · ${tierName}` : ""}` }))}
               </p>
             </div>
             {/* A phone has no Escape and the backdrop is a guess, so the way out
@@ -1746,7 +1734,7 @@ export function RuntimeSheet({
           {efforts.map((tier) => (
             <SheetRow
               key={tier}
-              label={tierWord(t, tier, true)}
+              label={reasoningTierLabel(t, tier)}
               checked={face.effort === tier}
               disabled={effortLocked}
               reason={effortLocked ? lockReason : undefined}

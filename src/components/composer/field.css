@@ -13,6 +13,8 @@
 /* What stands in the form beside the field: lines of words, the queue. */
 .fld-form[data-phone] > :not(.fld, .sr-only) { margin-left: 14px; margin-right: 14px; }
 .fld-form[data-phone] > :not(.fld, .fld-lines, [data-testid="composer-accessories"]:not(:has(> :not([hidden], :empty)))) { margin-top: 6px; margin-bottom: 6px; }
+/* Codex's box of accessories is there before anything is in it: empty, it takes no gap over the field. */
+.fld-form > [data-testid="composer-accessories"]:not(:has(> :not([hidden], :empty))) { position: absolute; }
 
 .fld { --hit: 28px; flex: none; min-width: 0; color: var(--color-primary); }
 .fld[data-phone] { --hit: 44px; }
@@ -191,7 +193,8 @@
 
 /* ── The full-screen viewer ───────────────────────────────────────────── */
 
-.viewer { position: fixed; inset: 0; display: flex; flex-direction: column; box-sizing: border-box; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); background: var(--surface-board); color: var(--color-primary); outline: none; user-select: none; }
+/* Dark in both themes. An alias made in the page's theme keeps that theme's value here, so the ones the viewer uses are made again. */
+.viewer { --color-strong: var(--border-strong); --color-raised: var(--surface-raised); position: fixed; inset: 0; display: flex; flex-direction: column; box-sizing: border-box; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); background: var(--surface-board); color: var(--color-primary); outline: none; user-select: none; }
 .viewer-bar { flex: none; position: relative; display: flex; align-items: center; justify-content: space-between; height: 52px; padding: 0 4px; }
 .viewer-lead { display: inline-flex; align-items: center; min-width: 0; }
 .viewer-at { position: absolute; left: 50%; transform: translateX(-50%); font-size: var(--text-title); line-height: 44px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }

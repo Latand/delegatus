@@ -110,3 +110,45 @@ export function timelineSteps(lang: Lang, scene: "work" | "done", pictures: read
     ? [...first, ...calls, { id: "t3", run: "bun test src/refunds src/receipts --coverage", out: null }]
     : [...first, ...calls, { id: "t3", run: "bun test src/refunds src/receipts --coverage", out: "48 pass", ms: 14_000 }, { say: text.done }];
 }
+
+/** What each call of `kindSteps` added to the context: one in every band, and the last one red. */
+export const KIND_TOKENS = { k1: 420, k2: 1_360, k3: 180, k4: 3_100, k5: 12_400, k6: 640, k7: 210, k8: 1_590, k9: 30, k10: 27_800 } as const;
+
+const KINDS = {
+  en: {
+    ask: "Now the receipt's own page. Look at how others round a tax with two rates, and check it against the catalogue.",
+    task: "Check the receipt's page", name: "page_reader", tell: "Look at the printed copy too", query: "rounding tax with two rates",
+    plan: ["Round once per receipt", "Compare with the catalogue", "Check the printed copy"],
+    look: "The page repeats the old rounding. I'll change it and compare.", done: "The page rounds once now, and the catalogue agrees with it.",
+  },
+  uk: {
+    ask: "Тепер сторінка самого чека. Подивися, як інші округлюють податок із двома ставками, і звір із каталогом.",
+    task: "Перевірити сторінку чека", name: "page_reader", tell: "Подивися й на друковану копію", query: "округлення податку з двома ставками",
+    plan: ["Округлювати один раз на чек", "Звірити з каталогом", "Перевірити друковану копію"],
+    look: "Сторінка повторює старе округлення. Зміню його і звірю.", done: "Сторінка тепер округлює один раз, і каталог із нею збігається.",
+  },
+} as const;
+
+/** One call of every kind either engine makes, and a record neither is known to write. */
+export function kindSteps(lang: Lang, picture: string): Step[] {
+  const text = KINDS[lang];
+  const file = "/workspace/demo/src/receipts/page.ts";
+  return [
+    { ask: text.ask },
+    { id: "a1", does: { kind: "agent", task: text.task, name: text.name }, out: "started" },
+    { id: "a2", does: { kind: "tell", words: text.tell, name: text.name }, out: "sent" },
+    { record: "weather" },
+    { say: text.look },
+    { id: "k1", read: file, out: "export const page = (receipt) => receipt.lines.map(round);" },
+    { id: "k2", does: { kind: "search", what: "round", where: "src/receipts" }, out: "src/receipts/page.ts:1" },
+    { id: "k3", does: { kind: "edit", file, was: "receipt.lines.map(round)", now: "round(receipt.total)" }, out: "ok" },
+    { id: "k4", does: { kind: "web", query: text.query }, out: "Rounding a tax", ms: 2_300 },
+    { id: "k5", does: { kind: "mcp", server: "catalog", tool: "find_receipts", args: { rates: 2 } }, out: "24 receipts", ms: 1_200 },
+    { id: "k6", does: { kind: "plan", steps: text.plan }, out: "ok" },
+    { id: "k7", does: { kind: "picture", file: "/workspace/demo/shots/receipt.png", data: picture }, out: "" },
+    { id: "k8", run: "bun run compare --rates 2", out: "24 the same", ms: 3_400 },
+    { id: "k9", does: { kind: "refused", command: "rm -r saved-receipts" }, out: "" },
+    { id: "k10", run: "bun test src/receipts --coverage", out: "49 pass", ms: 14_000 },
+    { say: text.done },
+  ];
+}

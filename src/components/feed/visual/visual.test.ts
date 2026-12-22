@@ -406,15 +406,23 @@ describe("diagram limits and the SVG allow-list", () => {
     expect(outgrown({ ...drawn, refitted: true }, 900)).toBe(true);
   });
 
-  test("a drawing wider than its view opens on whole boxes", () => {
-    /* A narrow group at the left, empty ground, then the row most boxes are in. */
-    const boxes = [[10, 0, 90, 20], [300, 40, 90, 20], [400, 40, 90, 20], [500, 40, 90, 20]] as [number, number, number, number][];
+  test("a drawing wider than its view opens at its top, on whole boxes", () => {
+    type Boxes = [number, number, number, number][];
+    /* The first box is at the right; most boxes are in a row far below at the left. */
+    const boxes: Boxes = [[500, 0, 90, 20], [10, 200, 90, 20], [110, 200, 90, 20], [210, 200, 90, 20]];
+    const whole = (from: Boxes, left: number, view: number, soft: number) => from.filter(([x, , wide]) => x >= left + (left ? soft : 0) && x + wide <= left + view);
     const left = openingLeft(boxes, 620, 320, 20);
-    expect(left).toBeGreaterThan(200);
-    for (const [x, , wide] of boxes.slice(1)) { expect(x).toBeGreaterThanOrEqual(left + 20); expect(x + wide).toBeLessThanOrEqual(left + 320); }
+    expect(whole(boxes, left, 320, 20)).toEqual([boxes[0]!]);
+    expect(left).toBeGreaterThanOrEqual(260);
+    /* A box cut at the left goes out of the view when the view may pass the drawing's end by that much. */
+    const beside: Boxes = [[500, 0, 90, 20], [250, 200, 90, 20]];
+    expect(openingLeft(beside, 620, 320, 20)).toBeLessThanOrEqual(300);
+    const past = openingLeft(beside, 620, 320, 20, 40);
+    expect(past).toBeGreaterThanOrEqual(320);
+    expect(past).toBeLessThanOrEqual(340);
     /* With nothing to choose between, it opens at its start; so does one that fits. */
-    expect(openingLeft([], 620, 320)).toBe(0);
-    expect(openingLeft(boxes, 620, 700)).toBe(0);
+    expect(openingLeft([], 620, 320, 20, 40)).toBe(0);
+    expect(openingLeft(boxes, 620, 700, 20, 40)).toBe(0);
   });
 
   test("the boxes of a reply are held to numbers inside the drawing", () => {
@@ -530,9 +538,10 @@ describe("text parts in the live turn", () => {
   });
 });
 
-test("a metric's change reads as a comparison, whichever form its name was given in", () => {
+test("what a metric is measured against holds in whichever form its name was given", () => {
   const says = (locale: "en" | "uk", against: string) => comparison(against, (key, values) => translate(locale, key, values));
   expect(["Last deploy", "yesterday", "vs last week", "SLA"].map((against) => says("en", against))).toEqual(["vs last deploy", "vs yesterday", "vs last week", "vs SLA"]);
-  expect(["минуле розгортання", "попереднього розгортання", "минулої неділі", "Вчора", "проти плану"].map((against) => says("uk", against)))
-    .toEqual(["порівняно: минуле розгортання", "проти попереднього розгортання", "проти минулої неділі", "проти вчора", "проти плану"]);
+  /* In Ukrainian the words stand as written, in whichever case they came. */
+  const uk = ["минуле розгортання", "початку розгортання", "вчора", "проти плану"];
+  expect(uk.map((against) => says("uk", against))).toEqual(uk);
 });

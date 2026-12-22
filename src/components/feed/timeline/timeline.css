@@ -117,6 +117,10 @@
 .tl-fig-note { font-size: var(--text-ui); line-height: 18px; color: var(--color-secondary); overflow-wrap: anywhere; }
 .tl[data-phone] :is(.tl-fig-title, .tl-fig-words) { font-size: 14px; }
 .tl-fig-head { display: flex; align-items: center; gap: 6px; min-height: var(--tl-hit); }
+/* A sentence with controls after it: they go under it, together, where fewer px than two lines of it need are left beside them. */
+.tl-fig-head[data-says] { flex-wrap: wrap; }
+.tl-fig-head[data-says] > .tl-fig-note { flex: 1 1 170px; }
+.tl-fig-acts { flex: none; display: inline-flex; flex-wrap: wrap; gap: 6px; max-width: 100%; }
 .tl .tl-fig-key { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; min-height: var(--tl-hit); padding: 0 8px; border-radius: 6px; font-size: var(--text-ui); line-height: 16px; text-align: left; color: var(--color-secondary); }
 .tl .tl-fig-key[aria-pressed="false"] { color: var(--color-muted); text-decoration: line-through; }
 .tl-fig-key[aria-pressed="false"] > :first-child { opacity: 0.35; }
@@ -130,6 +134,14 @@
 .tl-prose [data-md-table-sortable][data-md-table-moved] :is(th, td):first-child { box-shadow: 6px 0 6px -6px var(--color-strong); }
 .tl-prose [data-md-table-sortable] :is(th, td) { overflow-wrap: normal; }
 .tl-prose [data-md-table-sortable] th { padding: 0 16px 0 0; }
+/* A little too wide for the feed: its cells wrap between words and its headings stand closer, so every column is seen (`useTableEdges`). */
+.tl .tl-prose [data-md-table-wrapped] :is(th, td) { padding-right: 8px; }
+.tl .tl-prose [data-md-table-wrapped] :is(th, td):last-child { padding-right: 0; }
+.tl-prose [data-md-table-wrapped] td { white-space: normal; }
+.tl-prose [data-md-table-wrapped] td > div { width: auto; }
+.tl-prose [data-md-table-wrapped] code { white-space: nowrap; }
+.tl .tl-prose [data-md-table-wrapped] .tl-sort { gap: 1px; }
+.tl-prose [data-md-table-wrapped] .tl-sort::after { width: 10px; }
 /* It rests where a column begins beside the first one; the last column has the room its own place needs (`useTableEdges`). */
 .tl-prose [data-md-table-sortable] { scroll-snap-type: x mandatory; }
 /* The heading's button marks the place: a snap area wider than the room beside the first column may rest anywhere inside it. */
@@ -160,9 +172,9 @@
 .tl[data-phone] .tl-head-actions { margin-left: auto; margin-right: -13px; }
 .tl-head-actions { flex: none; display: inline-flex; align-items: center; }
 .tl-prose { padding-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 760px; }
-/* A table, a chart, a picture and code take the whole column. */
-.tl-prose:has(table, pre, figure, img) { max-width: none; }
-.tl-prose:has(table, pre, figure, img) > :is(p, span) { max-width: 760px; }
+/* Words keep one measure in every answer; a table, a chart, a picture and code take the whole column, whether the figure is awaited, failed or drawn. */
+.tl-prose { --tl-wide: max(0px, 100cqw - var(--rail-edge) - var(--rail) - var(--rail-gap) - var(--rail-end) - 760px); }
+.tl-prose > :is(.tl-fig, img, :has(> table), div:has(> pre), div:has(> img)) { max-width: none; margin-right: calc(-1 * (var(--tl-wide) + var(--tl-more, 0px))); }
 .tl-prose > :has(> table), .tl-prose > div:has(> pre) { margin-top: 8px; margin-bottom: 8px; }
 .tl-prose pre { border: 0; background: var(--color-card); }
 /* A table is ruled between its rows and has no box. */

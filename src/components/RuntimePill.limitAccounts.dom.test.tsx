@@ -229,7 +229,7 @@ test("with no limit the account group is still there, naming the account the con
   expect(listed[1]!.textContent).toContain("next message");
   expect(listed[1]!.disabled).toBe(true);
   /* And the chip is the ordinary model · reasoning face, unchanged. */
-  expect(host.querySelector("[data-runtime-pill]")!.getAttribute("title")).toContain("· high");
+  expect(host.querySelector("[data-runtime-pill]")!.getAttribute("title")).toContain("· High");
   await act(async () => root.unmount());
 });
 

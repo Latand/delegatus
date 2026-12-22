@@ -26,8 +26,12 @@ function call<T>(db: Db, name: string): T {
   return (getter as () => T).call(db);
 }
 
-/** `close`: the same drawing with less air in it, for a room the usual one is too wide for. */
-function configure(request: DiagramRequest, close = false): void {
+/** `close`: the same drawing with less air in it, for a room the usual one is too wide for. `tight` has the least a drawing stays readable with. */
+type Air = "usual" | "close" | "tight";
+
+function configure(request: DiagramRequest, air: Air = "usual"): void {
+  const close = air !== "usual";
+  const tight = air === "tight";
   const { theme } = request;
   mermaid.initialize({
     startOnLoad: false,
@@ -37,19 +41,19 @@ function configure(request: DiagramRequest, close = false): void {
     layout: "dagre",
     look: "classic",
     /* An edge label covers the line it sits on. */
-    themeCSS: ".edgeLabel rect{opacity:1;}",
+    themeCSS: `.edgeLabel rect,.edgeLabel .label rect{opacity:1;fill:${theme.card};}`,
     maxTextSize: DIAGRAM_LIMITS.sourceBytes,
     maxEdges: DIAGRAM_LIMITS.flowchart.edges,
     /* A node is as wide as its label. Mermaid's default minimum of 120 px
        draws every short label in an oversized box, and a state's label, which
        is centred from that minimum, sits at the left
        of its box. */
-    flowchart: { htmlLabels: false, useMaxWidth: false, curve: "basis", minNodeWidth: 0, ...(close ? { padding: 8, nodeSpacing: 18, rankSpacing: 28, wrappingWidth: 104, diagramPadding: 2 } : { padding: 12, nodeSpacing: 36, rankSpacing: 40 }) },
-    /* Long messages and notes wrap inside the room their participants give
-       them: a note over two participants is otherwise drawn narrower than its
-       own text. */
-    sequence: { useMaxWidth: false, mirrorActors: false, messageMargin: 30, wrap: true, ...(close ? { actorMargin: 6, width: 84, diagramMarginX: 2, wrapPadding: 3 } : { actorMargin: 24, width: 124 }) },
-    state: { useMaxWidth: false, minNodeWidth: 0, ...(close ? { nodeSpacing: 18, rankSpacing: 28, padding: 4 } : {}) },
+    flowchart: { htmlLabels: false, useMaxWidth: false, curve: "basis", minNodeWidth: 0, subGraphTitleMargin: { top: 5, bottom: 9 }, diagramPadding: MARGIN, ...(close ? { padding: tight ? 6 : 8, nodeSpacing: tight ? 12 : 18, rankSpacing: tight ? 24 : 28, wrappingWidth: Math.max(WRAP[air], longestWord(request)) } : { padding: 12, nodeSpacing: 36, rankSpacing: 40 }) },
+    /* `wrapped` has broken the names, the messages and the notes into lines, so
+       two participants stand as far apart as the words between them need, and
+       no word crosses a lifeline. */
+    sequence: { useMaxWidth: false, mirrorActors: false, messageMargin: 30, wrap: false, diagramMarginX: MARGIN, wrapPadding: tight ? 3 : 4, ...(tight ? { actorMargin: 3, width: 46 } : close ? { actorMargin: 8, width: 84 } : { actorMargin: 24, width: 124 }) },
+    state: { useMaxWidth: false, minNodeWidth: 0, ...(close ? { nodeSpacing: tight ? 10 : 18, rankSpacing: tight ? 24 : 28, padding: 4 } : {}) },
     fontFamily: theme.font,
     fontSize: 13,
     theme: "base",
@@ -102,18 +106,117 @@ function configure(request: DiagramRequest, close = false): void {
   });
 }
 
+/** What stays clear round a drawing, so nothing lies on its edge at full size either. */
+const MARGIN = 8;
+
+/** The width a line of a label is broken at. */
+const WRAP: Record<Air, number> = { usual: 128, close: 104, tight: 80 };
+
+let ruler: CanvasRenderingContext2D | null = null;
+function wide(text: string, theme: DiagramRequest["theme"]): number {
+  ruler ??= document.createElement("canvas").getContext("2d");
+  if (!ruler) return text.length * 7;
+  ruler.font = `13px ${theme.font}`;
+  return ruler.measureText(text).width;
+}
+
+/** The longest word of a source: a label narrower than it is drawn with the word broken in two. */
+function longestWord({ source, theme }: DiagramRequest): number {
+  return Math.min(180, Math.ceil(Math.max(0, ...source.split(/[\s[\](){}|"]+/).map((word) => wide(word, theme)))) + 2);
+}
+
+/** A label broken between words, no line over `room` unless one word is. Lines its author broke stay broken. */
+function lines(text: string, room: number, theme: DiagramRequest["theme"]): string {
+  return text.trim().split(/\s*<br\s*\/?>\s*/i).flatMap((line) => {
+    const out: string[] = [];
+    for (const word of line.split(/\s+/)) {
+      const longer = out.length ? `${out[out.length - 1]} ${word}` : word;
+      if (out.length && wide(longer, theme) <= room) out[out.length - 1] = longer; else out.push(word);
+    }
+    return out;
+  }).join("<br/>");
+}
+
+/** The words Mermaid breaks badly or not at all, broken here: everything said in a sequence, and the labels on the lines of the others once they are drawn closer. */
+function wrapped(source: string, type: string, air: Air, theme: DiagramRequest["theme"]): string {
+  const room = WRAP[air];
+  if (type === "sequence") {
+    return source
+      .replace(/^(\s*(?:participant|actor)\s+\S+\s+as\s+)(.+)$/gm, (_, head, name) => head + lines(name, air === "tight" ? 56 : Math.min(room, 112), theme))
+      .replace(/^(\s*(?:note\s[^:\n]+|[^\s:][^:\n]*?-{1,2}(?:>>|>|x|\))[^:\n]*)):(.+)$/gim, (_, head, said) => `${head}: ${lines(said, /^\s*note/i.test(head) ? room - 12 : room, theme)}`);
+  }
+  if (air === "usual") return source;
+  if (type === "stateDiagram") return source.replace(/^(\s*\S+\s*-->\s*[^\s:]+\s*):(.+)$/gm, (_, head, label) => `${head}: ${lines(label, air === "tight" ? 60 : room, theme)}`);
+  return source.replace(/\|("?)([^|"\n]+)\1\|/g, (_, quote, label) => `|${quote}${lines(label, room, theme)}${quote}|`);
+}
+
 let renders = 0;
 
 /** What a reader must see whole: nodes, participants, and the words on the lines. */
-const READ = ".node, rect.actor, .edgeLabel, .messageText, .note";
+const READ = ".node, rect.actor, .edgeLabel, .messageText, .note, .cluster-label";
 
-/** Lays an SVG out unseen and reads its width and where its boxes are. */
-function measured(svg: string): { width: number; boxes: DiagramBox[] } {
+/** What a group's title keeps clear of lines and of their labels. */
+const TITLE_CLEAR = 4;
+
+/**
+ * Mermaid sets a group's title in the middle of its strip whatever runs
+ * through there. Here it stands over the group's first boxes, so a view that
+ * shows them names their group too, or at the nearest place no line crosses;
+ * where every place is crossed, it lies over the lines on the group's ground.
+ */
+function clearTitles(root: SVGSVGElement, ground: string): boolean {
+  const titles = [...root.querySelectorAll<SVGGElement>(".cluster-label")].filter((title) => title.textContent?.trim());
+  if (!titles.length) return false;
+  const spots: DOMRect[] = [...root.querySelectorAll(".edgeLabel")].map((label) => label.getBoundingClientRect()).filter((box) => box.width > 1);
+  for (const path of root.querySelectorAll<SVGPathElement>(".edgePaths path")) {
+    const to = path.getScreenCTM();
+    if (!to) continue;
+    const length = path.getTotalLength();
+    for (let at = 0; at <= length; at += 3) {
+      const point = path.getPointAtLength(at).matrixTransform(to);
+      spots.push(new DOMRect(point.x, point.y, 0, 0));
+    }
+  }
+  const nodes = [...root.querySelectorAll(".node")].map((node) => node.getBoundingClientRect()).sort((a, b) => a.top - b.top);
+  let moved = false;
+  for (const title of titles) {
+    const words = title.getBoundingClientRect();
+    const group = title.closest(".cluster")?.querySelector("rect")?.getBoundingClientRect();
+    if (!group || !words.width) continue;
+    const near = spots.filter((spot) => spot.bottom > words.top - 2 && spot.top < words.bottom + 2);
+    const crossed = (left: number) => near.some((spot) => spot.right > left - TITLE_CLEAR && spot.left < left + words.width + TITLE_CLEAR);
+    const inside = nodes.filter((node) => node.left >= group.left && node.right <= group.right && node.top >= group.top && node.bottom <= group.bottom);
+    const first = inside.filter((node) => node.top - inside[0]!.top < 12);
+    const [from, to] = [group.left + 8, group.right - 8 - words.width];
+    if (!first.length || to < from) continue;
+    const middle = (Math.min(...first.map((node) => node.left)) + Math.max(...first.map((node) => node.right))) / 2;
+    const wanted = Math.max(from, Math.min(to, middle - words.width / 2));
+    const places = [wanted];
+    for (let left = from; left <= to; left += 4) places.push(left);
+    places.sort((a, b) => Math.abs(a - wanted) - Math.abs(b - wanted));
+    const free = places.find((left) => !crossed(left));
+    if (free !== undefined) title.setAttribute("transform", `translate(${free - words.left}, 0) ${title.getAttribute("transform") ?? ""}`);
+    else {
+      const box = title.getBBox();
+      const under = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+      for (const [key, value] of Object.entries({ x: box.x - 3, y: box.y, width: box.width + 6, height: box.height })) under.setAttribute(key, String(value));
+      under.setAttribute("style", `fill:${ground};stroke:none`);
+      title.prepend(under);
+      title.closest(".root")?.append(title);
+    }
+    moved = true;
+  }
+  return moved;
+}
+
+/** Lays an SVG out unseen, clears its groups' titles, and reads its width and where its boxes are. */
+function measured(drawn: string, ground: string): { svg: string; width: number; boxes: DiagramBox[] } {
   const place = document.createElement("div");
-  place.innerHTML = svg;
+  place.innerHTML = drawn;
   document.body.append(place);
   try {
     const root = place.querySelector("svg")!;
+    const svg = clearTitles(root, ground) ? new XMLSerializer().serializeToString(root) : drawn;
     const outer = root.getBoundingClientRect();
     const boxes: DiagramBox[] = [];
     for (const element of root.querySelectorAll(READ)) {
@@ -122,18 +225,10 @@ function measured(svg: string): { width: number; boxes: DiagramBox[] } {
       boxes.push([box.left - outer.left, box.top - outer.top, box.width, box.height].map(Math.round) as DiagramBox);
       if (boxes.length === DIAGRAM_BOXES) break;
     }
-    return { width: outer.width, boxes };
+    return { svg, width: outer.width, boxes };
   } finally {
     place.remove();
   }
-}
-
-/** The margin Mermaid leaves round a state diagram has no setting: the closer layout keeps 2 px of its 8 at the sides. */
-function trimmed(svg: string): string {
-  const root = svg.slice(0, svg.indexOf(">") + 1);
-  const [, x, y, width, height] = root.match(/viewBox="([-\d.]+) ([-\d.]+) ([\d.]+) ([\d.]+)"/) ?? [];
-  if (!width || Number(width) < 60) return svg;
-  return root.replace(/viewBox="[^"]*"/, `viewBox="${Number(x) + 6} ${y} ${Number(width) - 12} ${height}"`).replace(/ width="[\d.]+"/, ` width="${Number(width) - 12}"`) + svg.slice(root.length);
 }
 
 const SIDEWAYS = /^(\s*(?:flowchart|graph)\s+)(?:LR|RL)\b/m;
@@ -190,23 +285,21 @@ async function draw(request: DiagramRequest): Promise<DiagramReply> {
 
   /* 4. Only now, layout. */
   try {
-    const result = await mermaid.render(`llv-diagram-${renders++}`, source);
+    const ground = request.theme.canvas;
+    const result = await mermaid.render(`llv-diagram-${renders++}`, wrapped(source, type, "usual", request.theme));
     /* A source over `maxTextSize` comes back as a drawn notice typed as a
        flowchart; that notice must not be shown as the diagram. */
     if (result.diagramType !== type) return { ...base, ok: false, error: "type_mismatch", type: result.diagramType };
-    let svg = result.svg;
-    let { width, boxes } = measured(svg);
+    let { svg, width, boxes } = measured(result.svg, ground);
     let refitted = false;
-    const tries = width > request.room ? [source, ...(SIDEWAYS.test(source) ? [source.replace(SIDEWAYS, "$1TB")] : [])] : [];
-    for (const text of tries) {
+    const down = SIDEWAYS.test(source) ? source.replace(SIDEWAYS, "$1TB") : null;
+    const tries: [string, Air][] = down ? [[source, "close"], [down, "close"], [down, "tight"]] : [[source, "close"], [source, "tight"]];
+    for (const [text, air] of tries) {
       if (width <= request.room || performance.now() - started > REFIT_BEFORE_MS) break;
-      configure(request, true);
-      const next = await mermaid.render(`llv-diagram-${renders++}`, text);
-      const closer = next.diagramType === "stateDiagram" ? trimmed(next.svg) : next.svg;
-      const size = measured(closer);
-      if (size.width >= width) continue;
-      ({ width, boxes } = size);
-      svg = closer;
+      configure(request, air);
+      const next = measured((await mermaid.render(`llv-diagram-${renders++}`, wrapped(text, type, air, request.theme))).svg, ground);
+      if (next.width >= width) continue;
+      ({ svg, width, boxes } = next);
       refitted = true;
     }
     const done = performance.now();

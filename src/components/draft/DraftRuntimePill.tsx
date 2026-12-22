@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { ultraRowOf, useCodexTierOffer } from "@/components/codexTierOffer";
-import { RuntimePillFace, RuntimePopover, RuntimeSheet, tierWord, type AccountChoice, type RuntimePanel, type SpeedTier } from "@/components/RuntimePill";
+import { RuntimePillFace, RuntimePopover, RuntimeSheet, reasoningTierLabel, type AccountChoice, type RuntimePanel, type SpeedTier } from "@/components/RuntimePill";
 import { useAccountName } from "@/hooks/useEngineAccounts";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { effortScale } from "@/lib/agent/efforts";
@@ -68,7 +68,7 @@ export function DraftRuntimePill({ launch, disabled = false, projectAccounts }: 
   /* No tier chosen is the engine's own default, and the launch sends none: the face says so in a word
      instead of naming a tier the agent may not run at. */
   const effort = efforts.includes(launch.effort) ? launch.effort : "";
-  const tier = effort ? tierWord(t, effort, isMobile) : t("draft.tierDefault");
+  const tier = effort ? reasoningTierLabel(t, effort) : t("draft.tierDefault");
   const short = ENGINE_MODELS[engine].find((model) => model.id === launch.model)?.shortLabel ?? launch.model;
   /* Ultrafast by the tier's own name, as a conversation's face says it. */
   const text = [launchEngineLabel(engine), short, tier, ultrafast ? "Ultrafast" : fast ? t("composer.speedFastTier") : ""].filter(Boolean).join(" · ");

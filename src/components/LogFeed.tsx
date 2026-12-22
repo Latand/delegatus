@@ -2,7 +2,7 @@
 import { AgentMemoryCapNote } from "./AgentMemoryCapNote";
 import { splitInboxBatchFeed } from "./feed/parse";
 
-import { useCallback, Component, Fragment, type ReactNode, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, Component, Fragment, type CSSProperties, type ReactNode, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { ArrowDown, ChevronUp } from "@/components/icons";
@@ -74,7 +74,6 @@ import { TimelineContext } from "./feed/timeline/surface";
 import { DiagramFrameScope } from "./feed/visual/diagramScope";
 import { openedIn } from "./feed/timeline/Timeline";
 import { stickHeadsNearTop } from "./feed/timeline/stuckHeads";
-import { useWayBackPlace } from "./feed/wayBackPlace";
 import { TimelineRow } from "./feed/timeline/TimelineRow";
 import { FileGrantContext, useConversationFileGrant } from "./feed/fileGrant";
 import { heldMandateFor, heldMandateMatches, holdMandate } from "./conversation/heldMandate";
@@ -344,10 +343,15 @@ interface Props {
   stepsMount?: HTMLElement | null;
 }
 
-/* The band at the feed's foot that fades out while the way back floats over
-   it: the 44 px target the pill sits in, so no line under the pill is read. */
-export const JUMP_FADE_PX = 44;
-const JUMP_FADE = `linear-gradient(to bottom, #000 calc(100% - ${JUMP_FADE_PX}px), transparent)`;
+/* The band at the feed's foot kept clear while the way back floats there: the
+   pill's own 38 px show nothing of the feed, and the lines above fade into
+   them. The pill stays in one place and no word is seen half under it. */
+const JUMP_CLEAR_PX = 38;
+export const JUMP_FADE_PX = 56;
+const JUMP_FADE = `linear-gradient(to bottom, #000 calc(100% - ${JUMP_FADE_PX}px), transparent calc(100% - ${JUMP_CLEAR_PX}px))`;
+/* What takes the focus is brought above the band. */
+const FEED_AWAY: CSSProperties = { overflowAnchor: "none", scrollPaddingBottom: JUMP_FADE_PX, maskImage: JUMP_FADE, WebkitMaskImage: JUMP_FADE };
+const FEED_AT_TAIL: CSSProperties = { overflowAnchor: "none" };
 
 export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null }: Props) {
   const phone = useIsMobile();
@@ -1915,12 +1919,10 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     return () => el.removeEventListener("scroll", mark);
   }, [phone, rows]);
   const awayFromTail = Boolean(file && feed.items.length && !magnet);
-  const wayBackStrip = useRef<HTMLDivElement>(null);
-  useWayBackPlace(awayFromTail, wayBackStrip, scroller, content);
   /* The way back to the tail floats at the feed's bottom right (operator,
      2026-10-11): it takes no row from the transcript. While it shows, the
-     feed's last band fades out under it, so the pill lies on the faded edge
-     and covers no line the reader is reading. */
+     feed's last band is clear under it, so the pill keeps one place and
+     covers no line, link or control. */
   const wayBack = (
     <button
       className="group pointer-events-auto inline-flex h-11 min-w-11 items-center justify-center px-1 focus-visible:outline-none"
@@ -1945,12 +1947,12 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     <MandateConversationContext.Provider value={memoryKey}>
     <SpeechScope.Provider value={file?.path ?? null}>
     <TimelineContext.Provider value={surface}>
-    <DiagramFrameScope scope={file.path}>
+    <DiagramFrameScope scope={file?.path ?? ""}>
     <div className="flex min-h-0 flex-1 flex-col">
     <AgentMemoryCapNote cap={file?.memoryCap ?? launch?.memoryCap} />
     <div className="relative flex min-h-0 flex-1 flex-col bg-canvas">
       {awayFromTail ? (
-        <div ref={wayBackStrip} data-feed-jump-strip className="pointer-events-none absolute bottom-0 right-2 z-20 flex">
+        <div data-feed-jump-strip className="pointer-events-none absolute bottom-0 right-2 z-20 flex">
           {wayBack}
         </div>
       ) : null}
@@ -1963,12 +1965,18 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
         // Prepend and resize share the reader's message anchor. Letting the
         // browser independently choose another row causes double restoration.
         // Away from the tail the last band fades out under the way back.
-        style={awayFromTail ? { overflowAnchor: "none", maskImage: JUMP_FADE, WebkitMaskImage: JUMP_FADE } : { overflowAnchor: "none" }}
+        style={awayFromTail ? FEED_AWAY : FEED_AT_TAIL}
         data-feed-faded={awayFromTail ? "" : undefined}
         data-tail-lines-start={tail.linesStart}
         data-tail-line-count={tail.lines.length}
         className={compact ? "min-h-0 flex-1 overflow-y-auto pb-3" : "min-h-0 flex-1 overflow-y-auto pb-4"}
         onClickCapture={(event) => {
+          /* A press in the clear band beside the way back is a press on nothing the reader sees. A key press reports no place. */
+          if (awayFromTail && event.detail > 0 && event.clientY > event.currentTarget.getBoundingClientRect().bottom - JUMP_CLEAR_PX) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
           /* What a press opens grows under the row that was pressed. */
           const opener = (event.target as Element).closest?.("[aria-expanded], summary");
           /* What stands under a long text closes it: that control stays where it

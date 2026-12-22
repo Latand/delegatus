@@ -268,6 +268,14 @@ async function reading(page: Page, phone: boolean) {
       for (let node = walker.nextNode(); node; node = walker.nextNode()) if (!node.parentElement!.closest(".tl-fig, table") && (node.textContent ?? "").trim()) lines.push(...textRects(node));
       return lines;
     });
+    /* A sentence with buttons beside it takes two lines at most; a longer one has the row to itself. */
+    const squeezedHeads = () => [...document.querySelectorAll<HTMLElement>(".tl-fig-head[data-says]")].flatMap((head) => {
+      const note = head.querySelector(".tl-fig-note");
+      const lines = note ? textRects(note) : [];
+      const rows = new Set(lines.map((line) => Math.round(line.top))).size;
+      const beside = [...head.querySelectorAll("button")].some((button) => { const box = button.getBoundingClientRect(); return lines.some((line) => line.bottom > box.top + 1 && line.top < box.bottom - 1); });
+      return rows > 2 && beside ? [`${rows} lines: ${note!.textContent}`] : [];
+    });
     /* A row far from the screen is not laid out: its box has a stand-in height, and what is in it has no place yet. */
     const laidOut = [...document.querySelectorAll<HTMLElement>(".tl-fig")].filter((figure) => figure.checkVisibility({ contentVisibilityAuto: true }));
     const placed = laidOut.map((figure, index, all) => {
@@ -282,8 +290,13 @@ async function reading(page: Page, phone: boolean) {
         dot: figure.closest(".tl-point")?.querySelector(":scope > .tl-node > .tl-dot") !== null,
       };
     });
+    /* A figure is as wide as every other, and so is an answer's text. */
+    const widths = (nodes: Iterable<Element>) => [...new Set([...nodes].map((node) => Math.round(node.getBoundingClientRect().width)))];
     return {
       faint, small, cutWords, placed,
+      figureWidths: widths(laidOut.filter((figure) => !figure.closest("li, blockquote"))),
+      textWidths: widths([...document.querySelectorAll(".tl-prose > p")].filter((text) => text.checkVisibility({ contentVisibilityAuto: true }))),
+      squeezed: squeezedHeads(),
       caption: document.querySelector("[data-proto-caption]")?.textContent?.trim() ?? "",
       pageScrollsSideways: document.documentElement.scrollWidth > innerWidth,
       subjects,
@@ -362,7 +375,7 @@ async function reading(page: Page, phone: boolean) {
           columnCount: columns.length,
           cutValues,
           /* A column's words cut through at rest: a slice that says nothing. The ground of a column that starts at the edge is no slice. */
-          slices: [...box.querySelectorAll<HTMLElement>("thead th")].filter((th) => { const at = th.getBoundingClientRect(); const edge = first?.getBoundingClientRect().right ?? outer.left; return th.cellIndex > 0 && at.left < edge - 1.5 && at.right > edge + 1.5; }).length,
+          slices: [...box.querySelectorAll<HTMLTableCellElement>("thead th")].filter((th) => { const at = th.getBoundingClientRect(); const edge = first?.getBoundingClientRect().right ?? outer.left; return th.cellIndex > 0 && at.left < edge - 1.5 && at.right > edge + 1.5; }).length,
           headers: box.querySelectorAll("[data-md-table-sort]").length,
           moreCue: /transparent/.test(box.style.maskImage),
           firstColumnPinned: first ? getComputedStyle(first).position === "sticky" : false,
@@ -480,6 +493,7 @@ export async function captureFrames(browser: Browser, server: VisualEvidenceServ
       if (read.smallTargets.length) fail(`controls under the target floor: ${read.smallTargets.join(", ")}`, at);
       if (read.faint.length) fail(`words under 4.5:1 against their ground: ${read.faint.slice(0, 6).join(", ")}`, at);
       if (read.small.length) fail(`words under 11 px: ${read.small.slice(0, 6).join(", ")}`, at);
+      if (read.squeezed.length) fail(`a sentence is squeezed beside its buttons: ${read.squeezed.join(", ")}`, at);
       if (read.cutWords.length) fail(`words cut by their box: ${read.cutWords.slice(0, 6).join(", ")}`, at);
       if (read.controlsOnText.length) fail(`a control sits on a source block's text: ${read.controlsOnText.join(", ")}`, at);
       for (const chart of read.charts) if (chart.height !== CHART_HEIGHT) fail(`a ${chart.type} chart is ${chart.height} px tall; its row reserved ${CHART_HEIGHT} px`, at);
@@ -655,6 +669,10 @@ export async function captureFrames(browser: Browser, server: VisualEvidenceServ
     const seen = new Set(readings.filter((entry) => String(entry.file).includes(`-${width}-`)).flatMap((entry) => ((entry.placed ?? []) as Record<typeof side, number | null>[]).map((at) => at[side])).filter((gap) => gap !== null));
     if (seen.size && Math.max(...seen) - Math.min(...seen) > 1.5) failures.push(`${width}: figures stand ${[...seen].sort((a, b) => a - b).join(", ")} px ${{ over: "under the words over them", under: "over the words under them", next: "under the figure before them" }[side]}`);
   }
+  for (const width of [...WIDTHS, ...BETWEEN]) for (const what of ["figureWidths", "textWidths"] as const) {
+    const seen = new Set(readings.filter((entry) => String(entry.file).includes(`-${width}-`)).flatMap((entry) => (entry[what] ?? []) as number[]));
+    if (seen.size > 1) failures.push(`${width}: ${what === "figureWidths" ? "figures" : "answers"} are ${[...seen].sort((a, b) => a - b).join(", ")} px wide`);
+  }
   for (const entry of readings) if (((entry.placed ?? []) as { dot: boolean }[]).some((at) => at.dot)) failures.push(`${String(entry.file)}: a figure has a dot of its own on the line`);
   return { frames, failures, readings };
 }
@@ -812,7 +830,7 @@ export async function captureInteractions(browser: Browser, server: VisualEviden
             cueRight: /transparent/.test(box.style.maskImage),
             scrollable: box.scrollWidth > box.clientWidth + 1,
             /* A column cut through by the pinned one's edge, once the box has come to rest. */
-            slices: [...box.querySelectorAll<HTMLElement>("thead th")].filter((th) => { const at = th.getBoundingClientRect(); return th.cellIndex > 0 && at.left < cells[0]!.right - 1.5 && at.right > cells[0]!.right + 1.5; }).length,
+            slices: [...box.querySelectorAll<HTMLTableCellElement>("thead th")].filter((th) => { const at = th.getBoundingClientRect(); return th.cellIndex > 0 && at.left < cells[0]!.right - 1.5 && at.right > cells[0]!.right + 1.5; }).length,
           };
         });
         const original = await rowsOf();
@@ -1412,6 +1430,18 @@ export async function measureBudget(browser: Browser, server: VisualEvidenceServ
       const file = `${PREFIX}15-390-${theme}-${lang}.png`;
       await page.screenshot({ path: path.join(out, file) });
       frames.push({ file, variant: 15, name: L("State: two diagrams ran past the deadline, the rest wait for \"Draw\"", "Стан: дві діаграми не вклалися в час, решта чекають на «Намалювати»"), width: 390, theme, lang, engine: "claude" });
+      /* The narrowest phone: the sentence keeps the row, its buttons go under it. */
+      const squeezed = [...(await reading(page, true)).squeezed];
+      await page.setViewportSize(viewport(320));
+      await toTail(page);
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      squeezed.push(...(await reading(page, true)).squeezed);
+      const narrow = `${PREFIX}15-320-${theme}-${lang}.png`;
+      await page.screenshot({ path: path.join(out, narrow) });
+      frames.push({ file: narrow, variant: 15, name: L("State: the rest wait for \"Draw\", the narrowest phone", "Стан: решта чекають на «Намалювати», найвужчий телефон"), width: 320, theme, lang, engine: "claude" });
+      if (squeezed.length) failures.push(`${theme}-${lang}: a sentence is squeezed beside its buttons: ${squeezed.join(", ")}`);
+      await page.setViewportSize(viewport(390));
+      await page.locator("[data-diagram-draw]").last().scrollIntoViewIfNeeded();
       /* 5. "Draw" renders that one on request. */
       await page.locator("[data-diagram-draw]").last().click();
       await page.waitForFunction(() => document.querySelectorAll('[data-diagram-state="drawn"]').length === 2, undefined, { timeout: 60_000 });

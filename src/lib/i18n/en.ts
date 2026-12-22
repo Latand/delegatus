@@ -3080,7 +3080,6 @@ export const en = {
   "visual.diagram.scrolls": "Scrolls sideways",
   "visual.table.scrolls": "Scrolls sideways",
   "visual.metrics.against": "vs {what}",
-  "visual.metrics.againstNamed": "vs {what}",
   "visual.metrics.same": "no change",
   "visual.table.moreColumns": { one: "Scrolls sideways · {count} more column", other: "Scrolls sideways · {count} more columns" },
   "visual.notDrawn.chart": "Chart not drawn",

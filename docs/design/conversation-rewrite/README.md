@@ -38,8 +38,9 @@ line; opened work shows as nested points.
   only while a turn runs.
 - **Pictures** are always whole and numbered under or beside the picture, never
   on it. One is removed in the full-screen viewer.
-- **"↓ 2 new"** is the only thing that floats over the feed. Once the feed
-  rests it steps left of any small control it would lie on (`wayBackPlace.ts`).
+- **"↓ 2 new"** is the only thing that floats over the feed, always in the same
+  corner. The feed is clear under it: nothing is drawn or can be pressed there,
+  and no row of the transcript is spent on it.
 - **An unconfirmed message** has a dot that opens Send again, Discard and Copy.
   It never blocks the field.
 
@@ -70,7 +71,9 @@ named after the item before it, so a late first call keeps the block the same.
 scroll, the outbox, the sender of each message and the reader's place.
 
 - **Edges.** The column is at most 960 px and text lines at most 760 px; tables,
-  code and pictures take the whole column. Rows are 28 px on the desktop and
+  code, pictures and figures take the whole column, by text and by a tool alike.
+  A table up to 1.45 times wider than its place wraps its cells and is seen
+  whole; a wider one scrolls. Rows are 28 px on the desktop and
   44 px on the phone, where text starts 32 px from the edge.
 - **The head of an answer** stays in view while its answer is read. It names
   the engine, or "Orchestrator · parallel self" in a parallel self's block. The
