@@ -20,8 +20,7 @@ producer releases stale busy and queued markers from its old transcript and
 projection. Unknown activity, unreadable evidence and unsettled delivery refuse
 only inside the original window. Affirmative running activity still refuses
 after expiry, as does busy transcript progress or background work newer than
-the existing 12-minute silence bound. Custody refusals before head acceptance
-retain their original busy and queued guards. Abandonment records its timestamp
+the existing 12-minute silence bound. Abandonment records its timestamp
 and reason on the attempt and settles an unfinished repair as rejected,
 preserving any earlier settlement.
 A passed replacement with no repair record uses its own completion timestamp
@@ -30,6 +29,29 @@ A stored failed receipt survives a read outage for the same operation.
 The refusal names the stage and attempt, age in seconds, delivery operation and
 its current state. Producer and receipt reads occur outside the shared pipeline
 mutation lease; revision, attempt and repair identity guards apply afterwards.
+
+A custody refusal parks before the head is accepted and before the attempt
+records `completedAt`. Its window starts at the stage's report. A terminal turn
+after the attempt's start, an idle or gone producer and an expired window all
+release the decision. Three things still hold it: a running turn, an
+outstanding delivery, and background work of a host that is still present. That
+background work holds until the producer has been silent for the hour a stage
+tick waits (`BACKGROUND_TASK_WAIT_CEILING_MS`). A gone host with an unfinished
+transcript releases once its death is confirmed or the window expires.
+
+`publish` with `acceptedSha` accepts the reviewed clean head of a custody park
+in place. The head may extend the previously passed commit, including with
+commits made outside the attempt's worktree, or replace commits that were
+amended or rebased before they were published. It must keep the live tip of the
+delivery branch and the last commit recorded as published. An absent delivery
+branch has published nothing. The controller reads the branch before accepting,
+fetching a tip the checkout has never seen, and the publisher repeats the
+fast-forward check at the push. The delivery journal names the accepted head,
+the commit it replaced and the refusal. The report, verdict and earlier
+attempts stay unchanged. A refused head leaves the lane as it was and the
+refusal names the next step: clean the worktree, name the current HEAD, merge
+the published commit, repeat the call when the remote answers, or
+`resolve-decision`.
 
 The next controller tick refreshes parked repair records, including legacy
 records with no send key or start timestamps and passed attempts with no repair

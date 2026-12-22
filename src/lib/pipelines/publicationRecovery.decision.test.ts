@@ -1,4 +1,4 @@
-import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, savePipelines, pipelineRevision, rawPatchPipeline, entry } from "./engine.fixture";
+import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, savePipelines, pipelineRevision, rawPatchPipeline, entry, engineModule, finishReported } from "./engine.fixture";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { OPERATOR_PAUSE_RESUME_ACTOR } from "@/lib/pauseResumeActor";
 import { current, fixture, stages, isolatePublicationGit } from "./publicationRecovery.fixture";
@@ -295,3 +295,221 @@ test.each(["status", "branch", "head"])("a producer repair head raced at its fin
     expect(repaired).not.toBe(accepted);
   } finally { f.close(); }
 });
+
+/** Park a replacement attempt that rewrote the work a lost attempt left behind.
+ * "prefix" publishes one commit first; "unpublished" leaves the branch absent. */
+async function rewrittenCustodyPark(f: Awaited<ReturnType<typeof fixture>>, shape: "amended" | "amended-new-branch" | "rebased") {
+  const initial = current();
+  const remoteRef = initial.delivery!.target.branch;
+  const published = shape === "amended" ? await f.commit("published prefix") : null;
+  if (published) await f.git(f.repo, "push", "origin", `${published}:${remoteRef}`);
+  const replaced = await f.commit("unpublished work");
+  const lost = initial.runs[0]!.attempts[0]!;
+  f.h.durableTurns.set(lost.agentPath!, { turn: "busy", message: null, lastRecordAt: Date.parse(lost.startedAt!) + 1 });
+  f.h.advanceWallClock(600_000);
+  f.h.ports.conversationTurnInterrupted = async () => "dead";
+  await tickPipelines([entry(lost.agentPath!)], f.h.ports);
+  await tickPipelines([], f.h.ports);
+  const row = current();
+  expect(row.runs[0]!.attempts[1]!.restartContext).toMatchObject({ previousAttempt: 1, cause: "host-lost" });
+  row.lastPassedCommit = replaced;
+  row.publishedCommit = published;
+  savePipelines([row]);
+  if (shape === "rebased") {
+    fs.writeFileSync(path.join(f.repo, "main.txt"), "main moved\n");
+    await f.git(f.repo, "add", "main.txt"); await f.git(f.repo, "commit", "-m", "main moved");
+    await f.git(f.repo, "push", "origin", "main");
+    await f.git(f.lane(), "fetch", "origin", "main");
+    await f.agentGit(f.lane(), "rebase", "origin/main");
+  } else {
+    fs.writeFileSync(path.join(f.lane(), "file.txt"), "revised unpublished work\n");
+    await f.agentGit(f.lane(), "add", "file.txt");
+    await f.agentGit(f.lane(), "commit", "--amend", "--no-edit");
+  }
+  const head = await f.git(f.lane(), "rev-parse", "HEAD");
+  expect(head).not.toBe(replaced);
+  // The delivery repository is local, so there is no forge to list pull requests.
+  f.h.ports.exec = (command, args, cwd, env, options) => command === "gh" && args[0] === "pr" && args[1] === "list"
+    ? Promise.resolve({ code: 0, stdout: "[]", stderr: "" }) : f.execute(command, args, cwd, env, options);
+  const worker = row.runs[0]!.attempts[1]!;
+  const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Rewrote the unpublished commit." },
+    { kind: "agent", role: "builder", conversationId: worker.conversationId! }, f.h.ports);
+  expect(report.error).toBeUndefined();
+  await tickPipelines([finishReported(f.h, worker.agentPath!, "pass", "Rewrote the unpublished commit.")], f.h.ports);
+  const parked = current();
+  expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: replaced, publishedCommit: published });
+  expect(parked.stateDetail).toContain(`settling the stage push: commit ${head} dropped the attempt's starting history`);
+  expect(parked.runs[0]!.attempts[1]!.report?.provenance).toMatchObject({ head });
+  const remoteTip = async () => (await f.git(f.lane(), "ls-remote", "origin", remoteRef)).split(/\s+/)[0] || null;
+  expect(await remoteTip()).toBe(published);
+  // The park retired the stage's commit binding. Later work in the lane
+  // checkout belongs to whoever answers the park.
+  const laneGit = async (...args: string[]) => {
+    const result = await f.execute("git", args, f.lane());
+    expect(result.code, result.stderr).toBe(0);
+    return result.stdout.trim();
+  };
+  const publish = (acceptedSha: string) =>
+    rawPatchPipeline(parked.id, { action: "publish", acceptedSha }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+  return { parked, head, replaced, published, remoteRef, remoteTip, laneGit, publish };
+}
+
+test.each(["amended", "amended-new-branch", "rebased"] as const)(
+  "a reviewed head that rewrote unpublished commits is accepted in place and published (%s)", async shape => {
+    const f = await fixture();
+    try {
+      const { parked, head, replaced, remoteTip, publish } = await rewrittenCustodyPark(f, shape);
+      expect((await rawPatchPipeline(parked.id, { action: "publish", acceptedSha: head }, f.h.ports,
+        { kind: "agent", role: "builder", conversationId: "conversation_other" })).status).toBe(403);
+      expect(current()).toEqual(parked);
+      expect((await publish(head)).error).toBeUndefined();
+      expect(current()).toMatchObject({ state: "running", lastPassedCommit: head });
+      expect(current().delivery!.journal.at(-1)).toMatchObject({ kind: "recovery",
+        reason: expect.stringContaining(`accepted reviewed head ${head} in place of ${replaced} after commit custody was refused:`) });
+      await tickPipelines([], f.h.ports);
+      expect(current()).toMatchObject({ lastPassedCommit: head, publishedCommit: head, cursor: { stageId: "review" } });
+      expect(await remoteTip()).toBe(head);
+      const attempts = current().runs[0]!.attempts;
+      expect(attempts).toHaveLength(2);
+      expect(attempts[1]!.report).toEqual(parked.runs[0]!.attempts[1]!.report);
+      expect(attempts[1]!.verdict).toEqual(parked.runs[0]!.attempts[1]!.verdict);
+    } finally { f.close(); }
+  }, 30_000);
+
+test("a reviewed commit made outside the attempt's worktree is accepted in place and published", async () => {
+  const f = await fixture();
+  try {
+    const outside = path.join(f.root, "outside");
+    await f.git(f.lane(), "worktree", "add", "--detach", outside, "HEAD");
+    fs.writeFileSync(path.join(outside, "file.txt"), "made elsewhere\n");
+    await f.git(outside, "add", "file.txt"); await f.git(outside, "-c", "core.hooksPath=", "commit", "-m", "made elsewhere");
+    const head = await f.git(outside, "rev-parse", "HEAD");
+    await f.git(f.lane(), "merge", "--ff-only", head);
+    await f.finish();
+    const parked = current();
+    expect(parked.state).toBe("needs_decision");
+    expect(parked.stateDetail).toContain(`commit ${head} was not created in the attempt worktree`);
+    const accepted = await rawPatchPipeline(parked.id, { action: "publish", acceptedSha: head }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+    expect(accepted.error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    expect(current()).toMatchObject({ lastPassedCommit: head, publishedCommit: head, cursor: { stageId: "review" } });
+    expect(await f.git(f.remote, "rev-parse", parked.delivery!.target.branch)).toBe(head);
+    expect(current().runs[0]!.attempts[0]!.verdict).toEqual(parked.runs[0]!.attempts[0]!.verdict);
+  } finally { f.close(); }
+}, 30_000);
+
+test.each(["diverged", "rewound", "dirty", "replaced", "unknown", "unreadable"] as const)(
+  "a rewritten head is refused with an action that works (%s)", async shape => {
+    const f = await fixture();
+    try {
+      const { parked, head, replaced, published, remoteRef, remoteTip, laneGit, publish } = await rewrittenCustodyPark(f, "amended");
+      let kept = published!;
+      let named = head;
+      if (shape === "diverged") {
+        // Another checkout published a commit this worktree has never seen.
+        const other = path.join(f.root, "other-clone");
+        await f.git(f.root, "clone", "--quiet", f.remote, other);
+        await f.git(other, "fetch", "origin", remoteRef); await f.git(other, "checkout", "--detach", "FETCH_HEAD");
+        fs.writeFileSync(path.join(other, "other.txt"), "independent delivery work\n");
+        await f.git(other, "add", "other.txt"); await f.git(other, "commit", "-m", "independent delivery work");
+        kept = await f.git(other, "rev-parse", "HEAD");
+        await f.git(other, "push", "origin", `${kept}:${remoteRef}`);
+      } else if (shape === "rewound") {
+        // The branch lost a commit the lane recorded as published, and the
+        // rewritten head omits it too.
+        await laneGit("reset", "--hard", `${published}^`);
+        fs.writeFileSync(path.join(f.lane(), "file.txt"), "rewrite without the published commit\n");
+        await laneGit("add", "file.txt"); await laneGit("commit", "-m", "rewrite from the base");
+        named = await f.git(f.lane(), "rev-parse", "HEAD");
+        await f.git(f.remote, "update-ref", remoteRef, `${published}^`);
+      } else if (shape === "dirty") fs.writeFileSync(path.join(f.lane(), "unsaved.txt"), "keep\n");
+      else if (shape === "replaced") named = replaced;
+      else if (shape === "unknown") named = "f".repeat(40);
+      const exec = f.h.ports.exec;
+      if (shape === "unreadable") f.h.ports.exec = (command, args, cwd, env, options) => args.includes("ls-remote")
+        ? Promise.resolve({ code: 128, stdout: "", stderr: "fatal: the remote end hung up" }) : exec(command, args, cwd, env, options);
+      const before = current();
+      const tip = await f.git(f.remote, "rev-parse", remoteRef);
+      const refused = await publish(named);
+      expect(refused.status).toBe(409);
+      expect(refused.error).toContain({ diverged: `merge ${kept} into the lane worktree`, rewound: `merge ${published} into the lane worktree`,
+        dirty: "commit or discard them before retrying", replaced: `acceptedSha=${head}`, unknown: `acceptedSha=${head}`,
+        unreadable: "repeat publish" }[shape]);
+      expect(current()).toEqual(before);
+      expect(await f.git(f.remote, "rev-parse", remoteRef)).toBe(tip);
+
+      // Follow the refusal's own instruction.
+      let recovered = head;
+      if (shape === "diverged" || shape === "rewound") {
+        const target = shape === "diverged" ? kept : published!;
+        await laneGit("merge", "--no-edit", "-X", "ours", target);
+        recovered = await f.git(f.lane(), "rev-parse", "HEAD");
+      } else if (shape === "dirty") fs.rmSync(path.join(f.lane(), "unsaved.txt"));
+      else if (shape === "unreadable") f.h.ports.exec = exec;
+      expect((await publish(recovered)).error).toBeUndefined();
+      await tickPipelines([], f.h.ports);
+      expect(current()).toMatchObject({ lastPassedCommit: recovered, publishedCommit: recovered, cursor: { stageId: "review" } });
+      expect(await remoteTip()).toBe(recovered);
+      expect(await f.git(f.remote, "merge-base", kept, recovered)).toBe(kept);
+      expect(current().runs[0]!.attempts[1]!.report).toEqual(parked.runs[0]!.attempts[1]!.report);
+    } finally { f.close(); }
+  }, 30_000);
+
+test.each(["publication", "park"] as const)("a rewritten head is not accepted when the %s changed during its verification", async changed => {
+  const f = await fixture();
+  try {
+    const { head, publish } = await rewrittenCustodyPark(f, "amended");
+    const exec = f.h.ports.exec;
+    let raced = false;
+    f.h.ports.exec = async (command, args, cwd, env, options) => {
+      const result = await exec(command, args, cwd, env, options);
+      if (args.includes("ls-remote") && !raced) {
+        raced = true;
+        const row = current();
+        if (changed === "publication") row.publishedCommit = "a".repeat(40);
+        else row.stateDetail = "settling the stage push: another refusal";
+        savePipelines([row]);
+      }
+      return result;
+    };
+    const lastPassed = current().lastPassedCommit;
+    expect(await publish(head)).toMatchObject({ status: 409, error: expect.stringContaining("read it again") });
+    expect(raced).toBe(true);
+    expect(current()).toMatchObject({ state: "needs_decision", lastPassedCommit: lastPassed });
+  } finally { f.close(); }
+}, 30_000);
+
+test.each(["ended", "idle", "expired", "dead-background", "running", "queued", "background", "recent"] as const)(
+  "a custody park releases its decision only once the producer turn is over (%s)", async producer => {
+    const f = await fixture();
+    try {
+      const { parked, head, published, remoteTip } = await rewrittenCustodyPark(f, "amended");
+      const reportedAt = Date.parse(parked.runs[0]!.attempts[1]!.report!.at);
+      const held = ["running", "queued", "background", "recent"].includes(producer);
+      f.h.setConversationActive(producer === "running" ? true : producer === "dead-background" ? false : null);
+      f.h.ports.conversationTurnInterrupted = async () => producer === "idle" ? "idle" : producer === "dead-background" ? "dead" : null;
+      if (producer === "queued") f.h.ports.conversationDeliveryOutstanding = () => true;
+      if (producer !== "ended") f.h.advanceWallClock(20 * 60_000);
+      const now = Date.parse(f.h.ports.now());
+      if (producer !== "ended") f.h.ports.durableTurnEvidence = async () => producer === "recent"
+        ? { turn: "busy", message: { text: "still working", ts: now - 1_000 }, lastRecordAt: now - 1_000 }
+        : producer.endsWith("background") ? { turn: "terminal", message: { text: "reported", ts: reportedAt }, lastRecordAt: reportedAt,
+          backgroundTasks: [{ id: "custody-background", kind: "command", startedAt: reportedAt - 1_000, expiresAt: null }] }
+        : null;
+      const result = await rawPatchPipeline(parked.id, { action: "resolve-decision", clientRequestId: `custody-${producer}`,
+        answer: "Continue from the reviewed branch.", expectedStageId: "build", expectedAttempt: 2,
+        expectedRevision: pipelineRevision(parked) }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+      if (held) {
+        expect(result).toMatchObject({ status: 409, error: expect.stringContaining("producer repair turn may still be running or queued") });
+        expect(current()).toEqual(parked);
+      } else {
+        expect(result.error).toBeUndefined();
+        expect(current().runs[0]!.attempts).toHaveLength(3);
+        expect(current().runs[0]!.attempts[1]!.report).toEqual(parked.runs[0]!.attempts[1]!.report);
+        expect(current().runs[0]!.attempts[1]!.verdict).toEqual(parked.runs[0]!.attempts[1]!.verdict);
+      }
+      expect(current().lastPassedCommit).toBe(parked.lastPassedCommit);
+      expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(head);
+      expect(await remoteTip()).toBe(published);
+    } finally { f.close(); }
+  }, 30_000);
