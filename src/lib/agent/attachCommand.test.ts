@@ -8,6 +8,7 @@ import type { FileEntry } from "@/lib/types";
 import type { ResumeSpec } from "./cli";
 import { resumeSpecForSession } from "./cli";
 import { attachCommandFromSpec, attachTargetPath, resolveAttachCommand, resolveLaunchAttachCommand, type AttachResolverDeps, type LaunchAttachDeps } from "./attachCommand";
+import { launchedWorker } from "./launchedWorker";
 import { identityMaterializationFence } from "./identityMaterialization";
 
 /* The codex resume command now enumerates MCP servers via `codex mcp list --json`
@@ -243,6 +244,26 @@ for (const { serviceTier, fast, expectedTier } of [
     }
   });
 }
+
+test("a worker's terminal command refuses its native message tool; a person's keeps it", () => {
+  const launcher = { conversationId: "conversation_launcher" };
+  const home = path.join(MCP_STUB_DIR, "worker-home");
+  const commands = [{ delegationDepth: 0, launcher }, { delegationDepth: 0, agentRole: "builder" }].flatMap((facts) => {
+    const byReceipt = resolveLaunchAttachCommand(launchDeps({ receipt: { ...launchDeps().receipt!, ...facts }, homeForAccount: () => home }));
+    const entry = file({ path: "/repo/rollout.jsonl", engine: "codex", root: "codex-sessions", cwd: WORKTREE });
+    const byPath = resolveAttachCommand(entry.path, deps([entry], {
+      launchedWorkerForPath: () => launchedWorker(facts),
+      resumeSpecFor: (_root, _path, options) => resumeSpecForSession("codex", SESSION_ID, WORKTREE, home, options),
+    }));
+    if (!byReceipt.ok || !byPath.ok) throw new Error("the fixture launch must attach");
+    return [[byReceipt.value.command, byPath.value.command]];
+  });
+  for (const command of commands[0]!) {
+    expect(command).toContain('matcher="send_message_to_user_async"');
+    expect(command).toContain("conversation_launcher");
+  }
+  for (const command of commands[1]!) expect(command).not.toContain("send_message_to_user_async");
+});
 
 for (const serviceTier of ["ultrafast", undefined]) {
   test(`path attach preserves service tier ${serviceTier ?? "unset"}`, () => {

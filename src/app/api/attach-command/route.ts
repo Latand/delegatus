@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { resumeSpecFor, resumeSpecForSession, type AgentEngine } from "@/lib/agent/cli";
 import { attachTargetPath, resolveAttachCommand, resolveLaunchAttachCommand, type AttachCommand, type AttachResolution } from "@/lib/agent/attachCommand";
+import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { agentRegistry, identityMaterializationFence } from "@/lib/agent/registry";
 import { deliveryFence } from "@/lib/accounts/migration/coordinator";
 import { accountIdFromPath } from "@/lib/accounts/badge";
@@ -83,6 +84,8 @@ function resolveLaunchPath(launchId: string, files: FileEntry[]): NextResponse<A
     receipt: receipt
       ? {
         ...receipt,
+        /* A successor receipt carries no launcher; the conversation keeps it. */
+        launcher: conversation?.launcher ?? receipt.launcher,
         cwd: liveProfile?.cwd || receipt.cwd,
         launchProfile: liveProfile ?? receipt.launchProfile,
       }
@@ -95,6 +98,7 @@ function resolveLaunchPath(launchId: string, files: FileEntry[]): NextResponse<A
       accountIdForPath: registryFirstAccountIdForPath,
       accountLabelFor,
       launchProfileForPath: (p) => registry.launchProfileForPath(p),
+      launchedWorkerForPath: (p) => launchedWorkerFromRecords(registry.conversationForPath(p), null, p),
     }),
     resumeSpecForSession,
     homeForAccount,
@@ -167,6 +171,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<AttachComman
       accountIdForPath: registryFirstAccountIdForPath,
       accountLabelFor,
       launchProfileForPath: (p) => registry.launchProfileForPath(p),
+      launchedWorkerForPath: (p) => launchedWorkerFromRecords(registry.conversationForPath(p), null, p),
     });
     if (!resolution.ok) {
       return NextResponse.json({ error: resolution.error }, { status: resolution.status, headers: { "Cache-Control": "no-store" } });

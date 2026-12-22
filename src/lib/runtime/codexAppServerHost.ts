@@ -9,7 +9,8 @@ import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin, t
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
 import { engineMemoryOff } from "@/lib/memory/source";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
-import { codexOperatorQuestionPolicy } from "@/lib/agent/operatorQuestionPolicy";
+import type { LaunchedWorker } from "@/lib/agent/launchedWorker";
+import { codexNativeToolPolicy } from "@/lib/agent/operatorQuestionPolicy";
 import { memoryField, memoryKillText } from "./agentMemoryState";
 import type { AgentMemoryCell } from "./agentMemory";
 import { normalizeNativeQueueObservation } from "./nativeQueueContent";
@@ -251,8 +252,11 @@ export interface CodexAppServerHostOptions {
   model?: string;
   effort?: string;
   allowSubagents?: boolean;
-  /** Seats ask operator decisions through Delegatus forms. Workers keep native tools. */
+  /** Seats ask operator decisions through Delegatus forms. Workers keep the question tools. */
   operatorDecisionForms?: boolean;
+  /** Set when an agent or a pipeline launched this conversation: its native
+      message to the user would reach nobody, so the call is refused. */
+  launchedWorker?: LaunchedWorker | null;
   /** No automatic memory: no shared-memory hook and Codex's memories feature off. */
   cleanMemory?: boolean;
   omitSkillsInstructions?: boolean;
@@ -1631,14 +1635,14 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     catch (error) { options.releaseCleanup?.(); throw error; }
     let features: ReturnType<typeof readCodexFeatures>;
     let cleanupArgs: string[];
-    let questionPolicy: ReturnType<typeof codexOperatorQuestionPolicy> | undefined;
+    let toolPolicy: ReturnType<typeof codexNativeToolPolicy>;
     try {
       options.assertCurrent?.();
       features = options.socketOwner || options.allowSubagents === true ? [] : readCodexFeatures(binary, options.env ?? process.env);
       cleanupArgs = options.socketOwner ? [] : codexProcessCleanupArgs(options.codexHome);
-      if (!options.socketOwner && options.operatorDecisionForms) {
-        questionPolicy = codexOperatorQuestionPolicy(options.codexHome);
-        cleanupArgs.push(...questionPolicy.args);
+      if (!options.socketOwner) {
+        toolPolicy = codexNativeToolPolicy(options, options.codexHome);
+        cleanupArgs.push(...toolPolicy?.args ?? []);
       }
     }
     catch (error) { options.releaseCleanup?.(); throw error; }
@@ -1660,7 +1664,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       ...featureArgs.config,
       ...(videoApp ? codexVideoAppArgs() : []),
       ...cleanupArgs,
-      ...(memoryHook ? codexMemoryHookArgs(memoryHook, (questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome)).hooks.state) : []),
+      ...(memoryHook ? codexMemoryHookArgs(memoryHook, (toolPolicy?.config ?? codexProcessCleanupConfig(options.codexHome)).hooks.state) : []),
       ...(options.fileAuthCredentials ? ["-c", "cli_auth_credentials_store=file"] : []),
       ...(options.permissionProfile && options.permissionProfileConfig
         ? [
@@ -1791,8 +1795,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       // A reconnected listener keeps its verified launch root across Viewer restarts.
       config.shell_environment_policy = agentCodexPublicationPolicy(configRead.config?.shell_environment_policy,
         options.env ?? process.env, provisional.gateCheckRoot, childEnv);
-      const cleanup = questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome);
-      if (questionPolicy) config.tools = questionPolicy.tools;
+      const cleanup = toolPolicy?.config ?? codexProcessCleanupConfig(options.codexHome);
+      if (toolPolicy?.tools) config.tools = toolPolicy.tools;
       Object.assign(config.features as Record<string, unknown>, cleanup.features);
       if (options.ownerRelayHandoffOnly) Object.assign(config.features as Record<string, unknown>, OWNER_HANDOFF_DISABLED_FEATURES);
       if (provisional.videoAppLaunched) {
