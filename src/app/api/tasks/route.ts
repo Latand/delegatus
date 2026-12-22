@@ -1,4 +1,4 @@
-import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
+import { taskPictures } from "@/lib/reportMedia/task";
 import { operatorTimeZone } from "@/lib/operator/settings";
 import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute, assertWorkspaceProject, limitedImageReach } from "@/lib/team/workspaceRoute";
 import fs from "node:fs";
@@ -61,7 +61,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: Tas
       && (statuses.size === 0 || statuses.has(task.status)));
     const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, loadPipelinesForList()));
     // Agents read prototype contents through the project-scoped review tool.
-    if (req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) for (const task of projected) delete task.prototypeReview;
+    if (req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) for (const task of projected) {
+      delete task.prototypeReview;
+      delete task.materialPictures;
+    }
     return NextResponse.json({ tasks: projected });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "task read model unavailable" }, { status: 500 });
@@ -84,6 +87,8 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
     return NextResponse.json({ error: "invalid JSON" }, { status: 400 });
   }
 
+  assertWorkspaceProject(req, typeof body?.project === "string" ? body.project : null);
+  const pictures = await taskPictures(body);
   const result = mutateTasksFile<CreateTaskResult>((state) => {
     assertWorkspaceProject(req, typeof body.project === "string" ? body.project : null);
     const reach = limitedImageReach(req);
@@ -97,13 +102,14 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
       explicit: true, seatHolding: taskSeatHoldingSnapshot(), statusActor: OPERATOR_PAUSE_RESUME_ACTOR,
     });
     if (outcome.ok) assertWorkspaceProject(req, outcome.task.project);
+    if (outcome.ok && !outcome.replay && !outcome.matched) pictures.bind(outcome.task);
     /* Persist only a fresh create; a validation failure or a replay (which left
        the list and receipts untouched) skips the rewrite. */
     const persist = outcome.ok && !outcome.replay ? { tasks: outcome.tasks, recentCreates: outcome.recentCreates } : undefined;
     return { state: persist, result: outcome };
   });
   if (!result.ok) return NextResponse.json({ error: result.error, ...(body.findingKey !== undefined && result.code ? { code: result.code, field: result.field } : {}) }, { status: result.status });
-  if (!result.replay) keepReportPicturesSoon([result.task.text, result.task.details]);
+  if (!result.replay && !result.matched) await pictures.finish();
   /* Best-effort GC of stale, unreferenced staged uploads. A dangling reference
      is impossible by construction: `createTask` re-checks `attachmentExists`
      inside the same synchronous `mutateTasksFile` block that persists the task,

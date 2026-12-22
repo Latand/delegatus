@@ -84,6 +84,7 @@ import { diffBoard } from "@/lib/boardDelta";
 import { RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
 import { prototypeReviewSummary, prototypeRoundsSuperseded } from "@/lib/prototypeReview/model";
 import type { PrototypeAnswer, PrototypeQuestion, PrototypeDeliveryPhase, PrototypeDeliveryState, PrototypeMediaView, PrototypeReviewSummary, PrototypeRoundView } from "@/lib/prototypeReview/types";
+import type { MaterialReach } from "@/lib/artifact/materialSource";
 import { fireTasksChanged } from "@/components/tasks/taskApi";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 import { TaskSpendMarks } from "./TaskSpend";
@@ -4031,6 +4032,28 @@ if (PROTO) {
     const variants = protoRounds["t-search"]![0]!.variants;
     variants[1]!.frames[0]!.image = variants[0]!.frames[0]!.image;
   }
+  /* `&material=1`: where each picture came from, as the round's record keeps
+     it. Variant 1 has a clean capture whose commit local origin/main holds, a
+     capture with local changes whose commit it does not, and a lane that
+     recorded no revision; variant 2 pairs an original from before sources
+     were recorded with a clean capture; variant 4's desktop picture is
+     external material. */
+  if (params.has("material")) {
+    const lane = "4c7e9a1b";
+    const branch = `pipeline/search-layout-${lane}`;
+    const merged = "1f3a5c7e".repeat(5), local = "9b8d6f4a".repeat(5);
+    const checkout = (revision: string, tree: "clean" | "dirty") => ({ kind: "checkout" as const, digest: "e".repeat(64), lane, branch, revision, tree });
+    const [first, second] = protoRounds["t-search"]![0]!.variants;
+    first!.frames[0]!.image.source = checkout(merged, "clean");
+    first!.frames[1]!.image.source = checkout(local, "dirty");
+    first!.frames[2]!.image.source = { kind: "unknown", lane };
+    second!.frames[0]!.image.source = checkout(merged, "clean");
+    protoRounds["t-search"]![0]!.variants[3]!.frames[0]!.image.source = { kind: "external" };
+    (window as unknown as { protoReach?: Record<string, MaterialReach> }).protoReach = {
+      [merged]: { branch: "main", tip: "2d4f6a8c".repeat(5), contains: true },
+      [local]: { branch: "main", tip: "2d4f6a8c".repeat(5), contains: false },
+    };
+  }
   if (PROTO === "telegram") {
     protoRounds["t-search"]![0]!.id = `pr_${"e".repeat(32)}`;
     protoRounds["t-search"]![0]!.telegramPost = telegramFixturePost("fixture-automatic");
@@ -5061,6 +5084,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if ((PROTO || DECISIONS) && /^\/api\/tasks\/[^/]+\/prototypes$/.test(url.pathname)) {
     const taskId = decodeURIComponent(url.pathname.split("/")[3]!);
     const rounds = protoRounds[taskId] ?? [];
+    /* What `?materialReach=` answers: each captured commit against local origin/main. */
+    if (method !== "POST" && url.searchParams.has("materialReach"))
+      return json({ reach: (window as unknown as { protoReach?: Record<string, MaterialReach> }).protoReach ?? {} });
     if (method === "POST") {
       const body = JSON.parse(String(init?.body)) as { reviewId: string; chosen?: number[]; comment?: string; retry?: true; reject?: true; answers?: PrototypeAnswer[]; skip?: true };
       protoPosts.push({ taskId, ...body });

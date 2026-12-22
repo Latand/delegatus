@@ -9,7 +9,7 @@ const task: BoardTask = { id: ["00000000", "0000", "0000", "0000", "000000000001
 test("v6 questionnaire replicas round trip; v5 peers still receive the task without the replica", () => {
   const round = { id: `pr_${"a".repeat(32)}`, taskId: task.id, project: task.project, title: "Before work", createdAt: task.createdAt, source: { conversationId: null }, publicationKey: "question", inputDigest: "digest", variants: [], questions };
   const withQuestions = { ...task, prototypeReviews: [round] };
-  expect(TASK_WIRE_VERSION).toBe(7);
+  expect(TASK_WIRE_VERSION).toBe(9);
   const replica = prototypeReviewReplica(withQuestions)!;
   expect(isPrototypeReplica(replica, task.id, task.project)).toBe(true);
   expect(decodeWireRow(encodeTask(withQuestions, self, { peerTaskWireVersion: 6 }).row)).toHaveProperty("prototypeReviewReplica");
@@ -72,5 +72,57 @@ test("a replacement round that was answered still crosses the wire as a full row
     const wire = decodeWireRow(encodeTask(answered, self, { peerTaskWireVersion }).row);
     expect(wire).toMatchObject({ id: task.id, text: task.text });
     expect(wire && "prototypeReviewReplica" in wire && wire.prototypeReviewReplica?.rounds.map(round => round.id)).toEqual([first.id, second.id]);
+  }
+});
+
+test("v9 forwards bound observations and both v8 schemas receive source-free media", () => {
+  const lane = "ab12cd34";
+  const source = { kind: "checkout" as const, digest: "c".repeat(64), lane, branch: "pipeline/layout-" + lane, revision: "a".repeat(40), tree: "dirty" as const };
+  const image = { id: "c".repeat(64), bytes: 42, mime: "image/png" as const, source };
+  const original = { ...image, source: { kind: "external" as const } };
+  const video = { ...image, mime: "video/webm" as const, source: { kind: "unknown" as const, lane } };
+  const round = { id: "pr_" + "d".repeat(32), taskId: task.id, project: task.project, title: "Gallery",
+    createdAt: task.createdAt, source: { conversationId: null, pipelineId: lane }, publicationKey: "gallery", inputDigest: "digest",
+    variants: [{ number: 1, name: "One", description: "Gallery", frames: [{ image, original, caption: "Pair" }],
+      videos: [{ media: video, caption: "Video" }] }] };
+  const local = { ...task, prototypeReviews: [round] };
+  const replica = prototypeReviewReplica(local)!;
+  for (const writer of [local, { ...task, prototypeReviewReplica: replica }]) {
+    for (const peerTaskWireVersion of [5, 6, 7, 8, 9]) {
+      const row = decodeWireRow(JSON.parse(JSON.stringify(encodeTask(writer, self, { peerTaskWireVersion }).row)));
+      if (!row || !("prototypeReviewReplica" in row)) throw new Error("expected review metadata");
+      const variant = row.prototypeReviewReplica!.rounds[0]!.variants[0]!;
+      const items = [variant.frames[0]!.image, variant.frames[0]!.original!, variant.videos[0]!.media];
+      // Inspect the serialized sender output independently. Neither v8
+      // validator requires the optional source field.
+      if (peerTaskWireVersion <= 8) {
+        const sent = encodeTask(writer, self, { peerTaskWireVersion }).row;
+        if (!("prototypeReviewReplica" in sent)) throw new Error("expected review");
+        const raw = sent.prototypeReviewReplica!.rounds[0]!.variants[0]!;
+        for (const media of [raw.frames[0]!.image, raw.frames[0]!.original!, raw.videos[0]!.media])
+          expect(Object.hasOwn(media, "source")).toBe(false);
+      }
+      expect(items.map(item => item.source)).toEqual(peerTaskWireVersion >= 9
+        ? [source, original.source, video.source] : [undefined, undefined, undefined]);
+      expect(items.every(item => !item.available && item.url === null)).toBe(true);
+    }
+  }
+  const old = structuredClone(replica);
+  const oldImage = old.rounds[0]!.variants[0]!.frames[0]!.image;
+  Reflect.deleteProperty(oldImage.source!, "digest");
+  const oldRow = { ...encodeTask(local, self).row, prototypeReviewReplica: old };
+  const migrated = decodeWireRow(oldRow);
+  if (!("prototypeReviewReplica" in migrated)) throw new Error("expected historical review");
+  expect(migrated.prototypeReviewReplica?.rounds[0]?.variants[0]?.frames[0]?.image.source).toBeUndefined();
+  expect(prototypeReviewReplica({ ...task, prototypeReviewReplica: old })).toEqual(migrated.prototypeReviewReplica);
+  expect(oldImage.source).toBeDefined();
+  Object.assign(oldImage.source!, { path: "untrusted" });
+  expect(() => decodeWireRow(oldRow)).toThrow();
+  for (const invalid of [{ ...source, digest: "d".repeat(64) }, { ...source, digest: undefined }, { ...source, branch: "private/path" }, { ...source, branch: "pipeline/secret-" + lane },
+    { ...source, revision: "HEAD" }, { ...source, tree: "merged" }, { ...source, lane: "a" },
+    { ...source, lane: "badcafe0", branch: "pipeline/layout-badcafe0" }, { ...source, reach: true }, { ...source, path: "private" }, { kind: "external", lane }]) {
+    const bad = structuredClone(replica);
+    Object.assign(bad.rounds[0]!.variants[0]!.frames[0]!.image, { source: invalid });
+    expect(isPrototypeReplica(bad, task.id, task.project)).toBe(false);
   }
 });

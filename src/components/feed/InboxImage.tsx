@@ -6,6 +6,7 @@ import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale } from "@/lib/i18n";
 
 import { GlyphIcon, Trash2 } from "../icons";
+import { MaterialSourceLine } from "@/components/preview/MaterialSourceLine";
 import { useFileGrant } from "./fileGrant";
 import { Lightbox } from "./Lightbox";
 import { ownPictureMeasure } from "./measure";
@@ -108,6 +109,7 @@ export function InboxImageCard({ name, path }: { name: string; path: string }) {
           title={name}
           className={`ml-auto block ${measure.image} max-w-full cursor-zoom-in rounded-[14px] border border-border object-contain`}
         />
+        <MaterialSourceLine source={{ kind: "external" }} />
         <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5 text-[11px]">
           {/* The stored name is the inbox's, not the one the operator attached;
               it stays in the picture's tooltip and the full-size viewer. */}

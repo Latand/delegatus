@@ -1,3 +1,4 @@
+import { albumSelector, validPictureQuery } from "@/lib/reportMedia/address";
 import { NextRequest, NextResponse } from "next/server";
 
 import { tokensMatch } from "@/lib/authToken";
@@ -165,6 +166,8 @@ const ATTACHMENT_JSON_ROUTES = new Set([
 /** Every supplied resource is checked, including copied parents and nested targets. */
 async function targetProjects(route: string, request: Request, ctx?: Context): Promise<(string | null)[]> {
   const url = new URL(request.url);
+  if (route === "/api/tasks/[id]/album/image" && !albumSelector(url.searchParams)) return [null];
+  if ((route === "/api/image" || route === "/api/artifact") && !validPictureQuery(url.searchParams)) return [null];
   if (route === "/api/files" && url.searchParams.get("view") === "storage-health") return [null];
   const projects: (string | null)[] = [];
   let input: Record<string, unknown> = {};
@@ -196,7 +199,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (typeof value !== "string" || !value) return;
     if (["project", "projectId"].includes(key)) projects.push(value);
     if (["cwd", "repoDir"].includes(key)) projects.push(...await directoryProjects(value));
-    if (["taskId", "parentTaskId", "sourceTaskId"].includes(key)) projects.push(await taskProject(value));
+    if (["taskId", "parentTaskId", "sourceTaskId", "pictureTask"].includes(key)) projects.push(await taskProject(value));
     if (route === "/api/orchestrator/ghost" && ["askId", "retryAskId", "clientRequestId"].includes(key)) {
       const { readDeputies } = await import("@/lib/orchestrator/deputies");
       const row = readDeputies().find(row => key === "clientRequestId" ? row.clientRequestId === value.trim().slice(0, 128) : row.askId === value);
@@ -227,14 +230,16 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (key === "path" && ["/api/artifact", "/api/image"].includes(route)) {
       const { realpath } = await import("node:fs/promises");
       const { dirname } = await import("node:path");
-      const { keptPictureProject, readablePlace, resolveLocal } = await import("@/lib/artifact/localFile");
+      const { keptPictureProject, lexicalAllowedRoots, selectPicture, resolveLocal } = await import("@/lib/artifact/localFile");
       const { projectForCwd } = await import("@/lib/scanner/describe");
       try {
         /* A picture the report store kept answers for the project it lay in;
            any other path for the project of the directory it lies in. */
         const requested = resolveLocal(value);
-        const place = readablePlace(requested);
-        const kept = keptPictureProject(requested, place);
+        const selection = selectPicture(requested, url.searchParams, lexicalAllowedRoots());
+        if (!selection) { projects.push(null); return; }
+        const { place, row } = selection;
+        const kept = row ? row.project : keptPictureProject(requested, place);
         const project = kept === undefined ? projectForCwd(dirname(await realpath(place))) : kept;
         const scope = requestWorkspaceScope(request);
         if (scope?.canReadFile(project)) projects.push(project);

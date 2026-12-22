@@ -78,6 +78,16 @@ export class TaskExchange {
     this.pushed = held?.pushed ?? null;
     this.pullCovered = new Set(held?.pullCovered ?? []);
     this.pushCovered = new Set(held?.pushCovered ?? []);
+    // A v8 cursor may already be past an empty waiting round. The peer
+    // upgrade handles the remote half. This marker covers local upgrades
+    // even if the old client already encountered a newer peer.
+    if (held && this.peerTaskWireVersion >= 8 && held.materialReplay !== 2) {
+      this.pull = this.pushed = null;
+      this.pullCovered.clear();
+      this.pushCovered.clear();
+      this.hasConsumedPull = false;
+      this.dirty = true;
+    }
     if (this.peerTaskWireVersion >= TASK_BOARD_WIRE_VERSION && this.boardReplayVersion < BOARD_MEMBERSHIP_REPLAY_VERSION) {
       // Earlier releases persisted v3 before replaying a fresh exchange's
       // pre-confirmation push. Rescan the sender's rows with membership now.
@@ -284,7 +294,7 @@ export class TaskExchange {
   save(now = Date.now()): void {
     const key = `${this.link.id}:${this.link.store}`;
     if (!this.dirty && !(this.moved && now - (lastSaved.get(key) ?? 0) >= IDLE_CURSOR_SAVE_MS)) return;
-    const cursor: TaskCursor = { pull: this.pull, pushed: this.pushed, pullCovered: [...this.pullCovered].sort(), pushCovered: [...this.pushCovered].sort(), boardReplayVersion: this.boardReplayVersion };
+    const cursor: TaskCursor = { pull: this.pull, pushed: this.pushed, pullCovered: [...this.pullCovered].sort(), pushCovered: [...this.pushCovered].sort(), boardReplayVersion: this.boardReplayVersion, materialReplay: 2 };
     writeTaskCursor(this.link.id, this.link.store, cursor, this.peerTaskWireVersion);
     lastSaved.set(key, now);
     this.dirty = false;

@@ -11,10 +11,12 @@ import { waitForStateLock } from "@/lib/state/lockWait";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { expandPrototypeInput, PrototypeError, PROTOTYPE_LIMITS } from "./input";
+import { materialCapture } from "@/lib/artifact/materialGit";
 import { copyMedia, mediaFilename } from "./copy";
 export { mediaFilename, sniffPrototype } from "./copy";
 import { findSeatRound, insertSeatRound, loadSeatRounds, mutateSeatRound } from "./seatRounds";
 import { TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT } from "@/lib/tasks/types";
+import { publicationSide, type MediaSlot } from "./side";
 import type { PrototypeMedia, PrototypeReviewRound, PublishPrototypeInput } from "./types";
 
 export const prototypeRoot = () => statePath("prototype-reviews");
@@ -125,6 +127,7 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
   const held = await withPrototypeState(replay); if (held) return held;
   // The resolved task also covers a pipeline publication with no explicit taskId.
   if (taskId !== null && input.questions && input.questions.length < 3) throw new PrototypeError("a task form needs 3–7 questions");
+  const capture = input.variants?.length ? await materialCapture(source.pipelineId) : undefined;
   await fs.mkdir(prototypeRoot(), { recursive: true, mode: 0o700 });
   return withFileTransaction(path.join(prototypeRoot(),"publication.lock"),"prototype publication is busy",async () => {
     const held = await withPrototypeState(replay); if (held) return held;
@@ -147,8 +150,11 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
         createdAt: new Date().toISOString(), variants: [], ...(input.questions ? { questions: input.questions } : {}) };
       round.telegramPost = { key: id, state: "pending", at: round.createdAt };
       let bytes = 0, imageBytes = 0;
-      const copy = async (raw: string) => {
-        const media = await withViewerOperation("prototype.copy", () => copyMedia(raw,staging)); bytes += media.bytes;
+      const copy = async (raw: string, variant: number, index: number, slot: MediaSlot) => {
+        const media = await withViewerOperation("prototype.copy", () => copyMedia(raw, staging, undefined, capture, (key, digest) => {
+          (round.captureKeys ??= {})[publicationSide(round, variant, index, slot, digest)] = key;
+        }));
+        bytes += media.bytes;
         if (media.mime.startsWith("image/")) imageBytes += media.bytes;
         if (bytes > PROTOTYPE_LIMITS.setBytes || imageBytes > PROTOTYPE_LIMITS.imageSetBytes) throw new PrototypeError("review exceeds 192 MiB total or 48 MiB of images");
         return media;
@@ -156,15 +162,15 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
       for (const variant of expanded.variants ?? []) {
         const frames = [];
         for (const frame of variant.frames ?? []) {
-          const image = await copy(frame.path);
+          const image = await copy(frame.path, variant.number, frames.length, "image");
           if (!image.mime.startsWith("image/")) throw new PrototypeError("frames must be images");
-          const original = frame.originalPath ? await copy(frame.originalPath) : undefined;
+          const original: PrototypeMedia | undefined = frame.originalPath ? await copy(frame.originalPath, variant.number, frames.length, "original") : undefined;
           if (original && !original.mime.startsWith("image/")) throw new PrototypeError("originals must be images");
           frames.push({ image, ...(original ? { original } : {}), caption: frame.caption, ...(frame.width ? { width: frame.width } : {}), ...(frame.lang ? { lang: frame.lang } : {}) });
         }
         const videos = [];
         for (const video of variant.videos ?? []) {
-          const media = await copy(video.path);
+          const media = await copy(video.path, variant.number, videos.length, "video");
           if (!media.mime.startsWith("video/")) throw new PrototypeError("videos must be MP4 or WebM");
           videos.push({ media, caption: video.caption });
         }

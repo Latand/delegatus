@@ -5,7 +5,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { GlyphIcon, Loader2, X } from "@/components/icons";
-import { ImageGalleryProvider, Lightbox, type GalleryImage } from "@/components/feed/Lightbox";
+import { MaterialSourceLine, type PictureObject } from "@/components/preview/MaterialSourceLine";
+import { ImageGalleryProvider, Lightbox, useThumbnail, type GalleryImage } from "@/components/feed/Lightbox";
 import { Z } from "@/components/layers";
 import { attemptOrdinal } from "@/components/kanban/pipelineGraph";
 import { stageDisplayName } from "@/components/pipelines/pipelineModel";
@@ -123,7 +124,7 @@ export function TaskAlbum({ taskId, title, pipelines, files, filesAvailable = fa
   /* A failed «Load more» with pictures on screen says so beside the button,
      which doubles as Retry, until the next press (audit F1). */
   const [moreFailed, setMoreFailed] = useState(false);
-  const [open, setOpen] = useState<GalleryImage | null>(null);
+  const [open, setOpen] = useState<(GalleryImage & { thumbnail?: PictureObject }) | null>(null);
   const [view, setView] = useState<AlbumView>(filesAvailable ? initialView : "images");
   /* Each view loads when it is first shown: a dialog opened on Files marks no
      picture seen, and one opened on Images reads no file list. */
@@ -337,7 +338,7 @@ export function TaskAlbum({ taskId, title, pipelines, files, filesAvailable = fa
                     </div>
                     <ul className={`m-0 grid list-none gap-2 p-0 ${phone ? "grid-cols-2" : "grid-cols-[repeat(auto-fill,minmax(176px,1fr))]"}`}>
                       {group.items.map((item) => (
-                        <AlbumTile key={item.id} item={item} label={label} onOpen={() => setOpen({ src: item.src, alt: itemName(t, item), caption: itemName(t, item), detail: `${label} · ${fmtAge(item.ts / 1000)}` })} />
+                        <AlbumTile key={item.id} item={item} label={label} onOpen={thumbnail => setOpen({ thumbnail, src: item.src, alt: itemName(t, item), caption: itemName(t, item), detail: `${label} · ${fmtAge(item.ts / 1000)}` })} />
                       ))}
                     </ul>
                   </section>
@@ -363,7 +364,7 @@ export function TaskAlbum({ taskId, title, pipelines, files, filesAvailable = fa
       </div>
       {open ? (
         <ImageGalleryProvider value={readGallery}>
-          <Lightbox src={open.src} alt={open.alt} caption={open.caption} detail={open.detail} onClose={() => setOpen(null)} />
+          <Lightbox thumbnail={open.thumbnail} src={open.src} alt={open.alt} caption={open.caption} detail={open.detail} onClose={() => setOpen(null)} />
         </ImageGalleryProvider>
       ) : null}
     </div>,
@@ -371,7 +372,8 @@ export function TaskAlbum({ taskId, title, pipelines, files, filesAvailable = fa
   );
 }
 
-function AlbumTile({ item, label, onOpen }: { item: AlbumItem; label: string; onOpen: () => void }) {
+function AlbumTile({ item, label, onOpen }: { item: AlbumItem; label: string; onOpen: (thumbnail?: PictureObject) => void }) {
+  const thumbnail = useThumbnail(item.src);
   const { t } = useLocale();
   const [broken, setBroken] = useState(false);
   const name = itemName(t, item);
@@ -385,22 +387,24 @@ function AlbumTile({ item, label, onOpen }: { item: AlbumItem; label: string; on
            and a «new» mark in its corner — so it stands out before any
            caption is read. */
         className={`relative block h-[132px] w-full overflow-hidden rounded-control border bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${item.isNew ? "border-accent ring-1 ring-accent" : "border-border"}`}
-        onClick={onOpen}
+        disabled={!thumbnail.url || broken}
+        onClick={() => onOpen(thumbnail.inspected)}
       >
         {item.isNew ? (
           <span data-album-new-mark="" aria-hidden className="absolute left-1.5 top-1.5 z-[1] inline-flex h-5 items-center rounded-full bg-accent px-1.5 text-[10px] font-bold text-white">
             {t("album.new")}
           </span>
         ) : null}
-        {broken ? (
+        {thumbnail.pending ?? (broken ? (
           <span className="flex h-full w-full items-center justify-center text-muted">
             <GlyphIcon name="image" className="h-5 w-5" />
           </span>
         ) : (
           /* eslint-disable-next-line @next/next/no-img-element -- a fenced local file or transcript bytes; next/image cannot serve either */
-          <img src={item.src} alt="" loading="lazy" decoding="async" className="h-full w-full object-contain" onError={() => setBroken(true)} />
-        )}
+          <img src={thumbnail.url} alt="" loading="lazy" decoding="async" className="h-full w-full object-contain" onError={() => setBroken(true)} />
+        ))}
       </button>
+      {!thumbnail.pending && !broken && <MaterialSourceLine {...thumbnail.reading} />}
       <div className="mt-1 flex min-w-0 items-baseline gap-1.5 text-label">
         {item.isNew ? (
           <span data-album-new="" className="inline-flex shrink-0 items-center gap-1 font-semibold text-accent" title={t("album.newHint")}>

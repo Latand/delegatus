@@ -1,8 +1,10 @@
+import { normalizeReplicaSources } from "./replicaSources";
+import { sourceForDigest } from "@/lib/artifact/materialSource";
 import { PROTOTYPE_DELIVERY_MAX_ATTEMPTS, prototypeDeliverySettled } from "./deliveryPolicy";
 import { nativeAssociationDecisionApproves } from "@/lib/attention/nativeAssociationForm";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import type { BoardTask } from "@/lib/tasks/types";
-import type { PrototypeDecision, PrototypeDeliveryPhase, PrototypeDeliveryState, PrototypeReviewRound, PrototypeReviewSummary, PrototypeReviewNotice, PrototypeRoundView, PrototypeMedia, PrototypeReviewReplica } from "./types";
+import type { PrototypeDecision, PrototypeDeliveryPhase, PrototypeDeliveryState, PrototypeReviewRound, PrototypeReviewSummary, PrototypeReviewNotice, PrototypeRoundView, PrototypeMedia, PrototypeMediaView, PrototypeReviewReplica } from "./types";
 import { safeTelegramPost } from "./telegramPostFailure";
 
 /** How long a decision's message may keep failing to reach the seat before it
@@ -19,10 +21,13 @@ export function prototypeDeliveryPhase(delivery: PrototypeDecision["delivery"], 
 }
 
 /** Only presentation metadata crosses installation boundaries. */
-export function prototypeRoundMetadata(round: PrototypeReviewRound): PrototypeRoundView {
-  const { publicationKey: _key, inputDigest: _digest, critic: _critic, nativeAssociation: _association, decision, variants, ...publicRound } = round;
+export function prototypeRoundMetadata(round: PrototypeReviewRound,
+  evidence?: (item: PrototypeMedia) => Pick<PrototypeMediaView, "source" | "captureId">): PrototypeRoundView {
+  const { publicationKey: _key, inputDigest: _digest, captureKeys: _captureKeys, critic: _critic, nativeAssociation: _association, decision, variants, ...publicRound } = round;
   void _critic; void _association;
-  const media = (item: PrototypeMedia) => ({ ...item, available: false, url: null });
+  const media = (item: PrototypeMedia) => ({ id: item.id, mime: item.mime, bytes: item.bytes,
+    ...(evidence?.(item) ?? (item.source?.kind !== "checkout" && sourceForDigest(item.source, item.id) ? { source: item.source } : {})),
+    available: false, url: null });
   return { ...publicRound, ...(publicRound.telegramPost ? { telegramPost: safeTelegramPost(publicRound.telegramPost) } : {}), ...(_association ? { nativeAssociationState: !decision ? "pending" as const : nativeAssociationDecisionApproves(decision) ? "approved" as const : "refused" as const } : {}), variants: variants.map(v => ({ ...v,
     frames: v.frames.map(({ image, original, ...frame }) => ({ ...frame, image: media(image), ...(original ? { original: media(original) } : {}) })),
     videos: v.videos.map(video => ({ ...video, media: media(video.media) })) })),
@@ -34,9 +39,12 @@ export function prototypeRoundMetadata(round: PrototypeReviewRound): PrototypeRo
 export function prototypeReviewReplica(task: BoardTask): PrototypeReviewReplica | undefined {
   const summary = prototypeReviewSummary(task.prototypeReviews ?? []);
   return summary ? { summary, rounds: task.prototypeReviews!.map(round => {
-    const { telegramPost: _localPost, telegramPolls: _localPolls, ...metadata } = prototypeRoundMetadata({ ...round, taskId: task.id, project: task.project });
+    const { telegramPost: _localPost, telegramPolls: _localPolls, ...metadata } = prototypeRoundMetadata({ ...round, taskId: task.id, project: task.project },
+      // Wire labels are untrusted metadata. The receiving read strips
+      // checkout claims. No private witness crosses installations.
+      item => sourceForDigest(item.source, item.id) ? { source: item.source } : {});
     return metadata;
-  }) } : task.prototypeReviewReplica;
+  }) } : task.prototypeReviewReplica && normalizeReplicaSources(task.prototypeReviewReplica);
 }
 
 /** What the summary reads of a round: a stored round and its public view both carry it. */

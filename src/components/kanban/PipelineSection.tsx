@@ -1,5 +1,7 @@
 "use client";
 
+import { ReportPictures } from "@/components/feed/markdown";
+import { pictureSelector, stageMention } from "@/lib/reportMedia/mention";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { roleNameById } from "@/components/builderCopy";
@@ -122,6 +124,7 @@ export function StageReportLine({ pipeline, entry, names, shown = SHOWN_STAGE_FI
           ) : null}
         </ul>
       ) : null}
+      {entry.summary?.includes("![") ? <ReportPictures text={entry.summary} mention={entry.materialMention ? pictureSelector(entry.materialMention) : stageMention(pipeline.id, entry.seq)} /> : null}
       <StageLessonLine pipeline={pipeline} entry={entry} />
     </>
   );

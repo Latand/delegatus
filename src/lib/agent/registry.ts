@@ -7534,6 +7534,13 @@ export class AgentRegistry {
     return this.whenWriterHeld(correlation, write, correlate);
   }
 
+  /** A host handoff and publication of its prepared picture index must
+   * serialize on the same writer. File-only registries cannot provide it. */
+  async publishHostPictures(publish: () => void): Promise<void> {
+    if (this.sqliteMode !== "read" && this.sqliteMode !== "sqlite") throw new Error("host picture writer unavailable");
+    return this.deliveryWriteOrBusy({ label: "media.chat", waitDeadlineAt: Date.now() + 2000 }, publish);
+  }
+
   /** {@link deliveryWrite} for a coordinator step: the value, or
       {@link RegistryWriterBusyError} when the lock stayed held. */
   async deliveryWriteOrBusy<T>(correlation: { label: string; operationId?: string | null; waitDeadlineAt?: number }, write: () => T): Promise<T> {

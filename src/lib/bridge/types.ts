@@ -166,6 +166,7 @@ export function bridgeReportOriginLabel(origin: BridgeReportOrigin | undefined):
 export type CanonicalSeatConversationId = (conversationId: string) => string;
 
 export interface BridgeReportV1 {
+  materialMention?: string;
   /** Server-derived task links; absent on older rows. */
   cards?: string[];
   /** Monotonic, never reused — THE cursor unit. */
@@ -256,6 +257,7 @@ export interface BridgeReportTelegram {
 }
 
 export interface BridgeReportInput {
+  materialMention?: string;
   /** Server-derived task links; never accepted from MCP callers. */
   cards?: string[];
   /** Stable identity of the report. The same key always yields the same id,

@@ -1,7 +1,15 @@
 /*
- * Which picture paths a written text names. Free of every other module, so a
- * writer of reports or tasks can ask before anything heavier is loaded.
+ * Which picture paths a written text names. The file store loads only
+ * when a task actually names a picture.
  */
+
+/** Use only the adapter's own completed-message identity. */
+export function pictureItemId(item: Record<string, unknown> | undefined) {
+  const message = item?.message as { id?: unknown } | undefined;
+  const id = item?.type === "assistant" ? item.id || item.uuid || message?.id
+    : item?.type === "acpPictures" ? item.messageId : item?.id;
+  return typeof id === "string" && id.trim() && id.length <= 512 ? id : undefined;
+}
 
 /** A written path longer than this is not read as one. */
 const PATH_CHARS = 1024;
@@ -40,17 +48,4 @@ export function writtenPicturePaths(texts: readonly (string | null | undefined)[
     }
   }
   return [...found];
-}
-
-/**
- * Keeps the pictures a just-written record names, beside the write: the
- * caller neither waits nor fails, whatever happens to the pictures. `lane` is
- * the pipeline the record belongs to, when it has one.
- */
-export function keepReportPicturesSoon(record: unknown, lane?: string): void {
-  const written = writtenPicturePaths(recordTexts(record));
-  if (written.length === 0) return;
-  void import("./store").then(({ keepWrittenPictures }) => keepWrittenPictures(written, { lane })).catch((error) => {
-    console.warn(`[report-media] pictures were not kept: ${error instanceof Error ? error.message : String(error)}`);
-  });
 }

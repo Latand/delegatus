@@ -45,6 +45,10 @@ export interface PublishPrototypeInput {
   questions?: PrototypeQuestion[];
 }
 export interface PrototypeMedia {
+  /** Private local storage only. Removed by prototypeRoundMetadata. */
+  witness?: import("@/lib/artifact/materialWitness").MaterialReceipt;
+  /** Absent on media captured before checkout observations were recorded. */
+  source?: import("@/lib/artifact/materialSource").MaterialSource;
   id: string;
   mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "video/mp4" | "video/webm";
   bytes: number;
@@ -130,6 +134,8 @@ export interface PrototypeReviewRound {
   /** Stable publication key and argument digest survive source-file removal. */
   publicationKey: string;
   inputDigest: string;
+  /** Local publication coordinates → expected descriptor key, independent of signed labels. */
+  captureKeys?: Record<string, string>;
   critic?: PrototypeCriticPass;
   variants: PrototypeVariant[];
   questions?: PrototypeQuestion[];
@@ -164,8 +170,8 @@ export interface PrototypeTelegramPost {
   /** The seat wake that carried this failure occurrence to the project seat. */
   seatNotified?: { at: string; conversationId: string; seatEpoch: number | null };
 }
-export interface PrototypeMediaView extends PrototypeMedia { available: boolean; url: string | null }
-export interface PrototypeRoundView extends Omit<PrototypeReviewRound, "publicationKey" | "inputDigest" | "critic" | "nativeAssociation" | "priorDelegatedReport" | "decision" | "variants"> {
+export interface PrototypeMediaView extends Omit<PrototypeMedia, "witness"> { captureId?: string; available: boolean; url: string | null }
+export interface PrototypeRoundView extends Omit<PrototypeReviewRound, "publicationKey" | "inputDigest" | "captureKeys" | "critic" | "nativeAssociation" | "priorDelegatedReport" | "decision" | "variants"> {
   /** Enables revocation in the existing Decisions column; contains no kernel proof. */
   nativeAssociationState?: "pending" | "approved" | "refused";
   variants: Array<Omit<PrototypeVariant, "frames" | "videos"> & {

@@ -1,4 +1,4 @@
-import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
+import { taskPictures } from "@/lib/reportMedia/task";
 import { workspaceRoute, assertWorkspaceProject } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -56,14 +56,17 @@ async function workspacePATCH(
   const anonymous = refuseAnonymous(actor);
   if (anonymous) return anonymous;
 
+  const pictures = await taskPictures(body);
   const { id } = await ctx.params;
   const before: { status: string | null } = { status: null };
   const result = mutateTasks((tasks) => {
     assertWorkspaceProject(req, readMutationTask(tasks, id)?.project);
-    before.status = readMutationTask(tasks, id)?.status ?? null;
+    const prior = readMutationTask(tasks, id);
+    before.status = prior?.status ?? null;
     /* The dashboard is the operator; a group hide is refused for the task
        holding the project's orchestrator seat. */
     const outcome = patchTask(tasks, id, body, undefined, { actor: "operator", statusActor: OPERATOR_PAUSE_RESUME_ACTOR, seatHolding: taskSeatHoldingSnapshot(), workLinks: taskWorkLinkContext(loadPipelines), explicit: true });
+    if (outcome.ok) pictures.bind(outcome.task, prior);
     return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
   });
   /* The refusal's code and field travel with it, as they do over MCP, so a
@@ -74,7 +77,7 @@ async function workspacePATCH(
       { status: result.status },
     );
   }
-  if (Object.hasOwn(body, "text") || Object.hasOwn(body, "details")) keepReportPicturesSoon([result.task.text, result.task.details]);
+  await pictures.finish();
   /* An edit of what the task says or where it stands instructs its agents; a
      move, a colour, an icon, a link or a hide does not, and is not recorded. */
   if (TASK_REQUEST_FIELDS.some((field) => Object.hasOwn(body, field)) && directOperatorActivityAuthority(req).ok) {

@@ -539,6 +539,35 @@ describe("the full-screen viewer", () => {
     await act(async () => { fire("pointerup", to); });
   };
 
+  test("an open pair follows ancestry refresh and a failed refresh clears the old tip", async () => {
+    const read = pairRead();
+    const pair = read.rounds[0]!.variants[0]!.frames[0]!;
+    const lane = "ab12cd34";
+    const revision = "a".repeat(40);
+    pair.image.source = { kind: "checkout", digest: pair.image.id, lane, branch: "pipeline/layout-" + lane, revision, tree: "clean" };
+    pair.original!.source = { kind: "external" };
+    await mountReview(read);
+    await press('[data-prototype-tile="1:f0"]');
+    const label = () => lightbox()?.querySelector("[data-material-source]")?.textContent;
+    expect(label()).toContain("Default branch status unknown");
+    let available = true;
+    globalThis.fetch = (async (url: unknown) => {
+      if (!String(url).includes("?materialReach=")) return Response.json(read);
+      return available ? Response.json({ reach: { [revision]: { contains: true, branch: "trunk", tip: "e".repeat(40) } } })
+        : new Response(null, { status: 403 });
+    }) as unknown as typeof fetch;
+    const focus = () => act(async () => { dom.dispatchEvent(new dom.Event("focus")); });
+    await focus();
+    expect(label()).toContain("Commit in local origin/trunk");
+    await press('[data-lightbox-compare-side="before"]');
+    expect(label()).toBe("External material");
+    await press('[data-lightbox-compare-side="after"]');
+    available = false;
+    await focus();
+    expect(label()).toContain("Default branch status unknown");
+    expect(label()).not.toContain("trunk");
+  });
+
   test("tiles open the round gallery across variants and close back to the last shown tile", async () => {
     await mountReview(pairRead());
     await press('[data-prototype-tile="1:f1"]');
@@ -1335,4 +1364,31 @@ test.each([false, true])("none fits clears choices, asks for corrections without
   await press('[data-prototype-save]');
   expect(posts).toHaveLength(1);
   expect(posts[0]).toEqual({ reviewId: read.rounds[0]!.id, chosen: [], comment: "Simplify every frame.", reject: true });
+});
+
+test.each([false, true])("each side of a pair and the video show their own source, including retired bytes (phone: %s)", async phone => {
+  phoneLayout = phone;
+  const read = reviewRead();
+  const entry = read.rounds[0]!.variants[0]!;
+  const lane = "ab12cd34";
+  const source = { kind: "checkout" as const, digest: entry.frames[0]!.image.id, lane, branch: "pipeline/layout-" + lane, revision: "a".repeat(40), tree: "dirty" as const };
+  entry.frames[0]!.image.source = source;
+  entry.frames[0]!.original = { ...media("b"), source: { kind: "external" } };
+  const video = { ...source, digest: media("c").id, revision: "c".repeat(40), tree: "clean" as const };
+  entry.videos.push({ media: { ...media("c"), mime: "video/mp4", source: video }, caption: "Motion" });
+  const base = { branch: "trunk", tip: "e".repeat(40) };
+  globalThis.fetch = (async (url: unknown) => Response.json(String(url).includes("?materialReach=")
+    ? { reach: { [source.revision]: { ...base, contains: true }, [video.revision]: { ...base, contains: false } } }
+    : read)) as unknown as typeof fetch;
+  const host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host);
+  await act(async () => { root!.render(<PrototypeReview taskId="task-1" reviewId={null} taskTitle="Layout" onClose={() => {}} />); });
+  const text = (tile: string) => document.querySelector('[data-prototype-tile="' + tile + '"]')?.textContent;
+  expect(text("1:f0")).toContain("External material");
+  expect(text("1:f0")).toContain(source.branch);
+  expect(text("1:f0")).toContain("Local changes");
+  expect(text("1:f0")).toContain("Commit in local origin/trunk");
+  expect(text("1:v0")).toContain("Commit absent from local origin/trunk");
+  expect(text("2:f0")).toContain("Source not recorded");
+  await act(async () => setLocale("uk"));
+  expect(text("1:v0")).toContain("Коміту немає");
 });

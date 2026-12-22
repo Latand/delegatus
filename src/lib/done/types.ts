@@ -11,6 +11,10 @@ export type DoneItemKind = "pr" | "pipeline" | "task" | "deploy" | "report" | "l
 export type DoneItemLook = "visible" | "technical" | "closed" | "deploy" | "publication" | "incident" | "limit";
 
 export interface DoneFrame {
+  captureId?: string;
+  beforeCaptureId?: string;
+  source?: import("@/lib/artifact/materialSource").MaterialSource;
+  beforeSource?: import("@/lib/artifact/materialSource").MaterialSource;
   /** Where the bytes load from, relative to the Viewer's own origin. */
   src: string;
   /** The same picture before the change, when the lane published a pair. */

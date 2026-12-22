@@ -1,3 +1,4 @@
+import { fixtureUuid } from "@/lib/testing/fixtureUuid";
 import { idleWindowFixture } from "./fixtures/idleEventWindow";
 import { readHostExit, withHostStopOrigin } from "./hostExit";
 import { fakeAgentMemory, fakeHostMemory } from "./fixtures/agentMemory";
@@ -497,6 +498,34 @@ describe("CopilotAcpHost", () => {
     expect(events!.find((event) => event.kind === "delta")).toMatchObject({ turnId, text: "Hi " });
     expect(events!.filter((event) => event.kind === "item").map((event) => (event as { phase: string }).phase)).toEqual(["started", "completed"]);
     await host.release();
+  });
+
+  test("split assistant path without a message id ends in one durable refusal", async () => {
+    const child = new FakeCopilot();
+    child.sessionId = fixtureUuid(52);
+    child.sessionNewResult = { sessionId: child.sessionId };
+    const ledger = path.join(sandbox, "split-picture");
+    const opts = options(child, { eventStore: new FileRuntimeEventStore(ledger) });
+    const host = await CopilotAcpHost.start(opts);
+    try {
+      await host.send({ id: "split-picture", text: "work" });
+      await until(() => child.prompts.length === 1, "picture prompt");
+      for (const text of ["![frame](/fixture/pa", "nel.png)"]) {
+        child.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+      }
+      child.finishPrompt("end_turn");
+      await until(async () => (await host.health()).status === "idle", "idle");
+      const events = new FileRuntimeEventStore(ledger).load(child.sessionId);
+      const markers = events.filter(event => event.kind === "item" && event.phase === "completed");
+      expect(markers).toHaveLength(1);
+      const event = markers[0]!;
+      if (event.kind !== "item") throw new Error("missing terminal picture");
+      expect(event.item).toEqual({ type: "acpPictureUnavailable" });
+      const { chatPictureOutcome } = await import("@/lib/reportMedia/chat");
+      const conversationId = "conversation_fixture";
+      expect(await chatPictureOutcome(conversationId, { ...event, conversationId },
+        { conversationMemberships: () => [] }, () => null, () => true, { replay: true })).toBe("unavailable-unbound");
+    } finally { await host.release(); }
   });
 
   test("quota rejection emits exhausted limits evidence and ends the turn as an error", async () => {

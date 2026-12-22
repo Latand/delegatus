@@ -21,7 +21,7 @@ import { noteStateCommit, setStateFreeBytesProbeForTests, stateWriteHealth } fro
 import { readSeatTickState, writeSeatTickState } from "@/lib/monitor/seatTickState";
 import { buildPipeline, findPipelineRecord, savePipelines, withPipelineMutation } from "@/lib/pipelines/store";
 
-import { updateRemoteProjects } from "./boardLinks";
+import { updateRemoteProjects, writeTaskCursor } from "./boardLinks";
 import { linkedContext, runsElsewhere } from "./linked";
 import { installPrefix, nextStamp, STAMP_PATTERN } from "./stamp";
 import { applyTaskRows, resetRowBudgetsForTests } from "./taskApply";
@@ -50,7 +50,7 @@ afterEach(() => {
 });
 
 /** An install that shares `key` with one linked peer, without any network. */
-function linkedInstall(options: { link?: boolean } = {}) {
+function linkedInstall(options: { link?: boolean; fixedIds?: boolean } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-task-sync-"));
   roots.push(root);
   const state = path.join(root, "state");
@@ -60,10 +60,12 @@ function linkedInstall(options: { link?: boolean } = {}) {
   fs.writeFileSync(path.join(state, "project-remotes.json"), JSON.stringify({ schemaVersion: 1, remotes: { [key]: remote } }));
   fs.writeFileSync(path.join(state, "links/self.json"), JSON.stringify({ v: 1, installId: SELF, label: "alpha", publicUrl: null, check: null }));
   fs.writeFileSync(path.join(state, "links/shared.json"), JSON.stringify({ v: 1, all: false, projects: [key] }));
-  fs.writeFileSync(path.join(state, "links/peers.json"), JSON.stringify({ v: 1, peers: [{ id: PEER, url: "https://beta.example.test", token: "t".repeat(43), grantId: randomUUID(), install: PEER, label: "beta", store: randomUUID(), state: "active", lastCall: null, error: null }] }));
+  const store = options.fixedIds ? THIRD : randomUUID();
+  const grantId = options.fixedIds ? ["0d0d0d0d", "4444", "4444", "8444", "444444444444"].join("-") : randomUUID();
+  fs.writeFileSync(path.join(state, "links/peers.json"), JSON.stringify({ v: 1, peers: [{ id: PEER, url: "https://beta.example.test", token: "t".repeat(43), grantId, install: PEER, label: "beta", store, state: "active", lastCall: null, error: null }] }));
   const file = path.join(state, "tasks.json");
   mutateTasks(() => ({ tasks: [], result: null }), file);
-  if (options.link !== false) updateRemoteProjects(PEER, [{ key, name: "widget" }], randomUUID());
+  if (options.link !== false) updateRemoteProjects(PEER, [{ key, name: "widget" }], options.fixedIds ? store : randomUUID());
   return { state, file, db: path.join(state, "state.sqlite") };
 }
 
@@ -919,4 +921,175 @@ test("linked prototype stamps include aliased peer rows and preserve exact legac
     peerDatabase.close();
     expect(JSON.parse(unchanged.value_json)).toEqual(legacy);
   } finally { resetProjectAliasesForTests(); }
+});
+
+test("owner capability replay fills only absent media sources at an equal stamp", () => {
+  const instant = "2026-10-12T10:00:00Z";
+  setSystemTime(new Date(instant));
+  const { file } = linkedInstall();
+  const id = ["22222222", "2222", "4222", "8222", "222222222222"].join("-");
+  const round: PrototypeReviewRound = { id: "pr_" + "e".repeat(32), taskId: id, project: key, title: "Test", createdAt: instant,
+    source: { conversationId: null }, publicationKey: "fixture", inputDigest: "fixture",
+    variants: [{ number: 1, name: "One", description: "One", videos: [],
+      frames: [{ caption: "Preview", image: { id: "a".repeat(64), mime: "image/png", bytes: 42, source: { kind: "external" } } }] }] };
+  const task: BoardTask = { id, machine: PEER, project: key, status: "inbox", placement: "unplaced",
+    text: "One", createdAt: instant, updatedAt: instant, assignments: [], prototypeReviews: [round] };
+  const encode = (peerTaskWireVersion: number) => decodeWireRow(encodeTask(task, { id: PEER, prefix: peerLink.prefix }, { peerTaskWireVersion }).row) as WireTask;
+  const legacy = encode(7);
+  const current = encode(9);
+  expect(applyTaskRows([legacy], peerLink, { filePath: file }).changed).toBe(1);
+  const conflict = structuredClone(current);
+  conflict.prototypeReviewReplica!.rounds[0]!.title = "Other";
+  expect(applyTaskRows([conflict], peerLink, { filePath: file }).changed).toBe(0);
+  expect(applyTaskRows([current], peerLink, { filePath: file }).changed).toBe(1);
+  expect(find(file, id)?.prototypeReviewReplica).toEqual(current.prototypeReviewReplica);
+  expect(find(file, id)?.sync?.s.text).toBe(current.s.text);
+  for (const replay of [current, legacy]) expect(applyTaskRows([replay], peerLink, { filePath: file }).changed).toBe(0);
+  legacy.s.text = nextStamp(current.s.text, Date.parse(instant) + 1, peerLink.prefix);
+  legacy.text = "Edited";
+  expect(applyTaskRows([legacy], peerLink, { filePath: file }).changed).toBe(1);
+  expect(find(file, id)?.text).toBe("Edited");
+  expect(find(file, id)?.prototypeReviewReplica).toEqual(current.prototypeReviewReplica);
+});
+
+test("240 full captions keep the waiting form through v7, a consumed v8 cursor and a cold restart", () => {
+  const instant = "2026-10-12T10:00:00Z";
+  setSystemTime(new Date(instant));
+  const { file } = linkedInstall({ fixedIds: true });
+  const id = ["22222222", "2222", "4222", "8222", "222222222222"].join("-");
+  const lane = "ab12cd34";
+  const round: PrototypeReviewRound = { id: "pr_" + "e".repeat(32), taskId: id, project: key, title: "Test", createdAt: instant,
+    source: { conversationId: null, pipelineId: lane }, publicationKey: "fixture", inputDigest: "fixture",
+    variants: [{ number: 1, name: "One", description: "One", videos: [],
+      frames: Array.from({ length: 240 }, (_, n) => {
+        const digest = (n + 1).toString(16).padStart(64, "0");
+        return { caption: "ш".repeat(200), width: 1440, lang: "uk", image: { id: digest, bytes: 42, mime: "image/png",
+          source: { kind: "checkout", lane, branch: "pipeline/layout-" + lane, revision: "a".repeat(40), tree: "clean", digest } } };
+      }) }] };
+  const task: BoardTask = { id, machine: PEER, project: key, status: "inbox", placement: "unplaced",
+    text: "One", createdAt: instant, updatedAt: instant, assignments: [], prototypeReviews: [round] };
+  expect(Buffer.byteLength(JSON.stringify(prototypeReviewReplica(task)))).toBeGreaterThan(MAX_WIRE_ROW_BYTES);
+  // Fill captions up to a precise UTF-8 byte budget without changing
+  // identities or relying on a particular JSON field order.
+  const padded = structuredClone(task);
+  const frames = padded.prototypeReviews![0]!.variants[0]!.frames;
+  const encodeCurrent = () => encodeTask(padded, { id: PEER, prefix: peerLink.prefix }, { peerTaskWireVersion: 9 });
+  for (const frame of frames) frame.caption = "";
+  const fixed = encodeCurrent().bytes;
+  for (const limit of [MAX_WIRE_ROW_BYTES - 1, MAX_WIRE_ROW_BYTES, MAX_WIRE_ROW_BYTES + 1]) {
+    let extra = limit - fixed;
+    for (const frame of frames) {
+      const n = Math.min(extra, 600);
+      frame.caption = "界".repeat(Math.floor(n / 3)) + (n % 3 === 2 ? "ш" : n % 3 ? "a" : "");
+      extra -= n;
+    }
+    expect(extra).toBe(0);
+    const { row, bytes } = encodeCurrent();
+    const raw = { ...row, prototypeReviewReplica: prototypeReviewReplica(padded) };
+    expect(Buffer.byteLength(JSON.stringify(raw))).toBe(limit);
+    if (limit > MAX_WIRE_ROW_BYTES) {
+      expect(() => decodeWireRow(raw)).toThrow("size");
+      expect(bytes).toBeLessThan(MAX_WIRE_ROW_BYTES);
+    } else expect(bytes).toBe(limit);
+    const decoded = decodeWireRow(row) as WireTask;
+    const kept = decoded.prototypeReviewReplica!.rounds[0]!.variants[0]!.frames;
+    expect(kept).toHaveLength(240);
+    expect(kept.every(frame => !!frame.image.source)).toBe(limit <= MAX_WIRE_ROW_BYTES);
+  }
+  const complete = decodeWireRow(encodeTask(task, { id: PEER, prefix: peerLink.prefix }, { peerTaskWireVersion: 8 }).row) as WireTask;
+  const stranded = structuredClone(complete);
+  stranded.prototypeReviewReplica!.rounds = [];
+  stranded.prototypeReviewReplica!.historyTruncated = true;
+  expect(applyTaskRows([stranded], peerLink, { filePath: file }).changed).toBe(1);
+  const changed = structuredClone(complete);
+  changed.prototypeReviewReplica!.summary.title = "Conflict";
+  expect(applyTaskRows([changed], peerLink, { filePath: file }).changed).toBe(0);
+  writeTaskCursor(PEER, THIRD, { pull: [12], pushed: [12], pullCovered: [key], pushCovered: [key], boardReplayVersion: 1, materialReplay: 1 }, 8);
+  const data = path.join(path.dirname(file), "material-replay.json");
+  fs.writeFileSync(data, JSON.stringify({ complete, key, self: SELF, peer: PEER, store: THIRD, instant }));
+  // Use two cold exchanges. No intervening task edit or capability bump.
+  for (const phase of ["repair", "restart"]) {
+    const child = spawnSync(process.execPath, ["-e", `
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import { TaskExchange } from "./src/lib/links/taskExchange";
+      import { readTaskCursor } from "./src/lib/links/boardLinks";
+      import { installPrefix } from "./src/lib/links/stamp";
+      import { shutdownTaskPageWorker } from "./src/lib/links/taskPageWorker";
+      import { loadTasks } from "./src/lib/tasks/store";
+      const { complete, key, self, peer, store, instant } = JSON.parse(fs.readFileSync(process.env.REPLAY_INPUT, "utf8"));
+      Date.now = () => Date.parse(instant);
+      const linked = new Set([key]);
+      try {
+        const exchange = new TaskExchange({ id: peer, store, install: peer }, { id: self, prefix: installPrefix(self) });
+        const req = await exchange.request(linked);
+        if (process.env.REPLAY_PHASE === "repair") {
+          assert.deepEqual(req.tasks, { after: null, scan: { p: [key], after: "" } });
+          assert.equal(req.push.scan, null);
+          await exchange.accept({ taskWireVersion: 8, tasks: { rows: [complete], at: [13], scan: null },
+            ack: { push: req.push.scan } }, linked);
+          exchange.save(Date.now());
+        } else {
+          assert.deepEqual(req.tasks, { after: [13] });
+          assert.equal(req.push?.scan, undefined);
+        }
+        const held = readTaskCursor(peer, store);
+        assert.equal(held.materialReplay, 2);
+        assert.deepEqual(held.pullCovered, [key]);
+        assert.deepEqual(held.pushCovered, [key]);
+        assert.equal(loadTasks().find(t => t.id === complete.id).prototypeReviewReplica.rounds[0].variants[0].frames.length, 240);
+      } finally { await shutdownTaskPageWorker(); }
+    `], { cwd: path.resolve(import.meta.dir, "../../.."), encoding: "utf8", timeout: 15000,
+      env: { ...process.env, REPLAY_INPUT: data, REPLAY_PHASE: phase } });
+    expect({ phase, code: child.status, error: child.status === 0 ? "" : child.stderr }).toEqual({ phase, code: 0, error: "" });
+  }
+  expect(applyTaskRows([complete], peerLink, { filePath: file }).changed).toBe(0);
+  expect(find(file, id)?.sync?.s.text).toBe(stranded.s.text);
+  expect(applyTaskRows([stranded], peerLink, { filePath: file }).changed).toBe(0);
+  for (const version of [7, 8, 9, 8, 7]) {
+    const { row, bytes } = encodeTask(task, { id: PEER, prefix: peerLink.prefix }, { peerTaskWireVersion: version });
+    expect(bytes).toBeLessThanOrEqual(MAX_WIRE_ROW_BYTES);
+    const decoded = decodeWireRow(JSON.parse(JSON.stringify(row))) as WireTask;
+    expect(decoded.prototypeReviewReplica?.rounds[0]?.variants[0]?.frames).toHaveLength(240);
+    expect(decoded.prototypeReviewReplica?.summary.waitingReviewId).toBe(round.id);
+    expect(decoded.prototypeReviewReplica?.historyTruncated).toBeUndefined();
+    const before = find(file, id);
+    expect(applyTaskRows([decoded], peerLink, { filePath: file }).changed).toBe(before ? 0 : 1);
+    expect(find(file, id)?.prototypeReviewReplica?.rounds[0]?.id).toBe(round.id);
+    expect(round.variants[0]!.frames[239]!.image.source?.kind).toBe("checkout");
+  }
+}, 35000);
+
+test("owner repairs a mixed early v8 projection only when the form and all surviving sources agree", () => {
+  const instant = "2026-10-12T10:00:00Z";
+  setSystemTime(new Date(instant));
+  const { file } = linkedInstall({ fixedIds: true });
+  const id = ["22222222", "2222", "4222", "8222", "222222222222"].join("-");
+  const lane = "ab12cd34";
+  const digest = "c".repeat(64);
+  const image = { id: digest, bytes: 42, mime: "image/png" as const, source: {
+    kind: "checkout" as const, digest, lane, branch: "pipeline/layout-" + lane, revision: "a".repeat(40), tree: "clean" as const } };
+  const round: PrototypeReviewRound = { id: "pr_" + "e".repeat(32), taskId: id, project: key, title: "Test", createdAt: instant,
+    source: { conversationId: null, pipelineId: lane }, publicationKey: "fixture", inputDigest: "fixture",
+    variants: [{ number: 1, name: "One", description: "Pair",
+      frames: [{ caption: "Pair", image, original: { ...image, source: { kind: "external" } } }],
+      videos: [{ caption: "Video", media: { ...image, mime: "video/webm", source: { kind: "unknown", lane } } }] }] };
+  const task: BoardTask = { id, machine: PEER, project: key, status: "inbox", placement: "unplaced",
+    text: "One", createdAt: instant, updatedAt: instant, assignments: [], prototypeReviews: [round] };
+  const encode = (peerTaskWireVersion: number) => decodeWireRow(JSON.parse(JSON.stringify(
+    encodeTask(task, { id: PEER, prefix: peerLink.prefix }, { peerTaskWireVersion }).row))) as WireTask;
+  const full = encode(9);
+  const old = structuredClone(full);
+  const variant = (row: WireTask) => row.prototypeReviewReplica!.rounds[0]!.variants[0]!;
+  Reflect.deleteProperty(variant(old).frames[0]!.image.source!, "digest");
+  const apply = (row: WireTask, link = peerLink) => applyTaskRows([decodeWireRow(row)], link, { filePath: file }).changed;
+  expect(apply(old)).toBe(1);
+  expect(apply(full, { ...peerLink, install: THIRD })).toBe(0);
+  const conflict = structuredClone(full);
+  variant(conflict).videos[0]!.media.source = { kind: "external" };
+  expect(apply(conflict)).toBe(0);
+  expect(apply({ ...full, text: "Other" })).toBe(0);
+  expect(apply(full)).toBe(1);
+  for (const replay of [old, encode(7), encode(8), full]) expect(apply(replay)).toBe(0);
+  expect(find(file, id)?.prototypeReviewReplica).toEqual(full.prototypeReviewReplica);
 });

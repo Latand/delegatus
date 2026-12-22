@@ -24,6 +24,7 @@ export { reportCardRefs, type ReportLogCard };
  */
 
 export interface ReportLogEntry {
+  materialMention?: string;
   seq: number;
   at: string;
   class: BridgeReportClass;
@@ -134,6 +135,7 @@ export function readProjectReportLog(
     ...base,
     entries: page.reports.map((report) => ({
       seq: report.seq,
+      ...(report.materialMention ? { materialMention: report.materialMention } : {}),
       at: report.at,
       /* Legacy confirmation rows never reach a page. */
       class: report.class as BridgeReportClass,

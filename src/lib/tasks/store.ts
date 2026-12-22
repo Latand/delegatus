@@ -287,6 +287,14 @@ function coerceTask(value: unknown, canonical = canonicalProject): BoardTask | n
     createdAt: raw.createdAt!,
     updatedAt: raw.updatedAt!,
   };
+  if (task.materialPictures !== undefined) {
+    const sides = task.materialPictures;
+    if (!sides || typeof sides !== "object" || Array.isArray(sides) || Object.keys(sides).length > 64
+      || Object.entries(sides).some(([key, side]) => !/^[a-f0-9]{64}$/.test(key) || !side
+        || !["unavailable-missing", "unavailable-unprepared"].includes(side.fallback)
+        || Object.keys(side).some(field => field !== "mention" && field !== "fallback")
+        || (side.mention !== undefined && (typeof side.mention !== "string" || !/^[a-f0-9]{64}$/.test(side.mention))))) delete task.materialPictures;
+  }
   if (raw.prototypeReviewEvictions !== undefined) {
     const evictions = raw.prototypeReviewEvictions;
     const valid = Array.isArray(evictions) && evictions.length <= TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT && evictions.every(item => !!item && typeof item === "object"

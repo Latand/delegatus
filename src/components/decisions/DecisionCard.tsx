@@ -3,6 +3,7 @@
 import { CircleCheck, GalleryHorizontalEnd, Loader2, MessageCircleQuestionMark, RotateCw, ZoomIn, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
+import { MaterialSourceLine, useRoundReach } from "@/components/preview/MaterialSourceLine";
 import { ImageGalleryProvider, Lightbox, type GalleryImage } from "@/components/feed/Lightbox";
 import { Check, ChevronDown } from "@/components/icons";
 import { MicButtonView } from "@/components/MicButton";
@@ -73,6 +74,9 @@ function OriginLine({ decision, origin }: { decision: OperatorDecisionView; orig
 function Thumbs({ decision, small }: { decision: OperatorDecisionView; small: boolean }) {
   const { t } = useLocale();
   const [viewer, setViewer] = useState<{ image: GalleryImage; gallery: GalleryImage[] } | null>(null);
+  const [broken, setBroken] = useState<ReadonlySet<string>>(new Set());
+  const recorded = decision.variants.some(variant => variant.frames.some(frame => frame.image.source?.kind === "checkout"));
+  const { reach, pending: checking } = useRoundReach(decision.taskId ?? "", recorded && decision.taskId ? decision.id : null);
   const w = small ? 150 : 176;
   const h = Math.round(w * 0.6);
   const open = (number?: number) => {
@@ -81,8 +85,9 @@ function Thumbs({ decision, small }: { decision: OperatorDecisionView; small: bo
       return;
     }
     const gallery = roundGallery(t, decision);
-    const first = decision.variants.find((variant) => variant.number === number)?.frames.find((entry) => entry.image.available && entry.image.url)?.image.url;
-    const image = gallery.find((entry) => entry.src === first) ?? gallery[0];
+    const first = decision.variants.find((variant) => variant.number === number)?.frames.find((entry) => entry.image.available && entry.image.url);
+    const at = decision.variants.flatMap(variant => variant.frames).findIndex(frame => frame === first);
+    const image = gallery.find(entry => entry.at === at) ?? gallery[0];
     if (image) setViewer({ image, gallery });
   };
   const opens = decision.taskId !== null || decision.variants.some((variant) => variant.frames.some((entry) => entry.image.available && entry.image.url));
@@ -90,12 +95,13 @@ function Thumbs({ decision, small }: { decision: OperatorDecisionView; small: bo
     <div data-decision-thumbs="" className="flex min-w-0 flex-wrap items-end gap-2">
       {decision.variants.map((variant) => {
         const frame = variant.frames.find((entry) => entry.image.available && entry.image.url);
+        const observation = frame && !broken.has(frame.image.id) ? frame.image.source : undefined;
         const zooms = decision.taskId !== null || Boolean(frame);
         const picture = (
           <span className="relative block overflow-hidden rounded-control border border-border bg-sunken" style={{ width: w, height: h }}>
-            {frame?.image.url ? (
+            {checking ? <span role="status">{t("material.checking")}</span> : frame?.image.url ? (
               // eslint-disable-next-line @next/next/no-img-element -- a stored prototype frame served by the review's own route
-              <img data-decision-thumb={variant.number} src={frame.image.url} alt="" style={{ width: w, height: h, maxWidth: "none" }} className="block object-cover object-top" />
+              <img data-decision-thumb={variant.number} src={frame.image.url} alt="" onError={() => setBroken(old => new Set(old).add(frame.image.id))} style={{ width: w, height: h, maxWidth: "none" }} className="block object-cover object-top" />
             ) : null}
             <span className="absolute left-1 top-1 inline-flex h-5 min-w-5 items-center justify-center rounded-sm bg-accent px-1 text-caption font-bold text-white">{variant.number}</span>
             {zooms ? <ZoomIn aria-hidden className="absolute bottom-1 right-1 h-4 w-4 rounded-sm bg-card/90 p-0.5 text-secondary" /> : null}
@@ -108,7 +114,10 @@ function Thumbs({ decision, small }: { decision: OperatorDecisionView; small: bo
                 {picture}
               </button>
             ) : picture}
-            <figcaption className="truncate text-label text-secondary" style={{ maxWidth: w }}>{variant.name}</figcaption>
+            <figcaption className="text-label text-secondary" style={{ maxWidth: w }}>
+              <span className="block truncate">{variant.name}</span>
+              {frame && <MaterialSourceLine source={observation} reach={observation?.kind === "checkout" ? reach[observation.revision] : undefined} />}
+            </figcaption>
           </figure>
         );
       })}
@@ -119,7 +128,7 @@ function Thumbs({ decision, small }: { decision: OperatorDecisionView; small: bo
       ) : null}
       {viewer ? (
         <ImageGalleryProvider value={() => viewer.gallery}>
-          <Lightbox src={viewer.image.src} alt={viewer.image.alt} caption={viewer.image.caption} detail={viewer.image.detail} onClose={() => setViewer(null)} />
+          <Lightbox at={viewer.image.at} materialReach={reach} src={viewer.image.src} alt={viewer.image.alt} caption={viewer.image.caption} detail={viewer.image.detail} onClose={() => setViewer(null)} />
         </ImageGalleryProvider>
       ) : null}
     </div>

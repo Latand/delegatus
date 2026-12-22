@@ -56,6 +56,77 @@ async function input(key: string): Promise<PublishPrototypeInput & { variants: N
 async function publish(body: PublishPrototypeInput) { const response = await publishPOST(request("/api/prototype-reviews",body)); expect(response.status).toBe(200); return (await response.json()).reviewId as string; }
 async function read() { return (await (await reviewGET(request(`/api/tasks/${TASK}/prototypes`),TASK)).json()) as PrototypeReviewRead; }
 
+test("a revoked task picture cannot become another review through the report cache or its aliases", async () => {
+  const { POST } = await import("@/app/api/tasks/route");
+  const { PATCH } = await import("@/app/api/tasks/[id]/route");
+  const { taskPictureLinks } = await import("@/lib/reportMedia/taskLink");
+  const { keptReportRow } = await import("@/lib/reportMedia/lookup");
+  const home = await source();
+  const prior = process.env.XDG_CACHE_HOME;
+  const cache = path.join(home, "cache");
+  const storage = path.join(home, "storage");
+  await fs.mkdir(storage);
+  await fs.symlink(storage, cache);
+  process.env.XDG_CACHE_HOME = cache;
+  try {
+    const file = path.join(await routeSource(), "private.png");
+    await fs.writeFile(file, PNG);
+    const create = () => POST(request("/api/tasks", { project: "project-b", placement: "unplaced",
+      clientRequestId: "private-source", text: "Source\n" + file }));
+    const response = await create();
+    expect(response.status).toBe(200);
+    const { task: origin } = await response.json();
+    const url = taskPictureLinks(origin)[0]!.src;
+    const mention = new URL(url, "http://localhost").searchParams.get("mention")!;
+    const kept = keptReportRow(file, mention)!;
+    expect(kept.row.taskPicture).toBe(true);
+    await fs.unlink(file);
+    const history = await imageGET(request(url));
+    expect(history.status).toBe(200);
+    expect(Buffer.from(await history.arrayBuffer())).toEqual(PNG);
+    const removed = await PATCH(new NextRequest("http://localhost/api/tasks/" + origin.id, {
+      method: "PATCH", headers: request("/").headers, body: JSON.stringify({ text: "Source removed" }),
+    }), { params: Promise.resolve({ id: origin.id }) });
+    expect(removed.status).toBe(200);
+    expect((await (await create()).json()).task.id).toBe(origin.id);
+    expect((await imageGET(request(url))).status).toBe(404);
+
+    const real = await fs.realpath(kept.copy);
+    const alias = path.join(home, "v1-frame.png");
+    await fs.symlink(real, alias);
+    const ordinary = path.join(home, "independent.png");
+    await fs.writeFile(ordinary, PNG);
+    const variant = { number: 1, name: "Layout", description: "Independent capture" };
+    const body = { taskId: TASK, title: "Check source" };
+    for (const [i, candidate] of [kept.copy, real, alias].entries()) {
+      for (const original of [false, true]) {
+        const frame = original ? { path: ordinary, originalPath: candidate } : { path: candidate };
+        const attempt = { ...body, clientRequestId: "cache-" + i + "-" + original,
+          variants: [{ ...variant, frames: [{ ...frame, caption: "Frame" }] }] };
+        for (let retry = 0; retry < 2; retry++) {
+          const denied = await publishPOST(request("/api/prototype-reviews", attempt));
+          expect(denied.status).toBe(403);
+          expect((await denied.json()).error).toContain("outside what Delegatus reads");
+        }
+      }
+    }
+    const dir = await source();
+    await fs.symlink(real, path.join(dir, "v1-shot.png"));
+    expect((await publishPOST(request("/api/prototype-reviews", { ...body, dir,
+      clientRequestId: "cache-dir", variants: [variant] }))).status).toBe(403);
+    expect((await read()).rounds).toHaveLength(0);
+    const approved = { ...body, clientRequestId: "independent",
+      variants: [{ ...variant, frames: [{ path: ordinary, caption: "Frame" }] }] };
+    const id = await publish(approved);
+    await fs.unlink(ordinary);
+    expect(await publish(approved)).toBe(id);
+    expect((await read()).rounds).toHaveLength(1);
+  } finally {
+    if (prior === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = prior;
+  }
+});
+
 test("a waiting prototype review serves its stored frame after the source attempt expires", async () => {
   const root = await directory(process.env.HOME!, "llv-stage-retention-");
   const image = path.join(root, "frame.png"), bytes = Buffer.concat([PNG, Buffer.from("retained review")]);

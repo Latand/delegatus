@@ -95,23 +95,27 @@ export const MCP_SERVER_NAME = "viewer";
 
 /** Durable MCP replies can predate receipt scrubbing. Re-project Telegram
     failure details on fresh answers and receipt replays alike. */
-function safePrototypeTelegramReceipts(value: unknown, seen = new WeakMap<object, unknown>(), depth = 0): unknown {
+function safePrototypeTelegramReceipts(value: unknown, allowCapture: boolean, seen = new WeakMap<object, unknown>(), depth = 0): unknown {
   if (!value || typeof value !== "object" || depth > 32) return value;
   const prior = seen.get(value);
   if (prior) return prior;
   if (Array.isArray(value)) {
     const output: unknown[] = [];
     seen.set(value, output);
-    for (const item of value) output.push(safePrototypeTelegramReceipts(item, seen, depth + 1));
+    for (const item of value) output.push(safePrototypeTelegramReceipts(item, allowCapture, seen, depth + 1));
     return output;
   }
   const source = value as Record<string, unknown>;
   const output: Record<string, unknown> = {};
   seen.set(value, output);
   for (const [key, item] of Object.entries(source)) {
+    // A cached task/form reply may predate independent observations.
+    // Only the local projection emits a per-side capture identifier.
+    if (key === "witness" || (key === "source" && (item as { kind?: string } | null)?.kind === "checkout"
+      && (!allowCapture || typeof source.captureId !== "string" || !/^[a-f0-9]{64}$/.test(source.captureId)))) continue;
     output[key] = key === "telegramPost" && item && typeof item === "object"
       ? safeTelegramPost(item as import("@/lib/prototypeReview/types").PrototypeTelegramPost)
-      : safePrototypeTelegramReceipts(item, seen, depth + 1);
+      : safePrototypeTelegramReceipts(item, allowCapture, seen, depth + 1);
   }
   return output;
 }
@@ -3247,7 +3251,8 @@ export function createMcpToolService(
         : Math.max(0, context.deadlineAt - Date.now());
       const finish = (result: McpToolResult, outcome: McpTimingOutcome, unfinishedAgeMs?: number): McpToolResult => {
         if (typedTool === "read_prototype_review" || typedTool === "resend_prototype_review_telegram") {
-          result = safePrototypeTelegramReceipts(result) as McpToolResult;
+          const allowCapture = result.ok && (!result.replayed || !!context.refreshPrototypeFormReceipt);
+          result = safePrototypeTelegramReceipts(result, allowCapture) as McpToolResult;
         }
         // Retained answers may predate the linked seat's destination fields.
         if (result.ok && (typedTool === "send_message_to_orchestrator" || typedTool === "message_receipt")

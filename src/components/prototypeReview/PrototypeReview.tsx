@@ -4,6 +4,8 @@ import { CornerDownRight, Film, GalleryHorizontalEnd, MessageCircleQuestionMark,
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 
+import { MaterialSourceLine, useRoundReach } from "@/components/preview/MaterialSourceLine";
+import type { MaterialReach } from "@/lib/artifact/materialSource";
 import { ImageGalleryProvider, Lightbox, type GalleryImage } from "@/components/feed/Lightbox";
 import { Check, CircleCheck, X } from "@/components/icons";
 import { Z } from "@/components/layers";
@@ -70,8 +72,13 @@ function slidesOf(round: PrototypeRoundView): Slide[] {
 const shown = (media: PrototypeMediaView | undefined, broken: ReadonlySet<string>): media is PrototypeMediaView & { url: string } =>
   Boolean(media?.available && media.url && !broken.has(media.id));
 
-/** The pictures the full-screen viewer steps through: every frame of the
-    round in tile order. A pair is one picture whose original the viewer swaps in place. */
+function materialOf(item: PrototypeMediaView, reach: Record<string, MaterialReach>, broken: ReadonlySet<string>) {
+  const source = broken.has(item.id) ? undefined : item.source;
+  return { source, reach: source?.kind === "checkout" ? reach[source.revision] : undefined };
+}
+
+/** Freeze the pictures in tile order. The latest reachability stays live
+ * as the viewer switches between the original and the change. */
 function galleryOf(t: TFunction, round: PrototypeRoundView, slides: readonly Slide[], broken: ReadonlySet<string>): GalleryImage[] {
   return slides.flatMap((slide): GalleryImage[] => {
     if (!slide.frame) return [];
@@ -83,9 +90,9 @@ function galleryOf(t: TFunction, round: PrototypeRoundView, slides: readonly Sli
     const place = `${at + 1} / ${frames.length}`;
     const changed = shown(image, broken);
     const before = shown(original, broken);
-    if (changed && before) return [{ src: image.url, alt: named("changed"), caption: named("changed"), detail: round.title, place, owner: null, at, before: { src: original.url, alt: named("original"), caption: named("original") } }];
-    if (changed) return [{ src: image.url, alt: named(original ? "changed" : undefined), caption: named(original ? "changed" : undefined), detail: round.title, place, owner: null, at }];
-    if (before) return [{ src: original.url, alt: named("original"), caption: named("original"), detail: round.title, place, owner: null, at }];
+    if (changed && before) return [{ material: { source: image.source }, src: image.url, alt: named("changed"), caption: named("changed"), detail: round.title, place, owner: null, at, before: { material: { source: original.source }, src: original.url, alt: named("original"), caption: named("original") } }];
+    if (changed) return [{ material: { source: image.source }, src: image.url, alt: named(original ? "changed" : undefined), caption: named(original ? "changed" : undefined), detail: round.title, place, owner: null, at }];
+    if (before) return [{ material: { source: original.source }, src: original.url, alt: named("original"), caption: named("original"), detail: round.title, place, owner: null, at }];
     return [];
   });
 }
@@ -165,6 +172,8 @@ export function PrototypeReview({ taskId, reviewId, taskTitle, onClose }: Protot
   const index = Math.min(roundId ? active[roundId] ?? opening : 0, Math.max(0, slides.length - 1));
   const variant = slides[index]?.variant ?? round?.variants[0] ?? null;
   const elsewhere = data?.unavailable === "another-installation";
+  const hasCheckout = slides.some(slide => [slide.frame?.image, slide.frame?.original, slide.video].some(item => item?.source?.kind === "checkout"));
+  const { reach, pending: checking } = useRoundReach(taskId, hasCheckout && !elsewhere ? roundId : null);
   /* The later decided round that retired this one: the operator already answered there. */
   const successor = round && !round.decision && round.supersededBy ? rounds.find((entry) => entry.id === round.supersededBy) ?? null : null;
   const open = Boolean(round && !round.decision && !round.hidden && !elsewhere && (!successor || reopened.has(round.id)));
@@ -480,7 +489,7 @@ export function PrototypeReview({ taskId, reviewId, taskTitle, onClose }: Protot
             const metadata = [of.frame?.width && !of.caption.includes(String(of.frame.width)) ? of.frame.width : null, of.frame?.lang && !of.caption.includes(of.frame.lang) ? of.frame.lang : null].filter(Boolean).join(" · ");
             const content = <>
               <span data-prototype-tile-square="" className="relative flex aspect-square w-full items-center justify-center overflow-hidden rounded-control border border-border bg-sunken">
-                {shown(media, broken) ? of.video ? <video data-prototype-video={media.id} src={media.url} controls preload="metadata" playsInline aria-label={slideLabel(of)} className="h-full w-full object-contain" onError={() => markBroken(media.id)} /> : <>
+                {checking ? <span role="status">{t("material.checking")}</span> : shown(media, broken) ? of.video ? <video data-prototype-video={media.id} src={media.url} controls preload="metadata" playsInline aria-label={slideLabel(of)} className="h-full w-full object-contain" onError={() => markBroken(media.id)} /> : <>
                   {/* eslint-disable-next-line @next/next/no-img-element -- fenced local media */}
                   <img src={media.url} alt={slideLabel(of)} loading="lazy" decoding="async" draggable={false} className="h-full w-full object-contain" onError={() => markBroken(media.id)} />
                   {of.frame?.original ? <span className="absolute bottom-1 right-1 rounded-sm bg-card p-1"><Film className="h-3 w-3" aria-label={t("proto.pair.mode")} /></span> : null}
@@ -490,8 +499,13 @@ export function PrototypeReview({ taskId, reviewId, taskTitle, onClose }: Protot
                 <span data-prototype-tile-number="" className="inline-grid h-5 min-w-5 shrink-0 place-items-center rounded-sm bg-sunken text-caption font-bold">{entry.number}</span>
                 <span data-prototype-tile-caption="" className="min-w-0 line-clamp-2 text-secondary [overflow-wrap:anywhere]">{of.caption}{metadata ? <span className="text-muted"> · {metadata}</span> : null}</span>
               </span>
+              <span className="mt-1 block text-muted">
+                {of.frame?.original && <MaterialSourceLine label={t("proto.pair.original")} {...materialOf(of.frame.original, reach, broken)} />}
+                {of.frame && <MaterialSourceLine label={of.frame.original ? t("proto.pair.changed") : undefined} {...materialOf(of.frame.image, reach, broken)} />}
+                {of.video && <MaterialSourceLine {...materialOf(of.video, reach, broken)} />}
+              </span>
             </>;
-            return of.video ? <div key={of.key} data-prototype-tile={of.key} className="min-w-0">{content}</div> : <button key={of.key} type="button" data-prototype-tile={of.key} style={{ scrollMarginTop: phone ? "var(--prototype-context-height, 0px)" : undefined }} aria-label={t("proto.zoomAria", { name: slideLabel(of) })} className="min-w-0 self-start text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40" onClick={() => zoom(media, of)}>{content}</button>;
+            return of.video ? <div key={of.key} data-prototype-tile={of.key} className="min-w-0">{content}</div> : <button key={of.key} type="button" data-prototype-tile={of.key} style={{ scrollMarginTop: phone ? "var(--prototype-context-height, 0px)" : undefined }} disabled={checking} aria-label={t("proto.zoomAria", { name: slideLabel(of) })} className="min-w-0 self-start text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40" onClick={() => zoom(media, of)}>{content}</button>;
           })}
         </div>
       </section>)}
@@ -679,7 +693,7 @@ export function PrototypeReview({ taskId, reviewId, taskTitle, onClose }: Protot
 
   const lightbox = viewer ? (
     <ImageGalleryProvider value={() => viewer.gallery}>
-      <Lightbox src={viewer.src} alt={viewer.image.alt} caption={viewer.image.caption} detail={viewer.image.detail} at={viewer.image.at} onShow={follow} onClose={() => { setViewer(null); requestAnimationFrame(() => { const tile = galleryRef.current?.querySelector<HTMLElement>(`[data-prototype-tile="${viewerTile.current}"]`); tile?.focus({ preventScroll: true }); tile?.scrollIntoView({ block: "nearest" }); }); }} />
+      <Lightbox materialReach={reach} src={viewer.src} alt={viewer.image.alt} caption={viewer.image.caption} detail={viewer.image.detail} at={viewer.image.at} onShow={follow} onClose={() => { setViewer(null); requestAnimationFrame(() => { const tile = galleryRef.current?.querySelector<HTMLElement>(`[data-prototype-tile="${viewerTile.current}"]`); tile?.focus({ preventScroll: true }); tile?.scrollIntoView({ block: "nearest" }); }); }} />
     </ImageGalleryProvider>
   ) : null;
 

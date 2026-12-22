@@ -1,3 +1,4 @@
+import { albumSelector } from "@/lib/reportMedia/address";
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -22,9 +23,9 @@ type TaskRouteContext = {
 async function workspaceGET(req: NextRequest, context: TaskRouteContext): Promise<NextResponse<ApiError> | NextResponse> {
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
+  const imageId = albumSelector(req.nextUrl.searchParams);
+  if (!imageId) return NextResponse.json({ error: "id is required" }, { status: 400 });
   const { id } = await context.params;
-  const imageId = req.nextUrl.searchParams.get("id") ?? "";
-  if (!/^[0-9a-f]{20}$/.test(imageId)) return NextResponse.json({ error: "id is required" }, { status: 400 });
   const deps = productionAlbumDeps();
   if (!deps.world.task(id)) return NextResponse.json({ error: "task not found" }, { status: 404 });
   const image = await readTaskAlbumImage(id, imageId, deps);

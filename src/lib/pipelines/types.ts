@@ -358,6 +358,7 @@ export type PipelineStageReport = {
 /** One accepted completion call, as the pipeline's own journal keeps it —
     the same attribution a graph edit carries in slice 1. */
 export type PipelineStageReportEntry = {
+  materialMention?: string;
   seq: number;
   at: string;
   actor: PauseResumeActor;
