@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, setSystemTime, test } from "bun:test";
 import { NextRequest } from "next/server";
 
 import { isAgentInitiatedSpawn, spawnLineageSelectorForCaller } from "@/app/api/spawn/admission";
@@ -793,6 +793,7 @@ function accountChangeHarness(name: string) {
   const cwd = fs.mkdtempSync(path.join(sandbox, `${name}-`));
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const state = { accountChanged: true, dispatches: 0, launches: 0 };
+  let loseAnswer = false;
   // Holds the next admission just before it reserves, while the claim is live.
   let gate: { reached: () => void; released: Promise<void> } | null = null;
   const dependencies: SpawnCommandDependencies = {
@@ -816,10 +817,13 @@ function accountChangeHarness(name: string) {
   };
   const dispatched: { body: string; headers: Headers }[] = [];
   const viewer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
-    if (new URL(request.url).pathname !== "/api/spawn") return new Response(null, { status: 404 });
+    const { pathname } = new URL(request.url);
+    if (pathname === "/api/spawn/validate") return executeSpawnAdmissionValidation(new NextRequest(request), { registry: () => registry });
+    if (pathname !== "/api/spawn") return new Response(null, { status: 404 });
     state.dispatches += 1;
     dispatched.push({ body: await request.clone().text(), headers: new Headers(request.headers) });
-    return executeSpawnRequest(new NextRequest(request), dependencies);
+    const answer = await executeSpawnRequest(new NextRequest(request), dependencies);
+    return loseAnswer ? new Response(null, { status: 502 }) : answer;
   } });
   const previousControlUrl = process.env.LLV_VIEWER_CONTROL_URL;
   process.env.LLV_VIEWER_CONTROL_URL = viewer.url.origin;
@@ -829,6 +833,7 @@ function accountChangeHarness(name: string) {
     ...domainDependencies(registry),
     attentionAuthority: () => ({ kind: "root", conversationId: requester.id }),
     recoveryPredecessors: () => [],
+    validateSpawnAdmission: productionDomainDependencies.validateSpawnAdmission,
   };
   const live = service(registry, new MemoryMcpReceiptStore(), productionViewerControlDependencies(), domain);
   const args = {
@@ -838,6 +843,7 @@ function accountChangeHarness(name: string) {
   const downstreamKey = "mcp_spawn_" + crypto.createHash("sha256").update(args.clientRequestId).digest("hex");
   return {
     registry, dependencies, state, dispatched, live, args, downstreamKey,
+    loseAnswer: () => { loseAnswer = true; },
     hold: () => {
       let reached!: () => void;
       let release!: () => void;
@@ -901,6 +907,56 @@ test("a live in-flight MCP launch admission still recovers as unknown and writes
     expect(readSpawnAdmissionFence(harness.downstreamKey)).toBeNull();
     expect(harness.state.dispatches).toBe(1);
   } finally {
+    harness.close();
+  }
+});
+
+test("a launch that reserved nothing in its admission time is closed by a lookup and cannot start later", async () => {
+  const harness = accountChangeHarness("admission-expired");
+  try {
+    const admission = harness.hold();
+    const original = harness.live.callTool("spawn_agent", harness.args);
+    await admission.entered;
+    const lookup = () => harness.live.callTool("spawn_agent", { ...harness.args, recoveryOnly: true });
+    setSystemTime(new Date(Date.now() + 100_000));
+    expect(await lookup()).toMatchObject({ ok: false, code: "outcome_unknown" });
+    expect(readSpawnAdmissionFence(harness.downstreamKey)).toBeNull();
+
+    setSystemTime(new Date(Date.now() + 30_000));
+    const closed = {
+      ok: false, code: "not_executed", retryable: true,
+      details: { outcome: "not-executed", evidence: "spawn-admission-fence", nextAction: "new-request-permitted" },
+    };
+    expect(await lookup()).toMatchObject(closed);
+    expect(await lookup()).toMatchObject(closed);
+
+    // The original admission wakes up with everything in its favour.
+    harness.state.accountChanged = false;
+    admission.release();
+    expect(await original).toMatchObject({ ok: false });
+    expect(harness.registry.spawnReceiptForClientAttempt(harness.downstreamKey)).toBeNull();
+    expect(harness.state).toMatchObject({ dispatches: 1, launches: 0 });
+    expect(await lookup()).toMatchObject(closed);
+  } finally {
+    setSystemTime();
+    harness.close();
+  }
+});
+
+test("a launch whose answer was lost after it reserved is read back as started, however late", async () => {
+  const harness = accountChangeHarness("admission-late-read");
+  try {
+    harness.state.accountChanged = false;
+    harness.loseAnswer();
+    await harness.live.callTool("spawn_agent", harness.args);
+    const receipt = harness.registry.spawnReceiptForClientAttempt(harness.downstreamKey)!;
+    setSystemTime(new Date(Date.now() + 600_000));
+    expect(await harness.live.callTool("spawn_agent", { ...harness.args, recoveryOnly: true })).toMatchObject({
+      ok: true, outcome: "accepted", conversationId: receipt.conversationId, launchId: receipt.launchId,
+    });
+    expect(readSpawnAdmissionFence(harness.downstreamKey)).toBeNull();
+  } finally {
+    setSystemTime();
     harness.close();
   }
 });

@@ -96,6 +96,7 @@ import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAU
 import { STAGED_RECOVERY_PREFIX, stagedLaunchRecovery, type StagedLaunchRecovery } from "./stagedRecovery";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { roleMemoryDeferralReason, RoleMemoryChanged, RoleMemoryPreparationDeferred, withCurrentRoleMemory, withoutStoredLessonsAsync } from "@/lib/memory/privacy";
+import { viewerMcpCheckTimedOut, viewerMcpLaunchFailed } from "./viewerMcpLaunch";
 import { AttemptTempStore, type AttemptTempOwner } from "./attemptTempRetention";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { roleMemoryRevisionToken, ROLE_MEMORY_CHANGED_MESSAGE } from "@/lib/memory/roleStore";
@@ -130,6 +131,8 @@ export { STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS } from "./admissionBudget";
 /** How long one setup custody write waits, off the event loop, for another
  * registry writer: the same before and after native exec. */
 const SPAWN_CUSTODY_WRITER_DEADLINE_MS = 5_000;
+/** A second tool check starts only when its whole reply budget still fits. */
+const VIEWER_MCP_RETRY_ROOM_MS = 30_000;
 /** Ends a custody refusal raised before any engine process. */
 export const SPAWN_NOTHING_STARTED = "no engine process was started, so launching again as a new request is safe";
 export const READ_ONLY_STAGE_PERMISSION_PROFILE = "llv-read-only-stage";
@@ -3952,7 +3955,8 @@ export async function spawnStructuredConversation(
         },
         cleanupCovered: (roots: readonly ProcessIdentity[]) => {
           mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: [...roots] });
-        } }
+        },
+        beforeStartupStop: () => captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence) }
       : null;
     // Register cleanup evidence even if member authority was withdrawn while
     // the engine awaited its protocol identity. Evidence grants no publication.
@@ -3963,9 +3967,47 @@ export async function spawnStructuredConversation(
     };
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
     const mcpInitializeDeadline = Math.min(durableSetupDeadline, admissionDeadline ?? Infinity);
-    const startingHost = withStructuredSetupCustody(setupCustody, () => dependencies.startHost
+    const startHost = () => withStructuredSetupCustody(setupCustody, () => dependencies.startHost
       ? dependencies.startHost(input, capability, mcpInitializeDeadline)
       : defaultStartHost(input, capability, {}, receipt => { memoryDelivery = receipt; }, mcpInitializeDeadline));
+    /* No message was admitted before the tool check, so a check that a busy
+       machine made slow may run once more. The first engine's whole tree must
+       be proven gone first: two hosts of one launch would share a worktree. */
+    const readyForSecondToolCheck = async (): Promise<boolean> => {
+      if (!foregroundAdmissionOwner || input.receipt.purpose !== "launch" || resumeSessionId || adoptionClaim) return false;
+      const admitted = () => !durableSetupTimedOut && now() + VIEWER_MCP_RETRY_ROOM_MS <= mcpInitializeDeadline;
+      if (!admitted()) return false;
+      captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence);
+      if (!await input.registry.deliveryWriteOrBusy({ label: "spawn.setup-cleanup", operationId }, () =>
+        input.registry.confirmStructuredHostSetupCleanup(operationId, foregroundAdmissionOwner, setupCleanupEvidence))) return false;
+      assertAdmissionCurrent();
+      await input.authorize?.();
+      if (!admitted()) return false;
+      await input.registry.deliveryWriteOrBusy({ label: "spawn.begin-host-setup", operationId }, () => {
+        assertAdmissionCurrent();
+        // The original setup deadline still applies to both engines.
+        const startedAt = Date.parse(input.registry.spawnReceipt(operationId)?.hostSetupStartedAt ?? "");
+        input.registry.beginStructuredHostSetup(operationId, foregroundAdmissionOwner, Number.isFinite(startedAt) ? startedAt : now());
+      });
+      // The confirmed evidence described only the first engine.
+      for (const field of Object.keys(setupCleanupEvidence) as (keyof StructuredSetupCleanupEvidence)[]) delete setupCleanupEvidence[field];
+      setupWaiter = undefined;
+      return true;
+    };
+    const startingHost = startHost().catch(async first => {
+      if (!viewerMcpCheckTimedOut(first) || first instanceof StructuredHostAdoptionCleanupError) throw first;
+      const ready = await readyForSecondToolCheck().catch(error => {
+        spawnDiagnosticErrorFor(input.receipt.clientAttemptId, "[spawn] the tool check was not retried", {
+          launchId: input.receipt.launchId, error: structuredSpawnFailureReason(error) });
+        return false;
+      });
+      if (!ready) throw first;
+      try { return await startHost(); }
+      catch (second) {
+        if (!viewerMcpLaunchFailed(second) || second instanceof StructuredHostAdoptionCleanupError) throw second;
+        throw new Error(`${(second as Error).message}; the launch tried the tool check twice`);
+      }
+    });
     void startingHost.then(async (lateHost) => {
       if (!durableSetupTimedOut) { nativeSetupPending = false; return; }
       try {

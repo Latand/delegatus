@@ -24,7 +24,7 @@ import { RuntimeHost } from "@/runtime-host/host";
 import { serveRuntimeHost } from "@/runtime-host/socket";
 
 import { RuntimeHostUnavailableError, UnixRuntimeHostClient, type RuntimeHostClient } from "./client";
-import { FileClaudeDeliveryLedger, terminalClaudeExitReason } from "./claudeStreamBrokerHost";
+import { ClaudeStreamBrokerHost, FileClaudeDeliveryLedger, terminalClaudeExitReason } from "./claudeStreamBrokerHost";
 import type { ClaudeNativeInput } from "./claudeNativeDelivery";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
 import { StructuredHostAdoptionCleanupError, type DeliveryReceipt, type HostState, type QueueEntry, type RuntimeEvent } from "./engineHost";
@@ -1019,6 +1019,126 @@ test("a real host's empty Viewer catalog persists as a failed launch card withou
     expect(card.error).toContain("Viewer release target is missing");
     expect(fs.readFileSync(inputs, "utf8")).not.toContain('"turn/start"');
   } finally { journal.close(); }
+});
+
+const nativeSessionId = (index: number) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+
+describe.each(["codex", "claude"] as const)("a %s launch whose tool check is slow", engine => {
+  /** A real engine process whose first `slow` generations never answer the tool check.
+      With `refused` every generation answers it with a final refusal. */
+  async function launch(slow: number, durableSetupTimeoutMs?: number, change?: (registry: AgentRegistry, launchId: string) => void, refused = false) {
+    const cwd = fs.mkdtempSync(path.join(sandbox, `slow-tool-check-${engine}-`));
+    const script = path.join(cwd, "engine.mjs"), generations = path.join(cwd, "generations"), inputs = path.join(cwd, "inputs.jsonl");
+    const transcript = path.join(cwd, "session.jsonl");
+    fs.writeFileSync(script, `#!${process.execPath}
+      import fs from "node:fs";
+      import { createInterface } from "node:readline";
+      fs.appendFileSync(${JSON.stringify(generations)}, process.pid + "\\n");
+      const slow = fs.readFileSync(${JSON.stringify(generations)}, "utf8").trim().split("\\n").length <= ${slow};
+      const viewer = ${refused} ? [{ name: "viewer", status: "needs-auth", error: "sign-in required", tools: [] }]
+        : [{ name: "viewer", status: "connected", tools: [{ name: "stage_report" }] }];
+      createInterface({ input: process.stdin }).on("line", line => {
+        fs.appendFileSync(${JSON.stringify(inputs)}, line + "\\n");
+        const message = JSON.parse(line);
+        if (message.type === "control_request") {
+          if (slow && message.request.subtype === "mcp_status") return;
+          console.log(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: message.request_id,
+            response: message.request.subtype === "mcp_status" ? { mcpServers: viewer } : {} } }));
+          return;
+        }
+        if (typeof message.id !== "number" || slow && message.method === "mcpServerStatus/list") return;
+        const result = message.method === "initialize" ? { userAgent: "fixture" }
+          : message.method === "account/read" ? { account: { type: "chatgpt", planType: "pro" } }
+          : message.method === "config/read" ? { config: { mcp_servers: {} } }
+          : message.method === "thread/start" ? { thread: { id: ${JSON.stringify(nativeSessionId(72))}, path: ${JSON.stringify(transcript)} } }
+          : message.method === "mcpServerStatus/list" ? { data: ${refused} ? viewer : [{ name: "viewer", tools: { stage_report: {} } }], nextCursor: null }
+          : { data: [] };
+        console.log(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+      });
+    `);
+    fs.chmodSync(script, 0o700);
+    const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+    const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
+    const begun = beginLegacySpawnFixture(registry, { engine, cwd, transport: "structured", accountId: "test-account" });
+    if (begun.kind !== "created") throw new Error("fixture admission failed");
+    const { launchId } = begun.receipt;
+    const eventStore = new FileRuntimeEventStore(path.join(cwd, "events"));
+    const hosts: Array<{ release(): Promise<void> }> = [];
+    let starts = 0, delivered = 0;
+    try {
+      const outcome = await spawnStructuredConversation({ engine, receipt: begun.receipt,
+        spec: { command: engine, cwd, windowName: "slow-tool-check", engine, transcript },
+        account: { engine, accountId: "test-account", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } },
+        "prompt": "Synthetic launch fixture instruction", registry, client: runtimeClient(journal),
+      }, { startHost: async () => {
+        starts++;
+        try {
+          const host = engine === "codex"
+            ? await CodexAppServerHost.start({ cwd, readProtocolVersion: () => "0.162.1", requestTimeoutMs: 2_000, eventStore, binary: script, persistentCallbacks: false })
+            : await ClaudeStreamBrokerHost.start({ cwd, claudeConfigDir: cwd, sessionId: nativeSessionId(71), env: { NODE_ENV: "test" },
+              requestTimeoutMs: 2_000, eventStore, binary: script, deliveryLedger: new FileClaudeDeliveryLedger(path.join(cwd, "deliveries")),
+              readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }) });
+          hosts.push(host);
+          // The first message is stubbed below, so its evidence is too.
+          return Object.assign(host, { sessionMaterializationEvidence: async () => ({ state: "materialized" as const }) });
+        } catch (error) {
+          change?.(registry, launchId);
+          throw error;
+        }
+      }, ...(durableSetupTimeoutMs === undefined ? {} : { durableSetupTimeoutMs }),
+      publishHost: async () => async () => {}, deliverFirst: async (_input, artifactPath) => {
+        delivered++;
+        fs.writeFileSync(artifactPath, "{}\n");
+      } }).then(response => ({ response, error: null }), error => ({ response: null, error: String(error) }));
+      const pids = fs.readFileSync(generations, "utf8").trim().split("\n").map(Number);
+      return { ...outcome, starts, delivered, receipt: registry.spawnReceipt(launchId)!,
+        alive: pids.filter(pid => captureProcessIdentity(pid).startIdentity !== null).length,
+        worked: /"turn\/start"|"type":"user"/.test(fs.readFileSync(inputs, "utf8")) };
+    } finally {
+      for (const host of hosts) await host.release();
+      registry.close();
+      journal.close();
+    }
+  }
+
+  test("runs it once more and starts one agent", async () => {
+    const f = await launch(1);
+    expect(f.error).toBeNull();
+    expect(f).toMatchObject({ starts: 2, delivered: 1, alive: 1, worked: false });
+    expect(f.receipt).toMatchObject({ state: "completed", error: null });
+  }, 30_000);
+
+  test("fails with the reason once the second check is slow too", async () => {
+    const f = await launch(9);
+    expect(f.error).toContain("Viewer MCP launch failed");
+    expect(f.error).toContain("timed out");
+    expect(f.error).toContain("the launch tried the tool check twice");
+    expect(f).toMatchObject({ starts: 2, delivered: 0, alive: 0, worked: false });
+    expect(f.receipt).toMatchObject({ state: "failed", key: null, hostSetup: { cleanupConfirmed: true } });
+    expect(f.receipt.error).toContain("the launch tried the tool check twice");
+  }, 30_000);
+
+  test("is not repeated after the server refused it", async () => {
+    const f = await launch(0, undefined, undefined, true);
+    expect(f.error).toContain("Viewer MCP launch failed: sign-in required");
+    expect(f.error).not.toContain("twice");
+    expect(f).toMatchObject({ starts: 1, delivered: 0, alive: 0, worked: false, receipt: { state: "failed" } });
+  }, 30_000);
+
+  test("is not repeated when the launch deadline has no room for another check", async () => {
+    const f = await launch(1, 20_000);
+    expect(f.error).toContain("Viewer MCP launch failed");
+    expect(f).toMatchObject({ starts: 1, delivered: 0, alive: 0, receipt: { state: "failed" } });
+  }, 30_000);
+
+  test("is not repeated while a process of the first engine may still run", async () => {
+    const survivor = captureProcessIdentity(process.pid);
+    const f = await launch(1, undefined, (registry, launchId) =>
+      registry.recordStructuredHostSetup(launchId, registry.spawnReceipt(launchId)!.admissionOwner!, survivor));
+    expect(f.error).toContain("Viewer MCP launch failed");
+    expect(f).toMatchObject({ starts: 1, delivered: 0, receipt: { state: "failed" } });
+    expect(f.receipt.hostSetup?.cleanupConfirmed).toBeUndefined();
+  }, 30_000);
 });
 
 test.each(["stdio", "http"] as const)("the launch receipt records the Codex host's effective MCP transport: %s", transport =>

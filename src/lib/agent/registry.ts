@@ -2659,7 +2659,7 @@ function unprovenSetupRoots(receipt: Pick<SpawnReceipt, "key">,
     && !setupExecAckWithheld(setup, root));
 }
 
-function setupProcessesGone(setup: NonNullable<SpawnReceipt["hostSetup"]>, withheldExec = false): boolean {
+export function setupProcessesGone(setup: NonNullable<SpawnReceipt["hostSetup"]>, withheldExec = false): boolean {
   return (!missingSetupProcess(setup) || withheldExec)
     && !setup.processes.some(setupProcessMayOwn)
     && !setup.cleanupSurvivors?.some(setupProcessMayOwn)
@@ -9685,6 +9685,8 @@ export class AgentRegistry {
   async beginSpawnRequestAsync(input: SpawnRequest, guard?: () => void, options: {
     /** Absolute monotonic cutoff supplied by a caller with a persisted budget. */
     deadline?: number;
+    /** Pipeline stages replace a refused launch under a fresh attempt key. */
+    failOnWriterRefusal?: boolean;
   } = {}): Promise<SpawnBeginResult> {
     const caller = input.purpose === "resume-successor" ? "resume" : "spawn";
     // One bounded admission slice; the pipeline persists its longer lane deadline.
@@ -9736,8 +9738,27 @@ export class AgentRegistry {
       // so a later claimant or a settled host keeps its custody.
       try {
         if (result.kind === "created" && result.receipt.admissionOwner) {
-          await this.deliveryWriteOrBusy({ label: `${caller} admission release`, operationId: result.receipt.launchId }, () =>
-            this.releaseSpawnActuation(result.receipt.launchId, result.receipt.admissionOwner!));
+          const { launchId, admissionOwner } = result.receipt;
+          if (options.failOnWriterRefusal && error instanceof RegistryWriterBusyError) {
+            // No dispatch is possible before this method returns. A replay,
+            // host setup or new owner that progressed meanwhile wins the CAS.
+            await this.failStructuredSpawnOffLoop(launchId, error.message, {
+              announce: false,
+              recoveryFence: (file, row) => {
+                if (row.transport !== "structured" || row.purpose !== "launch" || row.state !== "starting"
+                  || row.key || row.pane || row.verifiedHost || row.artifactPath || row.hostSetup || row.hostSetupStartedAt
+                  || file.conversations[resolveConversationAlias(file, row.conversationId)]?.generations.length
+                  || row.membershipAdmitted !== result.receipt.membershipAdmitted
+                  || row.queuedPinnedSpawn || !row.admissionOwner
+                  || !sameRecordedProcessIdentity(row.admissionOwner, admissionOwner)) return false;
+                row.admissionOwner = null;
+                return true;
+              },
+            });
+          } else {
+            await this.deliveryWriteOrBusy({ label: `${caller} admission release`, operationId: launchId }, () =>
+              this.releaseSpawnActuation(launchId, admissionOwner));
+          }
         }
       } finally {
         if (inFlight) spawnAdmissionsInFlight.delete(inFlight);
@@ -11220,16 +11241,26 @@ export class AgentRegistry {
     return written.value.result;
   }
 
+  /** A membership writer can outlast even the failure write. Reuse the
+      admission liveness bound before recovering such a parked reservation. */
+  abandonedStageAdmission(receipt: SpawnReceipt): boolean {
+    return receipt.state === "starting" && receipt.membershipAdmitted === false
+      && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
+      && !receipt.hostSetup && !receipt.hostSetupStartedAt && !receipt.queuedPinnedSpawn
+      && !this.spawnReceiptAdmissionLive(receipt);
+  }
+
   /** Fails an unpublished stage only while no recorded agent can still run.
       The evidence is checked inside the failure transaction, so a new writer,
       generation or transcript arriving before the write retains the launch. */
-  failNeverStartedStageSpawnNow(launchId: string, conversationId: string, error: string): boolean {
+  failNeverStartedStageSpawnNow(launchId: string, conversationId: string, error: string, abandonedAdmission = false): boolean {
     const written = this.deliveryWriteNow({ label: "spawn.fail", operationId: `spawn_message_${launchId}` },
       () => this.failStructuredSpawnInFile(launchId, error, {
         recoveryFence: (file, receipt) => {
           if (receipt.conversationId !== conversationId || receipt.transport !== "structured" || receipt.purpose !== "launch"
             || !["starting", "path-pending"].includes(receipt.state) || receipt.pane || receipt.verifiedHost
-            || (receipt.admissionOwner && this.ownerAlive(receipt.admissionOwner))) return false;
+            || (abandonedAdmission ? !this.abandonedStageAdmission(receipt)
+              : receipt.admissionOwner && this.ownerAlive(receipt.admissionOwner))) return false;
           const recovery = stagedLaunchRecovery(receipt);
           if (recovery && recovery.phase !== "unpublished") return false;
           // The unpublished envelope predates an independent first-message
@@ -11258,6 +11289,7 @@ export class AgentRegistry {
               || !isFirstMessage(owner) || owner.terminalState !== null || owner.terminalDisposition !== null) return false;
           }
           const conversation = file.conversations[resolveConversationAlias(file, receipt.conversationId)];
+          if (abandonedAdmission && conversation?.generations.length) return false;
           const absent = (pathname: string | null) => {
             if (!pathname) return true;
             try { fs.statSync(pathname); return false; }
@@ -11292,6 +11324,7 @@ export class AgentRegistry {
             if (!entry.structuredHost?.process && !entry.claimOwner
               && entry.status !== "dead" && entry.status !== "unhosted") return false;
           }
+          if (abandonedAdmission) receipt.admissionOwner = null;
           return true;
         },
       }));

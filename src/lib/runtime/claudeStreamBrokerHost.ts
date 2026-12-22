@@ -8,6 +8,7 @@ import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
 import { heapAttribution } from "@/lib/heapAttribution";
 import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity";
 import { hostExitProcess, observeHostExit, readHostExit, recordHostStop, withHostStopOrigin } from "./hostExit";
+import { captureStructuredSetupBeforeStop } from "./structuredSetupCustody";
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
 import { memoryField, memoryKillText } from "./agentMemoryState";
 import { CLAUDE_CHILD_EXITED, claudeHostEndText, HOST_END_REASON_MAX_CHARS, type HostEndCause } from "./hostEndCause";
@@ -1632,6 +1633,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       return host;
     } catch (error) {
       try {
+        captureStructuredSetupBeforeStop();
         await withHostStopOrigin({ path: "claude-startup-cleanup", operationId: host.identity.sessionId }, () => host.release());
       } catch (cleanupError) {
         throw new StructuredHostAdoptionCleanupError(safeError(error), host, { cause: cleanupError });

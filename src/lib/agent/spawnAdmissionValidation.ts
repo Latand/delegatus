@@ -35,15 +35,19 @@ async function refusal(
   body: Record<string, unknown>,
   reason: string,
   dependencies: SpawnValidationDependencies,
+  status = 400,
 ): Promise<NextResponse> {
-  const fence = await fenceSpawnAdmissionRejection(body, 400, reason, dependencies);
+  const fence = await fenceSpawnAdmissionRejection(body, status, reason, dependencies);
   return NextResponse.json({
     admissible: false,
     fenced: fence?.kind === "fenced",
     reason,
-    status: 400,
+    status,
   });
 }
+
+/** Why recovery closes a launch request that never reserved anything. */
+export const SPAWN_ADMISSION_EXPIRED = "the launch request reserved nothing before its admission time ran out, so it is closed and no agent can start under it";
 
 /** Validate the role admission that can strand an MCP spawn claim. A refusal
     is useful to recovery only after the shared downstream fence is written. */
@@ -102,6 +106,11 @@ export async function executeSpawnAdmissionValidation(
     const sizing = spawnSizingRefusal({ role: role.value, engine: body.engine, model: body.model, briefer });
     if (sizing) return refusal(body, sizing, dependencies);
   }
+
+  /* Recovery of a request whose admission time has passed. The fence and the
+     reservation share one account lock, so either the late request finds the
+     fence and is refused, or its receipt already holds the key. */
+  if (req.nextUrl.searchParams.get("expired") === "1") return refusal(body, SPAWN_ADMISSION_EXPIRED, dependencies, 409);
 
   const taskError = spawnTaskProjectError(body.taskId, typeof body.cwd === "string" ? body.cwd.trim() : "");
   if (taskError) return NextResponse.json({ admissible: false, fenced: false, reason: taskError, status: 400 });

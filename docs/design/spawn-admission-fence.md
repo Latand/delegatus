@@ -10,7 +10,8 @@ what durable state can prove:
 | --- | --- |
 | a launch receipt for the key | `accepted` / `in-flight` / `settled` |
 | an admission fence whose digest is the bound request | `not-executed` |
-| neither | `unknown` — execution remains possible |
+| neither, within two minutes of the claim | `unknown` — execution remains possible |
+| neither, later than that | `not-executed`, once the lookup has written the fence |
 
 `unknown` is the safe answer and it never decays into `failed`. A bare HTTP 400,
 or the current absence of a conversation, proves nothing about what the server
@@ -39,6 +40,17 @@ predicate behind both, and `/api/spawn/validate` — the endpoint recovery probe
 — applies it too. A validator that calls a launch admissible while the route
 refuses it is the drift that made this unrecoverable; sharing the predicate is
 what prevents it returning.
+
+## A request that reserved nothing in time is closed by its lookup
+
+A launch whose process died before the reservation leaves neither a receipt nor
+a refusal. Its lookup would answer `unknown` forever. Two minutes after the
+claim (`SPAWN_ADMISSION_EXPIRY_MS` in `src/lib/mcp/bindings.ts`) the lookup asks
+`/api/spawn/validate?expired=1`, which writes the ordinary fence. The clock alone
+decides nothing: the fence and the reservation share the account lock, so the
+late request either finds the fence and is refused, or already owns the key, and
+then the next lookup reports its launch. A lookup by a seat successor writes no
+expiry fence.
 
 ## The caller is authenticated before any fence is written
 
