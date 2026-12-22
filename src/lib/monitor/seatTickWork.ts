@@ -70,11 +70,13 @@ export class SeatTickWork {
    * A source the previous check cut is owed: it gets a quarter of the check
    * with no five-second cap, and its worker read is not deferred behind
    * abandoned answers. So a cut source is read within two checks while a source
-   * that never answers still costs at most a quarter of every other check. */
-  async source<T>(name: string, read: () => PromiseLike<T> | T, fallback: T): Promise<T> {
+   * that never answers still costs at most a quarter of every other check.
+   *
+   * `limitMs` names the share outright, for work no later step waits on. */
+  async source<T>(name: string, read: () => PromiseLike<T> | T, fallback: T, limitMs?: number): Promise<T> {
     this.assert();
     const owed = this.owedSources.has(name);
-    const share = owed ? this.budgetMs / 4 : Math.min(5_000, this.budgetMs / 8);
+    const share = limitMs ?? (owed ? this.budgetMs / 4 : Math.min(5_000, this.budgetMs / 8));
     const remaining = Math.min(share - (this.sourceSpent.get(name) ?? 0), this.remainingMs / 2);
     if (remaining <= 0) {
       this.skippedSources.add(name);
@@ -205,6 +207,11 @@ export function seatTickIntervalNote(): string | null { return currentWork.getSt
 /** True inside the scope of a source owed from the previous check. */
 export function seatTickSourceOwed(): boolean { return currentWork.getStore()?.owedRead === true; }
 export function assertSeatTickWork(): void { currentWork.getStore()?.assert(); }
+/** Run `read` as a source of the current check; see {@link SeatTickWork.source}. */
+export async function seatTickBoundedSource<T>(name: string, read: () => PromiseLike<T> | T, fallback: T, limitMs?: number): Promise<T> {
+  const work = currentWork.getStore();
+  return work ? work.source(name, read, fallback, limitMs) : read();
+}
 export function guardedSeatTickPort<T extends object>(port: T, label: string): T {
   return currentWork.getStore()?.ports(port, label) ?? port;
 }
