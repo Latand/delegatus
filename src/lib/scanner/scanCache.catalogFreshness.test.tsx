@@ -221,6 +221,44 @@ test("production list_conversations waits through the membership cooldown for a 
   }
 }, 20_000);
 
+test("production list_conversations answers a query in one attempt while a scan outlasts it", async () => {
+  const known = writeSession("long-scan-known");
+  await currentFileScan();
+  const scan = Promise.withResolvers<void>();
+  setFileScanRunnerForTests(async (...args) => { await scan.promise; return runFileCatalogScan(...args); });
+  writeSession("long-scan-new");
+  clock += 10_000;
+  const deadlines: number[] = [];
+  const originalControlUrl = process.env.LLV_VIEWER_CONTROL_URL;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: request => {
+      deadlines.push(Number(request.headers.get("x-llv-read-deadline")) - realNow());
+      return conversationsGet(request);
+    },
+  });
+  process.env.LLV_VIEWER_CONTROL_URL = server.url.origin;
+  Date.now = realNow;
+  try {
+    const listed = await viewerMcpBindings().list_conversations(
+      { query: "catalog-fixture", limit: 100 },
+      { deadlineAt: Date.now() + 30_000 },
+    ) as { conversations: Array<{ transcriptPath: string }>; catalogRefreshing?: true; hint?: string };
+    expect(listed).toMatchObject({ catalogRefreshing: true, hint: expect.any(String) });
+    expect(listed.conversations.map(entry => entry.transcriptPath)).toEqual([known]);
+    expect(deadlines).toHaveLength(1);
+    expect(deadlines[0]).toBeGreaterThan(0);
+    expect(deadlines[0]).toBeLessThanOrEqual(15_000);
+  } finally {
+    scan.resolve();
+    await completedFileScan().catch(() => undefined);
+    if (originalControlUrl === undefined) delete process.env.LLV_VIEWER_CONTROL_URL;
+    else process.env.LLV_VIEWER_CONTROL_URL = originalControlUrl;
+    await server.stop(true);
+  }
+}, 20_000);
+
 for (const busy of [false, true]) {
   test(`scan rate: ${busy ? "busy appends and revisions" : "idle polls"}`, async () => {
     const transcript = writeSession("rate-seat");

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,7 +8,8 @@ import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { viewerMcpBindings } from "@/lib/mcp/bindings";
 import { beginDeputy, DEPUTY_HISTORY_CAP, endDeputy, readDeputies, recordDeputyFork } from "@/lib/orchestrator/deputies";
 import { replaceConversationCatalog } from "@/lib/scanner/conversationCatalog";
-import { resetFilesRouteCacheForTests, setFileCatalogMembershipProbeForTests } from "@/lib/scanner/scanCache";
+import * as discover from "@/lib/scanner/discover";
+import { completedFileScan, resetFilesRouteCacheForTests, setFileCatalogMembershipProbeForTests, setFileScanRunnerForTests } from "@/lib/scanner/scanCache";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { writeSessionTitle } from "@/lib/session/titleStore";
 
@@ -520,5 +521,136 @@ test("a parallel self stays out of the page after the history cap trims its reco
     expect(page.items.map((item) => item.path)).toEqual([seat]);
   } finally {
     fs.rmSync(path.join(sandbox, "orchestrator-deputies.json"), { force: true });
+  }
+});
+
+interface SearchPage { items: Array<{ path: string }>; total: number; nextCursor: string | null; partial?: true; catalogRefreshing?: true; projectTotal?: number; code?: string }
+
+/** Rows share one transcript directory; `matching` ones hold the searched word. */
+function largeCatalog(size: number, matching: (index: number) => boolean) {
+  const directory = fs.mkdtempSync(path.join(sandbox, "large-"));
+  return Array.from({ length: size }, (_, index) => {
+    const pathname = path.join(directory, `${index}.jsonl`);
+    fs.writeFileSync(pathname, JSON.stringify({ type: "user", message: { content: matching(index) ? "Amber orchard" : "Slate quarry" } }) + "\n");
+    return { path: pathname, root: "claude-projects" as const, name: `${index}`, project: "large-project", title: "Unhydrated", firstPrompt: "", engine: "claude" as const, kind: "session", fmt: "claude" as const, mtime: 1_700_000_000 + index, size: fs.statSync(pathname).size };
+  });
+}
+/** A caller whose attempt ends now: the route may only do its minimum. */
+const outOfTime = () => ({ headers: { "x-llv-read-deadline": String(Date.now()) } });
+const read = async (query: string, init?: RequestInit) =>
+  await (await GET(new Request(`http://127.0.0.1/api/conversations?${query}`, init))).json() as SearchPage;
+
+test("a query over a large catalog completes in one read, newest first", async () => {
+  const entries = largeCatalog(6_000, (index) => index % 1_000 === 7);
+  replaceConversationCatalog(entries);
+  const page = await read("project=large-project&q=orchard&limit=4");
+  expect(page).toMatchObject({ total: 6, projectTotal: 6_000 });
+  expect(page.partial).toBeUndefined();
+  expect(page.catalogRefreshing).toBeUndefined();
+  expect(page.items.map((item) => item.path)).toEqual([5_007, 4_007, 3_007, 2_007].map((index) => entries[index]!.path));
+  const rest = await read(`project=large-project&q=orchard&limit=4&cursor=${page.nextCursor}`);
+  expect(rest.items.map((item) => item.path)).toEqual([1_007, 7].map((index) => entries[index]!.path));
+  expect(rest.nextCursor).toBeNull();
+
+  const empty = await read("project=large-project&q=absent");
+  expect(empty).toMatchObject({ items: [], total: 0, nextCursor: null, projectTotal: 6_000 });
+  expect(empty.partial).toBeUndefined();
+  expect(await read("project=missing-project&q=orchard")).toMatchObject({ total: 0, projectTotal: 0 });
+}, 30_000);
+
+test("a search cut by its budget returns its progress and the cursor finds every other match once", async () => {
+  const entries = largeCatalog(200, (index) => index % 50 === 3);
+  replaceConversationCatalog(entries);
+  const pages = [await read("project=large-project&q=orchard&limit=3", outOfTime())];
+  expect(pages[0]).toMatchObject({ partial: true });
+  expect(pages[0]!.nextCursor).toBeString();
+  // The page reads the catalog as it is now: a conversation deleted between
+  // pages, or moved to another project, is no longer found.
+  replaceConversationCatalog(entries.flatMap((entry, index) => index === 53 ? [] : [index === 3 ? { ...entry, project: "other-project" } : entry]));
+  while (pages.at(-1)!.nextCursor) {
+    expect(pages.length).toBeLessThan(20);
+    pages.push(await read(`project=large-project&q=orchard&limit=3&cursor=${pages.at(-1)!.nextCursor}`, outOfTime()));
+  }
+  expect(pages.length).toBeGreaterThan(2);
+  expect(pages.some((page) => page.partial && page.items.length === 0)).toBe(true);
+  expect(pages.at(-1)!.partial).toBeUndefined();
+  expect(pages.flatMap((page) => page.items.map((item) => item.path))).toEqual([153, 103].map((index) => entries[index]!.path));
+  expect(pages.at(-1)!.total).toBe(2);
+});
+
+test("list_conversations passes a cut search on with its cursor, and an empty result takes one read", async () => {
+  replaceConversationCatalog(largeCatalog(100, (index) => index === 1));
+  let reads = 0;
+  let init: RequestInit | undefined = outOfTime();
+  const tools = viewerMcpBindings(undefined, {
+    get: async (pathname: string) => { reads += 1; return await (await GET(new Request(`http://127.0.0.1${pathname}`, init))).json() as Record<string, unknown>; },
+    post: async () => ({}),
+  });
+  type Listed = { count: number; total?: number; nextCursor?: string | null; hasMore?: boolean; partial?: true; hint?: string; code?: string };
+  const cut = await tools.list_conversations({ project: "large-project", query: "orchard", limit: 10 }) as Listed;
+  expect(cut).toMatchObject({ count: 0, total: 0, partial: true, hasMore: true, hint: expect.any(String) });
+  expect(cut.code).toBeUndefined();
+  init = undefined;
+  const rest = await tools.list_conversations({ project: "large-project", query: "orchard", limit: 10, cursor: cut.nextCursor }) as Listed;
+  expect(rest).toMatchObject({ count: 1, total: 1, nextCursor: null, hasMore: false });
+  expect(rest.partial).toBeUndefined();
+  expect(reads).toBe(2);
+
+  const empty = await tools.list_conversations({ project: "large-project", query: "absent" }) as Listed;
+  expect(empty).toMatchObject({ count: 0, total: 0, nextCursor: null, hasMore: false });
+  expect(empty.code).toBeUndefined();
+  expect(await tools.list_conversations({ project: "missing-project", query: "absent" })).toMatchObject({ code: "UNKNOWN_PROJECT" });
+  expect(reads).toBe(4);
+});
+
+test("a scan that outlasts the read serves the last completed catalog, says so, and runs on", async () => {
+  const [known, fresh] = largeCatalog(2, () => true);
+  let membership = "first";
+  const scan = Promise.withResolvers<void>();
+  setFileCatalogMembershipProbeForTests(async () => membership);
+  setFileScanRunnerForTests(async () => {
+    if (membership === "second") { await scan.promise; replaceConversationCatalog([known!, fresh!]); }
+    return { files: [], projectCatalog: [], complete: true };
+  });
+  try {
+    await completedFileScan();
+    replaceConversationCatalog([known!]);
+    membership = "second";
+    for (const query of ["q=orchard", "project=large-project"]) {
+      expect(await read(query, outOfTime())).toMatchObject({ catalogRefreshing: true, items: [{ path: known!.path }] });
+    }
+    // Without a caller deadline a search still bounds its own wait.
+    expect(await read("q=orchard")).toMatchObject({ catalogRefreshing: true, items: [{ path: known!.path }] });
+    scan.resolve();
+    await completedFileScan();
+    const current = await read("q=orchard");
+    expect(current.catalogRefreshing).toBeUndefined();
+    expect(current.items.map((item) => item.path)).toEqual([fresh!.path, known!.path]);
+  } finally {
+    scan.resolve();
+    setFileScanRunnerForTests(null);
+  }
+}, 30_000);
+
+test("a read before the first catalog refuses by name at its deadline and shares the discovery", async () => {
+  const store = globalThis as typeof globalThis & { __llvConversationCatalog?: unknown };
+  const saved = store.__llvConversationCatalog;
+  const loaded = Promise.withResolvers<void>();
+  const entries = largeCatalog(1, () => true);
+  const refresh = spyOn(discover, "refreshConversationCatalog").mockImplementation(async () => { await loaded.promise; replaceConversationCatalog(entries); });
+  try {
+    store.__llvConversationCatalog = undefined;
+    const refused = await GET(new Request("http://127.0.0.1/api/conversations?q=orchard", outOfTime()));
+    expect(refused.status).toBe(503);
+    expect(await refused.json()).toMatchObject({ code: "CONVERSATION_CATALOG_LOADING", error: expect.any(String) });
+    // A browser sends no deadline and waits for the catalog as before.
+    const waiting = read("q=orchard");
+    loaded.resolve();
+    expect((await waiting).items.map((item) => item.path)).toEqual([entries[0]!.path]);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  } finally {
+    loaded.resolve();
+    refresh.mockRestore();
+    if (store.__llvConversationCatalog === undefined) store.__llvConversationCatalog = saved;
   }
 });

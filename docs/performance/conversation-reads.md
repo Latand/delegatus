@@ -173,3 +173,46 @@ active cancellation, async SQLite admission, concurrent generation replacement,
 failed initialization, unknown schemas, and real-process restart with retained
 text and an enforced entry ceiling. Query-plan assertions cover singleton and
 multi-value path binds, including duplicates, and the eviction index.
+
+## Search answers inside one control attempt, 2026-12-22
+
+`list_conversations` with a query failed after 29.75 seconds with "attempt
+timed out" while other tools answered. The control client gives each attempt
+15 seconds and 30 seconds in all. In a day and a half of service logs a catalog
+scan took 14.9 seconds at the median and 21.9 at p95, and a new conversation
+starts one. A read waited for up to two scans before it searched.
+
+Phases of one read over a synthetic catalog, with a 15-second scan (ms):
+
+| Phase | 8,000 conversations | 30,000 conversations |
+| --- | ---: | ---: |
+| Catalog refresh, nothing new | 0–1 | 0–1 |
+| Catalog refresh, one new conversation | 15,007 | 15,008 |
+| Selection by project and ownership | 7–9 | 20–30 |
+| Text search, prepared projection | 84–116 | 289–384 |
+| Text search, empty projection | 1,381 | 3,720 |
+| Page and titles | 0–9 | 0–7 |
+
+An empty first answer sent a second read that validated the project and waited
+for the refresh again.
+
+A search now waits two seconds for the refresh, answers from the last completed
+catalog and says `catalogRefreshing: true`; the scan runs on for the next read.
+It then matches newest first for at most six seconds, queue and writer lock
+included. If time runs out it returns the matches found with `partial: true`
+and a cursor, even for an empty page. The cursor keeps the paths still to be
+read; each continuation examines at least one batch once its turn comes, under
+the permissions and catalog of that moment. The control client sends the end of
+its attempt in `x-llv-read-deadline`, which shortens both limits and also
+bounds a list without a query. A browser list without a query sends no deadline
+and waits as before. `projectTotal` replaces the validation read.
+
+| MCP call, conversations keep starting | Before | After |
+| --- | ---: | ---: |
+| Query, 8,000 conversations | 29.75 s, failed | 3.75–3.89 s |
+| Query, 30,000 conversations | 29.75 s, failed | 3.35–3.51 s |
+| Project list without a query, 8,000 | 29.76 s, failed | 13.57 s |
+
+The query rows cover an idle event loop and one blocked 40% of the time, over
+the same corpus and scan length. Every failed call used two attempts; every
+answer after the change used one.
