@@ -32,6 +32,18 @@ describe("sound caption store: the countdown", () => {
     expect(subjects()).toEqual([]);
   });
 
+  test("a caption that names a longer stay gets it, and its neighbours keep theirs", () => {
+    const { store, timers, push, subjects } = harness();
+    store.push({ sound: "your-move", batch: 1, captions: [{ ...caption("ask"), visibleMs: 8_000 }] });
+    push("a");
+    timers.advance(VISIBLE_MS);
+    expect(subjects()).toEqual(["ask"]);
+    timers.advance(8_000 - VISIBLE_MS - 1);
+    expect(subjects()).toEqual(["ask"]);
+    timers.advance(1);
+    expect(subjects()).toEqual([]);
+  });
+
   test("each toast keeps its own deadline", () => {
     const { timers, push, subjects } = harness();
     push("a");

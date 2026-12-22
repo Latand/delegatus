@@ -2092,7 +2092,7 @@ async function seatIncumbent(mandate: string, clientRequestId: string): Promise<
 
 /* Keep a minimal nonempty digest and drop oversized digests within the
    delivered envelope. The default mandate's own text also consumes room. */
-test.each([{ historyBytes: 1, dropped: false }, { historyBytes: 900, dropped: true }, { historyBytes: 2_000, dropped: true }])("a default mandate rotation bounds $historyBytes bytes of history", async ({ historyBytes, dropped }) => {
+test.each([{ historyBytes: 1, dropped: false }, { historyBytes: 900, dropped: false }, { historyBytes: 2_000, dropped: true }])("a default mandate rotation bounds $historyBytes bytes of history", async ({ historyBytes, dropped }) => {
   await seatIncumbent(stackedMandate(ORCHESTRATOR_SYSTEM_PROMPT, 1), "req_00002301");
   const prompts: string[] = [];
   const { deps } = dependencies({
@@ -3482,10 +3482,10 @@ test("the seat card still recognises a delivered mandate that ends in the first-
 /* A seat launch whose spawn admission reserved the receipt and committed its
    membership, then refused at a later guard: custody is handed back and nothing
    was queued, so nothing will ever start it except a replay of its own key. */
-function strandedSeatFixture() {
+function strandedSeatFixture(incumbentPath = path.join(sandbox, "incumbent.jsonl")) {
   const registry = new AgentRegistry(path.join(sandbox, "stranded-registry.json"));
   setAgentRegistryForTests(registry);
-  const old = registry.ensureConversation("claude", path.join(sandbox, "incumbent.jsonl"), "account-a");
+  const old = registry.ensureConversation("claude", incumbentPath, "account-a");
   beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "stranded-incumbent",
     mode: "existing", engine: "claude", now: AT });
   const activated = completeOrchestratorSeatIntent({ project: "proj-a", clientRequestId: "stranded-incumbent",
@@ -3506,6 +3506,43 @@ function strandedSeatFixture() {
   return { registry, old, reserve, strand,
     automaticReplacement: { conversationId: old.id, seatEpoch: activated.seat.seatEpoch } };
 }
+
+test.each([
+  ["ended after the registry last read it", "2026-07-29T00:05:00.000Z", "end_turn", true],
+  ["is still open", "2026-07-29T00:05:00.000Z", "tool_use", false],
+  ["ended before a newer turn made the row busy", "2026-07-28T23:55:00.000Z", "end_turn", false],
+] as const)("a launched successor takes the seat over a busy row only when the incumbent's turn %s", async (_name, recordAt, stopReason, seated) => {
+  const previousClaudeHome = process.env.LLV_CLAUDE_HOME;
+  process.env.LLV_CLAUDE_HOME = path.join(sandbox, "claude");
+  const incumbentPath = path.join(sandbox, "claude", "projects", "-fixture", "incumbent-session.jsonl");
+  fs.mkdirSync(path.dirname(incumbentPath), { recursive: true });
+  const { registry, old, automaticReplacement } = strandedSeatFixture(incumbentPath);
+  try {
+    fs.writeFileSync(incumbentPath, [
+      { type: "user", uuid: "prompt", timestamp: "2026-07-28T23:50:00.000Z", message: { role: "user", content: "coordinate" } },
+      { type: "assistant", uuid: "answer", timestamp: recordAt, message: { role: "assistant", model: "claude", stop_reason: stopReason,
+        content: stopReason === "end_turn" ? [{ type: "text", text: "Done." }] : [{ type: "tool_use", id: "toolu_open", name: "Read", input: {} }] } },
+    ].map(record => `${JSON.stringify(record)}\n`).join(""));
+    registry.reconcileConversations([{ engine: "claude", path: incumbentPath, accountId: "account-a", launchProfile: old.generations[0]!.launchProfile,
+      turn: { state: "busy", source: "lifecycle", terminalAt: null }, observedAt: "2026-07-29T00:00:00.000Z" }]);
+    expect(registry.seatTickConversation(old.id)?.turn.state).toBe("busy");
+    const key = "stale-busy-successor";
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+      mode: "spawn", engine: "claude", model: "opus", automaticReplacement, now: AT });
+    const { deps } = dependencies({
+      launchSettlement: () => ({ kind: "settled", conversationId: NEW_ID, path: "/tmp/new.jsonl", launchId: "launch_1" }),
+      automaticReplacementHold: productionSeatCommandDependencies.automaticReplacementHold,
+      now: () => "2026-07-29T00:10:00.000Z",
+    });
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    const seat = orchestratorSeatFor("proj-a");
+    if (seated) expect(seat).toMatchObject({ pending: null, active: { conversationId: NEW_ID } });
+    else expect(seat).toMatchObject({ pending: { intent: { clientRequestId: key, error: null } }, active: { conversationId: old.id } });
+  } finally {
+    setAgentRegistryForTests(null); registry.close();
+    if (previousClaudeHome === undefined) delete process.env.LLV_CLAUDE_HOME; else process.env.LLV_CLAUDE_HOME = previousClaudeHome;
+  }
+});
 
 test("the seat store keeps a provisional replacement fence through its own reader", () => {
   beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "provisional-incumbent",

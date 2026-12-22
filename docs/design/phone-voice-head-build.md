@@ -135,12 +135,16 @@ variant 1).
 The head reads the phone shell's own boxes, as the prototype's `readShell` does:
 
 - **Top chrome:** `[data-mobile2-bar]`, `[data-mobile2-seat-card]`, `[data-mobile2-seat-invitation]`,
-  `[data-phone-kanban-tabs]`. **Bottom chrome:** `[data-mobile2-composer]`, `[data-mobile2-dock]`,
-  `[data-mobile2-receipt]`, measured from the line the eye reads as the chrome's top (the dock's border, the composer
+  `[data-phone-kanban-tabs]`. **Bottom chrome:** `[data-composer-box]` (the composer's whole form, with the
+  row that steps through the own messages), `[data-mobile2-composer]`, `[data-mobile2-dock]`, `[data-mobile2-receipt]`, measured from the line the eye reads as the chrome's top (the dock's border, the composer
   footer's border 7 px above the field: the prototype's `lineAbove`).
 - **Rest:** x = 8 px from the chosen side (plus `env(safe-area-inset-left|right)` in landscape), y = bottom line − 8 −
   52. Measured: (330, 665) on the conversation at 390 × 844, (330, 727) on the board; (315, 488) and (315, 550) at
   375 × 667.
+- **Forms on screen** (`[data-decision-column]`): with no call, nothing to continue, no notice and no transcript open the
+  head is not drawn, because every corner there lies on a form. A call keeps it.
+- **Before the first conversation** the head covers no message and no card. Where its place lies on one (a full column
+  of the board) it is not drawn; at the end of the list, in the band kept there, it is.
 - **Keyboard:** the composer's box moves with the keyboard and the head moves with it; `visualViewport` gives the
   height.
 - **Sheet open** (`[data-mobile2-sheet]`, at most 88 % high): the head rides the dimmed strip above the sheet's top

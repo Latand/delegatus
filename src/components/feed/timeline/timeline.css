@@ -203,8 +203,13 @@
 .tl-own-body { flex: 1 1 0; min-width: 0; padding: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tl[data-phone] .tl-own-body { padding: 11px 0 0; }
 .tl-own-side { flex: none; display: inline-flex; align-items: center; min-height: var(--tl-hit); }
+/* The state of a message still on its way, where a delivered one has its time.
+   Its press target is taller than its line, and the margins hand the rest back. */
+.tl-own-status { display: inline-flex; max-width: 100%; margin-left: 10px; vertical-align: middle; }
+.tl .tl-own-status > button { display: inline-flex; align-items: center; gap: 6px; min-width: var(--tl-hit); min-height: var(--tl-hit); margin-block: calc((20px - var(--tl-hit)) / 2); padding: 0; border-radius: 6px; font-size: var(--text-label); line-height: 16px; text-align: left; white-space: normal; color: var(--color-secondary); }
+.tl-own-status time { font-variant-numeric: tabular-nums; }
 /* The sign of a message nobody confirmed, as the composer's counter draws it. */
-.tl-own-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--color-warning); }
+.tl-own-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--color-warning); }
 .tl-own-dot[data-delivery-dot="failed"] { background: var(--color-danger); }
 .tl-own-time { margin-left: 10px; font-size: var(--text-label); line-height: 16px; color: var(--color-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tl-own-under { margin: 2px 0 0 -10px; }

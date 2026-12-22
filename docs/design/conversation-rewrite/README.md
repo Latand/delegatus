@@ -41,7 +41,8 @@ line; opened work shows as nested points.
 - **"↓ 2 new"** is the only thing that floats over the feed, always in the same
   corner. The feed is clear under it: nothing is drawn or can be pressed there,
   and no row of the transcript is spent on it.
-- **An unconfirmed message** has a dot that opens Send again, Discard and Copy.
+- **An unconfirmed message** has a dot and its state in words, and a press on them
+  opens Send again, Discard and Copy.
   It never blocks the field.
 
 ## Which calls are folded
@@ -166,8 +167,11 @@ conversation, Hide. Outside a conversation, and where a sheet or a viewer lies
 over a live call, it is the round head of
 [phone-voice-head-build.md](../phone-voice-head-build.md).
 
-**An unconfirmed message** keeps its dot on the message. A press opens Send
-again, Discard and Copy: a menu on the desktop, a sheet on the phone. The count
+**A message still on its way** shows all its words and says its state in words
+beside its time, where a delivered message has the time alone: waiting for the
+turn, not confirmed, not delivered. An unconfirmed one also has the amber dot. A
+press on that line opens Send again, Discard and Copy: a menu on the desktop, a
+sheet on the phone. The count
 in the field goes to the next such message. A failed one says its cause in the
 menu in plain words; the technical text is behind "Details". The menu floats and
 moves no row. On the phone Copy always stands beside the message.
@@ -178,7 +182,7 @@ list with Retry and Discard. Nothing is listed before that press.
 
 **A failed dictation** leaves the text and the pictures in the field. **A
 refused message** stays in the feed whole, with Send again, Discard and Copy
-under its dot; what is refused before it became a message stays in the field.
+under its status line; what is refused before it became a message stays in the field.
 
 ## Pictures
 
@@ -207,7 +211,7 @@ under its dot; what is refused before it became a message stays in the field.
 | Eye chip over the field | removed |
 | Restore button after a finished turn | removed |
 | File name and bytes in the viewer, zoom buttons | removed; the keys and fingers above |
-| Cards about delivery over the field | the dot on the message and the count in the field |
+| Cards about delivery over the field | the status line on the message and the count in the field |
 | × on a waiting picture | Remove in the viewer |
 | Arrow beside Send with the other ways to send | desktop: ⋯, "Send options"; phone: the model's sheet |
 | Context mode on the phone | a switch at the top of the model's sheet |

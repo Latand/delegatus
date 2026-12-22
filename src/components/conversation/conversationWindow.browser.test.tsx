@@ -7692,7 +7692,7 @@ describe("operator delivery evidence", () => {
             const cover = overlay.getBoundingClientRect();
             const at = overlay.parentElement!.querySelector(":scope > button")!.getBoundingClientRect();
             const overlap = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
-            const covered = [...overlay.closest(".tl-own-side")!.querySelectorAll("button")].filter((button) => !overlay.contains(button) && overlap(button.getBoundingClientRect(), cover)).map((button) => button.getAttribute("aria-label") ?? "button");
+            const covered = [...overlay.closest(".tl-own-main")!.querySelectorAll("button")].filter((button) => !overlay.contains(button) && overlap(button.getBoundingClientRect(), cover)).map((button) => button.getAttribute("aria-label") ?? "button");
             const dx = Math.max(0, at.left - cover.right, cover.left - at.right);
             const dy = Math.max(0, at.top - cover.bottom, cover.top - at.bottom);
             return { menu: [cover.left, cover.top, cover.right, cover.bottom].map(Math.round), indicator: [at.left, at.top, at.right, at.bottom].map(Math.round),
@@ -7829,11 +7829,13 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
    * The `unconfirmed-delivery` fixture (variant 1, chosen 2026-12-19): history
    * rows, one message waiting for the current turn, the unconfirmed messages
    * painted by `UnconfirmedMessageRows`, and the production composer bar with
-   * the counter beside the own-message navigator. Eight states at a 390 px
-   * phone with touch, a 768 px tablet and a 1280 px desktop, uk and en, light
-   * and dark: one waiting, one unconfirmed, three with the counter, the newest
+   * the counter beside the own-message navigator. Nine states at a 390 px
+   * phone with touch, a 768 px tablet and desktops of 1280 and 1440 px, uk and
+   * en, light and dark: one waiting, one unconfirmed, three with the counter, the newest
    * message's menu (the sheet on a phone), the counter pressed, after the
-   * interrupt, after the retry's check and after a discard. Frames and
+   * interrupt, after the retry's check, after a discard, and one message longer than its
+   * receipt's summary. Every message still on its way shows all its words and
+   * says its state in words beside its time. Frames and
    * `readings.json` go to `$LLV_EVIDENCE_DIR/unconfirmed-delivery`, never
    * into the tree.
    */
@@ -7841,8 +7843,9 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
     { name: "phone-390", width: 390, height: 844, touch: true },
     { name: "tablet-768", width: 768, height: 900, touch: false },
     { name: "desktop-1280", width: 1280, height: 800, touch: false },
+    { name: "desktop-1440", width: 1440, height: 900, touch: false },
   ] as const;
-  const STATES = ["waiting", "one", "three", "menu", "counter", "interrupt", "retry", "discard"] as const;
+  const STATES = ["waiting", "one", "three", "menu", "counter", "interrupt", "retry", "discard", "cut"] as const;
   const MENU = "[data-message-menu]";
 
   browserTest("waiting, one and three unconfirmed, menu and sheet, counter, after interrupt, retry check and discard", async () => {
@@ -7857,9 +7860,9 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
       for (const device of DEVICES) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
         for (const [index, state] of STATES.entries()) {
           const name = `${lang}-${device.name}-${theme}-${index + 1}-${state}`;
-          const count = state === "waiting" || state === "interrupt" ? 0 : state === "one" ? 1 : 3;
+          const count = state === "waiting" || state === "interrupt" ? 0 : state === "one" || state === "cut" ? 1 : 3;
           const { context, page, pageErrors } = await openFixture(browser,
-            `${served.base}?case=unconfirmed-delivery&lang=${lang}&count=${count}${state === "counter" ? "&long=1" : ""}`,
+            `${served.base}?case=unconfirmed-delivery&lang=${lang}&count=${count}${state === "counter" ? "&long=1" : state === "cut" ? "&cut=1" : ""}`,
             { width: device.width, height: device.height }, theme, lang, "reduce", device.touch);
           const fail = (why: string) => failures.push(`${name}: ${why}`);
           try {
@@ -7892,6 +7895,10 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
               await page.locator("[data-waiting-turn]").click();
               await page.locator("[data-outbox-interrupt]").click();
               await page.locator("[data-operator-delivery=confirmed]").waitFor({ timeout: 10_000 });
+            } else if (state === "cut") {
+              /* The whole text arrives after the first paint; the reading is taken at the feed's end. */
+              await page.waitForFunction(() => !document.querySelector("[data-unconfirmed-message] [data-user-bubble]")?.textContent?.includes("…"));
+              await page.evaluate(() => { const feed = document.querySelector("[data-log-feed-scroller]")!; feed.scrollTop = feed.scrollHeight; });
             } else if (state === "retry") {
               await choose("unconfirmed-m2", "data-unconfirmed-retry");
             } else if (state === "discard") {
@@ -7928,7 +7935,7 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
               /* The desktop menu lies over the feed, and never over the controls of the message it belongs to. */
               const covers = overlays.filter((overlay) => overlay.hasAttribute("popover")).flatMap((overlay) => {
                 const cover = overlay.getBoundingClientRect();
-                return [...overlay.closest(".tl-own-side")!.querySelectorAll("button")].filter((button) => !overlay.contains(button) && overlap(button.getBoundingClientRect(), cover))
+                return [...overlay.closest(".tl-own-main")!.querySelectorAll("button")].filter((button) => !overlay.contains(button) && overlap(button.getBoundingClientRect(), cover))
                   .map((button) => button.getAttribute("aria-label") ?? "button");
               });
               /* The desktop menu stands at the indicator that opened it. */
@@ -7967,11 +7974,22 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
                 for (let node = words.nextNode(); node && !label; node = words.nextNode()) if ((node.textContent ?? "").trim()) label = node as Text;
                 return { text: (label?.textContent ?? "").trim(), danger: label?.parentElement ? getComputedStyle(label.parentElement).color === danger : false };
               });
+              /* What stands at the foot of each message still on its way. */
+              const lines = [...document.querySelectorAll<HTMLElement>("[data-operator-delivery] > button")].map((button) => {
+                const line = button.querySelector<HTMLElement>("[data-delivery-line]");
+                return { words: (line?.textContent ?? "").trim(), time: line?.querySelector("time")?.textContent ?? "",
+                  glyphs: button.querySelectorAll("svg").length, cut: line ? line.scrollWidth > line.clientWidth + 1 && getComputedStyle(line).overflow !== "visible" : true };
+              });
               const counter = document.querySelector("[data-unconfirmed-counter]");
               const steps = document.querySelector("[data-own-steps]");
               const root = document.getElementById("root")!;
               return {
-                latin, controls, covers, anchors, delivered, items,
+                latin, controls, covers, anchors, delivered, items, lines,
+                owedText: [...document.querySelectorAll("[data-unconfirmed-message] [data-user-bubble]")].map((bubble) => {
+                  const words = bubble.cloneNode(true) as HTMLElement;
+                  words.querySelectorAll("[data-operator-delivery]").forEach((node) => node.remove());
+                  return (words.textContent ?? "").trim();
+                }),
                 overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
                 unconfirmed: [...document.querySelectorAll("[data-unconfirmed-message]")].map((row) => row.getAttribute("data-unconfirmed-message")),
                 history: [...document.querySelectorAll("[data-feed-key^='history-'] [data-user-bubble]")].map(wordsOf),
@@ -7994,7 +8012,7 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
             if (lang === "uk" && reading.latin.length) fail(`visible text not in Ukrainian: ${JSON.stringify(reading.latin)}`);
             if (reading.tray) fail(`the list above the composer is drawn (${reading.tray} parts)`);
             if (!reading.indicatorsInBubbles) fail("an indicator stands outside its bubble");
-            const owed = state === "one" ? ["unconfirmed-m1"] : state === "retry" ? ["unconfirmed-m1", "unconfirmed-m3"]
+            const owed = state === "one" || state === "cut" ? ["unconfirmed-m1"] : state === "retry" ? ["unconfirmed-m1", "unconfirmed-m3"]
               : state === "discard" ? ["unconfirmed-m1", "unconfirmed-m2"] : count ? ["unconfirmed-m1", "unconfirmed-m2", "unconfirmed-m3"] : [];
             if (JSON.stringify(reading.unconfirmed) !== JSON.stringify(owed)) fail(`unconfirmed rows ${JSON.stringify(reading.unconfirmed)}, expected ${JSON.stringify(owed)}`);
             if (owed.length) {
@@ -8002,6 +8020,11 @@ describe("unconfirmed and waiting messages: the indicator in the bubble, its men
               if (reading.counter?.label !== translate(lang, "composer.unconfirmed.counterAria", { count: owed.length })) fail(`counter is named «${reading.counter?.label}»`);
               if (!reading.counter?.besideSteps) fail("the counter is not beside the own-message navigator");
             } else if (reading.counter) fail("a counter is drawn with nothing to count");
+            for (const line of reading.lines) if (!/\d/.test(line.time) || line.words.length < line.time.length + 8 || line.glyphs || line.cut) fail(`a message's state is not said in words: ${JSON.stringify(line)}`);
+            if (reading.lines.length !== owed.length + (state === "interrupt" ? 0 : 1)) fail(`${reading.lines.length} status lines are drawn`);
+            const owedWord = translate(lang, "composer.deliveryCheckEnded");
+            if (reading.lines.filter((line) => line.words === `${line.time} · ${owedWord}`).length !== owed.length) fail(`status lines ${JSON.stringify(reading.lines)}`);
+            if (state === "cut" && (reading.owedText[0]!.length <= 240 || reading.owedText[0]!.endsWith("…"))) fail(`the long message reads «${reading.owedText[0]}»`);
             if (reading.waiting !== (state === "interrupt" ? "confirmed" : "accepted")) fail(`the waiting message reads ${reading.waiting}`);
             const counts = Object.fromEntries(Object.entries(reading.counts).map(([key, value]) => [key, JSON.parse(value) as Record<string, number>]));
             if (Object.keys(counts.resends!).length) fail(`a resend skipped the original-key check: ${JSON.stringify(counts.resends)}`);

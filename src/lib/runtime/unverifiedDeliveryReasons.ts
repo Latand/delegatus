@@ -10,5 +10,13 @@
  */
 export const DELIVERY_UNVERIFIED_AFTER_ACTUATION =
   "delivery was started and the structured host did not answer; whether it reached the recipient is unverified";
+/**
+ * The reason on a send the delivery record had already ended when its executor
+ * reached it, while the journal still held it exactly as admitted. The journal
+ * checks that in the transaction that writes this reason, so the reason itself
+ * proves the recipient never received the message.
+ */
+export const DELIVERY_NEVER_HANDED_OVER =
+  "delivery was ended before any executor took it; the message was never handed to the recipient and may be sent again";
 export const INJECTION_UNVERIFIED_AFTER_ACTUATION =
   "injection was issued and the structured host did not answer; whether it reached the thread is unverified";

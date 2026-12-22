@@ -98,12 +98,12 @@ own choice of one of them publishes: taking the form's
 recommendations, **Other** or a decision the orchestrator made on its own does
 not. One preview is filed once.
 
-## Moving your view and clearing a flag
+## Asking you to look and clearing a flag
 
-`request_attention` moves your open Delegatus view to a conversation, task
-or other target and returns once the browser gets there. It does not wait
-for your reply, and a Return button takes you back. On a phone it shows a
-notice and moves nothing. `dismiss_attention` clears a card's "needs you"
+`request_attention` shows you a notice about a conversation, task or other
+target: a caption on the desktop, the notices sheet on a phone. Press it to go
+there. It never moves or scrolls your view by itself, and the agent is told
+so. `dismiss_attention` clears a card's "needs you"
 flag until something new comes up, the same as the card's Dismiss; called
 without a target, it reads the project's **Needs you** list.
 

@@ -6469,6 +6469,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const body = (
     <form
       ref={composerBoxRef}
+      data-composer-box=""
       onSubmit={handleSubmit}
       /* Typing and IME composition hold an automatic mode flip back, so the
          field never changes meaning under a word being written. */

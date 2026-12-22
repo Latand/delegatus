@@ -26,7 +26,7 @@ import {
   transitionAttentionRequest,
   type AttentionCreateInput,
 } from "./store";
-import { isTerminalAttentionState, OFFER_TTL_MS, type AttentionFileV1, type AttentionNotice, type AttentionRequestV1, type FocusTarget } from "./types";
+import { OFFER_TTL_MS, type AttentionFileV1, type AttentionNotice, type AttentionRequestV1, type FocusTarget } from "./types";
 
 /**
  * What the surfaces call (#688 slice 3): raise a request, read what this device
@@ -329,96 +329,6 @@ export function noticeCapableViewOpen(now = new Date()): boolean {
     callers that need nothing session-scoped. */
 export function resolveDirectedAttentionDevice(now = new Date()): string | null {
   return resolveDirectedAttentionView(now)?.deviceId ?? null;
-}
-
-/** How long the raise waits for the directed view to land before closing the
-    request as lost. Generous against the browser's own clocks — a 4s offer
-    poll plus a 4s board wait — while staying far inside the MCP transport's
-    30s call deadline. */
-export const ATTENTION_ARRIVAL_TIMEOUT_MS = 15_000;
-const ATTENTION_ARRIVAL_POLL_MS = 250;
-
-export type AttentionArrivalOutcome =
-  /** The chosen view landed: the record is `following` (or already `returned`,
-      when the operator arrived and went straight back), with the pre-move
-      return point captured on it. */
-  | { kind: "arrived"; request: AttentionRequestV1 }
-  /** The directed view stood down at the project boundary: the request is the
-      notice a request raised across projects is, and nothing moved. */
-  | { kind: "notice"; request: AttentionRequestV1 }
-  /** The handoff finished as an explicit bounded failure; the record is
-      terminal and nothing is left for a later poll to navigate. */
-  | { kind: "failed"; code: "TARGET_LOST" | "HANDOFF_TIMEOUT" | "HANDOFF_ABORTED" | "REQUEST_LOST"; request: AttentionRequestV1 | null };
-
-export interface AttentionArrivalWait {
-  filePath?: string;
-  timeoutMs?: number;
-  pollMs?: number;
-  sleep?: (ms: number) => Promise<void>;
-  now?: () => number;
-  signal?: AbortSignal;
-}
-
-const wait = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
-
-function arrivalOf(request: AttentionRequestV1): AttentionArrivalOutcome | null {
-  /* `returned` counts as an arrival: the view landed and the operator pressed
-     Return before this reader caught up. Reporting that as a failure would
-     deny a move that visibly happened. */
-  if (request.state === "following" || (request.state === "returned" && request.returnPoints.length > 0)) {
-    return { kind: "arrived", request };
-  }
-  if (request.delivery === "notice" && !isTerminalAttentionState(request.state)) return { kind: "notice", request };
-  if (isTerminalAttentionState(request.state)) {
-    return { kind: "failed", code: request.expiredCause === "lost" ? "TARGET_LOST" : "HANDOFF_TIMEOUT", request };
-  }
-  return null;
-}
-
-/**
- * Block until a directed request lands or fails, bounded (#873).
- *
- * Polled off the shared file rather than any in-process signal because the
- * arrival is written by ANOTHER process: the browser posts it to the Next
- * server, and this wait usually runs inside the stdio MCP server. The file is
- * the one place both of them already agree on.
- *
- * The deadline closes the record rather than merely giving up on it: an
- * `accepted` request left behind would be navigated by whichever poll comes
- * next — success the caller was already told did not happen. The close races
- * the arrival through the store's serialized transition, so whichever lands
- * first wins and the loser reads the truth: an expiry refused because the
- * record just reached `following` is reported as the arrival it is.
- */
-export async function awaitAttentionArrival(id: string, options: AttentionArrivalWait = {}): Promise<AttentionArrivalOutcome> {
-  const timeoutMs = options.timeoutMs ?? ATTENTION_ARRIVAL_TIMEOUT_MS;
-  const pollMs = options.pollMs ?? ATTENTION_ARRIVAL_POLL_MS;
-  const sleep = options.sleep ?? wait;
-  const now = options.now ?? (() => Date.now());
-  const deadline = now() + timeoutMs;
-
-  const read = (): AttentionRequestV1 | null =>
-    readAttentionFile(options.filePath).requests.find((request) => request.id === id) ?? null;
-
-  for (;;) {
-    const request = read();
-    if (!request) return { kind: "failed", code: "REQUEST_LOST", request: null };
-    const settled = arrivalOf(request);
-    if (settled) return settled;
-
-    const aborted = options.signal?.aborted === true;
-    if (aborted || now() >= deadline) {
-      /* Close it, race-safely: `expire` is refused from `following`, so an
-         arrival that beat this write turns the close into the success it
-         really was. */
-      const closed = transitionAttentionRequest(id, { kind: "expire", cause: "lost" }, { filePath: options.filePath });
-      if (closed.ok) return { kind: "failed", code: aborted ? "HANDOFF_ABORTED" : "HANDOFF_TIMEOUT", request: closed.request };
-      const current = read();
-      const late = current ? arrivalOf(current) : null;
-      return late ?? { kind: "failed", code: aborted ? "HANDOFF_ABORTED" : "HANDOFF_TIMEOUT", request: current };
-    }
-    await sleep(Math.min(pollMs, Math.max(1, deadline - now())));
-  }
 }
 
 export function answerAttentionRequest(

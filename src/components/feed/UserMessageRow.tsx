@@ -33,7 +33,8 @@ import { PictureRows } from "./timeline/Pictures";
  * The outbox draws it from the moment Send is pressed and the transcript's own
  * record keeps it, so there is nothing to differ: width, type, markdown, the
  * long-message disclosure and the place of its controls are written once. The
- * delivery sign stands left of Copy, and Copy never leaves its place. Only a proven failure adds a line under it.
+ * state of a message still on its way stands in words where its time does, and
+ * Copy never leaves its place.
  */
 
 /** Longer than this opens at its beginning. */
@@ -54,6 +55,7 @@ export function UserMessageRow({
   pictures,
   spoken,
   transcript,
+  unfolded,
 }: {
   text: string;
   /** What the copy control puts on the clipboard; defaults to {@link text}. */
@@ -79,11 +81,16 @@ export function UserMessageRow({
   spoken?: string;
   /** The call around spoken words, opened on demand. */
   transcript?: string;
+  /** A long message opens unfolded: one still on its way is read in full. */
+  unfolded?: boolean;
 }) {
   const isMobile = useIsMobile();
   const { t } = useLocale();
-  const [whole, setWhole] = useState(false);
+  const [whole, setWhole] = useState(Boolean(unfolded));
   const delivery = useContext(MessageDeliveryPresentation);
+  /* A message still on its way says its state in words where its time stands.
+     A delivered one is drawn like every other row; only its marker stays. */
+  const indicated = !!delivery && delivery.state !== "confirmed";
   if (delivery) {
     action = undefined;
     below = undefined;
@@ -108,13 +115,14 @@ export function UserMessageRow({
   const text = attachment ? attachment.excerpt ?? "" : body;
   const long = !attachment && text.length > LONG_MESSAGE;
   const time = clockTime(at);
-  const clock = time ? <time className="tl-own-time" title={hhmm(at)}>{time}</time> : null;
+  const sign = delivery?.controls(copyText ?? body, typeof at === "number" ? at : null);
+  const clock = indicated ? sign : time ? <time className="tl-own-time" title={hhmm(at)}>{time}</time> : null;
   /* The time follows the last word; a block of markdown has no last line to
      follow, so it stands under it. */
   const inline = Boolean(text) && !attachment && !long && !/\n|[#>|`]|^\s*[-*\d]/.test(text);
   const side = (
     <span className="tl-own-side" data-mobile-message-actions={isMobile ? "" : undefined}>
-      {delivery?.controls(copyText ?? body)}
+      {indicated ? null : sign}
       {action}
       <CopyIcon text={copyText ?? body} label={tr("feed.copyMd")} />
     </span>

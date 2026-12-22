@@ -38,11 +38,14 @@ export function UnconfirmedDot({ failed = false }: { failed?: boolean }) {
 }
 
 /**
- * The one sign an operator's message carries about its delivery, left of its
- * Copy, and the short menu it opens. A desktop gets a menu that lies over the
- * feed at the sign (`messageMenuPlacement.ts`); a phone gets a sheet drawn at
- * the document root, with the message's first line pinned so the operator sees
- * which message the actions belong to. Every menu ends with Copy.
+ * The status line of an operator message that is still on its way: the time and
+ * the state in words, where a delivered message has its time alone, and the
+ * short menu it opens. No glyph stands for a state; a message nobody confirmed
+ * also has the amber dot the composer's counter counts by. A desktop gets a
+ * menu that lies over the feed at the line (`messageMenuPlacement.ts`); a phone
+ * gets a sheet drawn at the document root, with the message's first line pinned
+ * so the operator sees which message the actions belong to. Every menu ends
+ * with Copy.
  *
  * `label` and `detail` are for a person, in their language. A sentence the
  * runtime wrote for itself goes in `technical`: it stands behind an explicit
@@ -53,22 +56,27 @@ export function UnconfirmedDot({ failed = false }: { failed?: boolean }) {
  * that has no such row (`UnconfirmedMessageRows`). The composer's counter
  * opens the oldest one's menu through `requestMessageMenu`.
  */
-export function MessageDeliveryMenu({ scope, messageKey, text, sign, state, label, detail, technical, actions, indicatorAttrs }: {
+export function MessageDeliveryMenu({ scope, messageKey, text, at = null, dot, tone, state, label, words = label, detail, technical, actions, indicatorAttrs }: {
   /** The conversation the menu request is filed under (the composer's card). */
   scope?: string;
   messageKey: string;
   text: string;
-  /** The sign itself: the amber dot, or an icon of about 15 px. */
-  sign: ReactNode;
+  /** When the message was sent. */
+  at?: number | null;
+  /** The dot before the words: a message nobody confirmed. */
+  dot?: ReactNode;
+  tone?: "warning" | "danger";
   state: string;
   label: string;
+  /** What the line says, when the detail reads better than the label. */
+  words?: string;
   detail?: string;
   /** The runtime's own sentence, shown only when asked for. */
   technical?: string;
   actions: readonly MessageMenuAction[];
   indicatorAttrs?: Record<`data-${string}`, string | undefined>;
 }) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const phone = useIsMobile();
   const hint = [label, detail].filter(Boolean).join(" · ");
   const menuId = useId();
@@ -145,15 +153,18 @@ export function MessageDeliveryMenu({ scope, messageKey, text, sign, state, labe
   ) : entry.label;
 
   return (
-    <div data-operator-delivery={state} className="inline-flex text-primary">
+    <span data-operator-delivery={state} className="tl-own-status text-primary">
       <button ref={indicator} type="button" popoverTarget={phone ? undefined : menuId} title={hint} aria-label={hint}
         aria-haspopup={phone ? "dialog" : "menu"} aria-expanded={open} {...indicatorAttrs}
-        className="tl-icon"
         onClick={() => {
           if (phone) setOpen(true);
           else if (!menu.current?.matches(":popover-open")) { side.current = null; place(); }
         }}>
-        {sign}
+        {dot}
+        <span aria-hidden data-delivery-line>
+          {at ? <><time dateTime={new Date(at).toISOString()}>{sentAt(at, locale)}</time> · </> : null}
+          <span className={tone === "danger" ? "text-danger" : tone === "warning" ? "text-warning" : ""}>{words}</span>
+        </span>
       </button>
       <span role="status" className="sr-only"><strong data-outbox-status>{label}</strong>
         {detail && <span data-delivery-evidence> · {detail}</span>}</span>
@@ -203,7 +214,7 @@ export function MessageDeliveryMenu({ scope, messageKey, text, sign, state, labe
           {technical && explained ? <p data-menu-technical className="px-3 pb-1.5 text-caption text-muted [overflow-wrap:anywhere]">{technical}</p> : null}
         </div>
       )}
-    </div>
+    </span>
   );
 }
 
@@ -231,15 +242,23 @@ function indicatorShown(button: HTMLElement): boolean {
   return at.bottom > frame.top && at.top < frame.bottom && at.right > frame.left && at.left < frame.right;
 }
 
-/** Stands the menu at the message's own controls and returns the side it took; `held` keeps the side it opened on. */
+/** Stands the menu at its status line and returns the side it took; `held` keeps the side it opened on. */
 function placeMenu(panel: HTMLElement, button: HTMLElement, held: MessageMenuSide | null): MessageMenuSide {
   const size = menuSize(panel);
-  const controls = (button.closest(".tl-own-side") ?? button).getBoundingClientRect();
-  const side = held ?? menuSide(controls, size.height, feedFrame(button));
+  const line = button.getBoundingClientRect();
+  const frame = feedFrame(button);
+  const side = held ?? menuSide(line, size.height, frame);
   const view = button.ownerDocument.defaultView!;
-  const at = menuPosition(side, controls, size, { width: view.innerWidth, height: view.innerHeight });
+  const at = menuPosition(side, line, size, { left: frame.left, top: 0, right: frame.right, bottom: view.innerHeight });
   Object.assign(panel.style, { left: `${at.left}px`, top: `${at.top}px`, right: "auto", bottom: "auto" });
   return side;
+}
+
+/** The time a message was sent; with the day once that day is over. */
+function sentAt(at: number, locale: string): string {
+  const today = new Date(at).toDateString() === new Date().toDateString();
+  return new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit",
+    ...(today ? {} : { day: "numeric", month: "short" }) }).format(new Date(at));
 }
 
 function firstLine(text: string): string {

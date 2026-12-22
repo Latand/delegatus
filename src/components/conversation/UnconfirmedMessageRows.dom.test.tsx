@@ -43,6 +43,7 @@ Object.assign(globalThis, {
 const { RuntimeComposerReceipts } = await import("../ConversationComposer");
 const { UnconfirmedMessageRows } = await import("./UnconfirmedMessageRows");
 const { UnconfirmedCounter } = await import("./UnconfirmedCounter");
+const { resetFullDeliveryTextForTests } = await import("@/hooks/useFullDeliveryText");
 const { resetUnconfirmedDeliveriesForTests } = await import("./unconfirmedDeliveries");
 const { UNCONFIRMED_RECEIPT_PREFIX } = await import("./messageRow");
 
@@ -52,6 +53,7 @@ afterEach(() => {
   setLocale("en");
   phone = false;
   resetUnconfirmedDeliveriesForTests();
+  resetFullDeliveryTextForTests();
   document.body.replaceChildren();
 });
 
@@ -121,6 +123,50 @@ test.each(["en", "uk"] as const)("the feed paints each unconfirmed message, olde
     expect(counter.getAttribute("aria-label")).toBe(translate(locale, "composer.unconfirmed.counterAria", { count: 2 }));
     expect(indicator("older")!.getAttribute("aria-label")).toBe(translate(locale, "composer.deliveryCheckEnded"));
   } finally { await act(async () => root.unmount()); }
+});
+
+test.each(["en", "uk"] as const)("the state stands in words beside the time, with no glyph (%s)", async (locale) => {
+  setLocale(locale);
+  const { root } = await render(<Surface receipts={[unknown("told", 10)]} />);
+  try {
+    const time = indicator("told")!.querySelector("time")!;
+    expect(time.getAttribute("datetime")).toBe("2026-12-18T21:10:00.000Z");
+    expect(time.textContent).toMatch(/\d{2}:\d{2}/);
+    expect(indicator("told")!.textContent).toBe(`${time.textContent} · ${translate(locale, "composer.deliveryCheckEnded")}`);
+    expect(indicator("told")!.querySelector("svg")).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
+
+test("a message longer than its receipt's summary is read in full; until then the cut is marked", async () => {
+  const words = `${"One sentence of a long report. ".repeat(30)}The last word is here.`;
+  const summary = words.slice(0, 240);
+  const answers: { [operationId: string]: string } = { long: words, other: `Another message. ${words}` };
+  const asked: string[] = [];
+  let release = () => {};
+  const opened = new Promise<void>((resolve) => { release = resolve; });
+  const previous = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    const operationId = url.searchParams.get("operationId")!;
+    asked.push(`${url.pathname} ${operationId} ${url.searchParams.get("text")}`);
+    await opened;
+    return Response.json({ texts: [{ operationId, text: answers[operationId] }] });
+  }) as typeof fetch;
+  const bubble = (id: string) => document.querySelector(`[data-unconfirmed-message='${id}'] [data-user-bubble]`)!;
+  const { root } = await render(<Surface receipts={[unknown("short", 5), unknown("long", 10, { text: summary }), unknown("other", 20, { text: summary })]} />);
+  try {
+    expect(bubble("long").textContent).toContain(`${summary.trim()}…`);
+    await act(async () => { release(); await Bun.sleep(20); });
+    expect(bubble("long").textContent).toContain("The last word is here.");
+    /* Unfolded: every word is on the screen, not behind a disclosure. */
+    expect(bubble("long").querySelector("[data-closes-above]")!.getAttribute("aria-expanded")).toBe("true");
+    /* Words that do not continue the receipt's own are another message's. */
+    expect(bubble("other").textContent).not.toContain("Another message.");
+    expect(asked.sort()).toEqual(["/api/runtime/delivery-progress long 1", "/api/runtime/delivery-progress other 1"]);
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.fetch = previous;
+  }
 });
 
 test("the menu offers Retry, Discard in red and Copy; Retry asks for the original operation's check once", async () => {
@@ -220,6 +266,7 @@ test("a Discard that did not take is said in its message's menu and turns the in
   try {
     expect(items("refused")[1]!.textContent).toContain(sentence);
     expect(indicator("refused")!.querySelector("[data-delivery-dot]")!.getAttribute("data-delivery-dot")).toBe("failed");
+    expect(indicator("refused")!.innerHTML).toContain("text-danger");
   } finally { await act(async () => root.unmount()); }
 });
 

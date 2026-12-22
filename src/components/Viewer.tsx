@@ -52,6 +52,7 @@ import { orchestratorCardState } from "./legatus/OrchestratorGrid";
 import { requestNewAgent } from "./legatus/newAgentRequest";
 import type { RailSystemRows } from "./legatus/railSystem";
 import { SeatRecoveryAlarm } from "./orchestrator/SeatRecoveryAlarm";
+import { seatRecoveryLost } from "./orchestrator/seatState";
 import { requestSeatReplace } from "./orchestrator/seatReplaceRequest";
 import { parseSeatRecoveryAlarmView, type SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 import { LEGATUS_IDLE_POLL_MS, LEGATUS_POLL_MS, useLegatusScreen } from "./legatus/useLegatusScreen";
@@ -1194,27 +1195,23 @@ function ViewerApp() {
   /* Legatus's own recovery alarm, on every project board (desktop and phone):
      its silence must be seen from wherever the operator works, not only from
      its screen. Replace takes the operator to Legatus's seat with its draft
-     open; Review lists the unconfirmed messages here. The read is the owner's
-     alone, as is the seat. */
+     open. The read is the owner's alone, as is the seat. A seat that responds
+     raises none here. */
   const legatusAlarm = legatus.read?.owner ? parseSeatRecoveryAlarmView(legatus.read.recoveryAlarm) : undefined;
   const legatusKey = legatus.read?.project ?? null;
-  const legatusAlarmSeat = legatusAlarm && legatusKey && legatusAlarm.conversationId === legatus.read?.seat?.conversationId ? legatusAlarm : null;
+  const legatusAlarmSeat = legatusAlarm && seatRecoveryLost(legatusAlarm) && legatusKey && legatusAlarm.conversationId === legatus.read?.seat?.conversationId ? legatusAlarm : null;
   const legatusAlarmIdentity = legatusAlarmSeat ? JSON.stringify(legatusAlarmSeat) : null;
-  const refreshLegatus = legatus.refresh;
   const boardLegatusAlarm = useMemo(() => {
     if (!legatusAlarmIdentity || !legatusKey) return null;
     const alarm = JSON.parse(legatusAlarmIdentity) as SeatRecoveryAlarmView;
     return (
       <SeatRecoveryAlarm
         alarm={alarm}
-        project={legatusKey}
         touch={isMobile}
-        onAcknowledged={refreshLegatus}
         onReplace={() => { requestSeatReplace(legatusKey, alarm.conversationId); openLegatus(); }}
-        onOpenConversation={() => openLegatus()}
       />
     );
-  }, [legatusAlarmIdentity, legatusKey, isMobile, openLegatus, refreshLegatus]);
+  }, [legatusAlarmIdentity, legatusKey, isMobile, openLegatus]);
   const railSystem = useMemo<RailSystemRows>(() => ({
     legatusSelected: legatusShown,
     needs: waitingCount,
@@ -1964,7 +1961,7 @@ function ViewerApp() {
       {/* #688: polls the attention record for this device and renders the
           root agent's focus handoff when there is one to answer. Renders
           nothing at all the rest of the time. */}
-      <AttentionHost mobile={isMobile} projectAliases={projectAliases} />
+      <AttentionHost mobile={isMobile} />
       <ReviewHistoryHost files={allFiles} />
       {/* A short toast for each event sound that plays, beside the needs-you
           chip. Fixed at the toast layer so an opened task does not cover it;
