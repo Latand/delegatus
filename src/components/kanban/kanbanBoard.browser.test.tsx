@@ -56380,13 +56380,15 @@ describe("relay target project choice in the relay card", () => {
     // Invented projects and bots per language; a long project name tests the select's width.
     const names = {
       uk: { atlas: "Атлас", beacon: "Маяк — довга назва проєкту для перевірки ширини", relay: "Ретранслятор", owner: "Власник",
-        targets: ["Бот підтримки", "Бот продажів", "Старий бот"] },
+        targets: ["Бот підтримки", "Бот продажів", "Старий бот", "Бот доставки"] },
       en: { atlas: "Atlas", beacon: "Beacon — a long project name that checks the select's width", relay: "Relay", owner: "Owner",
-        targets: ["Support bot", "Sales bot", "Old bot"] },
+        targets: ["Support bot", "Sales bot", "Old bot", "Delivery bot"] },
     } as const;
     const combos = (["en", "uk"] as const).flatMap(lang => ([390, 768, 1440] as const)
       .flatMap(width => (["light", "dark"] as const).map(scheme => ({ lang, width, scheme }))));
     const readings: Record<string, unknown>[] = [];
+    // Cut values and unnamed projects are reported together at the end, so a failing run still leaves every frame.
+    const failures: string[] = [];
     try {
       for (const { lang, width, scheme } of combos) {
         const phone = width <= 440;
@@ -56409,6 +56411,7 @@ describe("relay target project choice in the relay card", () => {
               unset: { project: null, grantStatus: "none" },
               granted: { project: "repo-atlas", grantStatus: "active" },
               retired: { project: "repo-retired", grantStatus: "suspended" },
+              long: { project: "repo-beacon", grantStatus: "suspended" },
             };
             const target = (id: string, name: string) => ({
               id, name, answered_by: "install", fallback: "service", enabled: true, engine: "claude",
@@ -56418,7 +56421,7 @@ describe("relay target project choice in the relay card", () => {
               id: "relay", origin: "https://relay.example", name: words.relay, description: "",
               owner: { namespace: "telegram", id: "owner", display_name: words.owner, handle: null },
               pairedAt: "2026-11-30T09:00:00.000Z", paused: false,
-              targets: [target("unset", words.targets[0]), target("granted", words.targets[1]), target("retired", words.targets[2])],
+              targets: [target("unset", words.targets[0]), target("granted", words.targets[1]), target("retired", words.targets[2]), target("long", words.targets[3])],
             };
             const writes: string[] = [];
             let refusing = false;
@@ -56438,7 +56441,7 @@ describe("relay target project choice in the relay card", () => {
                 const id = url.searchParams.get("target") ?? "";
                 const own = relay.targets.find(item => item.id === id)!;
                 const entries = id === "unset" ? [] : [{ id: "owner", label: words.owner, kind: "paired-owner", tier: "owner",
-                  project: "repo-atlas", addedAt: "2026-11-30T09:00:00.000Z", active: own.grantStatus === "active" }];
+                  project: own.project, addedAt: "2026-11-30T09:00:00.000Z", active: own.grantStatus === "active" }];
                 return json({ relay: "relay", target: id, targetName: own.name, project: own.project, revision: 1, canStart: false,
                   entries, pending: null, otherSession: null, history: [] });
               }
@@ -56479,11 +56482,12 @@ describe("relay target project choice in the relay card", () => {
             const box = element.getBoundingClientRect();
             return { lines: rects.length, hidden: hidden.length, top: Math.round(box.top), bottom: Math.round(box.bottom), viewport: innerHeight };
           });
-          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"]] as const) {
+          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"], ["long", "long"]] as const) {
             const row = await open(id);
             const select = row.locator("[data-external-relay-project]");
-            expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text))
-              .toBe(id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas : translate(lang, "externalRelay.target.projectUnavailable"));
+            const chosenName = id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas
+              : id === "long" ? names[lang].beacon : translate(lang, "externalRelay.target.projectUnavailable");
+            expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text)).toBe(chosenName);
             expect(await select.evaluate((node: HTMLSelectElement) => [...node.options].filter(option => option.text.includes("repo-")).length)).toBe(0);
             // No caption: the trusted requesters follow the project row directly.
             expect(await select.evaluate(node => node.closest("label")!.nextElementSibling?.hasAttribute("data-trusted-requesters"))).toBe(true);
@@ -56500,12 +56504,38 @@ describe("relay target project choice in the relay card", () => {
               });
               const cutText = [...element.querySelectorAll<HTMLElement>("p, span, label")].filter(node => node.childElementCount === 0 && node.getClientRects().length > 0
                 && getComputedStyle(node).textOverflow !== "ellipsis" && node.scrollWidth > node.clientWidth + 1).map(node => node.textContent);
+              // A select's scrollWidth never shows a value it cuts, so each is measured against itself sized to that value alone.
+              const values = [...element.querySelectorAll("select")].filter(node => node.getClientRects().length > 0).map(node => {
+                const text = node.selectedOptions[0]?.text ?? "";
+                const probe = node.cloneNode(false) as HTMLSelectElement;
+                probe.append(new Option(text));
+                probe.style.cssText = "position:absolute;visibility:hidden;width:max-content;min-width:0;max-width:none";
+                node.parentElement!.append(probe);
+                const wanted = probe.getBoundingClientRect().width;
+                probe.remove();
+                return { text, title: node.getAttribute("title"), wider: wanted > node.getBoundingClientRect().width + 0.5,
+                  ellipsis: getComputedStyle(node).textOverflow === "ellipsis" };
+              });
+              cutText.push(...values.filter(value => value.wider && !value.ellipsis).map(value => value.text));
+              const untitled = values.filter(value => value.wider && value.title !== value.text).map(value => value.text);
+              const ellipsised = values.filter(value => value.wider && value.ellipsis).map(value => value.text);
+              const requesters = [...element.querySelectorAll("[data-trusted-requesters] li p:nth-child(2)")].map(node => node.textContent ?? "");
               const select = element.querySelector<HTMLElement>("[data-external-relay-project]")!.getBoundingClientRect();
               const label = element.querySelector<HTMLElement>("[data-external-relay-project]")!.closest("label")!.querySelector("span")!.getBoundingClientRect();
-              return { overflow: element.scrollWidth > element.clientWidth + 1, cutText, defects,
+              return { overflow: element.scrollWidth > element.clientWidth + 1, cutText, untitled, ellipsised, requesters, defects,
                 labelBesideSelect: label.right <= select.left + 0.5, selectWidth: Math.round(select.width) };
             }, phone);
-            expect(geometry).toMatchObject({ overflow: false, cutText: [], defects: [], labelBesideSelect: true });
+            expect(geometry).toMatchObject({ overflow: false, defects: [], labelBesideSelect: true });
+            const at = `${lang}-${width}-${scheme}-${state}`;
+            if (geometry.cutText.length) failures.push(`${at}: cut with no ellipsis: ${geometry.cutText.join(" | ")}`);
+            if (geometry.untitled.length) failures.push(`${at}: cut value missing from the title: ${geometry.untitled.join(" | ")}`);
+            // The long name is wider than its select at every width here, so the check above has something to read.
+            if (id === "long" && !geometry.ellipsised.includes(chosenName)) failures.push(`${at}: the long project name has no ellipsis`);
+            // On the phone every other value fits, the effort default among them: the ellipsis must not take room from it.
+            const crowded = phone ? geometry.ellipsised.filter(text => text !== names[lang].beacon) : [];
+            if (crowded.length) failures.push(`${at}: a value that fits is cut: ${crowded.join(" | ")}`);
+            expect(geometry.requesters).toHaveLength(id === "unset" ? 0 : 1);
+            if (id !== "unset" && !geometry.requesters[0]!.endsWith(`· ${chosenName}`)) failures.push(`${at}: the requester line reads «${geometry.requesters[0]}»`);
             const file = `${lang}-${width}-${scheme}-${state}.png`;
             await row.screenshot({ path: path.join(out, file) });
             readings.push({ lang, width, scheme, state, file, ...geometry });
@@ -56556,6 +56586,7 @@ describe("relay target project choice in the relay card", () => {
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "geometry.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
     } finally {
       await browser.close();
       sockets.close();
