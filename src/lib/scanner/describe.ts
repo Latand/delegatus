@@ -19,6 +19,7 @@ import {
   repositoryRootForPath,
   UNRESOLVED_PROJECT,
   UNRESOLVED_PROJECT_NAME,
+  gitMetadataText,
 } from "@/lib/projects/identity";
 
 import type { Engine, Fmt, RootKey, TranscriptEngine } from "../types";
@@ -427,7 +428,7 @@ function liveWorktreeGitdir(cwd: string, gitFileText: string, accessibleCwd = cw
   if (!target) return null;
   try {
     const directory = fs.realpathSync.native(path.resolve(accessibleCwd, target));
-    const commonText = fs.readFileSync(path.join(directory, "commondir"), "utf8").trim();
+    const commonText = gitMetadataText(path.join(directory, "commondir")).trim();
     if (!commonText) return null; // A main checkout with a separate .git pointer.
     const common = fs.realpathSync.native(path.resolve(directory, commonText));
     const relative = path.relative(common, directory).split(path.sep);
@@ -666,10 +667,10 @@ export function observeWorktreeResolution(cwd: string): WorktreeInfo | null {
   for (let current = path.resolve(cwd); ; current = path.dirname(current)) {
     try {
       const marker = path.join(current, ".git");
-      const stat = fs.lstatSync(marker);
-      if (stat.isDirectory()) return null; // An independent nested repository.
-      if (stat.isFile()) {
-        const info = liveWorktreeGitdir(current, fs.readFileSync(marker, "utf8"));
+      const stat = fs.lstatSync(marker, { bigint: true, throwIfNoEntry: false });
+      if (stat?.isDirectory()) return null; // An independent nested repository.
+      if (stat?.isFile()) {
+        const info = liveWorktreeGitdir(current, gitMetadataText(marker, stat));
         if (!info) return null;
         rememberWorktree(current, info);
         /* A symlinked checkout must survive deletion under either spelling. */

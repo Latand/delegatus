@@ -6,7 +6,7 @@
  *
  * Synthetic and self-contained: every file lives under a fresh directory in
  * TMPDIR, which is removed at the end. Syncs are counted by `strace` around a
- * second run, so tracing never inflates the reported time. The script uses only
+ * separate run, so tracing never inflates the reported time. The script uses only
  * exports older revisions have too, so the same file measures a base checkout.
  */
 import { spawnSync } from "node:child_process";
@@ -63,19 +63,35 @@ async function projects() {
     for (let index = 0; index < 20; index++) git(repo, "worktree", "add", "-q", "-b", `lane-${index}`, path.join(root, `lane-${index}`));
   }
   const { projectInfoFromCwd } = await import("../src/lib/scanner/describe");
-  const { canonicalProject } = await import("../src/lib/projects/aliases");
-  for (let index = 0; index < 20; index++) projectInfoFromCwd(path.join(root, `lane-${index}`));
+  const { canonicalProject, persistProjectAliases } = await import("../src/lib/projects/aliases");
+  const { saveFlows } = await import("../src/lib/flows/store");
+  const { saveWorkflows } = await import("../src/lib/workflows/store");
+  // A used installation holds these collections in its database.
+  saveFlows([]); saveWorkflows([]);
+  persistProjectAliases([{ source: `dir-${"0".repeat(32)}`, target: `repo-${"1".repeat(32)}`, displayName: "probe" }]);
+  // Lanes, and folders inside the main checkout: both shapes sessions run in.
+  const cwds = Array.from({ length: 20 }, (_, index) => index % 2 ? path.join(root, `lane-${index}`) : path.join(repo, "src", `part-${index}`));
+  for (const cwd of cwds) { fs.mkdirSync(cwd, { recursive: true }); projectInfoFromCwd(cwd); }
   await new Promise(resolve => setTimeout(resolve, 2_000));
+  // Count the synchronous file calls of the lookups themselves; a trace of the
+  // whole process would be dominated by building the repository.
+  const calls: Record<string, number> = {};
+  for (const name of ["statSync", "lstatSync", "readFileSync", "openSync", "existsSync"] as const) {
+    const original = fs[name] as (...args: unknown[]) => unknown;
+    (fs as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => { calls[name] = (calls[name] ?? 0) + 1; return original(...args); };
+  }
   const samples: number[] = [];
   for (let index = 0; index < 100; index++) {
     const started = performance.now();
-    const info = projectInfoFromCwd(path.join(root, `lane-${index % 20}`));
-    canonicalProject(info.project);
+    const info = projectInfoFromCwd(cwds[index % cwds.length]!);
+    if (info) canonicalProject(info.project);
     samples.push(performance.now() - started);
   }
+  fileCalls = calls;
   return samples;
 }
 
+let fileCalls: Record<string, number> | undefined;
 process.env.LLV_STATE_DIR = path.join(root, "state");
 fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true });
 if (process.env.MEASURE_ROOT) {
@@ -86,7 +102,7 @@ if (process.env.MEASURE_ROOT) {
   const per = mode === "projects" ? 100 : 1_000;
   console.log(JSON.stringify({ mode, per, mainThreadMs: +(total * per / samples.length).toFixed(1),
     p50Ms: +samples[Math.floor(samples.length / 2)]!.toFixed(3), p99Ms: +samples[Math.floor(samples.length * 0.99)]!.toFixed(3),
-    wallMs: +(performance.now() - begin).toFixed(0) }));
+    wallMs: +(performance.now() - begin).toFixed(0), ...(fileCalls ? { fileCalls } : {}) }));
 } else {
   const run = (prefix: string[]) => {
     const own = fs.mkdtempSync(path.join(root, "run-"));
@@ -97,13 +113,11 @@ if (process.env.MEASURE_ROOT) {
   };
   try {
     for (let round = 0; round < 3; round++) console.log(run([]));
-    const trace = path.join(root, "trace");
-    const calls = "fsync,fdatasync,openat,stat,lstat,statx,newfstatat,readlink";
-    run(["strace", "-f", "-qq", "-e", `trace=${calls}`, "-o", trace]);
-    const lines = fs.readFileSync(trace, "utf8").split("\n").filter(line => line.includes(root) || /f(data)?sync\(/.test(line));
-    const count = (pattern: RegExp) => lines.filter(line => pattern.test(line)).length;
-    const scale = mode === "projects" ? 1 : 1_000 / EVENTS;
-    const per = (pattern: RegExp) => Math.round(count(pattern) * scale);
-    console.log(JSON.stringify({ mode, per: mode === "projects" ? 100 : 1_000, syncs: per(/f(data)?sync\(/), opens: per(/openat\(/), stats: per(/(l?stat|statx|newfstatat|readlink)\(/) }));
+    if (mode === "events") {
+      const trace = path.join(root, "trace");
+      run(["strace", "-f", "-qq", "-e", "trace=fsync,fdatasync", "-o", trace]);
+      const syncs = fs.readFileSync(trace, "utf8").split("\n").filter(line => /f(data)?sync\(/.test(line)).length;
+      console.log(JSON.stringify({ mode, per: 1_000, syncs: Math.round(syncs * 1_000 / EVENTS) }));
+    }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
