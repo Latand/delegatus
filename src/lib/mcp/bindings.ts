@@ -2670,6 +2670,7 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
   let matchedFields: string[] | undefined;
   const reach = workspaceExecutionImages();
   const result = await withTaskPreparation(() => waitForStateLock("mcp.tasks.create", () => mutateTasksFile((state) => {
+    if (dependencies) executionGuard(dependencies)();
     assertWorkspaceMcpCall(typeof input.project === "string" ? input.project : undefined);
     /* A task owns its images' bytes for every later send, so a restricted call
        attaches only stored images within its reach. */
@@ -2732,6 +2733,7 @@ async function refineBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   const result = await mutateTasksAsync((tasks) => {
     assertWorkspaceMcpCall();
     const before = new Map(tasks.map(task => [task.id, fieldValues(task)]));
+    executionGuard(dependencies)();
     const outcome = refineTask(tasks, { callerConversationId: caller.conversationId!, taskId, text });
     if (outcome.ok) for (const entry of outcome.refined) {
       const task = outcome.tasks.find(task => task.id === entry.taskId)!;
@@ -2820,6 +2822,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     const noteAuthor = member ? { kind: "operator" as const } : caller.kind === "manager"
       ? { kind: "orchestrator" as const, conversationId: caller.conversationId }
       : { kind: "agent" as const, conversationId: caller.conversationId };
+    executionGuard(dependencies)();
     const outcome = patchTask(tasks, taskId, patch as PatchTaskInput, undefined, { requirePlacementGuards: true, actor: member ? "operator" : "agent", conversationId: caller.conversationId ?? undefined, noteAuthor, statusActor: member ? { kind: "operator" } : pauseResumeActorOf(dependencies), seatHolding: taskSeatHoldingSnapshot(), explicit: true,
       workLinks: taskWorkLinkContext(() => dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? []),
       dueStepLane: dueStepLaneOf(dependencies) });
@@ -2893,6 +2896,22 @@ function pipelineMemoryCaps(pipeline: Pipeline) {
 }
 
 const PIPELINE_CREATION_QUEUED_NOTE = "Pipeline state is not writable right now (a Viewer deployment is handing over, or the store is busy), so this pipeline is queued under the pipelineId above. The serving release stores and starts it on its next controller pass; get_pipeline answers once it is stored. Do not create it again.";
+
+/** Capture the actual caller before preparation. Delegated attribution can
+ * name the manager rather than the executing conversation. */
+function executionGuard(dependencies: ViewerMcpDomainDependencies) {
+  const resolved = typeof dependencies.attentionAuthority === "function" ? authorityOf(dependencies) : null;
+  const authority = resolved?.kind === "unidentified" ? null : resolved;
+  const fallback = authority?.conversationId || !dependencies.callerAttribution ? null : attributionOf(dependencies);
+  const id = authority?.conversationId ?? fallback?.via?.deputy ?? fallback?.conversationId;
+  const capability = callerCapability();
+  const digest = capability ? crypto.createHash("sha256").update(capability).digest("hex") : undefined;
+  return () => {
+    if (!id) return;
+    const refusal = agentRegistry().executionRefusal(id, digest);
+    if (refusal) throw new McpToolRefusal(refusal, { code: "orchestrator_seat_revoked", status: 403, retryable: false });
+  };
+}
 
 function assertPipelineSeatAuthority(dependencies: ViewerMcpDomainDependencies, src?: unknown): void {
   const caller = attributionOf(dependencies).conversationId;
@@ -3140,7 +3159,13 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
      (docs/design/needs-attention.md §5): the same gate and the same attributed
      record `dismiss_attention` writes. */
   if (action === "dismiss" || action === "undismiss") return pipelineDismissal(pipelineId, action, args, dependencies, context);
-  const assertSource = action === "set-src" ? pipelineSourceAuthority(dependencies, context) : assertWorkspaceMcpCall;
+  const source = action === "set-src" ? pipelineSourceAuthority(dependencies, context) : assertWorkspaceMcpCall;
+  const checkExecution = executionGuard(dependencies);
+  let admitted = false;
+  const assertSource = Object.assign(() => {
+    source();
+    if (!admitted) checkExecution();
+  }, { admitted() { admitted = true; } });
   const request = action === "set-src" ? pipelineSourceRequest(args) : withoutKeys(args, ["pipelineId", ...(PIPELINE_RECEIPT_ACTIONS.has(action) ? [] : ["clientRequestId"]), "full", "compact", "includeHints"]);
   /* A guard field stated on an action it does not guard is refused from the
      request alone, before any pipeline is read or written. The claim is
@@ -3154,10 +3179,10 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
      actor: releasing a delivered stage launch is the creator's, seat's or operator's. */
   const member = actionMember();
   const result = member
-    ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, { kind: "operator" }, assertWorkspaceMcpCall, member)
+    ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, { kind: "operator" }, assertSource, member)
     : action === "skip-stage" || action === "retry-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
     ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined,
-      pauseResumeActorOf(dependencies, request.action === "skip-stage"), assertWorkspaceMcpCall)
+      pauseResumeActorOf(dependencies, request.action === "skip-stage"), assertSource)
     : await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, undefined, assertSource);
   if (!result.pipeline) {
     const message = result.error ?? "could not update pipeline";
@@ -4433,6 +4458,7 @@ function grantedDeployActor(dependencies: ViewerMcpDomainDependencies, revision?
 }
 
 function deployAuthority(dependencies: ViewerMcpDomainDependencies, revision?: string): DeployActor {
+  executionGuard(dependencies)();
   const authority = viewerSeatAuthority(dependencies);
   const actor = authority.ok ? authority.seat
     : authority.reason === "not-designated" || authority.reason === "no-seat"
@@ -4554,7 +4580,9 @@ async function deployExactSha(
   const admittedReceipt = (): Record<string, unknown> | null => {
     const priorAdmission = seatDeploymentForRequestKey(idempotencyKey);
     if (!priorAdmission) return null;
-    assertSettlementActor();
+    // The deployment listener already committed this receipt. A retired
+    // initiator may finish this call, without another admission or wake.
+    if (actor.launchId) assertSettlementActor();
     if (priorAdmission.conversationId !== actor.conversationId || priorAdmission.project !== actor.project || priorAdmission.launchId !== actor.launchId
       || !matchesRequest(priorAdmission.revision)) {
       throw new McpToolRefusal("the deployment request key is attributed to a different caller or revision", {
@@ -4590,14 +4618,14 @@ async function deployExactSha(
     }
     assertActor();
     let dispatchStarted = false;
-    const dispatchContext = actor.launchId ? { ...callContext, assertCaller: () => {
+    const dispatchContext = { ...callContext, assertCaller: () => {
       try { assertActor(); }
       catch (error) {
         if (dispatchStarted) throw new McpDeploymentPendingError("deployment admission remains uncertain after the launch lost authority");
         throw error;
       }
       dispatchStarted = true;
-    } } : undefined;
+    } };
     receipt = await control.post("/api/runtime/deployments", { ...target, idempotencyKey }, undefined, dispatchContext);
   } catch (error) {
     if (error instanceof McpToolRefusal || error instanceof ProactiveExecutionFenced) {
@@ -10163,6 +10191,7 @@ export function viewerMcpRecoverableTools(
     send_message: {
       currentCaller: () => recoveryCaller(domainDependencies, true),
       bind: (args) => bindSend(args, domainDependencies),
+      authorizeClaim: () => executionGuard(domainDependencies)(),
       recover: (binding, options) => recoverSend(binding, options.legacy, domainDependencies, options.args, options.fenceAdmission, options.context),
     },
   };
@@ -10677,7 +10706,13 @@ export function viewerMcpBindings(
     link_check_address: (args, context) => linkedInstallsTool("check", args, viewerControlForCall(controlDependencies, context), context),
     link_propose: (args, context) => linkedInstallsTool("propose", args, viewerControlForCall(controlDependencies, context), context),
     link_share_project: (args, context) => linkedInstallsTool("share", args, viewerControlForCall(controlDependencies, context), context),
-  }, () => viewerReceiptIdentity(domainDependencies));
+  }, () => viewerReceiptIdentity(domainDependencies), (tool, context) => {
+    // The dispatcher settles/replays existing receipts outside this binding.
+    // Append has its own receipt inside the task transaction.
+    if (isMutatingMcpTool(tool) && !(tool === "update_task" && context?.taskAppendGeneration)) {
+      executionGuard(domainDependencies)();
+    }
+  });
 }
 
 function resolvePrototypeReviewId(...args: Parameters<typeof resolveStoredReviewId>): ReturnType<typeof resolveStoredReviewId> {

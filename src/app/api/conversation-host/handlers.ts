@@ -1,3 +1,5 @@
+import { spawnCapabilityDigest } from "@/lib/agent/callerClaims";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { acceptNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
 import { orchestratorSeatIdentityForConversation } from "@/lib/orchestrator/seats";
@@ -579,20 +581,32 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
     const reason = code === "orchestrator_relay_refused" ? relay?.refusalReason?.() : undefined;
     return reason ? { reason } : {};
   };
+  const capability = req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER)?.trim();
+  const digest = capability ? spawnCapabilityDigest(capability) : undefined;
+  const senderGuard = caller ? () => {
+    const error = agentRegistry().executionRefusal(caller, digest);
+    if (error) throw Object.assign(new DeliveryAdmissionRefusedError("orchestrator_seat_revoked", { error, status: 409 }), { message: error });
+  } : undefined;
   const deliveryGuard = legatus?.guard ?? relay?.admissionGuard;
   const admissionGuard = assertAuthority ? () => {
     try { assertAuthority(); }
     catch { throw new DeliveryAdmissionRefusedError("orchestrator_relay_refused"); }
     deliveryGuard?.();
   } : deliveryGuard;
-  try { admissionGuard?.(); }
-  catch {
+  // Only fresh reservation checks the sender. Recovery and queue dispatch
+  // belong to the admitted operation and retain their original target guards.
+  const freshGuard = senderGuard ? () => { admissionGuard?.(); senderGuard(); } : admissionGuard;
+  try { freshGuard?.(); }
+  catch (error) {
     await releaseAttachments("refused");
+    if (error instanceof DeliveryAdmissionRefusedError && error.details) {
+      return NextResponse.json({ error: error.details.error, code: error.code, admission: "refused" }, { status: 409 });
+    }
     if (legatus) return legatusDeliveryRefusal();
     return NextResponse.json({ error: "relay authority changed before delivery", code: "orchestrator_relay_refused", ...relayRefusalReason("orchestrator_relay_refused"), admission: "refused" }, { status: 403 });
   }
   const selected = await dispatchConversationMessage({
-    ...(admissionGuard ? { admissionGuard, recoveryAuthorityGuard: admissionGuard } : {}),
+    ...(freshGuard ? { admissionGuard: freshGuard, recoveryAuthorityGuard: admissionGuard } : {}),
     path: filePath,
     ...(conversationId ? { conversationId } : {}),
     ...(typeof body.clientMessageId === "string" ? { clientMessageId: body.clientMessageId.slice(0, 128) } : {}),
@@ -604,7 +618,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
     images,
     ...(origin ? { origin } : {}),
   } satisfies StructuredMessageRequest, {
-    ...(admissionGuard ? { admissionGuard, recoveryAuthorityGuard: admissionGuard } : {}),
+    ...(freshGuard ? { admissionGuard: freshGuard, recoveryAuthorityGuard: admissionGuard } : {}),
     pid: hasPid ? pid : null,
     path: filePath,
     ...(conversationId ? { conversationId } : {}),
