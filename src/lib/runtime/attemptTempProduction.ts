@@ -367,7 +367,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     try {
       const budgetMs = attemptTempRemaining() - ROOT_BUDGET_MS;
       if (budgetMs > 0) unregistered = await runUnregisteredScratchPass(store, { mode, scan: ports.scan, references: ports.references,
-        availableBytes: ports.availableBytes, totalBytes: ports.totalBytes, budgetMs, checkoutReads, checkoutProgress: store, accountCpuSeconds });
+        availableBytes: ports.availableBytes, budgetMs, checkoutReads, checkoutProgress: store, accountCpuSeconds });
       if (!unregistered) incomplete.add(budgetMs > 0 ? "unregistered_busy" : "unregistered_budget");
       else {
         progress.removed += unregistered.removed + unregistered.finishedInterrupted;
