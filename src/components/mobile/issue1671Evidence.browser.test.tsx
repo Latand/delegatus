@@ -17080,14 +17080,16 @@ describe("account burndown chart on the phone", () => {
   /* The weekly chart of a week with 5-hour windows (docs/design/limits-chart-5h-windows.md §6.3): the `backup` row's chart
      answers with one week of the grid fixture per page, in each prototype variant, on the phone's accounts screen and in the
      desktop footer, in both languages and schemes. Fails when a mark crosses the plot's frame, 100% or 0% is not the frame's
-     edge, the projection ends anywhere but at 0% or at the reset or is drawn solid, its label leaves the panel, comes within
-     4 px of a line or names a moment the sentence does not, a day of the week loses its name, a window's tick meets a dot or
-     the frame, a spent week marks now like a limit hit, two texts meet, or a popover hides the curve, the projection, its
+     edge, the curve is not one opaque 2 px stroke, the projection ends anywhere but at 0% or at the reset, is drawn solid,
+     fades, is under 3:1 on the card or, dashed, is wider than the curve, its date is not under its ring in a row below the
+     days, what is left at the reset is over 8 px from its ring, either comes within 4 px of a line or names a moment the
+     sentence does not, a day of the week loses its name, a window's tick meets a dot, the projection or the frame, variant
+     3's ticks are not all centred on the curve, a spent week marks now like a limit hit, two texts meet, or a popover hides the curve, the projection, its
      label or other text.
      Frames, cropped to the panel: `<LLV_ACCOUNT_CHART_OUT>/weekly/v{1,2,3}-*.png`. */
-  browserTest("the weekly chart draws the 5-hour windows and the projection in each prototype variant on desktop and phone", async () => {
+  for (const only of [1, 2, 3] as const) browserTest(`the weekly chart draws the 5-hour windows and the projection on desktop and phone: variant ${only}`, async () => {
     const { accountRowRoutes } = await import("@/components/accountRowFrames");
-    const { LIMITS_GRID_VARIANT_KEY, LIMITS_GRID_VARIANTS, limitsGridWeekly } = await import("@/components/burndownGridFixture");
+    const { LIMITS_GRID_VARIANT_KEY, limitsGridWeekly } = await import("@/components/burndownGridFixture");
     const root = path.resolve(process.env.LLV_ACCOUNT_CHART_OUT ?? ".artifacts/account-chart");
     const out = path.join(root, "weekly"); fs.mkdirSync(out, { recursive: true });
     const rows = accountRowRoutes();
@@ -17161,14 +17163,33 @@ describe("account burndown chart on the phone", () => {
       const dots = [...chart.querySelectorAll<SVGCircleElement>("circle:not([data-burndown-ring])")].map((dot) => ({ x: dot.cx.baseVal.value, y: dot.cy.baseVal.value, r: dot.r.baseVal.value + (getComputedStyle(dot).stroke === "none" ? 0 : Number.parseFloat(getComputedStyle(dot).strokeWidth) / 2) }));
       const ticks = [...chart.querySelectorAll<SVGLineElement>("line[data-burndown-window]")].map((tick) => {
         const x = tick.x1.baseVal.value, top = tick.y1.baseVal.value, bottom = tick.y2.baseVal.value;
-        return { side: Math.min(x, frame.right - frame.left - x) - 0.5, dot: Math.min(Infinity, ...dots.map((dot) => Math.hypot(dot.x - x, dot.y - Math.max(top, Math.min(bottom, dot.y))) - dot.r - 0.5)) };
+        /* The curve's own height at the tick, and the room to the projection past the dot on now. */
+        const under = points.filter((p) => p.x - frame.left <= x + 1 && p.x - frame.left >= x - 1).map((p) => p.y - frame.top);
+        const ahead = chart.querySelector<SVGPathElement>("[data-burndown-projected]");
+        let forecast = Infinity;
+        for (let at = 0; ahead && at <= Math.min(40, ahead.getTotalLength()); at += 0.5) { const p = ahead.getPointAtLength(at); forecast = Math.min(forecast, Math.hypot(p.x - x, p.y - Math.max(top, Math.min(bottom, p.y)))); }
+        return { top, bottom, curve: under.length > 0 ? { min: Math.min(...under), max: Math.max(...under) } : null, forecast: forecast - 0.5 - (ahead ? Number.parseFloat(getComputedStyle(ahead).strokeWidth) / 2 : 0), side: Math.min(x, frame.right - frame.left - x) - 0.5, dot: Math.min(Infinity, ...dots.map((dot) => Math.hypot(dot.x - x, dot.y - Math.max(top, Math.min(bottom, dot.y))) - dot.r - 0.5)) };
       });
       const end = chart.querySelector<SVGCircleElement>("[data-burndown-projection-end]")?.getBBox() ?? null;
       const projected = chart.querySelector<SVGPathElement>("[data-burndown-projected]");
       const projectedEnd = projected ? projected.getPointAtLength(projected.getTotalLength()) : null;
       const popover = document.querySelector<HTMLElement>("[data-burndown-window-popover]");
       const bubble = popover?.closest<HTMLElement>('[role="tooltip"]') ?? null;
-      const known = chart.querySelector<SVGPathElement>("[data-burndown-piece], [data-burndown-known]");
+      const known = chart.querySelector<SVGPathElement>("[data-burndown-known]");
+      /* Colours as they are painted, through a canvas, so a mix is read as the browser resolves it. */
+      const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+      const lumOf = (color: string) => {
+        canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = color; canvas.fillRect(0, 0, 1, 1);
+        const [r, g, b, a] = [...canvas.getImageData(0, 0, 1, 1).data] as [number, number, number, number];
+        const f = (v: number) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+        return { lum: 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b), opaque: a === 255 };
+      };
+      const inkOf = (mark: Element) => {
+        const stroke = getComputedStyle(mark).stroke;
+        if (stroke.includes("url(")) return { contrast: 0, width: 0 };
+        const ink = lumOf(stroke), card = lumOf(getComputedStyle(dialog).backgroundColor);
+        return { contrast: ink.opaque ? (Math.max(ink.lum, card.lum) + 0.05) / (Math.min(ink.lum, card.lum) + 0.05) : 0, width: Number.parseFloat(getComputedStyle(mark).strokeWidth) };
+      };
       const legendRows = new Set([...dialog.querySelectorAll("[data-burndown-legend] > *")].map((item) => Math.round(item.getBoundingClientRect().top))).size;
       const pairs: string[] = [];
       texts.forEach((a, i) => texts.slice(i + 1).forEach((b) => { if (a.text !== b.text && meet(a.box, b.box, 1)) pairs.push(`«${a.text}» and «${b.text}»`); }));
@@ -17182,6 +17203,12 @@ describe("account burndown chart on the phone", () => {
         days: [...dialog.querySelectorAll("[data-burndown-day]")].map((day) => ({ text: day.textContent ?? "", today: day.hasAttribute("data-today") })),
         now: chart.querySelectorAll("[data-burndown-now]").length,
         dash: projected ? getComputedStyle(projected).strokeDasharray : null,
+        ink: projected ? inkOf(projected) : null,
+        curveWidths: [...chart.querySelectorAll("path[data-burndown-known]")].map((path) => inkOf(path).width),
+        /** The dot a moment is written under: the projection's ring, or the hit that spent the week. */
+        ring: (() => { const dot = chart.querySelector("[data-burndown-projection-end], [data-hit-kind='weekly']"); if (!dot) return null; const r = dot.getBoundingClientRect(); const half = getComputedStyle(dot).stroke === "none" ? 0 : Number.parseFloat(getComputedStyle(dot).strokeWidth) / 2; return { left: r.left - half, right: r.right + half, top: r.top - half, bottom: r.bottom + half }; })(),
+        daysBottom: Math.max(...[...dialog.querySelectorAll("[data-burndown-day]")].map((day) => day.getBoundingClientRect().bottom)),
+        plotBox: frame,
         outside, pairs, legendRows,
         /** The top of the first stroke, at 100%: the frame's own edge. */
         firstTop: known && known.tagName === "path" ? known.getBBox().y - Number.parseFloat(getComputedStyle(known).strokeWidth) / 2 : null,
@@ -17236,12 +17263,21 @@ describe("account burndown chart on the phone", () => {
         must(rest.outside.length === 0, `marks cross the frame: ${rest.outside.join("; ")}`);
         must(rest.pairs.length === 0, `texts meet: ${rest.pairs.join("; ")}`);
         must(rest.legendRows === 1, `the legend takes ${rest.legendRows} rows`);
-        must(rest.firstTop !== null && Math.abs(rest.firstTop) < 0.1, `the curve at 100% starts ${rest.firstTop} px under the frame's top`);
+        if (week === "hour") must(rest.curveWidths.length === 0, "a speck of the first hour's curve shows beside the dot on now");
+        else must(rest.firstTop !== null && Math.abs(rest.firstTop) < 0.1, `the curve at 100% starts ${rest.firstTop} px under the frame's top`);
         // Six whole days fit any week; its two ends are named when they are long enough, and the hour-old week's today is such an end.
         const todays = rest.days.filter((day) => day.today).length;
         must(rest.days.length >= 6 && (week === "hour" ? todays <= 1 : todays === 1), `the days read ${JSON.stringify(rest.days)}`);
         must(rest.labelGap !== null && rest.labelGap >= 4, `the label stands ${rest.labelGap?.toFixed(1)} px from a line`);
-        for (const [i, tick] of rest.ticks.entries()) must(tick.side >= 2 && tick.dot >= (variant === 3 ? 1.5 : 0.3), `window ${i + 1}'s tick is ${tick.dot.toFixed(1)} px from a dot and ${tick.side.toFixed(1)} px from the frame`);
+        must(rest.curveWidths.every((stroke) => stroke === 2), `the curve is drawn ${JSON.stringify(rest.curveWidths)} px wide`);
+        if (rest.ink) must(rest.ink.contrast >= 3 && (variant === 2 || rest.ink.width <= 2), `the projection is ${rest.ink.contrast.toFixed(2)}:1 on the card and ${rest.ink.width} px wide`);
+        if (variant === 3) for (const [i, tick] of rest.ticks.entries()) {
+          // Every one crosses the curve; an hour into the week the dot on now covers that place and the tick goes on below it.
+          must(week === "hour" || (tick.curve !== null && tick.top <= tick.curve.min + 0.5 && tick.bottom >= tick.curve.min - 0.5), `window ${i + 1}'s tick ${JSON.stringify(tick)} is off the curve`);
+          must(tick.bottom - tick.top >= 4, `window ${i + 1}'s tick is ${(tick.bottom - tick.top).toFixed(1)} px long`);
+          must(tick.forecast >= 1, `window ${i + 1}'s tick is ${tick.forecast.toFixed(1)} px from the projection`);
+        }
+        for (const [i, tick] of rest.ticks.entries()) must(tick.side >= 2 && tick.dot >= (variant === 3 ? 0.9 : 0.3), `window ${i + 1}'s tick is ${tick.dot.toFixed(1)} px from a dot and ${tick.side.toFixed(1)} px from the frame`);
         if (expected.kind === "spent") {
           must(rest.projection === null, "a spent week draws a projection");
           must(rest.now === 0, "a spent week marks now with a dot beside the one that says when it ran out");
@@ -17258,6 +17294,16 @@ describe("account burndown chart on the phone", () => {
         else {
           must(rest.label.box.left >= rest.panel.left + 8 && rest.label.box.right <= rest.panel.right - 8, `the label leaves the panel ${JSON.stringify(rest.label.box)}`);
           must(rest.label.overCurve === 0, "the label lies on a line");
+          const { ring, label: { box: at } } = rest;
+          if (!ring) must(false, "the label has no dot to stand by");
+          else if (expected.kind === "lasts") {
+            const away = Math.hypot(Math.max(at.left - ring.right, 0, ring.left - at.right), Math.max(at.top - ring.bottom, 0, ring.top - at.bottom));
+            must(away <= 8 && away >= 3.9, `what is left stands ${away.toFixed(1)} px from its ring`);
+          } else {
+            const off = Math.abs((at.left + at.right) / 2 - (ring.left + ring.right) / 2);
+            const held = at.left - rest.plotBox.left < 1 || rest.plotBox.right - at.right < 1;
+            must(at.top >= rest.daysBottom && (off <= 1.5 || (held && at.left <= ring.left && at.right >= ring.right)), `the date stands ${off.toFixed(1)} px off its ring, ${(at.top - rest.daysBottom).toFixed(1)} px under the days`);
+          }
           must(expected.kind === "lasts" ? rest.readout.includes(/\d+%/u.exec(rest.label.text)![0]) : rest.readout.includes(rest.label.text), `the label «${rest.label.text}» is not in the sentence «${rest.readout}»`);
         }
         const plain = week === "claude-h";
@@ -17310,15 +17356,15 @@ describe("account burndown chart on the phone", () => {
       } finally { await context.close(); }
     };
     try {
-      const shots: Shot[] = LIMITS_GRID_VARIANTS.flatMap((variant) => [
+      const shots: Shot[] = ([only] as const).flatMap((variant) => [
         ...[1280, 390, 430].flatMap((width) => (["uk", "en"] as const).flatMap((locale) => (["dark", "light"] as const).map((theme): Shot => ({ variant, week: "claude-h", width, locale, theme })))),
-        ...(["lasts", "codex-i", "hour"] as const).flatMap((week) => [1280, 390].map((width): Shot => ({ variant, week, width, locale: "uk", theme: "dark" }))),
+        ...(["lasts", "codex-i", "hour"] as const).flatMap((week) => [1280, 390].flatMap((width) => ([["uk", "dark"], ["en", "light"]] as const).map(([locale, theme]): Shot => ({ variant, week, width, locale, theme })))),
       ]);
       // Four pages at a time: each has its own context, and the server only reads.
       await Promise.all(Array.from({ length: 4 }, async () => { for (let shot = shots.shift(); shot; shot = shots.shift()) await shoot(shot); }));
     } finally { await browser.close(); server.stop(); }
     expect(failures).toEqual([]);
-  }, 600_000);
+  }, 300_000);
 });
 
 describe("ChatGPT plan settings", () => {

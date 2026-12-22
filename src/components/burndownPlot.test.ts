@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { computePace, WINDOW_SECONDS } from "@/lib/burndown";
 import type { BurndownSeries, LimitSample } from "@/lib/types";
 
-import { axisMarks, centredInside, idealSamples, labelSpot, levelAt, linePoints, lineRange, pathOf, plotScale, sliceLine, tickSpot, type PlotPoint } from "./burndownPlot";
+import { axisMarks, centredInside, crossTick, idealSamples, labelSpot, levelAt, lineGap, linePoints, lineRange, pathOf, plotScale, sliceLine, type PlotPoint } from "./burndownPlot";
 
 const DAY = 86_400;
 const START = 1_790_000_000;
@@ -56,53 +56,62 @@ test("a line is read and cut at moments between its samples, and not outside the
   expect(sliceLine(line, 300, 400)).toEqual([]);
 });
 
-/** The curve to now, its projection, and where the label goes for a pace. */
+test("the room between a box and a line is measured to its nearest corner, side or end, and is 0 across it", () => {
+  const box = { left: 10, top: 10, width: 20, height: 10 };
+  expect(lineGap(box, [{ x: 0, y: 25 }, { x: 100, y: 25 }])).toBe(5);
+  expect(lineGap(box, [{ x: 33, y: 24 }, { x: 60, y: 90 }])).toBe(5);
+  expect(lineGap(box, [{ x: 0, y: 30 }, { x: 40, y: -10 }])).toBe(0);
+  expect(lineGap(box, [{ x: 0, y: 40 }, { x: 40, y: 0 }])).toBe(0);
+  // Past the corner (30, 20), 45 degrees away from the line x + y = 60.
+  expect(lineGap(box, [{ x: 0, y: 60 }, { x: 60, y: 0 }])).toBeCloseTo(10 / Math.SQRT2, 6);
+});
+
+const RING = 3.5;
+
+/** The curve to now, its projection to the reset, and where what is left then is written. */
 function labelFor(now: number, left: number, width: number, size: { width: number; height: number }) {
   const series = week([{ t: START, remaining: 100 }, { t: now, remaining: left }]);
   const projection = computePace(series, now)!.projection!;
+  expect(projection.kind).toBe("lasts");
   const scale = plotScale(series, now, width, H);
   const lines = [series.samples, [projection.from, { t: projection.at, remaining: projection.remaining }]].map((samples) => linePoints(scale, samples, 2));
-  const point = scale.hold(projection.at, projection.remaining, 4);
+  const point = scale.hold(projection.at, projection.remaining, RING);
   const faint = [linePoints(scale, idealSamples(series, scale), 1), [{ x: 0, y: H / 2 }, { x: width, y: H / 2 }]];
-  const spot = labelSpot({ size, point, width, height: H, lines, faint });
-  // Four px clear of every stroke, all of them 2 px wide or less.
-  const crossed = [...lines, ...faint].some((line) => {
-    const run = lineRange(line, spot.left - 5, spot.left + size.width + 5);
-    return run !== null && run.max > spot.top - 5 && run.min < spot.top + size.height + 5;
-  });
-  return { spot, point, crossed };
+  const spot = labelSpot({ size, point, r: RING, width, height: H, lines, faint });
+  const box = { ...spot, ...size };
+  const dx = Math.max(box.left - point.x - RING, 0, point.x - RING - box.left - size.width);
+  const dy = Math.max(box.top - point.y - RING, 0, point.y - RING - box.top - size.height);
+  return { box, point, ring: Math.hypot(dx, dy), clear: Math.min(...lines.map((line) => lineGap(box, line) - 1), ...faint.map((line) => lineGap(box, line) - 0.5)) };
 }
 
-const PACES = [
-  ["mid-week", 3 * DAY, 40],
-  ["near now", 3 * DAY, 2],
-  ["near the right edge", 3 * DAY, 57.5],
-  ["at the right edge, with some left", 3 * DAY, 73],
-  ["at the right edge, almost untouched", 3 * DAY, 99],
-  ["an hour into the week", 3_600, 97],
-] as const;
-const LABELS = [[370, { width: 74, height: 11 }], [330, { width: 74, height: 11 }], [370, { width: 88, height: 13 }], [330, { width: 88, height: 13 }]] as const;
+const WIDTHS = [[370, { width: 80, height: 9 }], [330, { width: 80, height: 9 }], [330, { width: 46, height: 9 }]] as const;
 
-test.each(PACES.flatMap(([name, age, left]) => LABELS.map(([width, size]) => [name, width, size.height, age, left, size] as const)))("the projection's label stays in the plot, near its point and clear of every line: %s, %d px wide, %d px text", (_name, width, _height, age, left, size) => {
-  const { spot, point, crossed } = labelFor(START + age, left, width, size);
-  expect(spot.left).toBeGreaterThanOrEqual(5);
-  expect(spot.left + size.width).toBeLessThanOrEqual(width - 5);
-  expect(spot.top).toBeGreaterThanOrEqual(5);
-  expect(spot.top + size.height).toBeLessThanOrEqual(H - 5);
-  expect(crossed).toBe(false);
-  const dx = Math.max(spot.left - point.x, 0, point.x - spot.left - size.width);
-  const dy = Math.max(spot.top - point.y, 0, point.y - spot.top - size.height);
-  expect(Math.hypot(dx, dy)).toBeLessThan(50);
+test.each([["at a third", 73], ["almost untouched", 99]].flatMap(([name, left]) => WIDTHS.map(([width, size]) => [name, width, size.width, left, size] as const)))("what is left at the reset is written under its ring, clear of every line: %s, %d px wide, a label of %d px", (_name, width, _w, left, size) => {
+  const { box, point, ring, clear } = labelFor(START + 3 * DAY, left as number, width, size);
+  expect(ring).toBeLessThan(8);
+  expect(ring).toBeGreaterThanOrEqual(3.99);
+  expect(clear).toBeGreaterThanOrEqual(4);
+  expect(box.top).toBeGreaterThan(point.y);
+  expect(box.left + size.width).toBeGreaterThan(width - 13);
+});
+
+test.each(WIDTHS.flatMap(([width, size]) => [58, 60, 65].map((left) => [left, width, size.width, size] as const)))("a level near the corner leaves no room beside its ring, and the label stays whole and off the lines: %d%% now, %d px wide, a label of %d px", (left, width, _w, size) => {
+  const { box, clear } = labelFor(START + 3 * DAY, left, width, size);
+  expect(box.left).toBeGreaterThanOrEqual(5);
+  expect(box.left + size.width).toBeLessThanOrEqual(width - 5);
+  expect(box.top).toBeGreaterThanOrEqual(5);
+  expect(box.top + size.height).toBeLessThanOrEqual(H - 5);
+  expect(clear).toBeGreaterThanOrEqual(4);
 });
 
 test("the label moves off a mark, and off the hatch when it can", () => {
-  const base = { size: { width: 60, height: 11 }, point: { x: 100, y: 100 }, width: W, height: H, lines: [] };
+  const base = { size: { width: 60, height: 11 }, point: { x: W - RING, y: 100 }, r: RING, width: W, height: H, lines: [] };
   const free = labelSpot(base);
-  expect(free.left).toBe(108);
-  for (const box of [{ left: 120, top: 0, width: 1, height: H }, { left: 110, top: 95, width: 30, height: 12 }]) {
+  expect(free).toEqual({ left: W - 65, top: 107.5 });
+  for (const box of [{ left: W - 40, top: 104, width: 1, height: H - 104 }, { left: W - 30, top: 106, width: 30, height: 12 }]) {
     for (const where of [{ marks: [box] }, { hatched: [box] }]) {
       const spot = labelSpot({ ...base, ...where });
-      const apart = spot.left >= box.left + box.width + 5 || spot.left + 60 <= box.left - 5 || spot.top >= box.top + box.height + 5 || spot.top + 11 <= box.top - 5;
+      const apart = spot.left >= box.left + box.width + 3.9 || spot.left + 60 <= box.left - 3.9 || spot.top >= box.top + box.height + 3.9 || spot.top + 11 <= box.top - 3.9;
       expect(apart).toBe(true);
     }
   }
@@ -110,21 +119,29 @@ test("the label moves off a mark, and off the hatch when it can", () => {
   expect(labelSpot({ ...base, hatched: [{ left: 0, top: 0, width: W, height: H }] })).toEqual(free);
 });
 
-test("a tick hangs under the curve, clear of a dot there, stands over it on the bottom edge, and is always whole", () => {
-  const flat = (y: number) => [{ points: [{ x: 0, y }, { x: W, y }], half: 1.25 }];
-  const spot = (y: number, dots: { at: PlotPoint; r: number }[] = [], lines = flat(y)) => tickSpot({ point: { x: 50, y }, length: 5, height: H, lines, dots });
-  expect(spot(90)).toBe(90 + 3.5);
-  expect(spot(1)).toBe(1 + 3.5);
-  // Past a dot on the curve's way down, and still under it.
-  const dot = { at: { x: 54, y: 95 }, r: 3.5 };
-  const past = spot(90, [dot]);
-  expect(past).toBeGreaterThan(90);
-  expect(Math.hypot(4, Math.max(0, past - dot.at.y))).toBeGreaterThanOrEqual(dot.r + 2);
-  expect(spot(H - 1)).toBe(H - 1 - 3.5 - 5);
-  // Dots on both sides and no room at all: still inside the plot.
-  const crowded = spot(90, Array.from({ length: 19 }, (_, i) => ({ at: { x: 50, y: i * 10 }, r: 6 })));
-  expect(crowded).toBeGreaterThanOrEqual(0);
-  expect(crowded + 5).toBeLessThanOrEqual(H);
+test("every tick is centred on the curve, cut at the plot's edge, and stops short of a dot or comes out from under it", () => {
+  const tick = (point: PlotPoint, dots: { at: PlotPoint; r: number }[] = []) => crossTick({ point, reach: 5, height: H, dots });
+  expect(tick({ x: 50, y: 90 })).toEqual({ top: 85, bottom: 95 });
+  expect(tick({ x: 50, y: 1 })).toEqual({ top: 0, bottom: 6 });
+  expect(tick({ x: 50, y: H - 1 })).toEqual({ top: H - 6, bottom: H });
+  // A dot further down the curve shortens the lower half only; one out of reach changes nothing.
+  const near = tick({ x: 50, y: 90 }, [{ at: { x: 54, y: 96 }, r: 3.5 }]);
+  expect(near.top).toBe(85);
+  expect(near.bottom).toBeGreaterThan(90);
+  expect(Math.hypot(3.5, 96 - near.bottom)).toBeCloseTo(5, 6);
+  expect(tick({ x: 50, y: 90 }, [{ at: { x: 60, y: 92 }, r: 3.5 }])).toEqual({ top: 85, bottom: 95 });
+  // A dot that only just covers the point leaves the upper half standing.
+  const grazed = tick({ x: 50, y: 90 }, [{ at: { x: 54.5, y: 92 }, r: 3.5 }]);
+  expect(grazed.top).toBe(85);
+  expect(grazed.bottom).toBeCloseTo(92 - 3, 6);
+  // An hour into the week the dot on now covers the window's start: the tick goes on below it.
+  const hidden = tick({ x: 3.5, y: 1 }, [{ at: { x: 5, y: 5.5 }, r: 3.5 }]);
+  expect(hidden.top).toBeGreaterThan(5.5 + 3.5);
+  expect(hidden.bottom - hidden.top).toBeCloseTo(5, 6);
+  // At the foot of the plot only the upper side has room.
+  const foot = tick({ x: 50, y: H - 1 }, [{ at: { x: 50, y: H - 5 }, r: 3.5 }]);
+  expect(foot.bottom).toBeCloseTo(H - 10, 6);
+  expect(foot.bottom - foot.top).toBeCloseTo(5, 6);
 });
 
 test("a label centred on a point is moved only as far as keeps it inside", () => {

@@ -759,8 +759,11 @@ for (const variant of ["1", "2", "3"]) {
     const at = new Date((NOW + 2 * 86_400) * 1000);
     expect(text).toBe(`${at.toLocaleDateString("en-US", { day: "numeric", month: "short" })} ${at.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false })}`.replace(/ /gu, "\u00a0"));
     expect(readout(host)).toContain(`at this rate, 0% by ${text}`);
-    // Variant 2's date has a row of its own under the days, and takes the place of none.
-    expect(forecast(host)!.closest("[data-burndown-plot]") === null).toBe(variant === "2");
+    // The date has a row of its own under the days, centred under its point, and takes the place of none.
+    const label = forecast(host) as HTMLElement;
+    expect(label.closest("[data-burndown-plot]")).toBeNull();
+    expect(label.closest("[data-burndown-axis]")).not.toBeNull();
+    expect(Number.parseFloat(label.style.left) + 88 / 2).toBeCloseTo(size("cx"), 1);
     const days = [...host.querySelectorAll("[data-burndown-day]")];
     expect(days.length).toBeGreaterThanOrEqual(6);
     expect(days.filter((day) => day.hasAttribute("data-today"))).toHaveLength(1);
@@ -777,7 +780,7 @@ for (const variant of ["1", "2", "3"]) {
     expect(to!.x).toBeCloseTo(size("cx"), 1);
     expect(size("cx") + size("r") + size("stroke-width") / 2).toBe(PLOT.width);
     expect(to!.y).toBeCloseTo(PLOT.height * 0.49, 1);
-    expect(forecast(host)!.textContent).toBe("51% left at reset");
+    expect(forecast(host)!.textContent).toBe("51% left");
     expect(forecast(host)!.closest("[data-burndown-plot]")).not.toBeNull();
     expect(readout(host)).toContain("at this rate it lasts to the reset with 51% left");
     expect(readout(host)).not.toContain("0% by");
@@ -796,11 +799,9 @@ for (const variant of ["1", "2", "3"]) {
     // One red dot at the week's end, on the moment it ran out, and none on now.
     expect(host.querySelectorAll('svg[role="img"] [data-hit-kind="weekly"]')).toHaveLength(1);
     expect(host.querySelector("[data-burndown-now]")).toBeNull();
-    // The running window has nothing to spend, so variant 3 thickens no stretch of the edge for it.
-    const thick = [...host.querySelectorAll("[data-burndown-piece]")].map((piece) => points(piece).filter((point) => point.y > PLOT.height - 2).length);
-    expect(thick.every((onEdge) => onEdge <= 1)).toBe(true);
-    expect(thick.length > 0).toBe(variant === "3");
-    expect(readout(host)).toBe(`0% left· ${forecast(host)!.textContent}`);
+    expect(forecast(host)!.closest("[data-burndown-axis]")).not.toBeNull();
+    // The separator belongs to the phrase it opens, so a wrapped line never ends in it.
+    expect(readout(host)).toBe(`0% left·\u00a0${forecast(host)!.textContent}`);
   });
 
   test(`variant ${variant}: every mark lies inside the plot, a running window past the week's end and a window from before it included`, async () => {
@@ -882,26 +883,47 @@ for (const variant of ["1", "3"]) {
     expect(at("y2") - at("y1")).toBeGreaterThanOrEqual(5);
     expect(at("y1")).toBeGreaterThan(0);
     expect(at("y2")).toBeLessThanOrEqual(PLOT.height);
-    for (const dot of host.querySelectorAll('svg[role="img"] circle')) {
+    for (const dot of host.querySelectorAll('svg[role="img"] circle:not([data-burndown-ring])')) {
       const [cx, cy, r] = ["cx", "cy", "r"].map((name) => Number(dot.getAttribute(name))) as [number, number, number];
       expect(Math.hypot(cx - at("x1"), cy - Math.max(at("y1"), Math.min(at("y2"), cy)))).toBeGreaterThan(r + 1);
     }
   });
 }
 
-test("the variants mark a window in their own way: a tick on the edge, a tint, or a tick beside a thickened curve", async () => {
+test("the variants mark a window in their own way and share one curve, which no projection outweighs", async () => {
   const shapes: Record<string, string[]> = {};
   for (const variant of ["1", "2", "3"]) {
     localStorage.setItem("llvProto.limitsGrid", variant);
     payload = payloadFor("claude", "account-a", pacedWeek(40));
     const host = await render({ engine: "claude" });
-    shapes[variant] = [...new Set([...host.querySelectorAll('svg[role="img"] [data-burndown-window]')].map((node) => node.tagName.toLowerCase()))];
-    expect(host.querySelectorAll('svg[role="img"] [data-burndown-piece]')).toHaveLength(variant === "3" ? 4 : 0);
+    const chart = host.querySelector('svg[role="img"]')!;
+    shapes[variant] = [...new Set([...chart.querySelectorAll("[data-burndown-window]")].map((node) => node.tagName.toLowerCase()))];
+    expect([...chart.querySelectorAll("path[data-burndown-known]")].map((node) => node.getAttribute("stroke-width"))).toEqual(["2"]);
+    const projected = chart.querySelector("[data-burndown-projected]")!;
+    // One colour from its first dash to its last.
+    expect(projected.getAttribute("stroke")).not.toContain("url(");
+    if (variant !== "2") expect(Number(projected.getAttribute("stroke-width"))).toBeLessThanOrEqual(2);
     await act(async () => { root?.unmount(); });
     root = null;
     document.body.replaceChildren();
   }
   expect(shapes).toEqual({ 1: ["line"], 2: ["rect"], 3: ["line"] });
+});
+
+test("variant 3: every window's tick is centred on the curve where the window starts", async () => {
+  localStorage.setItem("llvProto.limitsGrid", "3");
+  payload = payloadFor("claude", "account-a", pacedWeek(40));
+  const host = await render({ engine: "claude" });
+  const ticks = [...host.querySelectorAll('svg[role="img"] [data-burndown-window]')];
+  expect(ticks).toHaveLength(4);
+  for (const tick of ticks) {
+    const at = (name: string) => Number(tick.getAttribute(name));
+    const level = (at("data-from") - GRID_START) / (NOW - GRID_START) * 0.6 * PLOT.height;
+    // The last window opened two hours ago, beside the dot on now, which shortens its lower half.
+    expect(Math.abs(at("y1") - (level - 5))).toBeLessThan(1);
+    expect(at("y2")).toBeGreaterThan(level - 1);
+    expect(at("y2")).toBeLessThan(level + 6);
+  }
 });
 
 /* A plot 400 × 200 with a curve falling from its top left to (200, 118), as a week at 40% left after three days. */

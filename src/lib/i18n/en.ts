@@ -4352,7 +4352,7 @@ export const en = {
   "burndown.emptyBy": "at this rate, 0% by {at}",
   "burndown.lasts": "at this rate it lasts to the reset with {pct}% left",
   "burndown.spent": "ran out {at}",
-  "burndown.leftAtReset": "{pct}% left at reset",
+  "burndown.leftAtReset": "{pct}% left",
   "burndown.grid.aria": "5-hour windows, arrow keys move",
   "burndown.grid.hitsAria": "Weekly limit hits, arrow keys move",
   "burndown.grid.running": "{used}% used · running",
