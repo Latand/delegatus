@@ -208,7 +208,9 @@ root next to `<AttentionHost>` (`Viewer.tsx:1974`), following the precedent of
   button, a chip) and no icon, keeping 4 px from each: the places the voice popup
   keeps to (`src/lib/voiceCompanion/placement.ts`'s `Occupancy` grid, read only).
   A control wider than that (a card's title row, a tab) counts by its text and
-  icons, since a toast over its blank part hides nothing. What a person cannot
+  icons, since a toast over its blank part hides nothing. In the column of forms
+  (`[data-decision-column]`) every control counts whole, because a press on any
+  part of an answer chooses it. What a person cannot
   see (under a window's scrim, in a skipped card) does not count, and the toasts
   themselves never do. The geometry is `placeStack` and the page reading is
   `readObstacles` in `src/components/soundCaptionPlacement.ts`.
