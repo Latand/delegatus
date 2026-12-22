@@ -331,18 +331,63 @@ describe("projects sheet system line", () => {
         const holder = node.parentElement!;
         if (rect.left < -0.5 || rect.right > innerWidth + 0.5 || rect.bottom > innerHeight + 0.5 || holder.scrollWidth > holder.clientWidth + 1) cut.push(node.textContent!);
       }
+      /* The line stands on the rows' edges. */
+      const row = body.querySelector<HTMLElement>("[data-mobile2-project]")!;
+      const icon = row.firstElementChild!.getBoundingClientRect();
+      const status = row.lastElementChild!.getBoundingClientRect();
+      const line = block.querySelector<HTMLElement>("[data-resources-fold]")!;
+      const inset = {
+        left: line.querySelector("span > span")!.getBoundingClientRect().left - icon.left,
+        right: status.right - line.lastElementChild!.getBoundingClientRect().right,
+      };
       return {
+        inset,
         block: box.height, under: box.bottom - edges.bottom, bottom: innerHeight - box.bottom, rows: rows.length, whole, cut,
         body: edges.height, sideways: body.scrollWidth - body.clientWidth, text: (block.textContent ?? "").replace(/\s+/g, " "),
       };
     });
+
+    /* How far the dot's middle stands from the middle of the digits beside it, read off the
+       painted line: glyphs snap to device pixels, which the layout boxes do not show. */
+    const dotOffset = async (page: Page) => {
+      const line = page.locator('[data-mobile2-sheet="projects"] [data-resources-fold]');
+      const painted = (await line.screenshot()).toString("base64");
+      return line.evaluate(async (line, data) => {
+        const image = new Image();
+        image.src = `data:image/png;base64,${data}`;
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.width; canvas.height = image.height;
+        const context = canvas.getContext("2d")!;
+        context.drawImage(image, 0, 0);
+        const box = line.getBoundingClientRect();
+        const scale = image.width / box.width;
+        const ground = context.getImageData(1, Math.round(4 * scale), 1, 1).data;
+        const middle = (element: Element) => {
+          const rect = element.getBoundingClientRect();
+          const width = Math.round(rect.width * scale);
+          const pixels = context.getImageData(Math.round((rect.left - box.left) * scale), 0, width, image.height).data;
+          const inked: number[] = [];
+          /* The first rows hold the line's top border. */
+          for (let y = Math.round(3 * scale); y < image.height; y += 1) {
+            for (let x = 0; x < width; x += 1) {
+              const at = (y * width + x) * 4;
+              if (Math.abs(pixels[at]! - ground[0]!) + Math.abs(pixels[at + 1]! - ground[1]!) + Math.abs(pixels[at + 2]! - ground[2]!) > 90) { inked.push(y); break; }
+            }
+          }
+          return (inked[0]! + inked.at(-1)! + 1) / 2 / scale;
+        };
+        const digits = [...line.children].find((child) => child.textContent!.startsWith("RAM"))!;
+        return middle(line.querySelector("[data-resources-attention]")!) - middle(digits);
+      }, painted);
+    };
 
     try {
       for (const viewport of sheets) for (const scene of scenes) {
         for (const lang of ["en", "uk"] as const) for (const theme of SCHEMES) {
           const tag = `${viewport.width}x${viewport.height}-${scene.name}-${lang}-${theme}`;
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}/?overview=1&${scene.query}`,
-            viewport, theme, lang, "reduce", true, 1, new Date("2026-11-30T10:00:01Z"));
+            viewport, theme, lang, "reduce", true, 2, new Date("2026-11-30T10:00:01Z"));
           const fail = (what: string) => failures.push(`${tag}: ${what}`);
           try {
             /* The operator has long since seen the long-press hint. */
@@ -353,13 +398,13 @@ describe("projects sheet system line", () => {
             await sheet.locator("[data-mobile2-project-row]").nth(4).waitFor();
             await page.screenshot({ path: path.join(out, `${tag}-folded.png`) });
             const folded = await read(page);
-            measured.push({ tag, state: "folded", ...folded });
+            const dotOff = await dotOffset(page);
+            measured.push({ tag, state: "folded", ...folded, dotOff });
             if (folded.block > 44.5) fail(`the system block takes ${folded.block} px`);
             if (folded.under > 44.5) fail(`${folded.under} px of the sheet lie under the list`);
-            /* Three workspace headings stand among the first rows of All spaces; only the
-               operator's height holds them and five projects. */
-            const wanted = scene.name !== "all-spaces" || viewport.width === 440 ? 5 : 3;
-            if (folded.whole < wanted) fail(`${folded.whole} of ${folded.rows} project rows are whole, not ${wanted}`);
+            if (folded.whole < 5) fail(`${folded.whole} of ${folded.rows} project rows are whole, not 5`);
+            if (Object.values(folded.inset).some((off) => Math.abs(off) > 1)) fail(`the line is off the rows' edges: ${JSON.stringify(folded.inset)}`);
+            if (!(Math.abs(dotOff) <= 1)) fail(`the dot stands ${dotOff} px off the middle of the text`);
             if (folded.cut.length) fail(`cut in the block: ${folded.cut.join(" | ")}`);
             for (const word of [translate(lang, "rail.footerLabel"), "RAM", "63%", "CPU", "40%"]) if (!folded.text.includes(word)) fail(`the line does not say ${word}: ${folded.text}`);
             if (folded.text.includes("/tmp")) fail("the folded block shows the full readings");
@@ -398,7 +443,16 @@ describe("projects sheet system line", () => {
               };
               const readings = sheet.querySelector<HTMLElement>("[data-resources-readings]")!.getBoundingClientRect();
               const body = sheet.querySelector<HTMLElement>("[data-mobile2-sheet-body]")!;
+              /* Every name starts where the row icons do; every meter and value ends where the row statuses do. */
+              const row = body.querySelector<HTMLElement>("[data-mobile2-project]")!;
+              const left = row.firstElementChild!.getBoundingClientRect().left;
+              const right = row.lastElementChild!.getBoundingClientRect().right;
+              const off = [...sheet.querySelectorAll<HTMLElement>("[data-resources-readings] [data-meter-line]")].flatMap((meter) => [
+                meter.firstElementChild!.getBoundingClientRect().left - left,
+                meter.lastElementChild!.getBoundingClientRect().right - right,
+              ]).concat([...sheet.querySelectorAll<HTMLElement>("[data-resources-readings] :is([data-service-priority], [data-meter-note])")].map((text) => text.getBoundingClientRect().left - left));
               return {
+                edges: off.length ? Math.max(...off.map(Math.abs)) : null,
                 close: hit(sheet.querySelector("[data-mobile2-close]")),
                 line: hit(sheet.querySelector("[data-resources-fold]")),
                 list: body.getBoundingClientRect().height,
@@ -407,6 +461,7 @@ describe("projects sheet system line", () => {
               };
             });
             measured.push({ tag, state: "open", ...reach });
+            if (reach.edges === null || reach.edges > 1) fail(`the open readings stand ${reach.edges} px off the rows' edges`);
             if (!reach.close || !reach.line || !reach.first) fail(`out of reach with the readings open: ${JSON.stringify(reach)}`);
             if (reach.list < 88) fail(`the open readings leave the list ${reach.list} px`);
             if (!reach.warningEnd) fail("the end of the readings cannot be scrolled into view");

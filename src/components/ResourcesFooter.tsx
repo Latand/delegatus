@@ -289,7 +289,8 @@ export function ResourcesFooter({ density: asked = "full", fold = false }: { den
       </>
     );
     return (
-      <div ref={panelRef} className={`relative shrink-0 ${fold ? "" : "border-t border-border"}`} data-resources-footer>
+      /* In the sheet the line and the readings stand on the 16 px edges of its rows. */
+      <div ref={panelRef} className={`relative shrink-0 ${fold ? "[--line-edge-end:16px] [--line-edge-start:16px]" : "border-t border-border"}`} data-resources-footer>
         {fold ? (
           <>
             {/* The readings stand above their line, so the line stays under the thumb that opens and folds them. */}
@@ -418,7 +419,8 @@ function SystemLine({ open, onToggle, data, stale }: { open: boolean; onToggle: 
       onClick={onToggle}
       className={`flex h-11 w-full items-center gap-3 border-t border-border ${LINE_EDGE} text-left active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40`}
     >
-      <span className="flex min-w-0 flex-1 items-center gap-2">
+      {/* On the baseline, the 8 px dot is centred on the capitals and digits beside it. */}
+      <span className="flex min-w-0 flex-1 items-baseline gap-2">
         <span className="truncate text-[11.5px] font-semibold text-primary">{t("rail.footerLabel")}</span>
         {level ? <span data-resources-attention={level} role={unseen.length ? "img" : undefined} aria-label={unseen.join(" · ") || undefined} className={`h-2 w-2 shrink-0 rounded-full ${level === "danger" ? "bg-danger" : "bg-warning"}`} /> : null}
       </span>
