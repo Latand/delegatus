@@ -909,10 +909,11 @@ export interface RegistryConversation {
       the engine is settled for this conversation: a stop at or below it has
       nothing left to decide here, whatever the conversation looks like when
       the stop's sweep arrives. Written when the conversation starts, or
-      before its account changes, while a stop still has opt-outs to write
+      before its account changes, while a stop still has opt-outs to write or
+      an engine-wide switch still waits for messages
       ({@link stopsPassedAtBirth}, {@link settleStopOptOuts}). Absent on a
-      conversation no such stop was writing over: it stood as it stands now
-      when every stop still writing was decided. */
+      conversation neither was standing over: it stood as it stands now when
+      every such decision was made. */
   stopsSettledThrough?: number;
   /** Set when a successor conversation terminally retired this one (issue
       #383). Null for every non-superseded conversation, including all legacy
@@ -1180,7 +1181,7 @@ export interface RegistryFile {
   conversationAliases: Record<string, ViewerConversationId>;
   conversationRevision: Record<AgentEngine, number>;
   migrationIntents: Record<string, MigrationIntent>;
-  engineRouting: Record<AgentEngine, { activeAccountId: string | null; revision: number }>;
+  engineRouting: Record<AgentEngine, EngineRoute>;
   autoBalance: Record<AgentEngine, AutoBalancePolicy>;
   quotaObservations: Record<AgentEngine, Record<string, DurableQuotaObservation>>;
   heldDeliveries: Record<string, HeldDelivery>;
@@ -1694,6 +1695,35 @@ function advanceMigrationScopeRevision(
   file.engineRouting[engine].revision += 1;
 }
 
+/** Where an engine's new work goes by default, and the engine-wide switch the
+    operator made to that account while conversations were inactive. */
+export interface EngineRoute {
+  activeAccountId: string | null;
+  revision: number;
+  /** An engine-wide switch moves active conversations itself and leaves the
+      inactive ones for their next message. That promise is recorded here, one
+      per engine, so a message can tell it from the default account having
+      changed. `order` is the switch's place among the decisions of the engine:
+      a conversation placed at or behind it ({@link RegistryConversation.stopsSettledThrough})
+      started, or was given its account, after the switch. Gone as soon as the
+      engine's default becomes another account. */
+  switchOnMessage?: { order: number };
+}
+
+/** Points an engine's default at `accountId`. A switch still waiting for
+    messages named the previous default, so another one ends it. */
+function routeEngineTo(route: EngineRoute, accountId: string | null): void {
+  if (route.activeAccountId !== accountId) delete route.switchOnMessage;
+  route.activeAccountId = accountId;
+  route.revision += 1;
+}
+
+/** Whether the operator's engine-wide switch still owes this conversation its move. */
+function engineSwitchAwaitsMessage(file: RegistryFile, conversation: RegistryConversation): boolean {
+  const awaited = file.engineRouting[conversation.engine].switchOnMessage;
+  return awaited !== undefined && (conversation.stopsSettledThrough ?? -1) < awaited.order;
+}
+
 export interface MigrationOptOut {
   targetId: string | null;
   updatedAt: string;
@@ -1885,13 +1915,15 @@ function standingMigrationOptOut(
 /**
  * The place a conversation takes when it starts while a stop of its engine
  * still has opt-outs to write: behind every such stop, none of which was
- * decided over it. With no stop writing there is nothing to be placed behind,
- * and the conversation is stored without a place.
+ * decided over it. An engine-wide switch waiting for messages
+ * ({@link EngineRoute.switchOnMessage}) places it the same way. With neither
+ * there is nothing to be placed behind, and the conversation is stored
+ * without a place.
  */
 function stopsPassedAtBirth(file: RegistryFile, engine: AgentEngine,
   sweeps: Iterable<MigrationIntent> = pendingStopSweeps(file, engine)): Pick<RegistryConversation, "stopsSettledThrough"> {
   const iterator = sweeps[Symbol.iterator]();
-  try { return iterator.next().done ? {} : { stopsSettledThrough: file.conversationRevision[engine] }; }
+  try { return iterator.next().done && !file.engineRouting[engine].switchOnMessage ? {} : { stopsSettledThrough: file.conversationRevision[engine] }; }
   finally { iterator.return?.(); }
 }
 
@@ -1902,8 +1934,9 @@ function stopsPassedAtBirth(file: RegistryFile, engine: AgentEngine,
  * was on when the intent stopped; once the account changes, the sweep could
  * no longer read that from the row. So the newest of those decisions is
  * written here, as the sweep would have written it, and the conversation is
- * placed behind every stop there is ({@link stopSweepCovers}). One
- * conversation, read by key.
+ * placed behind every stop there is ({@link stopSweepCovers}), and behind an
+ * engine-wide switch waiting for messages, which spoke of the old account.
+ * One conversation, read by key.
  */
 function settleStopOptOuts(file: RegistryFile, conversation: RegistryConversation,
   sweeps: Iterable<MigrationIntent> = pendingStopSweeps(file, conversation.engine)): void {
@@ -1915,7 +1948,7 @@ function settleStopOptOuts(file: RegistryFile, conversation: RegistryConversatio
     }
   };
   const standing = standingMigrationOptOut(conversation, observed());
-  if (!hasSweep) return;
+  if (!hasSweep && !file.engineRouting[conversation.engine].switchOnMessage) return;
   conversation.migrationOptOut = standing;
   conversation.stopsSettledThrough = file.conversationRevision[conversation.engine];
 }
@@ -5997,6 +6030,7 @@ function normalizeEngineRouting(value: unknown): RegistryFile["engineRouting"] {
     routing[engine] = {
       activeAccountId: typeof route.activeAccountId === "string" ? route.activeAccountId : null,
       revision: Number.isSafeInteger(route.revision) ? route.revision : 0,
+      ...(Number.isSafeInteger(route.switchOnMessage?.order) ? { switchOnMessage: { order: route.switchOnMessage!.order } } : {}),
     };
   }
   return routing;
@@ -13330,8 +13364,7 @@ export class AgentRegistry {
     }
     return withAccountMutationLock(() => this.mutate((file) => {
       const route = file.engineRouting[engine];
-      route.activeAccountId = accountId;
-      route.revision += 1;
+      routeEngineTo(route, accountId);
       return route.revision;
     }));
   }
@@ -13364,7 +13397,7 @@ export class AgentRegistry {
     }), { skipColdKeyInitialization: true });
   }
 
-  engineRouting(engine: AgentEngine): { activeAccountId: string | null; revision: number } {
+  engineRouting(engine: AgentEngine): EngineRoute {
     return this.readKeyed(file => clone(file.engineRouting[engine]));
   }
 
@@ -13479,8 +13512,7 @@ export class AgentRegistry {
       }
       const route = file.engineRouting[engine];
       if (route.activeAccountId === accountId) {
-        route.activeAccountId = fallbackAccountId;
-        route.revision += 1;
+        routeEngineTo(route, fallbackAccountId);
       }
       const retiredIntentIds = new Set<string>();
       for (const intent of Object.values(file.migrationIntents)) {
@@ -13578,10 +13610,10 @@ export class AgentRegistry {
         };
         file.migrationIntents[intent.id] = intent;
       }
-      route.activeAccountId = input.targetId;
-      route.revision += 1;
+      routeEngineTo(route, input.targetId);
 
       let scoped = 0;
+      let awaitingMessage = false;
       const settlingLaunches = settlingLaunchAccounts(file);
       /* A stop whose sweep has not written every opt-out yet still decided
          them, so each conversation is read with the opt-out that stands for
@@ -13624,7 +13656,10 @@ export class AgentRegistry {
            it (#2051): a migration now would hold that message behind a move
            that waits for the turn it starts. Finalization enrolls it into this
            drain once the message is delivered. */
-        if (settlingLaunches.has(conversation.id) && settlingLaunches.get(conversation.id) === source.accountId) continue;
+        if (settlingLaunches.has(conversation.id) && settlingLaunches.get(conversation.id) === source.accountId) {
+          awaitingMessage = true;
+          continue;
+        }
         /* The decision the engine-wide loop was missing, taken here at the
            per-conversation boundary because that is the only place the project
            is known: this conversation's own project's pool, and whether the
@@ -13641,7 +13676,10 @@ export class AgentRegistry {
           bindings,
         }).kind !== "available") continue;
         const readiness = migrationReadiness(file, conversation);
-        if ((input.scope ?? "all") === "active" && readiness === "deferred") continue;
+        if ((input.scope ?? "all") === "active" && readiness === "deferred") {
+          awaitingMessage = true;
+          continue;
+        }
         scoped += 1;
         queueAbandonedMigrationCleanup(file, conversation, changedAt);
         conversation.migration = conversationMigrationForIntent(
@@ -13655,16 +13693,25 @@ export class AgentRegistry {
       }
       for (const stopped of withdrawn) stopped.stopSweep = { ...stopped.stopSweep!, optOut: false };
       if (scoped === 0) intent.state = "complete";
+      /* The conversations left out above move with their next message, because
+         the operator asked for the whole engine. An automatic migration asks
+         for nobody, so a message never carries one out. */
+      if (input.origin === "manual" && awaitingMessage) {
+        route.switchOnMessage = { order: nextMigrationDecisionOrder(file, input.engine) };
+      }
       return clone(intent);
     }));
   }
 
   /**
-   * The lazy half of the same automatic move (#1279): a send arrives, this
-   * conversation is still on the account it was launched on, the engine's
-   * routing has since moved, and the Viewer decides BY ITSELF that the work
-   * should follow. Nobody named this conversation and nobody named its project,
-   * so it is an automatic selection and obeys the automatic rule.
+   * What a send does about the account (#1279): this conversation runs on one
+   * account and the engine's routing names another. While its own account is
+   * allowed for the project and has room, the send stays there, with a project
+   * binding or without one. It follows routing in two cases: the account can
+   * no longer serve the work, or the operator switched the whole engine while
+   * the conversation was inactive ({@link EngineRoute.switchOnMessage}).
+   * Nobody named this conversation and nobody named its project, so the target
+   * obeys the automatic rule in both.
    *
    * Read the record before anything moves: an unreadable one throws, because
    * "the boundary cannot be seen" must never arrive at this seam wearing the
@@ -13723,10 +13770,11 @@ export class AgentRegistry {
       observations: Object.values(file.quotaObservations[conversation.engine]),
       bindings,
     }).kind !== "available") return clone(conversation);
-    /* Past its first message the same holds: the pool placed this thread by
-       room, and while that account is still allowed and still has room a
-       send keeps it there rather than following routing into a migration. */
-    if (placedAccountHolds({
+    /* Past its first message the same holds: the thread was placed by room, in
+       a bound project and in an unbound one, and while that account is still
+       allowed and still has room a send keeps it there. Only the operator's
+       own engine-wide switch, by its record, moves it from there. */
+    if (!engineSwitchAwaitsMessage(file, conversation) && placedAccountHolds({
       project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
       engine: conversation.engine,
       accountId: source.accountId,
