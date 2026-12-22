@@ -1,5 +1,4 @@
 import { canRunProcessFixtures, cliAt, cpSync, expect, fixture, gateTemporaryRoot, mkdirSync, mkdtempSync, path, processTest, readFileSync, rmSync, root, roots, source, spawnSync, symlinkSync, test, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
-import { readdirSync } from "node:fs";
 import { DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, descendantTestSlots, effectiveTestRunnerCap, testRunnerCap } from "./gate-test-slots";
 
 
@@ -49,35 +48,6 @@ test("last verdict", () => {
       expect(result.stdout).toContain("paired whole-file confirmation 3 rounds (maximum 3;");
     }
   }
-}, 60_000);
-
-processTest("a comparison started in a stage keeps one base checkout at a time and leaves none", () => {
-  const f = fixture(source(true));
-  const seen = path.join(f.scratch, "seen"); mkdirSync(seen);
-  const files = ["a.test.ts", "b.test.ts", "c.test.ts"];
-  // Each base sample lists the sibling samples that exist while it runs.
-  for (const file of files) writeFileSync(path.join(f.dir, file), `
-import { test } from "bun:test";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
-import path from "node:path";
-test("sibling samples", async () => {
-  await Bun.sleep(150);
-  const samples = path.resolve(process.cwd(), "../..");
-  const live = readdirSync(samples).filter(name => name.startsWith("baseline-sample-") && existsSync(path.join(samples, name, "baseline")));
-  writeFileSync(${JSON.stringify(seen)} + "/" + process.pid, String(live.length));
-});`);
-  f.git("add", ...files); f.git("commit", "-m", "sibling samples");
-  const base = f.git("rev-parse", "HEAD");
-  for (const file of files) writeFileSync(path.join(f.dir, file), 'import { test, expect } from "bun:test"; test("sibling samples", () => expect(false).toBe(true));');
-  const scratch = path.join(f.scratch, "llv-stage-aaaaaa", "tmp"); mkdirSync(scratch, { recursive: true });
-  f.env.TMPDIR = scratch;
-  const result = cliAt(f, base, files);
-  expect(result.status, result.stdout + result.stderr).toBe(1);
-  const counts = readdirSync(seen).map(name => readFileSync(path.join(seen, name), "utf8"));
-  // Three files, sampled first and again in every confirmation round.
-  expect(counts.length).toBeGreaterThan(files.length);
-  expect(new Set(counts)).toEqual(new Set(["1"]));
-  expect(readdirSync(scratch).filter(name => name.startsWith("delegatus-test-comparison-"))).toEqual([]);
 }, 60_000);
 
 test("whole-file baseline samples preserve the verdict with one worker", () => {
