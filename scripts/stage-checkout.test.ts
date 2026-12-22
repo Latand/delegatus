@@ -100,6 +100,99 @@ test("a stage that may not write the Git directory is told what to do instead", 
   } finally { fs.chmodSync(common, 0o700); }
 });
 
+/** A dg-run that reports its source and waits for the test, as a queued job does. */
+function fakeDgRun(f: ReturnType<typeof fixture>, body = "") {
+  const bin = path.join(f.root, "bin"), calls = path.join(f.root, "calls"), go = path.join(f.root, "go");
+  fs.mkdirSync(bin); fs.mkdirSync(calls);
+  const program = path.join(bin, "dg-run");
+  fs.writeFileSync(program, `#!/usr/bin/env bash
+trap 'echo stopped > "${calls}/$$.end"; exit 130' INT
+${body}
+pwd > "${calls}/$$.tmp"; mv "${calls}/$$.tmp" "${calls}/$$"
+until [ -e "${go}" ]; do sleep 0.02; done
+cat a.txt; exit 7
+`, { mode: 0o755 });
+  const started = () => fs.readdirSync(calls).filter(name => /^\d+$/.test(name)).map(name => fs.readFileSync(path.join(calls, name), "utf8").trim());
+  const until = async (done: () => boolean) => { for (const end = Date.now() + 20_000; !done();) { expect(Date.now()).toBeLessThan(end); await Bun.sleep(20); } };
+  const job = (stage: { cwd: string; env: NodeJS.ProcessEnv }, ...args: string[]) => {
+    const child = spawn(process.execPath, [script, "--job", ...args, "--", program, "-p", "name", "--", "true"], { cwd: stage.cwd, env: stage.env, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = ""; child.stdout.on("data", chunk => { out += chunk; }); child.stderr.on("data", chunk => { err += chunk; });
+    return { child, ended: new Promise<{ code: number | null; out: string; err: string }>(resolve => child.once("close", code => resolve({ code, out, err }))) };
+  };
+  return { calls, program, started, until, job, finish: () => fs.writeFileSync(go, "") };
+}
+
+test("jobs on the same content share one frozen source, which later edits never reach and the last job removes", async () => {
+  const f = fixture();
+  fs.writeFileSync(path.join(f.repo, "large.txt"), "x".repeat(1024 * 1024)); f.git(f.repo, "add", "-A"); f.git(f.repo, "commit", "-qm", "large");
+  const one = f.stage("aaaaaa"), two = f.stage("bbbbbb"), run = fakeDgRun(f);
+  for (const stage of [one, two]) { fs.writeFileSync(path.join(stage.cwd, "a.txt"), "edited\n"); fs.writeFileSync(path.join(stage.cwd, "new.txt"), "untracked\n"); fs.rmSync(path.join(stage.cwd, ".gitignore")); fs.writeFileSync(path.join(stage.cwd, ".gitignore"), "/node_modules\n"); }
+  const before = f.git(one.cwd, "status", "--porcelain");
+  const jobs = [run.job(one), run.job(one), run.job(two)];
+  await run.until(() => run.started().length === 3);
+  const [source, ...others] = run.started();
+  expect(others).toEqual([source!, source!]);
+  // The unchanged file is the shared checkout's own; only the differences are new.
+  expect(fs.statSync(path.join(source!, "large.txt")).nlink).toBe(2);
+  expect(fs.statSync(path.join(source!, "a.txt")).nlink).toBe(1);
+  expect(f.lent().map(name => name.split("-")[0])).toEqual(["job", "shared"]);
+  // The stage's own index and files are as they were, and it goes on editing.
+  expect(f.git(one.cwd, "status", "--porcelain")).toBe(before);
+  fs.writeFileSync(path.join(one.cwd, "a.txt"), "later\n"); fs.rmSync(path.join(one.cwd, "new.txt"));
+  expect(fs.readFileSync(path.join(source!, "a.txt"), "utf8")).toBe("edited\n");
+  expect(fs.readFileSync(path.join(source!, "new.txt"), "utf8")).toBe("untracked\n");
+  run.finish();
+  // dg-run's own exit and output come through.
+  for (const result of await Promise.all(jobs.map(job => job.ended))) { expect(result.code, result.err).toBe(7); expect(result.out).toBe("edited\n"); }
+  expect(f.lent().map(name => name.split("-")[0])).toEqual(["shared"]);
+  for (const stage of [one, two]) releaseCheckouts({ cwd: stage.cwd, env: stage.env });
+  expect(f.lent()).toEqual([]);
+  expect(f.registered()).toBe(0);
+});
+
+test("a stopped job gives its source back, and a killed one's goes with the next request", async () => {
+  const f = fixture(), one = f.stage("aaaaaa"), run = fakeDgRun(f);
+  const stopped = run.job(one, f.base);
+  await run.until(() => run.started().length === 1);
+  expect(fs.readFileSync(path.join(run.started()[0]!, "a.txt"), "utf8")).toBe("base\n");
+  stopped.child.kill("SIGTERM");
+  expect((await stopped.ended).code).toBe(130);
+  expect(fs.readdirSync(run.calls).filter(name => name.endsWith(".end"))).toHaveLength(1);
+  expect(f.lent().filter(name => name.startsWith("job-"))).toEqual([]);
+
+  const killed = run.job(one, f.base);
+  await run.until(() => run.started().length === 2);
+  killed.child.kill("SIGKILL");
+  await new Promise(resolve => killed.child.once("exit", resolve));
+  expect(f.lent().filter(name => name.startsWith("job-"))).toHaveLength(1);
+  releaseCheckouts({ cwd: one.cwd, env: one.env });
+  expect(f.lent()).toEqual([]);
+  run.finish(); await killed.ended;
+});
+
+test("dg-run starts again when a link made elsewhere touched a file it was hashing, and only then", async () => {
+  const f = fixture(), one = f.stage("aaaaaa");
+  const run = fakeDgRun(f, `n=$(ls "${path.join(f.root, "calls")}" | wc -l)
+[ -e "${path.join(f.root, "real")}" ] && { echo x > "${path.join(f.root, "calls")}/real$n"; echo "dg-run: source changed during upload, retry the command" >&2; exit 125; }
+if [ "$n" -lt 2 ]; then echo x > "${path.join(f.root, "calls")}/try$n"; echo "dg-run: source changed during snapshot" >&2; exit 125; fi`);
+  run.finish();
+  const result = await run.job(one).ended;
+  expect(result.code, result.err).toBe(7);
+  expect(result.err.match(/starting dg-run again/g)).toHaveLength(2);
+  fs.writeFileSync(path.join(f.root, "real"), "");
+  expect((await run.job(one).ended).code).toBe(125);
+  expect(fs.readdirSync(run.calls).filter(name => name.startsWith("real"))).toHaveLength(1);
+});
+
+test("only dg-run runs in a linked source, and it takes no other directory", () => {
+  const f = fixture(), one = f.stage("aaaaaa");
+  for (const command of [["bun", "test"], ["dg-run", "-C", "/", "--", "true"], ["dg-run", "--dir=/", "--", "true"], []]) {
+    const result = spawnSync(process.execPath, [script, "--job", "--", ...command], { cwd: one.cwd, env: one.env, encoding: "utf8" });
+    expect(result.status, command.join(" ")).toBe(1);
+  }
+  expect(fs.existsSync(f.container)).toBe(false);
+});
+
 test("dependencies are linked only when the lockfiles agree", () => {
   const f = fixture(), one = f.stage("aaaaaa");
   fs.writeFileSync(path.join(one.cwd, "bun.lock"), "lock two\n");

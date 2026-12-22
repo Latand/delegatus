@@ -266,6 +266,9 @@ to install can explicitly select a cache under TMPDIR.
 Never copy the repository into scratch. `bun scripts/stage-checkout.ts <commit>`
 prints a clean checkout shared by every stage on the machine, for reading and
 running only; `--edit <commit>` prints a private one, removed when the stage ends.
+Start a dg-run job with `bun scripts/stage-checkout.ts --job [<commit>] -- dg-run
+[options] -- <command>`: it freezes the working tree (or the commit) as hard links
+to the shared checkout and removes that source when the job ends. No `-C`.
 Reuse one scratch copy of large state across probes, or hardlink files that each
 probe only reads. Delete each probe directory as soon as its run finishes.
 

@@ -580,7 +580,7 @@ repeated for this inventory correction.
 | `scripts/registry-archive-retirement.test.ts` | 30 | owned |
 | `scripts/role-selection-eval.test.ts` | 94 | owned |
 | `scripts/sqlite-observer.test.ts` | 15 | owned |
-| `scripts/stage-checkout.test.ts` | 18, 96, 114, 137, 187 | owned |
+| `scripts/stage-checkout.test.ts` | 18, 96, 118, 190, 207, 230, 280 | owned |
 | `scripts/test-child-guardian.test.ts` | 31, 79, 109, 113, 128, 148, 163, 166, 183, 208, 210, 223, 229, 250, 261 | owned |
 | `src/app/api/accounts/claude/route.test.ts` | 790 | owned |
 | `src/app/api/artifact/frame/[...rest]/route.test.ts` | 304 | owned |
@@ -1323,7 +1323,7 @@ this disposition does not change their production process contract.
 | `scripts/merge-batch.ts` | Operational merge command; test-invoked tools contained, live forge writes outside fixture cleanup |
 | `scripts/prepack.mjs` | Package builder; its async build handles are operational packaging, excluded from the test/helper census. Package smoke uses npm pack with scripts disabled; an explicit prepack campaign runs under the gate deadline |
 | `scripts/privacy-publication-gate.ts` | Publication scanner; bounded synchronous tools contained by the gate, no long-lived fixture |
-| `scripts/stage-checkout.ts` | Lends repository checkouts to stages; its synchronous Git calls end with the request |
+| `scripts/stage-checkout.ts` | Lends repository checkouts to stages; its synchronous Git calls end with the request, and `--job` waits for its dg-run and forwards a stop to it |
 | `scripts/rollback-runtime-host.ts` | Operator rollback command; contained rehearsal calls, deployment outside fixture cleanup |
 | `scripts/runtime-host-viewer-adapter.ts` | Production deployment adapter; real regression invocation contained by runner, live deployment outside fixture cleanup |
 | `scripts/supply-chain-check.ts` | Publication dependency checks; synchronous bounded audit commands inside gate service |

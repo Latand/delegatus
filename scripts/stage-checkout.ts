@@ -7,6 +7,9 @@
  *   bun scripts/stage-checkout.ts --edit COMMIT   print a private checkout to edit; it is scratch,
  *                                                 so nothing in it outlives the stage
  *   bun scripts/stage-checkout.ts --release [PATH]  give back PATH, or everything this stage holds
+ *   bun scripts/stage-checkout.ts --job [COMMIT] -- dg-run [OPTIONS] -- COMMAND...
+ *                                                 run a dg-run job on a frozen source: the working
+ *                                                 tree as it is now, or COMMIT
  *
  * Run it inside any checkout of the repository. Checkouts are detached, locked
  * worktrees under the repository's Git directory. A SQLite file beside them
@@ -18,36 +21,57 @@
  * controller calls `--release-holder`). A lease also ends when the holder's
  * directory is gone or after a day. A checkout nobody holds is removed by the
  * operation that finds it so.
+ *
+ * dg-run hashes the source before it queues and reads it again when a slot
+ * opens, so the source must not change in between. A job's source holds hard
+ * links to the shared checkout of the branch point and its own copy only of
+ * the files that differ, a few megabytes in all. Jobs on the same content use
+ * one source. It is removed when the last of them ends, whatever the outcome;
+ * after a kill, the next operation removes it. Only dg-run may run in it,
+ * since a write would reach every checkout that shares the file.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { CHECKOUTS_DIRECTORY, HELD_CHECKOUTS_FILE } from "../src/lib/checkouts/stageCheckouts";
+import { cpuOwnerIdentity, cpuOwnerStatus } from "../src/lib/runtime/signalSandboxContext";
 
 export const LEASE_MS = 24 * 60 * 60_000;
 /** A directory without a record is a creation that was killed. Its Git child
  * can outlive it for a moment, so it is left alone for this long. */
 export const UNRECORDED_MS = 10 * 60_000;
 const LOCK_WAIT_MS = 5 * 60_000;
-const NAME = /^(?:shared|edit)-[0-9a-f]{12}-[0-9a-f]{8}$/;
+const NAME = /^(?:shared|edit|job)-[0-9a-f]{12}-[0-9a-f]{8}$/;
 const STAGE_ROOT = /^(.*[\\/]llv-(?:read-only-)?stage-[A-Za-z0-9]{6})(?:[\\/]|$)/;
 const LOCKFILES = ["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"];
 
-type Row = { path: string; oid: string; mode: "shared" | "edit" };
+type Row = { path: string; oid: string; mode: "shared" | "edit" | "job" };
+/** A job's lease names its process instead of a directory. */
+const JOB_HOLDER = "job:";
+/** dg-run's own refusal when a file's ctime moved while it hashed it. Linking
+ * or unlinking a file elsewhere moves it too, with the content unchanged. */
+const SOURCE_TOUCHED = "source changed during snapshot";
+/** Many jobs starting together touch each other's files for about a minute. */
+const SNAPSHOT_RETRY_MS = 5 * 60_000;
 
-function git(cwd: string, ...args: string[]) {
+function run(cwd: string, args: string[], options: { env?: Record<string, string>; input?: string } = {}) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (key.startsWith("GIT_")) delete env[key];
-  const result = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024 });
+  // A new hard link moves a file's ctime, which is no change to its content.
+  const result = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.trustctime=false", "-C", cwd, ...args],
+    { encoding: "utf8", env: { ...env, ...options.env }, input: options.input, maxBuffer: 64 * 1024 * 1024 });
   return { ok: result.status === 0, out: (result.stdout ?? "").trim(), err: (result.stderr ?? "").trim() || result.error?.message || `exit ${result.status ?? result.signal}` };
 }
-function must(cwd: string, ...args: string[]): string {
-  const result = git(cwd, ...args);
+const git = (cwd: string, ...args: string[]) => run(cwd, args);
+function required(cwd: string, args: string[], options?: Parameters<typeof run>[2]): string {
+  const result = run(cwd, args, options);
   if (!result.ok) throw new Error(`git ${args[0]} failed: ${result.err.split("\n").at(-1)}`);
   return result.out;
 }
+const must = (cwd: string, ...args: string[]) => required(cwd, args);
 const commonDirectory = (cwd: string) => fs.realpathSync(must(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"));
 const within = (file: string, directory: string) => file === directory || file.startsWith(directory + path.sep);
 
@@ -86,7 +110,9 @@ class Registry {
 
   private dropEndedLeases(): void {
     for (const lease of this.db.query("SELECT path, holder, takenAt FROM leases").all() as { path: string; holder: string; takenAt: number }[]) {
-      if (this.now - lease.takenAt < LEASE_MS && fs.existsSync(lease.holder)) continue;
+      const held = lease.holder.startsWith(JOB_HOLDER)
+        ? cpuOwnerStatus(JSON.parse(lease.holder.slice(JOB_HOLDER.length))) !== "dead" : fs.existsSync(lease.holder);
+      if (this.now - lease.takenAt < LEASE_MS && held) continue;
       this.db.query("DELETE FROM leases WHERE path=? AND holder=?").run(lease.path, lease.holder);
     }
   }
@@ -138,25 +164,56 @@ class Registry {
       && git(row.path, "clean", "-ffdq", "-e", "/node_modules").ok && this.clean(row);
   }
 
-  private create(oid: string, mode: Row["mode"]): Row {
+  /** Fill a job's source: links to the donor's files, own copies of the rest. */
+  private fill(directory: string, oid: string, donor: Row): void {
+    must(directory, "read-tree", oid);
+    const entries = (commit: string) => new Map(must(this.common, "ls-tree", "-r", "-z", commit).split("\0").filter(Boolean).map(line => {
+      const tab = line.indexOf("\t");
+      return [line.slice(tab + 1), line.slice(0, tab)] as const;
+    }));
+    const shared = entries(donor.oid), own: string[] = [], made = new Set<string>();
+    for (const [file, entry] of entries(oid)) {
+      if (entry.startsWith("160000")) throw new Error(`${file} is a submodule, which a frozen source cannot hold; use --edit and run dg-run there`);
+      if (!entry.startsWith("100") || shared.get(file) !== entry) { own.push(file); continue; }
+      const parent = path.dirname(file);
+      if (!made.has(parent)) { fs.mkdirSync(path.join(directory, parent), { recursive: true }); made.add(parent); }
+      fs.linkSync(path.join(donor.path, file), path.join(directory, file));
+    }
+    if (own.length) required(directory, ["checkout-index", "-q", "-z", "--stdin"], { input: own.map(file => `${file}\0`).join("") });
+    // Reads every file: the source holds exactly the tree it was asked for.
+    git(directory, "update-index", "-q", "--refresh");
+    if (must(directory, "diff-files", "--name-only")) throw new Error("the shared checkout changed while a job's source was made from it; run the command again");
+  }
+
+  private create(oid: string, mode: Row["mode"], donor?: Row): Row {
     const directory = path.join(this.root, `${mode}-${oid.slice(0, 12)}-${randomBytes(4).toString("hex")}`);
     // Locked from its first moment, so no sweep of worktrees can take it.
-    const added = git(this.common, "worktree", "add", "--quiet", "--detach", "--lock", "--reason", "lent by stage-checkout; leases.sqlite names the holders", directory, oid);
-    if (!added.ok) {
+    const added = git(this.common, "worktree", "add", "--quiet", "--detach", "--lock", "--reason", "lent by stage-checkout; leases.sqlite names the holders", ...(donor ? ["--no-checkout"] : []), directory, oid);
+    try {
+      if (!added.ok) throw new Error(`git worktree add failed: ${added.err.split("\n").at(-1)}`);
+      if (donor) this.fill(directory, oid, donor);
+    } catch (error) {
       try { this.remove(directory); } catch { /* the next request removes it */ }
-      throw new Error(`git worktree add failed: ${added.err.split("\n").at(-1)}`);
+      throw error;
     }
     this.db.query("INSERT INTO checkouts (path, oid, mode) VALUES (?, ?, ?)").run(directory, oid, mode);
     return { path: directory, oid, mode };
   }
 
-  acquire(oid: string, mode: Row["mode"], holder: string): string {
+  /** A job's source, and the shared checkout it links to. The stage keeps
+   * the shared one between its jobs, so the next source links again. */
+  acquireJob(oid: string, base: string, job: string, stage: string): string {
+    const donor = this.acquire(base, "shared", stage);
+    return this.acquire(oid, "job", job, { path: donor, oid: base, mode: "shared" });
+  }
+
+  acquire(oid: string, mode: Row["mode"], holder: string, donor?: Row): string {
     this.dropEndedLeases();
     let row: Row | undefined;
-    if (mode === "shared") for (const candidate of this.db.query("SELECT path, oid, mode FROM checkouts WHERE oid=? AND mode='shared' ORDER BY path").all(oid) as Row[]) {
-      if (this.clean(candidate) || !this.heldByOthers(candidate.path, holder) && fs.existsSync(path.join(candidate.path, ".git")) && this.restore(candidate)) { row = candidate; break; }
+    if (mode !== "edit") for (const candidate of this.db.query("SELECT path, oid, mode FROM checkouts WHERE oid=? AND mode=? ORDER BY path").all(oid, mode) as Row[]) {
+      if (this.clean(candidate) || mode === "shared" && !this.heldByOthers(candidate.path, holder) && fs.existsSync(path.join(candidate.path, ".git")) && this.restore(candidate)) { row = candidate; break; }
     }
-    row ??= this.create(oid, mode);
+    row ??= this.create(oid, mode, donor);
     this.db.query("INSERT INTO leases (path, holder, takenAt) VALUES (?, ?, ?) ON CONFLICT (path, holder) DO UPDATE SET takenAt=excluded.takenAt").run(row.path, holder, this.now);
     this.removeUnheld();
     return row.path;
@@ -208,17 +265,101 @@ export function releaseCheckouts(options: { cwd: string; path?: string; env?: No
   Registry.run(common, now, registry => registry.release(holder, options.path && path.join(registry.root, path.basename(options.path))));
 }
 
+/** The content to freeze as a commit nothing refers to. Fixed metadata: the
+ * same content always gives the same commit, and so the same source. */
+function freeze(cwd: string, commit: string | undefined): string {
+  let tree: string;
+  if (commit) tree = must(cwd, "rev-parse", "--verify", "--quiet", "--end-of-options", `${commit}^{tree}`);
+  else {
+    const top = must(cwd, "rev-parse", "--show-toplevel");
+    const directory = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "stage-checkout-index-"));
+    try {
+      const index = path.join(directory, "index"), original = must(cwd, "rev-parse", "--path-format=absolute", "--git-path", "index");
+      if (fs.existsSync(original)) {
+        fs.copyFileSync(original, index);
+        // Git rechecks a file no older than its index, so a copy must not look newer.
+        const written = Math.floor(fs.statSync(original).mtimeMs / 1000) - 1;
+        fs.utimesSync(index, written, written);
+      }
+      const env = { GIT_INDEX_FILE: index };
+      required(top, ["add", "--all"], { env });
+      tree = required(top, ["write-tree"], { env });
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  }
+  const who = { NAME: "stage-checkout", EMAIL: "noreply@delegatus.invalid", DATE: "2000-01-01T00:00:00Z" };
+  return required(cwd, ["commit-tree", tree, "-m", "Frozen source of a dg-run job"],
+    { env: Object.fromEntries(["AUTHOR", "COMMITTER"].flatMap(role => Object.entries(who).map(([key, value]) => [`GIT_${role}_${key}`, value]))) });
+}
+
+/** The branch point, so that stages on different branches link to one checkout. */
+function branchPoint(cwd: string): string {
+  for (const upstream of ["origin/HEAD", "origin/main", "origin/master"]) {
+    const base = git(cwd, "merge-base", "HEAD", upstream);
+    if (base.ok && base.out) return base.out;
+  }
+  return must(cwd, "rev-parse", "HEAD");
+}
+
+export function acquireJobSource(options: { cwd: string; commit?: string; env?: NodeJS.ProcessEnv; now?: number }): { path: string; release: () => void } {
+  const { cwd, commit, env = process.env, now = Date.now() } = options;
+  const common = commonDirectory(cwd), holder = holderOf(cwd, env), prefix = must(cwd, "rev-parse", "--show-prefix");
+  // One lease per call, also for two jobs of one process.
+  const job = JOB_HOLDER + JSON.stringify({ ...cpuOwnerIdentity(process.pid), token: randomBytes(4).toString("hex") });
+  const oid = freeze(cwd, commit), base = branchPoint(cwd);
+  if (holder.stage) fs.appendFileSync(path.join(holder.id, HELD_CHECKOUTS_FILE), `${common}\n`, { mode: 0o600 });
+  const source = Registry.run(common, now, registry => registry.acquireJob(oid, base, job, holder.stage ? holder.id : job));
+  return { path: path.join(source, prefix), release: () => Registry.run(common, Date.now(), registry => registry.release(job)) };
+}
+
+/** Run dg-run in a frozen source and give the source back when it ends. */
+export async function runJob(command: readonly string[], options: { cwd: string; commit?: string; env?: NodeJS.ProcessEnv; pauseMs?: number }): Promise<number> {
+  const separator = command.indexOf("--"), flags = separator < 0 ? command : command.slice(0, separator);
+  if (path.basename(command[0] ?? "") !== "dg-run") throw new Error("--job runs only dg-run, which never writes into its source; for anything else use COMMIT or --edit COMMIT");
+  if (flags.some(flag => /^(?:-C|--dir(?:=|$))/.test(flag))) throw new Error("--job names the source itself; leave out -C");
+  let child: ChildProcess | undefined, stopped = false;
+  const signals = ["SIGINT", "SIGTERM"] as const;
+  // SIGINT is the signal on which dg-run cancels its remote job.
+  const stop = () => { stopped = true; child?.kill("SIGINT"); };
+  for (const signal of signals) process.on(signal, stop);
+  let source: ReturnType<typeof acquireJobSource> | undefined;
+  try {
+    source = acquireJobSource(options);
+    for (const deadline = Date.now() + SNAPSHOT_RETRY_MS; ;) {
+      if (stopped) return 130;
+      let tail = "";
+      const code = await new Promise<number>((resolve, reject) => {
+        child = spawn(command[0]!, command.slice(1), { cwd: source!.path, env: options.env ?? process.env, stdio: ["inherit", "inherit", "pipe"] });
+        child.stderr!.on("data", (chunk: Buffer) => { tail = (tail + chunk.toString("utf8")).slice(-4096); process.stderr.write(chunk); });
+        child.once("error", reject);
+        child.once("close", (status, signal) => resolve(status ?? (signal ? 128 + os.constants.signals[signal] : 1)));
+      });
+      // Refused before anything was sent, so nothing ran twice.
+      if (code !== 125 || !tail.includes(SOURCE_TOUCHED) || Date.now() >= deadline || stopped) return code;
+      console.error("stage-checkout: another job linked a file while dg-run was reading it; starting dg-run again");
+      await Bun.sleep((options.pauseMs ?? 500) * (1 + Math.random()));
+    }
+  } finally {
+    source?.release();
+    for (const signal of signals) process.removeListener(signal, stop);
+  }
+}
+
 /** The controller's release: the stage's scratch root and the Git directories
  * its marker named. */
 export function releaseHolder(holder: string, repositories: readonly string[], now = Date.now()): void {
   for (const common of repositories) if (fs.existsSync(path.join(common, CHECKOUTS_DIRECTORY))) Registry.run(common, now, registry => registry.release(holder));
 }
 
-const USAGE = "usage: stage-checkout.ts COMMIT | --edit COMMIT | --release [PATH]";
+const USAGE = "usage: stage-checkout.ts COMMIT | --edit COMMIT | --release [PATH] | --job [COMMIT] -- dg-run [OPTIONS] -- COMMAND...";
 if (import.meta.main) {
   const [first, ...rest] = process.argv.slice(2);
   try {
     if (first === "--release-holder" && rest.length) releaseHolder(rest[0]!, rest.slice(1));
+    else if (first === "--job") {
+      const at = rest.indexOf("--"), commit = at === 1 ? rest[0] : undefined;
+      if (at < 0 || at > 1 || commit?.startsWith("-") || rest.length === at + 1) throw new Error(USAGE);
+      process.exitCode = await runJob(rest.slice(at + 1), { cwd: process.cwd(), commit });
+    }
     else if (first === "--release" && rest.length <= 1) releaseCheckouts({ cwd: process.cwd(), path: rest[0] });
     else {
       const edit = first === "--edit", commit = edit ? rest[0] : first;
