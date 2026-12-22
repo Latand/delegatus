@@ -28,6 +28,7 @@ import { AttemptTrashRecovery } from "./attemptTrashRecovery";
 import { attemptMutationCurrent, attemptPathWatches } from "./attemptMutationFence";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { attemptTempConfigParent, sameAttemptInode } from "./attemptTempPaths";
+import { diskWarningBytes } from "@/lib/state/diskPressure";
 import { pipelineRecordReader } from "@/lib/pipelines/store";
 import { stateDatabaseBusy } from "@/lib/state/lockWait";
 import { AttemptProtectionInventory, forgetAttemptProtection } from "./attemptProtectionInventory";
@@ -35,7 +36,7 @@ import { ATTEMPT_SCRATCH_AUDIT_INTERVAL_MS, ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS, at
 import type { Pipeline } from "@/lib/pipelines/types";
 
 export type AttemptTempState = "live" | "settled" | "closed" | "expired" | "orphan" | "unknown";
-export type AttemptTempAuthority = { state: AttemptTempState; expiresAt?: number | null; checkout?: string | null; checkouts?: readonly string[]; revision: string; isCurrent: () => boolean };
+export type AttemptTempAuthority = { state: AttemptTempState; expiresAt?: number | null; checkout?: string | null; checkouts?: readonly string[]; missingCheckouts?: readonly string[]; revision: string; isCurrent: () => boolean };
 const authorityDisposition = (state: AttemptTempState): "live" | "held" => state === "live" ? "live" : "held";
 /** Registration and adoption write the marker right after the directory
  * exists, so a root's birth is never later than its ledger row. */
@@ -63,9 +64,27 @@ export type EvidenceCopy = { destination: string; pipelineId: string | null; lau
   createdAt: number; expiresAt: number | null; checkedAt: number; bytes: number };
 export const DEFAULT_ATTEMPT_TEMP_CAP_BYTES = 100 * 1024 ** 3;
 export const ATTEMPT_TEMP_LOW_SPACE_BYTES = 20 * 1024 ** 3;
-export function attemptTempEffectiveCapBytes(configuredCapBytes: number, allocatedBytes: number, freeBytes: number | null): number {
-  return freeBytes === null ? configuredCapBytes : Math.min(configuredCapBytes,
-    Math.max(0, Math.floor(Math.min((allocatedBytes + freeBytes) / 2, allocatedBytes + freeBytes - ATTEMPT_TEMP_LOW_SPACE_BYTES))));
+/** A disk-pressure episode ends this far above its warning line. */
+const DISK_RECOVERY_MARGIN = 1.2;
+/** The cap this ledger is held to now. It keeps at least as much free space as
+ * the scratch occupies, the working reserve, and, on a volume whose size is
+ * known, the space at which a disk-pressure episode ends. That last bound
+ * looks at the disk and never at the ledger: on 2026-12-22 a ledger 7 GB under
+ * its cap started no reclaim while the free space fell from 105 to 68 GB. */
+export function attemptTempEffectiveCapBytes(configuredCapBytes: number, allocatedBytes: number, freeBytes: number | null, totalBytes?: number): number {
+  if (freeBytes === null) return configuredCapBytes;
+  const available = allocatedBytes + freeBytes;
+  const recovered = totalBytes === undefined ? 0 : diskWarningBytes(totalBytes) * DISK_RECOVERY_MARGIN;
+  return Math.min(configuredCapBytes, Math.max(0, Math.floor(Math.min(available / 2, available - ATTEMPT_TEMP_LOW_SPACE_BYTES, available - recovered))));
+}
+/** Free space and size of the volume that holds the scratch. */
+export function attemptScratchSpace(store: Pick<AttemptTempStore, "filename">, available?: (scratch: string) => number, total?: (scratch: string) => number): { freeBytes: number; totalBytes?: number } {
+  const state = path.dirname(store.filename), scratch = path.join(state, "scratch");
+  const stat = available ? null : fs.statfsSync(fs.existsSync(scratch) ? scratch : state);
+  const freeBytes = stat ? stat.bavail * stat.bsize : available!(scratch);
+  if (!Number.isFinite(freeBytes) || freeBytes < 0) throw new Error("invalid scratch free-space observation");
+  const totalBytes = stat ? stat.blocks * stat.bsize : total?.(scratch);
+  return { freeBytes, ...(Number.isFinite(totalBytes) && totalBytes! > 0 ? { totalBytes } : {}) };
 }
 export const ATTEMPT_TEMP_ROOT_BUDGET_MS = 5_000;
 /** Large roots of repository copies can need longer to prove and remove.
@@ -96,7 +115,8 @@ const REPEAT_RETENTION_AUDIT = -1;
 /** Retry an unsuccessful full proof less often than a resumable inventory. */
 const EXPIRED_PROOF_RETRY_MS = 15 * 60_000;
 // The cost of checking consumer checkouts is independent of the root's size.
-const extendedWindowReasons = new Set(["checkout_budget", "root_budget", "permission_budget", "mutation_fence_budget", "namespace_budget"]);
+const extendedWindowReasons = new Set(["checkout_budget", "root_budget", "permission_budget", "mutation_fence_budget", "namespace_budget",
+  "allocation_budget", "allocation_incomplete"]);
 const CHECKOUT_PROGRESS_MAX_AGE_MS = 60 * 60_000;
 const CHECKOUT_PROGRESS_BYTES = 32 * 1024 ** 2;
 export function scheduledRootWindow(owner: { directory: string; bytes: number; failure?: string | null }) {
@@ -184,6 +204,10 @@ export class AttemptTempStore implements CheckoutLinkProgress {
         id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, rowKey TEXT NOT NULL,
         auditAfter REAL NOT NULL, discoveryAfter REAL NOT NULL)`);
       this.db.exec("INSERT OR IGNORE INTO attempt_schedule VALUES(1,-1,'',0,0)");
+      if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name='attempt_round' AND type='table'").get()) {
+        assertStateStartupMutation(path.dirname(filename), "attempt temp scheduling rounds");
+        this.db.exec("CREATE TABLE IF NOT EXISTS attempt_round(kind TEXT PRIMARY KEY, throughRow INTEGER NOT NULL, startedAt REAL NOT NULL)");
+      }
       if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name='routine_sweep_cursor' AND type='table'").get()) {
         assertStateStartupMutation(path.dirname(filename), "attempt temp routine sweep cursor");
         this.db.exec("CREATE TABLE IF NOT EXISTS routine_sweep_cursor(id INTEGER PRIMARY KEY CHECK(id=1), expiresAt REAL NOT NULL, directory TEXT NOT NULL)");
@@ -627,20 +651,30 @@ export class AttemptTempStore implements CheckoutLinkProgress {
     const row = this.db.query<Omit<CompletedPressurePass, "durationMs">, []>("SELECT startedAt,endedAt,ended,total,ticks,visited,removed,removedBytes FROM pressure_pass_complete WHERE id=1").get();
     return row ? { ...row, durationMs: Math.max(0, row.endedAt - row.startedAt) } : null;
   }
-  private scheduledDue(now: number, limit: number, after?: Pick<ScheduledRoot, "expiresAt" | "directory">) {
-    return this.db.query<ScheduledRoot, [number, number, string, number, number]>(`SELECT r.*,t.expiresAt,t.failure FROM root_retention t
-      JOIN roots r ON r.directory=t.directory WHERE t.expiresAt<=? AND (t.expiresAt,t.directory)>(?,?) AND r.checkedAt<=?
-      ORDER BY t.expiresAt,t.directory LIMIT ?`).all(now, after?.expiresAt ?? -Number.MAX_VALUE, after?.directory ?? "", now, limit);
+  // Bound a round to existing registrations. Otherwise a steady stream of
+  // newly finished roots can keep retries behind the cursor forever. Rowid
+  // only orders work. Every selected binding still needs fresh authority.
+  private round(kind: "expiry" | "cap" | "allocation", now: number) {
+    this.db.query("INSERT OR IGNORE INTO attempt_round SELECT ?,COALESCE(MAX(rowid),0),? FROM roots").run(kind, now);
+    return this.db.query<{ throughRow: number; startedAt: number }, [string]>(
+      "SELECT throughRow,startedAt FROM attempt_round WHERE kind=?").get(kind)!;
+  }
+  private scheduledDue(now: number, limit: number, after?: Pick<ScheduledRoot, "expiresAt" | "directory">, through = Number.MAX_SAFE_INTEGER) {
+    return this.db.query<ScheduledRoot, [number, number, string, number, number, number]>(`SELECT r.*,t.expiresAt,t.failure FROM root_retention t
+      JOIN roots r ON r.directory=t.directory WHERE t.expiresAt<=? AND (t.expiresAt,t.directory)>(?,?) AND r.checkedAt<=? AND r.rowid<=?
+      ORDER BY t.expiresAt,t.directory LIMIT ?`).all(now, after?.expiresAt ?? -Number.MAX_VALUE, after?.directory ?? "", now, through, limit);
   }
   routineDue(now: number, limit: number) {
     const cursor = this.db.query<Pick<ScheduledRoot, "expiresAt" | "directory">, []>(
       "SELECT expiresAt,directory FROM routine_sweep_cursor WHERE id=1").get();
-    const page = this.scheduledDue(now, limit, cursor ?? undefined);
-    if (page.length || !cursor) return page;
+    const page = this.scheduledDue(now, limit, cursor ?? undefined, this.round("expiry", now).throughRow);
+    if (page.length) return page;
     // Wrap once at a tick boundary. Expiry changes and retries behind the
     // cursor are eligible again on the next pass through the due ledger.
-    this.db.query("DELETE FROM routine_sweep_cursor WHERE id=1").run();
-    return this.scheduledDue(now, limit);
+    this.db.transaction(() => {
+      this.db.exec("DELETE FROM routine_sweep_cursor; DELETE FROM attempt_round WHERE kind='expiry'");
+    })();
+    return this.scheduledDue(now, limit, undefined, this.round("expiry", now).throughRow);
   }
   /** Finished lane roots in the order their attempts ended, after the durable
    * over-cap position, leaving out those the ledger is waiting to retry. The
@@ -649,10 +683,10 @@ export class AttemptTempStore implements CheckoutLinkProgress {
   overCapPage(now: number, limit = 32): ScheduledRoot[] {
     const cursor = this.db.query<Pick<ScheduledRoot, "expiresAt" | "directory">, []>(
       "SELECT expiresAt,directory FROM over_cap_cursor WHERE id=1").get();
-    return this.db.query<ScheduledRoot, [number, string, number, number]>(`SELECT r.*,t.expiresAt,t.failure FROM root_retention t
+    return this.db.query<ScheduledRoot, [number, string, number, number, number]>(`SELECT r.*,t.expiresAt,t.failure FROM root_retention t
       JOIN roots r ON r.directory=t.directory WHERE t.expiresAt IS NOT NULL AND r.pipelineId IS NOT NULL
-      AND (t.expiresAt,t.directory)>(?,?) AND r.checkedAt<=? ORDER BY t.expiresAt,t.directory LIMIT ?`)
-      .all(cursor?.expiresAt ?? -Number.MAX_VALUE, cursor?.directory ?? "", now, limit);
+      AND (t.expiresAt,t.directory)>(?,?) AND r.checkedAt<=? AND r.rowid<=? ORDER BY t.expiresAt,t.directory LIMIT ?`)
+      .all(cursor?.expiresAt ?? -Number.MAX_VALUE, cursor?.directory ?? "", now, this.round("cap", now).throughRow, limit);
   }
   checkpointOverCap(owner: Pick<ScheduledRoot, "expiresAt" | "directory">) {
     this.db.query("INSERT OR REPLACE INTO over_cap_cursor VALUES(1,?,?)").run(owner.expiresAt, owner.directory);
@@ -660,7 +694,10 @@ export class AttemptTempStore implements CheckoutLinkProgress {
   /** The next over-cap visit starts at the oldest finish again. Returns whether
    * a position had been recorded. */
   resetOverCap(): boolean {
-    return this.db.query("DELETE FROM over_cap_cursor WHERE id=1").run().changes > 0;
+    return this.db.transaction(() => {
+      this.db.exec("DELETE FROM attempt_round WHERE kind='cap'");
+      return this.db.query("DELETE FROM over_cap_cursor WHERE id=1").run().changes > 0;
+    })();
   }
   checkpointRoutine(owner: ScheduledRoot) {
     this.db.query("INSERT OR REPLACE INTO routine_sweep_cursor VALUES(1,?,?)").run(owner.expiresAt, owner.directory);
@@ -682,13 +719,20 @@ export class AttemptTempStore implements CheckoutLinkProgress {
     return [...expired, ...rest("SELECT * FROM roots WHERE checkedAt<=? ORDER BY bytes DESC,checkedAt,createdAt,directory LIMIT ?", limit - expired.length)]
       .sort((a, b) => b.bytes - a.bytes);
   }
-  allocationDue(now: number, limit = 4): AllocationRoot[] {
+  allocationPage(now: number, limit: number): AllocationRoot[] {
+    const round = this.round("allocation", now);
+    const page = this.allocationDue(Math.min(now, round.startedAt), limit, round.throughRow);
+    if (page.length) return page;
+    this.db.exec("DELETE FROM attempt_round WHERE kind='allocation'");
+    return this.allocationDue(now, limit, this.round("allocation", now).throughRow);
+  }
+  allocationDue(now: number, limit = 4, through = Number.MAX_SAFE_INTEGER): AllocationRoot[] {
     // A proof retry can be hours or days away. Let its zero or stale
     // allocation through without repeating the retirement proof.
-    return this.db.query<AllocationRoot, [number, number, number, number, number]>(`SELECT r.* FROM roots r WHERE allocationAttemptAt<=?
+    return this.db.query<AllocationRoot, [number, number, number, number, number, number]>(`SELECT r.* FROM roots r WHERE allocationAttemptAt<=? AND r.rowid<=?
       AND (r.bytes=0 OR r.measuredAt<=? OR r.checkedAt<=? OR NOT EXISTS (
         SELECT 1 FROM root_retention t WHERE t.directory=r.directory AND t.expiresAt<=?))
-      ORDER BY allocationAttemptAt,createdAt,directory LIMIT ?`).all(now - 60_000, now - 60 * 60_000, now, now, limit);
+      ORDER BY allocationAttemptAt,createdAt,directory LIMIT ?`).all(now - 60_000, through, now - 60 * 60_000, now, now, limit);
   }
   allocationObservationRoots(): AllocationRoot[] {
     return this.db.query<AllocationRoot, []>("SELECT * FROM roots ORDER BY directory").all();
@@ -733,9 +777,8 @@ export class AttemptTempStore implements CheckoutLinkProgress {
   forget(directory: string) {
     forgetAttemptProtection(directory);
     this.db.transaction(() => {
-      // Older samples may have carried a shared-inode charge without a link
-      // inventory. Refresh the surviving names after unlink.
-      this.db.query("UPDATE roots SET allocationAttemptAt=0 WHERE directory<>? AND allocationAttemptAt<>0").run(directory);
+      // Reassign known links below. Legacy samples refresh in their own
+      // rotation. Resetting every attempt here restarts the same prefix.
       this.db.query("DELETE FROM root_retention WHERE directory=?").run(directory);
       this.db.query("DELETE FROM root_expiry_admission WHERE directory=?").run(directory);
       this.db.query("DELETE FROM root_blocked WHERE directory=?").run(directory);
@@ -975,6 +1018,8 @@ export type AttemptTempSweepOptions = {
   checkoutProgress?: CheckoutLinkProgress;
   rootInUse?: (directory: string) => boolean;
   availableBytes?: (scratch: string) => number;
+  /** The size of that volume; without it only the working reserve bounds the cap. */
+  totalBytes?: (scratch: string) => number;
   cleaner?: { idleMs: number; allowed: () => boolean; journal: CleanerJournal;
     onError?: (directory: string, reason: string) => void;
     /** The minute worker's over-cap reclaim. It finishes a removal it finds
@@ -1003,37 +1048,17 @@ export async function sweepAttemptTemps(store: AttemptTempStore, options: Attemp
     if (remaining() > 0) await options.prepare?.(remaining);
     return sweepOwnedAttemptTemps(store, options, budgetNow, deadline, remaining);
   },
-    { waitMs: remaining() });
+    { sweep: true, waitMs: remaining() });
 }
 
-async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptTempSweepOptions,
-  budgetNow: () => number, deadline: number, remaining: () => number) {
-  if (options.requireExpired) {
-    if (options.selection && store.scratchRetentionVersion() !== 1) throw new Error("ordinary attempt-temp owner must upgrade scratch retention before exact-list execution");
-    if (!options.selection) store.upgradeScratchRetention();
-  }
-  const now = options.now ?? Date.now;
-  const retentionMs = options.retentionMs ?? FINISHED_LANE_RETENTION_MS;
-  const observeOwner = async (owner: AttemptTempOwner): Promise<AttemptTempAuthority> => options.authority
-    ? options.authority(owner, inventory) : { state: await options.state(owner, inventory), revision: "", isCurrent: () => true };
-  const checkBudget = () => { checkAttemptTempDeadline(); if (remaining() <= 0) throw new AttemptTempBudgetDeferred("run budget exhausted"); };
-  // A continuation already owns its fixed inventory. Discover legacy roots
-  // once at the next pass boundary, rather than sorting scratch every tick.
-  const adoption = options.selection || options.scheduledOnly || store.activePressurePass() || store.pressureInventoryBuilding() ? { adopted: 0, errors: 0 } : store.adopt(now());
+function initialRootReport(store: AttemptTempStore, options: AttemptTempSweepOptions, adoption = { adopted: 0, errors: 0 }) {
   const configuredCapBytes = options.capBytes ?? DEFAULT_ATTEMPT_TEMP_CAP_BYTES;
-  const scratch = path.join(path.dirname(store.filename), "scratch");
-  let freeBytes: number | null = null, spaceError: string | null = null;
-  try {
-    freeBytes = options.availableBytes ? options.availableBytes(scratch) : (() => {
-      const stat = fs.statfsSync(fs.existsSync(scratch) ? scratch : path.dirname(store.filename));
-      return stat.bavail * stat.bsize;
-    })();
-    if (!Number.isFinite(freeBytes) || freeBytes < 0) throw new Error("invalid scratch free-space observation");
-  } catch (error) { freeBytes = null; spaceError = attemptTempFailureDetail(error); }
+  let freeBytes: number | null = null, totalBytes: number | undefined, spaceError: string | null = null;
+  try { ({ freeBytes, totalBytes } = attemptScratchSpace(store, options.availableBytes, options.totalBytes)); }
+  catch (error) { spaceError = attemptTempFailureDetail(error); }
   const lowSpace = freeBytes !== null && freeBytes < ATTEMPT_TEMP_LOW_SPACE_BYTES;
-  // Keep at least as much free space as scratch occupies, plus the absolute
-  // working reserve on small filesystems. A fixed cap alone reacts too late.
-  const capBytes = attemptTempEffectiveCapBytes(configuredCapBytes, store.bytes(), freeBytes);
+  // A fixed cap alone reacts too late.
+  const capBytes = attemptTempEffectiveCapBytes(configuredCapBytes, store.bytes(), freeBytes, totalBytes);
   // An ordinary scheduled call retires only the expiry page. The minute worker
   // reclaims a ledger over its cap through a bounded selection of its own
   // (`attemptTempOverCap.ts`); low free space also starts the Cleaner lease.
@@ -1059,6 +1084,35 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
     blocked: { roots: 0, bytes: 0, listed: [] as BlockedRoot[] },
     /** The deletion plan recorded before this call deleted anything. */
     plan: { pass: "attempt-temp", run: "" } };
+  return { report, budget };
+}
+
+/** A preceding phase used the remaining admission window. No selection,
+ * cursor changes or journal recovery are permitted outside admission. */
+export function skippedExpiryPage(store: AttemptTempStore, options: AttemptTempSweepOptions) {
+  const { report } = initialRootReport(store, options);
+  return { ...report, unexaminedBytes: report.bytes, overCapBytes: Math.max(0, report.bytes - report.capBytes),
+    pass: null, lastPass: store.lastPressurePass(), lastFullPass: store.lastFullPressurePass(),
+    recovery: { entries: 0, manifestEntries: 0, checks: 0, restored: 0 } };
+}
+
+async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptTempSweepOptions,
+  budgetNow: () => number, deadline: number, remaining: () => number) {
+  if (options.requireExpired) {
+    if (options.selection && store.scratchRetentionVersion() !== 1) throw new Error("ordinary attempt-temp owner must upgrade scratch retention before exact-list execution");
+    if (!options.selection) store.upgradeScratchRetention();
+  }
+  const now = options.now ?? Date.now;
+  const retentionMs = options.retentionMs ?? FINISHED_LANE_RETENTION_MS;
+  const observeOwner = async (owner: AttemptTempOwner): Promise<AttemptTempAuthority> => options.authority
+    ? options.authority(owner, inventory) : { state: await options.state(owner, inventory), revision: "", isCurrent: () => true };
+  const checkBudget = () => { checkAttemptTempDeadline(); if (remaining() <= 0) throw new AttemptTempBudgetDeferred("run budget exhausted"); };
+  // A continuation already owns its fixed inventory. Discover legacy roots
+  // once at the next pass boundary, rather than sorting scratch every tick.
+  const adoption = options.selection || options.scheduledOnly || store.activePressurePass() || store.pressureInventoryBuilding() ? { adopted: 0, errors: 0 } : store.adopt(now());
+  const { report, budget } = initialRootReport(store, options, adoption);
+  const { pressure, lowSpace, capBytes } = report;
+  type Outcome = typeof report.outcomes[number];
   const plan = new DeletionPlan("attempt-temp", { mode: options.mode ?? "on", now, ...(options.cleaner ? { via: "disk-cleaner" } : {}) });
   report.plan.run = plan.run;
   const partiallyRead = new Set<string>();
@@ -1085,9 +1139,10 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
   const inventory = new RepositoryLinkInventory({ now, budgetMs: routinePage ? remaining() : Math.min(30_000, remaining()),
     walkMs: routinePage || options.cleaner?.overCap ? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS : undefined,
     retained: options.checkoutReads, progress: options.checkoutProgress, validationReuseMs: options.checkoutReads ? 5_000 : 0 });
-  const recovery = options.selection
+  const recovery = options.selection || remaining() <= 0
     ? { entries: 0, manifestEntries: 0, checks: 0, restored: 0, adopted: 0, recoveredDirectory: null, ledgerOwned: null, outcomes: [] }
-    : store.recoverTrash(now, deadline, budgetNow, options.scheduledOnly, options.mode === "dry-run");
+    : store.recoverTrash(now, routinePage ? Math.min(deadline, budgetNow() + remaining() / 4) : deadline,
+      budgetNow, options.scheduledOnly, options.mode === "dry-run");
   let recoveredIntent: Row | null = null;
   report.adopted += recovery.adopted;
   // A claimed tree that only its ledger row names goes back to the ordinary
@@ -1290,6 +1345,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         const recordedOnly = owner.bytes > 0 && !needsFinalMeasurement && initialState !== null && finished(initialState)
           && !fs.existsSync(path.join(owner.directory, ".delegatus-keep")) && !recordedRootHeld(owner.directory)
           && ledgerLinkedEvidence(owner.directory).length === 0;
+        checkBudget();
         const measured = await attemptTempFilesystem.measureAttemptAllocation(owner.directory, { budgetMs: remaining(), bytes: owner.bytes, recordedOnly });
         if (recordedOnly) recordedAllocation.add(owner.directory);
         // An unreadable walk reports only a lower bound. Losing visibility
@@ -1298,6 +1354,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         if (measured.unreadable) {
           partiallyRead.add(owner.directory);
           store.recordAllocation(owner, null, Date.now(), false);
+          if (attemptTempRemaining() <= 0 || remaining() <= 0) throw new AttemptTempBudgetDeferred("attempt measurement time budget exhausted");
           const blocked = await blockedSubtrees(owner.directory).catch(() => ({ count: 0, entries: [] }));
           if (blocked.count > 0) {
             await holdForOperator(bytes, measured.reason ?? "cleanup namespace could not complete an allocation sample");
@@ -1368,14 +1425,16 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       let dispatchAuthority: AttemptTempAuthority | undefined;
       let dispatchState: AttemptTempState | undefined;
       let dispatchEvidence: AttemptProtection | undefined;
+      const sameOwner = (binding: Row | null | undefined): binding is Row =>
+        binding?.identity === owner.identity && binding.pipelineId === owner.pipelineId && binding.launchId === owner.launchId
+        && binding.released === owner.released && binding.createdAt === owner.createdAt && binding.retainUntilClose === owner.retainUntilClose;
       const ownerAuthorityCurrent = () => {
         const binding = store.owner(owner.directory);
         requiredExpiry = store.requiredRootExpiry(owner.directory);
         return (!cleaner || cleaner.allowed())
-          && binding?.identity === owner.identity && binding.pipelineId === owner.pipelineId && binding.launchId === owner.launchId
+          && sameOwner(binding)
           && (!options.selection || options.selection.current(binding))
           && !options.rootInUse?.(owner.directory)
-          && binding.createdAt === owner.createdAt && binding.retainUntilClose === owner.retainUntilClose
           && !recordedRootHeld(owner.directory)
           && (!(pressure || options.requireExpired) || ledgerLinkedEvidence(owner.directory).length === 0)
           && (!recoveredTrash || store.recoveredTrashCurrent(owner.directory))
@@ -1393,7 +1452,8 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       // The evidence snapshot must match until content deletion dispatches.
       // Its directory metadata and entries change during our own cleanup;
       // the final empty-root fence retains the independent authority checks.
-      const authorityWatches = () => [...attemptPathWatches(options.selection?.watches ?? [], "authority"), ...attemptPathWatches([store.filename, store.filename + "-wal", statePath("state.sqlite"),
+      const authorityWatches = () => [...attemptPathWatches(dispatchAuthority?.missingCheckouts ?? []),
+        ...attemptPathWatches(options.selection?.watches ?? [], "authority"), ...attemptPathWatches([store.filename, store.filename + "-wal", statePath("state.sqlite"),
         statePath("state.sqlite-wal")], "authority"), ...attemptPathWatches([statePath("project-aliases.json")]),
         ...(!owner.pipelineId || options.rootInUse ? attemptPathWatches([statePath("agent-registry.json"), statePath("agent-registry.sqlite"),
           statePath("agent-registry.sqlite-wal")], "authority") : []),
@@ -1636,6 +1696,11 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         // Decide from their synchronous snapshots so nothing can yield between
         // the final consumer-reference validation and dispatch.
         const dispatchRoot = fs.lstatSync(directory, { throwIfNoEntry: false });
+        if (!sameOwner(store.owner(owner.directory))) {
+          reason = "registration changed before dispatch";
+          reasonCode = "authority_changed";
+          return false;
+        }
         if (recordedRootHeld(owner.directory) && !(options.mode === "dry-run" && state === "expired")) { disposition = "evidence"; reason = "recorded check evidence hold"; reasonCode = "recorded_evidence_hold"; return false; }
         if (authority !== state) { disposition = authorityDisposition(authority); reason = `authority changed from ${state} to ${authority} before dispatch`; reasonCode = "authority_changed"; return false; }
         if (!expiryCurrent(authority)) { disposition = "evidence"; reason = "lane expiry revoked before dispatch"; reasonCode = "expiry_revoked"; return false; }
@@ -1872,7 +1937,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
   if (recoveredIntent && remaining() > 0) {
     const owner = recoveredIntent;
     plan.admit([owner.directory]);
-    const window = Math.min(remaining(), ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS);
+    const window = Math.min(remaining() * (options.scheduledOnly ? 0.5 : 1), ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS);
     await withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS, () => visit(owner, "root_budget"));
   }
   let pass: PressurePass | null = null, passEnded: CompletedPressurePass["ended"] | null = null;
@@ -1891,18 +1956,20 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         () => visit(owner, window < rootWindow ? "tick_budget" : "root_budget"));
     }
   } else if (!pressure && options.scheduledOnly) {
-    const page = store.routineDue(now(), budget);
+    let started = false;
+    const page = remaining() > 0 ? store.routineDue(now(), budget) : [];
     plan.admit(page.map(owner => owner.directory));
     for (const owner of page) {
       const rootWindow = scheduledRootWindow(owner);
       const window = Math.min(rootWindow, remaining());
       // Keep a root at the head of the continuation when the preceding work
       // leaves it a partial window. It can start with a full tick next time.
-      if (window <= 0 || report.checked > 0 && window < rootWindow) {
+      if (window <= 0 || started && window < rootWindow) {
         outcome(owner.directory, "deferred", owner.bytes, "expiry page budget spent; the next tick starts here", "tick_budget");
         break;
       }
       store.checkpointRoutine(owner);
+      started = true;
       await withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS,
         () => visit(owner, window < rootWindow ? "tick_budget" : "root_budget"));
     }
