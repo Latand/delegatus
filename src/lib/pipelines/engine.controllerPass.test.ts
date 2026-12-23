@@ -1338,6 +1338,15 @@ test("a peer-held SQLite writer yields while a schedule acknowledgment waits", a
 });
 
 test("a bounded reconciliation preserves another lane's CPU ticket and FIFO age", async () => {
+  // The gate gives each test file an explicit lock directory. This test is
+  // about the queue an isolated instance keeps in its own state directory.
+  const lockDirectory = process.env.LLV_GATE_LOCK_DIR;
+  delete process.env.LLV_GATE_LOCK_DIR;
+  try { await peerTicketSurvivesBoundedReconcile(); }
+  finally { if (lockDirectory !== undefined) process.env.LLV_GATE_LOCK_DIR = lockDirectory; }
+});
+
+async function peerTicketSurvivesBoundedReconcile() {
   const { lane } = await committing();
   const file = instanceCpuAdmissionFile();
   expect(file.startsWith(`${path.dirname(process.env.XDG_CONFIG_HOME!)}${path.sep}`)).toBe(true);
@@ -1353,7 +1362,7 @@ test("a bounded reconciliation preserves another lane's CPU ticket and FIFO age"
     expect(db.query("SELECT seq,since FROM tickets WHERE key=?").get(peer)).toEqual(before);
     expect(before).not.toBeNull();
   } finally { db.close(); queue.cancel(peer); }
-});
+}
 
 test("a Viewer restart during a real push retains child custody and reconciles its outcome without another push",
   () => auditPushRestart(false), 50_000);
