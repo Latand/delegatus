@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { startTestRelay } from "./testRelay";
-import { directoryCursorAfter, ownerChatDouble, scopedHistoryCursor, syntheticBusinessChats, syntheticPrivateChats, validateWire } from "./ownerChats.fixture";
+import { directoryCursorAfter, ownerChatDouble, scopedHistoryCursor, syntheticBusinessChats, syntheticPrivateChats, validateWire, type WireAnswer } from "./ownerChats.fixture";
 import { BUSINESS_REPLY_FILE_MAX_BYTES, liveDescriptorFeatures, OWNER_CHAT_ACTIONS, OWNER_RELAY_FENCES, ownerChatKey, ownerChatRequest, runOwnerChatAction,
   type OwnerChatAction, type OwnerChatPorts } from "./ownerChats";
 
@@ -29,7 +29,7 @@ let resets = 0;
 function reset() {
   double.relay.id = `paired-chats-${++resets}`;
   enabled = true; zone = "Europe/Kyiv"; features = [...ALL_FENCES]; freshFeatures = undefined; descriptorReads.length = 0;
-  Object.assign(double.state, { fenceOff: false, forced: null, forcedOnce: null, afterResponse: null, dropAfterEffect: false, pinnedUsed: 0 });
+  Object.assign(double.state, { fenceOff: false, forced: null, forcedOnce: null, afterResponse: null, dropAfterEffect: false, replaceAfterEffect: null, pinnedUsed: 0 });
   now += 3_600_000;
 }
 const sample: Record<OwnerChatAction, Record<string, unknown>> = {
@@ -71,10 +71,34 @@ test("a fence turned off after the descriptor was read is named from a fresh des
     const answer = await run(sample[action]);
     expect(answer).toMatchObject({ available: false, reason: action.startsWith("private_") ? "not_found" : "temporarily_unavailable" });
   }
-  reset(); features = null; double.state.fenceOff = true; freshFeatures = null;
+  // A descriptor that turns unreadable after the call proves nothing about the fence, so the service's own refusal stands.
+  reset(); double.state.fenceOff = true; freshFeatures = null;
   expect(await run(sample.memory_list)).toMatchObject({ reason: "temporarily_unavailable" });
-  reset(); features = null;
-  expect(await run(sample.memory_list)).toMatchObject({ available: true });
+});
+
+test("an unreadable descriptor refuses every action before any request, and no file is opened", async () => {
+  const file = path.join(files, "unconfirmed.pdf");
+  fs.writeFileSync(file, "%PDF-1.7\n");
+  let roots = 0;
+  const watched: OwnerChatPorts = { ...ports, fileRoots: () => { roots++; return ports.fileRoots(); } };
+  const input = { ...sample, business_reply: { ...sample.business_reply, clientRequestId: "unconfirmed", file } };
+  for (const action of OWNER_CHAT_ACTIONS) {
+    // The service's fence is off as well: a call that went out would answer with its refusal.
+    reset(); features = null; double.state.fenceOff = true;
+    const before = double.state.requests;
+    const answer = await runOwnerChatAction(input[action], context, watched);
+    expect(answer).toMatchObject({ available: false, action, reason: "fence_unconfirmed", fence: fenceOf(action) });
+    expect([action, double.state.requests, descriptorReads]).toEqual([action, before, [false]]);
+  }
+  expect(roots).toBe(0);
+  // The same calls go out once the descriptor is readable and lists the feature.
+  for (const action of OWNER_CHAT_ACTIONS) {
+    reset();
+    const before = double.state.requests;
+    expect(await runOwnerChatAction(input[action], context, watched)).not.toMatchObject({ reason: "fence_unconfirmed" });
+    expect([action, double.state.requests]).toEqual([action, before + 1]);
+  }
+  expect(roots).toBe(1);
 });
 
 test("C5 private chats: directory wire, q-bound continuation and schema-valid page reads", async () => {
@@ -274,6 +298,54 @@ test("C7 refusals keep their codes; a lost write answer is uncertain and its ide
   expect(await run({ ...sample.business_reply, file: undefined, content: "Synthetic" })).toMatchObject({ reason: "outcome_unknown", status: 500 });
   reset(); double.state.forcedOnce = { status: 500, body: { error: { code: "server_error", message: "server error" } } };
   expect(await run(sample.memory_list)).toMatchObject({ reason: "service_error", status: 500 });
+});
+
+test("a write answered by anything short of a refusal is uncertain, and the same key acts once", async () => {
+  const page = Buffer.from("<html>Synthetic front end</html>");
+  const uncertain: Array<[string, WireAnswer]> = [
+    ["408", { status: 408, body: { error: { code: "request_timeout", message: "timeout" } } }], ["520", { status: 520, body: {} }],
+    ["524", { status: 524, body: {} }], ["302", { status: 302, body: {} }], ["malformed 200", { raw: page }], ["malformed 524", { status: 524, raw: page }],
+    ["off-contract 200", { body: { status: "unheard" } }], ["off-contract 202", { status: 202, body: {} }],
+    ["oversize 200", { body: { padding: "x".repeat(double.relay.limits.max_response_bytes) } }],
+  ];
+  for (const [name, answer] of uncertain) {
+    const requestId = `uncertain-${name}`;
+    for (const input of [{ action: "business_reply", chat: "901", clientRequestId: requestId, content: "Synthetic" },
+      { ...sample.memory_save, kind: "searchable", clientRequestId: requestId }]) {
+      reset();
+      const effects = double.state.effects;
+      // The service acts, and the answer the caller gets is the front end's.
+      double.state.replaceAfterEffect = answer;
+      expect([name, await run(input)]).toMatchObject([name, { available: false, action: input.action, reason: "outcome_unknown" }]);
+      expect([name, double.state.effects]).toEqual([name, effects + 1]);
+      expect([name, await run(input)]).toMatchObject([name, { available: true }]);
+      expect([name, double.state.effects]).toEqual([name, effects + 1]);
+    }
+    reset();
+    const saved = await run({ ...sample.memory_save, kind: "searchable", clientRequestId: `${requestId}-deleted` });
+    if (!saved.available) throw new Error("missing saved entry");
+    const deletion = { action: "memory_delete", chat: "-101", documentId: saved.documentId };
+    double.state.replaceAfterEffect = answer;
+    const deleted = await run(deletion);
+    expect([name, deleted]).toMatchObject([name, { available: false, reason: "outcome_unknown" }]);
+    // The deletion takes no key, so its note must not ask for one.
+    if (!deleted.available) expect(deleted.note).not.toContain("clientRequestId");
+    expect([name, await run(deletion)]).toMatchObject([name, { available: false, reason: "not_found" }]);
+    // A read has nothing to repeat safely, so it keeps naming what went wrong.
+    reset(); double.state.replaceAfterEffect = answer;
+    expect([name, await run(sample.memory_list)]).not.toMatchObject([name, { reason: "outcome_unknown" }]);
+  }
+});
+
+test("a proven refusal of a write stays a refusal", async () => {
+  for (const [status, code, reason] of [[400, "malformed", "invalid_arguments"], [401, "unauthorized", "unauthorized"], [403, "unlisted", "forbidden"],
+    [404, "not_found", "not_found"], [409, "conflict", "conflict"], [429, "rate_limited", "rate_limited"],
+    [503, "temporarily_unavailable", "temporarily_unavailable"]] as const)
+    for (const action of ["business_reply", "memory_save", "memory_delete"] as const) {
+      reset(); double.state.forcedOnce = { status, body: { error: { code, message: "refused" } } };
+      const input = action === "business_reply" ? { ...sample[action], file: undefined, content: "Synthetic" } : sample[action];
+      expect([status, action, await run(input)]).toMatchObject([status, action, { available: false, reason, status }]);
+    }
 });
 
 test("the Business list repeats q with the signed cursor and restarts from page one when Celestia no longer accepts it", async () => {

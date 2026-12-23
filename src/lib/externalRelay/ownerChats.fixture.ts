@@ -29,7 +29,7 @@ const signature = (position: number) => createHash("sha256").update(`synthetic-$
 export const directoryCursorAfter = (chatId: number) => `d1.${chatId}.${signature(chatId)}`;
 export const scopedHistoryCursor = (tag: string) => `h1.${tag.repeat(59).slice(0, 59)}`;
 
-type Answer = { status?: number; body?: unknown; headers?: Record<string, string>; drop?: boolean };
+export type WireAnswer = { status?: number; body?: unknown; headers?: Record<string, string>; drop?: boolean; raw?: Buffer };
 export type OwnerChatExchange = { method: string; path: string; query: string[][]; body: unknown; contentType: string | null; contentLength: number | null };
 export type UploadedPart = { name: string; filename: string | null; contentType: string | null; bytes: Buffer };
 
@@ -62,21 +62,23 @@ export async function ownerChatDouble() {
   const credential = "c".repeat(43);
   const state = {
     fenceOff: false, requests: 0, exchanges: [] as OwnerChatExchange[], uploads: [] as UploadedPart[][],
-    forced: null as Answer | null, forcedOnce: null as Answer | null,
+    forced: null as WireAnswer | null, forcedOnce: null as WireAnswer | null,
     /** Apply the request, then drop the connection before the answer. */
     dropAfterEffect: false,
+    /** Apply the request, then answer with this in place of the service's own answer. */
+    replaceAfterEffect: null as WireAnswer | null,
     replies: new Map<string, { digest: string; chat: number; status: string; message_id: number | null; refusal_code?: string }>(),
     writes: new Map<string, { digest: string; saved: { status: "saved"; document_id: number; kind: string; topic_id: number | null } }>(),
     effects: 0, nextDocument: 5000, pinnedUsed: 0, pinnedLimit: 2000,
     memory: [] as Array<{ document_id: number; title: string; content: string; kind: string; topic_id: number | null }>,
     afterResponse: null as (() => void) | null,
   };
-  const error = (status: number, code: string, extra: Record<string, unknown> = {}): Answer => {
+  const error = (status: number, code: string, extra: Record<string, unknown> = {}): WireAnswer => {
     const body = { error: { code, message: code.replaceAll("_", " "), ...extra } };
     validateWire("Error", body);
     return { status, body, headers: typeof extra.retry_after_s === "number" ? { "Retry-After": String(extra.retry_after_s) } : {} };
   };
-  const ok = (definition: string, body: unknown): Answer => { validateWire(definition, body); state.afterResponse?.(); return { status: 200, body }; };
+  const ok = (definition: string, body: unknown): WireAnswer => { validateWire(definition, body); state.afterResponse?.(); return { status: 200, body }; };
   const query = (url: URL, integers: string[] = []) => {
     const keys = [...url.searchParams.keys()];
     if (new Set(keys).size !== keys.length) return null;
@@ -84,7 +86,7 @@ export async function ownerChatDouble() {
   };
   const valid = (definition: string, value: unknown) => { try { validateWire(definition, value); return true; } catch { return false; } };
 
-  function handle(req: http.IncomingMessage, body: unknown, raw: Buffer): Answer {
+  function handle(req: http.IncomingMessage, body: unknown, raw: Buffer): WireAnswer {
     state.requests++;
     if (state.forcedOnce) { const answer = state.forcedOnce; state.forcedOnce = null; return answer; }
     if (state.forced) return state.forced;
@@ -212,6 +214,7 @@ export async function ownerChatDouble() {
     const url = new URL(req.url!, "http://double.example");
     let answer = handle(req, body, raw ?? Buffer.alloc(0));
     if (state.dropAfterEffect) { state.dropAfterEffect = false; answer = { drop: true }; }
+    if (state.replaceAfterEffect) { answer = state.replaceAfterEffect; state.replaceAfterEffect = null; }
     state.exchanges.push({ method: req.method!, path: url.pathname, query: [...url.searchParams], body,
       contentType: req.headers["content-type"] ?? null, contentLength: req.headers["content-length"] ? Number(req.headers["content-length"]) : null });
     return answer;

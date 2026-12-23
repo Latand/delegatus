@@ -23,6 +23,8 @@ import { dropRun, externalRelayFile, readRunLedger, updateRelayStore, updateRunL
 import { relayPrincipalsFile } from "./relayPrincipals";
 import { withFileTransactionAsync } from "@/lib/state/fileTransaction";
 import { readRelaySwitches, setRelaySwitch } from "./switches";
+import { translate } from "@/lib/i18n";
+import type { OWNER_RELAY_FENCES } from "./ownerChats";
 import { forgetOwnerToolsProposalsForTests, OWNER_TOOLS_CONFIRMATION_PREFIX, ownerToolsAuditFile, ownerToolsProposerAuthority,
   ownerToolsView } from "./ownerToolsSwitch";
 import type { RelayRunEntry } from "./trustedRequesters";
@@ -309,4 +311,14 @@ test("an approval checked before expiry is carried through when the clock passes
   expect(storedSwitch()).toBe(true);
   expect(auditRows().map(row => [row.outcome, row.state])).toEqual([["intent", "on"], ["applied", "on"]]);
   expect((await approve(id, f.owner)).status).toBe(410);
+});
+
+test("what the owner approves names every family of actions the switch opens", () => {
+  // Keyed by the fences: a new family the switch opens fails the type check until the texts name it.
+  const named: Record<"en" | "uk", Record<"groups" | keyof typeof OWNER_RELAY_FENCES, RegExp>> = {
+    en: { groups: /Telegram groups/, private: /clone's private chats/, business: /Business chats[^]*Business repl/, memory: /chat memory/ },
+    uk: { groups: /групи в Telegram/, private: /приватні чати клона/, business: /Business-чати[^]*Business-відповід/, memory: /пам’ят[^ ]* чатів/ },
+  };
+  for (const lang of ["en", "uk"] as const) for (const key of ["hint", "proposal.leadOn", "proposal.leadOff"] as const)
+    for (const family of Object.values(named[lang])) expect(translate(lang, `externalRelay.ownerTools.${key}`)).toMatch(family);
 });

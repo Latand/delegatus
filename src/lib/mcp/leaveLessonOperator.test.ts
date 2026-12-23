@@ -283,3 +283,30 @@ test("D6a: a settled requester or guest run stays refused after the ledger drops
   fs.writeFileSync(relayPrincipalsFile(), recorded);
   await refusedRuns("LESSON_RELAY_REQUESTER");
 });
+
+test("D6a: before the principal record exists, a settled requester's chain conversation cannot leave lessons and a corrupt chain refuses", async () => {
+  chooseSource("active");
+  const { externalRelayFile } = await import("@/lib/externalRelay/store");
+  const { relayPrincipalsFile } = await import("@/lib/externalRelay/relayPrincipals");
+  // Without any relay file the operator's root is admitted.
+  expect(await call(lesson("project"))).toMatchObject({ ok: true, left: [{ scope: `project:${project}` }] });
+  const chain = path.join(process.env.LLV_STATE_DIR!, "external-relay", "conversations.json");
+  fs.mkdirSync(path.dirname(chain), { recursive: true });
+  const extra = "Before reporting, compare the final state with the acceptance list.";
+  const refused = async (code: string) => {
+    for (const kind of ["gateway", "agent"]) for (const scope of ["project", "machine"])
+      expect([kind, scope, await call(lesson(scope, extra), service({ kind }))]).toMatchObject([kind, scope, { ok: false, details: { code } }]);
+  };
+  const before = roleMemoryCollection()?.snapshot() ?? [];
+  for (const ledger of [null, JSON.stringify({ v: 1, runs: [] })]) {
+    if (ledger) fs.writeFileSync(externalRelayFile("runs"), ledger);
+    fs.writeFileSync(chain, JSON.stringify({ v: 2, conversations: [{ conversationId, authority: "trusted:entry-one" }] }));
+    await refused("LESSON_RELAY_REQUESTER");
+    fs.writeFileSync(chain, "{not json");
+    await refused("LESSON_RELAY_UNVERIFIED");
+  }
+  expect(fs.existsSync(relayPrincipalsFile())).toBe(false);
+  expect(roleMemoryCollection()?.snapshot() ?? []).toEqual(before);
+  fs.writeFileSync(chain, JSON.stringify({ v: 2, conversations: [{ conversationId: "conversation_other", authority: "trusted:entry-one" }] }));
+  expect(await call(lesson("project", extra))).toMatchObject({ ok: true });
+});

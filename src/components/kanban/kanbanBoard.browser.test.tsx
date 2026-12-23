@@ -54718,7 +54718,7 @@ describe("relay owner-tools switch in the pairing row", () => {
               }) as typeof fetch;
             } });
           }, lang);
-          const proposalId = "b".repeat(48);
+          const proposalId = "b".repeat(48), offProposalId = "c".repeat(48);
           const expiresAt = "2030-10-01T08:10:00Z";
           const target = { id: "fixture-clone", name: "Workshop clone", answered_by: "install", fallback: "none",
             enabled: true, engine: "codex", model: "gpt-5.4", effort: null, project: null, concurrency: 1, hardCapMinutes: 30 };
@@ -54740,8 +54740,9 @@ describe("relay owner-tools switch in the pairing row", () => {
               ownerTools = { enabled: true, pending: null };
               return send({ state: "on", changed: true });
             }
-            return url.searchParams.get("proposal") === proposalId
-              ? send({ state: "on", current: "off", proposer: "owner-relay", expiresAt }) : send({ error: "confirmation_expired" }, 410);
+            const asked = url.searchParams.get("proposal");
+            return asked === proposalId ? send({ state: "on", current: "off", proposer: "owner-relay", expiresAt })
+              : asked === offProposalId ? send({ state: "off", current: "on", proposer: "seat", expiresAt }) : send({ error: "confirmation_expired" }, 410);
           });
           const page = await context.newPage();
           await page.goto(server.base);
@@ -54792,10 +54793,16 @@ describe("relay owner-tools switch in the pairing row", () => {
           await card.locator('[data-external-relay-owner-tools="on"]').waitFor({ timeout: 15_000 });
           expect(await card.locator("[data-external-relay-owner-tools-pending]").count()).toBe(0);
           await frame("3-approved");
+          // Turning them off names the same reach, from its own link.
+          await page.evaluate(id => { location.hash = `relay-owner-tools=${id}`; }, offProposalId);
+          const off = panel.locator('[data-owner-tools-confirm="off"]');
+          await off.getByText(translate(lang, "externalRelay.ownerTools.proposal.leadOff"), { exact: true }).waitFor();
+          await frame("4-turn-off", panel);
+          expect(approvals).toHaveLength(1);
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "rendered.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", readings }, null, 2) + "\n");
-      expect(readings).toHaveLength(36);
+      expect(readings).toHaveLength(48);
     } finally {
       await browser.close();
       server.stop();

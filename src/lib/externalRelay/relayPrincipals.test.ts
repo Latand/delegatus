@@ -47,6 +47,35 @@ test("the first ledger write creates the record from settled chain conversations
   expect(relayRunPrincipal("conversation_never_relayed")).toBeNull();
 });
 
+test("until the record exists the chain's conversations answer for settled runs, and an unreadable chain refuses", () => {
+  const directory = path.join(process.env.LLV_STATE_DIR!, "external-relay"), chain = path.join(directory, "conversations.json");
+  // No relay file at all: the operator's own root is nobody's relay conversation.
+  expect(relayRunPrincipal("conversation_operator")).toBeNull();
+  fs.mkdirSync(directory, { recursive: true });
+  const rows = JSON.stringify({ v: 2, conversations: [{ conversationId: "conversation_settled", authority: "trusted:entry-one" },
+    { conversationId: "conversation_settled_owner", authority: "owner-tier" }, { conversationId: null, authority: "member" }] });
+  fs.writeFileSync(chain, rows);
+  const answers = () => ["conversation_settled", "conversation_settled_owner", "conversation_operator"].map(relayRunPrincipal);
+  expect(answers()).toEqual(["requester", "owner", null]);
+  fs.writeFileSync(externalRelayFile("runs"), JSON.stringify({ v: 1, runs: [] }));
+  expect(answers()).toEqual(["requester", "owner", null]);
+  expect(fs.existsSync(relayPrincipalsFile())).toBe(false);
+
+  for (const text of ["{not json", "null", JSON.stringify({ v: 2, conversations: {} })]) {
+    fs.writeFileSync(chain, text);
+    expect([text, answers()]).toEqual([text, ["unreadable", "unreadable", "unreadable"]]);
+    // A ledger write must not settle the question without the chain's rows.
+    updateRunLedger(ledger => ({ ...ledger, runs: [] }));
+    expect([text, fs.existsSync(relayPrincipalsFile())]).toEqual([text, false]);
+    expect([text, answers()]).toEqual([text, ["unreadable", "unreadable", "unreadable"]]);
+  }
+  fs.writeFileSync(chain, rows);
+  updateRunLedger(ledger => ({ ...ledger, runs: [] }));
+  expect(record().conversations).toEqual({ conversation_settled: "requester", conversation_settled_owner: "owner" });
+  fs.rmSync(chain);
+  expect(answers()).toEqual(["requester", "owner", null]);
+});
+
 test("prototype rows, rows with no conversation yet and verified guest handoffs record what the live reader decides", () => {
   updateRunLedger(ledger => ({ ...ledger, runs: [
     row("prototype", "conversation_prototype", { ...entry("requester"), prototype: true }),

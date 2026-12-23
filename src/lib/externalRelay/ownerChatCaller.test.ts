@@ -4,9 +4,11 @@ import path from "node:path";
 import { NextRequest } from "next/server";
 import { POST } from "@/app/api/external-relay/owner-history/route";
 import { internalServiceHeaders } from "@/lib/agent/callerClaims";
+import { OPERATOR_COOKIE, soloBrowserSession } from "@/lib/agent/operatorSession";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { procBackend } from "@/lib/proc";
-import { resetTeamStoreForTests } from "@/lib/team/store";
+import { teamMode, MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
+import { resetTeamStoreForTests, teamStore, teamStoreFile } from "@/lib/team/store";
 import { ownerChatCaller } from "./ownerChatCaller";
 import { ownerChatDouble } from "./ownerChats.fixture";
 import { OWNER_RELAY_FENCES, ownerChatProduction } from "./ownerChats";
@@ -31,16 +33,17 @@ beforeEach(resetRelayRecords);
 afterEach(() => { onDescriptor = null; resetRelayRecords(); });
 
 const headersOf = (token: string) => ({ host: "127.0.0.1", ...internalServiceHeaders("mcp"), [VIEWER_SPAWN_CAPABILITY_HEADER]: token });
-const request = (token: string, body: unknown) => new NextRequest("http://127.0.0.1/api/external-relay/owner-history",
-  { method: "POST", headers: headersOf(token), body: JSON.stringify(body) });
-const ask = async (token: string, body: unknown) => (await POST(request(token, body))).json();
+type Caller = string | Record<string, string>;
+const request = (caller: Caller, body: unknown) => new NextRequest("http://127.0.0.1/api/external-relay/owner-history",
+  { method: "POST", headers: typeof caller === "string" ? headersOf(caller) : { host: "127.0.0.1", ...caller }, body: JSON.stringify(body) });
+const ask = async (caller: Caller, body: unknown) => (await POST(request(caller, body))).json();
 let key = 0;
 const reads = [{ op: "private_chats" }, { op: "private_messages", chat: "701" }, { op: "business_chats" }, { op: "chats", kind: "business" },
   { op: "chats", kind: "clone_private" }, { op: "memory_list", chat: "-101" }];
 const writes = () => [{ op: "business_reply", chat: "901", clientRequestId: `write-${++key}`, content: "Synthetic" },
   { op: "memory_save", chat: "-101", clientRequestId: `write-${++key}`, kind: "searchable", title: "Synthetic", content: "Synthetic" },
   { op: "memory_delete", chat: "-101", documentId: 5001 }];
-async function refusesAll(name: string, token: string) {
+async function refusesAll(name: string, token: Caller) {
   const before = double.state.requests;
   for (const body of [...reads, ...writes()])
     expect([name, body.op, await ask(token, body)]).toMatchObject([name, body.op, { available: false, reason: "caller_refused" }]);
@@ -61,6 +64,42 @@ test("the operator's own root reads and writes; an external root and a teammate'
   expect(await ask(operator.token, save)).toMatchObject({ available: true, status: "saved" });
   await refusesAll("external root", rootConversation("external", null).token);
   await refusesAll("teammate's root", rootConversation("operator", "member").token);
+});
+
+test("a caller that names no conversation is the operator only with proof of a person, on a solo and on a team install", async () => {
+  const bare = internalServiceHeaders("mcp");
+  // Shaped like a capability the registry issued, and issued to nobody.
+  const unknown = { ...bare, [VIEWER_SPAWN_CAPABILITY_HEADER]: "u".repeat(43) };
+  const operatorToken = "synthetic-operator-token", held = process.env.DELEGATUS_OPERATOR_TOKEN;
+  const admitted = async (name: string, headers: Record<string, string>) => {
+    for (const body of reads) expect([name, body, await ask(headers, body)]).toMatchObject([name, body, { available: true }]);
+    const [reply, save] = writes();
+    expect([name, await ask(headers, reply)]).toMatchObject([name, { available: true, status: "ready" }]);
+    expect([name, await ask(headers, save)]).toMatchObject([name, { available: true, status: "saved" }]);
+  };
+  try {
+    resetTeamStoreForTests();
+    for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(teamStoreFile() + suffix, { force: true });
+    expect(teamMode()).toBe("solo");
+    const solo = { cookie: `${OPERATOR_COOKIE}=${soloBrowserSession()}` };
+    await refusesAll("solo service claim", bare);
+    await refusesAll("solo unknown capability", unknown);
+    await admitted("solo browser", solo);
+    // A capability says an agent calls; a session beside it does not make that agent the operator.
+    await refusesAll("solo browser with an unknown capability", { ...solo, [VIEWER_SPAWN_CAPABILITY_HEADER]: "u".repeat(43) });
+    process.env.DELEGATUS_OPERATOR_TOKEN = operatorToken;
+    await admitted("operator token", { "x-llv-operator-token": operatorToken });
+
+    rootConversation(); // seeds the team's owner and a member
+    expect(teamMode()).toBe("team");
+    const session = (role: string) => ({ cookie: `${MEMBER_COOKIE}=${mintSession(teamStore(), role, "telegram", { surface: "desktop", browser: "chrome" }).value}` });
+    await refusesAll("team service claim", bare);
+    await refusesAll("team unknown capability", unknown);
+    await admitted("owner's browser", session("owner"));
+    const before = double.state.requests;
+    for (const body of [...reads, ...writes()]) expect((await POST(request(session("member"), body))).status).toBe(403);
+    expect(double.state.requests).toBe(before);
+  } finally { if (held === undefined) delete process.env.DELEGATUS_OPERATOR_TOKEN; else process.env.DELEGATUS_OPERATOR_TOKEN = held; }
 });
 
 test("a designated seat is admitted by the seat check alone", () => {

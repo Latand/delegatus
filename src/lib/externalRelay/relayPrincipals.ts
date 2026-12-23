@@ -84,21 +84,35 @@ function stricter(rows: Map<string, RelayPrincipal>, id: string, principal: Rela
   return true;
 }
 
-/** Settled chain conversations from before this record existed; best effort,
- * since the chain reader moves an unreadable file aside on its own. */
-function chainRows(rows: Map<string, RelayPrincipal>) {
+/** Settled chain conversations from before this record existed: none without
+ * the file, null when it exists and cannot be read as the chain's record. */
+function chainRows(): Map<string, RelayPrincipal> | null {
+  const rows = new Map<string, RelayPrincipal>();
+  let text: string;
+  try { text = fs.readFileSync(statePath("external-relay/conversations.json"), "utf8"); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? rows : null; }
   let conversations: unknown;
-  try { conversations = (JSON.parse(fs.readFileSync(statePath("external-relay/conversations.json"), "utf8")) as { conversations?: unknown } | null)?.conversations; }
-  catch { return; }
-  if (!Array.isArray(conversations)) return;
+  try { conversations = (JSON.parse(text) as { conversations?: unknown } | null)?.conversations; }
+  catch { return null; }
+  if (!Array.isArray(conversations)) return null;
   for (const row of conversations as ({ conversationId?: unknown; authority?: unknown } | null)[]) {
     if (typeof row?.conversationId !== "string" || !row.conversationId) continue;
     stricter(rows, row.conversationId, row.authority === "owner-tier" ? "owner" : "requester");
   }
+  return rows;
+}
+
+/** Whom the chain names for a conversation while the record is absent: the
+ * same rows the first ledger write copies into it. */
+export function chainRelayPrincipal(conversationId: string): RelayPrincipal | null | "unreadable" {
+  const rows = chainRows();
+  return rows ? rows.get(conversationId) ?? null : "unreadable";
 }
 
 /** Called under the run-ledger lock with the rows about to be written, before
- * they are. An unreadable record is left as it is, for the reader to refuse. */
+ * they are. An unreadable record is left as it is, for the reader to refuse.
+ * An unreadable chain leaves the record absent for the same reason: created
+ * without the chain's rows, it would admit the requesters only they name. */
 export function recordRelayPrincipals(runs: readonly RunRecord[]): void {
   const file = relayPrincipalsFile();
   let rows: Map<string, RelayPrincipal> | null;
@@ -108,8 +122,9 @@ export function recordRelayPrincipals(runs: readonly RunRecord[]): void {
     rows = null;
   }
   const created = !rows;
-  const next = new Map(rows ?? []);
-  if (created) chainRows(next);
+  const known = rows ?? chainRows();
+  if (!known) return;
+  const next = new Map(known);
   let changed = created;
   for (const run of runs) {
     const found = runPrincipal(run);

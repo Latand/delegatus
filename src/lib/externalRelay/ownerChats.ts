@@ -19,7 +19,8 @@ import type { PairedRelay } from "./store";
  * relay_v1.json. Each family sits behind one Celestia fence, advertised as a
  * descriptor feature while the fence is on. While it is off the routes answer
  * like an unknown or briefly unavailable route, so the descriptor decides:
- * a missing feature is refused here as fence_off before any call, and a
+ * a missing feature is refused here as fence_off before any call, an
+ * unreadable descriptor as fence_unconfirmed before any call, and a
  * fence-shaped refusal is checked against a fresh descriptor.
  */
 export const OWNER_RELAY_FENCES = {
@@ -110,7 +111,7 @@ const memoryPageSchema = z.object({ chat_id: z.number().int(), topic_id: z.numbe
   searchable: z.array(memoryEntrySchema), page: z.number().int().min(1), has_more: z.boolean() }).strict();
 const memoryDeletedSchema = z.object({ status: z.literal("deleted"), document_id: z.number().int() }).strict();
 
-export type OwnerChatReason = "switch_off" | "fence_off" | "time_zone_unknown" | "invalid_arguments" | "file_unreadable" | "file_outside_roots"
+export type OwnerChatReason = "switch_off" | "fence_off" | "fence_unconfirmed" | "time_zone_unknown" | "invalid_arguments" | "file_unreadable" | "file_outside_roots"
   | "document_secret" | "file_too_large" | "file_type_refused" | "window_closed" | "cannot_reply" | "not_covered" | "paused" | "daily_cap"
   | "conflict" | "not_permitted" | "not_in_owner_chat" | "not_chat_admin" | "managed_by_grid" | "idempotency_conflict" | "write_in_progress"
   | "write_outcome_unknown" | "budget_full" | "too_long" | "rejected" | "temporarily_unavailable" | "caller_refused" | "outcome_unknown"
@@ -142,7 +143,7 @@ const notes: Partial<Record<OwnerChatReason, string>> = {
   too_long: "Celestia refused the title or content as too long.",
   rejected: "Celestia's memory gateway rejected the entry.",
   not_found: "Celestia does not know this chat, entry or route for the pairing's owner.",
-  temporarily_unavailable: "Celestia could not complete the call now. For a save, deletion or reply, repeat the identical call with the same clientRequestId; it is not repeated twice.",
+  temporarily_unavailable: "Celestia could not complete the call now. For a save, deletion or reply, repeat the identical call, with the same clientRequestId where it had one; it does not act twice.",
   caller_refused: "Only the operator, the operator's own root conversation or a designated seat may use this action, and this caller is not one now; nothing was read or sent.",
   outcome_unknown: "The call may or may not have reached Celestia. Repeat the identical call with the same clientRequestId; Celestia returns the first result without acting twice.",
   unauthorized: "Celestia refused the pairing credential.", forbidden: "Celestia refused this call.",
@@ -152,6 +153,8 @@ const notes: Partial<Record<OwnerChatReason, string>> = {
   no_relay: "Pair Celestia with this installation first.", no_target: "No enabled Celestia target is answered by this installation.",
   invalid_owner: "The pairing has no valid Telegram owner.", not_configured: "Configure the selected Celestia target first.",
 };
+/** memory_delete takes no clientRequestId: the entry's id already makes a repeat safe. */
+const deleteUncertain = "The deletion may or may not have happened. Repeat the identical call; not_found then means the entry is gone.";
 const writeActions = new Set<OwnerChatAction>(["business_reply", "memory_save", "memory_delete"]);
 const capability: Record<keyof typeof OWNER_RELAY_FENCES, string> = {
   private: "reading the clone's private chats", business: "Business chats and replies", memory: "chat memory",
@@ -159,11 +162,17 @@ const capability: Record<keyof typeof OWNER_RELAY_FENCES, string> = {
 export type OwnerChatRefusal = { available: false; action: OwnerChatAction | null; reason: OwnerChatReason; note: string; retryAfterSeconds: number | null;
   fence?: OwnerRelayFence; status?: number; used?: number; limit?: number; replyId?: string; refusalCode?: string };
 const refuse = (action: OwnerChatAction | null, reason: OwnerChatReason, extra: Partial<OwnerChatRefusal> = {}): OwnerChatRefusal =>
-  ({ available: false, action, reason, retryAfterSeconds: null, note: notes[reason] ?? "Celestia refused this call.", ...extra });
+  ({ available: false, action, reason, retryAfterSeconds: null,
+    note: (reason === "outcome_unknown" && action === "memory_delete" ? deleteUncertain : notes[reason]) ?? "Celestia refused this call.", ...extra });
 export function fenceOffRefusal(action: OwnerChatAction): OwnerChatRefusal {
   const family = familyOf(action), fence = OWNER_RELAY_FENCES[family];
   return refuse(action, "fence_off", { fence,
     note: `Celestia keeps its ${fence} fence off, so ${capability[family]} is unavailable. Only the operator can ask Celestia to turn it on; nothing was sent.` });
+}
+function fenceUnconfirmedRefusal(action: OwnerChatAction): OwnerChatRefusal {
+  const family = familyOf(action), fence = OWNER_RELAY_FENCES[family];
+  return refuse(action, "fence_unconfirmed", { fence,
+    note: `Celestia's service description could not be read, so whether ${fence} is on, and with it ${capability[family]}, could not be confirmed. Nothing was read or sent; repeat the identical call later.` });
 }
 
 export interface OwnerChatPorts extends OwnerHistoryPorts {
@@ -240,7 +249,8 @@ export async function runOwnerChatAction(input: unknown, context: OwnerChatConte
   const args = parsed.data, action = args.action, family = familyOf(action), fence = OWNER_RELAY_FENCES[family];
   const { relay, targetId } = destination;
   const before = await ports.descriptorFeatures(relay, false);
-  if (before && !before.includes(fence)) return fenceOffRefusal(action);
+  if (!before) return fenceUnconfirmedRefusal(action);
+  if (!before.includes(fence)) return fenceOffRefusal(action);
   if (!ports.switches().owner_tools) return refuse(action, "switch_off");
 
   const call = async (route: string, options: CallOptions) => withViewerOperation("external-relay.owner-history", async () => {
@@ -442,10 +452,19 @@ export function ownerChatReason(error: unknown, action: OwnerChatAction): OwnerC
     if (error.status === 404 && error.code === "not_in_owner_chat") return "not_in_owner_chat";
   }
   const reason = ownerHistoryReason(error, "groups");
-  // A write whose answer never arrived may have taken effect.
-  if (writeActions.has(action) && ["transport_error", "connect_error", "deadline_exceeded", "deadline_loop_stalled", "service_error", "bad_gateway",
-    "gateway_timeout"].includes(reason) && !(error instanceof ExternalRelayError && error.code === "rate_limited")) return "outcome_unknown";
-  return reason as OwnerChatReason;
+  return writeActions.has(action) && writeOutcomeUncertain(error, reason) ? "outcome_unknown" : reason as OwnerChatReason;
+}
+
+/**
+ * Whether a write may have taken effect although no usable answer says so.
+ * Of the statuses only a 4xx refuses, and 408 does not: a front end answers
+ * 408, 502, 504, 520 or 524 for a request the service may have finished, and a
+ * 2xx with a body that breaks the contract, or is cut off as too large, came
+ * after it. Without a status, only failures that precede the send are certain.
+ */
+function writeOutcomeUncertain(error: unknown, reason: string): boolean {
+  if (error instanceof ExternalRelayError && error.status > 0) return error.status < 400 || error.status >= 500 || error.status === 408;
+  return ["transport_error", "connect_error", "deadline_exceeded", "deadline_loop_stalled", "malformed_response", "response_too_large"].includes(reason);
 }
 
 function businessReplyOutcome(action: OwnerChatAction, chat: string, replyId: string, result: { status: number; body: unknown }): OwnerChatOutcome {

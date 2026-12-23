@@ -15,7 +15,7 @@ import { isOwnerRequestTimeoutReply } from "./requestTimeout";
 import { bindRequesterEntry, canonicalRelayProject, legacyRequesterId, pairedOwnerTier, requesterEntries } from "./trustedRequesters";
 import { requesterLeaseActive, requesterLeaseUntilAsync } from "./requesterLease";
 import { OWNER_QUOTA_SWITCH_PREFIX, ownerQuotaTargetCurrent } from "./ownerQuota";
-import { guestOwnerTurn, recordedRelayPrincipal, verifiedGuestHandoff } from "./relayPrincipals";
+import { chainRelayPrincipal, guestOwnerTurn, recordedRelayPrincipal, verifiedGuestHandoff } from "./relayPrincipals";
 
 function currentRunEntry(run: Pick<RunRecord, "relayId" | "targetId"> & { ownerTurn?: Pick<NonNullable<RunRecord["ownerTurn"]>, "entry" | "handoffOutcome"> }, relay: PairedRelay, relays: readonly PairedRelay[]) {
   const target = relay.targets.find(item => item.id === run.targetId);
@@ -197,16 +197,19 @@ function readPrincipalLedger(): RunLedger | "absent" | "unreadable" {
  * conversation for good, because the operator-origin stamp it was launched
  * with cannot tell those principals apart. The durable record in
  * relayPrincipals.ts keeps a settled run's principal after the ledger drops
- * its row; the ledger adds rows written before that record existed.
- * "unreadable" means neither source can prove the answer, and every caller
- * refuses on it: a foreign or corrupt record, or a corrupt ledger while no
+ * its row; the ledger adds rows written before that record existed. Until the
+ * first ledger write creates the record, the chain's conversations stand in
+ * for it, since the ledger has already dropped the runs that settled.
+ * "unreadable" means no source can prove the answer, and every caller refuses
+ * on it: a foreign or corrupt record, or a corrupt chain or ledger while no
  * record exists yet.
  */
 export function relayRunPrincipal(conversationId: string): "owner" | "requester" | "guest" | "unreadable" | null {
   if (ownerRelayHandoffOnlyGrant(conversationId)) return "guest";
   const recorded = recordedRelayPrincipal(conversationId);
-  if (recorded === "unreadable" || recorded === "requester" || recorded === "guest") return recorded;
-  let principal: "owner" | null = recorded === "owner" ? "owner" : null;
+  const known = recorded === "absent" ? chainRelayPrincipal(conversationId) : recorded;
+  if (known === "unreadable" || known === "requester" || known === "guest") return known;
+  let principal: "owner" | null = known;
   const ledger = readPrincipalLedger();
   if (ledger === "absent") return principal;
   // The record holds every conversation the ledger bound since it was created.

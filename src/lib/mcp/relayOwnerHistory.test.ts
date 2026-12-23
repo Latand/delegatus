@@ -1,4 +1,5 @@
 import { expect, test, spyOn } from "bun:test";
+import fs from "node:fs";
 import { NextRequest } from "next/server";
 import { POST } from "@/app/api/external-relay/owner-history/route";
 import { setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
@@ -13,7 +14,10 @@ import { internalServiceHeaders } from "@/lib/agent/callerClaims";
 import { ownerChatDouble } from "@/lib/externalRelay/ownerChats.fixture";
 import { ownerChatKey, ownerChatProduction } from "@/lib/externalRelay/ownerChats";
 import { rootConversation } from "@/lib/externalRelay/ownerRoot.fixture";
-import { resetTeamStoreForTests } from "@/lib/team/store";
+import { teamMode } from "@/lib/team/sessions";
+import { resetTeamStoreForTests, teamStoreFile } from "@/lib/team/store";
+import { runAsMcpHttpCaller, type McpHttpCaller } from "./callerContext";
+import { withWorkspaceMcpFence } from "./workspaceFence";
 
 test("history always observes fresh data, never reads or writes receipts even with an explicit key", async () => {
   let calls = 0;
@@ -256,6 +260,56 @@ test("C5–C7 through the MCP tool and the Viewer route: a fence that is off is 
     expect(await service.callTool("relay_owner_history", { action: "memory_list", chat: "-101", since: "2026-12-18T00:00:00Z" }))
       .toMatchObject({ ok: false, code: "invalid_arguments" });
   } finally {
+    resetTeamStoreForTests();
+    for (const spy of spies) spy.mockRestore();
+    await double.close();
+  }
+});
+
+test("C5–C7: an MCP session without a conversation capability is refused before any call, over stdio and HTTP, solo and team", async () => {
+  const double = await ownerChatDouble();
+  const spies = [spyOn(ownerHistoryProduction, "switches").mockReturnValue({ owner_tools: true }),
+    spyOn(ownerHistoryProduction, "relays").mockReturnValue([double.relay]),
+    spyOn(ownerHistoryProduction, "timeZone").mockReturnValue("UTC"),
+    spyOn(ownerChatProduction, "descriptorFeatures").mockImplementation(async () => ["relay_owner_clone_private", "relay_owner_business", "relay_owner_memory"])];
+  const capability = process.env[VIEWER_SPAWN_CAPABILITY_ENV];
+  delete process.env[VIEWER_SPAWN_CAPABILITY_ENV];
+  // The binding's own headers reach the route, as they do in production.
+  const control = { post: async (route: string, body: unknown, headers?: Record<string, string>) =>
+    (await POST(new NextRequest(`http://127.0.0.1${route}`, { method: "POST", headers: { host: "127.0.0.1", ...headers }, body: JSON.stringify(body) }))).json() };
+  const serve = (dependencies = productionDomainDependencies) =>
+    withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, control, dependencies), new MemoryMcpReceiptStore()), dependencies);
+  const calls = [{ action: "private_chats" }, { action: "private_messages", chat: "701" }, { action: "business_chats" },
+    { action: "business_reply", chat: "901", clientRequestId: "bare-reply", content: "Synthetic" },
+    { action: "business_reply_status", chat: "901", clientRequestId: "bare-reply" }, { action: "memory_list", chat: "-101" },
+    { action: "memory_save", chat: "-101", clientRequestId: "bare-save", kind: "searchable", title: "Synthetic", content: "Synthetic" },
+    { action: "memory_delete", chat: "-101", documentId: 5001 }, { action: "chats", kind: "business" }, { action: "chats", kind: "clone_private" }];
+  const refused = async (name: string, service: ReturnType<typeof serve>, caller?: McpHttpCaller) => {
+    for (const args of calls) {
+      const call = () => service.callTool("relay_owner_history", args);
+      expect([name, args.action, await (caller ? runAsMcpHttpCaller(caller, call) : call())])
+        .toMatchObject([name, args.action, { ok: true, available: false, reason: "caller_refused" }]);
+    }
+    expect([name, double.state.requests]).toEqual([name, 0]);
+  };
+  try {
+    resetTeamStoreForTests();
+    for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(teamStoreFile() + suffix, { force: true });
+    expect(teamMode()).toBe("solo");
+    await refused("solo stdio", serve());
+    await refused("solo HTTP", serve(), {});
+    // Known to the server by its process ancestry alone: the capability never reaches the route.
+    const root = rootConversation();
+    expect(teamMode()).toBe("team");
+    await refused("team stdio", serve());
+    await refused("team HTTP", serve(), {});
+    await refused("team ancestry", serve({ ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker", conversationId: root.conversation, role: "builder" }) }));
+    await refused("owner's OAuth client", serve(), { oauthMember: { memberId: "owner", grantId: "synthetic-grant" } });
+    // The same service admits the operator's root once its capability names it.
+    expect(await runAsMcpHttpCaller({ capability: root.token }, () => serve().callTool("relay_owner_history", { action: "private_chats" })))
+      .toMatchObject({ ok: true, available: true });
+  } finally {
+    if (capability !== undefined) process.env[VIEWER_SPAWN_CAPABILITY_ENV] = capability;
     resetTeamStoreForTests();
     for (const spy of spies) spy.mockRestore();
     await double.close();

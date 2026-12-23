@@ -1,8 +1,19 @@
 import type { NextRequest } from "next/server";
-import { callerConversationId } from "@/lib/agent/operatorAuthority";
+import { callerConversationId, directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { ownerToolsProposerAuthority } from "./ownerToolsSwitch";
 import { guardOwnerHistoryRoute } from "./routeGuard";
 import type { OwnerChatContext } from "./ownerChats";
+
+/**
+ * A request that names no conversation is the operator only with a verified
+ * browser session or the operator token. The MCP server's own service claim
+ * proves which process calls and nobody behind it, so an unidentified MCP
+ * session, a worker known only by its process ancestry, an OAuth client and a
+ * capability the registry does not know are all refused.
+ */
+const provenOperator = (request: NextRequest) =>
+  !request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER) && directOperatorActivityAuthority(request).ok;
 
 /**
  * Who may use the owner's private chats, Business replies and chat memory
@@ -19,7 +30,7 @@ export function ownerChatCaller(request: NextRequest, isSeat?: (conversation: st
   return { caller: conversation ?? "operator", authorized: () => {
     try {
       if (guardOwnerHistoryRoute(request) !== null || callerConversationId(request) !== conversation) return false;
-      return conversation === null || ownerToolsProposerAuthority(request, isSeat).check() !== "owner-relay";
+      return conversation === null ? provenOperator(request) : ownerToolsProposerAuthority(request, isSeat).check() !== "owner-relay";
     } catch { return false; }
   } };
 }
