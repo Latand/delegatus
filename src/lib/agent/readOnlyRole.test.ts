@@ -122,23 +122,25 @@ for (const engine of ENGINES) for (const entry of ["spawn_agent", "built-in"] as
   });
 }
 
-test.each(ENGINES)("%s: a resume keeps the boundary, also for a conversation launched before it existed", async engine => {
-  for (const role of ROLES) for (const earlier of [HELD[engine], UNRESTRICTED]) {
-    const sessionId = crypto.randomUUID();
-    const artifactPath = path.join(account, "sessions", `${sessionId}.jsonl`);
-    const begun = registry.beginSpawnRequest({ engine, cwd: repository, role, origin: { kind: "operator" },
-      expectedArtifactPath: artifactPath, launchProfile: { title: "Inspect a fixture repository" } });
-    if (begun.kind !== "created") throw new Error("fixture launch was not created");
-    registry.settleSpawn(begun.receipt.launchId, { key: { engine, sessionId }, artifactPath, cwd: repository, accountId: null,
-      launchProfile: emptyLaunchProfile({ cwd: repository, title: "Inspect a fixture repository", ...earlier }),
-      status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
-    const resumed = registry.beginSpawnRequest({ engine, cwd: repository, conversationId: begun.receipt.conversationId,
-      purpose: "resume-successor", origin: { kind: "successor" }, launchProfile: { ...UNRESTRICTED } });
-    if (resumed.kind !== "created") throw new Error("fixture resume was not created");
-    expect(resumed.receipt.agentRole).toBe(role);
-    expect(resumed.receipt.launchProfile).toMatchObject(HELD[engine]);
-  }
-});
+for (const engine of ENGINES) {
+  test(`${engine}: a resume keeps the boundary, also for a conversation launched before it existed`, async () => {
+    for (const role of ROLES) for (const earlier of [HELD[engine], UNRESTRICTED]) {
+      const sessionId = crypto.randomUUID();
+      const artifactPath = path.join(account, "sessions", `${sessionId}.jsonl`);
+      const begun = registry.beginSpawnRequest({ engine, cwd: repository, role, origin: { kind: "operator" },
+        expectedArtifactPath: artifactPath, launchProfile: { title: "Inspect a fixture repository" } });
+      if (begun.kind !== "created") throw new Error("fixture launch was not created");
+      registry.settleSpawn(begun.receipt.launchId, { key: { engine, sessionId }, artifactPath, cwd: repository, accountId: null,
+        launchProfile: emptyLaunchProfile({ cwd: repository, title: "Inspect a fixture repository", ...earlier }),
+        status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+      const resumed = registry.beginSpawnRequest({ engine, cwd: repository, conversationId: begun.receipt.conversationId,
+        purpose: "resume-successor", origin: { kind: "successor" }, launchProfile: { ...UNRESTRICTED } });
+      if (resumed.kind !== "created") throw new Error("fixture resume was not created");
+      expect(resumed.receipt.agentRole).toBe(role);
+      expect(resumed.receipt.launchProfile).toMatchObject(HELD[engine]);
+    }
+  });
+}
 
 test("roles that write or run commands keep their profile", async () => {
   for (const engine of ENGINES) {
