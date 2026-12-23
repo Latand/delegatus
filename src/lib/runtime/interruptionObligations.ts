@@ -6,7 +6,7 @@ import path from "node:path";
 
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import type { DeliveryOperationOwner, RegistryFile } from "@/lib/agent/registry";
-import { killedBackgroundWorkNotice } from "@/lib/pipelines/backgroundTasks";
+import { backgroundWorkDescriptions, killedBackgroundWorkNotice } from "@/lib/pipelines/backgroundTasks";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateEvidenceVersion, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
@@ -75,6 +75,11 @@ export interface InterruptionStage {
   stageId: string | null;
   attempt: number | null;
 }
+
+/** The boundary of a cut made by stopping a seat's orphaned engine over the
+    background work it still held. Its turn had ended, so its continuation is a
+    report of what was cut and a newer message does not replace it. */
+export const ORPHAN_STOP_BOUNDARY = "orphan-stop";
 
 /** Why a cut of a pipeline stage's conversation is owed no continuation. */
 export const STAGE_CUT_RESOLUTION = "a pipeline stage: its controller retries the attempt";
@@ -667,6 +672,8 @@ export function submittedContinuationOutcome(
     as a severed turn — and must still owe one continuation. */
 function coversSameCut(existing: InterruptionObligation, input: InterruptionObligationInput): boolean {
   if (existing.conversationId !== input.conversationId || existing.hostKey !== input.hostKey) return false;
+  // Background work cut after the turn ended is no part of that turn's own cut.
+  if (existing.boundary === ORPHAN_STOP_BOUNDARY || input.boundary === ORPHAN_STOP_BOUNDARY) return false;
   // A checkout census proves a more specific boundary for a standalone
   // assignment. Its reader reconciles any ordinary pre-stop release record.
   if (input.boundary.startsWith("checkout-merger:") && existing.reason === "viewer-release" && !existing.seat && !existing.stage) return false;
@@ -1490,7 +1497,7 @@ export function interruptionObligationDirectory(registryFilename: string): strin
  * more than the Viewer knows: background or external work may have survived
  * the handover, so it asks for inspection before anything is re-run.
  */
-export function interruptionContinuationText(obligation: InterruptionObligation, checkoutBatchDirectory?: string): string {
+export function interruptionContinuationText(obligation: InterruptionObligation, checkoutBatchDirectory?: string, backgroundDescriptions: readonly string[] = []): string {
   if (obligation.boundary.startsWith("checkout-merger:")) {
     return [
       "Checkout handover interrupted your standalone merger assignment. Reconcile the original batch under your existing assignment.",
@@ -1516,7 +1523,7 @@ export function interruptionContinuationText(obligation: InterruptionObligation,
       "You were re-hosted automatically; resume that turn.",
     ];
   const background = obligation.checkpoint.backgroundTasks ?? [];
-  const waiting = background.length === 0 ? [] : [killedBackgroundWorkNotice(background)];
+  const waiting = background.length === 0 ? [] : [killedBackgroundWorkNotice(background, backgroundDescriptions)];
   return [
     ...opening,
     ...waiting,
@@ -1527,4 +1534,11 @@ export function interruptionContinuationText(obligation: InterruptionObligation,
       : "Run long commands in the foreground.",
     "If you own a pipeline stage, finish it through stage_report.",
   ].join(" ");
+}
+
+/** What each background command of the cut was, read from the transcript that
+    started it. The records are append-only, so a retry composes the same text. */
+export async function interruptionBackgroundDescriptions(obligation: InterruptionObligation): Promise<string[]> {
+  const names = obligation.checkpoint.backgroundTasks ?? [];
+  return names.length > 0 ? backgroundWorkDescriptions(obligation.path, names) : [];
 }

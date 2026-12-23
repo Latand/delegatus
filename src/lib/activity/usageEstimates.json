@@ -1,8 +1,10 @@
 {
-  "version": "2026-12-20.1",
+  "version": "2026-12-22.1",
   "sources": {
-    "anthropic-api": {"url": "https://platform.claude.com/docs/en/about-claude/pricing", "retrieved": "2026-12-20"},
-    "openai-api": {"url": "https://developers.openai.com/api/docs/pricing", "retrieved": "2026-12-20"},
+    "anthropic-api": {"name": "Anthropic", "url": "https://platform.claude.com/docs/en/about-claude/pricing", "retrieved": "2026-12-22"},
+    "openai-api": {"name": "OpenAI", "url": "https://developers.openai.com/api/docs/pricing", "retrieved": "2026-12-20"},
+    "gemini-api": {"name": "Google", "url": "https://aistudio.google.com/docs/pricing", "retrieved": "2026-12-22"},
+    "gemini-changelog": {"name": "Google (Argon)", "url": "https://aistudio.google.com/docs/changelog", "retrieved": "2026-12-22"},
     "codex-pricing": {"url": "https://learn.chatgpt.com/docs/pricing", "retrieved": "2026-11-26"},
     "claude-plans": {"url": "https://claude.com/pricing", "retrieved": "2026-11-26"},
     "chatgpt-pro": {"url": "https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro", "retrieved": "2026-11-24"},
@@ -18,6 +20,8 @@
     {"model": "claude-mythos-5-1", "tier": "standard", "input": 10, "cachedInput": 0.25, "output": 50, "cacheWrite5m": 12.5, "cacheWrite1h": 20, "source": "anthropic-api", "date": "2026-11-24"},
     {"model": "claude-fable-5", "tier": "standard", "input": 10, "cachedInput": 1, "output": 50, "cacheWrite5m": 12.5, "cacheWrite1h": 20, "source": "anthropic-api", "date": "2026-11-24"},
     {"model": "claude-mythos-5", "tier": "standard", "input": 10, "cachedInput": 1, "output": 50, "cacheWrite5m": 12.5, "cacheWrite1h": 20, "source": "anthropic-api", "date": "2026-11-24"},
+    {"model": "claude-opus-5-6", "tier": "standard", "input": 4, "cachedInput": 0.2, "output": 20, "cacheWrite5m": 5.0, "cacheWrite1h": 8, "source": "anthropic-api", "date": "2026-12-22"},
+    {"model": "claude-opus-5-6", "tier": "fast", "input": 8, "cachedInput": 0.4, "output": 40, "cacheWrite5m": 10.0, "cacheWrite1h": 16, "source": "anthropic-api", "date": "2026-12-22"},
     {"model": "claude-opus-5-5", "tier": "standard", "input": 4, "cachedInput": 0.2, "output": 20, "cacheWrite5m": 5.0, "cacheWrite1h": 8, "source": "anthropic-api", "date": "2026-11-24"},
     {"model": "claude-opus-5-5", "tier": "fast", "input": 8, "cachedInput": 0.4, "output": 40, "cacheWrite5m": 10.0, "cacheWrite1h": 16, "source": "anthropic-api", "date": "2026-11-24"},
     {"model": "claude-opus-5", "tier": "standard", "input": 5, "cachedInput": 0.5, "output": 25, "cacheWrite5m": 6.25, "cacheWrite1h": 10, "source": "anthropic-api", "date": "2026-11-24"},
@@ -29,6 +33,7 @@
     {"model": "claude-opus-4-5", "tier": "standard", "input": 5, "cachedInput": 0.5, "output": 25, "cacheWrite5m": 6.25, "cacheWrite1h": 10, "source": "anthropic-api", "date": "2026-11-24"},
     {"model": "claude-opus-4-1", "tier": "standard", "input": 15, "cachedInput": 1.5, "output": 75, "cacheWrite5m": 18.75, "cacheWrite1h": 30, "source": "anthropic-api", "date": "2026-11-24"},
     {"model": "claude-opus-4", "tier": "standard", "input": 15, "cachedInput": 1.5, "output": 75, "cacheWrite5m": 18.75, "cacheWrite1h": 30, "source": "anthropic-api", "date": "2026-11-24"},
+    {"model": "claude-sonnet-5-6", "tier": "standard", "input": 2, "cachedInput": 0.1, "output": 10, "cacheWrite5m": 2.5, "cacheWrite1h": 4, "source": "anthropic-api", "date": "2026-12-22"},
     {"model": "claude-sonnet-5-5", "tier": "standard", "input": 2, "cachedInput": 0.1, "output": 10, "cacheWrite5m": 2.5, "cacheWrite1h": 4, "source": "anthropic-api", "date": "2026-11-24"},
     {"model": "claude-sonnet-5", "tier": "standard", "input": 2, "cachedInput": 0.2, "output": 10, "cacheWrite5m": 2.5, "cacheWrite1h": 4, "source": "anthropic-api", "date": "2026-11-24"},
     {"model": "claude-sonnet-4-6", "tier": "standard", "input": 3, "cachedInput": 0.3, "output": 15, "cacheWrite5m": 3.75, "cacheWrite1h": 6, "source": "anthropic-api", "date": "2026-11-24"},
@@ -119,7 +124,21 @@
     {"model": "gpt-5.6-luna", "tier": "flex", "input": 0.1, "cachedInput": 0.01, "output": 0.6, "until": "2026-12-19", "source": "openai-api", "date": "2026-11-24"},
     {"model": "gpt-5.6-luna", "tier": "fast", "input": 0.4, "cachedInput": 0.04, "output": 2.4, "until": "2026-12-19", "source": "openai-api", "date": "2026-11-24"},
     {"model": "gpt-6.1-terra", "tier": "standard", "input": 1, "cachedInput": 0.05, "output": 5, "until": "2026-12-19", "source": "openai-api", "date": "2026-11-24"},
-    {"model": "gpt-6.1-terra", "tier": "flex", "input": 0.5, "cachedInput": 0.025, "output": 2.5, "cacheWrite30m": 0.625, "cacheWrite12h": 1.25, "source": "openai-api", "date": "2026-11-24"}
+    {"model": "gpt-6.1-terra", "tier": "flex", "input": 0.5, "cachedInput": 0.025, "output": 2.5, "cacheWrite30m": 0.625, "cacheWrite12h": 1.25, "source": "openai-api", "date": "2026-11-24"},
+    {"model": "gemini-4-neon", "tier": "standard", "input": 3, "cachedInput": 0.15, "output": 15, "until": "2027-01-11", "source": "gemini-api", "date": "2026-12-22"},
+    {"model": "gemini-4-neon", "tier": "standard", "input": 3, "cachedInput": 0.15, "output": 15, "cacheWrite5m": 3.75, "cacheWrite1h": 3.75, "effectiveFrom": "2027-01-12", "source": "gemini-api", "date": "2026-12-22"},
+    {"model": "gemini-4-hydrogen", "tier": "standard", "input": 1.5, "cachedInput": 0.075, "output": 7.5, "until": "2027-01-11", "source": "gemini-api", "date": "2026-12-22"},
+    {"model": "gemini-4-hydrogen", "tier": "standard", "input": 1.5, "cachedInput": 0.075, "output": 7.5, "cacheWrite5m": 1.875, "cacheWrite1h": 1.875, "effectiveFrom": "2027-01-12", "source": "gemini-api", "date": "2026-12-22"},
+    {"model": "gemini-4-argon", "tier": "standard", "input": 4, "cachedInput": 0.2, "output": 20, "until": "2027-01-11", "source": "gemini-changelog", "date": "2026-12-22"},
+    {"model": "gemini-4-argon", "tier": "standard", "input": 4, "cachedInput": 0.2, "output": 20, "cacheWrite5m": 5, "cacheWrite1h": 5, "effectiveFrom": "2027-01-12", "source": "gemini-changelog", "date": "2026-12-22"},
+    {"model": "gemini-3.8-flash", "tier": "standard", "input": 0.75, "cachedInput": 0.075, "output": 3.75, "until": "2026-12-31", "source": "gemini-api", "date": "2026-12-22"},
+    {"model": "gemini-3.8-flash", "tier": "standard", "input": 1.5, "cachedInput": 0.15, "output": 7.5, "effectiveFrom": "2027-01-01", "source": "gemini-api", "date": "2026-12-22"}
+  ],
+  "unpriced": [
+    {"model": "auto", "reason": "Copilot's model selector: the model that answers is picked per request and priced under its own id."},
+    {"model": "gemini-pro-orchestrator-neon", "reason": "An Antigravity Orchestrator preset that runs a planner and an executor model; Google publishes no rate for the preset."},
+    {"model": "gemini-pro-orchestrator-g1-pro", "reason": "An Antigravity Orchestrator preset that runs a planner and an executor model; Google publishes no rate for the preset."},
+    {"model": "gpt-oss-120b-medium", "reason": "Open-weight model: neither OpenAI's nor Google Cloud's pricing pages publish a per-token API price for it."}
   ],
   "meter": [
     {"engine": "codex", "model": "gpt-6.2-astra", "tier": "fast", "times": 2, "source": "codex-pricing", "date": "2026-11-24"},

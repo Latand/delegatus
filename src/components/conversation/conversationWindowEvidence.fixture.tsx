@@ -1910,6 +1910,13 @@ const UNCONFIRMED_COPY = {
   },
 } as const;
 const UNCONFIRMED_AT = "2026-12-18T21:30:00.000Z";
+/* `?cut=1`: one owed message longer than a receipt's summary. Its receipt
+   holds the first 240 characters, as the journal cuts them; the stubbed read
+   answers the whole of it, as the registry does. */
+const UNCONFIRMED_LONG = {
+  en: "The storage check is finished. The migration ran on a copy of the full history in four minutes and the board opened with every task in place. Two older releases were tried as a rollback, and both read the new files without an error. One point is left: the settings page shows the previous version until it is reloaded.",
+  uk: "Перевірку сховища завершено. Міграція пройшла на копії повної історії за чотири хвилини, і дошка відкрилася з усіма задачами на місці. Для відкату перевірено два старіші випуски, обидва читають нові файли без помилок. Лишилося одне: сторінка налаштувань показує попередню версію, доки її не перезавантажити.",
+} as const;
 const WAITING_KEY = "waiting-key";
 
 /** The navigator at the place it holds in the composer's row, on the newest of `total` own messages. */
@@ -1934,7 +1941,8 @@ function UnconfirmedDeliveryFixture() {
   const [receiptsOpen, setReceiptsOpen] = useState(false);
   const [receiptsDrawn, setReceiptsDrawn] = useState(false);
   const owedCount = Math.min(3, Math.max(0, Number(params.get("count") ?? "3")));
-  const [receipts, setReceipts] = useState<RuntimeReceipt[]>(() => copy.owed.slice(0, owedCount).map((text, index) => ({
+  const [receipts, setReceipts] = useState<RuntimeReceipt[]>(() => (params.get("cut") === "1"
+    ? [UNCONFIRMED_LONG[locale === "uk" ? "uk" : "en"].slice(0, 240)] : copy.owed.slice(0, owedCount)).map((text, index) => ({
     operationId: `unconfirmed-m${index + 1}`, idempotencyKey: `unconfirmed-m${index + 1}-key`, conversationId: UNCONFIRMED_CONVERSATION,
     kind: "send", status: "failed", text, revision: 3,
     at: new Date(Date.parse(UNCONFIRMED_AT) + index * 60_000).toISOString(),
@@ -2050,6 +2058,8 @@ function installWaitingRead() {
   window.fetch = (async (input, init) => {
     const url = new URL(String(input), location.origin);
     if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
+    if (url.searchParams.get("text") === "1") return Response.json({ operatorMessages: [], texts: url.searchParams.getAll("operationId")
+      .map((operationId) => ({ operationId, text: UNCONFIRMED_LONG[params.get("lang") === "uk" ? "uk" : "en"] })) });
     const keys = url.searchParams.getAll("submissionId");
     return Response.json({ operatorMessages: keys.map((submissionId, i) => ({ conversationId: UNCONFIRMED_CONVERSATION, submissionId,
       operationId: url.searchParams.getAll("operationId")[i], ...waitingRecord.current })) });

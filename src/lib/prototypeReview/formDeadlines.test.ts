@@ -193,6 +193,17 @@ test("only a form Legatus can settle with recommendations alone qualifies for a 
   expect(readFormDeadline(form.id)).toBeNull();
 });
 
+test("a question Legatus asked the operator refuses its direct answer and still takes the recommendation at its deadline", async () => {
+  const clock = fakeClock();
+  const own = await publishPrototype({ clientRequestId: "own-question", title: "Legatus asks the operator", questions }, null, { conversationId: LEGATUS }, PROJECT);
+  expect(() => decidePrototype({ kind: "legatus", conversationId: LEGATUS, authorize() {} }, null,
+    { reviewId: own.id, chosen: [], comment: "", skip: true }, world)).toThrow("Legatus cannot decide this form");
+  await setDeadline(own.id, 5);
+  clock.advance(5 * MINUTE);
+  expect(await fireFormDeadline(own.id, { ...clock.ports, deliver: async () => {} })).toBe("decided");
+  expect(findPrototypeRound(null, own.id)?.decision?.decidedBy).toMatchObject({ kind: "legatus", via: "deadline" });
+});
+
 test("a task can reuse a seat approval question ID for direct and timed recommendations", async () => {
   const clock = fakeClock();
   const task = boardTask("task-approval-question");

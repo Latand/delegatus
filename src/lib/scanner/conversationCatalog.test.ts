@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import type { ConversationCatalogEntry } from "./conversationCatalog";
-import { catalogEntryToFileEntry, conversationCatalogGeneration, conversationCatalogProjectsSnapshot, ExpiredConversationCatalogCursorError, loadConversationCatalogPage, paginateConversationCatalog, replaceConversationCatalog } from "./conversationCatalog";
+import { catalogEntryToFileEntry, continueConversationSearch, conversationCatalogGeneration, conversationCatalogProjectsSnapshot, ExpiredConversationCatalogCursorError, loadConversationCatalogPage, paginateConversationCatalog, replaceConversationCatalog } from "./conversationCatalog";
 import { schemeWindowConfig, selectSchemeWindow } from "./schemeWindow";
 
 function entry(index: number, project = "viewer"): ConversationCatalogEntry {
@@ -184,4 +184,45 @@ test("a pagination cursor is bound to its member and permission snapshot", () =>
   expect(() => paginateConversationCatalog([], { cursor: first.nextCursor, authorityScope: "member-a:workspace-b" })).toThrow(ExpiredConversationCatalogCursorError);
   expect(() => paginateConversationCatalog([], { cursor: first.nextCursor })).toThrow(ExpiredConversationCatalogCursorError);
   expect(paginateConversationCatalog([], { cursor: first.nextCursor, authorityScope: "member-a:workspace-a" }).items).toHaveLength(4);
+});
+
+test("a cursor of an interrupted search resumes it once, even from an empty page", async () => {
+  const rows = [9, 8, 7, 6].map((index) => entry(index));
+  const first = paginateConversationCatalog([], { limit: 2, unsearched: { query: "conversation", paths: rows.map((row) => row.path) } });
+  expect(first).toMatchObject({ items: [], total: 0, partial: true });
+  expect(first.nextCursor).toBeString();
+
+  const asked: string[][] = [];
+  const resume = (matches: ConversationCatalogEntry[], left: ConversationCatalogEntry[]) =>
+    async ({ query, paths }: { query: string; paths: readonly string[] }) => {
+      asked.push([query, ...paths]);
+      return { matches, unsearched: left.length ? { query, paths: left.map((row) => row.path) } : undefined };
+    };
+  // Two readers of one cursor search the same stretch; it is recorded once.
+  await Promise.all([1, 2].map(() => continueConversationSearch({ cursor: first.nextCursor, limit: 2 }, resume(rows.slice(0, 3), rows.slice(3)))));
+  const second = paginateConversationCatalog([], { limit: 2, cursor: first.nextCursor });
+  expect(second).toMatchObject({ total: 3, partial: true });
+  expect(second.items.map((row) => row.path)).toEqual([rows[0]!.path, rows[1]!.path]);
+  expect(asked).toEqual([1, 2].map(() => ["conversation", ...rows.map((row) => row.path)]));
+
+  // Another member's cursor and an already filled page search nothing.
+  await continueConversationSearch({ cursor: second.nextCursor, limit: 2, authorityScope: "someone-else" }, resume([], []));
+  await continueConversationSearch({ cursor: first.nextCursor, limit: 2 }, resume([], []));
+  expect(asked).toHaveLength(2);
+
+  await continueConversationSearch({ cursor: second.nextCursor, limit: 2 }, resume(rows.slice(3), []));
+  const third = paginateConversationCatalog([], { limit: 2, cursor: second.nextCursor });
+  expect(third.items.map((row) => row.path)).toEqual([rows[2]!.path, rows[3]!.path]);
+  expect(third).toMatchObject({ total: 4, nextCursor: null });
+  expect(third.partial).toBeUndefined();
+});
+
+test("unfinished searches have an aggregate bound of their own", () => {
+  const paths = Array.from({ length: 90_000 }, (_, index) => `/sessions/${index}.jsonl`);
+  const open = () => paginateConversationCatalog([], { unsearched: { query: "q", paths } });
+  const first = open();
+  const second = open();
+  open();
+  expect(() => paginateConversationCatalog([], { cursor: first.nextCursor })).toThrow(ExpiredConversationCatalogCursorError);
+  expect(paginateConversationCatalog([], { cursor: second.nextCursor }).partial).toBe(true);
 });

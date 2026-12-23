@@ -2,7 +2,7 @@ import { createInterface } from "node:readline";
 import type { ChildProcess } from "node:child_process";
 import { leasedHelperInput, endLeasedHelper } from "@/lib/helperLease";
 import { endedByKernel } from "@/lib/maintenance/backgroundPriority";
-import { recordPass, recordWaiting, type PassOutcome } from "@/lib/maintenance/passLedger";
+import { recordPass, recordPassOpened, recordWaiting, type PassOutcome } from "@/lib/maintenance/passLedger";
 import { SweepWalkDeferred, sweepPressureCheckpoint, withSweepWalk } from "@/lib/pipelines/sweepWalkAdmission";
 import { sweepMonotonicNow } from "@/lib/runtime/attemptTempDeadline";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -43,14 +43,15 @@ export async function runRetentionPass(launcherRecord: LauncherRecord, inputs: R
     options.signal?.throwIfAborted();
     const launch = options.launch ?? retentionWorkerLaunch();
     const startedAt = Date.now();
+    recordPassOpened("release-retention", new Date(startedAt).toISOString());
     let overMemory = false;
     let reportFailure: (error: Error) => void = () => {};
     const child: ChildProcess = spawnRetentionHelper(launch, ["--retention-pass"], () => {
       overMemory = true;
       reportFailure(new Error("retention pass exceeded its memory cap"));
     });
-    const record = (outcome: PassOutcome, removed: number, errors: number) => recordPass("release-retention",
-      { at: new Date().toISOString(), outcome, removed, errors, durationMs: Date.now() - startedAt }, { backoff: false });
+    const record = (outcome: PassOutcome, removed: number, errors: number, reason?: string) => recordPass("release-retention",
+      { at: new Date().toISOString(), outcome, removed, errors, durationMs: Date.now() - startedAt, ...(reason ? { reason: reason.slice(0, 300) } : {}) }, { backoff: false });
     const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
     let cancelDeadline: (() => void) | undefined;
     let abort: (() => void) | undefined;
@@ -104,7 +105,7 @@ export async function runRetentionPass(launcherRecord: LauncherRecord, inputs: R
       });
     } catch (error) {
       if (error instanceof SweepWalkDeferred && error.reason !== "backoff") recordWaiting("release-retention", error.reason, new Date().toISOString());
-      else if (!options.signal?.aborted) record(overMemory ? "memory-cap" : "failed", 0, 1);
+      else if (!options.signal?.aborted) record(overMemory ? "memory-cap" : "failed", 0, 1, error instanceof Error ? error.message : String(error));
       throw error;
     } finally {
       cancelDeadline?.();

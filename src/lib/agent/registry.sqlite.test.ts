@@ -3,12 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { AgentRegistry, normalizeRegistry, RegistryParityError, type SeatChildrenAnchor } from "./registry";
+import { AgentRegistry, normalizeRegistry, RegistryParityError, type DeliveryOperationOwner, type SeatChildrenAnchor } from "./registry";
 import { RegistryMutationRetryLimitError, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
 
 const CHILD = path.join(import.meta.dir, "registry.sqliteChild.ts");
@@ -898,6 +898,69 @@ test("SQLite restart derives and persists explicit operation ownership before to
     null,
     command,
   )).toMatchObject({ id: original.id, state: "delivered", command });
+});
+
+test.each(["off", "sqlite"] as const)("retention keeps the receipts an open alarm refers to (%s store)", async (sqliteMode) => {
+  const { recordSendFailureNotice, cancelSendFailureNotice } = await import("@/lib/runtime/sendFailureNotice");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-registry-alarm-retention-"));
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(directory, "state");
+  fs.mkdirSync(process.env.LLV_STATE_DIR);
+  let clock = Date.parse("2026-12-05T09:00:00.000Z");
+  setSystemTime(clock);
+  const filename = path.join(directory, "agent-registry.json");
+  let store = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "off" });
+  try {
+    const recipient = store.ensureConversation("codex", "/sessions/alarm-recipient.jsonl", "default");
+    const sender = store.ensureConversation("codex", "/sessions/alarm-sender.jsonl", "default");
+    const settle = (operationId: string, disposition: "unverified" | "lost" | undefined, fromAgent = false) => {
+      clock += 1_000; setSystemTime(clock);
+      const held = store.holdDelivery(recipient.id, operationId, operationId, "text", [], null, { operationId,
+        ...(fromAgent ? { origin: { kind: "agent" as const, role: "reviewer", conversationId: sender.id } } : {}) });
+      store.recordDeliveryOutcome(held.id, "failed", "fixture failure", disposition);
+    };
+    settle("counted-without-disposition", undefined);
+    settle("warned", "lost", true);
+    settle("warning-closed", "lost", true);
+    settle("plain", "lost");
+    recordSendFailureNotice(store, "warned", "failed", "fixture failure");
+    recordSendFailureNotice(store, "warning-closed", "failed", "fixture failure");
+    cancelSendFailureNotice("warning-closed");
+    /* 205 newer failures, copied from the plain one in a single write. */
+    store.close();
+    const file = JSON.parse(fs.readFileSync(filename, "utf8")) as { heldDeliveries: object; deliveryOperationOwners: Record<string, DeliveryOperationOwner> };
+    file.heldDeliveries = {};
+    for (let index = 0; index < 205; index += 1) {
+      clock += 1_000;
+      const at = new Date(clock).toISOString();
+      const owner = structuredClone(file.deliveryOperationOwners.plain!);
+      file.deliveryOperationOwners[`newer-${index}`] = { ...owner, clientMessageId: `newer-${index}`, deliveryId: `newer-delivery-${index}`,
+        command: { ...owner.command, operationId: `newer-${index}` }, createdAt: at, settledAt: at };
+    }
+    fs.writeFileSync(filename, JSON.stringify(file));
+    store = new AgentRegistry(filename, undefined, undefined, { sqliteMode });
+    store.compactDeliveryReservations();
+    const owners = () => Object.keys(store.snapshot().deliveryOperationOwners);
+    expect(owners()).toHaveLength(200);
+    expect(owners()).toContain("counted-without-disposition");
+    expect(owners()).toContain("warned");
+    expect(owners()).not.toContain("warning-closed");
+    expect(owners()).not.toContain("plain");
+    /* The count and the receipts behind it agree. */
+    expect(store.incomingDeliveryHealth(recipient.id)?.uncertain).toBe(1);
+    expect(store.unconfirmedDeliveryOwners(recipient.id).map(owner => owner.command.operationId)).toEqual(["counted-without-disposition"]);
+
+    /* Once the alarm closes, its receipt ages out like any other. */
+    cancelSendFailureNotice("warned");
+    settle("last", "lost");
+    store.compactDeliveryReservations();
+    expect(owners()).toHaveLength(200);
+    expect(owners()).not.toContain("warned");
+  } finally {
+    store.close(); setSystemTime();
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("terminal operation ownership stays bounded with recipient evidence in JSON and SQLite", () => {

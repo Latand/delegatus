@@ -598,6 +598,8 @@ export function resetAutoMergeForTests(): void {
   scheduleHost.__llvAutoMergeStartedAt = undefined;
   scheduleHost.__llvIssueDeliveryRunning = null;
   scheduleHost.__llvIssueDeliveryStartedAt = undefined;
+  scheduleHost.__llvPullRequestFramesRunning = null;
+  scheduleHost.__llvPullRequestFramesStartedAt = undefined;
 }
 
 /* ── One step of one lane ───────────────────────────────────────────────── */
@@ -2888,7 +2890,7 @@ export function finishBoardTask(taskId: string): TaskFinishOutcome {
 
 /* ── Scheduling from the controller cycle ───────────────────────────────── */
 
-const scheduleHost = globalThis as typeof globalThis & { __llvAutoMergeRunning?: Promise<unknown> | null; __llvPostMergeRunning?: Promise<unknown> | null; __llvAutoMergeStartedAt?: number; __llvIssueDeliveryRunning?: Promise<unknown> | null; __llvIssueDeliveryStartedAt?: number };
+const scheduleHost = globalThis as typeof globalThis & { __llvAutoMergeRunning?: Promise<unknown> | null; __llvPostMergeRunning?: Promise<unknown> | null; __llvAutoMergeStartedAt?: number; __llvIssueDeliveryRunning?: Promise<unknown> | null; __llvIssueDeliveryStartedAt?: number; __llvPullRequestFramesRunning?: Promise<unknown> | null; __llvPullRequestFramesStartedAt?: number };
 
 export function productionAutoMergePorts(overrides: Partial<AutoMergePorts> & Pick<AutoMergePorts, "loadPipelines">): AutoMergePorts {
   const run = overrides.run ?? githubRunner(os.tmpdir(), GH_TIMEOUT_MS);
@@ -2931,6 +2933,22 @@ export function productionAutoMergePorts(overrides: Partial<AutoMergePorts> & Pi
     log: (message, error) => console.error(message, error ?? ""),
     ...overrides,
   };
+}
+
+/** Screenshots reach a pull request on a schedule of their own: one sweep at a
+ * time, which no merge, stage or task finish waits for. */
+function schedulePullRequestFrames(ports: AutoMergePorts): void {
+  if (!ports.exec || scheduleHost.__llvPullRequestFramesRunning
+    || ports.now() - (scheduleHost.__llvPullRequestFramesStartedAt ?? -Infinity) < MERGE_SCHEDULE_DEBOUNCE_MS) return;
+  scheduleHost.__llvPullRequestFramesStartedAt = ports.now();
+  const { now, loadPipelines, run, exec, log } = ports;
+  const sweep = withViewerOperation("forge.sweep", async () => {
+    await yieldToRuntime();
+    const { sweepPullRequestFrames } = await import("@/lib/pipelines/pullRequestFrames");
+    await sweepPullRequestFrames({ now, loadPipelines, run, exec, log });
+  }).catch(error => ports.log?.("[pr frames] sweep failed", error))
+    .finally(() => { if (scheduleHost.__llvPullRequestFramesRunning === sweep) scheduleHost.__llvPullRequestFramesRunning = null; });
+  scheduleHost.__llvPullRequestFramesRunning = sweep;
 }
 
 /** Fire-and-forget: one ordinary merge sweep, with recovery owned per merge.
@@ -2984,6 +3002,7 @@ export function scheduleAutoMerge(overrides: Partial<AutoMergePorts> & Pick<Auto
       .finally(() => { if (scheduleHost.__llvIssueDeliveryRunning === issueRun) scheduleHost.__llvIssueDeliveryRunning = null; });
     scheduleHost.__llvIssueDeliveryRunning = issueRun;
   }
+  schedulePullRequestFrames(ports);
   // Recovery has per-merge ownership and durable polling reservations. Start
   // it on every tick, even while ordinary merge reads or task finishes wait.
   const recovery = sweepPostMerge({

@@ -593,6 +593,7 @@ async function projectionFor(
             ...(fromFile ? { snapshotFile: persistedSnapshot } : { snapshot }),
             ...(board ? { boardEpoch: epoch } : {}),
             ...(summary ? { deltaScope: createHash("sha1").update(scopeKey).digest("hex") } : {}),
+            ...(scopeKey === projectionScopeKey(undefined, true, false) ? { holdBoard: true as const } : {}),
           }, undefined, summary ? previous : undefined));
           // Result-file transport recovers independently of state-data writes.
           // The body may itself report a state write failure from the worker.
@@ -975,7 +976,7 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
 
 /** The operator's summary representation, sharing the poll's scan and cache.
     Internal reads neither mark presence nor run the board migration. */
-async function operatorBoardBody(signal?: AbortSignal): Promise<string> {
+async function operatorBoardBody(signal?: AbortSignal): Promise<{ body: string; etag: string }> {
   signal?.throwIfAborted();
   const request = new Request("http://localhost/api/files?view=summary");
   const scan = await cachedFileScan(undefined, undefined, Date.now(), undefined, undefined, { copySnapshot: false });
@@ -983,17 +984,19 @@ async function operatorBoardBody(signal?: AbortSignal): Promise<string> {
   const scope = projectionScopeKey(undefined, true, false);
   const cached = projectionCache().get(scope)?.representation;
   const projected = filesystemExhausted() && cached ? { representation: cached } : await projectionFor(scope, projectionKeys(projectionBaseKey(scan, undefined)), request, scan, true, false, undefined, "internal");
-  return projected.representation.body;
+  return { body: projected.representation.body, etag: projected.representation.etag };
 }
 
 
 export async function operatorBoardRepresentation(signal?: AbortSignal): Promise<import("@/lib/attention/needsYouRead").NeedsYouBody> {
-  const body = await operatorBoardBody(signal);
+  const { body } = await operatorBoardBody(signal);
   signal?.throwIfAborted();
   return JSON.parse(body);
 }
 
 /** The exact panel representation, decoded and reduced outside the Viewer. */
 export async function operatorSeatAgenda(project: string, seatConversationId?: string, pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses): Promise<import("@/lib/monitor/types").SeatTickAgendaInput> {
-  return seatAgendaInWorker(await operatorBoardBody(), project, Date.now() / 1000, undefined, seatConversationId, pauses);
+  const { body, etag } = await operatorBoardBody();
+  return seatAgendaInWorker(body, project, Date.now() / 1000, undefined, seatConversationId, pauses,
+    { scope: createHash("sha1").update(projectionScopeKey(undefined, true, false)).digest("hex"), etag });
 }
