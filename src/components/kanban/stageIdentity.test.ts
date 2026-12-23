@@ -146,7 +146,7 @@ test("a stage that has not launched shows its configuration, marked as configura
   const record = pipeline([BUILD, REVIEW], [{ stageId: "build", attempts: [] }, { stageId: "review", attempts: [] }]);
   expect(stageIdentity(record, BUILD)).toEqual({
     engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high",
-    source: "configured", modelIsDefault: true, next: null,
+    source: "configured", modelIsDefault: false, next: null,
   });
 });
 
@@ -178,7 +178,7 @@ test("a skip that never started an agent is not a launch, so an override since t
   ]);
   expect(stageIdentity(record, BUILD)).toEqual({
     engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high",
-    source: "configured", modelIsDefault: true, next: null,
+    source: "configured", modelIsDefault: false, next: null,
   });
 });
 

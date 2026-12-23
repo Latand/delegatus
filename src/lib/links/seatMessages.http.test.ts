@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
+import { LEGATUS_ROUTE } from "./seatMessageContract";
 import { createLinkTestInstalls } from "./testInstalls";
 import { meter } from "./wireMeter";
 
@@ -140,7 +141,7 @@ test("linked seats exchange attributed messages in both directions with one dura
   expect(messages[0]!.command.origin).not.toHaveProperty("conversationId");
   const receipt = await request(a, `/test/seat-receipt?operationId=${sent.body.operationId}`);
   expect(receipt.body).toMatchObject({ state: "accepted", recipient: "remote-project-seat" });
-  expect(receipt.body.deliveryNote).toContain("To reach Legatus, use the local Legatus channel.");
+  expect(receipt.body.deliveryNote).toContain(LEGATUS_ROUTE);
   const peer = ((await request(b, "/api/links/grants")).body.grants as { install?: string; id: string; label: string }[])[0]!;
   expect((await request(b, "/test/seat-send", "POST", { project: key, machine: peer.label, text: "I will wait for the lock.", clientMessageId: "fixture-seat-answer" })).status).toBe(200);
   await sync(a, id);
