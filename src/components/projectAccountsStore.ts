@@ -32,9 +32,13 @@ export interface ProjectAccountsStore {
   getSnapshot: () => ProjectAccountsSnapshot;
   subscribe: (listener: () => void) => () => void;
   read: () => Promise<void>;
-  choose: (engine: ProjectAccountsEngine, accountIds: string[] | null) => void;
+  /** `accounts` is every account the choice was made from. */
+  choose: (engine: ProjectAccountsEngine, accountIds: string[] | null, accounts: readonly string[]) => void;
   dismissFailure: (engine: ProjectAccountsEngine) => void;
 }
+
+/** One choice, with what its maker was looking at. */
+interface QueuedChoice { accountIds: string[] | null; workspace: string[] | null; accounts: readonly string[] }
 
 const without = <T extends object>(record: T, key: keyof T): T => {
   const rest = { ...record };
@@ -51,7 +55,7 @@ export function createProjectAccountsStore(project: string): ProjectAccountsStor
   };
   /** Counts reads and landed saves: a read answers only if nothing newer did. */
   let version = 0;
-  const queued = new Map<ProjectAccountsEngine, string[] | null>();
+  const queued = new Map<ProjectAccountsEngine, QueuedChoice>();
   const saving = new Set<ProjectAccountsEngine>();
 
   const read = async () => {
@@ -83,13 +87,15 @@ export function createProjectAccountsStore(project: string): ProjectAccountsStor
     return true;
   };
 
-  const save = async (engine: ProjectAccountsEngine, accountIds: string[] | null): Promise<ProjectChoiceFailure | null> => {
-    const expected = snapshot.view?.engines.find((item) => item.engine === engine)?.bound ?? null;
+  const blockOf = (engine: ProjectAccountsEngine) => snapshot.view?.engines.find((item) => item.engine === engine);
+
+  const save = async (engine: ProjectAccountsEngine, { accountIds, workspace, accounts }: QueuedChoice): Promise<ProjectChoiceFailure | null> => {
+    const expected = blockOf(engine)?.bound ?? null;
     try {
       const response = await fetch(ROUTE, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "choose", project, engine, accountIds, expected }),
+        body: JSON.stringify({ action: "choose", project, engine, accountIds, expected, expectedWorkspace: workspace, expectedAccounts: accounts }),
       });
       const body = await response.json().catch(() => null) as { error?: unknown; project?: unknown } | null;
       const landed = land(engine, body?.project);
@@ -104,9 +110,9 @@ export function createProjectAccountsStore(project: string): ProjectAccountsStor
     saving.add(engine);
     let failure: ProjectChoiceFailure | null = null;
     while (queued.has(engine) && !failure) {
-      const accountIds = queued.get(engine)!;
+      const choice = queued.get(engine)!;
       queued.delete(engine);
-      failure = await save(engine, accountIds);
+      failure = await save(engine, choice);
     }
     queued.delete(engine);
     saving.delete(engine);
@@ -125,8 +131,8 @@ export function createProjectAccountsStore(project: string): ProjectAccountsStor
       return () => { listeners.delete(listener); };
     },
     read,
-    choose: (engine, accountIds) => {
-      queued.set(engine, accountIds);
+    choose: (engine, accountIds, accounts) => {
+      queued.set(engine, { accountIds, workspace: blockOf(engine)?.workspace ?? null, accounts });
       patch({ drafts: { ...snapshot.drafts, [engine]: accountIds }, failures: without(snapshot.failures, engine) });
       if (!saving.has(engine)) void drain(engine);
     },

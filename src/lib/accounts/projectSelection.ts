@@ -39,8 +39,9 @@ import {
  * 6. **The lazy active-account migration** on the delivery path —
  *    `requestConversationMigrationToActiveAccount`. → same, for one conversation,
  *    and it moves nothing while `placedAccountHolds` keeps the conversation on
- *    its own account, unless the operator switched the whole engine while the
- *    conversation was inactive (`EngineRoute.switchOnMessage`).
+ *    its own account, which a changed project list does not end, unless the
+ *    operator switched the whole engine while the conversation was inactive
+ *    (`EngineRoute.switchOnMessage`).
  * 7. **The one-click reseat** — `chooseProjectReseatTarget`. Drawn from the pool;
  *    it keeps its own STRICTER capacity bar (real headroom, not merely "not
  *    exhausted"), because a successor seat picked on a nearly spent account is
@@ -295,12 +296,37 @@ export interface AutomaticAccountTargetInput {
   inactiveIds?: readonly string[];
 }
 
+type OneAccountInput = Omit<AutomaticAccountTargetInput, "targetId" | "bindings">;
+
+/** The paid-credit guard on one account, unless Turbo's approval covers it for this project. */
+function creditGuardBlock(input: OneAccountInput, accountId: string) {
+  const block = accountCreditGuardBlock(input.engine, accountId, input.observations.find(item => item.accountId === accountId)?.limits);
+  return block && !turboCreditExemptFor(input.project, accountId, input.now) ? block : null;
+}
+
+/** Whether one account named by its id has room for this work. */
+function accountCapacity(input: OneAccountInput, accountId: string) {
+  return selectHeadlessAccount(
+    /* `authPresent` is asserted rather than read from a catalog on purpose:
+       this seam judges CAPACITY, and the observation itself reports a signed
+       out account as unavailable. Whether the target's home exists at all is
+       the migration's own question and it answers it where it resolves the
+       account, not here. */
+    [{ id: accountId, authPresent: true }],
+    [...input.observations],
+    accountId,
+    [],
+    input.now,
+    input.model,
+    id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
+  );
+}
+
 export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput): ProjectAccountSelection {
   const allowed = allowedAccountIdsForProject(input.project, input.engine, input.bindings);
   const targetId = input.targetId.trim();
   if (selectionInactiveIds(input.engine, input.inactiveIds).has(targetId)) return { kind: "inactive", accountId: targetId, allowedAccountIds: allowed ?? [] };
-  const blocked = accountCreditGuardBlock(input.engine, targetId, input.observations.find(item => item.accountId === targetId)?.limits);
-  const guarded = blocked && !turboCreditExemptFor(input.project, targetId, input.now) ? blocked : null;
+  const guarded = creditGuardBlock(input, targetId);
   if (guarded) return { kind: "exhausted", ...guarded, allowedAccountIds: allowed ?? [targetId] };
   if (allowed === null) {
     /* An unbound migration already names its target. Preserve its historical
@@ -316,20 +342,7 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
       accounts: allowed.filter(id => !fallbackIds.includes(id)).map(id => ({ id, authPresent: true })) });
     if (primary.kind === "available") return { kind: "unavailable", allowedAccountIds: allowed };
   }
-  const selected = selectHeadlessAccount(
-    /* `authPresent` is asserted rather than read from a catalog on purpose:
-       this seam judges CAPACITY, and the observation itself reports a signed
-       out account as unavailable. Whether the target's home exists at all is
-       the migration's own question and it answers it where it resolves the
-       account, not here. */
-    [{ id: targetId, authPresent: true }],
-    [...input.observations],
-    targetId,
-    [],
-    input.now,
-    input.model,
-    id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
-  );
+  const selected = accountCapacity(input, targetId);
   if (selected.kind === "available") return { kind: "available", accountId: targetId };
   return selected.kind === "exhausted"
     ? { kind: "exhausted", resetsAt: selected.resetsAt, allowedAccountIds: allowed }
@@ -341,14 +354,17 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
  * points elsewhere. The launch picked this account by room, and routing only
  * broke a tie there, so a later send that moves it onto the routed account
  * undoes the placement for no reason and pays for a migration. An account that
- * is still allowed and still has room keeps the work; one the pool dropped,
- * the operator hid, that is signed out or confirmed full lets the move go
- * ahead.
+ * still has room keeps the work; one the operator hid, that is signed out or
+ * confirmed full lets the move go ahead.
  *
- * Launches of an unbound project are placed by the same ranking over every
- * listed account, so the answer is the same with a binding and without one.
+ * The project's list is not asked. It decides what new launches may take, and
+ * running work keeps its account when the list drops it
+ * (docs/design/project-accounts.md), so the answer is the same with a binding,
+ * without one and after one changed.
  */
-export function placedAccountHolds(input: Omit<AutomaticAccountTargetInput, "targetId"> & { accountId: string }): boolean {
-  return selectProjectAccount({ ...input, accounts: [{ id: input.accountId, authPresent: true }],
-    requestedId: input.accountId, requireCapacity: true }).kind === "available";
+export function placedAccountHolds(input: Omit<AutomaticAccountTargetInput, "targetId" | "bindings"> & { accountId: string }): boolean {
+  const { accountId } = input;
+  return !selectionInactiveIds(input.engine, input.inactiveIds).has(accountId)
+    && creditGuardBlock(input, accountId) === null
+    && accountCapacity(input, accountId).kind === "available";
 }

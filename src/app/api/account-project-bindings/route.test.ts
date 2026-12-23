@@ -268,15 +268,19 @@ test.each(["off", "sqlite"] as const)("the %s view follows routing and quota cha
   }
 });
 
+const choose = (accountIds: unknown, expected: unknown, over: Record<string, unknown> = {}) => mutate({
+  action: "choose", engine: "claude", project: ATLAS, accountIds, expected, expectedWorkspace: null, expectedAccounts: [MAIN], ...over,
+});
+
 test("choosing accounts answers with the project's re-read view, and a list that moved answers with the current one", async () => {
-  const chosen = await mutate({ action: "choose", engine: "claude", project: ATLAS, accountIds: [MAIN], expected: null });
+  const chosen = await choose([MAIN], null);
   expect(chosen).toMatchObject({ status: 200, payload: { ok: true, changed: true, project: { engines: { claude: { restricted: true, bound: [MAIN] }, codex: { bound: null } } } } });
-  const stale = await mutate({ action: "choose", engine: "claude", project: ATLAS, accountIds: null, expected: null });
+  const stale = await choose(null, null);
   expect(stale).toMatchObject({ status: 409, payload: { error: "CHANGED", project: { engines: { claude: { bound: [MAIN] } } } } });
-  const empty = await mutate({ action: "choose", engine: "claude", project: ATLAS, accountIds: [], expected: [MAIN] });
+  const empty = await choose([], [MAIN]);
   expect(empty).toMatchObject({ status: 400, payload: { error: "INVALID_ACCOUNT" } });
   expect(accountProjectBindings()).toMatchObject([{ accountId: MAIN, project: ATLAS }]);
-  const any = await mutate({ action: "choose", engine: "claude", project: ATLAS, accountIds: null, expected: [MAIN] });
+  const any = await choose(null, [MAIN]);
   expect(any).toMatchObject({ status: 200, payload: { project: { engines: { claude: { restricted: false, bound: null } } } } });
 });
 
@@ -375,4 +379,27 @@ test("a turn somebody started on a named account outside the list says who and w
     defaults.mockRestore();
     setAgentRegistryForTests(previous);
   }
+});
+
+test("the view names every account, and leaving any account over a view that misses one is refused with the current view", async () => {
+  const claude = await import("@/lib/accounts/claude");
+  const account = claude.listClaudeAccounts()[0]!;
+  const catalog = spyOn(claude, "listClaudeAccounts").mockReturnValue([account, { ...account, id: "newer", label: "Newer" }]);
+  try {
+    const engines = { claude: { bound: null, accounts: [{ accountId: MAIN }, { accountId: "newer", label: "Newer" }] } };
+    expect(await read(ATLAS)).toMatchObject({ engines });
+    expect(await choose([MAIN], null)).toMatchObject({ status: 409, payload: { error: "CHANGED", project: { engines } } });
+    expect(await choose([MAIN], null, { expectedAccounts: undefined })).toMatchObject({ status: 400, payload: { error: "INVALID_ACCOUNT" } });
+    expect(accountProjectBindings()).toEqual([]);
+    expect(await choose([MAIN], null, { expectedAccounts: [MAIN, "newer"] })).toMatchObject({ status: 200, payload: { project: { engines: { claude: { bound: [MAIN], accounts: [{}, {}] } } } } });
+  } finally { catalog.mockRestore(); }
+});
+
+test("a workspace's list the caller did not see refuses the choice and answers with the inherited view", async () => {
+  const workspaces = await import("@/lib/team/workspaceDefaultsRead");
+  const inherited = spyOn(workspaces, "workspaceDefaultsForProject").mockReturnValue({ accounts: { claude: [MAIN, "other"], codex: [] }, reportChat: null, directiveChats: [] });
+  try {
+    expect(await choose([MAIN], null)).toMatchObject({ status: 409, payload: { error: "CHANGED", project: { engines: { claude: { bound: null, workspace: [MAIN, "other"] } } } } });
+    expect(accountProjectBindings()).toEqual([]);
+  } finally { inherited.mockRestore(); }
 });

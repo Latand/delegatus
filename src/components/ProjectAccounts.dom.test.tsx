@@ -451,3 +451,89 @@ test.each(["remove", "refreshLimits"] as const)("an account's %s reads the proje
   expect(server.control.reads).toBeGreaterThan(before);
   expect(host.querySelector("[data-next]")?.getAttribute("data-account-row")).toBe("moss");
 });
+
+const NEWER = { id: "newer", label: "Newcomer", health: "ready" as const };
+/** The tab has its accounts, then another device adds one; `reopen` opens the panel after it. */
+async function accountAddedElsewhere(scenario: ProjectAccountsScenario) {
+  const server = projectAccountsFixture(scenario);
+  serve(server.routes);
+  const host = await draw(<ProjectAccounts project={FIXTURE_PROJECT} />);
+  server.control.rows.push(NEWER);
+  await click(host.querySelector('[data-account-switch-engine="claude"] button'));
+  const box = (id: string) => host.querySelector<HTMLInputElement>(`[data-account-row="${id}"] [data-account-choice]`);
+  return { control: server.control, host, box, any: () => host.querySelector<HTMLInputElement>("[data-account-any]") };
+}
+
+test("an account added on another device gets its row as the panel opens, and unticking another keeps it", async () => {
+  const { control, box } = await accountAddedElsewhere("any");
+  expect(box("newer")?.checked).toBe(true);
+  await click(box("sun"));
+  expect(control.bound).toEqual(["kite", "moss", "snow", "sky", "newer", "bay"]);
+  expect(box("newer")?.checked).toBe(true);
+});
+
+test("unticking any account keeps an account added on another device", async () => {
+  const { control, any, box } = await accountAddedElsewhere("any");
+  await click(any());
+  expect(control.bound).toEqual(["kite", "moss", "sun", "snow", "sky", "newer", "bay"]);
+  expect(box("newer")?.checked).toBe(true);
+});
+
+test.each(["any", "open"] as const)("with the panel open on %s, an account the project's view names is read and gets a row", async (scenario) => {
+  const { control, row, tick } = await openPanel(scenario);
+  const { projectAccountsStore } = await import("./projectAccountsStore");
+  control.rows.push(NEWER);
+  await act(async () => projectAccountsStore(FIXTURE_PROJECT).read());
+  await settle();
+  expect(row("newer")).not.toBeNull();
+  expect(tick("newer").checked).toBe(scenario === "any");
+});
+
+test.each(["row", "any"] as const)("a %s tick over a view that misses a new account is put back, and the next one keeps the account", async (kind) => {
+  const { control, tick, any, alert } = await openPanel("any");
+  const press = () => click(kind === "row" ? tick("sun") : any());
+  control.rows.push(NEWER);
+  await press();
+  expect(control.bound).toBeNull();
+  expect(any()!.checked).toBe(true);
+  expect(alert()).toEqual([words("projectAccounts.saveChanged")]);
+  expect(tick("newer").checked).toBe(true);
+  await press();
+  expect(control.bound).toEqual(["kite", "moss", ...(kind === "row" ? [] : ["sun"]), "snow", "sky", "newer", "bay"]);
+  expect(alert()).toEqual([]);
+});
+
+test("a workspace's list set since the last read puts the tick back and is shown", async () => {
+  const { control, panel, tick, any, alert, groups } = await openPanel("any");
+  control.workspace = ["kite", "sun"];
+  await click(tick("sun"));
+  expect(control.seen).toEqual([{ workspace: null, accounts: ["kite", "moss", "sun", "snow", "sky", "bay"] }]);
+  expect(control.bound).toBeNull();
+  expect(any()).toBeNull();
+  expect(tick("sun").checked).toBe(true);
+  expect(groups()).toEqual({ here: ["kite", "sun"], elsewhere: ["moss", "snow", "sky"] });
+  expect(panel.querySelector("[data-project-accounts-inherited]")?.textContent).toBe(words("projectAccounts.inherited"));
+  expect(alert()).toEqual([words("projectAccounts.saveChanged")]);
+});
+
+test("a tick waiting behind a save stands on the workspace's list it was made over, not on the one that save answers with", async () => {
+  const { control, tick, groups } = await openPanel("open");
+  let release = () => {};
+  control.hold = new Promise((resolve) => { release = resolve; });
+  const fetched = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const answer = await fetched(input, init);
+    if (init?.method !== "POST" || control.workspace !== undefined) return answer;
+    /* The list is set just after the first save is recorded, and its answer already names it. */
+    control.workspace = ["kite", "sky"];
+    const view = await (await fetched(String(input) + `?project=${FIXTURE_PROJECT}`)).json();
+    return Response.json({ ok: true, changed: true, project: view });
+  }) as typeof fetch;
+  await click(tick("sun"));
+  await click(tick("snow"));
+  await act(async () => release());
+  await settle();
+  expect(control.seen.map((seen) => seen.workspace)).toEqual([null, null]);
+  expect(control.bound).toEqual(["kite", "moss", "sun"]);
+  expect(groups().here).toEqual(["kite"]);
+});

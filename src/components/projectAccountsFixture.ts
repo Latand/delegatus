@@ -35,6 +35,10 @@ export function projectAccountsFixture(initial: ProjectAccountsScenario = "open"
     /** Holds every save until it resolves. */
     hold: null as Promise<void> | null,
     saves: [] as { accountIds: string[] | null; expected: string[] | null }[],
+    /** What each save said it was looking at besides the project's own list. */
+    seen: [] as { workspace: string[] | null; accounts: string[] }[],
+    /** The workspace's list, when the scenario's own does not stand. */
+    workspace: undefined as string[] | null | undefined,
     calls: [] as { path: string; body: unknown }[],
     history: true,
     /** Who put the open turn on its account. */
@@ -42,7 +46,7 @@ export function projectAccountsFixture(initial: ProjectAccountsScenario = "open"
     reads: 0,
     reset(scenario: ProjectAccountsScenario, of: Engine = "claude") {
       Object.assign(control, {
-        scenario, engine: of, active: "moss", refuse: null, hold: null, saves: [], calls: [], history: true, actor: "operator", reads: 0,
+        scenario, engine: of, active: "moss", refuse: null, hold: null, saves: [], seen: [], workspace: undefined, calls: [], history: true, actor: "operator", reads: 0,
         rows: scenario === "empty" ? [] : CATALOG.map((row) => scenario === "exhausted" && row.week ? { ...row, week: [0, row.week[1]] } : { ...row }),
         bound: scenario === "any" || scenario === "idle" || scenario === "inherited" || scenario === "empty" ? null : scenario === "unavailable" ? ["sky"] : ["kite", "moss"],
       });
@@ -50,7 +54,7 @@ export function projectAccountsFixture(initial: ProjectAccountsScenario = "open"
   };
   control.reset(initial, engine);
 
-  const workspace = () => control.scenario === "inherited" || control.scenario === "within" ? ["kite", "sun"] : null;
+  const workspace = () => control.workspace !== undefined ? control.workspace : control.scenario === "inherited" || control.scenario === "within" ? ["kite", "sun"] : null;
   const allowed = () => {
     const list = workspace();
     return control.bound ? control.bound.filter((id) => !list || list.includes(id)) : list;
@@ -65,7 +69,7 @@ export function projectAccountsFixture(initial: ProjectAccountsScenario = "open"
     const carrying = quiet ? [] : [control.scenario === "same" ? "kite" : "sun", "snow", "sky", "departed"];
     return {
       engine: control.engine, restricted: pool !== null, allowed: ids.map(named), carrying: carrying.map(named), idle: quiet, outsidePool: [],
-      nextChosenAccountId: next?.id ?? null, launchable: next !== undefined, bound: control.bound, workspace: workspace(),
+      nextChosenAccountId: next?.id ?? null, launchable: next !== undefined, accounts: control.rows.map((row) => named(row.id)), bound: control.bound, workspace: workspace(),
       named: quiet ? [] : [{ accountId: "sun", at: new Date(at(21, 13, 6) * 1000).toISOString(), actor: control.actor, how: "launch" }],
       unfit: control.rows.filter((row) => row.health !== "ready").map((row) => ({ accountId: row.id, reason: row.health === "ended" ? "subscription_ended" : "signed_out" })),
     };
@@ -100,10 +104,16 @@ export function projectAccountsFixture(initial: ProjectAccountsScenario = "open"
         control.reads += 1;
         return control.scenario === "failed" ? Response.json({ error: "RECORD_UNREADABLE", bindings: [] }, { status: 409 }) : Response.json(view());
       }
-      const body = await recorded(request) as { accountIds: string[] | null; expected: string[] | null };
+      const body = await recorded(request) as { accountIds: string[] | null; expected: string[] | null; expectedWorkspace: string[] | null; expectedAccounts: string[] };
       control.saves.push({ accountIds: body.accountIds, expected: body.expected });
+      control.seen.push({ workspace: body.expectedWorkspace, accounts: body.expectedAccounts });
       if (control.hold) await control.hold;
       if (control.refuse) return Response.json({ error: control.refuse.error, ...(control.refuse.error === "CHANGED" ? { project: view() } : {}) }, { status: control.refuse.status });
+      /* The route's own guard: a choice made over a view that has moved is not recorded. */
+      const moved = JSON.stringify([...control.bound ?? []].sort()) !== JSON.stringify([...body.expected ?? []].sort())
+        || JSON.stringify(workspace()) !== JSON.stringify(body.expectedWorkspace)
+        || (control.bound === null && body.accountIds !== null && control.rows.some((row) => !body.expectedAccounts.includes(row.id)));
+      if (moved) return Response.json({ error: "CHANGED", project: view() }, { status: 409 });
       control.bound = body.accountIds;
       return Response.json({ ok: true, changed: true, project: view() });
     },

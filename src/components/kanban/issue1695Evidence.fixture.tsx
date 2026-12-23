@@ -2215,6 +2215,12 @@ const accountsBody = {
     mutationLocked: false, migration: null, autoBalance: null,
   },
 };
+/* `?signedout=<id>`: that Claude account has lost its sign-in. */
+const SIGNED_OUT = new URLSearchParams(location.search).get("signedout");
+if (SIGNED_OUT) {
+  accountsBody.claude.accounts = accountsBody.claude.accounts.map((row) => row.id === SIGNED_OUT
+    ? { ...row, authPresent: false, loginState: "idle", auth: { ...row.auth, state: "signed_out" } } : row);
+}
 /* `?railaccounts=N` (the compact footer, one line per account): each engine knows N accounts, the active one
    first. From the third on the readings are the states a line has to draw: an aged reading, and no reading at all. */
 const RAIL_ACCOUNTS = Number(new URLSearchParams(location.search).get("railaccounts")) || 0;

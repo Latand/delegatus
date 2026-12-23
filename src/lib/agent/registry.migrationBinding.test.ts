@@ -21,7 +21,7 @@ import path from "node:path";
  * and a migration that NAMES its target, which is a control and is carried out.
  *
  * A message moves nothing by itself while the conversation's own account has
- * room, with a binding or without one. An engine-wide switch the operator made
+ * room, whatever the project's list names. An engine-wide switch the operator made
  * reaches inactive conversations through its own record.
  *
  * Account and project names here are invented.
@@ -34,7 +34,7 @@ const PREVIOUS_STATE = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = STATE;
 
 const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
-const { accountProjectBindings, AccountProjectBindingsUnreadableError } = await import("@/lib/accounts/projectBindings");
+const { accountProjectBindings, AccountProjectBindingsUnreadableError, chooseProjectAccounts } = await import("@/lib/accounts/projectBindings");
 const { AgentRegistry } = await import("./registry");
 const { resetProjectAliasesForTests } = await import("@/lib/projects/aliases");
 const { BINDINGS_SOURCE, resetAccountCollectionsForTests } = await import("@/lib/accounts/accountsStore");
@@ -318,6 +318,43 @@ for (const binding of ["unbound", "bound"] as const) {
     expect(queuedTargets(full.store, full.ids)).toEqual({ [ATLAS]: TARGET });
   });
 }
+
+for (const before of ["any account", "a list of two"] as const) for (const turn of ["busy", "idle"] as const) {
+  test(`a ${turn} conversation stays on its account when the project's choice moves from ${before} to a list without it`, () => {
+    const { store, ids } = registryWith([ATLAS]);
+    const id = ids.get(ATLAS)! as never;
+    store.reconcileConversations([{
+      ...observation(ATLAS, ORIGIN_ACCOUNT), path: store.conversation(id)!.generations.at(-1)!.path,
+      turn: turn === "busy" ? { state: "busy", source: "assistant", terminalAt: null } : { state: "idle", source: "empty", terminalAt: null },
+      observedAt: "2026-08-30T09:01:00.000Z",
+    }]);
+    quota(store, ORIGIN_ACCOUNT, 20);
+    store.setEngineRouting("codex", TARGET);
+    const own = before === "any account" ? null : [TARGET, ORIGIN_ACCOUNT];
+    if (own) bind(own.map((accountId) => ({ project: ATLAS, accountId })));
+    expect(chooseProjectAccounts("codex", [TARGET], { accountIds: own, workspace: null, accounts: [TARGET, ORIGIN_ACCOUNT] },
+      ATLAS, [TARGET, ORIGIN_ACCOUNT])).toMatchObject({ ok: true, changed: true });
+
+    sendToEach(store, ids);
+    expect(queuedTargets(store, ids)).toEqual({ [ATLAS]: null });
+    expect(store.readOnlySnapshot().migrationIntents).toEqual({});
+  });
+}
+
+test("a conversation the project's list dropped still leaves an account that is full, and follows an engine-wide switch", () => {
+  const full = registryWith([ATLAS]);
+  bind([{ project: ATLAS, accountId: TARGET }]);
+  full.store.setEngineRouting("codex", TARGET);
+  quota(full.store, ORIGIN_ACCOUNT, 100);
+  sendToEach(full.store, full.ids);
+  expect(queuedTargets(full.store, full.ids)).toEqual({ [ATLAS]: TARGET });
+
+  const switched = registryWith([ATLAS]);
+  quota(switched.store, ORIGIN_ACCOUNT, 20);
+  operatorSwitch(switched.store);
+  sendToEach(switched.store, switched.ids);
+  expect(queuedTargets(switched.store, switched.ids)).toEqual({ [ATLAS]: TARGET });
+});
 
 function operatorSwitch(store: Registry, targetId = TARGET, scope: "active" | "all" = "active") {
   return store.commitMigrationIntent({ engine: "codex", targetId, origin: "manual", scope,

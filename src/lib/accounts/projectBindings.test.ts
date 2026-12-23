@@ -456,11 +456,15 @@ test("fallback binding persists, clears and defaults legacy rows to false", () =
   expect(accountProjectBindings().find(binding => binding.accountId === SHARED)?.fallback).toBe(true);
 });
 
+/** One choice for ATLAS over the list the caller saw, with no workspace and no other account around. */
+const choose = (accountIds: unknown, seen: unknown, now?: () => string) =>
+  chooseProjectAccounts("claude", accountIds, { accountIds: seen, workspace: null, accounts: [RESERVED, SHARED] }, ATLAS, [RESERVED, SHARED], now);
+
 test("choosing a project's accounts replaces its whole list at once and leaves other projects and engines alone", () => {
   bindAccountToProject("claude", RESERVED, ATLAS, () => "2026-12-01T09:00:00.000Z", true);
   bindAccountToProject("claude", RESERVED, BEACON);
   bindAccountToProject("codex", RESERVED, ATLAS);
-  const chosen = chooseProjectAccounts("claude", [SHARED, RESERVED], [RESERVED], ATLAS, () => "2026-12-02T09:00:00.000Z");
+  const chosen = choose([SHARED, RESERVED], [RESERVED], () => "2026-12-02T09:00:00.000Z");
   expect(chosen).toMatchObject({ ok: true, changed: true });
   const own = accountProjectBindings().filter((binding) => binding.project === ATLAS && binding.engine === "claude");
   /* The kept account keeps its whole row; the new one starts today. */
@@ -468,7 +472,7 @@ test("choosing a project's accounts replaces its whole list at once and leaves o
     { engine: "claude", accountId: RESERVED, project: ATLAS, createdAt: "2026-12-01T09:00:00.000Z", fallback: true },
     { engine: "claude", accountId: SHARED, project: ATLAS, createdAt: "2026-12-02T09:00:00.000Z", fallback: false },
   ]);
-  expect(chooseProjectAccounts("claude", [SHARED], [SHARED, RESERVED], ATLAS)).toMatchObject({ ok: true, changed: true });
+  expect(choose([SHARED], [SHARED, RESERVED])).toMatchObject({ ok: true, changed: true });
   expect(ownAccountIdsForProject(ATLAS, "claude")).toEqual([SHARED]);
   expect(ownAccountIdsForProject(BEACON, "claude")).toEqual([RESERVED]);
   expect(ownAccountIdsForProject(ATLAS, "codex")).toEqual([RESERVED]);
@@ -477,23 +481,35 @@ test("choosing a project's accounts replaces its whole list at once and leaves o
 test("choosing any account drops the list, and choosing nothing is refused rather than read as any", () => {
   bindAccountToProject("claude", RESERVED, ATLAS);
   for (const nothing of [[], [""], undefined, "all", [7]]) {
-    expect(chooseProjectAccounts("claude", nothing, [RESERVED], ATLAS)).toMatchObject({ ok: false, code: "INVALID_ACCOUNT" });
+    expect(choose(nothing, [RESERVED])).toMatchObject({ ok: false, code: "INVALID_ACCOUNT" });
   }
   expect(allowedAccountIdsForProject(ATLAS, "claude")).toEqual([RESERVED]);
-  expect(chooseProjectAccounts("claude", null, [RESERVED], ATLAS)).toMatchObject({ ok: true, changed: true });
+  expect(choose(null, [RESERVED])).toMatchObject({ ok: true, changed: true });
   expect(allowedAccountIdsForProject(ATLAS, "claude")).toBeNull();
-  expect(chooseProjectAccounts("claude", null, null, ATLAS)).toMatchObject({ ok: true, changed: false });
+  expect(choose(null, null)).toMatchObject({ ok: true, changed: false });
 });
 
 test("a choice made over a list that has since moved writes nothing", () => {
   bindAccountToProject("claude", RESERVED, ATLAS);
-  expect(chooseProjectAccounts("claude", [SHARED], null, ATLAS)).toMatchObject({ ok: false, code: "CHANGED" });
-  expect(chooseProjectAccounts("claude", null, [SHARED], ATLAS)).toMatchObject({ ok: false, code: "CHANGED" });
+  expect(choose([SHARED], null)).toMatchObject({ ok: false, code: "CHANGED" });
+  expect(choose(null, [SHARED])).toMatchObject({ ok: false, code: "CHANGED" });
   expect(ownAccountIdsForProject(ATLAS, "claude")).toEqual([RESERVED]);
 });
 
 test("a damaged record refuses a choice and stays as it was", () => {
   damage("{ not json");
-  expect(chooseProjectAccounts("claude", [SHARED], null, ATLAS)).toMatchObject({ ok: false, code: "RECORD_UNREADABLE" });
+  expect(choose([SHARED], null)).toMatchObject({ ok: false, code: "RECORD_UNREADABLE" });
   expect(() => accountProjectBindings()).toThrow(AccountProjectBindingsUnreadableError);
+});
+
+test("leaving any account is refused while an account exists that the caller did not see", () => {
+  const seen = { accountIds: null, workspace: null, accounts: [RESERVED, SHARED] };
+  const existing = [RESERVED, SHARED, "account-newer"];
+  expect(chooseProjectAccounts("claude", [SHARED], seen, ATLAS, existing)).toMatchObject({ ok: false, code: "CHANGED" });
+  expect(accountProjectBindings()).toEqual([]);
+  expect(chooseProjectAccounts("claude", [SHARED, "account-newer"], { ...seen, accounts: existing }, ATLAS, existing)).toMatchObject({ ok: true, changed: true });
+  /* A list already leaves new accounts out, so one more changes nothing about it. */
+  expect(chooseProjectAccounts("claude", [SHARED], { ...seen, accountIds: ["account-newer", SHARED] }, ATLAS, existing)).toMatchObject({ ok: true });
+  expect(chooseProjectAccounts("claude", [SHARED], { ...seen, accountIds: [SHARED], accounts: undefined }, ATLAS, existing)).toMatchObject({ ok: false, code: "INVALID_ACCOUNT" });
+  expect(ownAccountIdsForProject(ATLAS, "claude")).toEqual([SHARED]);
 });

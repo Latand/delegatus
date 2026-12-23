@@ -352,6 +352,7 @@ export function CopilotFooterRow({ limits, limitsAccountId, now, onChanged, dens
     if (consumePendingAccountPanel("copilot")) setOpen(true);
     return onAccountPanelRequest((request) => {
       if (request.engine !== "copilot") return;
+      consumePendingAccountPanel("copilot");
       setOpen(true);
       void load();
     });

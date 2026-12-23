@@ -57286,6 +57286,11 @@ describe("project accounts", () => {
         const row = (id: string) => page.locator(`[data-account-row="${id}"]`);
         const box = (id: string) => row(id).locator("[data-account-choice]");
         const order = () => page.locator("[data-account-group], [data-account-row]").evaluateAll((items) => items.map((item) => (item as HTMLElement).dataset.accountGroup ?? (item as HTMLElement).dataset.accountRow));
+        /* A tick is drawn before its save reaches the server. */
+        const savesOnServer = async (count: number) => {
+          for (const until = Date.now() + 5_000; control.saves.length < count && Date.now() < until;) await Bun.sleep(10);
+          return control.saves;
+        };
         const visit = async (state: Parameters<typeof control.reset>[0], engine: "claude" | "codex" = "claude") => {
           control.reset(state, engine);
           await page.goto(`${server.base}?scenario=project-accounts&state=${state}-${engine}`);
@@ -57323,7 +57328,7 @@ describe("project accounts", () => {
           /* A tick saves at once, moves the row and keeps the focus on its box. */
           await box("sun").click();
           await page.waitForFunction(() => document.activeElement?.closest("[data-account-row]")?.getAttribute("data-account-row") === "sun");
-          expect(control.saves).toEqual([{ accountIds: ["kite", "moss", "sun"], expected: ["kite", "moss"] }]);
+          expect(await savesOnServer(1)).toEqual([{ accountIds: ["kite", "moss", "sun"], expected: ["kite", "moss"] }]);
           expect(await order()).toEqual(["here", "kite", "moss", "sun", "elsewhere", "snow", "sky"]);
           await openRow("sun");
           await frame("change");
@@ -57344,6 +57349,28 @@ describe("project accounts", () => {
           await row("bay").scrollIntoViewIfNeeded();
           expect(await row("bay").locator("[data-account-show]").isVisible()).toBe(true);
           await frame("hidden");
+
+          /* An account another device added has its row once the panel opens, and unticking another one keeps it. */
+          await visit("any");
+          await page.keyboard.press("Escape");
+          await page.locator("[data-project-accounts-panel]").waitFor({ state: "detached" });
+          control.rows.push({ id: "newer", label: "Cloudberry", health: "ready" });
+          await page.locator('[data-account-switch-engine="claude"] > button').click();
+          await row("newer").waitFor();
+          await box("sun").click();
+          await page.waitForFunction(() => document.querySelector("[data-account-group=elsewhere] ~ [data-account-row=sun]"));
+          expect(await savesOnServer(1)).toEqual([{ accountIds: ["kite", "moss", "snow", "sky", "newer", "bay"], expected: null }]);
+          expect(await order()).toEqual(["here", "kite", "moss", "snow", "sky", "newer", "elsewhere", "sun"]);
+          await frame("added-elsewhere");
+          /* The workspace set its list after the panel was read: the tick goes back and the list is shown. */
+          await visit("any");
+          control.workspace = ["kite", "sun"];
+          await box("sun").click();
+          await page.locator('[data-project-accounts-alert="save"]').waitFor();
+          expect(await page.locator("[data-project-accounts-inherited]").innerText()).toBe(text("projectAccounts.inherited"));
+          expect(await order()).toEqual(["here", "kite", "sun", "elsewhere", "moss", "snow", "sky"]);
+          expect(control.bound).toBeNull();
+          await frame("workspace-changed");
 
           /* A failed save puts the tick back and says why. */
           await visit("open");
@@ -57403,7 +57430,7 @@ describe("project accounts", () => {
             expect(await page.evaluate(() => document.activeElement?.closest("[data-account-row]")?.getAttribute("data-account-row"))).toBe("kite");
             await page.keyboard.press("Space");
             await page.waitForFunction(() => document.querySelector("[data-account-group=elsewhere] ~ [data-account-row=kite]"));
-            expect(control.saves.at(-1)).toEqual({ accountIds: ["moss"], expected: ["kite", "moss"] });
+            expect((await savesOnServer(1)).at(-1)).toEqual({ accountIds: ["moss"], expected: ["kite", "moss"] });
             expect(await page.evaluate(() => document.activeElement?.matches("[data-account-row=kite] [data-account-choice]"))).toBe(true);
             await frame("keyboard");
             await page.keyboard.press("Tab");
@@ -57428,6 +57455,44 @@ describe("project accounts", () => {
       expect(failures).toEqual([]);
     } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
   }, 600_000);
+
+  browserTest("Sign in opens the accounts screen on that account with the system block folded and with the rail hidden", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts/project-accounts", "frames");
+    fs.mkdirSync(out, { recursive: true });
+    const scratch = fs.mkdtempSync(path.join(process.cwd(), ".project-accounts-fixture-"));
+    const server = await serveEvidenceFixture(scratch);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const [theme, lang] of [["dark", "uk"], ["light", "en"]] as const) {
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=accounts&signedout=account-g`, { width: 1440, height: 900 }, theme, lang, "reduce");
+        const screen = page.locator(`aside [role="dialog"][aria-label="${translate(lang, "accounts.titleFor", { engine: "Claude" })}"]`);
+        try {
+          for (const rail of ["shown", "hidden"] as const) {
+            await page.locator("[data-rail-footer=open] [data-rail-footer-toggle]").click();
+            await page.locator("[data-rail-footer=folded]").waitFor();
+            if (rail === "hidden") await page.locator("[data-rail-hide]").click();
+            await page.locator('header.bar [data-account-switch-engine="claude"] > button').click();
+            await page.locator('[data-account-toggle="account-g"]').click();
+            await page.locator('[data-account-sign-in="account-g"]').click();
+            await screen.waitFor();
+            await page.locator("[data-project-accounts-panel]").waitFor({ state: "detached" });
+            await page.waitForTimeout(300);
+            await page.screenshot({ path: path.join(out, `sign-in-rail-${rail}-folded-1440x900-${theme}-${lang}.png`) });
+            const place = (await screen.boundingBox())!;
+            expect(place.x).toBeGreaterThanOrEqual(0);
+            expect(place.y).toBeGreaterThanOrEqual(0);
+            expect(place.y + place.height).toBeLessThanOrEqual(900);
+            await page.keyboard.press("Escape");
+            await screen.waitFor({ state: "detached" });
+          }
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `error-sign-in-${theme}-${lang}.png`) }).catch(() => {});
+          throw error;
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
+  }, 120_000);
 
   browserTest("the board opens the same panel from its bar, its ⋯ menu and the phone's menu", async () => {
     const { measureProjectAccountsPanel } = await import("./issue1695BrowserHarness");

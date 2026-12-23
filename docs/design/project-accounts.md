@@ -16,9 +16,13 @@ account itself.
   others as a list; ticking every row by hand stays a list.
 - A tick is saved at once. `projectAccountsStore.ts` shows it immediately,
   sends one `choose` mutation at a time with the list it was made against, and
-  puts the tick back with a reason when the save fails. The server refuses a
-  list that changed meanwhile (`CHANGED`) and an empty list. The last account
+  puts the tick back with a reason when the save fails. The server refuses an
+  empty list, and a choice whose view has moved (`CHANGED`): the project's list,
+  its workspace's list, or, when "any" becomes a list, an account the panel had
+  not seen. The last account
   cannot be unticked.
+- The tab's accounts are read again when the panel opens and when the project's
+  view names one without a row, so an account added on another device is listed.
 - "Working now" comes from the accounts whose turns are open, and "Next
   launch" from the selector that launches use. An account that cannot work
   (signed out, no subscription, hidden, a failed provider key) gets neither,
@@ -36,11 +40,14 @@ account itself.
   the list says why once, and an opened row and the box's description repeat it.
 - On the desktop the panel hangs under its switch and rises as far as its rows
   need. It scrolls only when the window is shorter than the rows.
-- A choice starts with the next launch. Running work stays on its account.
+- A choice starts with the next launch. Running work stays on its account: a
+  list that drops the account moves no conversation. An account that is full,
+  signed out or hidden, and an engine-wide switch, still do.
 
 ## What lives in the accounts screen
 
 Adding an account, signing in, hiding, removing, providers, cleanup, paid
 credits, limit resets, moving sign-ins between computers and copying the CLI
-command. The project panel links there from an account that needs a sign-in,
+command. The project panel links there from an account that needs a sign-in
+(a hidden rail or a folded system block opens for it),
 and Show brings a hidden account back in place.

@@ -532,21 +532,17 @@ test("an automatic move onto a hidden account parks the work; placed work on it 
     .toEqual({ kind: "inactive", accountId: SPARE, allowedAccountIds: [RESERVED, SPARE] });
   expect(admitAutomaticAccountTarget({ project: null, engine: "claude", targetId: SPARE, observations, bindings: [], now: NOW, inactiveIds: [SPARE] }).kind)
     .toBe("inactive");
-  expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations, bindings, now: NOW, inactiveIds: [SPARE] })).toBe(false);
-  expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations, bindings, now: NOW, inactiveIds: [] })).toBe(true);
+  expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations, now: NOW, inactiveIds: [SPARE] })).toBe(false);
+  expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations, now: NOW, inactiveIds: [] })).toBe(true);
 });
 
-test("placed work holds its account by the same rule with a binding and without one", () => {
+test("placed work holds its account until that account is full, signed out or hidden", () => {
   const reset = Math.floor(NOW / 1_000) + 3600;
-  for (const bindings of [[], [binding(RESERVED), binding(SPARE)]]) {
-    const holds = (row: ReturnType<typeof observation> | null, inactiveIds: string[] = []) => placedAccountHolds({
-      project: ATLAS, engine: "claude", accountId: SPARE, observations: row ? [row] : [], bindings, now: NOW, inactiveIds });
-    expect(holds(observation(SPARE, 40, reset))).toBe(true);
-    expect(holds(null)).toBe(true);
-    expect(holds(observation(SPARE, 100, reset))).toBe(false);
-    expect(holds({ ...observation(SPARE, 40, reset), authenticated: false })).toBe(false);
-    expect(holds(observation(SPARE, 40, reset), [SPARE])).toBe(false);
-  }
-  /* A pool that dropped the account no longer holds the work there. */
-  expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations: [], bindings: [binding(RESERVED)], now: NOW, inactiveIds: [] })).toBe(false);
+  const holds = (row: ReturnType<typeof observation> | null, inactiveIds: string[] = []) => placedAccountHolds({
+    project: ATLAS, engine: "claude", accountId: SPARE, observations: row ? [row] : [], now: NOW, inactiveIds });
+  expect(holds(observation(SPARE, 40, reset))).toBe(true);
+  expect(holds(null)).toBe(true);
+  expect(holds(observation(SPARE, 100, reset))).toBe(false);
+  expect(holds({ ...observation(SPARE, 40, reset), authenticated: false })).toBe(false);
+  expect(holds(observation(SPARE, 40, reset), [SPARE])).toBe(false);
 });

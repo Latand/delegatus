@@ -138,13 +138,29 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
   const failure = snapshot.failures[engine];
   const choice = view ? projectChoice(view, snapshot.drafts[engine]) : null;
   const hidden = state.inactive ?? [];
-  const catalog = [...state.accounts, ...hidden].map((account) => account.id);
+  const listed = [...state.accounts, ...hidden].map((account) => account.id);
+  /* The project's view is read every 30 seconds and the accounts once per tab,
+     so an account added on another device is known here before it has a row. */
+  const catalog = [...new Set([...listed, ...(view?.accounts ?? []).map((account) => account.accountId)])];
+  const unlisted = catalog.filter((id) => !listed.includes(id)).join("\n");
   const ticked = (id: string) => choice !== null && choiceAllows(choice, id);
   /* Outside the workspace's list: not this project's to tick. */
   const isBarred = (id: string) => choice !== null && choice.workspace !== null && !choice.workspace.includes(id);
   const obstacleOf = (account: AccountOption) => accountObstacle(account, view?.unfit ?? []);
   const nextId = state.accounts.find((account) => account.id === view?.nextChosenAccountId && obstacleOf(account) === null && ticked(account.id))?.id ?? null;
-  const loading = state.status === "loading" && catalog.length === 0;
+  const loading = state.status === "loading" && listed.length === 0;
+
+  /* The tab's accounts are read again as the panel opens, unless their first read is still under way,
+     and whenever the project's view names one they lack. */
+  const refreshAccounts = useRef(state.refresh);
+  useEffect(() => { refreshAccounts.current = state.refresh; });
+  const settled = state.status !== "loading";
+  const opening = useRef(settled);
+  useEffect(() => {
+    if (!settled) return;
+    if (opening.current || unlisted) void refreshAccounts.current();
+    opening.current = false;
+  }, [settled, unlisted]);
 
   /* A row that changed group keeps the focus and slides from where it was. */
   const moved = useRef<{ id: string; top: number } | null>(null);
@@ -165,7 +181,7 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
 
   const choose = (accountIds: string[] | null) => {
     setLastOne(false);
-    store.choose(engine, accountIds);
+    store.choose(engine, accountIds, catalog);
   };
   const toggle = (id: string) => {
     if (!choice) return;
@@ -290,7 +306,7 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
   /* Said only on the server's word, and never over a tick still on its way to it. */
   const noneReady = view !== null && !view.launchable && snapshot.drafts[engine] === undefined && !loading;
   const canSignIn = (account: AccountOption) => ["signed_out", "auth_error", "provider_error"].includes(obstacleOf(account) ?? "");
-  const signInTarget = noneReady ? here.find(canSignIn)?.id ?? (catalog.length === 0 ? state.active || "" : null) : null;
+  const signInTarget = noneReady ? here.find(canSignIn)?.id ?? (listed.length === 0 ? state.active || "" : null) : null;
   const offerSignIn = signInTarget !== null;
   const notice = state.notice?.kind === "error" && (state.notice.operation === "switch" || state.notice.operation === "show") ? state.notice : null;
   const line = `border-t border-border py-2 ${size.side}`;
@@ -320,14 +336,14 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
         {choice?.inherited || (choice && choice.workspace) ? <p role="status" data-project-accounts-inherited className={line}>{t(choice.inherited ? "projectAccounts.inherited" : anyBarred ? "projectAccounts.withinWorkspaceBarred" : "projectAccounts.withinWorkspace")}</p> : null}
         {choice && !choice.workspace ? (
           <label className={`flex min-h-11 cursor-pointer items-center border-t border-border font-semibold hover:text-accent ${size.side} ${size.any}`}>
-            <input type="checkbox" data-account-any checked={choice.ids === null} disabled={catalog.length === 0} onChange={() => choose(choice.ids === null ? catalog : null)}
+            <input type="checkbox" data-account-any checked={choice.ids === null} disabled={listed.length === 0} onChange={() => choose(choice.ids === null ? catalog : null)}
               className="h-4 w-4 shrink-0 cursor-pointer accent-accent disabled:cursor-default focus-visible:outline-2 focus-visible:outline-offset-[3px] focus-visible:outline-accent" />
             {t("projectAccounts.anyAccount")}
           </label>
         ) : null}
         {lastOne ? alert("last", t("projectAccounts.keepOne")) : failure ? alert("save", t(FAILURE_KEY[failure])) : null}
         {notice ? alert("notice", accountNoticeText(t, notice), notice.action ? retry(() => void state.retryNotice()) : undefined) : null}
-        {state.status === "error" && catalog.length === 0 ? alert("accounts", t("accounts.refreshFailed"), retry(() => void state.refresh())) : null}
+        {state.status === "error" && listed.length === 0 ? alert("accounts", t("accounts.refreshFailed"), retry(() => void state.refresh())) : null}
         {noneReady ? (
           <div role="status" data-project-accounts-none className={`flex items-center justify-between gap-2 ${line}`}>
             <span>{t("projectAccounts.noneReady")}</span>

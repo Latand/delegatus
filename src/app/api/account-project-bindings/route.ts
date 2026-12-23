@@ -95,6 +95,8 @@ function projectView(project: string, bindings = accountProjectBindings()) {
            settles on the engine's own default names no account and is not that. */
         launchable: selected.kind === "available",
         idle: engineIdle(carrying, project, engine),
+        /* Every account there is, so a tab that loaded its accounts earlier learns of a new one. */
+        accounts: catalog.map((account) => ({ accountId: account.id, label: account.label })),
         bound: ownAccountIdsForProject(project, engine, bindings),
         workspace: workspace?.[engine].length ? workspace[engine] : null,
         named: namedCarriers(carrying, project, engine, overrides),
@@ -166,8 +168,9 @@ function unreadableResponse(error: AccountProjectBindingsUnreadableError): NextR
 
 /**
  * `action: "add" | "remove"` moves one account; `action: "choose"` replaces one
- * engine's whole list (`accountIds`, null for any account) if it still is the
- * list the caller saw (`expected`). What comes back is the record re-read after the
+ * engine's whole list (`accountIds`, null for any account) if the caller's view
+ * still stands: the project's list (`expected`), its workspace's
+ * (`expectedWorkspace`) and the accounts there are (`expectedAccounts`). What comes back is the record re-read after the
  * write — never an echo of the request — so a caller can tell a binding that
  * landed from an action that answered `ok` and changed nothing.
  */
@@ -195,8 +198,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   // Catalog and transcript discovery can start a subprocess or read history.
   // The confirming view uses this mutation's returned bindings throughout.
   try {
+    const engine = ENGINES.find((item) => item === record?.engine);
+    const existing = action === "choose" && engine ? accountsFor(engine).map((account) => account.accountId) : [];
     const result = await withAccountMutationLockAsync(() => action === "choose"
-      ? chooseProjectAccounts(record?.engine, record?.accountIds, record?.expected, canonical)
+      ? chooseProjectAccounts(record?.engine, record?.accountIds,
+        { accountIds: record?.expected, workspace: record?.expectedWorkspace, accounts: record?.expectedAccounts }, canonical, existing)
       : action === "add"
       ? bindAccountToProject(record?.engine, record?.accountId, canonical)
       : unbindAccountFromProject(record?.engine, record?.accountId, canonical));

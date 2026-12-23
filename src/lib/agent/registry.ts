@@ -13706,9 +13706,8 @@ export class AgentRegistry {
 
   /**
    * What a send does about the account (#1279): this conversation runs on one
-   * account and the engine's routing names another. While its own account is
-   * allowed for the project and has room, the send stays there, with a project
-   * binding or without one. It follows routing in two cases: the account can
+   * account and the engine's routing names another. While its own account has
+   * room, the send stays there, whatever the project's list names. It follows routing in two cases: the account can
    * no longer serve the work, or the operator switched the whole engine while
    * the conversation was inactive ({@link EngineRoute.switchOnMessage}).
    * Nobody named this conversation and nobody named its project, so the target
@@ -13772,16 +13771,16 @@ export class AgentRegistry {
       bindings,
     }).kind !== "available") return clone(conversation);
     /* Past its first message the same holds: the thread was placed by room, in
-       a bound project and in an unbound one, and while that account is still
-       allowed and still has room a send keeps it there. Only the operator's
-       own engine-wide switch, by its record, moves it from there. */
+       a bound project and in an unbound one, and while that account still has
+       room a send keeps it there, also when the project's list has dropped
+       the account since: a list decides new launches. Only the operator's own
+       engine-wide switch, by its record, moves it from there. */
     if (!engineSwitchAwaitsMessage(file, conversation) && placedAccountHolds({
       project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
       engine: conversation.engine,
       accountId: source.accountId,
       model: source.launchProfile.model,
       observations: Object.values(file.quotaObservations[conversation.engine]),
-      bindings,
     })) return clone(conversation);
     /* A failed-recoverable migration stays parked (#708). Re-arming it from a
        lazy active-account request minted a fresh operation identity on every
