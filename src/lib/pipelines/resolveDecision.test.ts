@@ -615,7 +615,7 @@ test("resolve-decision retains the earlier attempt's merge of a published PR bra
   }
 });
 
-test.each(["advanced", "advanced and merged again", "stale sibling name"] as const)(
+test.each(["advanced", "advanced and merged again", "stale sibling name", "rebased sibling"] as const)(
   "resolve-decision retains the earlier attempt's merge of a branch that changed while it waited (%s)", async shape => {
     const { fixture, NOW } = await import("./stageAttemptPush.fixture");
     const { prepareStageGitGuard, stageGitReceiptDirectory } = await import("@/lib/git/stageAttemptGuard");
@@ -628,7 +628,7 @@ test.each(["advanced", "advanced and merged again", "stale sibling name"] as con
       await f.git(f.foreign, "push", "origin", ...branches.map(branch => `HEAD:refs/heads/${branch}`));
     };
     try {
-      await advance("other branch tip", "other", ...(shape === "stale sibling name" ? ["renamed-away"] : []));
+      await advance("other branch tip", "other", ...(shape === "stale sibling name" || shape === "rebased sibling" ? ["renamed-away"] : []));
       await f.own("fetch", "origin");
       await f.commit("first attempt output");
       await f.own("merge", "--no-ff", "-m", "integrate other branch", "origin/other");
@@ -645,6 +645,7 @@ test.each(["advanced", "advanced and merged again", "stale sibling name"] as con
       f.pipeline.runs = [run];
       f.pipeline.decisionAnswers = resumed.decisionAnswers;
       if (shape === "stale sibling name") await f.git(f.foreign, "push", "origin", "--delete", "renamed-away");
+      else if (shape === "rebased sibling") await f.git(f.foreign, "push", "--force", "origin", "HEAD^:refs/heads/renamed-away");
       else await advance("other branch moves on", "other");
       Object.assign(f.env, await prepareStageGitGuard(launch, f.lane, realExec, child.startedAt!, async () => {}));
       if (shape === "advanced and merged again") {

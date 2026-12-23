@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { realExec } from "@/lib/workflows/provision";
 import { prepareStageGitGuard, stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
+import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { settleStageAttemptPush } from "./stageAttemptPush";
 import { commitAndAdoptStageBranch } from "./stageBranch";
 import type { PipelineStageAttempt } from "./types";
@@ -94,8 +95,11 @@ test.each(["shared ancestor", "missing merge receipt", "delivery only", "timeout
   });
 
 // The remote decides what a branch name means. A parent merged under a forged
-// name is refused by hash even when another remote branch publishes it, however
-// the merge was concluded and wherever the tracking ref points afterwards.
+// main is refused by hash even when another remote branch publishes it, however
+// the merge was concluded and wherever the tracking ref points afterwards. Under
+// any other forged name the tracking refs prove nothing either: only a second
+// remote branch that really holds the commit settles it, and without one it is
+// refused. That state cannot be told from a sibling branch rebased by its owner.
 test.each((["main", "other"] as const).flatMap(name => (["merge", "no-commit", "sha", "ref restored", "unpublished"] as const)
   .map(shape => ({ name, shape }))))("a forged tracking $name ref cannot prove a merge parent ($shape)", async ({ name, shape }) => {
   const f = await fixture();
@@ -115,9 +119,11 @@ test.each((["main", "other"] as const).flatMap(name => (["merge", "no-commit", "
     } else await f.own("merge", "--no-ff", "-m", "own merge", shape === "sha" ? foreign : `origin/${name}`);
     if (shape === "ref restored") await f.own("update-ref", tracking, honest);
     const head = await f.own("rev-parse", "HEAD");
+    const published = name === "other" && shape !== "unpublished";
     for (const pushed of [false, true]) {
       if (pushed) await f.push();
-      expect(await f.settle()).toMatchObject({ ok: false,
+      if (published) expect(await f.settle()).toEqual(pushed ? { ok: true, sha: head } : null);
+      else expect(await f.settle()).toMatchObject({ ok: false,
         error: expect.stringMatching(new RegExp(`commit ${foreign} was not created.*both tips are preserved`)) });
       expect(await f.own("rev-parse", "HEAD")).toBe(head);
       if (pushed) expect(await f.git(f.remote, "rev-parse", "refs/heads/pipeline/proof")).toBe(head);
@@ -279,6 +285,268 @@ test.each(["forged main", "replaced branch", "deleted branch", "delivery branch 
       expect(await f.own("rev-parse", "HEAD")).toBe(head);
     } finally { await f.close(); }
   });
+
+const refusalOf = (sha: string) => ({ ok: false, error: expect.stringMatching(new RegExp(`commit ${sha} was not created.*both tips are preserved`)) });
+const foreignCommit = async (f: Awaited<ReturnType<typeof fixture>>) => {
+  await f.git(f.foreign, "commit", "--allow-empty", "-m", "foreign work");
+  await f.own("fetch", f.foreign, "HEAD");
+  return await f.git(f.foreign, "rev-parse", "HEAD");
+};
+
+// Pushing its own output to a second branch is an ordinary, permitted push. The
+// tip it leaves there holds the foreign parent only through the lane.
+test.each(["own merge", "own merge with a child", "own merge under a recorded name", "two refs in one push",
+  "foreign commit from a detached head", "own merge under someone's commit", "pushed by an earlier attempt"] as const)(
+  "a second branch the lane pushed cannot vouch for a merge parent (%s)", async shape => {
+    const f = await fixture();
+    const launch = `stage-proof-second-branch-${nextFixture}`;
+    try {
+      const foreign = await foreignCommit(f);
+      if (shape === "foreign commit from a detached head") {
+        // The guard admits the lane head, whatever commit that is.
+        await f.own("checkout", "--detach", foreign);
+        await f.own("push", "origin", "HEAD:refs/heads/backup", "HEAD:refs/heads/spare");
+        await f.own("checkout", "pipeline/proof");
+      }
+      // The first attempt leaves its merge on the second branch and off the lane's own.
+      const earlier = shape === "pushed by an earlier attempt";
+      if (earlier) await f.own("checkout", "--detach");
+      await f.commit("lane output");
+      if (shape === "own merge under a recorded name") await f.own("update-ref", "refs/remotes/origin/backup", foreign);
+      await f.own("merge", "--no-ff", "-m", "own merge", foreign);
+      if (shape === "own merge with a child") await f.commit("more lane output");
+      if (shape !== "foreign commit from a detached head")
+        await f.own("push", "origin", "HEAD:refs/heads/backup", ...(shape === "two refs in one push" ? ["HEAD:refs/heads/spare"] : []));
+      if (shape === "own merge under someone's commit") {
+        await f.git(f.foreign, "fetch", "origin", "backup");
+        await f.git(f.foreign, "checkout", "--detach", "FETCH_HEAD");
+        await f.git(f.foreign, "commit", "--allow-empty", "-m", "builds on the backup");
+        await f.git(f.foreign, "push", "origin", "HEAD:refs/heads/backup");
+      }
+      let attempt = f.attempt;
+      if (earlier) {
+        // The hook refused something in the first attempt, so its receipts prove
+        // nothing, and the second attempt merges the same commit again.
+        await fs.writeFile(path.join(f.receipt, "refused"), "refused\n");
+        await f.own("checkout", "pipeline/proof");
+        attempt = { ...f.attempt, n: 2, launchId: launch } as PipelineStageAttempt;
+        f.pipeline.runs = [{ stageId: "build", attempts: [{ ...f.attempt, n: 1, state: "failed", completedAt: NOW }, attempt] }] as never;
+        Object.assign(f.env, await prepareStageGitGuard(launch, f.lane, realExec, START, async () => {}));
+        await f.commit("second attempt output");
+        await f.own("merge", "--no-ff", "-m", "second own merge", foreign);
+      }
+      const head = await f.own("rev-parse", "HEAD");
+      expect(await f.git(f.remote, "rev-parse", "refs/heads/backup")).not.toBe(f.pipeline.baseRef);
+      for (const pushed of [false, true]) {
+        if (pushed) await f.push();
+        expect(await settleStageAttemptPush(f.pipeline, attempt, realExec, NOW)).toMatchObject(refusalOf(foreign));
+        expect(await f.own("rev-parse", "HEAD")).toBe(head);
+      }
+      // The same commit on a branch someone else published settles it.
+      await f.git(f.foreign, "push", "origin", `${foreign}:refs/heads/independent`);
+      expect(await settleStageAttemptPush(f.pipeline, attempt, realExec, NOW)).toEqual({ ok: true, sha: head });
+    } finally {
+      await fs.rm(stageGitReceiptDirectory(launch), { recursive: true, force: true });
+      await f.close();
+    }
+  });
+
+test.each(["merged branch", "merged branch, advanced", "an integration of both"] as const)(
+  "an independent branch vouches beside a backup of the lane's own merge (%s)", async shape => {
+    const f = await fixture();
+    try {
+      const side = await sideCommit(f, "other");
+      await f.own("fetch", "origin");
+      await f.commit("lane output");
+      await f.own("merge", "--no-ff", "-m", "own merge", "origin/other");
+      await f.own("push", "origin", "HEAD:refs/heads/backup");
+      if (shape === "merged branch, advanced") await sideCommit(f, "other");
+      if (shape === "an integration of both") {
+        // This tip holds the lane's merge and still reaches the parent without it.
+        await f.git(f.foreign, "commit", "--allow-empty", "-m", "independent child");
+        await f.git(f.foreign, "fetch", "origin", "backup");
+        await f.git(f.foreign, "merge", "--no-ff", "-m", "integration", "FETCH_HEAD");
+        await f.git(f.foreign, "push", "origin", "HEAD:refs/heads/other");
+      }
+      const head = await f.own("rev-parse", "HEAD");
+      expect(await f.own("merge-base", "--is-ancestor", side, head)).toBe("");
+      expect(await f.settle()).toBeNull();
+      await f.push();
+      expect(await f.settle()).toEqual({ ok: true, sha: head });
+    } finally { await f.close(); }
+  });
+
+test.each(["after the merge", "before the merge"] as const)("a sibling branch rebased %s leaves the merged branch's proof standing", async when => {
+  const f = await fixture();
+  try {
+    const side = await sideCommit(f, "feature");
+    await f.git(f.foreign, "push", "origin", "HEAD:refs/heads/follow-up");
+    await f.own("fetch", "origin");
+    const rebase = async () => await f.git(f.foreign, "push", "--force", "origin", `${side}^:refs/heads/follow-up`);
+    if (when === "before the merge") { await rebase(); await f.own("fetch", "origin", "feature"); }
+    await f.commit("lane output");
+    await f.own("merge", "--no-ff", "-m", "own merge", "origin/feature");
+    if (when === "after the merge") await rebase();
+    expect(await fs.readFile(path.join(f.receipt, "merged", side), "utf8")).toBe("refs/remotes/origin/feature\nrefs/remotes/origin/follow-up\n");
+    const head = await f.own("rev-parse", "HEAD");
+    expect(await f.settle()).toBeNull();
+    await f.push();
+    expect(await f.settle()).toEqual({ ok: true, sha: head });
+  } finally { await f.close(); }
+});
+
+test.each((["main", "other", "a\u3000b"] as const).flatMap(name => (["oddly named", "malformed row"] as const).map(shape => ({ name, shape }))))(
+  "a remote branch row Git allows cannot stop a merge of $name ($shape)", async ({ name, shape }) => {
+    const f = await fixture();
+    try {
+      await f.git(f.foreign, "push", "origin", "HEAD:refs/heads/c\u3000d\u2028e");
+      await sideCommit(f, name);
+      await f.own("fetch", "origin");
+      await f.commit("lane output");
+      await f.own("merge", "--no-ff", "-m", "own merge", `origin/${name}`);
+      const head = await f.own("rev-parse", "HEAD");
+      const exec: typeof realExec = async (command, args, cwd, env, options) => {
+        const result = await realExec(command, args, cwd, env, options);
+        return shape === "malformed row" && args.includes("refs/heads/*") ? { ...result, stdout: `unreadable\n${result.stdout}` } : result;
+      };
+      expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW)).toBeNull();
+      await f.push();
+      expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW)).toEqual({ ok: true, sha: head });
+    } finally { await f.close(); }
+  });
+
+/** An ssh delivery remote whose program is a setting: `real` serves the true
+ * repository, `copy` a private one that publishes the lane's foreign commit. */
+const sshFixture = async (launchSetting: boolean) => {
+  const f = await fixture();
+  const url = `ssh://${["git", "forge.invalid"].join("@")}/team/repo.git`;
+  f.pipeline.delivery!.target.remote = url;
+  f.pipeline.delivery!.target.repository = projectIdentityFromRemote(url, f.lane)!.project;
+  const program = async (name: string, repository: string) => {
+    const file = path.join(f.root, name);
+    await fs.writeFile(file, `#!/bin/sh\nfor last; do :; done\ncase "$last" in *receive-pack*) exec git receive-pack '${repository}' ;; esac\nexec git upload-pack '${repository}'\n`, { mode: 0o700 });
+    return file;
+  };
+  const real = await program("real-ssh", f.remote);
+  const operator = path.join(f.root, "operator-git-config");
+  await fs.writeFile(operator, launchSetting ? "" : `[core]\n\tsshCommand = ${real}\n`);
+  await f.own("config", "extensions.worktreeConfig", "true");
+  const relaunch = async () => {
+    await fs.rm(f.receipt, { recursive: true, force: true });
+    await prepareStageGitGuard(f.attempt.launchId!, f.lane, realExec, START, async () => {});
+  };
+  if (launchSetting) { await f.own("config", "core.sshCommand", real); await relaunch(); }
+  const exec: typeof realExec = (command, args, cwd, env, options) => realExec(command, args, cwd, { ...env, GIT_CONFIG_GLOBAL: operator }, options);
+  return { f, url, program, real, exec, relaunch };
+};
+
+test.each((["main", "other"] as const).flatMap(name => (["common", "worktree", "included"] as const).flatMap(scope =>
+  (["operator setting", "launch setting", "earlier launch"] as const).map(origin => ({ name, scope, origin })))))(
+  "an ssh program the lane configured cannot answer for $name ($scope config, $origin)", async ({ name, scope, origin }) => {
+    const { f, url, program, exec } = await sshFixture(origin === "launch setting");
+    const launch = `stage-proof-transport-${nextFixture}`;
+    try {
+      const foreign = await foreignCommit(f);
+      const copy = path.join(f.root, "copy.git");
+      await f.git(f.root, "clone", "--bare", f.remote, copy);
+      await f.git(f.foreign, "push", copy, `HEAD:refs/heads/${name}`);
+      await f.commit("lane output");
+      await f.own("merge", "--no-ff", "-m", "own merge", foreign);
+      const head = await f.own("rev-parse", "HEAD");
+      expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW)).toMatchObject(refusalOf(foreign));
+      const evil = await program("copy-ssh", copy);
+      if (scope === "included") {
+        await fs.writeFile(path.join(f.root, "included"), `[core]\n\tsshCommand = ${evil}\n`);
+        await f.own("config", "include.path", path.join(f.root, "included"));
+      } else await f.own("config", scope === "worktree" ? "--worktree" : "--local", "core.sshCommand", evil);
+      expect(await f.own("ls-remote", url, `refs/heads/${name}`)).toContain(foreign);
+      let attempt = f.attempt;
+      if (origin === "earlier launch") {
+        // A replacement launch records what the first one left behind.
+        attempt = { ...f.attempt, n: 2, launchId: launch } as PipelineStageAttempt;
+        f.pipeline.runs = [{ stageId: "plan", attempts: [f.attempt] }, { stageId: "build", attempts: [attempt] }] as never;
+        await prepareStageGitGuard(launch, f.lane, realExec, START, async () => {});
+      }
+      expect(await settleStageAttemptPush(f.pipeline, attempt, exec, NOW)).toMatchObject({ ok: false,
+        error: expect.stringMatching(/Git configuration sets core\.sshcommand.*both tips are preserved/) });
+      expect(await f.own("rev-parse", "HEAD")).toBe(head);
+    } finally {
+      await fs.rm(stageGitReceiptDirectory(launch), { recursive: true, force: true });
+      await f.close();
+    }
+  });
+
+test.each(["main", "other"] as const)("a repository that had its own ssh program at launch settles a merge of %s", async name => {
+  const { f, url, exec } = await sshFixture(true);
+  try {
+    await sideCommit(f, name);
+    await f.own("fetch", "origin");
+    await f.commit("lane output");
+    await f.own("merge", "--no-ff", "-m", "own merge", `origin/${name}`);
+    await f.own("config", "http.postBuffer", "524288000");
+    const head = await f.own("rev-parse", "HEAD");
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW)).toBeNull();
+    await f.own("push", url, "HEAD:refs/heads/pipeline/proof");
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW)).toEqual({ ok: true, sha: head });
+  } finally { await f.close(); }
+});
+
+test("a launch without a transport record cannot excuse a setting, and its retry can", async () => {
+  const { f, exec } = await sshFixture(true);
+  const launch = `stage-proof-transport-retry-${nextFixture}`;
+  try {
+    const startFile = path.join(f.receipt, "start.json");
+    const { transport, ...older } = JSON.parse(await fs.readFile(startFile, "utf8"));
+    expect(transport).toHaveLength(1);
+    await fs.writeFile(startFile, JSON.stringify(older));
+    await f.commit("lane output");
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW)).toMatchObject({ ok: false,
+      error: expect.stringContaining("Git configuration sets core.sshcommand") });
+    const attempt = { ...f.attempt, n: 2, launchId: launch } as PipelineStageAttempt;
+    f.pipeline.runs = [{ stageId: "build", attempts: [{ ...f.attempt, n: 1 }, attempt] }] as never;
+    await prepareStageGitGuard(launch, f.lane, realExec, START, async () => {});
+    expect(await settleStageAttemptPush(f.pipeline, attempt, exec, NOW)).toBeNull();
+  } finally {
+    await fs.rm(stageGitReceiptDirectory(launch), { recursive: true, force: true });
+    await f.close();
+  }
+});
+
+test.each([["core.gitProxy", "core.gitproxy"], ["http.proxy", "http.proxy"], ["http.sslVerify", "http.sslverify"],
+  ["http.https://forge.invalid/private.curloptResolve", "http.*.curloptresolve"]] as const)(
+  "settlement names the transport setting %s without its value", async (key, shown) => {
+    const f = await fixture();
+    try {
+      await f.commit("lane output");
+      await f.own("config", key, "false");
+      const settled = await f.settle();
+      expect(settled).toMatchObject({ ok: false, error: expect.stringContaining(`Git configuration sets ${shown},`) });
+      expect(JSON.stringify(settled)).not.toContain("private");
+      await f.own("config", "--unset", key);
+      expect(await f.settle()).toBeNull();
+    } finally { await f.close(); }
+  });
+
+test.each(["remote programs", "remote URL", "transport settings"] as const)("an interrupted read of the %s waits", async read => {
+  const f = await fixture();
+  try {
+    await f.commit("lane output");
+    const interrupted: string[][] = [];
+    const exec: typeof realExec = async (command, args, cwd, env, options) => {
+      const matches = read === "remote URL" ? args[0] === "remote" && args[1] === "get-url"
+        : args[0] === "config" && args.includes("--show-scope") === (read === "transport settings");
+      if (matches && !interrupted.length) {
+        interrupted.push(args);
+        return { code: null, stdout: "", stderr: "command timed out after 60000ms" };
+      }
+      return realExec(command, args, cwd, env, options);
+    };
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW)).toEqual({ ok: false, deferred: true,
+      error: "stage push verification is waiting for the delivery remote" });
+    expect(interrupted).toHaveLength(1);
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW)).toBeNull();
+  } finally { await f.close(); }
+});
 
 test.each(["fetch timeout", "within the bound", "beyond the bound"] as const)("a parent merged by hash bounds the branch tips it fetches (%s)", async shape => {
   const f = await fixture();

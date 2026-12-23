@@ -558,16 +558,26 @@ delivery fetch URL during settlement and fetched by exact hash, at most 32 for
 one parent. A branch that advanced after the merge therefore still vouches for
 it. A failed read or fetch defers settlement.
 
-The launch hook also records, in `merged/<parent>`, which `refs/remotes/origin/*`
-names pointed at the parent when it was merged. Settlement compares the
-recorded names with the remote, and they can only withdraw the acceptance above:
+A branch vouches for the parent only along a path free of the lane's own
+commits. The lane may push its merge of a foreign commit to a second branch,
+and that tip reaches the commit too; without an independent path it proves
+nothing. Creation receipts of every launch in the pipeline name the lane's
+commits. The launch hook also appends each pushed `<sha> <ref>` to `pushed`, so
+a tip the lane put on a branch itself, such as a foreign commit pushed from a
+detached head, is skipped there. Other branches are still read. A merged branch
+that the lane then moved to its own merge no longer proves its earlier tip.
 
-- a recorded name that exists on the remote must contain the parent, so a lane
+The launch hook records, in `merged/<parent>`, which `refs/remotes/origin/*`
+names pointed at the parent when it was merged. Settlement compares the
+recorded names with the remote:
+
+- a recorded main that exists on the remote must contain the parent, so a lane
   that points `origin/main` at a foreign commit and merges it is refused even
   when some other remote branch publishes that commit;
-- a recorded name the remote no longer has says nothing either way;
-- at least one recorded branch other than main and the delivery branch must
-  confirm the parent.
+- one other recorded branch that vouches for the parent is enough. A sibling
+  that was deleted or rebased beside it says nothing;
+- a forged name of another branch adds nothing: the commit settles only when a
+  remote branch really holds it.
 
 Without that acceptance each commit needs a creation receipt or ancestry in
 remote main. A parent merged without any origin name is judged by the remote
@@ -578,3 +588,13 @@ the URL Git will use, with remote aliases and `insteadOf` rewrites applied, and
 settlement refuses when it names another repository than the persisted one. A
 rewrite that keeps the repository, such as https to ssh, still settles. An
 `uploadpack` or `vcs` program configured for the delivery URL is refused too.
+
+Transport settings leave the URL correct while they choose who answers. Each
+launch records digests of `core.sshCommand`, `core.gitProxy`, `http.*` except
+transfer tuning, and `remote.*.proxy` from the common and worktree
+configuration. A setting that any recorded launch of the pipeline did not have
+refuses settlement and names the key. Settings present before the first launch
+keep working. A launch older than this record cannot excuse a setting; a retry
+records it. Global configuration, commands' own `-c` values and hand-written
+objects under a real tip's hash remain outside this check. An interrupted
+configuration read defers settlement.

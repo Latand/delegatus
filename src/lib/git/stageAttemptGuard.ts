@@ -40,6 +40,30 @@ export async function stageGitGuardIsRetired(launchId: string): Promise<boolean>
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }
 
+/** Settings that choose the program, proxy or certificate behind a remote's
+ * correct URL. Transfer tuning is left out: it cannot change who answers. */
+const TRANSPORT_SETTINGS = "^(core\\.(sshcommand|gitproxy)|http\\..*|remote\\..*\\.proxy)$";
+const TRANSFER_TUNING = /^http\.(?:.*\.)?(?:postbuffer|version|lowspeedlimit|lowspeedtime|maxrequests|minsessions|useragent)$/;
+
+/** The transport settings this checkout's own configuration holds, common and
+ * worktree files with their includes. The operator's global configuration and
+ * the caller's command line are theirs to set. A value can carry a credential,
+ * so each setting is known by its digest. */
+export async function stageTransportSettings(worktree: string, exec: ExecPort): Promise<{ key: string; digest: string }[]> {
+  const read = await exec("git", ["config", "--show-scope", "--null", "--get-regexp", TRANSPORT_SETTINGS], worktree);
+  if (read.code === 1) return [];
+  if (read.code !== 0) throw new Error("the checkout's Git transport settings cannot be read");
+  const fields = read.stdout.split("\0");
+  const settings: { key: string; digest: string }[] = [];
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    const entry = fields[index + 1];
+    const key = entry.split("\n", 1)[0];
+    if (!["local", "worktree"].includes(fields[index]) || TRANSFER_TUNING.test(key)) continue;
+    settings.push({ key, digest: crypto.createHash("sha256").update(entry).digest("hex") });
+  }
+  return settings;
+}
+
 /** Rehost the original attempt without claiming or refreshing its start head.
  * The launch id selects the receipt; a worktree's newest owner alone must
  * never grant an older conversation the successor's binding. */
@@ -77,6 +101,9 @@ export async function prepareStageGitGuard(launchId: string, worktree: string, e
   const previousOwner = await readOwner();
   const head = await exec("git", ["rev-parse", "HEAD"], worktree);
   if (head.code !== 0 || !/^[0-9a-f]{40}$/.test(head.stdout.trim())) throw new Error("stage Git guard cannot read the starting head");
+  // Settlement reads the remote through this configuration after the agent
+  // could edit it; what it held before the agent ran is recorded here.
+  const transport = (await stageTransportSettings(worktree, exec)).map(setting => setting.digest);
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   let releaseTag: { head: string; remote: string; branch: string; tag: string; pushRemote: string } | { refused: string } | null = null;
   if (releasePolicy) {
@@ -94,7 +121,7 @@ export async function prepareStageGitGuard(launchId: string, worktree: string, e
         : { refused: "release tag requires HEAD at the reviewed commit with a stable package version" };
     }
   }
-  let start = { launchId, worktree, head: head.stdout.trim(), startedAt: now, commitReceiptVersion: 1, previousOwner, releaseTag };
+  let start = { launchId, worktree, head: head.stdout.trim(), startedAt: now, commitReceiptVersion: 1, previousOwner, releaseTag, transport };
   try { await fs.writeFile(path.join(directory, "start.json"), JSON.stringify(start), { flag: "wx", mode: 0o600 }); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -448,6 +475,9 @@ $expected_committer_email" ] || stage_refuse 'unpublished commit identity must m
       [ "$count" -gt 0 ] || stage_refuse
     fi
     mkdir -p "$receipt/pushes"
+    # One file per commit forgets an earlier ref. Settlement needs every tip
+    # this lane gave a branch, so it never takes one for independent evidence.
+    printf '%s %s\\n' "$new" "$remote_ref" >> "$receipt/pushed" || stage_refuse
     pending=$(mktemp "$receipt/pushes/.pending-XXXXXX") || stage_refuse
     printf '%s\\n%s\\n' "$remote_ref" "$2" > "$pending"
     mv "$pending" "$receipt/pushes/$new"
