@@ -7253,9 +7253,9 @@ browserTest("seat panel noise: cases i-v hold no internal noise on the phone at 
   try {
     for (const lang of ["en", "uk"] as const) for (const scheme of SCHEMES) for (const kind of ["i", "ii", "iii", "iv", "v"] as const) {
       const label = `${kind}-390-${scheme}-${lang}`;
-      /* The phone's pill names the tier by its id in every language. */
-      const high = "high";
-      const low = "low";
+      /* The pill names the level in the reader's words, as on the desktop. */
+      const high = translate(lang, "reasoningTier.high");
+      const low = translate(lang, "reasoningTier.low");
       const sentence = translate(lang, "spawnCard.failedDetail");
       const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2, colorScheme: scheme });
       await context.addInitScript((language) => { localStorage.setItem("llv_lang", language); }, lang);
@@ -8616,6 +8616,7 @@ describe("an unused voice head and an agent's request on the phone", () => {
           await page.click("[data-mobile2-seat-card] [data-mobile2-seat-open]");
           await page.waitForSelector("[data-composer-field]", { timeout: 15_000 });
           await read("conversation");
+          if (!(readings[name("conversation")] as { docked: boolean }).docked) failures.push(`${name("conversation")}: the head is not in the composer's row`);
           if (pageErrors.length) failures.push(`${lang}: ${pageErrors.join("; ")}`);
         } finally { await context.close(); }
       }

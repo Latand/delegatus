@@ -561,15 +561,16 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
 
   /* With no call on or offered the head covers no form: it comes back as the column of forms leaves the screen. */
   const idle = !live && state.resumable === null && notice === null && !reading;
-  const overForms = !!shell?.forms && idle;
+  /* In the conversation the head stands in the row over the field, a place of its own: it covers nothing there. */
+  const overForms = !!shell?.forms && idle && !docked;
   /* Before the first conversation it covers no message and no card either: it comes back at the end of the list, whose
      band is kept for it. Its own popover and a drag hold it where it is. */
-  const onRow = useLiesOnRow(idle && !sessionSeen && !menu && !drag && !sheetOpen && !overForms ? rest : null, root);
+  const onRow = useLiesOnRow(idle && !docked && !sessionSeen && !menu && !drag && !sheetOpen && !overForms ? rest : null, root);
   /* The conversation's feed ends above the band: its tail is aligned on the blank space under its last row, which a
      padding would add to. The board's column keeps the band as room at its end. */
   const bandStyle = band !== null ? <style>{`html [data-log-feed-scroller] { margin-bottom: ${band}px; } html [data-phone-kanban-column] { padding-bottom: ${band}px; }`}</style> : null;
-  /* In the same place of the tree as the drawn head below, so going away and coming back is one element. */
-  if (!shell || !rest || overForms || onRow) return <>{null}<section ref={root} className="vc pvc" data-phone-voice data-phase={state.phase} aria-hidden style={{ visibility: "hidden" }}>{onRow ? bandStyle : null}<span ref={probe} className="pvc-probe" /></section></>;
+  /* Keyed as the drawn head below, so going away and coming back is one element. */
+  if (!shell || !rest || overForms || onRow) return <><section key="voice" ref={root} className="vc pvc" data-phone-voice data-phase={state.phase} aria-hidden style={{ visibility: "hidden" }}>{onRow ? bandStyle : null}<span ref={probe} className="pvc-probe" /></section></>;
 
   const at = drag ?? rest;
   const nearSide: PhoneVoiceSide = at.x + HEAD / 2 > shell.width / 2 ? "right" : "left";
@@ -660,6 +661,7 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
       {sheetRows}
       {sheetOpen && plate ? <div data-phone-voice-under style={{ position: "fixed", left: 0, top: 0, width: 0, height: 0, zIndex: LAYER.sheet - 1 }}>{plate}</div> : null}
       <section
+        key="voice"
         ref={root}
         className="vc pvc"
         role="complementary"

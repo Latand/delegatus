@@ -6187,7 +6187,7 @@ export async function readVoiceOverlap(page: Page) {
     const drawn = (node: Element) => node.checkVisibility?.({ checkVisibilityCSS: true, checkOpacity: true }) !== false;
     const boxes = (nodes: Iterable<Element>) => [...nodes].flatMap((node) => (drawn(node) ? cut(node, node.getBoundingClientRect()) : []));
     const parts = boxes(document.querySelectorAll("[data-voice-companion] .vc-block, [data-voice-companion] .vc-shape, [data-phone-voice-head]"));
-    const own = (node: Element) => node.closest("[data-voice-companion], [data-phone-voice]") !== null;
+    const own = (node: Element) => node.closest("[data-voice-companion], [data-phone-voice], [data-phone-voice-head]") !== null;
     const covered = (rects: ReturnType<typeof boxes>) => Math.round(rects.reduce((sum, box) => sum + parts.reduce((area, part) => {
       const width = Math.min(box.x + box.width, part.x + part.width) - Math.max(box.x, part.x);
       const height = Math.min(box.y + box.height, part.y + part.height) - Math.max(box.y, part.y);
@@ -6209,7 +6209,9 @@ export async function readVoiceOverlap(page: Page) {
     }
     return {
       parts,
-      over: { header: over("header, [data-legatus-lines]"), controls: over("button, a[href], textarea, input, select"), composer: over("form:has([data-composer-field])"), forms: over("[data-decision-column]"),
+      /* The phone's conversation keeps the head a place in the composer's own row. */
+      docked: document.querySelector("form:has([data-composer-field]) [data-phone-voice-head]") !== null,
+      over: { header: over("header, [data-legatus-lines]"), controls: over("button, a[href], textarea, input, select"), composer: over("form:has([data-composer-field]):not(:has([data-phone-voice-head]))"), forms: over("[data-decision-column]"),
         text: covered(lines), pictures: over("svg, img") },
     };
   });

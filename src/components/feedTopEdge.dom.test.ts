@@ -121,3 +121,40 @@ test("an answer's text rests at the lower edge of the head that stays at the top
   two!.getBoundingClientRect = () => box(84, 40);
   expect(rowEdgeCut(scroller)).toEqual({ hidden: 0, shown: 0 });
 });
+
+/* A message still on its way ends in its state, a button as tall as a finger
+   needs around one line of words: the line above it stays a line of its own. */
+test("a status line is a line of text, whatever the height of its press target", () => {
+  const box = (top: number, height: number) => ({ top, bottom: top + height, height, left: 0, right: 390, width: 390 }) as DOMRect;
+  const lines: Record<string, DOMRect> = { "one ": box(-4, 22), "two ": box(18, 22), state: box(42, 16) };
+  const read = (mark: string) => {
+    const scroller = document.createElement("div") as unknown as HTMLElement;
+    Object.defineProperty(scroller, "scrollHeight", { value: 2_000 });
+    Object.defineProperty(scroller, "clientHeight", { value: VIEWPORT_PX });
+    scroller.getBoundingClientRect = () => box(0, VIEWPORT_PX);
+    const row = document.createElement("div") as unknown as HTMLElement;
+    row.setAttribute("data-feed-key", "own");
+    row.innerHTML = `<p>one </p><p>two </p><button ${mark}>state</button>`;
+    row.getBoundingClientRect = () => box(-60, 120);
+    const [one, two] = [...row.querySelectorAll("p")];
+    one!.getBoundingClientRect = () => lines["one "]!;
+    two!.getBoundingClientRect = () => lines["two "]!;
+    row.querySelector("button")!.getBoundingClientRect = () => box(12, 44);
+    scroller.append(row);
+    return inkEdgeCut(scroller);
+  };
+  const range = document.createRange.bind(document);
+  const probe = document.elementFromPoint;
+  let node: Node | null = null;
+  document.createRange = () => ({ selectNodeContents: (next: Node) => { node = next; }, getClientRects: () => [lines[node!.textContent!]!] }) as unknown as Range;
+  document.elementFromPoint = () => null;
+  try {
+    /* The edge cuts the first line: the feed moves past that line only. */
+    expect(read('data-line-target=""')!.shown).toBe(18);
+    /* A control of its own is kept whole, so the move clears it as well. */
+    expect(read("")!.shown).toBe(56);
+  } finally {
+    document.createRange = range;
+    document.elementFromPoint = probe;
+  }
+});

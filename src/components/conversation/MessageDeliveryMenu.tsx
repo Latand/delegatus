@@ -154,7 +154,7 @@ export function MessageDeliveryMenu({ scope, messageKey, text, at = null, dot, t
 
   return (
     <span data-operator-delivery={state} className="tl-own-status text-primary">
-      <button ref={indicator} type="button" popoverTarget={phone ? undefined : menuId} title={hint} aria-label={hint}
+      <button ref={indicator} type="button" data-line-target="" popoverTarget={phone ? undefined : menuId} title={hint} aria-label={hint}
         aria-haspopup={phone ? "dialog" : "menu"} aria-expanded={open} {...indicatorAttrs}
         onClick={() => {
           if (phone) setOpen(true);

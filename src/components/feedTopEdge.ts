@@ -137,6 +137,11 @@ const MAX_BAND_NODES = 2_000;
 
 type Span = { top: number; bottom: number };
 
+/* A control that is a line of the text it stands in, with a press target
+   taller than that line (`data-line-target`): it is read by its words, or the
+   target would hold the text line above it as part of one tall control. */
+const isControl = (element: Element) => element.tagName === "BUTTON" && !element.hasAttribute("data-line-target");
+
 /* Text lines and row-sized controls that intersect the band, from the
    subtrees of `roots` whose boxes reach it. A line is trimmed to the boxes of
    the overflow containers it sits in below the feed itself (a long output
@@ -158,7 +163,7 @@ function bandInk(roots: readonly Element[], scroller: Element, low: number, high
     /* `display: contents` has no box of its own; its children still do. */
     const boxed = rect.width > 0 || rect.height > 0;
     if (boxed && !(rect.bottom > low && rect.top < high)) return;
-    if (element.tagName === "BUTTON") {
+    if (isControl(element)) {
       if (rect.height <= MAX_CONTROL_PX) keep(rect.top, rect.bottom, clip);
       return;
     }
@@ -240,7 +245,7 @@ export function inkEdgeCut(scroller: HTMLElement, probe = true): EdgeCut | null 
   const overhangs: Span[] = [];
   for (const control of new Set(near.flatMap((row) => Array.from(row.querySelectorAll("button"))))) {
     const rect = control.getBoundingClientRect();
-    if (head?.contains(control) || rect.height > MAX_CONTROL_PX || rect.top >= edge || rect.bottom <= edge) continue;
+    if (!isControl(control) || head?.contains(control) || rect.height > MAX_CONTROL_PX || rect.top >= edge || rect.bottom <= edge) continue;
     overhangs.push({ top: rect.top, bottom: rect.bottom });
     span = { top: Math.min(span.top, rect.top), bottom: Math.max(span.bottom, rect.bottom) };
   }
