@@ -14,7 +14,8 @@ Use these paths with an already authenticated operator client:
 | `/api/operator/heap?mode=series` | Persisted ten-minute samples, oldest first, with recorder health and retention bounds. Reading creates no sample. |
 
 The existing explicit snapshot mode and its confirmation header keep their
-existing size, disk, memory and rate guards. Attribution needs no snapshot.
+existing size, disk, memory and rate guards. Only a snapshot request sweeps
+partial snapshot files. Attribution needs no snapshot.
 A full collection blocks the main loop. Its cost depends on the serving heap;
 use the duration in that response when judging the pause. A cached census
 retains its `gc` provenance and census timestamp. A later uncollected census
@@ -93,7 +94,7 @@ census timestamp distinguish process generations and cached census age.
 A stopped installation creates a gap in the series.
 
 Each row contains heap size, extra memory, RSS, selected object-type counts,
-census duration, GC provenance and attribution summaries. Automatic samples
+census duration, GC provenance and attribution summaries. Regular samples
 request no collection. They can reuse a census requested within the previous
 30 seconds, including its explicit collection provenance. Per-process details
 and per-host details stay out of history. History keeps the largest 64 process
@@ -101,6 +102,29 @@ site groups, the first 64 cache counters, all bounded pending-operation counts,
 and engine/controller totals; omitted counts remain visible. At the row-size
 limit, retained JSON payload is bounded by 63 MiB, plus SQLite overhead and its
 existing bounded change-log retention. The response reads at most 1,008 rows.
+
+### Comparing fresh post-GC points
+
+The active Viewer can add one extra full collection on a ten-minute tick,
+at most once every two hours. An attempt marker in the state directory
+survives restarts and failed appends. A restart gate, update drain, lost
+traffic ownership, a timer at least 100 ms late or a preparation taking
+100 ms (including a 10 ms timer probe) suppresses the extra collection.
+The previous census must cost at most five seconds and report at most
+24 GiB of heap. These are admission limits. Bun cannot interrupt a running
+collection. Each accepted attempt adds one collection and one fresh census.
+Both durations are in milliseconds. The same row and history caps apply,
+so high activity can shorten the retained time span.
+
+Filter the operator series response with
+`jq '.samples[] | select(.gc.mode == "full" and (.heapUsed | type == "number"))'`.
+The additional `heapUsed` field excludes ordinary reads of a cached census.
+Compare similar `uptimeSeconds`, `attribution.hosts.count`,
+`attribution.processes.running` and pending activity. Check `types`,
+`attribution.processes.exited` and its site groups alongside
+`cacheOwners.owners`, which totals counts, charged bytes and unmeasured
+entries by owner across all registered cache names. Charges can overlap.
+Counters alone cannot establish the chain of retaining references.
 
 ## Cost
 
@@ -123,8 +147,8 @@ process creation. No production state was used.
 | Cache-counter read | About 0.5 microseconds with an empty registry | Copies at most 256 existing scalar rows. |
 | Pending-operation read | About 0.6 microseconds empty; 7.3 microseconds for 128 operations | Bounded sort and scalar aggregation; existing operation instrumentation supplies the data. |
 | Census | About 54 ms for 1.63 million objects, about 33 ns/object | One heap walk per uncached request or ten-minute sample. |
-| Full GC | About 20 ms on that synthetic heap | Only an explicit `gc=full` request; measured separately on every request. |
-| SQLite append | About 17–59 ms across runs with up to 154 small history rows | One append and retention pruning every ten minutes; includes synchronous filesystem/SQLite work on this machine. Larger rows/history can cost more. |
+| Full GC | About 20 ms on that synthetic heap | Explicit requests and eligible series ticks measure collection time separately. |
+| SQLite append | About 17–59 ms across runs with up to 154 small history rows | One append per sample with retention pruning; includes synchronous filesystem/SQLite work on this machine. Larger rows/history can cost more. |
 
 Host event production and subscriber handling gain no per-event work. Each host
 registers once; reads inspect array lengths and subscriber queue lengths.

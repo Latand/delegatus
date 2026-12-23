@@ -477,16 +477,21 @@ test("a committed SQLite mutation patches the read-only snapshot and parsed-row 
   const second = store.readOnlySnapshot();
 
   expect(receiptPayloadReads).toBe(1);
-  expect(receiptPayloadParses).toBe(0);
+  // The target fell outside the last 256 parses during the bulk read.
+  // Only that row needs parsing again. The commit warms it for the next writer.
+  expect(receiptPayloadParses).toBe(1);
   expect(snapshotLoads).toBe(0);
   expect(second.revision).toBe(first.revision + 1);
   expect(second.file.receipts[targetLaunchId]?.error).toBe("updated");
   expect(first.file.receipts[targetLaunchId]?.error).toBeNull();
 
+  receiptPayloadParses = 0;
   expect(() => store.mutate((file) => {
+    expect(file.receipts[targetLaunchId]!.error).toBe("updated");
     file.receipts[targetLaunchId]!.error = "rolled back";
     throw new Error("rollback");
   }, false)).toThrow("rollback");
+  expect(receiptPayloadParses).toBe(0);
   expect(store.readOnlySnapshot().file.receipts[targetLaunchId]?.error).toBe("updated");
 });
 

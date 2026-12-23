@@ -3,8 +3,8 @@ import path from "node:path";
 
 /*
  * Heap diagnostics for the serving Viewer. The census walks the JavaScriptCore
- * heap on the main thread; heapSeries records it every ten minutes. Full GC
- * and snapshots run only on explicit operator requests.
+ * heap on the main thread; heapSeries records it every ten minutes. Only the
+ * operator can request a snapshot. The series also schedules rare full GCs.
  *
  * Snapshot cost, measured on Bun 1.4.0. It has two very different unit prices,
  * and the census names only counts, so the estimate is an upper bound:
@@ -160,7 +160,7 @@ export function createHeapDiagnostics(deps: HeapDiagnosticsDeps, state: State = 
   }
 
   /** A partial file is a whole heap's strings left by a process that died
-      while writing; nothing reads it, so it goes the next time anyone asks. */
+      while writing; nothing reads it, so remove it on the next snapshot request. */
   function sweepPartials(directory: string): number {
     if (state.snapshotRunning) return 0;
     let names: string[];
@@ -186,7 +186,6 @@ export function createHeapDiagnostics(deps: HeapDiagnosticsDeps, state: State = 
       gc = { mode: "full", durationMs: deps.monotonicMs() - started };
     }
     const now = deps.now();
-    sweepPartials(deps.directory());
     const result = census(now);
     if (gc) { result.gc = gc; state.census!.gc = gc; }
     const { heap, at, blockedMs, cached } = result;
@@ -342,7 +341,7 @@ export async function servingHeapDiagnostics(): Promise<ReturnType<typeof create
     import("./runtime/structuredDeliveryController"), import("./processAttribution"),
   ]);
   return createHeapDiagnostics({
-    collectFull: () => bun.gc!(true),
+    collectFull: bun.gc ? () => bun.gc!(true) : undefined,
     attribution: details => {
       const pending = viewerLoopMonitor.pendingOperations(), caches = cacheSizes();
       return { ...heapAttribution.snapshot(Date.now(), details),
