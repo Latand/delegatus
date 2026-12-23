@@ -152,7 +152,8 @@ get 25 minutes for the push, including one minute for the pack. Runtime inputs
 get 30 minutes and ordinary changes get 15. Those values are floors: the
 publisher and a direct push both raise them to what the branch's gate plan
 needs (`scripts/gate-budget.ts`), from the times earlier pushes recorded per
-test file and a count where no usable time exists, up to a cap of 45 minutes.
+test file in the same place (this machine or the test machine) and a count
+where no usable time exists, up to a cap of 45 minutes.
 A plan that cannot fit the cap is named before its checks start. The publisher
 gives the cap to retries of a comparator-backed head after a recorded deadline.
 An explicit caller deadline remains authoritative. The shared rule is

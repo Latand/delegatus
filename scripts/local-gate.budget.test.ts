@@ -3,7 +3,8 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { createPublicationFixtures } from "./publicationHook.fixture";
-import { readTestDurations } from "./gate-budget";
+import { readTestDurations, recordTestDurations, type ExecutionPlace } from "./gate-budget";
+import { runSteps } from "./local-gate";
 import { publishPipelineBranch } from "../src/lib/pipelines/git";
 import { pipelineCorpus } from "../src/lib/pipelines/fixtures/corpus";
 import { findPipelineRecord, loadPipelines, savePipelines } from "../src/lib/pipelines/store";
@@ -38,31 +39,37 @@ function branch(count: number, ms = 1_000) {
 }
 type Branch = ReturnType<typeof branch>;
 
-function planned(f: Branch): { requiredMs: number; overCap?: string } {
-  const result = spawnSync("bun", ["scripts/local-gate.ts", "push-budget"], { cwd: f.dir, env: f.env, encoding: "utf8" });
+function planned(f: Branch, extra: Partial<NodeJS.ProcessEnv> = {}): { requiredMs: number; overCap?: string } {
+  const result = spawnSync("bun", ["scripts/local-gate.ts", "push-budget"], { cwd: f.dir, env: { ...f.env, ...extra }, encoding: "utf8" });
   expect(result.status, result.stderr).toBe(0);
   return JSON.parse(result.stdout);
 }
+const PRIVACY = "scripts/privacy-publication-gate.ts";
 /** A direct push, with no caller deadline and no publisher. */
 function push(f: Branch, extra: Partial<NodeJS.ProcessEnv> = {}) {
   const env: NodeJS.ProcessEnv = { ...f.env, ...extra };
   for (const name of Object.keys(env)) if (name.startsWith("LLV_GATE_PUBLICATION_") || name === "LLV_GATE_PUSH_DEADLINE") delete env[name];
-  const before = fs.existsSync(f.env.HOOK_LOG!) ? f.calls().length : 0;
   const result = spawnSync("bash", [".githooks/pre-push"], { cwd: f.dir, env, encoding: "utf8" });
-  expect(result.status, result.stdout + result.stderr).toBe(0);
-  const types = f.calls().slice(before).find(call => call.args[0] === "tsc")!;
-  return { deadline: Number(types.deadline), output: result.stderr };
+  expect(result.status === 0, result.stdout + result.stderr).toBe(!extra.HOOK_FAIL);
+  return result.stderr;
 }
-/** The budget that push chose, read off a stopped clock. */
-function direct(f: Branch) {
-  const clock = f.writablePath(".git/clock.ts");
-  fs.writeFileSync(clock, `Date.now = () => ${NOW};\n`);
-  const { deadline, output } = push(f, { HOOK_CLOCK: clock });
-  return { budgetMs: deadline - NOW + PUBLICATION_PACK_MARGIN_MS, output };
+/** The budget that push chose, read off a clock stopped at `now`. */
+function direct(f: Branch, extra: Partial<NodeJS.ProcessEnv> = {}, now = NOW) {
+  const clock = f.writablePath(".git/clock.ts"), startup = f.writablePath(".git/deadline.sh"), deadlines = f.writablePath(".git/deadlines");
+  fs.writeFileSync(clock, `Date.now = () => ${now};\n`);
+  // The slot script gets the deadline before any check starts, wherever the checks run.
+  fs.writeFileSync(startup, `if [ -n "\${LLV_GATE_PUSH_DEADLINE:-}" ]; then echo "$LLV_GATE_PUSH_DEADLINE" >> '${deadlines}'; fi\n`);
+  fs.writeFileSync(deadlines, "");
+  const output = push(f, { ...extra, HOOK_CLOCK: clock, BASH_ENV: startup });
+  const seen = new Set(fs.readFileSync(deadlines, "utf8").split("\n").filter(Boolean));
+  expect(seen.size).toBe(1);
+  return { budgetMs: Number([...seen][0]) - now + PUBLICATION_PACK_MARGIN_MS, output };
 }
-async function published(f: Branch, afterDeadline = false) {
+/** With `runner`, the caller's gate runner settings, the publication stops
+ * before its checks: only its budget is read. */
+async function published(f: Branch, { afterDeadline = false, runner }: { afterDeadline?: boolean; runner?: Partial<NodeJS.ProcessEnv> } = {}) {
   const http = await httpFixture(f), previous = loadPipelines();
-  const plan = planned(f);
+  const plan = planned(f, runner);
   try {
     const subject = pipelineCorpus(2, 1)[1]!;
     Object.assign(subject, { project: "fixture", repoDir: path.join(path.dirname(f.dir), "source"), worktreeDir: f.dir, lastPassedCommit: f.head });
@@ -77,11 +84,12 @@ async function published(f: Branch, afterDeadline = false) {
       if (args.includes("--publication-prepare")) {
         budgetMs = options?.timeoutMs ?? 0;
         journalAtStart.push(...findPipelineRecord(subject.id)!.delivery!.journal.map(entry => entry.reason));
+        if (runner) return { code: 1, stdout: "", stderr: "stopped by the fixture" };
       }
-      return realExec(command, args, cwd, { ...f.env, ...env }, options);
+      return realExec(command, args, cwd, { ...f.env, ...runner, ...env }, options);
     };
     const result = await publishPipelineBranch(subject, exec, { acceptedSha: f.head });
-    expect(result).toMatchObject({ ok: true, sha: f.head });
+    expect(result).toMatchObject(runner ? { ok: false } : { ok: true, sha: f.head });
     return { plan, budgetMs, journalAtStart };
   } finally { savePipelines(previous); http.close(); }
 }
@@ -103,11 +111,49 @@ test("times the hook read from its comparator size the next push", () => {
   expect(counted.overCap).toBeUndefined();
   // The store ages by file time, so this push runs on the real clock.
   push(f);
-  expect(readTestDurations(f.dir).get(f.files[0]!)).toBe(150_000);
+  expect(readTestDurations(f.dir, "this machine").get(f.files[0]!)).toBe(150_000);
   const timed = planned(f);
   expect(timed.requiredMs).toBeGreaterThan(counted.requiredMs);
   expect(timed.overCap).toMatch(/\([1-9]\d* with recorded times\) need about 5\d minutes/);
 }, 90_000);
+
+test("a step's times are kept for the place that ran it", async () => {
+  const f = branch(1), file = f.files[0]!;
+  const run = (ms: number, routed: boolean) => runSteps("pre-push", [{ name: "touched tests", command: ["bun", `./${file}`] }], {
+    root: f.dir, deadline: null, logDir: f.writablePath(".git"), say: () => {}, routed: () => routed,
+    prepare: () => ({ command: ["/bin/sh", "-c", `echo "touched-tests: head file ${file}: ${ms}ms wall; 0 failures; complete"`], env: f.env }) });
+  await run(2_000, true);
+  expect(readTestDurations(f.dir, "this machine").size).toBe(0);
+  await run(5_000, false);
+  expect(readTestDurations(f.dir, "test machine").get(file)).toBe(2_000);
+  expect(readTestDurations(f.dir, "this machine").get(file)).toBe(5_000);
+}, 60_000);
+
+// Routing exists only on Linux (runnerPreference).
+test.skipIf(process.platform !== "linux")("the publisher and the direct hook price a push for the place its runner setting names", async () => {
+  const f = branch(80), config = f.writablePath(".git/gate-runner.json");
+  fs.writeFileSync(config, JSON.stringify({ ssh: "runner-alias", dgRun: { project: "fixture-gate" } }));
+  // A test process never routes; these stand for an agent's push.
+  const routed = { NODE_ENV: undefined, LLV_GATE_RUNNER: "", LLV_GATE_RUNNER_CONFIG: config };
+  const off = { ...routed, LLV_GATE_RUNNER: "off" };
+  const record = (place: ExecutionPlace, ms: number) => recordTestDurations(f.dir, place, f.files,
+    f.files.map(file => `touched-tests: head file ${file}: ${ms}ms wall; 0 failures; complete`).join("\n"));
+  const counted = planned(f, off).requiredMs;
+  expect(planned(f, routed).requiredMs).toBe(counted);
+  record("test machine", 60_000);
+  const there = planned(f, routed).requiredMs;
+  expect(there).toBeGreaterThan(counted);
+  expect(planned(f, off).requiredMs).toBe(counted);
+  record("this machine", 80_000);
+  const here = planned(f, off).requiredMs;
+  expect(here).toBeGreaterThan(there);
+  expect(planned(f, routed).requiredMs).toBe(there);
+  expect((await published(f, { runner: routed })).budgetMs).toBe(there);
+  // A refused privacy check ends the push before anything is sent.
+  // The clock stops now, because the recorded times age by file time.
+  expect(direct(f, { ...routed, HOOK_FAIL: PRIVACY }, Date.now()).budgetMs).toBe(there);
+  expect(direct(f, { ...off, HOOK_FAIL: PRIVACY }, Date.now()).budgetMs).toBe(here);
+}, 120_000);
 
 test("a plan over the cap is named before its checks start, by the hook and in the lane's journal", async () => {
   const f = branch(420);
@@ -127,5 +173,5 @@ test("a plan over the cap is named before its checks start, by the hook and in t
 
 test("a retry after a missed deadline gets the cap for any plan", async () => {
   const f = branch(1);
-  expect((await published(f, true)).budgetMs).toBe(DEADLINE_RETRY_PUBLICATION_PUSH_MS);
+  expect((await published(f, { afterDeadline: true })).budgetMs).toBe(DEADLINE_RETRY_PUBLICATION_PUSH_MS);
 }, 60_000);

@@ -375,7 +375,9 @@ steps of each lane, takes the longest lane and leaves half as much again for
 load and a base sample. A test file counts with the wall time the comparator
 printed for it in an earlier push of this repository (kept 14 days under
 `delegatus-gate/test-durations` in the Git common directory), and with a fixed
-30 or 45 seconds when no usable time exists. `bun scripts/local-gate.ts
+30 or 45 seconds when no usable time exists. A time counts only for a push that
+runs the step where it was measured, on this machine or on the test machine. A
+run with failures can raise a file's time and never lowers it. `bun scripts/local-gate.ts
 push-budget` prints the estimate. When the checks cannot fit the cap, the hook
 prints a `plan size` line before its first check and the publisher records it
 in the lane's journal. The publisher applies this rule

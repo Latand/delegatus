@@ -18,7 +18,7 @@ import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY
 import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
 import { ciPublicationPlan, gatePlan, isTest, NATIVE_GROUP, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
-import { planBudget, readTestDurations, recordTestDurations } from "./gate-budget";
+import { planBudget, readTestDurations, recordTestDurations, type ExecutionPlace, type PlannedCheck } from "./gate-budget";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
 import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 import { machineHome } from "../src/lib/runtime/cpuAdmission";
@@ -583,6 +583,22 @@ export function routes(step: string, route: { runner: string | undefined; settin
   return route.runner !== undefined && route.runner !== "off" && !!route.setting && stepPlace(step) === TEST_MACHINE;
 }
 
+/** The gate runner's dg-run setting for this caller, or undefined when every
+ * step stays on this machine. */
+function dgRunFor(runner: string | undefined, env: NodeJS.ProcessEnv): { prefix: string } | undefined {
+  if (runner === undefined || runner === "off") return;
+  try { return dgRunSetting(readFileSync(env.LLV_GATE_RUNNER_CONFIG || path.join(machineHome(), ".config", "delegatus", "gate-runner.json"), "utf8")); }
+  catch { return; }
+}
+
+const executionPlace = (routed: boolean): ExecutionPlace => routed ? "test machine" : "this machine";
+/** What the plan needs when each step runs where `routed` says. The
+ * publisher's question and the hook's own deadline both come through here. */
+function pushNeeds(root: string, checks: readonly PlannedCheck[], runnerCap: number, routed: (step: Step) => boolean) {
+  const times = { "this machine": readTestDurations(root, "this machine"), "test machine": readTestDurations(root, "test machine") };
+  return planBudget(checks, step => times[executionPlace(routed(step))], runnerCap);
+}
+
 /** The receipt dg-run-step.ts left for a routed step. A no-verdict exit is
  * marked with its cause; it is never a pass and never a refusal of the change. */
 function remoteOutcome(outcome: Outcome, report: string, step: string, say: (line: string) => void, mode: Mode = "pre-push"): Outcome {
@@ -779,7 +795,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (!completionConfirmed) throw new UnconfirmedStepExit(step.name, outcome.signal, outcome.code);
         if (mode === "pre-push" && compared(step) && destination && existsSync(destination)) {
           // A step the deadline stopped still timed the files it finished.
-          recordTestDurations(root, step.command, readFileSync(destination, "utf8"));
+          recordTestDurations(root, executionPlace(!!options.routed?.(step)), step.command, readFileSync(destination, "utf8"));
         }
         if (outcome.runnerNoVerdict) return outcome;
         // A runner's deadline cannot erase a refusal it already printed. Use
@@ -1087,7 +1103,8 @@ function printPushBudget(): void {
   const root = git(process.cwd(), ["rev-parse", "--show-toplevel"]);
   const env = publicationWorkerEnvironment(process.env);
   const graph = gatePlan(root, { profile: "pre-push", publishedTree: publishedTreeOf(root) }, env);
-  console.log(JSON.stringify(planBudget(graph.checks, readTestDurations(root), testRunnerCap(env[TEST_RUNNER_CAP_ENV]))));
+  const runner = runnerPreference(process.env), setting = dgRunFor(runner, env);
+  console.log(JSON.stringify(pushNeeds(root, graph.checks, testRunnerCap(env[TEST_RUNNER_CAP_ENV]), step => routes(step.name, { runner, setting }))));
 }
 
 async function main(mode: Mode, admitted = false, publicationPrepare = false, requestedStep?: string): Promise<void> {
@@ -1149,16 +1166,13 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   // A commit hook started inside an owned runner has no envelope of its own
   // parent and reads the caller's choice from its environment.
   const routeRunner = admitted ? handoff?.runner : mode === "pre-commit" ? handoff?.runner ?? runnerPreference(process.env) : runnerPreference(process.env);
-  const dgRun = routeRunner !== undefined && routeRunner !== "off" ? dgRunSetting((() => {
-    try { return readFileSync(workerEnv.LLV_GATE_RUNNER_CONFIG || path.join(machineHome(), ".config", "delegatus", "gate-runner.json"), "utf8"); }
-    catch { return undefined; }
-  })()) : undefined;
+  const dgRun = dgRunFor(routeRunner, workerEnv);
   const routesHere = admitted || mode === "pre-commit";
   const remoteStep = (step: Step) => routes(step.name, { runner: routeRunner, setting: dgRun });
   /** One Viewer build per invocation: its consumers restore exactly it. */
   const buildToken = randomUUID();
   const binding = publicationPrepare || transport ? publicationCheckBinding(process.env) : undefined;
-  const needed = () => planBudget(graph.checks, readTestDurations(root), runnerCap);
+  const needed = () => pushNeeds(root, graph.checks, runnerCap, remoteStep);
   if (mode === "pre-push" && !deadline) {
     const startedAt = Date.now();
     deadline = { startedAt, at: publicationHookDeadline(publicationPushBudgetMs(files, false, needed().requiredMs), startedAt) };
