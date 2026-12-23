@@ -11432,7 +11432,7 @@ describe("role memory curation: reversible window", () => {
           const id = store.newRuleId(tx); const held = tx.get(`s:${role}`);
           const row = { kind: "rule" as const, id, scope: role, rule, why: "An earlier write placed guidance with the wrong readers.", state: "active" as const, hints: [], source, createdAt: stamp, changedAt: stamp };
           if (index === 1) {
-            store.versionedRule(tx, { ...row, source: { origin: "decision", project: "atlas", roleId: null, fixRound: false, author: "typed", reviewId: "fixture-review" } },
+            store.versionedRule(tx, row,
               { rule: "The archival decision keeps the latest wording.", why: row.why, hints: [] },
               { by: "agent", at: stamp, source: { origin: "seat", project: "atlas", roleId: "legatus", fixRound: false, conversationId: source.conversationId } });
           } else tx.put(row);
@@ -11443,6 +11443,15 @@ describe("role memory curation: reversible window", () => {
         applyCuration(pass, { scopes: [{ scope: role, revision: current!.kind === "scope" ? current!.revision : 0, order: [ids[2]] }, { scope: every, revision: 0, order: [ids[0]] }, { scope: project, revision: 0, order: [] }],
           rewrite: [{ id: ids[0], rule: "Inspect stored guidance and its readers before changing the scope.", note: "This class is useful to builders in every repository." }], move: [{ id: ids[0], to: every, note: "This class guides builders in every repository." }], archive: [{ id: ids[1], reason: "task-specific", note: "This records one completed task." }] });
         curation.patchPass(pass.id, { state: "succeeded", endedAt: new Date().toISOString() });
+        /* A curator no longer archives an operator decision; a store from before that rule still holds such rows. */
+        store.roleMemoryCollection()!.boundedPatch(8, tx => {
+          const archived = tx.get(`r:${ids[1]}`);
+          if (archived?.kind !== "rule") throw new Error("the archived fixture rule is missing");
+          for (const id of [archived.id, ...archived.versions ?? []]) {
+            const row = tx.get(`r:${id}`);
+            if (row?.kind === "rule") tx.put({ ...row, source: { origin: "decision", project: "atlas", roleId: null, fixRound: false, author: "typed", reviewId: "fixture-review" } });
+          }
+        });
         store.recordLessonRequest({ ...source, attempt: 2, at: new Date().toISOString() });
         const candidate = store.leaveLessons({ request: { ...source, attempt: 2 }, source: { ...source, attempt: 2 }, lessons: [{ scope: "role", rule: "Read the current scope revision before proposing a stored rewrite.", why: "A stale write had changed the record underneath the reader." }], none: null }).left[0].id;
         for (const taskId of ["task-two", "task-three"]) {
