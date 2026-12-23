@@ -335,9 +335,17 @@ export interface StateBoundedTransaction<T> {
   delete(key: string): void;
 }
 
+/** Compiled statements one connection keeps, least recently used out first.
+ * Bun's own limit is 20. Two collections written in turn (a synced task and
+ * its link cursor) use 35, so each write compiled its statements again, and an
+ * INSERT into `state_rows` compiles the whole trigger graph (29 ms measured on
+ * a busy machine). */
+const CACHED_STATEMENTS = 128;
+
 function sqliteDatabase(): typeof import("bun:sqlite").Database {
   const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
   if (!sqlite) throw new Error("SQLite state stores require the Bun runtime");
+  (sqlite.Database as unknown as { MAX_QUERY_CACHE_SIZE: number }).MAX_QUERY_CACHE_SIZE = CACHED_STATEMENTS;
   return sqlite.Database;
 }
 
