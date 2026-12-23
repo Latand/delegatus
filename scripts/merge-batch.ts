@@ -11,6 +11,7 @@ import { MERGE_BATCH_BRANCH_PREFIX, mergeBatchTitle } from "../src/lib/forge/mer
 import { recordWorktreeProvenance } from "../src/lib/pipelines/worktreeProvenance";
 import type { GithubRunner } from "../src/lib/monitor/githubEvidence";
 import { redactBounded } from "../src/lib/monitor/redact";
+import { recordStageBatchGate, stageBatchGateRecorded } from "../src/lib/git/stageAttemptGuard";
 import { parseReport, testNameFilter, type TestRun, type TestSite } from "./local-gate-tests";
 import { isolatedEnvironment } from "./local-gate";
 import { batchTests, gatePlan, isBrowserTest, reviewedTestReader, selectTreeTests, type GatePlan, type TreeTestFile } from "./gate-plan";
@@ -448,7 +449,31 @@ export function nextRefresh(count: number): number {
 }
 
 export function git(cwd: string, args: string[], input?: string, env?: NodeJS.ProcessEnv): string {
-  return execFileSync("git", args, { cwd, input, env, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024 }).trimEnd();
+  try {
+    return execFileSync("git", args, { cwd, input, env, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024 }).trimEnd();
+  } catch (error) {
+    // Callers read the exit status; the report names the command.
+    throw Object.assign(error as Error, { gitArgs: args });
+  }
+}
+
+/** What the operator reads when a command stops: the failing command's own
+ * words, its cause, and nothing that names an account, a secret or a home. */
+export function failureReport(error: unknown, command: string): string {
+  // Each part is redacted alone: a home path hides the rest of its line. A
+  // remote URL can carry its credential as user information.
+  const safe = (text: unknown) => redactBounded(String(text ?? "").replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[redacted]@"), 8_000);
+  const describe = (failure: unknown): string => {
+    if (!(failure instanceof Error)) return safe(failure);
+    const child = failure as Error & { gitArgs?: string[]; status?: number | null; signal?: string | null; stdout?: unknown; stderr?: unknown };
+    const own = "stdout" in failure
+      ? `${child.gitArgs ? `git ${child.gitArgs.map(safe).join(" ")}` : "Child command"} failed (${child.signal ? `signal ${child.signal}` : `exit ${child.status ?? "unknown"}`}): `
+        + ([safe(child.stderr), safe(child.stdout)].filter(Boolean).join("\n") || "no output")
+      : safe(failure.message);
+    return failure.cause === undefined ? own : `${own}\nCause: ${describe(failure.cause)}`;
+  };
+  return `${describe(error)}\n`
+    + (error instanceof Error && "stdout" in error ? `Next step: the run state is kept. Clear the cause above, then run ${command} again.\n` : "");
 }
 
 export function patchId(cwd: string, base: string, head: string): string {
@@ -676,9 +701,10 @@ export class MergeBatch {
       const result = await this.run(repo, ["gh", ...args]);
       if (result.code && args.includes("--include")) {
         const status = /^HTTP\/\d+(?:\.\d+)? (403|404|405|409|422)\b/.exec(result.output)?.[1];
-        if (status) throw new MergeRefused(`GitHub refused the merge (HTTP ${status})`);
+        const reason = /"message"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(result.output)?.[1];
+        if (status) throw new MergeRefused(`GitHub refused the merge (HTTP ${status})${reason ? `: ${redactBounded(reason, 500)}` : ""}`);
       }
-      if (result.code) throw new Error("GitHub command failed; no merge verdict can be established");
+      if (result.code) throw new Error(`GitHub command failed; no merge verdict can be established. gh ${args.slice(0, 2).join(" ")} (exit ${result.code}): ${redactBounded(result.output, 2_000) || "no output"}\nThe run state is kept. Clear this cause, then run the same command again.`);
       return result.output.trim();
     });
   }
@@ -989,8 +1015,21 @@ export class MergeBatch {
     }
   }
 
+  /** The stage guard admits a batch push only with this receipt. A carried
+   * tip gets one only when the tip it replaces had one. */
+  private recordStageGate(state: RunState, carriedFrom?: string) {
+    const directory = process.env.LLV_STAGE_GIT_RECEIPT;
+    if (!directory || (carriedFrom && !stageBatchGateRecorded(directory, carriedFrom))) return;
+    recordStageBatchGate(directory, { branch: state.branch, main: state.base, tip: state.tip, members: candidateOf(state).prs });
+  }
+
   private requireGate(state: RunState) {
-    if (!state.selected) return;
+    if (!state.selected) {
+      if (process.env.LLV_STAGE_GIT_RECEIPT && membershipOf(state).length && !validationMatches(state)) {
+        throw new Error("A pipeline stage publishes only a gated batch. Run gate --local, then land");
+      }
+      return;
+    }
     this.verifyHandoffs(state.handoffs ?? []);
     if (membershipOf(state).length && !validationMatches(state)) throw new Error("Selected membership needs gate --local through delegatus-heavy");
   }
@@ -1656,6 +1695,7 @@ export class MergeBatch {
       this.assertTip(state);
       if (!sameCandidate(validation.candidate, candidateOf(state))) throw new Error("Candidate changed during validation");
       state.gated = validation;
+      this.recordStageGate(state);
       this.save(state);
       if (await this.refresh(state) && !state.gated && !state.selected) continue;
       return state;
@@ -1709,9 +1749,9 @@ export class MergeBatch {
     // Recheck the exact candidate and public body with the pinned main scanner
     // immediately before any push or PR edit.
     const candidatePrivacy = await this.trustedPrivacy(state, ["--check-commits", "--require-known-values"], state.work, state.base, true);
-    if (candidatePrivacy.code) throw new Error("Batch failed the trusted publication gate");
+    if (candidatePrivacy.code) throw new Error(`Batch failed the trusted publication gate: ${redactBounded(candidatePrivacy.output, 4_000)}\nReturn the finding to its pull request, then build a fresh batch.`);
     const bodyPrivacy = await this.trustedPrivacy(state, ["--require-known-values", "--paths", bodyFile], state.work, state.base, true);
-    if (bodyPrivacy.code) throw new Error("Batch PR body failed the publication gate");
+    if (bodyPrivacy.code) throw new Error(`Batch PR body failed the publication gate: ${redactBounded(bodyPrivacy.output, 4_000)}\nReturn the finding to its pull request, then build a fresh batch.`);
     await this.assertMachineForgePrincipal(repository);
     if (await this.refresh(state)) return false;
     this.assertCandidate(state);
@@ -1721,7 +1761,13 @@ export class MergeBatch {
     const push = ["push", ...(state.published ? [`--force-with-lease=refs/heads/${state.branch}:${state.published}`] : []),
       "origin", `${state.tip}:refs/heads/${state.branch}`];
     // Main's trusted scanner has already checked the exact candidate and body.
-    git(state.work, push, undefined, { ...process.env, LLV_SKIP_HOOKS: "1" });
+    try { git(state.work, push, undefined, { ...process.env, LLV_SKIP_HOOKS: "1" }); }
+    catch (error) {
+      // Main or a member can move between the refresh above and the push. The
+      // stage guard then stops it, and the rebuilt tip is pushed instead.
+      if (await this.refresh(state)) return false;
+      throw error;
+    }
     state.published = state.tip;
     this.save(state);
     await this.assertMachineForgePrincipal(repository);
@@ -1748,6 +1794,7 @@ export class MergeBatch {
 
     this.assertCandidate(state);
     const receipt = state.gated;
+    const gatedTip = state.tip;
     const history = state.validationHistory;
     const members = membershipOf(state);
     const carry = validationMatches(state);
@@ -1762,6 +1809,7 @@ export class MergeBatch {
       carried.push({ main: state.base, tip: state.tip, at: this.now() });
       state.gated = { ...receipt, carried };
       state.validationHistory = history;
+      this.recordStageGate(state, gatedTip);
       this.save(state);
     }
     return true;
@@ -2275,8 +2323,7 @@ if (import.meta.main) {
         process.stdout.write(output);
       }
     } catch (error) {
-      // Child-process failures may carry secret-bearing stdout/arguments.
-      output = error instanceof Error && !('stdout' in error) ? `${error.message}\n` : "Batch command failed; inspect the private worktree and run state.\n";
+      output = failureReport(error, command ?? "the command");
       process.stderr.write(output);
       process.exitCode = error instanceof GateUnavailable ? TEMPORARY_GATE_FAILURE : 1;
     } finally {

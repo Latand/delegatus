@@ -974,7 +974,7 @@ describe("stats history import", () => {
   test("Wrangler config creates the SQLite object and declares no Access vars or analytics datasets", async () => {
     const cfg = await Bun.file(new URL("./wrangler.jsonc", import.meta.url)).json();
     expect(cfg.main).toBe("entry.ts");
-    expect(cfg.assets.run_worker_first).toEqual(["/api/*", "/stats", "/stats/*"]);
+    expect(cfg.assets.run_worker_first).toEqual(["/api/*", "/stats", "/stats/*", "/media/*"]);
     expect(cfg.vars).toEqual({ STATS_ORIGIN: "https://delegatus.org", STATS_RP_ID: "delegatus.org" });
     expect(cfg.durable_objects.bindings).toEqual([{ name: "STATS", class_name: "StatsStore" }]);
     expect(cfg.migrations).toEqual([{ tag: "v1", new_sqlite_classes: ["StatsStore"] }]);

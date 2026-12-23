@@ -38,7 +38,9 @@ import {
  *    automatic origin. → `admitAutomaticAccountTarget`, per conversation.
  * 6. **The lazy active-account migration** on the delivery path —
  *    `requestConversationMigrationToActiveAccount`. → same, for one conversation,
- *    and it moves nothing while `placedAccountHolds` keeps the pool's placement.
+ *    and it moves nothing while `placedAccountHolds` keeps the conversation on
+ *    its own account, unless the operator switched the whole engine while the
+ *    conversation was inactive (`EngineRoute.switchOnMessage`).
  * 7. **The one-click reseat** — `chooseProjectReseatTarget`. Drawn from the pool;
  *    it keeps its own STRICTER capacity bar (real headroom, not merely "not
  *    exhausted"), because a successor seat picked on a nearly spent account is
@@ -335,20 +337,18 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
 }
 
 /**
- * Whether work a bound project's pool already placed stays where it is when
- * the engine's routing points elsewhere. The launch picked this account from
- * the pool by room, and routing only broke a tie there, so a later send that
- * moves it onto the routed account undoes the placement for no reason and
- * pays for a migration. An account the pool still allows and that still has
- * room keeps the work; one the pool dropped, or with no room left, lets the
- * lazy move go ahead as before.
+ * Whether work stays on the account it runs on when the engine's routing
+ * points elsewhere. The launch picked this account by room, and routing only
+ * broke a tie there, so a later send that moves it onto the routed account
+ * undoes the placement for no reason and pays for a migration. An account that
+ * is still allowed and still has room keeps the work; one the pool dropped,
+ * the operator hid, that is signed out or confirmed full lets the move go
+ * ahead.
  *
- * An unbound project has no placement of its own: its launches take the
- * engine's default, so the routed account is its placement and the lazy move
- * stays exactly as it was.
+ * Launches of an unbound project are placed by the same ranking over every
+ * listed account, so the answer is the same with a binding and without one.
  */
 export function placedAccountHolds(input: Omit<AutomaticAccountTargetInput, "targetId"> & { accountId: string }): boolean {
-  if (allowedAccountIdsForProject(input.project, input.engine, input.bindings) === null) return false;
   return selectProjectAccount({ ...input, accounts: [{ id: input.accountId, authPresent: true }],
     requestedId: input.accountId, requireCapacity: true }).kind === "available";
 }

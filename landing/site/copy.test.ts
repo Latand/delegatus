@@ -70,47 +70,64 @@ test("footer offers either CLI and narrates the install in the prompt's order", 
   for (const key of ["foot.line", "foot.does"]) expect(html).toContain(`data-i18n="${key}">${en[key]}</p>`);
 });
 
-test("hero runs the official CLIs, the description fits a search snippet, and the page's fallbacks match", () => {
+/* The approved round-3 page, which the hero and the sections above the frames copy word for word. */
+const PROTOTYPE = new URL("../../docs/design/prototypes/landing-video/round-3/", import.meta.url);
+function prototypeText(file: string): string {
+  const html = fs.readFileSync(new URL(file, PROTOTYPE), "utf8");
+  const attributes = [...html.matchAll(/(?:aria-label|alt|content)="([^"]*)"/g)].map((match) => match[1]!);
+  const text = html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/g, "").replace(/<[^>]+>/g, "");
+  return [text, ...attributes].join(" | ")
+    .replace(/&nbsp;/g, " ").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+    .replace(/[ \t\n]+/g, " ");
+}
+
+test("the hero, the film, the four items, the board and the install heading are the approved page's words", () => {
+  const all = strings();
+  const files = { en: "film.html", uk: "film-uk.html" } as const;
+  const player = fs.readFileSync(new URL("player.js", PROTOTYPE), "utf8");
+  for (const lang of ["en", "uk"] as const) {
+    const approved = prototypeText(files[lang]);
+    const keys = Object.keys(all[lang]!).filter((key) => /^(meta\.title|nav\.(skip|label|why|board|install)|hero\.|film\.|merge\.|board\.|start\.)/.test(key));
+    expect(keys.length).toBeGreaterThan(40);
+    for (const key of keys) {
+      const text = all[lang]![key]!.replace(/[ \t\n]+/g, " ");
+      /* The caption track's name is the prototype player's. */
+      expect(key === "film.track" ? player : approved, `${lang} ${key}`).toContain(text);
+    }
+  }
+  const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  expect(html).toContain(`<title>${all.en!["meta.title"]}</title>`);
+  for (const key of ["hero.title", "hero.sub", "merge.p1", "board.text", "start.text"]) {
+    expect(html, key).toContain(`data-i18n="${key}">${all.en![key]}<`);
+  }
+});
+
+test("the description fits a search snippet and the page's fallback matches", () => {
   const { en, uk } = strings();
-  expect(en["hero.promise"]).toContain("Runs the official CLIs");
-  expect(uk["hero.promise"]).toContain("Запускає офіційні CLI");
-  expect(en["hero.sub"]).toContain("You see every agent and can step in.");
-  expect(uk["hero.sub"]).toContain("Ти бачиш усіх агентів і можеш втрутитися.");
   for (const lang of [en, uk]) {
     expect(lang["meta.description"].length).toBeLessThanOrEqual(155);
     expect(lang["meta.description"]).toMatch(/Free and open source|Безкоштовно, з відкритим кодом/);
   }
   const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
-  for (const key of ["hero.sub", "hero.promise"]) expect(html).toContain(`data-i18n="${key}">${en[key]}</p>`);
   expect(html).toContain(`<meta name="description" content="${en["meta.description"]}">`);
 });
 
-test("every string the page and the hero's demo name exists in both languages", () => {
+test("every string the page and its scripts name exists in both languages", () => {
   const { en, uk } = strings();
   expect(Object.keys(uk).sort()).toEqual(Object.keys(en).sort());
   const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
-  const demo = fs.readFileSync(new URL("./boardDemo.js", import.meta.url), "utf8");
+  const scripts = ["film.js", "main.js"].map((file) => fs.readFileSync(new URL(`./${file}`, import.meta.url), "utf8")).join("\n");
   const named = [
-    ...[...html.matchAll(/data-i18n(?:-aria)?="([^"]+)"/g)].map((match) => match[1]!),
-    ...[...demo.matchAll(/\bt\("([^"]+)"\)/g)].map((match) => match[1]!),
-    /* The demo also builds these names from parts. */
-    ...["build", "review", "verify", "col.inbox", "col.progress", "col.waiting", "col.done", "t1", "t2", "t3", "sum1", "sum2", ...["inbox", "progress", "done"].flatMap((column) => [`empty.${column}.t`, `empty.${column}.b`])].map((key) => `d.${key}`),
+    ...[...html.matchAll(/data-i18n(?:-aria|-alt)?="([^"]+)"/g)].map((match) => match[1]!),
+    ...[...scripts.matchAll(/strings\[\w+\]\["([^"]+)"\]/g)].map((match) => match[1]!),
+    ...[...scripts.matchAll(/\bt\("([^"]+)"\)/g)].map((match) => match[1]!),
   ];
   expect(named.length).toBeGreaterThan(60);
+  expect(named).toContain("film.track");
   for (const key of named) {
     expect(en[key], key).toBeString();
     expect(uk[key], key).toBeString();
   }
-});
-
-test("the demo's merge names the setting the FAQ says is off by default", () => {
-  const { en, uk } = strings();
-  expect(en["faq.a4"]).toContain("Merging on a passed review is off by default");
-  expect(en["demo.c6"]).toStartWith("Merging on a passed review is on here");
-  expect(uk["faq.a4"]).toContain("Мердж після успішного рев’ю за замовчуванням вимкнений");
-  expect(uk["demo.c6"]).toStartWith("Мердж після успішного рев’ю тут увімкнений");
-  const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
-  expect(html).toContain(`data-i18n="demo.c6">${en["demo.c6"]}</span>`);
 });
 
 test("a phone frame takes no touch outside full screen and no script scrolls the page for it", () => {

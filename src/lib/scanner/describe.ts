@@ -19,6 +19,7 @@ import {
   repositoryRootForPath,
   UNRESOLVED_PROJECT,
   UNRESOLVED_PROJECT_NAME,
+  gitMetadataText,
 } from "@/lib/projects/identity";
 
 import type { Engine, Fmt, RootKey, TranscriptEngine } from "../types";
@@ -31,6 +32,7 @@ import { openclawMessage } from "./openclawNative";
 import { copilotWorkspaceTitle } from "./copilotNative";
 import { readProjectCatalogFolders } from "./projectCatalogStore";
 import { projectResolutionStateKey } from "./projectState";
+import { CHECKOUTS_DIRECTORY } from "../checkouts/stageCheckouts";
 
 
 export interface FileDescription {
@@ -330,6 +332,17 @@ function worktreeFromNested(cwd: string): { repo: string; worktree: string } | n
   return null;
 }
 
+/** Checkouts lent by `scripts/stage-checkout.ts` sit in the repository's own
+    Git directory, `<repo>/.git/delegatus-checkouts/<name>`, and are removed
+    when their last holder ends. The path names the repo with or without them. */
+function worktreeFromSharedCheckout(cwd: string): { repo: string; worktree: string } | null {
+  const marker = path.sep + ".git" + path.sep + CHECKOUTS_DIRECTORY + path.sep;
+  const index = cwd.indexOf(marker);
+  if (index <= 0) return null;
+  const worktree = cwd.slice(index + marker.length).split(path.sep).filter(Boolean)[0];
+  return worktree ? { repo: cwd.slice(0, index), worktree } : null;
+}
+
 function repoPathFromSlug(slug: string): string | null {
   const cached = repoSlugCache.get(slug);
   if (cached && cached[0] > Date.now()) return cached[1];
@@ -427,7 +440,7 @@ function liveWorktreeGitdir(cwd: string, gitFileText: string, accessibleCwd = cw
   if (!target) return null;
   try {
     const directory = fs.realpathSync.native(path.resolve(accessibleCwd, target));
-    const commonText = fs.readFileSync(path.join(directory, "commondir"), "utf8").trim();
+    const commonText = gitMetadataText(path.join(directory, "commondir")).trim();
     if (!commonText) return null; // A main checkout with a separate .git pointer.
     const common = fs.realpathSync.native(path.resolve(directory, commonText));
     const relative = path.relative(common, directory).split(path.sep);
@@ -666,10 +679,10 @@ export function observeWorktreeResolution(cwd: string): WorktreeInfo | null {
   for (let current = path.resolve(cwd); ; current = path.dirname(current)) {
     try {
       const marker = path.join(current, ".git");
-      const stat = fs.lstatSync(marker);
-      if (stat.isDirectory()) return null; // An independent nested repository.
-      if (stat.isFile()) {
-        const info = liveWorktreeGitdir(current, fs.readFileSync(marker, "utf8"));
+      const stat = fs.lstatSync(marker, { bigint: true, throwIfNoEntry: false });
+      if (stat?.isDirectory()) return null; // An independent nested repository.
+      if (stat?.isFile()) {
+        const info = liveWorktreeGitdir(current, gitMetadataText(marker, stat));
         if (!info) return null;
         rememberWorktree(current, info);
         /* A symlinked checkout must survive deletion under either spelling. */
@@ -889,6 +902,7 @@ export function projectInfoFromCwd(cwd: string, requestedState?: string, verifyL
   let worktree =
     worktreeFromPath(cwd) ??
     worktreeFromNested(cwd) ??
+    worktreeFromSharedCheckout(cwd) ??
     liveWorktree;
   if (!worktree && !hasGitMarker(cwd)) {
     /* An arbitrary-path or deleted Codex worktree whose `.git` is gone:
@@ -1036,6 +1050,7 @@ export function projectRootForCwd(cwd: string): string | undefined {
   const worktree =
     worktreeFromPath(cwd) ??
     worktreeFromNested(cwd) ??
+    worktreeFromSharedCheckout(cwd) ??
     worktreeFromGitFile(cwd) ??
     worktreeFromMemory(cwd, liveRepositoryRoot) ??
     worktreeFromCodexPath(cwd);
