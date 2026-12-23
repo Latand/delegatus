@@ -36,7 +36,8 @@ export interface RulePress { action: RuleAction; id: string; at: string; scope?:
 export interface RuleWant { key: ReadKey; pages: number; stamp?: string }
 
 const POLL_MS = 15_000;
-const READ_MS = 15_000;
+/** A loaded server can take longer than a poll; its answer is still worth waiting for. */
+const READ_MS = 60_000;
 /** Projects whose last reading is kept while no surface shows them. */
 const KEPT_PROJECTS = 8;
 const KEPT_LOOKUPS = 32;

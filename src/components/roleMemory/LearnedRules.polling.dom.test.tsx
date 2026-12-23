@@ -55,7 +55,7 @@ async function withServer(view: RoleMemoryProjectView, check: (screen: Screen) =
   globalThis.clearInterval = ((id: unknown) => { intervals.delete(id); }) as typeof clearInterval;
   /* The read's own limit runs when the test says so. */
   globalThis.setTimeout = ((run: () => void, delay?: number) => {
-    if (delay !== 15_000) return original.setTimeout(run, delay);
+    if (delay !== 60_000) return original.setTimeout(run, delay);
     const id = {}; limits.set(id, run); return id;
   }) as unknown as typeof setTimeout;
   globalThis.clearTimeout = ((id: unknown) => { if (!limits.delete(id)) original.clearTimeout(id as never); }) as typeof clearTimeout;
