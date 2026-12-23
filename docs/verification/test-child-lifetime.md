@@ -1215,7 +1215,7 @@ repeated for this inventory correction.
 | `src/lib/pipelines/store.schemaCompatibility.test.ts` | 155 | synchronous |
 | `src/lib/pipelines/worktreeBackup.test.ts` | 20 | synchronous |
 | `src/lib/pipelines/worktreeSweepDiscovery.test.ts` | 181 | synchronous |
-| `src/lib/projects/cloudEnvironmentSetup.test.ts` | 200, 204, 439, 453 | synchronous |
+| `src/lib/projects/cloudEnvironmentSetup.test.ts` | 200, 204, 509, 523 | synchronous |
 | `src/lib/projects/worktreeRecovery.test.ts` | 129, 430, 433, 436 | synchronous |
 | `src/lib/prototypeReview/deliveryWorker.test.ts` | 340 | synchronous |
 | `src/lib/prototypeReview/stateReads.test.ts` | 151, 219 | synchronous |

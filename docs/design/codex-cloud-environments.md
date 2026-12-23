@@ -77,11 +77,31 @@ These declarations never take readiness away from a repository whose root setup
 (the Bun and Node pins, package manager and root lockfile above) is valid. One
 that cannot be used is left out of the script whole and reported as skipped.
 Only a repository with nothing else to set up is refused for it. An environment
-the operator selected needs the root setup only: an intact generated script
-that carries it stays accepted, and additional steps it lacks are reported as
-recommended. To tell the two apart, each additional step sits between marker
-comments in the generated script. An automatic environment is repaired to the
-full script through one approval.
+the operator selected needs the root setup only: a generated script that carries
+exactly it stays accepted, and additional steps it lacks are reported as
+recommended. A repository without a root setup, for example one that declares
+only Python, needs every step it declares. An automatic environment is repaired
+to the full script through one approval.
+
+What a script sets up is never judged by its checksum or by matching its text.
+`readGeneratedSetup` reads the declarations back out of the script and derives
+them again, with the checks a repository's own values get. Only when that gives
+exactly the same bytes is the script a generated one whose steps count. An edited
+script, or one with a recomputed checksum around other commands, is neither
+accepted for a selected environment nor used as a source of steps. The script
+carries no markers for this, so every script an earlier revision generated is
+read back as well. The checksum alone still decides, as before, whether an
+automatic environment's script may be replaced: it shows that nobody edited it.
+
+**A failed read is not an absent declaration.** The files of the root setup are
+read first, and a failure there fails the snapshot, which is retried. A failed,
+truncated or malformed read of an additional declaration (a Rust or Python file,
+the package directory or its list, the listing of subdirectories) marks its kind
+as unavailable. The steps of that kind then come from the script in place: the
+one the provider runs now, or during an approval the one being approved. An
+outage therefore starts no approval, removes no step and refuses no ready
+environment. When nothing usable was found and a kind is unavailable, the
+preparation is retried as `repository_setup_unavailable`.
 
 A ready binding shows this in its `reason`, as `Skipped setup: …` and
 `Recommended setup missing from the selected environment: …`. The project
@@ -103,6 +123,11 @@ The additional declarations are:
   `python`, installed with `uv python install` into `/usr/local/share/uv/python`
   and linked as `python`, `python3` and `python3.X`. `uv` is taken from the image.
   Anything inexact, several versions or conflicting files skip Python.
+- **The whole declaration counts.** A `.tool-versions` line with fallback
+  versions names all of them, so different ones skip that toolchain. A
+  `[toolchain]` table with a repeated or unknown key, or a value of another
+  shape, skips Rust. Each part of a version has at most four digits, so the
+  largest accepted script stays far below its persisted limit.
 - **Other `.tool-versions` entries** are not read; only bun, nodejs, python and
   rust are. This is deferred, not refused.
 - **Lockfiles in subdirectories.** One recursive tree read, only when the root
@@ -112,9 +137,6 @@ The additional declarations are:
   at most eight; the rest are skipped. Nested Bun and npm need the root Bun or
   Node pin, and pnpm or Yarn need the root `packageManager`; a directory without
   its pin, or with two lockfile families, is skipped.
-  A failed or truncated listing is unavailable, which differs from finding no
-  lockfiles: the nested installs of the script in place, or of the one awaiting
-  approval, are kept, so an outage starts no approval and refuses nothing.
 - **System packages.** `.delegatus/apt-packages` lists Debian package names, one
   per line with `#` comments, at most 32; an invalid or longer list is skipped.
   They install with `apt-get` before
@@ -122,8 +144,7 @@ The additional declarations are:
   distribution's; there is no pin.
 
 An additional file that is a symbolic link, a directory or larger than 64 KiB is
-skipped too. A failed request for one fails the snapshot like any other read and
-is retried, because its content is unknown.
+skipped too: that is an answer, not a failed read.
 
 A hand-written script is still preserved and
 still blocks readiness: an operator-approved custom script mode is deferred.

@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { cloudEnvironmentTestContext } from "./codexCloudEnvironments.fixture";
 import { deriveRepositorySetup, readRepositorySetup, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
 import { readCloudEnvironmentBindings } from "./codexCloudEnvironments";
@@ -34,6 +35,12 @@ const unusable: [string, RepositorySetupFiles, RepositorySetupFiles, string][] =
   ["a floating .python-version", bunRoot, { ".python-version": "3\n" }, "Python"],
   ["two versions in .python-version", bunRoot, { ".python-version": "3.14\n3.12\n" }, "Python"],
   ["a floating rust-toolchain", bunRoot, { "rust-toolchain": "nightly\n" }, "Rust"],
+  ["an oversized Python version", bunRoot, { ".python-version": `3.${"1".repeat(17_000)}\n` }, "Python"],
+  ["an oversized Rust channel", bunRoot, { "rust-toolchain": `1.${"8".repeat(60_000)}\n` }, "Rust"],
+  ["an oversized Rust channel in TOML", bunRoot, { "rust-toolchain.toml": `[toolchain]\nchannel = "1.${"8".repeat(60_000)}"\n` }, "Rust"],
+  ["several Python versions in .tool-versions", bunRoot, { ".tool-versions": "python 3.12 3.13\n" }, "Python"],
+  ["several Rust versions in .tool-versions", bunRoot, { ".tool-versions": "rust 1.85.0 1.84.0\n" }, "Rust"],
+  ["an oversized package name", bunRoot, { ".delegatus/apt-packages": "p".repeat(60_000) }, "apt-packages"],
   ["an invalid package list", bunRoot, { ".delegatus/apt-packages": "Not A Package\n" }, "apt-packages"],
 ];
 for (const selected of [false, true]) {
@@ -101,7 +108,7 @@ for (const failure of ["fails", "truncated"] as const) {
       expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
       expect(script(f)).toBe(full); expect(approvals(f)).toBe(1);
       if (listing === "ok") expect(binding(f).reason).toBeNull();
-      else expect(binding(f).reason).toContain("could not be listed");
+      else expect(binding(f).reason).toContain("Lockfiles in subdirectories could not be read");
     }
     // "None found" is an answer: the step goes away once.
     Object.assign(state, { listing: "ok", nested: [] });
@@ -167,4 +174,173 @@ test("setup text for the longest package list still fits the persisted reason", 
   f.backend.configs.get(environmentId)!.install_script = deriveRepositorySetup(bunRoot).installScript; f.advance(2000);
   expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
   expect(binding(f).reason).toContain("Recommended setup missing");
+});
+
+type Broken = "listing" | "directory" | "directory truncated" | "python" | "rust" | "package file";
+/** The real snapshot reader over whole repository contents, where any single
+ * read of an additional declaration can fail. */
+function hosted(f: Fixture, state: { files: RepositorySetupFiles; broken?: Broken }) {
+  const shas = new Map<string, string>(), id = (name: string) => { const known = shas.get(name) ?? (shas.size + 16).toString(16).padStart(40, "0"); shas.set(name, known); return known; };
+  const blob = (name: string, as = name) => ({ path: as, type: "blob", mode: "100644", sha: id(name), size: state.files[name]!.length });
+  const failing: Partial<Record<Broken, string>> = { python: ".python-version", rust: "rust-toolchain.toml", "package file": ".delegatus/apt-packages" };
+  f.backend.dependencies.repositorySetup = (name, ref, guard) => readRepositorySetup(name, ref, guard, async args => {
+    const endpoint = args[1]!, names = Object.keys(state.files);
+    if (endpoint.includes("/commits/")) return JSON.stringify({ sha: id("commit") });
+    if (endpoint.includes("/blobs/")) {
+      const file = names.find(candidate => endpoint.endsWith(id(candidate)))!;
+      if (state.broken && failing[state.broken] === file) throw new Error("provider unavailable");
+      return JSON.stringify({ encoding: "base64", content: Buffer.from(state.files[file]!).toString("base64") });
+    }
+    if (endpoint.endsWith(id("directory:.delegatus"))) {
+      if (state.broken === "directory") throw new Error("provider unavailable");
+      const truncated = state.broken === "directory truncated";
+      return JSON.stringify({ truncated, tree: truncated ? [] : names.filter(file => file === ".delegatus/apt-packages").map(file => blob(file, "apt-packages")) });
+    }
+    if (endpoint.endsWith("?recursive=1")) {
+      if (state.broken === "listing") throw new Error("provider unavailable");
+      return JSON.stringify({ truncated: false, tree: names.map(file => blob(file)) });
+    }
+    return JSON.stringify({ truncated: false, tree: [...names.filter(file => !file.includes("/")).map(file => blob(file)),
+      ...[".delegatus", "web"].map(directory => ({ path: directory, type: "tree", mode: "040000", sha: id(`directory:${directory}`) }))] });
+  });
+}
+const everything: RepositorySetupFiles = { ...bunRoot, "web/bun.lock": "", ".python-version": "3.14\n", ".delegatus/apt-packages": "jq\n",
+  "rust-toolchain.toml": '[toolchain]\nchannel = "1.85.0"\ncomponents = ["clippy"]\n' };
+const declared: Record<Broken, string> = { listing: "web/bun.lock", directory: ".delegatus/apt-packages", "directory truncated": ".delegatus/apt-packages",
+  "package file": ".delegatus/apt-packages", python: ".python-version", rust: "rust-toolchain.toml" };
+const without = (name: string) => Object.fromEntries(Object.entries(everything).filter(([file]) => file !== name));
+for (const broken of Object.keys(declared) as Broken[]) {
+  for (const selected of [false, true]) test(`${selected ? "selected" : "automatic"}: a failed read (${broken}) keeps the ready script until a complete read removes the step`, async () => {
+    const complete = deriveRepositorySetup(everything).installScript;
+    const f = fixture({ installScript: complete, setupFiles: bunRoot });
+    if (selected) setCodexCloudEnvironmentId(f.input.project, environmentId);
+    const state: Parameters<typeof hosted>[1] = { files: everything }; hosted(f, state);
+    // The first preparation already meets the outage.
+    for (const next of [broken, undefined, broken] as const) {
+      state.broken = next;
+      expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+      expect(script(f)).toBe(complete); expect(writes(f)).toBe(0);
+      if (next) expect(binding(f).reason).toContain("could not be read"); else expect(binding(f).reason).toBeNull();
+    }
+    Object.assign(state, { files: without(declared[broken]), broken: undefined });
+    expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+    expect(approvals(f)).toBe(selected ? 0 : 1);
+    if (!selected) expect(script(f)).toBe(deriveRepositorySetup(state.files).installScript);
+  });
+
+  test(`automatic: a failed read (${broken}) follows the script the provider runs now, not an older saved one`, async () => {
+    const f = fixture({ installScript: deriveRepositorySetup(without(declared[broken])).installScript, setupFiles: bunRoot });
+    const state: Parameters<typeof hosted>[1] = { files: without(declared[broken]) }; hosted(f, state);
+    expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+    const current = deriveRepositorySetup(everything).installScript;
+    f.backend.configs.get(environmentId)!.install_script = current;
+    Object.assign(state, { files: everything, broken });
+    expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+    expect(script(f)).toBe(current); expect(writes(f)).toBe(0);
+  });
+
+  test(`a failed read (${broken}) during a pending repair keeps the script under approval`, async () => {
+    const options = { pending: true, setupFiles: bunRoot, installScript: deriveRepositorySetup(bunRoot).installScript };
+    const f = fixture(options);
+    const state: Parameters<typeof hosted>[1] = { files: everything }; hosted(f, state);
+    expect(await f.prepare()).toMatchObject({ state: "pending" });
+    state.broken = broken; options.pending = false; f.advance(2001);
+    expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+    expect(script(f)).toBe(deriveRepositorySetup(everything).installScript); expect(approvals(f)).toBe(1);
+  });
+}
+
+test("a repair interrupted before its draft holds the script still approves the full script during an outage", async () => {
+  const f = fixture({ setupFiles: bunRoot, installScript: deriveRepositorySetup(bunRoot).installScript });
+  const state: Parameters<typeof hosted>[1] = { files: bunRoot }; hosted(f, state);
+  expect(await f.prepare()).toMatchObject({ state: "ready" });
+  const fetch = f.backend.dependencies.fetch; let refuse = true;
+  f.backend.dependencies.fetch = async (url, init) => refuse && init?.method === "PATCH" ? Response.json({}, { status: 500 }) : fetch(url, init);
+  state.files = everything;
+  expect(await f.prepare()).toMatchObject({ state: "unavailable" });
+  refuse = false; state.broken = "listing"; f.advance(2001);
+  expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+  expect(script(f)).toBe(deriveRepositorySetup(everything).installScript); expect(approvals(f)).toBe(1);
+});
+
+const only: [string, RepositorySetupFiles, RepositorySetupFiles, string][] = [
+  ["Python", { ".python-version": "3.12\n" }, { "rust-toolchain": "1.85.0\n" }, "Python 3.12"],
+  ["Rust", { "rust-toolchain": "1.85.0\n" }, { ".python-version": "3.12\n" }, "Rust 1.85.0"],
+  ["a package list", { ".delegatus/apt-packages": "jq\n" }, { "rust-toolchain": "1.85.0\n" }, "System packages: jq"],
+];
+for (const [name, files, other, step] of only) test(`selected: a repository whose only setup is ${name} still requires it`, async () => {
+  const f = fixture({ installScript: deriveRepositorySetup(other).installScript, setupFiles: files });
+  setCodexCloudEnvironmentId(f.input.project, environmentId);
+  expect(await f.prepare()).toMatchObject({ state: "unavailable", reason: expect.stringContaining(step) });
+  expect(binding(f).code).toBe("setup_script_missing");
+  // More than required is enough; the bare root of another repository is not.
+  for (const [installed, state] of [[{ ...files, ...other }, "ready"], [bunRoot, "unavailable"], [files, "ready"]] as const) {
+    f.backend.configs.get(environmentId)!.install_script = deriveRepositorySetup(installed).installScript; f.advance(15 * 60_000);
+    expect(await f.prepare()).toMatchObject({ state });
+  }
+  expect(writes(f)).toBe(0);
+});
+
+for (const broken of ["directory", "python", "rust"] as const) test(`a repository whose only setup could not be read (${broken}) is retried, not refused for having none`, async () => {
+  const name = declared[broken], files = { [name]: everything[name]! };
+  const f = fixture({ installScript: deriveRepositorySetup(files).installScript, setupFiles: files });
+  const state: Parameters<typeof hosted>[1] = { files, broken }; hosted(f, state);
+  expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+  f.backend.configs.get(environmentId)!.install_script = "";
+  expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+  expect(script(f)).toBe(deriveRepositorySetup(files).installScript);
+  const fresh = fixture({ create: true, setupFiles: files }); hosted(fresh, state);
+  expect(await fresh.prepare()).toMatchObject({ state: "unavailable", reason: expect.stringContaining("repository_setup_unavailable") });
+  expect(writes(fresh)).toBe(0);
+  state.broken = undefined; fresh.advance(2001);
+  expect(await fresh.prepare()).toMatchObject({ state: "ready" });
+});
+
+/** A checksum is computed over any text, so it proves no generated structure. */
+const sealed = (body: string) => `# Delegatus repository setup v1\n# sha256:${createHash("sha256").update(body).digest("hex")}\n${body}`;
+const bodyOf = (text: string) => text.split("\n").slice(2).join("\n");
+const tampered: [string, string][] = [
+  ["a foreign command after the generated ones", sealed(bodyOf(full) + "echo operator\n")],
+  ["a changed nested command", sealed(bodyOf(full).replace('(cd "web" && bun install --frozen-lockfile)', '(cd "web" && bun install; reboot)'))],
+  ["a foreign command between marker comments", sealed(bodyOf(full).replace('(cd "web"', '# Additional setup\necho operator\n# End of additional setup\n(cd "web"'))],
+  ["a nested directory no listing would return", sealed(bodyOf(full).replace('"web"', '"$(id)"'))],
+];
+for (const [name, text] of tampered) test(`a script with ${name} is neither accepted nor mined for installs`, async () => {
+  const f = fixture({ installScript: text, setupFiles: bunRoot }); repository(f, { listing: "fails" });
+  setCodexCloudEnvironmentId(f.input.project, environmentId);
+  expect(await f.prepare()).toMatchObject({ state: "unavailable", reason: expect.stringContaining("Selected environment requires setup") });
+  expect(writes(f)).toBe(0); expect(script(f)).toBe(text);
+  const automatic = fixture({ installScript: text, setupFiles: bunRoot }); repository(automatic, { listing: "fails" });
+  expect(await automatic.prepare()).toMatchObject({ state: "ready" });
+  expect(script(automatic)).toBe(deriveRepositorySetup(bunRoot).installScript);
+});
+
+// Written out by the revision that introduced nested installs, for a Bun root with web/bun.lock.
+const earlier = [
+  "# Delegatus repository setup v1",
+  "# sha256:2cb363d46a04a7b86893be447305e01edc005add619d07d1f6a64f9cc5fe2106",
+  "set -eu",
+  "export PATH=/usr/local/bin:/usr/bin:/bin",
+  "setup_tmp=$(mktemp -d)",
+  "trap 'rm -rf \"$setup_tmp\"' EXIT",
+  "cd \"$(git rev-parse --show-toplevel)\"",
+  "case \"$(uname -m)\" in x86_64) bun_arch=x64-baseline ;; aarch64|arm64) bun_arch=aarch64 ;; *) echo \"Unsupported Bun architecture\" >&2; exit 1 ;; esac",
+  "curl -fsSL \"https://github.com/oven-sh/bun/releases/download/bun-v1.4.0/bun-linux-$bun_arch.zip\" -o \"$setup_tmp/bun.zip\"",
+  "unzip -q \"$setup_tmp/bun.zip\" -d \"$setup_tmp\"",
+  "install -m 0755 \"$setup_tmp/bun-linux-$bun_arch/bun\" /usr/local/bin/bun",
+  "ln -sf /usr/local/bin/bun /usr/local/bin/bunx",
+  "test \"$(env -i PATH=/usr/local/bin:/usr/bin:/bin bun --version)\" = \"1.4.0\"",
+  "bun install --frozen-lockfile",
+  "(cd \"web\" && bun install --frozen-lockfile)",
+  "",
+].join("\n");
+for (const selected of [false, true]) test(`${selected ? "selected" : "automatic"}: a script an earlier revision generated stays accepted, also when the first listing fails`, async () => {
+  const f = fixture({ installScript: earlier, setupFiles: bunRoot });
+  if (selected) setCodexCloudEnvironmentId(f.input.project, environmentId);
+  const state: Parameters<typeof repository>[1] = { listing: "fails" }; repository(f, state);
+  for (const listing of ["fails", "ok", "truncated"] as const) {
+    state.listing = listing;
+    expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+    expect(script(f)).toBe(earlier); expect(writes(f)).toBe(0);
+  }
 });

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { carriesRootSetup, deriveRepositorySetup, generatedRepositorySetup, nestedListingUnavailable, readRepositorySetup, retainNestedLockfiles, setupMarker, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
+import { deriveRepositorySetup, generatedRepositorySetup, readGeneratedSetup, readRepositorySetup, setupMarker, unavailable, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -345,7 +345,7 @@ test("snapshot reads Rust and Python pins, the package list and nested lockfiles
   expect(deriveRepositorySetup({ ...full, ".bun-version": "1.4.0" }).reason).toBeNull();
   for (const recursive of ["truncated", "fails"] as const) {
     const partial = await run(recursive);
-    expect(Object.keys(partial).sort()).toEqual([".delegatus/apt-packages", ".python-version", nestedListingUnavailable, "Cargo.toml", "rust-toolchain.toml"].sort());
+    expect(Object.keys(partial).sort()).toEqual([".delegatus/apt-packages", ".python-version", unavailable.nested, "Cargo.toml", "rust-toolchain.toml"].sort());
   }
 });
 
@@ -368,29 +368,99 @@ test("extra declarations that are no readable file are skipped, while a root man
   }
   for (const shape of [symlink, folder]) expect(deriveRepositorySetup(await read([{ path: "Cargo.toml", ...shape }])).installScript).toBe(root);
   const packages = { path: ".delegatus", type: "tree", mode: "040000", sha: "d".repeat(40) };
-  for (const directory of [{ truncated: true, tree: [] }, { truncated: false, tree: [{ path: "apt-packages", ...symlink }] }]) {
-    const setup = deriveRepositorySetup(await read([packages], directory));
-    expect(setup.skipped).toHaveLength(1); expect(setup.installScript).toBe(root);
-  }
+  const linked = deriveRepositorySetup(await read([packages], { truncated: false, tree: [{ path: "apt-packages", ...symlink }] }));
+  expect(linked.skipped).toEqual([".delegatus/apt-packages names an invalid package"]); expect(linked.installScript).toBe(root);
+  // An incomplete or malformed directory is unread, unless it shows the list.
+  for (const directory of [{ truncated: true, tree: [] }, { truncated: false }, { truncated: true, tree: [{ path: "apt-packages", ...symlink, mode: "100644", sha: "bad" }] }])
+    expect(await read([packages], directory)).toEqual({ ".bun-version": "1.4.0", [unavailable.packages]: "" });
+  expect(await read([packages], { truncated: true, tree: [{ path: "apt-packages", ...symlink, mode: "100644" }] })).toHaveProperty([".delegatus/apt-packages"]);
   await expect(read([{ path: ".nvmrc", ...symlink }])).rejects.toThrow("invalid setup file");
 });
 
-test("the root setup is read back out of an intact script only, and retained lockfiles pass the listing's own checks", () => {
-  const root = { ".bun-version": "1.4.0", "bun.lock": "" };
-  const alone = deriveRepositorySetup(root).installScript, everything = deriveRepositorySetup({ ...root, ...polyglot }).installScript;
-  expect(everything).not.toBe(alone);
-  for (const script of [alone, everything]) for (const derived of [alone, everything]) expect(carriesRootSetup(script, derived)).toBe(true);
-  expect(carriesRootSetup(deriveRepositorySetup({ ...root, ".bun-version": "1.4.1" }).installScript, everything)).toBe(false);
-  expect(carriesRootSetup(everything + "echo edited\n", everything)).toBe(false);
-  expect(carriesRootSetup("echo operator\n", alone)).toBe(false);
-  const unavailable = { ...root, [nestedListingUnavailable]: "" };
-  expect(deriveRepositorySetup(retainNestedLockfiles(unavailable, everything)).installScript).toBe(deriveRepositorySetup({ ...root, "web/bun.lock": "" }).installScript);
-  for (const script of [undefined, "echo operator\n", everything + "\n"]) expect(retainNestedLockfiles(unavailable, script)).toBe(unavailable);
-  expect(retainNestedLockfiles(root, everything)).toBe(root);
-  // A checksum anyone can compute buys a forged script nothing.
-  const body = '(cd "$(id)" && bun install --frozen-lockfile)\n(cd "../up" && bun install; reboot)\n(cd "ok" && bun install; reboot)\n';
-  const forged = `${setupMarker}\n# sha256:${createHash("sha256").update(body).digest("hex")}\n${body}`;
-  expect(deriveRepositorySetup(retainNestedLockfiles(unavailable, forged)).installScript).toBe(deriveRepositorySetup({ ...root, "ok/bun.lock": "" }).installScript);
+const bun = { ".bun-version": "1.4.0" };
+const packageManager = (name: string) => JSON.stringify({ packageManager: name });
+const rootSetups: RepositorySetupFiles[] = [{}, bun, { ...bun, "bun.lock": "" }, { ...bun, "package.json": packageManager("bun@1.4.0") }, { ".nvmrc": "v22.16.0", "package-lock.json": "" },
+  { ".node-version": "22.16.0", "package.json": packageManager("npm@10.9.0"), "npm-shrinkwrap.json": "" },
+  { ...bun, ".node-version": "22.16.0", "package.json": packageManager("pnpm@10.1.0"), "pnpm-lock.yaml": "" },
+  { ".node-version": "22.16.0", "package.json": packageManager("yarn@1.22.22"), "yarn.lock": "" }, { ".node-version": "22.16.0", "package.json": packageManager("yarn@4.6.0") },
+  { ...bun, ".node-version": "22.16.0", "bun.lockb": "" }];
+test("every script the generator writes is read back to the same bytes and the same root setup", () => {
+  const extras: RepositorySetupFiles[] = [{}, { "Cargo.toml": "" }, { "rust-toolchain": "nightly-2025-01-30" }, { ".python-version": "3.14.1" }, { ".delegatus/apt-packages": "g++\nlibssl-dev\njq" },
+    { "rust-toolchain.toml": rustToml('channel = "1.85"\nprofile = "default"\ncomponents = ["clippy", "rust-src"]\ntargets = ["wasm32-unknown-unknown", "thumbv7em-none-eabihf"]') },
+    { "web/bun.lock": "", "apps/admin/package-lock.json": "", "docs/yarn.lock": "", "site/pnpm-lock.yaml": "" }, polyglot];
+  let written = 0;
+  for (const root of rootSetups) for (const extra of extras) {
+    const derived = deriveRepositorySetup({ ...root, ...extra }); if (derived.reason) continue;
+    written++;
+    const read = readGeneratedSetup(derived.installScript);
+    expect(read?.setup.installScript, JSON.stringify([root, extra])).toBe(derived.installScript);
+    expect(read?.setup.rootSetup).toBe(derived.rootSetup); expect(read?.setup.extras.map(item => item.lines)).toEqual(derived.extras.map(item => item.lines));
+    if (Object.keys(root).length && !extra[".bun-version"]) expect(derived.rootSetup).toBe(deriveRepositorySetup(root).installScript);
+    // Any edit under a fresh checksum is no longer the generator's script.
+    const lines = derived.installScript.split("\n").slice(2);
+    // A dependency install is one whole step: without it the script is another genuine one.
+    const step = /^(?:\(cd |(?:bun|npm|pnpm|yarn) (?:install --(?:frozen|immutable)|ci))/;
+    for (let index = 0; index < lines.length - 1; index++) for (const edited of [...step.test(lines[index]!) ? [] : [lines.toSpliced(index, 1)], lines.toSpliced(index, 0, "echo operator"), lines.with(index, lines[index] + " ")]) {
+      const body = edited.join("\n");
+      const back = readGeneratedSetup(`${setupMarker}\n# sha256:${createHash("sha256").update(body).digest("hex")}\n${body}`);
+      expect(back, `${index}: ${body}`).toBeNull();
+    }
+  }
+  expect(written).toBeGreaterThan(70);
+  for (const script of [undefined, "", "echo operator\n", deriveRepositorySetup(bun).installScript + "\n"]) expect(readGeneratedSetup(script)).toBeNull();
+});
+
+test("the largest accepted declarations still fit the persisted script, and read back", () => {
+  const long = (letter: string, index: number, size: number) => letter.repeat(size - 2) + String(index).padStart(2, "0");
+  const setup = deriveRepositorySetup({ "package.json": packageManager(`yarn@${"1".repeat(59)}.1.1`), ".bun-version": `${"1".repeat(59)}.1.1`, ".node-version": `${"1".repeat(59)}.1.1`,
+    ".python-version": "3333.1414.1111", ".delegatus/apt-packages": Array.from({ length: 32 }, (_, index) => long("p", index, 64)).join("\n"),
+    "rust-toolchain.toml": rustToml(`channel = "1111.8585.1111"\nprofile = "minimal"\ncomponents = [${Array.from({ length: 16 }, (_, index) => `"${long("c", index, 64)}"`)}]\ntargets = [${Array.from({ length: 16 }, (_, index) => `"${long("t", index, 64)}"`)}]`),
+    ...Object.fromEntries(Array.from({ length: 8 }, (_, index) => [`${long("a", index, 64)}/${long("b", index, 64)}/yarn.lock`, ""])) });
+  expect(setup.reason).toBeNull(); expect(setup.skipped).toEqual([]); expect(setup.extras).toHaveLength(11);
+  expect(setup.installScript.length).toBeLessThan(20_000);
+  expect(readGeneratedSetup(setup.installScript)?.setup.installScript).toBe(setup.installScript);
+});
+
+test("a kind that could not be read takes its setup from the first generated script in place, and nothing from any other", () => {
+  const all = { ...bun, ...polyglot }, complete = deriveRepositorySetup(all).installScript, alone = deriveRepositorySetup(bun).installScript;
+  const unread = { ...bun, ...Object.fromEntries(Object.values(unavailable).map(marker => [marker, ""])) };
+  expect(deriveRepositorySetup(unread, complete, alone).installScript).toBe(complete);
+  expect(deriveRepositorySetup(unread, "echo operator\n", complete).installScript).toBe(complete);
+  for (const places of [[], [undefined], [alone, complete], ["echo operator\n"]]) expect(deriveRepositorySetup(unread, ...places).installScript).toBe(alone);
+  // A complete snapshot never looks at the script in place.
+  expect(deriveRepositorySetup(bun, complete)).toEqual(deriveRepositorySetup(bun));
+  // What was read about a half-read kind, or a Cargo root beside it, does not speak for the kind.
+  for (const half of [{ "rust-toolchain": "1.84.0" }, { "Cargo.toml": "" }, { ".tool-versions": "rust 1.84.0\n" }] as RepositorySetupFiles[]) {
+    expect(deriveRepositorySetup({ ...bun, ...half, [unavailable.rust]: "" }, complete).installScript).toBe(deriveRepositorySetup({ ...bun, "rust-toolchain.toml": polyglot["rust-toolchain.toml"]! }).installScript);
+    expect(deriveRepositorySetup({ ...bun, ...half, [unavailable.rust]: "" }, alone).installScript).toBe(alone);
+  }
+  // Kept installs still need today's root pins.
+  const node = deriveRepositorySetup({ ".node-version": "22.16.0", [unavailable.nested]: "" }, complete);
+  expect(node.skipped.join("; ")).toContain("no exact Bun version pin for web"); expect(node.extras).toEqual([]);
+});
+
+test("the whole Python and Rust declaration is judged, not its first value", () => {
+  const root = deriveRepositorySetup(bun).installScript;
+  for (const [files, message] of [
+    [{ ".tool-versions": "python 3.12 3.13\n" }, "conflicting Python"], [{ ".tool-versions": "python 3.12\npython 3.13\n" }, "conflicting Python"],
+    [{ ".tool-versions": "python 3.12 system\n" }, "no exact Python"], [{ ".tool-versions": "python\n" }, "no exact Python"],
+    [{ ".tool-versions": "rust 1.85.0 1.84.0\n" }, "conflicting Rust"], [{ ".tool-versions": "rust 1.85.0 nightly\n" }, "no exact Rust"],
+    [{ ".tool-versions": "rust # later\n", "Cargo.toml": "" }, "no exact Rust"],
+    [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"\nchannel = "1.84.0"') }, "more than once"],
+    [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"') + rustToml('channel = "1.84.0"') }, "more than one [toolchain]"],
+    [{ "rust-toolchain.toml": rustToml("channel = 1.85") }, "not supported"], [{ "rust-toolchain.toml": rustToml('"channel" = "1.85.0"') }, "not supported"],
+    [{ "rust-toolchain.toml": rustToml('channel = ["1.85.0"]') }, "no exact Rust"], [{ "rust-toolchain.toml": rustToml('components = "clippy"') }, "unsupported components"],
+    [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"\ncomponents = ["--help"]') }, "unsupported components"],
+    [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"\nchanel = "1.84.0"') }, "key that is not supported"],
+    [{ "rust-toolchain.toml": rustToml(`channel = "1.85.0"\ncomponents = [${"# ".repeat(30_000)}`) }, "not supported"],
+    [{ ".delegatus/apt-packages": "bash-\n" }, "invalid package"],
+  ] as [RepositorySetupFiles, string][]) {
+    const setup = deriveRepositorySetup({ ...bun, ...files });
+    expect(setup.reason, message).toBeNull(); expect(setup.skipped.join("; "), JSON.stringify(files).slice(0, 200)).toContain(message); expect(setup.installScript).toBe(root);
+  }
+  for (const text of ["python 3.12 # pinned\n", "python 3.12\npython 3.12\n"]) expect(deriveRepositorySetup({ ".tool-versions": text }).steps).toEqual(["Python 3.12 on the system PATH"]);
+  const commented = deriveRepositorySetup({ "rust-toolchain.toml": "# why\n[toolchain] \n# pin\nchannel = '1.85.0' # exact\n\ncomponents = [\n  \"clippy\", # \"rustfmt\",\n  'rust-src',\n]\n[other]\nx = 1\n" });
+  expect(commented.skipped).toEqual([]); expect(commented.steps).toEqual(["Rust 1.85.0 with clippy, rust-src on the system PATH"]);
 });
 
 test("a lost authority stops the nested lockfile listing instead of being treated as an unavailable listing", async () => {

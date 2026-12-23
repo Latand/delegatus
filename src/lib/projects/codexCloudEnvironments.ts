@@ -12,7 +12,7 @@ import { initializeStateCollectionsAsync, readStateCollectionRevision, SqliteSta
 import { CloudEnvironmentError, CloudEnvironmentMutationRefused, configurationId, ENVIRONMENT_REASONS, openCloudEnvironmentBackend, type EnvironmentConfiguration } from "@/lib/pipelines/cloudEnvironmentClient";
 import type { HostedCloudDependencies } from "@/lib/pipelines/cloudHostedClient";
 import { readCloudRunSetup } from "./cloudRunSetupImport";
-import { carriesRootSetup, deriveRepositorySetup, readRepositorySetup, retainNestedLockfiles, generatedRepositorySetup, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
+import { carriesRequiredSetup, deriveRepositorySetup, generatedRepositorySetup, missingExtras, readGeneratedSetup, readRepositorySetup, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
 
 export type CloudEnvironmentDependencies = HostedCloudDependencies & {
   repositorySetup?: (repository: string, ref: string, guard: () => void) => Promise<RepositorySetupFiles>;
@@ -309,11 +309,14 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     try { files = await (dependencies?.repositorySetup ?? readRepositorySetup)(repository, ref, guard); }
     catch { guard(); throw new CloudEnvironmentError("repository_setup_unavailable"); }
     guard();
-    // Without a nested listing, the script this row last put in place, or is
-    // putting in place, says which nested installs to keep.
-    let derived = deriveRepositorySetup(retainNestedLockfiles(files, saved.template?.installScript));
+    // The script this row last put in place, or is putting in place, stands in
+    // for a declaration that could not be read.
+    let derived = deriveRepositorySetup(files, saved.template?.installScript);
+    const adopt = (next: typeof derived) => { derived = next; setupSteps = next.steps; };
+    // Nothing to set up is no verdict while a declaration is unread.
+    const determined = () => { if (derived.undetermined) throw new CloudEnvironmentError("repository_setup_unavailable"); };
     setupSteps = derived.steps;
-    if (derived.reason) {
+    if (derived.reason && !derived.undetermined) {
       await checkpoint({ setupReason: derived.reason });
       throw new CloudEnvironmentError("setup_pin_missing");
     }
@@ -330,7 +333,7 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     const matches = async (config: EnvironmentConfiguration) => config.ref === ref && (await backend!.repository(config.repositoryId)).name === repository;
     const ready = async (config: EnvironmentConfiguration): Promise<CloudEnvironmentPreparation> => {
       guard();
-      const missing = derived.extras.filter(extra => !config.installScript?.includes(extra.lines)).map(extra => extra.step);
+      const missing = missingExtras(readGeneratedSetup(config.installScript)?.setup, derived);
       const notes = [...missing.length ? [`Recommended setup missing from the selected environment: ${missing.join("; ")}`] : [],
         ...derived.skipped.length ? [`Skipped setup: ${derived.skipped.join("; ")}`] : []].map(note => setupText(note, 900));
       await checkpoint({ environmentId: config.id, state: "ready", setupReason: notes.join("; ") || undefined, code: null, validatedAt: now(), retryAt: now() + 24 * 60 * 60_000,
@@ -339,14 +342,21 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
         setup: { ...saved.setup, configId: config.id, configurationRevision: config.revision, scriptHash: digest(config.installScript ?? "") } });
       return { state: "ready", environmentId: config.id, selection, revision: saved.revision, principal: saved.principal! };
     };
-    // The script under approval is the one in place from here on, so a listing
+    // The script under approval is the one in place from here on, so a read
     // that fails before the approval ends cannot change it.
     const pendingTemplate = () => ({ ...saved.template, installScript: derived.installScript });
     const consider = async (config: EnvironmentConfiguration): Promise<CloudEnvironmentPreparation | null> => {
       guard();
-      if (!saved.template?.installScript) derived = deriveRepositorySetup(retainNestedLockfiles(files, config.installScript));
+      // Only a completed approval records the configuration's revision. Until
+      // then the script under approval speaks for an unread declaration; after
+      // it, the script the provider runs now does.
+      const approving = !choice.environmentId && saved.setup.scriptHash !== undefined && saved.setup.configurationRevision === undefined;
+      const inPlaceScripts = [config.installScript, saved.template?.installScript];
+      adopt(deriveRepositorySetup(files, ...approving ? inPlaceScripts.reverse() : inPlaceScripts));
+      determined();
       // An operator's selection needs the root setup; the rest is a recommendation.
-      if (choice.environmentId && config.ready && carriesRootSetup(config.installScript ?? "", derived.installScript)) return ready(config);
+      const inPlace = readGeneratedSetup(config.installScript);
+      if (choice.environmentId && config.ready && inPlace && carriesRequiredSetup(inPlace.setup, derived)) return ready(config);
       if (config.installScript !== derived.installScript) {
         if (config.installScript?.trim() && !generatedRepositorySetup(config.installScript)) {
           await checkpoint({ setupReason: setupText(`Operator installScript preserved. Required setup: ${derived.steps.join("; ")}`) });
@@ -359,7 +369,7 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
         // A ready version's completed receipt cannot approve the new setup.
         if (config.ready && (saved.state === "ready" || !saved.setup.operationId && saved.setup.scriptHash !== digest(derived.installScript))) {
           await checkpoint({ environmentId: config.id, state: "approving", validatedAt: null, retryAt: 0,
-            deadlineAt: now() + 10 * 60_000, retries: 0, code: null,
+            deadlineAt: now() + 10 * 60_000, retries: 0, code: null, template: pendingTemplate(),
             setup: { intent: digest(JSON.stringify([saved.setup.intent, config.id, config.revision, derived.installScript])), configId: config.id,
               scriptHash: digest(derived.installScript) } });
         }
@@ -417,6 +427,10 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
         await checkpoint({ setupReason: setupText(`Operator installScript preserved. Required setup: ${derived.steps.join("; ")}`) });
         throw new CloudEnvironmentError("setup_script_missing");
       }
+      // Forget what the candidates above had in place; this one starts from the
+      // script pending here, or the one being copied.
+      adopt(deriveRepositorySetup(files, saved.template?.installScript, template?.installScript));
+      determined();
       await checkpoint({ state: "creating", template: pendingTemplate(), setup: { ...saved.setup, createDispatched: true, scriptHash: digest(derived.installScript) } });
       const configId = await backend.create(`delegatus-${saved.setup.intent}`, target.id, ref, { ...template, installScript: derived.installScript }).catch(async error => {
         // Only this mutation's confirmed refusal releases its dispatch marker.
