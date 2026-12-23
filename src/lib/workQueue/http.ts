@@ -6,7 +6,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { readRequestBody } from "@modelcontextprotocol/sdk/server/requestBody.js";
 
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
-import { agentRegistry, type SpawnReceipt } from "@/lib/agent/registry";
+import { agentRegistry, type RegistryConversation, type SpawnReceipt } from "@/lib/agent/registry";
 import { agentCapabilityClaim, spawnCapabilityDigest } from "@/lib/agent/callerClaims";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { callerConversationId, requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
@@ -19,11 +19,13 @@ import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection"
 import { findPipelineRecord, withPipelineProjectAdmission } from "@/lib/pipelines/store";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { canonicalProject, projectAliasKeys, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { projectPresentationSnapshot, presentationName } from "@/lib/projects/presentation";
 import { localTimerForm } from "@/lib/prototypeReview/formDeadlines";
 import { createOwnedDirectory, evidenceStamp, ownedFile, physical, removeOwnedFile } from "@/lib/recordedChecks/wire";
 import { recordedAgentScope } from "@/lib/runtime/agentScope";
 import { readAttemptTempOwner } from "@/lib/runtime/attemptTempRetention";
+import { readHostExit } from "@/lib/runtime/hostExit";
 import { rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { teamActor } from "@/lib/team/actor";
@@ -40,7 +42,7 @@ type RequestAction = WorkQueueRequestInput;
 type DecideAction = WorkQueueDecideInput;
 type Mutation = RequestAction | DecideAction;
 type ManifestInput = Extract<RequestAction, { action: "enqueue" }>["manifest"];
-type Binding = Pick<WorkEntry, "attempt" | "launchId" | "capabilityDigest" | "scopeUnit" | "scopeBoot">;
+type Binding = Pick<WorkEntry, "conversationId" | "attempt" | "launchId" | "capabilityDigest" | "scopeUnit" | "scopeBoot">;
 type Caller = {
   actor: WorkActor;
   memberId: string | null;
@@ -54,8 +56,30 @@ function invalid(message: string): never { throw new WorkQueueError("invalid-req
 function hash(data: string | Buffer) { return createHash("sha256").update(data).digest("hex"); }
 function minutes(value: number) { return Math.round(value * 60_000); }
 
+/** A launch outlives its host: a replacement leaves the old process's exit on the
+ * receipt. The host row names the current process, so it decides. */
+function launchExited(launch: SpawnReceipt, key: Parameters<ReturnType<typeof agentRegistry>["hostEntry"]>[0]): boolean {
+  const row = agentRegistry().hostEntry(key);
+  if (row && !row.structuredHost?.process && (row.status === "dead" || row.status === "unhosted")) return true;
+  const held = row?.hostExitProcess ?? row?.structuredHost?.exitProcess ?? row?.structuredHost?.process;
+  if (launch.hostExit && (!held || sameRecordedProcessIdentity(launch.hostExit.process, held))) return true;
+  return Boolean(readHostExit(held)?.exit);
+}
+
+/** A resume gives a conversation a new launch, so entries name the conversation
+ * and every decision reads its launch here. */
+function currentLaunch(conversation: RegistryConversation | null): SpawnReceipt | null {
+  const generation = conversation?.generations.at(-1);
+  if (!conversation || conversation.supersededBy || !generation) return null;
+  const key = { engine: conversation.engine, sessionId: generation.id };
+  const launch = agentRegistry().spawnReceiptForHost(key);
+  return launch?.spawnCapabilityDigest && launch.conversationId === conversation.id
+    && !["failed", "conflicted"].includes(launch.state) && !launchExited(launch, key) ? launch : null;
+}
+
 /** A go binds only an attempt that can still run: a retry after a park gets a new
- * launch. The parked attempt keeps its other request actions through its idle host. */
+ * attempt. The parked attempt keeps its other request actions through its idle host,
+ * also after a resume gave it another launch. */
 function activeBinding(pipeline: Pipeline, stageId: string, includeParked = false): Binding | null {
   const parked = includeParked ? ["needs_decision"] : [];
   if (!["running", ...parked].includes(pipeline.state) || pipeline.cursor?.stageId !== stageId
@@ -63,15 +87,15 @@ function activeBinding(pipeline: Pipeline, stageId: string, includeParked = fals
   const attempt = latestOperationalStageAttempt(pipeline, stageId);
   if (!attempt?.launchId || !["running", "reviewing", "committing", ...parked].includes(attempt.state)
     || attempt.historical) return null;
-  const launch = agentRegistry().spawnReceipt(attempt.launchId);
-  if (!launch?.key || launch.conversationId !== attempt.conversationId || launch.key.sessionId !== attempt.sessionId
-    || !launch.spawnCapabilityDigest || launch.hostExit || agentRegistry().spawnReceiptForHost(launch.key)?.launchId !== launch.launchId) return null;
+  const conversation = attempt.conversationId ? agentRegistry().conversation(attempt.conversationId as RegistryConversation["id"]) : null;
+  const launch = currentLaunch(conversation);
+  if (!launch || launch.conversationId !== attempt.conversationId || conversation?.generations.at(-1)?.id !== attempt.sessionId) return null;
   return launchBinding(launch, attempt.n);
 }
 
 function launchBinding(launch: SpawnReceipt, attempt: number | null): Binding {
   const scope = recordedAgentScope(launch.key ? agentRegistry().hostEntry(launch.key)?.structuredHost : null);
-  return { attempt, launchId: launch.launchId, capabilityDigest: launch.spawnCapabilityDigest, scopeUnit: scope?.unit ?? null, scopeBoot: scope?.bootEpoch ?? null };
+  return { conversationId: launch.conversationId, attempt, launchId: launch.launchId, capabilityDigest: launch.spawnCapabilityDigest, scopeUnit: scope?.unit ?? null, scopeBoot: scope?.bootEpoch ?? null };
 }
 
 function resolveCaller(request: NextRequest): Caller {
@@ -90,10 +114,9 @@ function resolveCaller(request: NextRequest): Caller {
   const registry = agentRegistry();
   const conversation = registry.conversation(conversationId);
   const generation = conversation?.generations.at(-1);
-  if (!conversation || conversation.supersededBy || !generation) refuse("The current launch is unavailable.");
-  const launch = registry.spawnReceiptForHost({ engine: conversation.engine, sessionId: generation.id });
-  if (!launch || launch.conversationId !== conversation.id || launch.spawnCapabilityDigest !== spawnCapabilityDigest(capability)
-    || launch.hostExit || ["failed", "conflicted"].includes(launch.state)) refuse("The current launch is unavailable.");
+  const launch = currentLaunch(conversation);
+  if (!conversation || !generation || launch?.spawnCapabilityDigest !== spawnCapabilityDigest(capability))
+    refuse("The current launch is unavailable.");
 
   let project = conversationProjectKey(conversation.projectOwnership, generation.launchProfile);
   const legatus = currentLegatusSeat(conversation.id);
@@ -128,11 +151,14 @@ function checkEntry(caller: Caller, entry: WorkEntry | null, install: string | u
 }
 
 function requestAuthority(caller: Caller, entry: WorkEntry, action: RequestAction["action"]) {
-  const { actor, stage, launch } = caller;
+  const { actor, stage } = caller;
   const boundStage = stage?.binding && stage.pipeline.id === entry.pipelineId && stage.stageId === entry.stageId;
-  const boundLaunch = launch && (boundStage || actor.role !== "stage" && entry.kind === "launch" && launch.launchId === entry.launchId);
-  const bound = Boolean(boundLaunch && (!entry.launchId || entry.launchId === launch.launchId)
-    && (!entry.capabilityDigest || entry.capabilityDigest === launch.spawnCapabilityDigest));
+  // The caller already proved its conversation's current launch. A resume after
+  // the go keeps the entry's conversation and attempt.
+  const bound = boundStage
+    ? (!entry.conversationId || entry.conversationId === actor.conversationId)
+      && (entry.attempt === null || entry.attempt === stage.binding!.attempt)
+    : actor.role !== "stage" && entry.kind === "launch" && actor.conversationId !== null && entry.conversationId === actor.conversationId;
   const owner = actor.conversationId && entry.requestedBy.conversationId === actor.conversationId;
   const requester = owner && (actor.role !== "stage" || boundStage);
   if (action === "start") {
@@ -163,11 +189,12 @@ function enqueueTarget(caller: Caller, input: Extract<RequestAction, { action: "
   if (kind === "stage" && (!pipeline || pipeline.state === "closed" || pipeline.closedAt || pipeline.activationCloseRequested
     || !pipeline.stages.some(item => item.id === stageId))) refuse("The target stage is unavailable.");
   if (kind === "launch" && (pipelineId || stageId) || kind === "stage" && input.launchId) invalid("The fields do not match the entry kind.");
-  const launchId = kind === "launch" ? input.launchId ?? caller.launch?.launchId : undefined;
-  const targetLaunch = launchId ? agentRegistry().spawnReceipt(launchId) : null;
-  if (launchId && (!targetLaunch?.key || !targetLaunch.spawnCapabilityDigest || targetLaunch.hostExit
-    || ["failed", "conflicted"].includes(targetLaunch.state))) refuse("The target launch is unavailable.");
-  const targetProject = targetLaunch && conversationProjectKey(agentRegistry().conversation(targetLaunch.conversationId)?.projectOwnership, targetLaunch.launchProfile);
+  const named = kind === "launch" && input.launchId ? agentRegistry().spawnReceipt(input.launchId) : null;
+  const target = kind !== "launch" ? null
+    : input.launchId ? named && agentRegistry().conversation(named.conversationId) : caller.launch && agentRegistry().conversation(caller.launch.conversationId);
+  const targetLaunch = currentLaunch(target);
+  if (kind === "launch" && !targetLaunch) refuse("The target launch is unavailable.");
+  const targetProject = targetLaunch && conversationProjectKey(target?.projectOwnership, targetLaunch.launchProfile);
   const project = input.project ? canonicalProject(input.project) : pipeline ? canonicalProject(pipeline.project) : targetProject ?? actor.project;
   if (!project || !caller.allows(project) || pipeline && canonicalProject(pipeline.project) !== project || targetLaunch && targetProject !== project)
     refuse("The caller cannot enqueue for that project.");
@@ -175,7 +202,7 @@ function enqueueTarget(caller: Caller, input: Extract<RequestAction, { action: "
   const tasks = loadTasksByIds(new Set(taskIds));
   if (tasks.length !== taskIds.length || tasks.some(task => canonicalProject(task.project) !== project))
     refuse("The request names a task outside the target project.");
-  return { kind, project, taskIds, priority, pipelineId: pipelineId ?? null, stageId: stageId ?? null, launchId: launchId ?? null } as const;
+  return { kind, project, taskIds, priority, pipelineId: pipelineId ?? null, stageId: stageId ?? null, conversationId: target?.id ?? null } as const;
 }
 
 function launchEvidence(launch: SpawnReceipt, pipelineId: string | undefined) {
@@ -309,7 +336,6 @@ function readProjection(request: NextRequest, caller: Caller, input: WorkQueueRe
       filter.stageId = stage.stageId;
     } else if (actor.conversationId) {
       filter.conversationId = actor.conversationId;
-      filter.launchId = launch?.launchId;
     }
   }
   return withViewerOperation("work-queue.read", () => readWorkQueueAsync(async store => {
@@ -356,7 +382,7 @@ function projectQueue(read: ReturnType<typeof emptyWorkQueue>, caller: Caller, i
   const ownEntryIds = [...visible, ...read.settled].filter(entry => readable(entry) &&
     (caller.stage ? entry.pipelineId === caller.stage.pipeline.id && entry.stageId === caller.stage.stageId
       : caller.actor.conversationId && (entry.requestedBy.conversationId === caller.actor.conversationId
-        || entry.launchId === caller.launch?.launchId))).map(entry => entry.id);
+        || entry.conversationId === caller.actor.conversationId))).map(entry => entry.id);
   return { scope, machine: { mode, enforcement, concurrency, unmanaged, revision,
     conditions: [{ name: "concurrency", ok: read.concurrencyAvailable, reason: read.concurrencyAvailable ? "Admission capacity available." : "All admission lanes are occupied." }] },
   ownEntryIds,
@@ -468,11 +494,11 @@ async function mutate(request: NextRequest, caller: Caller, tool: "work_queue_re
         return { revision, settings: { mode, enforcement, unmanaged, concurrency } };
       }
       if (input.action === "enqueue") {
-        const { launchId, ...requestTarget } = enqueue!;
+        const { conversationId, ...requestTarget } = enqueue!;
         const result = store.enqueue({ ...requestTarget, id: newId!, install, ...enqueueManifest!.fields,
           estimateMs: minutes(input.estimateMinutes), limitMs: minutes(input.limitMinutes), cpuSet: input.cpuSet ?? null, workers: input.workers ?? null,
           priorityReason: input.priorityReason ?? null, supersedes: input.supersedes ?? null,
-          startWindowMs: input.startWindowMinutes === undefined ? WORK_START_WINDOW_MS : minutes(input.startWindowMinutes) }, actor, at, launchId);
+          startWindowMs: input.startWindowMinutes === undefined ? WORK_START_WINDOW_MS : minutes(input.startWindowMinutes) }, actor, at, conversationId);
         if (!cold) cleanup = enqueueManifest!.retain();
         return workMutationReceipt(result);
       }
@@ -504,10 +530,10 @@ async function mutate(request: NextRequest, caller: Caller, tool: "work_queue_re
           if (entry!.pipelineId && (!pipeline || pipeline.state === "closed" || pipeline.closedAt || pipeline.activationCloseRequested
             || canonicalProject(pipeline.project) !== canonicalProject(entry!.project) || !pipeline.stages.some(stage => stage.id === entry!.stageId)))
             refuse("The target stage is unavailable.");
-          const targetLaunch = entry!.launchId ? agentRegistry().spawnReceipt(entry!.launchId) : null;
-          if (entry!.launchId && (!targetLaunch?.key || !targetLaunch.spawnCapabilityDigest || targetLaunch.hostExit
-            || agentRegistry().spawnReceiptForHost(targetLaunch.key)?.launchId !== targetLaunch.launchId))
-            refuse("The target launch is unavailable.");
+          const targetLaunch = entry!.kind === "launch"
+            ? currentLaunch(agentRegistry().conversation(entry!.conversationId as RegistryConversation["id"])) : null;
+          if (entry!.kind === "launch" && !targetLaunch)
+            refuse("The target conversation has no running launch. The entry keeps its place; resume the conversation and admit it again.");
           const binding = pipeline ? activeBinding(pipeline, entry!.stageId!) : targetLaunch ? launchBinding(targetLaunch, null) : null;
           return workMutationReceipt(store.admit(entryId, expectedRevision, actor, at, { ...input, binding: binding ?? undefined }));
         }

@@ -14,7 +14,7 @@ const seat: WorkActor = { role: "seat", project: "alpha", conversationId: "conve
 const legatus: WorkActor = { role: "legatus", project: null, conversationId: "conversation_legatus" };
 const stage: WorkActor = { role: "stage", project: "alpha", conversationId: "conversation_stage" };
 const operator: WorkActor = { role: "operator", project: null, conversationId: null };
-const binding = { attempt: 1, launchId: "launch_stage", capabilityDigest: "a".repeat(64), scopeUnit: "delegatus-agent-fixture.scope", scopeBoot: "boot-fixture" };
+const binding = { conversationId: "conversation_stage", attempt: 1, launchId: "launch_stage", capabilityDigest: "a".repeat(64), scopeUnit: "delegatus-agent-fixture.scope", scopeBoot: "boot-fixture" };
 const id = (n: number) => "wq_" + n.toString(16).padStart(12, "0");
 const allowed = () => true;
 let directory: string;
@@ -317,8 +317,12 @@ test("enforces binding uniqueness, cancellation and receipt attribution", () => 
   store.enqueue(request(2), seat, now);
   store.admit(id(1), 1, legatus, now, { binding });
   expect(() => store.admit(id(2), 1, operator, now, { binding, force: true })).toThrow("already has a live WORK entry");
-  expect(() => store.start(id(1), 2, stage, now, { ...binding, launchId: "foreign" })).toThrow("bound to another launch");
-  store.start(id(1), 2, stage, now, binding);
+  expect(() => store.start(id(1), 2, stage, now, { ...binding, conversationId: "conversation_foreign" })).toThrow("bound to another launch");
+  expect(() => store.start(id(1), 2, stage, now, { ...binding, attempt: 2 })).toThrow("bound to another launch");
+  // The same attempt resumed after the go: the start records its current launch.
+  const resumed = { ...binding, launchId: "launch_resumed", capabilityDigest: "b".repeat(64), scopeUnit: "delegatus-agent-resumed.scope" };
+  expect(store.start(id(1), 2, stage, now, resumed)).toMatchObject({ status: "running", ...resumed });
+  expect(() => store.admit(id(2), 1, operator, now, { binding, force: true })).toThrow("already has a live WORK entry");
   expect(() => store.release(id(1), 3, stage, now, { runIds: ["missing"] })).toThrow("not bound");
   const raw = new Database(filename);
   try {

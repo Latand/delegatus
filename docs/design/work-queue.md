@@ -190,6 +190,7 @@ CREATE TABLE work_entries (
   task_ids TEXT NOT NULL,              -- JSON array of board task ids, may be empty
   kind TEXT NOT NULL CHECK (kind IN ('stage','launch','publication')),
   pipeline_id TEXT, stage_id TEXT,     -- required for kind stage and publication
+  conversation_id TEXT,                -- target: set at enqueue for kind launch, at the go or start for a stage
   attempt INTEGER, launch_id TEXT,     -- filled when an attempt or launch binds
   capability_digest TEXT,              -- sha256 of the bound launch's LLV_SPAWN_CAPABILITY
   scope_unit TEXT, scope_boot TEXT,    -- the bound host's cgroup scope and boot
@@ -301,7 +302,23 @@ appends one `work_events` row in the same transaction, and returns the new
 revision. A caller that lost the race re-reads; it never overwrites.
 
 At most one live entry exists per lane stage (`work_entries_one_live_stage`)
-and per bound launch (`work_entries_bound_capability`).
+and per bound launch (`work_entries_bound_capability`) or conversation.
+
+An entry belongs to a conversation; its launch can change. A resume gives the
+same conversation a new launch and moves the capability to it, so a `launch`
+entry stores only the target conversation at enqueue. The go and the start each
+read that conversation's current launch and bind its capability and scope.
+After a resume between the go and the start, the same conversation (and, for a
+stage, the same attempt) starts the entry. Another conversation is refused,
+including the next seat after a rotation: it can withdraw the entry and enqueue
+its own. A resume while the entry runs leaves the recorded capability and scope
+on the earlier launch; the bind step of §3.2 must read the current launch the
+same way before it refuses a run.
+
+A launch is over when its host row holds no process and is dead, or when the
+process the row holds has exited. `hostExit` on the receipt alone does not say
+so, since a host replaced on the same launch leaves its exit there. A go for a
+conversation whose launch is over is refused and the entry keeps its place.
 
 ### 1.4 Order, position and ETA
 
@@ -375,7 +392,7 @@ position only: enough to explain a position, without their manifests.
 | `enqueue` | a project seat for its project; a stage for its own pipeline and stage; Legatus for any reachable project | New `queued` entry. The route copies the manifest file (at most 256 KB, read from the caller's scratch or evidence) into `statePath("evidence", <pipeline or agents/…>, "work-queue", "<entry>.<ext>")`, verifies the supplied SHA-256, and refuses a mismatch. Estimate and limit in minutes. |
 | `amend` | the requester, its seat | While `queued`: manifest, estimate, limit, CPU set, workers, a lower class. |
 | `withdraw` | the requester, its seat | `queued`/`admitted → refused (withdrawn)`. |
-| `start` | the bound attempt or launch | `admitted → running`; binds the caller's capability digest and scope when they are not bound yet; answers `endsBy`, `cpuSet` and the deadline to give the owned runner. |
+| `start` | the bound attempt or launch | `admitted → running`; binds the current capability digest and scope of the entry's conversation; answers `endsBy`, `cpuSet` and the deadline to give the owned runner. |
 | `receipt` | the bound attempt or launch, its seat | `running → settled` with exit, summary and run ids; optional thermal stop record (§6). |
 
 A stage may act only on entries of its own pipeline and stage; a seat only on

@@ -21,6 +21,7 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS work_entries (
   task_ids TEXT NOT NULL,              -- JSON array of board task ids, may be empty
   kind TEXT NOT NULL CHECK (kind IN ('stage','launch','publication')),
   pipeline_id TEXT, stage_id TEXT,     -- required for kind stage and publication
+  conversation_id TEXT,                -- target: set at enqueue for kind launch, at the go or start for a stage
   attempt INTEGER, launch_id TEXT,     -- filled when an attempt or launch binds
   capability_digest TEXT,              -- sha256 of the bound launch's LLV_SPAWN_CAPABILITY
   scope_unit TEXT, scope_boot TEXT,    -- the bound host's cgroup scope and boot
@@ -139,6 +140,7 @@ export function instanceWorkQueueFile(): string {
 }
 
 type Binding = {
+  conversationId: string | null;
   attempt: number | null;
   launchId: string | null;
   capabilityDigest: string | null;
@@ -196,7 +198,7 @@ type WorkRow = Omit<WorkEntry, JsonFields> & { taskIds: string; requestedBy: str
   & Record<Exclude<JsonFields, "taskIds" | "requestedBy">, string | null>;
 const columns = {
   id: "id", seq: "seq", install: "install", project: "project", taskIds: "task_ids", kind: "kind",
-  pipelineId: "pipeline_id", stageId: "stage_id", attempt: "attempt", launchId: "launch_id",
+  pipelineId: "pipeline_id", stageId: "stage_id", conversationId: "conversation_id", attempt: "attempt", launchId: "launch_id",
   capabilityDigest: "capability_digest", scopeUnit: "scope_unit", scopeBoot: "scope_boot",
   manifestRef: "manifest_ref", manifestSha256: "manifest_sha256", manifestSummary: "manifest_summary", tree: "tree",
   estimateMs: "estimate_ms", limitMs: "limit_ms", startWindowMs: "start_window_ms", cpuSet: "cpu_set", workers: "workers",
@@ -223,7 +225,7 @@ function encode(fields: Partial<WorkEntry>): [string, SQLQueryBindings][] {
 
 type SettingsValues = { mode: "manual" | "auto"; enforcement: "off" | "observe" | "enforce"; unmanaged: "allow" | "refuse"; concurrency: number };
 export type WorkSettings = SettingsValues & { revision: number; changedAt: number | null; changedBy: WorkActor | null };
-export type WorkSelection = { install?: string; projects?: readonly string[]; pipelineId?: string; stageId?: string; conversationId?: string; launchId?: string; entryId?: string };
+export type WorkSelection = { install?: string; projects?: readonly string[]; pipelineId?: string; stageId?: string; conversationId?: string; entryId?: string };
 type NamedBindings = Record<string, string | number>;
 type Scheduled = { entry: WorkEntry; position: number; etaStartAt: number; etaEndAt: number; basis: string };
 type WorkRead = { settings: WorkSettings; concurrencyAvailable: boolean; active: WorkEntry[]; queued: Scheduled[]; settled: WorkEntry[];
@@ -288,11 +290,10 @@ function selected(filter: WorkSelection) {
   }
   for (const [key, value] of Object.entries(fields)) {
     if (value === undefined) continue;
-    if (key === "launchId" && !filter.conversationId) continue;
     values[key] = value;
     if (key === "conversationId") clauses.push("(json_extract(requested_by, '$.conversationId') = $conversationId"
-      + (filter.launchId ? " OR launch_id = $launchId)" : ")"));
-    else if (key !== "launchId") clauses.push((key === "entryId" ? "id" : columns[key as keyof WorkEntry]) + " = $" + key);
+      + " OR conversation_id = $conversationId)");
+    else clauses.push((key === "entryId" ? "id" : columns[key as keyof WorkEntry]) + " = $" + key);
   }
   return { sql: clauses.length ? " AND " + clauses.join(" AND ") : "", values };
 }
@@ -415,7 +416,7 @@ export class WorkQueueStore {
     }).immediate();
   }
 
-  enqueue(input: WorkRequest, actor: WorkActor, now: number, targetLaunchId: string | null = null): WorkEntry {
+  enqueue(input: WorkRequest, actor: WorkActor, now: number, targetConversationId: string | null = null): WorkEntry {
     return this.db.transaction(() => {
       timing(input);
       if ((input.kind !== "launch" && (!input.pipelineId || !input.stageId))
@@ -449,7 +450,7 @@ export class WorkQueueStore {
       const seq = this.event(input.id, now, actor, "requested");
       const entry: WorkEntry = { ...input, seq, rank: this.fifoRank({ id: input.id, requestedAt: now, seq }, input.priority),
         requestedAt: now, requestedBy: actor, status: "queued",
-        attempt: null, launchId: targetLaunchId, capabilityDigest: null, scopeUnit: null, scopeBoot: null, goAt: null,
+        conversationId: targetConversationId, attempt: null, launchId: null, capabilityDigest: null, scopeUnit: null, scopeBoot: null, goAt: null,
         goBy: null, goReason: null, admitBy: null, startedAt: null, endsBy: null, receipt: null, reason: null,
         revision: 1, updatedAt: now };
       const fields = encode(entry);
@@ -573,28 +574,32 @@ export class WorkQueueStore {
       if (!(input.force && actor.role === "operator") && this.activeCount(now) >= this.settings().concurrency)
         throw new WorkQueueError("concurrency", "The WORK queue has no admission capacity.");
       const binding = input.binding;
-      if (binding?.capabilityDigest) this.assertAvailableCapability(binding.capabilityDigest, id, now);
+      if (binding) this.assertAvailableLaunch(binding, id, now);
       return this.change(entry, { ...binding, status: "admitted", goAt: now, goBy: actor, goReason: input.reason ?? null,
         admitBy: now + entry.startWindowMs }, actor, now, "admitted");
     });
   }
 
-  private assertAvailableCapability(digest: string, id: string, now: number) {
-    const row = this.db.query<WorkRow, [string, string]>("SELECT " + selectEntry
-      + " FROM work_entries WHERE capability_digest=? AND status IN ('admitted','running') AND id<>?").get(digest, id);
-    if (!row) return;
-    const entry = decode(row);
-    const expiry = expiryReason(entry, now);
-    if (!expiry) throw new WorkQueueError("launch-already-bound", "The launch already has a live WORK entry.");
-    this.expireEntry(entry, expiry);
+  /** A resumed conversation has a new capability and may still hold its earlier entry. */
+  private assertAvailableLaunch({ capabilityDigest, conversationId }: Binding, id: string, now: number) {
+    const rows = this.db.query<WorkRow, [string | null, string | null, string]>("SELECT " + selectEntry
+      + " FROM work_entries WHERE (capability_digest=? OR conversation_id=?) AND status IN ('admitted','running') AND id<>?")
+      .all(capabilityDigest, conversationId, id);
+    for (const entry of rows.map(decode)) {
+      const expiry = expiryReason(entry, now);
+      if (!expiry) throw new WorkQueueError("launch-already-bound", "The launch already has a live WORK entry.");
+      this.expireEntry(entry, expiry);
+    }
   }
 
   start(id: string, revision: number, actor: WorkActor, now: number, binding: Binding) {
     return this.transition(id, revision, now, ["admitted"], entry => {
-      for (const field of ["attempt", "launchId", "capabilityDigest", "scopeUnit", "scopeBoot"] as const)
+      // A resume after the go changes the launch, its capability and scope;
+      // the start binds the current ones.
+      for (const field of ["conversationId", "attempt"] as const)
         if (entry[field] !== null && entry[field] !== binding[field])
           throw new WorkQueueError("binding-conflict", "This entry is bound to another launch.");
-      if (binding.capabilityDigest) this.assertAvailableCapability(binding.capabilityDigest, id, now);
+      this.assertAvailableLaunch(binding, id, now);
       return this.change(entry, { ...binding, status: "running", startedAt: now, endsBy: now + entry.limitMs }, actor, now, "started");
     });
   }

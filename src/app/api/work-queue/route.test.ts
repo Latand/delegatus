@@ -10,6 +10,7 @@ import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests, type RegistryConversation, type SpawnReceipt } from "@/lib/agent/registry";
 import { installSpawnCapabilityResolver, spawnCapabilityDigest } from "@/lib/agent/callerClaims";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
+import { recordHostExit } from "@/lib/runtime/hostExit";
 import * as seats from "@/lib/orchestrator/seatChannel";
 import * as legatusSeat from "@/lib/orchestrator/legatusSeat";
 import * as pipelineStore from "@/lib/pipelines/store";
@@ -51,6 +52,8 @@ let sequence: number;
 const conversations = new Map<string, RegistryConversation>();
 const launches = new Map<string, SpawnReceipt>();
 const source = new Map<Identity, string>();
+/** The launch that holds a session's host after a resume. */
+const hosted = new Map<string, string>();
 const findPipelineRecord = pipelineStore.findPipelineRecord;
 function capability(who: Identity) { return String(identities.indexOf(who) + 1).repeat(43); }
 function conversation(who: Identity): Conversation { return `conversation_${who}`; }
@@ -83,7 +86,7 @@ beforeEach(() => {
   spyOn(queue, "newWorkEntryId").mockImplementation(() => "wq_" + (++sequence).toString(16).padStart(12, "0"));
   spyOn(registry, "conversation").mockImplementation(id => conversations.get(id) ?? null);
   spyOn(registry, "spawnReceipt").mockImplementation(id => launches.get(id) ?? null);
-  spyOn(registry, "spawnReceiptForHost").mockImplementation(key => launches.get("launch_" + key.sessionId) ?? null);
+  spyOn(registry, "spawnReceiptForHost").mockImplementation(key => launches.get(hosted.get(key.sessionId) ?? "launch_" + key.sessionId) ?? null);
   spyOn(registry, "hostEntry").mockReturnValue(null);
   spyOn(registry, "conversationMemberships").mockImplementation(id => {
     const stage = id === conversation("builder") ? "build" : id === conversation("sibling") ? "review" : null;
@@ -133,7 +136,7 @@ afterEach(() => {
   if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
   if (previousOperator === undefined) delete process.env.DELEGATUS_OPERATOR_TOKEN; else process.env.DELEGATUS_OPERATOR_TOKEN = previousOperator;
   if (previousGateLockDir === undefined) delete process.env.LLV_GATE_LOCK_DIR; else process.env.LLV_GATE_LOCK_DIR = previousGateLockDir;
-  conversations.clear(); launches.clear(); source.clear();
+  conversations.clear(); launches.clear(); source.clear(); hosted.clear();
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
@@ -333,6 +336,118 @@ test.each(["parked", "running"] as const)("admission of a %s attempt leaves the 
   await expectStatus(start("builder", "start-old"), 403);
   await expectStatus(start("worker", "start-new"), 200);
   expect(await active()).toMatchObject({ status: "running", attempt: 2, launchId: launchId("worker") });
+});
+
+/** A message to an idle conversation resumes it under a new receipt, which takes
+ * the capability and the host row. */
+function resume(who: Identity) {
+  const old = launches.get(launchId(who))!;
+  const resumed = { ...old, launchId: launchId(who) + "_resumed", purpose: "resume-successor" } as SpawnReceipt;
+  launches.set(old.launchId, { ...old, spawnCapabilityDigest: null });
+  launches.set(resumed.launchId, resumed);
+  hosted.set(who, resumed.launchId);
+  return resumed.launchId;
+}
+
+test.each(["before the go", "between the go and the start"] as const)("a seat resumed %s keeps its entry and its place", async when => {
+  const entry = await expectStatus(post("seat", "work_queue_request", enqueue("seat")), 200);
+  const behind = await expectStatus(post("seat", "work_queue_request", enqueue("seat", { clientRequestId: "behind" })), 200);
+  const step = (who: Identity, action: "start" | "receipt" | "withdraw", expectedRevision: number, summary?: string) =>
+    post(who, "work_queue_request", { action, entryId: entry.entryId, expectedRevision, clientRequestId: who + "-" + action, summary });
+  const admit = () => expectStatus(post("legatus", "work_queue_decide", { action: "admit", entryId: entry.entryId,
+    expectedRevision: 1, clientRequestId: "admit" }), 200);
+  if (when !== "before the go") {
+    await admit();
+    expect((await expectStatus(get("operator"), 200)).active[0]).toMatchObject({ launchId: launchId("seat") });
+  }
+  const current = resume("seat");
+  const read = await expectStatus(post("seat", "work_queue", { scope: "mine" }), 200);
+  expect(read.ownEntryIds).toEqual([entry.entryId, behind.entryId]);
+  if (when === "before the go") {
+    expect(read.queued).toMatchObject([{ id: entry.entryId, position: 1, launchId: null }, { id: behind.entryId, position: 2 }]);
+    await admit();
+  }
+  for (const who of ["worker", "builder", "foreign", "legatus"] as const) await expectStatus(step(who, "start", 2), 403);
+  await expectStatus(step("seat", "start", 2), 200);
+  expect((await expectStatus(get("operator"), 200)).active).toMatchObject([
+    { id: entry.entryId, status: "running", conversationId: conversation("seat"), launchId: current }]);
+  expect(await expectStatus(step("seat", "receipt", 3, "Finished"), 200)).toMatchObject({ status: "settled" });
+});
+
+test("a seat that takes over cannot start its predecessor's launch entry and can withdraw it", async () => {
+  const entry = await expectStatus(post("seat", "work_queue_request", enqueue("seat")), 200);
+  await expectStatus(post("legatus", "work_queue_decide", { action: "admit", entryId: entry.entryId, expectedRevision: 1, clientRequestId: "admit" }), 200);
+  spyOn(seats, "currentSeat").mockImplementation(project => project === "alpha"
+    ? { project, conversationId: conversation("worker"), state: "active" } as NonNullable<ReturnType<typeof seats.currentSeat>> : null);
+  const step = (action: "start" | "withdraw") => post("worker", "work_queue_request",
+    { action, entryId: entry.entryId, expectedRevision: 2, clientRequestId: action });
+  await expectStatus(step("start"), 403);
+  expect(await expectStatus(step("withdraw"), 200)).toMatchObject({ status: "refused" });
+});
+
+test("a stage attempt resumed after the go starts its entry, and a parked one can withdraw", async () => {
+  const entry = await expectStatus(post("builder", "work_queue_request", enqueue("builder")), 200);
+  await expectStatus(post("legatus", "work_queue_decide", { action: "admit", entryId: entry.entryId, expectedRevision: 1, clientRequestId: "admit" }), 200);
+  const current = resume("builder");
+  const step = (action: "start" | "receipt" | "withdraw", entryId: string, expectedRevision: number, clientRequestId: string) =>
+    post("builder", "work_queue_request", { action, entryId, expectedRevision, clientRequestId, ...(action === "receipt" && { summary: "Finished" }) });
+  await expectStatus(step("start", entry.entryId, 2, "start"), 200);
+  expect((await expectStatus(get("operator"), 200)).active[0]).toMatchObject({ status: "running", attempt: 1, launchId: current });
+  await expectStatus(step("receipt", entry.entryId, 3, "receipt"), 200);
+
+  const scratch = path.join(state, "evidence", "lane", "next.md");
+  fs.writeFileSync(scratch, plan);
+  const next = await expectStatus(post("builder", "work_queue_request", enqueue("builder", { clientRequestId: "next",
+    manifest: { path: scratch, sha256: digest, summary: "Run the named tests" } })), 200);
+  pipeline.state = "needs_decision";
+  pipeline.cursor = { stageId: "build", state: "needs_decision" } as unknown as Pipeline["cursor"];
+  Object.assign(pipeline.runs[0]!.attempts[0]!, { state: "needs_decision", completedAt: at });
+  expect(await expectStatus(step("withdraw", next.entryId, 1, "withdraw"), 200)).toMatchObject({ status: "refused" });
+});
+
+test.each(["seat", "legatus", "builder"] as const)("a host replaced on the same launch keeps the queue for %s until the new process exits", async who => {
+  const real = new AgentRegistry(path.join(state, "host-" + who + ".json"), undefined, undefined, { sqliteMode: "off" });
+  try {
+    // The pid is above every OS ceiling, so the process table reads it as gone.
+    const first = { pid: 2_000_000_011, startIdentity: "retired-" + who, bootEpoch: "fixture-boot" };
+    const next = { ...first, startIdentity: "revived-" + who };
+    const key = { engine: "codex" as const, sessionId: who };
+    const host = { kind: "codex-app-server" as const, process: first, exitProcess: first, endpoint: "stdio:fixture",
+      eventCursor: 0, protocolVersion: null, writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] };
+    const launch = real.beginSpawn("codex", "fixtures", { title: "Revived" });
+    real.stageStructuredSpawn(launch.launchId, { key, artifactPath: "fixtures/" + who + ".jsonl", cwd: "fixtures", accountId: null,
+      status: "idle", host: null, claimEpoch: 1, claimOwner: null, pendingAction: null, structuredHost: host });
+    const project = () => {
+      const receipt = real.spawnReceiptForHost(key)!;
+      expect(receipt.launchId).toBe(launch.launchId);
+      launches.get(launchId(who))!.hostExit = receipt.hostExit;
+    };
+    spyOn(registry, "hostEntry").mockImplementation(at => typeof at !== "string" && at.sessionId === who ? real.hostEntry(key) : null);
+    recordHostExit(first, 143, null);
+    project();
+    await expectStatus(post(who, "work_queue", {}), 403);
+
+    real.setStructuredHost(key, { ...host, process: next, exitProcess: next }, "idle");
+    project();
+    expect(launches.get(launchId(who))!.hostExit?.process).toEqual(first);
+    await expectStatus(post(who, "work_queue", {}), 200);
+    const entry = await expectStatus(post(who, "work_queue_request", enqueue(who)), 200);
+    if (who !== "builder") {
+      // The current process ends while the entry waits.
+      recordHostExit(next, 143, null);
+      for (const tool of ["work_queue", "work_queue_request"] as const)
+        await expectStatus(post(who, tool, tool === "work_queue" ? {} : enqueue(who, { clientRequestId: "after-exit" })), 403);
+      await expectStatus(post("operator", "work_queue_decide", { action: "admit", entryId: entry.entryId, expectedRevision: 1, clientRequestId: "gone" }), 403);
+      const revived = { ...next, startIdentity: "revived-again-" + who };
+      real.setStructuredHost(key, { ...host, process: revived, exitProcess: revived }, "idle");
+      project();
+    }
+    await expectStatus(post("operator", "work_queue_decide", { action: "admit", entryId: entry.entryId, expectedRevision: 1, clientRequestId: "admit" }), 200);
+    expect((await expectStatus(get("operator"), 200)).active[0]).toMatchObject({ id: entry.entryId, status: "admitted",
+      conversationId: conversation(who), launchId: launchId(who), attempt: who === "builder" ? 1 : null });
+    real.terminateStructuredHost(key);
+    await expectStatus(post(who, "work_queue", {}), 403);
+  } finally { real.close(); }
 });
 
 async function draftFixture() {
