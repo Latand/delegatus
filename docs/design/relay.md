@@ -1114,6 +1114,14 @@ unknown fields, rule A.2.6), so only the CLI answer schema in §A.8 is closed.
         },
         "respond_to": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
         "request_text": { "anyOf": [{ "type": "string", "maxLength": 4000 }, { "type": "null" }] },
+        "invocation": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": { "enum": ["addressed", "unsolicited"] },
+            "via": { "enum": ["mention", "reply", "private", "command"] }
+          }
+        },
         "requester": { "anyOf": [{ "$ref": "#/$defs/Requester" }, { "type": "null" }] },
         "short_term_memory": { "anyOf": [{ "type": "string", "maxLength": 16000 }, { "type": "null" }] },
         "tools": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/ServiceTool" } }
@@ -1121,7 +1129,7 @@ unknown fields, rule A.2.6), so only the CLI answer schema in §A.8 is closed.
     },
     "Message": {
       "type": "object",
-      "required": ["id", "author", "sent_at", "text", "reply_to"],
+      "required": ["id", "author", "sent_at", "reply_to"],
       "properties": {
         "id": { "$ref": "#/$defs/Id" },
         "author": {
@@ -1131,12 +1139,25 @@ unknown fields, rule A.2.6), so only the CLI answer schema in §A.8 is closed.
             "key": { "$ref": "#/$defs/Id" },
             "name": { "type": "string", "maxLength": 128 },
             "self": { "type": "boolean" },
+            "origin": { "enum": ["human", "bot", "business_bot"] },
             "tags": { "type": "array", "items": { "type": "string", "maxLength": 32 }, "maxItems": 4 }
           }
         },
         "sent_at": { "$ref": "#/$defs/Time" },
-        "text": { "type": "string", "maxLength": 16000 },
-        "reply_to": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] }
+        "text": { "type": "string", "maxLength": 16000, "default": "" },
+        "reply_to": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
+        "kind": { "type": "string", "maxLength": 64 },
+        "service": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "actor", "raw_type"],
+          "properties": {
+            "kind": { "enum": ["gift", "unique_gift", "award", "other"] },
+            "actor": { "$ref": "#/$defs/Id" },
+            "raw_type": { "type": "string", "maxLength": 64 }
+          },
+          "description": "A chat service event with relay_service_messages; see Service messages."
+        }
       }
     },
 
@@ -1500,9 +1521,54 @@ What `Input` carries:
 | `instructions` | the relay service | How to behave: persona frame, markup, language policy, when to ignore. |
 | `owner_instructions` | the target's owner | Text the owner set for this target, for example a persona. |
 | `documents` | the relay service | Context it retrieved before handing the request out. |
-| `conversation` | chat participants | Recent messages, oldest first. `author.self` marks messages the target itself posted. |
-| `respond_to` | the relay service | The id of the message that triggered the request, or null. |
+| `conversation` | chat participants | Recent messages, oldest first. `author.self` marks messages the target itself posted. The optional `author.origin` says who sent an item: `human`, `bot` for a known ordinary bot, or `business_bot` for a bot sending on behalf of a Telegram Business account, whose displayed author is the account owner. Older payloads omit it, and the install reads an omitted or unknown value as no recorded bot authorship. |
+| `respond_to` | the relay service | The id of the message that triggered the request, or null. When that item has `author.origin` `business_bot`, the install declines `invalid_request` with the detail "The triggering message is an automated Business reply sent from the owner's account; it carries no request." before it recognizes any requester or owner authority, builds a tool list or chooses a session. |
 | `request_text` | the requester | An explicit instruction (for example the text after a command), or null. |
+| `invocation` | the relay service | Optional, with the `relay_invocation` feature: whether anybody called the assistant for this request (below). |
+
+**Service messages.** With the `relay_service_messages` feature (listed in
+`Descriptor.features`, returned in `ClaimRequest.features`, confirmed in
+`request.features`; independent of `requester_context` and
+`relay_reply_targets`), answer requests in supergroups carry chat service
+events as ordinary rows of `input.conversation`. Such a row has
+`kind: "service"`, a generated `text` label of 1 to 96 code points such as
+`"[Gift event]"`, and `service: { "kind", "actor", "raw_type" }`, all three
+required. `actor` is the `author.key` of the visible sender of the event, who
+is also the row's author; the row carries no raw platform ids. An event alone
+never triggers a claim: `respond_to` stays a user's message, and a user's
+direct reply to the event has the event row's id in `reply_to`. `kind` and
+`raw_type` pair as follows:
+
+| `kind` | `raw_type` |
+|---|---|
+| `gift` | `gift` |
+| `unique_gift` | `unique_gift` |
+| `award` | `giveaway_winners`, `giveaway_completed` |
+| `other` | `gift_upgrade_sent`, `boost_added`, `giveaway_created`, `paid_message_price_changed`, `new_chat_members`, `left_chat_member`, `pinned_message`, `new_chat_title`, `new_chat_photo`, `delete_chat_photo`, `message_auto_delete_timer_changed`, `forum_topic_created`, `forum_topic_edited`, `forum_topic_closed`, `forum_topic_reopened`, `general_forum_topic_hidden`, `general_forum_topic_unhidden` |
+
+Example row:
+`{"id":"m_0123456789abcdef01234567","author":{"key":"u_abcdef0123456789abcdef01","name":"Member","self":false},"sent_at":"2026-01-01T00:00:00Z","text":"[Gift event]","reply_to":null,"kind":"service","service":{"kind":"gift","actor":"u_abcdef0123456789abcdef01","raw_type":"gift"}}`.
+
+The install parses `service` strictly to that shape: an extra field, a
+missing one, a `raw_type` outside its `kind`, or an `actor` other than the
+row's `author.key` drops only `service`, never the row or the request; `kind`
+and `text` are kept. The agent sees the row as a `service_event` whose
+`performed_by` is the visible sender's name only, and is told the row is an
+event with a generated label, not words anybody wrote. Nothing in the install
+classifies the event by its text.
+
+**Invocation.** With the `relay_invocation` feature (listed in
+`Descriptor.features`, returned in `ClaimRequest.features`), `Input.invocation`
+is `{ "kind": "addressed" | "unsolicited", "via"?: "mention" | "reply" |
+"private" | "command" }`. `unsolicited` means the service chose on its own to
+let the assistant comment, with nobody calling it; `via` appears only when the
+service knows how the assistant was called. An absent or malformed field means
+unknown, never a refusal. The value reaches the agent in the addressing step
+that opens every answer prompt: for `unsolicited` the agent is told nobody
+called it, that no name or request in the message is meant for it, and that it
+speaks as a participant commenting or stays silent; for `addressed` it is told
+how it was called; when unknown it is reminded it may be the one volunteering.
+No code decides from the field who is addressed or drops the request.
 
 The relay service MUST NOT put platform user ids or chat ids into an answer
 request: `author.key` is opaque and stable per target. Media travels only as
@@ -1553,6 +1619,11 @@ the text); a reply that held nothing else has empty `text` and fails the
 checks below, so narration is never posted.
 
 - The JSON sections escape `<` as `\u003c`, so no field can close a section.
+- An item whose `author.origin` is `bot` or `business_bot` carries a
+  `bot_reply` label in place of `origin`, in every prompt that shows chat
+  history (member, chained, owner and owner-intent turns). The
+  `business_bot` label also says that its displayed author did not write
+  it. An item with `human` or no origin renders as before.
 - The prompt reaches the child only on stdin. On a shared host another local
   account can read a process's command line, so chat text stays out of it.
 
@@ -1603,6 +1674,34 @@ quoted part when the message is outside the supplied rows), and the last eight
 rows before the request, oldest first, each cut to 600 code points. It is
 built from the supplied conversation only; the install stores no Business
 history. The same guest media policy applies to each requester.
+
+Every owner turn, full or handoff-only, carries a `seat_projects` section: each
+project with a designated orchestrator seat (Legatus excluded), with its key,
+name, folder name and the seat's conversation id. The agent decides which
+seat a request belongs to from that list, the chat and the seats' own recent
+work, and asks the owner only when that still leaves it unclear; no code picks
+a project from the request's words, and an omitted project means the target's
+paired project. A handoff-only turn may read `get_orchestrator`, `list_tasks`,
+`list_pipelines` and the `message` records of a designated seat's
+conversation through `conversation_messages`, besides the handoff itself; its
+guest reply stays the fixed text derived from the handoff receipt. A trusted
+requester's turn carries no seat list. Every answer prompt opens with a step
+in which the agent decides whether the message is addressed to it, keeps its
+own name, gender and persona, and posts nothing when the message is for
+someone else (see Invocation above). The same step leaves a command the service
+runs itself (such as `/img` or `/ai`) to the service unless `request_text` shows
+the service handed that command over. Wherever action tools are offered, the
+prompt says that an action targets the person the request points at (the
+author of the replied-to message, or a member it names) and never the
+assistant itself, that a failed action is reported only as its output says,
+with an unknown reason called unknown, and that an earlier failed attempt is
+not reported once a later call delivered the effect, except that an image
+drawn again without a refused seed image is described as drawn from the
+description, never as an edit of the original. The owner's seat choice
+sends a failed action of the chat's own service to the project that builds it,
+and when the agent still cannot tell, it sends to its best guess and names it
+rather than asking. All of these are the model's decisions; no code classifies
+the message, the target or the project.
 The install returns `relay_guest_answers` and `requester_context` on every
 claim, including when the service descriptor omits them. Non-owner guest
 execution is ready on the same guest path as owner guest execution, with the

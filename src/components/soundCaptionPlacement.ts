@@ -24,6 +24,8 @@ export const CONTROL_WEIGHT = 8;
 export const WIDE_WINDOW = 1100;
 /** A control larger than this (a card's whole title row, a tab) is kept off by what it shows, its text and icons: a toast over its blank part hides nothing. */
 export const SMALL_CONTROL_AREA = 6000;
+/** Where every control counts whole, whatever its size: an answer of a form is chosen by a press on any part of it. */
+export const FORMS_SELECTOR = "[data-decision-column]";
 /** The gap kept between a toast and what it stands beside. */
 export const CLEARANCE = 4;
 /** The widest a toast is. */
@@ -130,8 +132,8 @@ function reachable(within: Element | null, box: { left: number; top: number; rig
 /**
  * The lines of text, the icons and the small controls (up to `SMALL_CONTROL_AREA`) a column `TOAST_MAX_WIDTH` wide
  * at `right` could stand on: the ones in its band of the page that a person can see (a scrim's or a window's cover
- * hides what is under it) and, for a control, reach. A larger control counts by the icons it holds; its text is
- * read with the page's. `column` is left out, and never counts as covering what is under it.
+ * hides what is under it) and, for a control, reach. A larger control counts by the icons it holds, and whole in the
+ * column of forms; its text is read with the page's. `column` is left out, and never counts as covering what is under it.
  */
 export function readObstacles(column: Element | null, right: number): Obstacle[] {
   const width = document.documentElement.clientWidth;
@@ -172,7 +174,7 @@ export function readObstacles(column: Element | null, right: number): Obstacle[]
     if (box.right <= bandLeft) continue;
     const rect = reachable(control.parentElement, box, width, clips);
     if (!rect || !shown(control, rect)) continue;
-    if (rect.width * rect.height <= SMALL_CONTROL_AREA) {
+    if (rect.width * rect.height <= SMALL_CONTROL_AREA || control.closest(FORMS_SELECTOR)) {
       obstacles.push({ ...rect, weight: CONTROL_WEIGHT });
       continue;
     }

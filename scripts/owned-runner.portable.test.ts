@@ -7,6 +7,7 @@ import path from "node:path";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { signalFixtureIdentity, stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
+import { ownedTestCleanupRefusal } from "./touched-test-output";
 
 for (const nested of [false, true]) test.skipIf(process.platform !== "linux")(`portable command receives its own PID and caller options nested=${nested}`, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "portable-command-pid-"));
@@ -199,3 +200,52 @@ for (const grandchild of ["leaving", "leaked"] as const) test.skipIf(process.pla
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+// A test file stopped at its deadline still has its helpers running: they
+// outlived nothing. The same helper left behind by a file that finished is a
+// leak. Both runs go through the real preload and its own guardian.
+for (const outcome of ["reaches its deadline", "finishes"] as const) test.skipIf(process.platform !== "linux")(`a portable test file that ${outcome} with a live child is ${outcome === "finishes" ? "refused as a leak" : "reported as a deadline"}`, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "portable-file-deadline-"));
+  const repo = path.resolve(import.meta.dir, "..");
+  const env = withoutInheritedGate({ ...process.env });
+  for (const key of ["HOME", "XDG_CONFIG_HOME", "TMPDIR"]) { env[key] = path.join(root, key.toLowerCase()); fs.mkdirSync(env[key]!); }
+  const record = path.join(root, "child.json");
+  const limit = outcome === "finishes" ? 60_000 : 12_000;
+  Object.assign(env, { LLV_STATE_DIR: undefined, LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_OWNED_RUN_TIMEOUT_MS: String(limit), LLV_GATE_RUNNER: "off" });
+  fs.writeFileSync(path.join(root, "bunfig.toml"), `[test]\npreload = [${JSON.stringify(path.join(repo, "test-preload.ts"))}]\n`);
+  fs.writeFileSync(path.join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { paths: { "@/*": [path.join(repo, "src/*")] } } }));
+  fs.writeFileSync(path.join(root, "example.test.ts"), `import { test } from "bun:test";
+import { spawn } from "node:child_process"; import fs from "node:fs";
+import { captureProcessIdentity } from ${JSON.stringify(path.join(repo, "src/lib/processIdentity.ts"))};
+test("holds a child", async () => {
+  const child = spawn("/bin/sleep", ["300"], { stdio: "ignore" });
+  fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify(captureProcessIdentity(child.pid)));
+  ${outcome === "finishes" ? "" : "await new Promise(() => {});"}
+}, 300_000);`);
+  const bystander = spawn("/bin/sleep", ["300"], { stdio: "ignore" });
+  const other = captureProcessIdentity(bystander.pid!);
+  const run = spawn(process.execPath, [path.join(import.meta.dir, "owned-runner.ts"), "--portable", process.execPath, "test", "./example.test.ts"], { cwd: root, env, stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = ""; run.stderr!.on("data", data => { stderr += String(data); });
+  const closed = once(run, "close");
+  let child: ProcessIdentity | undefined;
+  try {
+    const [code] = await closed;
+    child = JSON.parse(fs.readFileSync(record, "utf8")) as ProcessIdentity;
+    if (outcome === "finishes") {
+      expect(code, stderr).toBe(1);
+      expect(stderr).toContain(`owned test children survived teardown: ${child.pid}`);
+      // The refusal has PIDs only; this line says what the child was.
+      expect(stderr).toMatch(new RegExp(`owned process still running: ${child.pid}: sleep 300; `));
+    } else {
+      expect(code, stderr).toBe(124);
+      expect(stderr).toContain("owned runner: deadline expired");
+      expect(ownedTestCleanupRefusal(stderr), stderr).toBeUndefined();
+    }
+    expect(processIdentityStatus(child)).toBe("dead");
+    expect(processIdentityStatus(other)).toBe("alive");
+  } finally {
+    await stopFixtureProcess(run); await stopFixtureProcess(bystander);
+    if (child) signalFixtureIdentity(child, "SIGKILL");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);

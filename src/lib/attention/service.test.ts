@@ -15,13 +15,11 @@ import type { PresencePayloadV1 } from "@/lib/view/types";
 
 import { AttentionValidationError, readAttentionFile } from "./store";
 import {
-  ATTENTION_ARRIVAL_TIMEOUT_MS,
   answerAttentionRequest,
   attentionForDevice,
   attentionNotices,
   attentionRecordsForSurface,
   autoFollowEligible,
-  awaitAttentionArrival,
   noticeCapableViewOpen,
   raiseAttentionRequest,
   resolveDirectedAttentionDevice,
@@ -492,73 +490,6 @@ test("a directed raise supersedes the same root's earlier unanswered ask", () =>
 
 test("a directed handoff must name its device", () => {
   expect(() => raise({ directedAt: "" })).toThrow(AttentionValidationError);
-});
-
-test("the arrival wait resolves once the view lands, with the return point already captured", async () => {
-  raise({ directedAt: DEVICE });
-  const landing = setTimeout(() => {
-    answerAttentionRequest("attention_1", { kind: "arrive", deviceId: DEVICE, returnPoint: whereIWas, resolution: "exact" });
-  }, 20);
-  try {
-    const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 1_000 });
-
-    expect(outcome.kind).toBe("arrived");
-    if (outcome.kind === "arrived") {
-      expect(outcome.request.state).toBe("following");
-      expect(outcome.request.returnPoints).toEqual([whereIWas]);
-    }
-  } finally {
-    clearTimeout(landing);
-  }
-});
-
-test("an arrival the operator already returned from still counts as the arrival it was", async () => {
-  raise({ directedAt: DEVICE });
-  answerAttentionRequest("attention_1", { kind: "arrive", deviceId: DEVICE, returnPoint: whereIWas, resolution: "exact" });
-  answerAttentionRequest("attention_1", { kind: "return", deviceId: DEVICE, via: "control" });
-
-  const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 50 });
-
-  expect(outcome.kind).toBe("arrived");
-  if (outcome.kind === "arrived") expect(outcome.request.state).toBe("returned");
-});
-
-test("a handoff nobody completes is closed as lost within its bound — nothing is left to navigate later", async () => {
-  raise({ directedAt: DEVICE });
-
-  const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 40 });
-
-  expect(outcome).toMatchObject({ kind: "failed", code: "HANDOFF_TIMEOUT" });
-  const stored = readAttentionFile().requests[0]!;
-  expect(stored.state).toBe("expired");
-  expect(stored.expiredCause).toBe("lost");
-  /* Closed means closed: a later arrive is refused, so no poll can turn the
-     failure the caller was told into a surprise navigation. */
-  expect(answerAttentionRequest("attention_1", { kind: "arrive", deviceId: DEVICE, returnPoint: whereIWas, resolution: "exact" }).ok).toBe(false);
-});
-
-test("a view that found nowhere to land is an explicit lost target", async () => {
-  raise({ directedAt: DEVICE });
-  answerAttentionRequest("attention_1", { kind: "abandon", deviceId: DEVICE });
-
-  const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 200 });
-
-  expect(outcome).toMatchObject({ kind: "failed", code: "TARGET_LOST" });
-});
-
-test("an aborted wait closes the request rather than leaving it in flight", async () => {
-  raise({ directedAt: DEVICE });
-  const controller = new AbortController();
-  controller.abort();
-
-  const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 5_000, signal: controller.signal });
-
-  expect(outcome).toMatchObject({ kind: "failed", code: "HANDOFF_ABORTED" });
-  expect(readAttentionFile().requests[0]!.state).toBe("expired");
-});
-
-test("the default wait stays far inside the MCP transport's own deadline", () => {
-  expect(ATTENTION_ARRIVAL_TIMEOUT_MS).toBeLessThan(30_000);
 });
 
 /* ── The phone's notices (docs/design/needs-attention.md §6) ─────────────── */

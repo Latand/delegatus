@@ -5,6 +5,7 @@ import { splitAttemptTime } from "@/lib/pipelines/accounting";
 import { readHostExit, withHostStopOrigin } from "./hostExit";
 import { SOURCE_STATES, chooseSource, sourceTurnsEnginesOff } from "@/lib/memory/fixtures/source";
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
+import { packageCacheDefaults } from "@/lib/packageCacheEnv";
 import { fakeAgentMemory, fakeHostMemory } from "./fixtures/agentMemory";
 import { EventEmitter } from "node:events";
 import crypto from "node:crypto";
@@ -213,6 +214,8 @@ function agentSandboxEnv(home?: string): Record<string, string> {
     XDG_CONFIG_HOME: config,
     LLV_STATE_DIR: path.join(config, "agent-log-viewer", "state"),
     GH_CONFIG_DIR: path.join(os.homedir(), ".config", "gh"),
+    // These launches name no cache and no HOME, so the machine's defaults apply.
+    ...packageCacheDefaults({ NODE_ENV: "test" }),
   };
 }
 
@@ -961,6 +964,9 @@ describe("ClaudeStreamBrokerHost", () => {
   test.each([
     { cursor: 0, gap: false },
     { cursor: 3, gap: false },
+    // The 16.12 handoff: the registry cursor ran ahead of the durable tail,
+    // and a background notification during discovery was sequenced from it.
+    { cursor: 9, gap: false },
     { cursor: 3, gap: true },
   ])("validates the ledger before background events during Viewer discovery %j", async ({ cursor, gap }) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-events-"));
@@ -994,7 +1000,10 @@ describe("ClaudeStreamBrokerHost", () => {
         readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
       });
       if (gap) {
-        await expect(adopting).rejects.toThrow("sequence gap after 1");
+        // Every later start reads the same file: the refusal says which
+        // session cannot come back, from which ledger, and that it was kept.
+        await expect(adopting).rejects.toThrow(`Claude session ${sessionId} cannot start: its runtime event ledger `
+          + `(events/${encodeURIComponent(sessionId)}.jsonl) is unreadable and was left unchanged: runtime event ledger sequence gap after 1`);
         expect(fs.readFileSync(filename)).toEqual(before);
         expect(recovered).toEqual([]);
         expect(child.signals.length).toBeGreaterThan(0);
