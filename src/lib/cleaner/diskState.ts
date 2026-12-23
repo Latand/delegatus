@@ -15,6 +15,10 @@ export type DiskCleanerPass = {
   scratchScope?: "installation";
   scratchCursor?: string;
   deferredAt?: number;
+  /** The scratch walk paused at its cursor after pages that removed nothing. */
+  yieldedAt?: number;
+  /** Consecutive scratch pages of this walk that removed nothing. */
+  scratchIdlePages?: number;
   evidenceSlices?: number;
   pressureLevels?: Record<string, "ok" | "warning" | "critical" | "unknown">;
   /** `owners` checks the process inventory before anything is walked. */
