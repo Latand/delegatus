@@ -188,10 +188,13 @@ function parseGroupIntake(raw: string): GroupIntakeState | null {
 
 const MEMBER_STATUSES: ReadonlySet<string> = new Set(["creator", "administrator", "member", "restricted", "left", "kicked"]);
 const CHAT_TYPES: ReadonlySet<string> = new Set(["private", "group", "supergroup", "channel"]);
+/** Fields naming the file a message carries. An animation also carries
+    `document`, so `document` comes after it. */
+const MEDIA_KINDS = ["photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker"] as const;
+export type TelegramMediaKind = (typeof MEDIA_KINDS)[number];
 /** Fields whose presence names what a message without text is. */
 const MESSAGE_KINDS = [
-  "photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker", "contact", "location",
-  "venue", "poll", "dice", "story", "new_chat_members", "left_chat_member", "new_chat_title", "new_chat_photo",
+  ...MEDIA_KINDS, "contact", "location", "venue", "poll", "dice", "story", "new_chat_members", "left_chat_member", "new_chat_title", "new_chat_photo",
   "pinned_message", "forum_topic_created", "forum_topic_edited", "forum_topic_closed", "forum_topic_reopened",
   "migrate_to_chat_id", "migrate_from_chat_id", "group_chat_created", "supergroup_chat_created",
 ] as const;
@@ -214,6 +217,15 @@ function messageKind(message: TgMessage): string {
   if (typeof message.text === "string") return "text";
   for (const kind of MESSAGE_KINDS) if (message[kind] !== undefined) return kind;
   return "other";
+}
+
+/** What Telegram made of a file the bot sent. A receipt that carries no media
+    field, as every clone receipt does, takes the kind of the method used. */
+export function sentMediaKind(message: object, methodKind: TelegramMediaKind): TelegramMediaKind {
+  return MEDIA_KINDS.find((kind) => {
+    const media: unknown = Reflect.get(message, kind);
+    return typeof media === "object" && media !== null;
+  }) ?? methodKind;
 }
 
 function encodeCursor(date: number, messageId: number): string {
@@ -1033,8 +1045,9 @@ export class TelegramBotStore {
   }
 
   /** Identifies settled legacy receipts so callers can preserve them while
-      moving text and media sends into separate key namespaces. */
-  sendKind(callerKey: string, clientRequestId: string): "text" | "photo" | null {
+      moving text and media sends into separate key namespaces. Whatever
+      Telegram made of a sent photo, its receipt is a media receipt. */
+  sendKind(callerKey: string, clientRequestId: string): "text" | "media" | null {
     const row = this.sendRow(callerKey, clientRequestId);
     if (!row?.messageIds.length) return null;
     const query = this.db.query<{ kind: string }, [string, number]>(
@@ -1042,7 +1055,8 @@ export class TelegramBotStore {
     );
     for (const id of row.messageIds) {
       const kind = query.get(row.chatId, id)?.kind;
-      if (kind === "text" || kind === "photo") return kind;
+      if (kind === "text") return "text";
+      if (MEDIA_KINDS.some(media => media === kind)) return "media";
     }
     return null;
   }
@@ -1110,7 +1124,7 @@ export class TelegramBotStore {
 
   /** Retains confirmed album items in reply history while the overall claim stays unresolved. */
   recordConfirmedPrefix(input: { callerKey: string; clientRequestId: string; chatId: string; conversationId: string | null;
-    sent: Array<{ messageId: number; date: number; text: string | null; replyToMessageId: number | null; topicId: number | null; kind?: "text" | "photo" | "document"; filename?: string }> }): void {
+    sent: Array<{ messageId: number; date: number; text: string | null; replyToMessageId: number | null; topicId: number | null; kind?: "text" | TelegramMediaKind; filename?: string }> }): void {
     this.transaction(() => {
       const insert = this.db.query(`INSERT OR REPLACE INTO messages
         (chat_id, message_id, direction, date, kind, text, reply_to_message_id, topic_id, sent_by_conversation_id, sent_by_unidentified, file_name)
@@ -1150,7 +1164,7 @@ export class TelegramBotStore {
     clientRequestId: string;
     chatId: string;
     conversationId: string | null;
-    sent: Array<{ messageId: number; date: number; text: string | null; replyToMessageId: number | null; topicId: number | null; kind?: "text" | "photo" | "document"; filename?: string }>;
+    sent: Array<{ messageId: number; date: number; text: string | null; replyToMessageId: number | null; topicId: number | null; kind?: "text" | TelegramMediaKind; filename?: string }>;
     now: Date;
     /** Settles the send's secret-delivery audit row in the same transaction. */
     secretDelivery?: boolean;

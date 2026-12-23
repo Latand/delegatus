@@ -834,7 +834,7 @@ body {
 }
 
 /* The arrival pulse (#1836 item 4): where the view was just taken.
-   `request_attention` moves the operator's camera or opens a card, and on a
+   A followed request moves the operator's camera or opens a card, and on a
    busy board neither says WHICH thing was the point. So the landed target —
    a task band, a lane, a stage slot, a conversation card — blinks for a few
    seconds and then settles by itself.

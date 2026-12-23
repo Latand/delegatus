@@ -313,3 +313,64 @@ test("a failed open is retryable and an unsupported persisted schema is refused 
   await expect(store.search([row(1)], "orchard", { readText: text })).rejects.toThrow("unsupported conversation search projection version");
   expect(fs.readFileSync(filename)).toEqual(bytes);
 });
+
+test("a budgeted search stops at its budget and resumes from what it left", async () => {
+  const { store } = fixture();
+  const catalog = Array.from({ length: 100 }, (_, n) => row(n));
+  const readText = async (entry: ConversationCatalogEntry) => ({ title: `Title ${entry.name}`, firstPrompt: Number(entry.name) % 30 === 0 ? "orchard" : "" });
+  const found: string[] = [];
+  const steps: number[] = [];
+  for (let at = 0; at < catalog.length;) {
+    // A spent budget still pays for one batch, so every step advances.
+    const { matches, examined } = await store.searchWithin(catalog.slice(at), "orchard", 0, { readText });
+    expect(examined).toBeGreaterThan(0);
+    found.push(...matches.map(entry => entry.name));
+    steps.push(examined);
+    at += examined;
+  }
+  expect(steps.length).toBeGreaterThan(1);
+  expect(steps.reduce((sum, step) => sum + step, 0)).toBe(catalog.length);
+  expect(found).toEqual(["0", "30", "60", "90"]);
+  expect(await store.searchWithin(catalog, "orchard", 60_000, { readText })).toMatchObject({ examined: 100, matches: [{ name: "0" }, { name: "30" }, { name: "60" }, { name: "90" }] });
+  expect(await store.searchWithin([], "orchard", 0, { readText })).toEqual({ matches: [], examined: 0 });
+});
+
+test("a budgeted search answers while another search holds the queue, and never runs late", async () => {
+  const { store } = fixture();
+  const entered = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const first = store.search([row(1)], "orchard", { readText: async entry => { entered.resolve(); await held.promise; return text(entry); } });
+  let reads = 0;
+  try {
+    await entered.promise;
+    expect(await store.searchWithin([row(2)], "orchard", 5, { readText: async entry => { reads++; return text(entry); } }))
+      .toEqual({ matches: [], examined: 0 });
+  } finally {
+    held.resolve();
+    await first;
+  }
+  // The next turn settles after the abandoned one would have run.
+  expect(await store.search([row(3)], "orchard", { readText: text })).toHaveLength(1);
+  expect(reads).toBe(0);
+});
+
+test("a budgeted search keeps its matches when the writer lock stays busy; cancellation and read failures still reject", async () => {
+  const { store, filename } = fixture();
+  const warm = Array.from({ length: 24 }, (_, n) => row(n));
+  await store.search(warm, "orchard", { readText: text });
+  const peer = new Database(filename);
+  peer.exec("BEGIN IMMEDIATE");
+  try {
+    // The second batch needs the writer lock the peer never releases.
+    const { matches, examined } = await store.searchWithin([...warm, row(99)], "orchard", 60_000, { readText: text });
+    expect(examined).toBe(24);
+    expect(matches).toHaveLength(24);
+    const controller = new AbortController();
+    const cancelled = store.searchWithin([row(98)], "orchard", 60_000, { signal: controller.signal, readText: async entry => { controller.abort(); return text(entry); } });
+    await expect(cancelled).rejects.toHaveProperty("name", "AbortError");
+  } finally {
+    peer.exec("ROLLBACK");
+    peer.close();
+  }
+  await expect(store.searchWithin([row(97)], "orchard", 60_000, { readText: async () => { throw new Error("unreadable head"); } })).rejects.toThrow("unreadable head");
+});

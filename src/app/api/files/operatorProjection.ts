@@ -81,6 +81,9 @@ type PersistedProjection = {
 };
 
 const PROJECTION_CACHE_MAX = 32;
+/** Two full boards of the size seen on a busy install (about 84 MB each) fit,
+    so a second open scope does not evict the first on every request. */
+export const PROJECTION_CACHE_BYTES = 192 * 1024 * 1024;
 const PROJECTION_STALE_WAIT_MS = 100;
 const PERSISTED_PROJECTION_META_FILE = "files-response-cache.json";
 const PERSISTED_PROJECTION_BODY_PREFIX = "files-response-cache-";
@@ -166,7 +169,7 @@ function nextProjectionSequence(): number {
 
 function projectionCache(): Map<string, CachedProjection> {
   projectionCacheStore.__llvFilesProjectionCache ??= new MeasuredCache("projections", "files/operatorProjection",
-    value => Buffer.byteLength(value.representation.body), "encoded-json");
+    value => value.representation.bytes ?? Buffer.byteLength(value.representation.body), "encoded-json");
   return projectionCacheStore.__llvFilesProjectionCache;
 }
 
@@ -407,14 +410,23 @@ async function projectionWithinBudget(
   }
 }
 
-function rememberProjection(scopeKey: string, key: string, representation: ProjectionRepresentation, inputs?: string): void {
+export function rememberProjection(scopeKey: string, key: string, representation: ProjectionRepresentation, inputs?: string): void {
   const cache = projectionCache();
   cache.delete(scopeKey);
+  // Measure the actual body at admission, including disk and worker replies.
+  // The newest body is always kept, whatever its size: coalesced registry
+  // advances answer from it, and a full board can exceed the whole budget.
+  // Older scopes and their delta history leave first.
+  const bytes = Buffer.byteLength(representation.body);
+  representation.bytes = bytes;
+  let retained = bytes;
+  for (const { representation: held } of cache.values()) retained += (held.bytes ??= Buffer.byteLength(held.body));
   const settledAt = inputs === undefined ? undefined : (projectionCoalescing() ?? productionCoalescing).now();
   cache.set(scopeKey, { key, representation, ...(inputs === undefined ? {} : { inputs, settledAt }) });
-  while (cache.size > PROJECTION_CACHE_MAX) {
+  while (cache.size > PROJECTION_CACHE_MAX || (retained > PROJECTION_CACHE_BYTES && cache.size > 1)) {
     const oldest = cache.keys().next().value as string | undefined;
     if (oldest === undefined) break;
+    retained -= cache.get(oldest)!.representation.bytes!;
     cache.delete(oldest);
     boardHistory().forget(oldest);
   }
@@ -581,6 +593,7 @@ async function projectionFor(
             ...(fromFile ? { snapshotFile: persistedSnapshot } : { snapshot }),
             ...(board ? { boardEpoch: epoch } : {}),
             ...(summary ? { deltaScope: createHash("sha1").update(scopeKey).digest("hex") } : {}),
+            ...(scopeKey === projectionScopeKey(undefined, true, false) ? { holdBoard: true as const } : {}),
           }, undefined, summary ? previous : undefined));
           // Result-file transport recovers independently of state-data writes.
           // The body may itself report a state write failure from the worker.
@@ -966,7 +979,7 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
 
 /** The operator's summary representation, sharing the poll's scan and cache.
     Internal reads neither mark presence nor run the board migration. */
-async function operatorBoardBody(signal?: AbortSignal): Promise<string> {
+async function operatorBoardBody(signal?: AbortSignal): Promise<{ body: string; etag: string }> {
   signal?.throwIfAborted();
   const request = new Request("http://localhost/api/files?view=summary");
   const scan = await cachedFileScan(undefined, undefined, Date.now(), undefined, undefined, { copySnapshot: false });
@@ -974,17 +987,19 @@ async function operatorBoardBody(signal?: AbortSignal): Promise<string> {
   const scope = projectionScopeKey(undefined, true, false);
   const cached = projectionCache().get(scope)?.representation;
   const projected = filesystemExhausted() && cached ? { representation: cached } : await projectionFor(scope, projectionKeys(projectionBaseKey(scan, undefined)), request, scan, true, false, undefined, "internal");
-  return projected.representation.body;
+  return { body: projected.representation.body, etag: projected.representation.etag };
 }
 
 
 export async function operatorBoardRepresentation(signal?: AbortSignal): Promise<import("@/lib/attention/needsYouRead").NeedsYouBody> {
-  const body = await operatorBoardBody(signal);
+  const { body } = await operatorBoardBody(signal);
   signal?.throwIfAborted();
   return JSON.parse(body);
 }
 
 /** The exact panel representation, decoded and reduced outside the Viewer. */
 export async function operatorSeatAgenda(project: string, seatConversationId?: string, pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses): Promise<import("@/lib/monitor/types").SeatTickAgendaInput> {
-  return seatAgendaInWorker(await operatorBoardBody(), project, Date.now() / 1000, undefined, seatConversationId, pauses);
+  const { body, etag } = await operatorBoardBody();
+  return seatAgendaInWorker(body, project, Date.now() / 1000, undefined, seatConversationId, pauses,
+    { scope: createHash("sha1").update(projectionScopeKey(undefined, true, false)).digest("hex"), etag });
 }

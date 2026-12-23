@@ -14,7 +14,7 @@ import { observeCooperativeQueue } from "./cooperative";
 export type ViewerOperation = "files.lane-standing" | "pipelines.from-conversation.preview" | "pipelines.from-conversation.capture" | "pipelines.from-conversation.create" | "state.index-repair" | "operator-decisions.import" | "temp.sweep" | "resources.read" | "worktrees.sweep" | "history.prepare" | "history.read" | "history.project-row" | "memory.curation-admission" | "pipelines.repository-initialization" | "memory.curation-panel" | "tasks.note" | "mcp.receipts" | "mcp.receipts.retention" | "mcp.tasks.executor" | "memory.engine-start" | "memory.curation-status" | "runtime.startup-row" | "controller.account-migration" | "orchestrator.deputy" | "voice.orchestrator-read" | "telegram.review-polls" | "accounts.migration-target" | "pipelines.startup-admission" | "pipelines.mutation" | "pipelines.controller-mutation" | "runtime.delivery.deputy-authority"
   | "loop-profiler.collect" | "loop-profiler.trim" | "loop-profiler.settings" | "diagnostics.heap" | "telegram.dm-task-recovery" | "telegram.group-intake"
   | "cloud.environment-preparation"
-  | "voice-tools.catalog"
+  | "voice-tools.catalog" | "accounting.timing-flush"
   | "transcript.index" | "catalog.search" | "memory.discovery" | "memory.refresh" | "scanner.worker"
   | "memory.privacy.compile" | "memory.privacy.match" | "memory.privacy.worker"
   | "memory.source-read" | "memory.source-write" | "memory.select" | "memory.history-drain"
@@ -90,7 +90,17 @@ export const LOOP_DIAGNOSTICS_ENV = "LLV_LOOP_DIAGNOSTICS";
 export const BOUNDED_LOOP_DIAGNOSTICS = { windowMs: 3_600_000, gapBytes: 64 * 1024, summaryEveryMs: 15 * 60_000 } as const;
 const boundedDiagnostics = () => process.env[LOOP_DIAGNOSTICS_ENV] === "bounded";
 export const LOOP_MEMORY_RETENTION = { samples: 120, intervalMs: 15_000 } as const;
-type MemorySample = typeof performanceProcess & ReturnType<typeof cacheSizes> & {
+/** Payload charges can overlap and omit allocator overhead. Compare them to
+ * the heap as a diagnostic estimate only. Bun external memory overlaps it. */
+function loopCacheSizes(heapUsed: number | null) {
+  const sizes = cacheSizes();
+  const chargedBytes = sizes.caches.reduce((sum, row) => sum + row.bytes, 0);
+  const unmeasured = sizes.caches.reduce((sum, row) => sum + row.unmeasured, 0);
+  return { ...sizes, cacheCoverage: { chargedBytes, unmeasured,
+    estimatedUnattributedHeapBytes: heapUsed === null ? null : Math.max(0, heapUsed - chargedBytes) } };
+}
+
+type MemorySample = typeof performanceProcess & ReturnType<typeof loopCacheSizes> & {
   utcMs: number; monotonic: number; role: string;
   rss: { bytes: number; utcMs: number; anonBytes: number | null; fileBytes: number | null } | null;
   memoryUsage: ReturnType<ReturnType<typeof createLoopHeapSignals>["memoryUsage"]>;
@@ -169,7 +179,7 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     const memory = heapSignals.sample(last, at, gapMs);
     // Snapshot bounded scalar counters once, shared by a gap and history sample.
     const sizes = gapMs > (process.env.LLV_STATE_OWNER === "runtime-host" ? 250 : 500)
-      || at - sampledAt >= LOOP_MEMORY_RETENTION.intervalMs ? cacheSizes() : undefined;
+      || at - sampledAt >= LOOP_MEMORY_RETENTION.intervalMs ? loopCacheSizes(heapSignals.memoryUsage().heapUsed) : undefined;
     if (gapMs > (process.env.LLV_STATE_OWNER === "runtime-host" ? 250 : 500)) {
       const named = new Map<ViewerOperation, { name: ViewerOperation; durationMs: number; completed: boolean; count: number }>();
       for (const op of [...completed, ...active]) {
@@ -342,7 +352,7 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
       return { retention: { ...LOOP_MEMORY_RETENTION }, samples: samples.filter(sample => sample.monotonic > cutoff)
         .map(sample => ({ ...sample, rss: sample.rss && { ...sample.rss },
           memoryUsage: { ...sample.memoryUsage, ...(sample.memoryUsage.bun ? { bun: { ...sample.memoryUsage.bun } } : {}) },
-          caches: sample.caches.map(row => ({ ...row })), gaps: { ...sample.gaps, operations: [...sample.gaps.operations], sites: [...sample.gaps.sites] } })) };
+          cacheCoverage: { ...sample.cacheCoverage }, caches: sample.caches.map(row => ({ ...row })), gaps: { ...sample.gaps, operations: [...sample.gaps.operations], sites: [...sample.gaps.sites] } })) };
     },
     current(lifetime?: "active") {
       const op = context.getStore();

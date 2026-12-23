@@ -43,11 +43,11 @@ when a worker is stopped or a Viewer restarts mid-request
 (`src/lib/scanner/filesResponseResults.ts`, report
 `state/files-response-sweep-report.json`). It keys on the exact names those
 two write (`<pid>-<uuid>.json`, `.delta.json`, `.base.json`,
-`delta-base-<scope>.json.<pid>.tmp`, `seat-agenda-<uuid>.json`), a regular
+`delta-base-<scope>.digests.json.<pid>.tmp`, `seat-agenda-<uuid>.json`), a regular
 file of this user older than an hour, and, for a name with a pid, a writer
 proven gone: no live process at that pid, a process there that started after
-the file last changed, or a file from before this boot. `delta-base-<scope>.json`
-stays under the worker's own `DELTA_BASES_KEPT` rule. Every reader reads a
+the file last changed, or a file from before this boot. `delta-base-<scope>.digests.json`
+stays under the worker's own `DELTA_BASE_LIMITS` rule. Every reader reads a
 whole file within its request, which ends within the worker's 60-second cap,
 so an hour leaves sixty such windows. `LLV_TEMP_SWEEP=off` and `dry-run`
 apply to it too.
@@ -361,7 +361,17 @@ Protected, never removed:
 | **Used by a running process** | §3.4 scan: any process whose cwd, exe, root, open file, mapped file, argv token or environment value is inside or names the release path. Read once to choose, and again immediately before each removal |
 | **Pinned** | `git worktree lock` on the release (the porcelain `locked` line). A locked release is skipped and reported |
 | **Recent** | built within the last 24 h. Age is the newest of `.next/DELEGATUS_RELEASE_READY`, `.next/BUILD_ID` and the directory's own mtime (package: the container's `package.json`) |
-| **Newest K** | the `K` most recent remaining candidates by the same age, `K = LLV_SELF_UPDATE_KEEP_RELEASES`, default 3, minimum 1 |
+| **Newest K** | the `K` most recent candidates by the same age beside the active, rollback, pinned and used ones, `K = LLV_SELF_UPDATE_KEEP_RELEASES`, default 3, minimum 1. A recent release counts as one of them. The disk cleaner uses the same `K` |
+
+A release the cleaner removes must be one a deploy made: a detached worktree of
+the install checkout, named by its commit, that either carries the ready marker
+or that the checkout's own Git registration and the release's Git file name in
+both directions (`releaseRegisteredBy`). The checkout deploy builds in place and
+writes no marker, so a missing marker proves nothing against a release.
+
+A pass handles what may leave first and spends its remaining allowance on
+measuring what stays. Loose generated files, such as `next-env.d.ts`, are
+removed only while the serving owner's claim fences the release.
 
 The "recent" and "newest K" rules cover processes that use a release
 without a visible reference at the moment of the scan. A pipeline stage's brief
@@ -371,7 +381,7 @@ check. On the busiest recent day there were eight deploys, so 24 hours plus
 three covers any stage that lives less than a day past the deploy that
 superseded its release.
 
-**Bound.** Retained releases = protected ∪ recent ∪ newest K. With eight
+**Bound.** Retained releases = protected ∪ recent ∪ newest K, where the recent ones fill K first. With eight
 deploys a day that is about ten directories. After cache reclamation each is
 about 0.9 GB (sources, `node_modules`, `.next` without `cache/webpack`, `dist`),
 so about 9 GB, against 91 GB and 49 releases on 2026-10-14. Past the bound,
@@ -583,7 +593,10 @@ a missing report.
 The sweep worker writes `worktree-drilldown.sqlite` beside its JSON report.
 This derived artifact is built in a fresh file and atomically renamed over its
 predecessor after closing it, so concurrent readers keep their snapshot and a
-damaged artifact is replaced. A projection failure is logged without failing
+damaged artifact is replaced. The build directory's name records its writer
+(pid, start time and boot). The next sweep removes a directory whose writer the
+kernel shows gone, and one from a release without that record a day after its
+last change. A projection failure is logged without failing
 the sweep or skipping its cache persistence; the next sweep retries it.
 Each replacement has a fresh generation
 even when report times coincide. `GET /api/resources/worktrees` uses the existing

@@ -13,6 +13,7 @@ import type { AgentConversation, HostCoverage, Interval } from "@/lib/activity/m
 import { ACTIVITY_MEMBER_FORBIDDEN, ActivityMemberForbidden, activityResponse, type ActivityRequestViewer, type ActivityResponseDependencies } from "@/lib/activity/report";
 import { ActivityStore } from "@/lib/activity/store";
 import { activityTokensResponse } from "@/lib/activity/tokenReport";
+import { PRICE_TABLE_DATE } from "@/lib/activity/tokenPrices";
 import { commitUsage } from "@/lib/activity/tokenStore";
 import type { TokenCounts } from "@/lib/activity/tokenUsage";
 import { setLocale, translate } from "@/lib/i18n";
@@ -733,7 +734,13 @@ describe("the Tokens tab", () => {
     await click($("[data-activity-how]"));
     expect($("[data-token-drawer-trust]")).not.toBeNull();
     expect($("[data-token-drawer-lines]")!.textContent).toContain(t("activity.tokens.coverage.members"));
-    expect($("[data-token-drawer-cost]")!.textContent).toContain(t("activity.tokens.drawer.cost", { date: "2026-10-18" }));
+    expect($("[data-token-drawer-cost]")!.textContent).toContain(t("activity.tokens.drawer.cost", { date: PRICE_TABLE_DATE }));
+    // Every price page the table reads from is a named link.
+    const links = [...$("[data-token-drawer-cost]")!.parentElement!.querySelectorAll('a[target="_blank"]')];
+    const hosts = links.map((link) => new URL(link.getAttribute("href")!).host);
+    expect(hosts).toContain("aistudio.google.com");
+    expect(links.filter((link) => !link.textContent?.trim())).toEqual([]);
+    expect(new Set(links.map((link) => link.textContent)).size).toBe(links.length);
   });
 
   test("the phone adds «Tokens» to its view switch and draws the tab full width", async () => {

@@ -1,10 +1,11 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import type WebSocket from "ws";
-import { createHostedCloudStageClient, CloudSubmissionNotStartedError, type HostedCloudDependencies } from "./cloudHostedClient";
+import { DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, type HostedCloudDependencies } from "./cloudHostedClient";
 import type { CloudTaskAccess, CloudStageClient } from "./cloudStage";
-import { CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
+import { CLOUD_SAVE_COMMAND_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
 import { RoleMemoryRefusal } from "@/lib/memory/roleStore";
 import { deadlineChild, deadlineReport, heldCloudAcknowledgement, superviseCloudDeadline } from "./fixtures/cloudDeadline";
 
@@ -63,6 +64,7 @@ function fixture(overrides: Partial<HostedCloudDependencies> = {}) {
   const original = handle;
   return { client, access, input, frames, fetches, sockets, abort, original,
     authCalls: () => authCalls, supersede: () => { current = false; },
+    current: () => handle,
     respond: (fn: typeof handle) => { handle = fn; } };
 }
 
@@ -378,10 +380,10 @@ test.each(["inProgress", "completed", "unknown"])("%s with a valid error never c
   await expect(f.client.poll(f.access)).rejects.toThrow("Codex Cloud");
 });
 
-test.each(["readFinalMessage", "readDiff"] as const)("%s refuses a failed turn without emitting its credential-bearing payload", async method => {
+test("readFinalMessage refuses a failed turn without emitting its credential-bearing payload", async () => {
   const f = fixture();
   f.respond((frame, socket) => frame.method === "thread/turns/list" ? { data: [{ ...turn, status: "failed", error: { message: "fixture-auth", additionalDetails: "raw-payload" } }] } : f.original(frame, socket));
-  const error = await f.client[method](f.access).then(() => "unexpected success", error => error.message);
+  const error = await f.client.readFinalMessage(f.access).then(() => "unexpected success", error => error.message);
   expect(error).toBe("Codex Cloud turn is not completed");
   expect(error).not.toContain("fixture-auth");
   expect(error).not.toContain("raw-payload");
@@ -463,24 +465,76 @@ test.each(["success", "foreign", "missing", "changed-head", "cursor"])("final me
   else await expect(f.client.readFinalMessage(f.access)).rejects.toThrow("Codex Cloud");
 });
 
-test.each(["success", "unicode", "invalid-utf8", "checksum", "chunk"])("chunked diff export verifies %s without launching a turn", async failure => {
+/** Answers the export's manifest and chunk commands for a compressed patch. */
+function exportedPatch(f: ReturnType<typeof fixture>, patch: Buffer, override: { sha256?: string; bytes?: number; packed?: Buffer; chunk?: string } = {}) {
+  const packed = override.packed ?? gzipSync(patch), sha256 = createHash("sha256").update(patch).digest("hex");
+  const offsets: number[] = [];
+  let commands = 0;
+  f.respond((frame, socket) => {
+    if (frame.method !== "command/exec") return f.original(frame, socket);
+    if (commands++ === 0) return { exitCode: 0, stderr: "", stdout: JSON.stringify({ bytes: override.bytes ?? patch.length, packed: packed.length, sha256: override.sha256 ?? sha256 }) };
+    const offset = Number(/f\.seek\((\d+)\)/.exec((frame.params!.command as string[])[2]!)![1]);
+    offsets.push(offset);
+    return { exitCode: 0, stderr: "", stdout: (override.chunk ?? packed.subarray(offset, offset + DIFF_CHUNK_BYTES).toString("base64")) + "\n" };
+  });
+  return { packed, offsets };
+}
+/** Incompressible enough to need many reads, and the same on every run. */
+const noisy = (lines: number) => Buffer.from(Array.from({ length: lines }, (_, i) => createHash("sha256").update(String(i)).digest("base64")).join("\n") + "\n");
+
+test.each(["success", "unicode", "invalid-utf8", "checksum", "chunk", "not-gzip", "oversized"])("chunked diff export verifies %s without launching a turn", async failure => {
   const f = fixture();
   const content = Buffer.from((failure === "unicode" ? "файл diff\n" : "fixture diff\n").repeat(600));
   const patch = failure === "invalid-utf8" ? Buffer.concat([content, Buffer.from([0xff])]) : content;
-  const checksum = createHash("sha256").update(patch).digest("hex");
-  let commands = 0;
-  f.respond((frame, socket) => {
-    if (frame.method === "command/exec") {
-      if (commands++ === 0) return { exitCode: 0, stdout: JSON.stringify({ bytes: patch.length, sha256: failure === "checksum" ? "b".repeat(64) : checksum }) };
-      const offset = (commands - 2) * 3072;
-      return { exitCode: 0, stdout: failure === "chunk" ? "bad" : patch.subarray(offset, offset + 3072).toString("base64") };
-    }
-    return f.original(frame, socket);
-  });
+  const exported = exportedPatch(f, patch, { ...(failure === "checksum" ? { sha256: "b".repeat(64) } : {}), ...(failure === "chunk" ? { chunk: "bad" } : {}),
+    ...(failure === "not-gzip" ? { packed: content } : {}), ...(failure === "oversized" ? { bytes: 10 } : {}) });
   if (["success", "unicode"].includes(failure)) expect(await f.client.readDiff(f.access)).toBe(patch.toString());
   else await expect(f.client.readDiff(f.access)).rejects.toThrow("Codex Cloud diff");
-  expect(commands).toBe(failure === "chunk" ? 2 : 4);
+  expect(exported.offsets).toEqual(failure === "not-gzip" ? [0, DIFF_CHUNK_BYTES] : [0]);
   expect(f.frames.some(frame => frame.method === "turn/start" || frame.method === "thread/resume")).toBe(false);
+});
+
+test("a diff over 2 MB arrives in compressed reads, each inside the output cap", async () => {
+  const f = fixture(), patch = noisy(50_000);
+  expect(patch.length).toBeGreaterThan(2 * 1024 * 1024);
+  const exported = exportedPatch(f, patch);
+  expect(await f.client.readDiff(f.access)).toBe(patch.toString());
+  expect(exported.offsets).toEqual(Array.from({ length: Math.ceil(exported.packed.length / DIFF_CHUNK_BYTES) }, (_, i) => i * DIFF_CHUNK_BYTES));
+  // Uncompressed 3,072-byte reads of the same patch would take over twice as many.
+  expect(exported.offsets.length).toBeLessThan(patch.length / 3072 / 2);
+  const commands = f.frames.filter(frame => frame.method === "command/exec");
+  expect(commands.every(frame => frame.params!.outputBytesCap === 8192 && frame.params!.timeoutMs === CLOUD_SAVE_COMMAND_MS)).toBe(true);
+  expect(Math.ceil(DIFF_CHUNK_BYTES / 3) * 4 + 1).toBeLessThanOrEqual(8192);
+});
+
+test.each(["progressing", "stalled"])("the export deadline restarts with each read: a %s transfer", async transfer => {
+  const stepMs = 2_000;
+  const f = fixture({ exportStepMs: stepMs });
+  const patch = noisy(3_000), packed = gzipSync(patch), sha256 = createHash("sha256").update(patch).digest("hex");
+  const chunks = Math.ceil(packed.length / DIFF_CHUNK_BYTES);
+  let commands = 0;
+  const openBeforeDeadline: boolean[] = [];
+  jest.useFakeTimers();
+  try {
+    f.respond((frame, socket) => {
+      if (frame.method !== "command/exec") return f.original(frame, socket);
+      const index = commands++;
+      // Every answer uses all but one millisecond of its own budget.
+      // Missing even one renewal expires the socket before the next answer.
+      jest.advanceTimersByTime(stepMs - 1);
+      openBeforeDeadline.push(socket.readyState === 1);
+      if (transfer === "stalled" && index === chunks) {
+        jest.advanceTimersByTime(1);
+        return undefined;
+      }
+      const stdout = index === 0 ? JSON.stringify({ bytes: patch.length, packed: packed.length, sha256 })
+        : packed.subarray((index - 1) * DIFF_CHUNK_BYTES, index * DIFF_CHUNK_BYTES).toString("base64");
+      return { exitCode: 0, stderr: "", stdout };
+    });
+    if (transfer === "stalled") await expect(f.client.readDiff(f.access)).rejects.toMatchObject({ category: "unavailable" });
+    else expect(await f.client.readDiff(f.access)).toBe(patch.toString());
+    expect(openBeforeDeadline).toEqual(Array(chunks + 1).fill(true));
+  } finally { jest.useRealTimers(); }
 });
 
 test("unsupported models and source-version configuration IDs are refused", async () => {
@@ -831,3 +885,46 @@ for (const selectedModel of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
     await expect(f.client.poll(access)).rejects.toThrow("resolved model mismatch");
   });
 }
+
+// #4797: a finished turn stays readable through the account after its hosted
+// container is gone; only commands sent to the container are refused.
+function offlineContainer(f: ReturnType<typeof fixture>) {
+  f.respond((frame, socket) => {
+    if (frame.method === "command/exec") { socket.receive({ id: frame.id, error: { code: -32602, message: offlineMessage } }); return; }
+    return f.original(frame, socket);
+  });
+}
+
+test("a final message is read from the thread record when the hosted container is offline", async () => {
+  const f = fixture();
+  offlineContainer(f);
+  expect(await f.client.readFinalMessage(f.access)).toEqual({ message: 'Verdict: pass\n```json\n{"status":"pass","findings":[]}\n```', model });
+  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(1);
+});
+
+test.each([
+  { code: -32602, message: "environment registry connect returned 409 Conflict" },
+  { code: -32603, message: offlineMessage },
+])("an unproven container refusal still refuses the final message: $message", async error => {
+  const f = fixture();
+  f.respond((frame, socket) => {
+    if (frame.method === "command/exec") { socket.receive({ id: frame.id, error }); return; }
+    return f.original(frame, socket);
+  });
+  await expect(f.client.readFinalMessage(f.access)).rejects.toThrow("Codex Cloud");
+});
+
+test("a moved head still refuses the final message while the container is reachable", async () => {
+  const f = fixture();
+  f.respond((frame, socket) => frame.method === "command/exec" ? { exitCode: 0, stdout: "b".repeat(40) + "\n", stderr: "" } : f.original(frame, socket));
+  await expect(f.client.readFinalMessage(f.access)).rejects.toThrow("reviewed head changed");
+});
+
+test.each(["failed", "interrupted"])("the diff of a %s turn is still exported from its live container", async status => {
+  const f = fixture(), patch = Buffer.from("diff --git a/a b/a\n");
+  exportedPatch(f, patch);
+  const answer = f.current();
+  f.respond((frame, socket) => frame.method === "thread/turns/list"
+    ? { data: [{ ...turn, status, error: { message: "Provider failure" } }], nextCursor: null } : answer(frame, socket));
+  expect(await f.client.readDiff(f.access)).toBe(patch.toString());
+});

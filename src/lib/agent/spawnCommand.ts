@@ -29,6 +29,7 @@ import { operatorLocale } from "@/lib/operator/settings";
 import { accountsCollectionRevision } from "@/lib/accounts/accountsStore";
 import { UnknownAccountError } from "@/lib/accounts/codex";
 import { UnknownClaudeAccountError } from "@/lib/accounts/claude";
+import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
 import { accountProbeIdentity, accountProbeSnapshot, AccountAdmissionChangedError, AccountMutationBusyError, isAccountAdmissionRetryable, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { accountManager, ProjectAccountRefusedError, resolveHealthySpawnAccount, type HealthySpawnAccountResolution } from "@/lib/accounts/manager";
 import { emptyLaunchProfile, validExplicitProject } from "@/lib/accounts/migration/contracts";
@@ -173,6 +174,10 @@ function pinFallbackTitle(req: Pick<NextRequest, "headers">): string {
     : PIN_FALLBACK_TITLE_EN;
 }
 
+/** Guards every admission pass of one launch. A `guardOnly` pass runs outside
+    the account lease: it may refuse, and must leave every store unwritten. */
+export type AccountAdmissionCommit = (pass?: { guardOnly: boolean }) => void;
+
 export interface SpawnCommandDependencies {
   /** Trusted in-process service authority; never read from the request body.
       `null` launches unbound, and absent leaves the launch to inherit its
@@ -244,7 +249,7 @@ export interface SpawnCommandDependencies {
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
-  prepareAccountAdmission?(accountId: string): (() => void) | Promise<() => void>;
+  prepareAccountAdmission?(accountId: string): AccountAdmissionCommit | Promise<AccountAdmissionCommit>;
 }
 
 class CuratorSpawnAdmissionError extends Error {
@@ -1288,7 +1293,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
         }
         dependencies.assertAccountAdmission?.(account.accountId);
-        commitAccountAdmission?.();
+        commitAccountAdmission?.({ guardOnly: !accountMutationHeld() });
       }
     });
     if (begun.kind === "conflict") return NextResponse.json({ error: "spawn attempt conflicts with its original request" }, { status: 409 });
