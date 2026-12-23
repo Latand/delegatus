@@ -25,6 +25,7 @@ import {
   SEAT_TICK_WAKE_INTERVAL_MS,
   seatTickDecision,
   seatTickPolicy,
+  seatTickSignalVersion,
   seatTickSourceGapAfterFailure,
   seatTickSourceGapStanding,
   seatTickSourceRetryDue,
@@ -1643,6 +1644,19 @@ test("a full Legatus agenda keeps the disk alert inside the item and text budget
   expect(commit.itemsShown).toContain("seat-agenda:message-0");
   expect(commit.itemsShown).not.toContain("seat-agenda:message-3");
   expect(commit.itemsShown).not.toContain("seat-agenda:message-4");
+});
+
+test("a cleanup alarm wakes the seat once per cause, names itself in the reason and carries its whole label", () => {
+  const alarm = { id: "disk-cleaner:alarm:worktrees", actionable: true, episode: "2026-12-21T06:00:00Z", label: "Cleanup alarm: the worktree sweep has not finished for 5 h" };
+  const first = seatTickDecision(input({ signals: [alarm] }));
+  if (first.verdict.kind !== "wake") throw new Error(`expected an alarm wake, got ${first.verdict.kind}`);
+  expect(first.verdict.reasons.map(reason => reason.kind)).toContain("disk-cleaner");
+  expect(seatTickWakePayload({ ...first.verdict, project: PROJECT, signals: [alarm] }).text).toContain(alarm.label);
+  const commit = seatTickWakeCommitPlan(first.verdict, { fingerprint: "alarm", eventsThrough: 0 })!;
+  // Later wording of the same cause keeps the version the seat was shown.
+  const seat = input({}).seat!;
+  expect(commit.itemsShown).toContain(seatTickSignalVersion({ ...alarm, label: "Cleanup alarm: the worktree sweep has not finished for 9 h" }, seat));
+  expect(commit.itemsShown).not.toContain(seatTickSignalVersion({ ...alarm, episode: "2026-12-22T06:00:00Z" }, seat));
 });
 
 test("the wake commit records the wake, and only the commit advances lastWakeAt", () => {

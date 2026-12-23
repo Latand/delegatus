@@ -262,6 +262,40 @@ process.exit(result.status ?? 1);
         self.assertEqual(core.decision(core.Probe('busy'), core.Listener('other-delegatus', version='1.11.0')).state, 'older-delegatus')
         self.assertEqual(core.decision(core.Probe('busy'), core.Listener('other-user')).state, 'other-user')
 
+    def test_late_answer_is_slow_only_while_a_verified_server_holds_the_port(self):
+        release = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                release.wait(30)
+                try:
+                    self.send_response(204)
+                    self.send_header('x-delegatus-diagnostics', '1')
+                    self.end_headers()
+                except OSError:
+                    pass  # The probe gave up first.
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+        port = server.server_port
+        own = lambda: core.Listener('own-install', 10, 'bun')
+        late = core.observe(port, None, None, inspect=own)
+        self.assertEqual((late.state, late.slow), ('starting', True))
+        release.set()
+        prompt = core.observe(port, None, None, inspect=own)
+        self.assertEqual((prompt.state, prompt.slow), ('reused', False))
+        waiting = core.Probe('waiting')
+        for kind, slow in (('own-install', True), ('other-delegatus', True), ('program', False), ('other-user', False)):
+            self.assertEqual(core.decision(waiting, core.Listener(kind)).slow, slow, kind)
+            self.assertFalse(core.decision(core.Probe('busy'), core.Listener(kind)).slow, kind)
+        self.assertFalse(core.decision(core.Probe('free'), core.Listener('own-install')).slow)
+
     def test_redaction_and_translation_parity(self):
         from delegatus_app.strings import STRINGS
         self.assertEqual(set(STRINGS['en']), set(STRINGS['uk']))

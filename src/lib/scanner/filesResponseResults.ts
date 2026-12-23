@@ -31,11 +31,11 @@ const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 /** `<writer pid>-<uuid>.json|.delta.json` from the worker, `.base.json` from the Viewer. */
 const PID_RESULT = new RegExp(`^([1-9]\\d{0,9})-${UUID}\\.(?:json|delta\\.json|base\\.json)$`);
 /** The worker's temporary while it replaces a delta base. */
-const BASE_TEMPORARY = /^delta-base-[0-9a-f]{40}\.json\.([1-9]\d{0,9})\.tmp$/;
+const BASE_TEMPORARY = /^delta-base-[0-9a-f]{40}(?:\.digests)?\.json\.([1-9]\d{0,9})\.tmp$/;
 /** The Viewer's seat agenda body, removed in its own `finally`. */
 const SEAT_AGENDA = new RegExp(`^seat-agenda-${UUID}\\.json$`);
-/** Deliberate: the worker keeps the newest DELTA_BASES_KEPT itself. */
-const DELTA_BASE = /^delta-base-[0-9a-f]{40}\.json$/;
+/** Deliberate: the worker keeps the newest four itself and removes the older whole-body form. */
+const DELTA_BASE = /^delta-base-[0-9a-f]{40}(?:\.digests)?\.json$/;
 
 export type FilesResponseRemovalReason = "writer-exited" | "writer-previous-boot" | "request-ended";
 export type FilesResponseKeptReason = "young" | "writer-alive" | "delta-base" | "unrecognized" | "not-a-file" | "foreign-owner" | "changed" | "pass-budget";
