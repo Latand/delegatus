@@ -11,7 +11,7 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import type { Pipeline, PipelineStageReportEntry } from "@/lib/pipelines/types";
 import { projectDisplayName } from "@/lib/displayNames";
 import type { PanelRule, PanelVersion } from "@/lib/memory/rolePanel";
-import type { ScopeKind, StageLessonView } from "@/lib/memory/roleTypes";
+import { ROLE_MEMORY_BOUND, type ScopeKind, type StageLessonView } from "@/lib/memory/roleTypes";
 import { useModalLayer } from "@/components/modalLayer";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { SCROLL_FADE } from "@/components/scrollFade";

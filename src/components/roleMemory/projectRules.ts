@@ -88,7 +88,7 @@ function overviewOf(value: unknown): RoleMemoryPanelView {
   return view;
 }
 function pageOf(value: unknown): PanelPage<unknown> & Partial<PanelActivePage> {
-  const page = value as PanelPage<unknown> | null;
+  const page = value as PanelPage<unknown> & Partial<PanelActivePage> | null;
   if (!page || !Array.isArray(page.items) || (page.next !== null && typeof page.next !== "string")) throw new Error("role memory page");
   return page;
 }
@@ -309,10 +309,10 @@ class ProjectRules {
       ...(page.chars ?? from?.chars) === undefined ? {} : { chars: page.chars ?? from?.chars } };
     /* The level moved on after the overview was read; the overview follows it. */
     if (kind === "active" && levelStamp({ revision: page.revision!, activeCount: page.count! }) !== stamp) throw new ChangedDuringRead();
-    /* A first reading is drawn page by page. A newer one replaces what is on screen when it reaches as far. */
     /* Lookups and earlier texts are kept for the last few rules the reader asked about. */
     const asked = [...this.lists.keys()].filter(other => /^(?:rule|versions)\|/.test(other) && other !== key);
     for (const old of asked.slice(0, Math.max(0, asked.length - KEPT_LOOKUPS))) this.lists.delete(old);
+    /* A first reading is drawn page by page. A newer one replaces what is on screen when it reaches as far. */
     if (!held || from === held || list.next === null || list.pages >= Math.max(held.pages, Math.min(want.pages, held.pages + 1))) { this.lists.set(key, list); this.drafts.delete(key); }
     else this.drafts.set(key, list);
   }

@@ -2,7 +2,7 @@ import "./frameSession";
 
 import { createRoot } from "react-dom/client";
 
-import { predictedRules } from "@/components/roleMemory/LearnedRules";
+import { pressedView, rolePanelAnswer } from "@/components/roleMemory/rolePanel.fixture";
 import { Viewer } from "@/components/Viewer";
 import { reportCardRefs } from "@/lib/bridge/reportCardRefs";
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
@@ -450,11 +450,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (action === "revert-pass") {
         rules = { ...rules, curation: rules.curation && { ...rules.curation, passes: rules.curation.passes.map((pass) => (pass.id === ruleId ? { ...pass, revertedAt: new Date().toISOString() } : pass)) } };
       } else if ((action === "delete" || action === "restore" || action === "revert") && typeof ruleId === "string") {
-        rules = predictedRules(rules, action, ruleId);
+        rules = pressedView(rules, action, ruleId, new Date().toISOString());
       }
-      return json(rules);
+      return json({ rule: { id: ruleId } });
     }
-    return json(url.searchParams.get("project") === PROJECT ? rules : { project: url.searchParams.get("project"), enabled: true, scopes: [] });
+    return rolePanelAnswer(url.searchParams.get("project") === PROJECT ? rules : { project: url.searchParams.get("project") ?? "", enabled: true, scopes: [] }, url.href);
   }
   if (path === "/api/tts/backend") return json({ error: "no speech in the demo" }, 503);
   if (path === "/api/transcribe/token") return json({ error: "no speech in the demo" }, 503);
