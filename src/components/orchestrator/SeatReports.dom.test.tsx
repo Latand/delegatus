@@ -775,11 +775,55 @@ for (const host of [
     expect(writes).toHaveLength(1);
   });
 
-  test(`${host.name} leaves while a chat is being added and is back before the answer: the added chat is stored and shown`, async () => {
+  const LINE_TO = (title: string) => `Reports go to the log and to ${title}.`;
+
+  test(`${host.name} is left and reopened while a link to a chat new to the bot is resolved: the chat is shown by its title and takes a name typed next`, async () => {
     const served = globalThis.fetch;
-    let answerAdd: () => void = () => {};
+    /* The server adds the linked chat to the bot as it stores it. */
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (init?.method === "POST" && String(input).includes("/api/telegram/bot")) await new Promise<void>((resolve) => { answerAdd = resolve; });
+      const outcome = init?.method === "PUT" ? (JSON.parse(String(init.body)) as Held["body"]).reportTelegram : null;
+      if (!outcome || !("link" in outcome)) return served(input, init);
+      chats = [...chats, chat({ chatId: "-1000000000505", title: "Ops Group", alias: "ops-group" })];
+      stored["repo-beta"] = { chat: "ops-group", name: String(outcome.name) };
+      return json({ ok: true, project: "repo-beta", reportTelegram: stored["repo-beta"], reportNameSuggestion: null });
+    }) as typeof fetch;
+    const writes = holdWrites((outcome) => outcome !== null && "link" in outcome);
+    await typeIn(linkField(await host.open()), LINK);
+    await leave();
+    const section = await host.open();
+    await writes[0]!.answer();
+    expect(line(section)).toBe(LINE_TO("Ops Group"));
+    expect(checked(section)).toEqual(["ops-group"]);
+    expect(q(section, "[data-seat-reports-refused]")).toBeNull();
+    await typeIn(nameOf(section), "Crew");
+    await blurName(section);
+    await leave();
+    await settle();
+    expect(stored["repo-beta"]).toEqual({ chat: "ops-group", name: "Crew" });
+  });
+
+  test(`${host.name} takes a name typed for a group agents may not post in to the server and shows its refusal`, async () => {
+    chats = [chat({ postAllowed: false, postable: false })];
+    const writes = holdWrites();
+    const section = await host.open();
+    expect(q(section, "[data-seat-reports-refused]")).not.toBeNull();
+    await typeIn(nameOf(section), "Crew");
+    await blurName(section);
+    expect(writes.map((write) => write.body.reportTelegram)).toEqual([{ chat: "team-reports", name: "Crew" }]);
+    await writes[0]!.answer({ status: 409 });
+    expect(q(section, '[role="alert"]')!.textContent).toBe(translate("en", "seatReports.failed"));
+    expect(nameOf(section).value).toBe("Crew");
+    /* Closing sends the name still in its field once more. */
+    await leave();
+    await writes[1]!.answer();
+  });
+
+  /** Leaves while a chat is being added, and is back before the answer. */
+  const reopenWhileAdding = async (): Promise<{ section: HTMLElement; answerAdd(): Promise<void> }> => {
+    const served = globalThis.fetch;
+    let answer: () => void = () => {};
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST" && String(input).includes("/api/telegram/bot")) await new Promise<void>((resolve) => { answer = resolve; });
       return served(input, init);
     }) as typeof fetch;
     const first = await host.open();
@@ -787,10 +831,41 @@ for (const host of [
     await click(q(first, "[data-telegram-add-chat-submit]"));
     await leave();
     const section = await host.open();
-    await act(async () => answerAdd());
-    await settle();
+    return { section, answerAdd: async () => { await act(async () => answer()); await settle(); } };
+  };
+
+  test(`${host.name} leaves while a chat is being added and is back before the answer: the added chat is stored, shown by its title and takes a name typed next`, async () => {
+    const { section, answerAdd } = await reopenWhileAdding();
+    await answerAdd();
     expect(stored["repo-beta"]).toEqual({ chat: "release-notes", name: "Beta" });
-    expect(q(section, "[data-seat-reports-line]")!.textContent).toStartWith("Reports go to the log and to ");
+    expect(line(section)).toBe(LINE_TO("Release Notes"));
     expect(checked(section)).toEqual(["release-notes"]);
+    expect(q(section, "[data-seat-reports-refused]")).toBeNull();
+    await typeIn(nameOf(section), "Crew");
+    await blurName(section);
+    await leave();
+    await settle();
+    expect(stored["repo-beta"]).toEqual({ chat: "release-notes", name: "Crew" });
   });
+
+  test(`${host.name} is reopened while a chat is being added and a name is saved: the added chat is stored with that name`, async () => {
+    const { section, answerAdd } = await reopenWhileAdding();
+    await typeIn(nameOf(section), "Crew");
+    await blurName(section);
+    await answerAdd();
+    expect(stored["repo-beta"]).toEqual({ chat: "release-notes", name: "Crew" });
+    expect(line(section)).toBe(LINE_TO("Release Notes"));
+    expect(nameOf(section).value).toBe("Crew");
+  });
+
+  for (const later of ["Off", "a listed group"] as const) {
+    test(`${host.name} is reopened while a chat is being added and ${later} is pressed: the later choice stays`, async () => {
+      const { section, answerAdd } = await reopenWhileAdding();
+      await click(q(section, later === "Off" ? "[data-seat-reports-switch]" : '[data-seat-reports-chat="design-lounge"]'));
+      await answerAdd();
+      expect(stored["repo-beta"]).toEqual(later === "Off" ? { chat: null } : { chat: "design-lounge", name: "Beta" });
+      expect(line(section)).toBe(later === "Off" ? "Reports go to the log only." : LINE_TO("Design Lounge"));
+      expect(puts).toHaveLength(1);
+    });
+  }
 }

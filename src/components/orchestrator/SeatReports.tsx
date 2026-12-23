@@ -63,10 +63,18 @@ export type ProjectReportsRead = ReportsView & {
   reload(): void;
   /** The section drew the refusal, so nothing keeps it once it closes. */
   shown(): void;
+  /** Follows the choice through a slow add. The returned call ends it and says
+      whether another destination was chosen meanwhile, and the latest name. */
+  follow(): () => { moved: boolean; name: string | undefined };
 };
 
 function settingsOf(body: Partial<ProjectReportSettings>): ProjectReportSettings {
   return { reportTelegram: body.reportTelegram ?? null, reportChatTitle: body.reportChatTitle ?? null, reportNameSuggestion: body.reportNameSuggestion ?? null };
+}
+
+/** Where a choice sends reports, whatever its name; null is the log only. */
+function destinationOf(choice: ReportOutcome | ProjectReportSettings["reportTelegram"]): string | null {
+  return choice === null ? null : "link" in choice ? choice.link : choice.chat;
 }
 
 type PendingChoice = { outcome: ReportOutcome; drawn?: ProjectReportSettings; settle(result: ReportSaveResult): void };
@@ -95,6 +103,8 @@ class ProjectReportsWriter {
   private unshown = false;
   /** The newest read or write; an older read's answer is dropped. */
   private turn = 0;
+  /** Choices that changed where reports go; a name edit is none. */
+  private moves = 0;
   private readonly listeners = new Set<() => void>();
 
   constructor(private readonly project: string) {}
@@ -112,12 +122,24 @@ class ProjectReportsWriter {
 
   readonly shown = (): void => { this.unshown = false; };
 
+  readonly follow = (): (() => { moved: boolean; name: string | undefined }) => {
+    const before = this.moves;
+    /* Subscribed, so a section that opens meanwhile finds this same writer. */
+    const release = this.subscribe(() => {});
+    return () => {
+      release();
+      return { moved: this.moves !== before, name: (this.view.wanted ?? this.view.settings?.reportTelegram)?.name };
+    };
+  };
+
   readonly save = (outcome: ReportOutcome, drawn?: ProjectReportSettings): Promise<ReportSaveResult> => {
     /* A section saves as it unmounts, after its last surface let this writer
        go. The surface that comes back must find the writer that is sending. */
     const held = writers.get(this.project);
     if (held && held !== this) return held.save(outcome, drawn);
     writers.set(this.project, this);
+    const latest = this.waiting ?? this.sending;
+    if (destinationOf(outcome) !== destinationOf(latest ? latest.outcome : this.stored?.reportTelegram ?? null)) this.moves += 1;
     return new Promise((settle) => {
       this.turn += 1;
       this.waiting?.settle({ stored: false, latest: false });
@@ -221,7 +243,7 @@ export function useProjectReports(project: string): ProjectReportsRead {
   const writer = useMemo(() => writerOf(project), [project]);
   const view = useSyncExternalStore(writer.subscribe, () => writer.view, () => EMPTY_VIEW);
   useEffect(() => { writer.reload(); }, [writer]);
-  return useMemo(() => ({ ...view, save: writer.save, reload: writer.reload, shown: writer.shown }), [view, writer]);
+  return useMemo(() => ({ ...view, save: writer.save, reload: writer.reload, shown: writer.shown, follow: writer.follow }), [view, writer]);
 }
 
 /** The chat the project posts to, or null for the log only. */
@@ -272,6 +294,14 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
   /* The chosen chat when agents may not post in it now: it stays listed as
      chosen, so the section says where the Viewer addresses reports. */
   const refused = stored && status && !postable.some((chat) => chat.alias === stored) ? stored : null;
+  /* A write can add its chat to the bot on the server, and the section that
+     sent it may be closed by then, so whichever section shows the chat as
+     missing reads the bot's chats again. */
+  useEffect(() => {
+    if (refused) void bot.refresh();
+    // Once for each missing chat; the hook's own poll follows.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refused]);
   const pickedLive = picked !== null && postable.some((chat) => chat.alias === picked) ? picked : null;
   const choice = pickedLive ?? stored;
   const link = typedLink ?? wantedLink ?? "";
@@ -298,19 +328,20 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
   /* Every edit is stored as it is made: a group when it is pressed, the name
      and a pasted link on blur, on Enter and when the section closes. `pick` is
      the group just pressed, which the render has not applied yet; `fromLink`
-     is the link field's own blur or Enter. */
-  const save = async ({ pick, fromLink = false }: { pick?: string; fromLink?: boolean } = {}) => {
+     is the link field's own blur or Enter; `latestName` replaces the name a
+     closed section last drew. */
+  const save = async ({ pick, fromLink = false, latestName }: { pick?: string; fromLink?: boolean; latestName?: string } = {}) => {
     const typed = typedLink?.trim() ?? "";
     const pasted = pick !== undefined || (typed === refusedLink && !fromLink) ? "" : typed;
     const chosen = pick ?? pickedLive;
     const target = chosen ?? stored;
-    const named = name.trim();
+    const named = (latestName ?? name).trim();
     /* A later edit of the name keeps the link still being resolved. */
     const destination = pasted || (chosen === null ? wantedLink ?? "" : "");
     const moved = pasted !== "" || (chosen !== null && (chosen !== stored || wantedLink !== null));
     const renamed = typedName !== null && named !== storedName;
     if (!on || named === "" || !(moved || renamed)) return;
-    if (!destination && (target === null || target === refused)) return;
+    if (!destination && target === null) return;
     const outcome: NonNullable<ReportOutcome> = destination ? { link: destination, name: named } : { chat: target!, name: named, ...(target === stored && settings?.reportTelegram?.topicId ? { topicId: settings.reportTelegram.topicId } : {}) };
     const byLink = "link" in outcome;
     setDraftOn(null);
@@ -321,9 +352,6 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
        shows at once; a pasted link shows once the server resolved it. */
     setSaved(!byLink);
     const result = await reports.save(outcome, byLink ? undefined : { ...settings!, reportTelegram: outcome, reportChatTitle: title(outcome.chat) });
-    /* A pasted link can add the chat to the bot on the server; read the bot's
-       chats again so the new chat is not shown as one agents may not post in. */
-    if (byLink && result.stored) void bot.refresh();
     if (!result.latest) return;
     setSaved(result.stored);
     if (result.stored) return;
@@ -336,13 +364,28 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
       setRefusedLink(outcome.link);
     }
   };
-  const pickChat = (value: string) => { setPicked(value === stored ? null : value); setTypedLink(null); setSaved(false); void save({ pick: value }); };
+  const pickChat = (value: string, latestName?: string) => { setPicked(value === stored ? null : value); setTypedLink(null); setSaved(false); void save({ pick: value, latestName }); };
 
   /* A press outside, Escape or the sheet's × unmounts a focused field before
      it blurs, so closing sends what is typed. */
   const current = useRef({ save, pickChat });
   useEffect(() => { current.current = { save, pickChat }; });
-  useEffect(() => () => { void current.current.save(); }, []);
+  const closed = useRef(false);
+  useEffect(() => {
+    closed.current = false;
+    return () => { closed.current = true; void current.current.save(); };
+  }, []);
+
+  /* An added chat becomes the choice when Telegram answers, which can be after
+     this section closed. A destination chosen meanwhile is the later choice and
+     stays, and so does a name saved meanwhile. */
+  const addChat = async (chat: string, alias?: string) => {
+    const end = reports.follow();
+    const added = await bot.addChat(chat, alias);
+    const { moved, name: latestName } = end();
+    if (added !== null && !moved) current.current.pickChat(added, closed.current ? latestName : undefined);
+    return added;
+  };
 
   useEffect(() => { if (reports.failed !== null) reports.shown(); }, [reports]);
   /* A refusal shows beside the list it came from. */
@@ -440,7 +483,7 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
               {t("telegram.bot.addTitle")}
             </summary>
             <div className="pt-1">
-              <AddChatForm state={bot} onAdded={(alias) => current.current.pickChat(alias)} />
+              <AddChatForm state={{ ...bot, addChat }} />
             </div>
           </details>
           <label className="flex min-w-0 flex-col gap-1">
