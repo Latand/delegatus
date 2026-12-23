@@ -1822,7 +1822,7 @@ for (const refusal of [false, true]) test(`seat channel native withdrawal proves
 
 test("seat withdrawal keeps custody while an accepted native add is awaiting its acknowledgement", async () => {
   const f = fixture();
-  let dispatch: Promise<void | false> | undefined;
+  let dispatch: ReturnType<NativeQueueExecutor["execute"]> | undefined;
   try {
     const add = command("seat-channel-add-in-flight");
     f.journal.executeOperation(add);

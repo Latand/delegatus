@@ -1195,7 +1195,7 @@ function nativeAgent(f: ReturnType<typeof fixture>, id: string) {
         const text = (params.input as { text: string }[])[0]!.text;
         if (agent.running.turn) retained.push(text); else open(text);
         return { queuedSubmission: { id: `native-${params.clientUserMessageId}`, clientUserMessageId: params.clientUserMessageId, input: params.input } };
-      } } as never, binding.threadId),
+      } }, binding.threadId),
       prepare: async (_entry: unknown, version: { text: string }) => [{ type: "text" as const, text: version.text }], evidence: async () => null,
       sendWithdrawn: async (entry: { entryId: string }) => {
         if (agent.running.turn) throw new Error("a turn is already running");
@@ -1302,7 +1302,7 @@ test.each(["restart", "dead host", "refused recovery"] as const)("a held teammat
   };
   const dead = agent.equip(new FakeEngineHost());
   dead.health = async () => ({ ...await new FakeEngineHost().health(), status: "dead" });
-  dead.agentControlState = undefined;
+  Object.assign(dead, { agentControlState: undefined });
   agent.running.turn = null;
   /* The next Delegatus reads authorship and the held entries from disk. */
   await bindStructuredDeliveryQueue([], { registry: f.registry, client: null });
