@@ -105,11 +105,12 @@ export const PRIVACY_REFUSED = 1;
 /** The execution budget without a deadline. */
 export const EXECUTION_LIMIT_MS = 60 * 60_000;
 /** Queue budgets (dg-run's own default is three hours, or one for --light).
-    A typical job in each slot class, from the steps that fill it: the
-    compiler and the larger test selections take about five to eight minutes
-    on a regular slot. On 2026-12-23 a light queue moved about 18 places in 23
-    minutes over six slots, near eight minutes a job. */
-export const TYPICAL_JOB_MS: Readonly<Record<SlotClass, number>> = { regular: 8 * 60_000, light: 8 * 60_000 };
+    A typical job in each slot class, from how fast its queue moved on
+    2026-12-23. Regular: two steps behind about 12 jobs moved some 10 places in
+    40 minutes over six slots, near 24 minutes a job, and lost places 1 and 2
+    to a budget built on 8. Light: about 18 places in 23 minutes over six
+    slots, near eight minutes a job. */
+export const TYPICAL_JOB_MS: Readonly<Record<SlotClass, number>> = { regular: 24 * 60_000, light: 8 * 60_000 };
 export const QUEUE_FLOOR_MS = 10 * 60_000;
 export const QUEUE_CEILING_MS = 90 * 60_000;
 /** When the runner's status cannot be read before the launch. */

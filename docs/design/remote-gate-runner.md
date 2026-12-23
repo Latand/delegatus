@@ -1874,7 +1874,7 @@ unchanged, and so does the privacy-publication gate.
    (slot and cache wait) and `--timeout` (execution), so dg-run's three-hour
    queue default never applies. The queue budget comes from the runner's own
    account of the step's slot class, read with `dg-run -p NAME status` just
-   before the launch: one typical job length (8 minutes in either class) for
+   before the launch: one typical job length (24 minutes regular, 8 light) for
    every wave of jobs ahead (the queued requests divided by the slots, plus
    one when the class is full), plus one job length of headroom, at least 10
    and at most 90 minutes, and 20 when the status names no load. Lane
@@ -1885,6 +1885,9 @@ unchanged, and so does the privacy-publication gate.
    light estimate of 3 minutes gave two steps 1440 seconds behind 39 light
    jobs; after 1354 seconds they stood at places 21 and 22, near 8 minutes a
    job over six slots, and lost their places.
+   The same day a regular estimate of 8 minutes gave two steps 2400 seconds;
+   the queue moved about 10 places in that time over six slots, near 24
+   minutes a job, and both lost their places at 1 and 2.
    While the job waits for a slot the wrapper records the wait in every CPU
    wait ledger its caller named (`LLV_CPU_WAIT_ROOTS`), exactly as a CPU
    admission wait is recorded. The step's timer, the hook, its slot
