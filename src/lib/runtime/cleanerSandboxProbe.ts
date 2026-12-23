@@ -10,10 +10,10 @@ export async function assertCleanerSandboxAvailable(options: {
   env: NodeJS.ProcessEnv;
   permissionProfile?: string;
   permissionProfileConfig?: string;
-}): Promise<void> {
+}, subject = "disk cleaner"): Promise<void> {
   const { permissionProfile, permissionProfileConfig } = options;
   if (!permissionProfile || !permissionProfileConfig) {
-    throw new Error("disk cleaner sandbox unavailable: missing permission profile");
+    throw new Error(`${subject} sandbox unavailable: missing permission profile`);
   }
   await new Promise<void>((resolve, reject) => {
     const child = spawn(process.env.LLV_CODEX_BINARY ?? "codex", [
@@ -30,12 +30,12 @@ export async function assertCleanerSandboxAvailable(options: {
     }, 10_000);
     child.once("error", error => {
       clearTimeout(deadline);
-      reject(new Error(`disk cleaner sandbox unavailable: ${error.message}`));
+      reject(new Error(`${subject} sandbox unavailable: ${error.message}`));
     });
     child.once("close", (code, signal) => {
       clearTimeout(deadline);
       if (!timedOut && code === 0 && stdout === CLEANER_SANDBOX_READY) resolve();
-      else reject(new Error(`disk cleaner sandbox unavailable: ${timedOut ? "probe timed out" : stderr.trim() || `probe exited ${code ?? signal} without completion`}`));
+      else reject(new Error(`${subject} sandbox unavailable: ${timedOut ? "probe timed out" : stderr.trim() || `probe exited ${code ?? signal} without completion`}`));
     });
   });
 }
