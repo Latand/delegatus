@@ -1,8 +1,20 @@
+import { z } from "zod";
 import { textLengthError } from "@/lib/textLimits";
 import { collapseSpaces, normalizeTaskSummary } from "@/lib/tasks/summary";
 import type { TaskSummaryContent } from "@/lib/tasks/types";
 import { MAX_STAGE_RESULT_CHARS, MAX_STAGE_FINDING_CHARS, MAX_STAGE_REPORT_FINDINGS, MAX_STAGE_REPORT_SUMMARY_CHARS } from "./limits";
 import { STAGE_FINDING_SEVERITIES, type StageFinding, type StageFindingSeverity, type StageVerdict, type StageVerdictStatus } from "./types";
+
+/** Final frames of a visual check. The path is local to the evidence folder;
+    only the constrained caption fields ever reach a pull request. */
+export const renderedFrames = z.array(z.object({
+  path: z.string().max(512).regex(/^(?:[\w-][\w. -]*\/)*[\w-][\w. -]*\.(?:png|jpe?g|webp)$/i),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  width: z.number().int().positive().max(65535),
+  lang: z.string().regex(/^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8}){0,3}$/),
+  theme: z.string().regex(/^[a-zA-Z][a-zA-Z0-9-]{0,31}$/),
+})).max(60);
+export type RenderedFrame = z.infer<typeof renderedFrames>[number];
 
 const MAX_FINDINGS = MAX_STAGE_REPORT_FINDINGS;
 const MAX_FINDING_CHARS = MAX_STAGE_FINDING_CHARS;
@@ -10,7 +22,7 @@ export const MAX_OUTPUT_CHARS = 32_000;
 /* `rankedFindings` is derived from `findings`, never read from the value being
    validated: an agent that writes it into its own fenced block is ignored, and
    a persisted record re-derives the identical array when it is loaded. */
-const ALLOWED_KEYS = new Set(["status", "findings", "rankedFindings", "confidence", "blocked", "blockedReason"]);
+const ALLOWED_KEYS = new Set(["status", "frames", "findings", "rankedFindings", "confidence", "blocked", "blockedReason"]);
 
 const SEVERITY_RANK = new Map<StageFindingSeverity | null, number>(
   [...STAGE_FINDING_SEVERITIES.map((severity, index) => [severity, index] as const), [null, STAGE_FINDING_SEVERITIES.length] as const],
@@ -108,6 +120,10 @@ export function stageVerdictFrom(
   if (Object.keys(record).some((key) => !ALLOWED_KEYS.has(key))) return null;
   if (record.status !== "pass" && record.status !== "fail" && record.status !== "needs_decision") return null;
   const verdict: StageVerdict = { status: record.status };
+  /* Screenshots illustrate a pass and never decide it: a list that cannot be
+     read is dropped, and the pull request says there are no frames. */
+  const frames = record.status === "pass" ? renderedFrames.safeParse(record.frames) : undefined;
+  if (frames?.success && frames.data.length) verdict.frames = frames.data;
   if (record.blocked !== undefined) {
     if (typeof record.blocked !== "boolean") return null;
     verdict.blocked = record.blocked;
@@ -152,6 +168,7 @@ function completionVerdictFrom(value: unknown): StageVerdict | null {
   const record = value as Record<string, unknown>;
   return stageVerdictFrom({
     status: record.status,
+    ...(Object.hasOwn(record, "frames") ? { frames: record.frames } : {}),
     ...(Object.hasOwn(record, "findings") ? { findings: record.findings } : {}),
     ...(Object.hasOwn(record, "confidence") ? { confidence: record.confidence } : {}),
     ...(Object.hasOwn(record, "blocked") ? { blocked: record.blocked } : {}),
@@ -333,6 +350,7 @@ export function parseStageVerdict(text: string): ParsedStageVerdict | RejectedSt
     read by the server, so nothing here can be claimed. */
 export type StageCompletionInput = {
   verdict: unknown;
+  frames?: unknown;
   findings?: unknown;
   summary?: unknown;
   result?: unknown;
@@ -390,7 +408,7 @@ export function normalizeStageCompletion(input: StageCompletionInput): Normalize
      before handing it to the shared normalizer so no accepted body loses text. */
   const rendered = rankStageFindings(findings).map(stageFindingText);
   if (typeof input.blockedReason === "string" && input.blockedReason.trim().length > MAX_STAGE_REPORT_SUMMARY_CHARS) return refusal(textLengthError("blockedReason", input.blockedReason.trim().length, MAX_STAGE_REPORT_SUMMARY_CHARS, "UTF-16 code units"));
-  const verdict = stageVerdictFrom({ status, ...(rendered.length ? { findings: rendered } : {}),
+  const verdict = stageVerdictFrom({ status, frames: input.frames, ...(rendered.length ? { findings: rendered } : {}),
     ...(input.blocked !== undefined ? { blocked: input.blocked } : {}),
     ...(input.blockedReason !== undefined ? { blockedReason: input.blockedReason } : {}),
   });
