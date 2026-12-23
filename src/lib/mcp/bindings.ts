@@ -226,7 +226,7 @@ import { statePath } from "@/lib/configDir";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, rotationRecordOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
-import { anySeatRetired, seatRetirement, seatRetirementMessage, type SeatRetirement } from "@/lib/orchestrator/seatExecution";
+import { anySeatRetired, provenSeatRetirement, seatRetirement, seatRetirementMessage, type SeatRetirement } from "@/lib/orchestrator/seatExecution";
 import { revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
 import { isCurrentOperatorSeat, productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { cloneFileCallBudgetMs } from "@/lib/externalRelay/cloneToolBudget";
@@ -2909,7 +2909,7 @@ function callerRetirement(dependencies: ViewerMcpDomainDependencies): { ids: rea
      means no registry read, and a registry that cannot answer leaves the
      caller's own id to decide. */
   if (id) try { if (anySeatRetired()) ids = [id, ...agentRegistry().conversationIds(id)]; } catch { /* the check below reads the store itself */ }
-  return { ids, current: () => ids.length ? seatRetirement(ids) : null };
+  return { ids, current: () => ids.length ? provenSeatRetirement(ids) : null };
 }
 
 function retiredSeatRefusal(retirement: SeatRetirement, evidence: McpToolPayload = {}): McpToolRefusal {
@@ -2922,6 +2922,22 @@ function executionGuard(dependencies: ViewerMcpDomainDependencies) {
     const retirement = caller.current();
     if (retirement) throw retiredSeatRefusal(retirement);
   };
+}
+
+/** The sender's check before a send claims its key. The recipient's authority
+ * comes from the same record, so while that cannot be read no send is
+ * accepted: refusing here leaves the key unused, and the same call runs once
+ * the record is back. */
+function assertSendAdmission(dependencies: ViewerMcpDomainDependencies): void {
+  const { ids } = callerRetirement(dependencies);
+  if (!ids.length) return;
+  let retirement: SeatRetirement | null;
+  try { retirement = seatRetirement(ids); }
+  catch (error) {
+    if (!(error instanceof SeatRevocationStoreUnavailableError)) throw error;
+    throw new McpUnadmittedRefusal(error.message, { code: "orchestrator_seat_authority_unavailable", retryable: true });
+  }
+  if (retirement) throw retiredSeatRefusal(retirement);
 }
 
 /** A repeat under a key whose claim predates the replacement: the operation was
@@ -10191,7 +10207,7 @@ export function viewerMcpRecoverableTools(
     send_message: {
       currentCaller: () => recoveryCaller(domainDependencies, true),
       bind: (args) => bindSend(args, domainDependencies),
-      authorizeClaim: () => executionGuard(domainDependencies)(),
+      authorizeClaim: () => assertSendAdmission(domainDependencies),
       recover: (binding, options) => recoverSend(binding, options.legacy, domainDependencies, options.args, options.fenceAdmission, options.context),
     },
   };
@@ -10718,9 +10734,9 @@ export function viewerMcpBindings(
         }
         throw retiredSeatRefusal(retirement, { outcome: "not-executed", evidence: "dispatch-refused", nextAction: "correct-request" });
       } catch (error) {
-        /* An unreadable seat record says nothing about this caller, and most
-           callers never held a seat. Messages, tasks, pipelines and
-           deployments check again where they are stored. */
+        /* A caller or seat that cannot be established is no proof of a
+           retirement, and most callers never held a seat. Messages, tasks,
+           pipelines and deployments check again where they are stored. */
         if (error instanceof McpToolRefusal) throw error;
       }
     }

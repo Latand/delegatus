@@ -608,9 +608,13 @@ and it acted beside its successor. Three things now follow an activation.
   ledger. Where the store holds nothing for that key, the answer is the
   original receipt or `outcome_unknown`, and the receipt row stays as it was.
   Seat changes are excluded from this. Reads, and tools
-  whose answer is merely receipted, go on. An unreadable seat record refuses
-  nobody at the front door; messages, tasks, pipelines and deployments check
-  again where they are stored.
+  whose answer is merely receipted, go on. Messages, tasks, pipelines and
+  deployments check again where they are stored, and at both points only a
+  proven retirement refuses. While the seat record cannot be read, tasks are
+  written as usual. Sends and pipeline actions wait for the record, as they
+  did before this change: they answer
+  `orchestrator_seat_authority_unavailable`, and the same `clientRequestId`
+  runs once the record is back.
 - **A refused shell.** Activation writes `state/retired-seats/<session id>`,
   and the Bash hook every agent already runs reads that one file. A record that
   reads whole refuses the command; a missing or damaged one lets it run. The

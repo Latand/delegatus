@@ -1,3 +1,4 @@
+import { SeatRevocationStoreUnavailableError } from "./seatAuthority";
 import { readOrchestratorSeatStore } from "./seatStore";
 import type { OrchestratorRevocation, OrchestratorSeatFile } from "./seatRecords";
 
@@ -21,7 +22,7 @@ let indexed: { file: OrchestratorSeatFile; active: Map<string, number>; retired:
 
 function executionIndex() {
   const { file } = readOrchestratorSeatStore(["slots", "revocations"]);
-  if (!file) throw new Error("orchestrator seat authority is unavailable; retry the same request");
+  if (!file) throw new SeatRevocationStoreUnavailableError();
   if (indexed?.file === file) return indexed;
   const active = new Map<string, number>();
   const retired = new Map<string, OrchestratorRevocation>();
@@ -41,7 +42,8 @@ export function anySeatRetired(): boolean {
   return executionIndex().retired.size > 0;
 }
 
-/** `ids` is every recorded id of one conversation, aliases included. */
+/** `ids` is every recorded id of one conversation, aliases included. Throws
+    while the record cannot be read, for callers that act on "not retired". */
 export function seatRetirement(ids: readonly string[]): SeatRetirement | null {
   const { file, active, retired } = executionIndex();
   let latest: OrchestratorRevocation | undefined;
@@ -62,7 +64,14 @@ export function seatRetirementMessage(retirement: SeatRetirement): string {
     : "The project has no current orchestrator"}; reads still work and work accepted before the change finishes.`;
 }
 
+/** The retirement the record proves. A record that cannot be read proves none:
+    most callers never held a seat, so it stops nobody's work. */
+export function provenSeatRetirement(ids: readonly string[]): SeatRetirement | null {
+  try { return seatRetirement(ids); }
+  catch { return null; }
+}
+
 export function seatExecutionRefusal(ids: readonly string[]): string | null {
-  const retirement = seatRetirement(ids);
+  const retirement = provenSeatRetirement(ids);
   return retirement && seatRetirementMessage(retirement);
 }
