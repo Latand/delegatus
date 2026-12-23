@@ -42,6 +42,9 @@ import {
    The OAuth tables (`oauth_*`, docs/design/observer-mcp-oauth.md) follow the
    same rule: a rollback to a release without them keeps signing people in. */
 const SCHEMA_VERSION = 1;
+/** Recorded for a sender whose authority cannot be read. No member has this
+ * id, so every reader answers it the way it answers a removed member. */
+export const UNREADABLE_SENDER = "unreadable-sender";
 /* A request nobody signed in opened, nobody has answered, and no Telegram
    account has pressed Start on: the ones a flood can push out. The partial
    index `challenges_keyless_evictable` covers exactly these rows. */
@@ -402,6 +405,11 @@ export class TeamStore {
         CREATE TABLE IF NOT EXISTS conversation_member_authority (
           conversation_id TEXT PRIMARY KEY,
           member_id TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS conversation_turn_input (
+          conversation_id TEXT PRIMARY KEY,
+          member_id TEXT NOT NULL,
+          teammate INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS workspaces (
           id TEXT PRIMARY KEY,
@@ -972,8 +980,46 @@ export class TeamStore {
 
   /** Authorization is independent of the browser's optional, reusable feed id. */
   admitConversationMember(conversationId: string, memberId: string): void {
-    this.db.query(`INSERT INTO conversation_member_authority(conversation_id, member_id) VALUES (?, ?)
-      ON CONFLICT(conversation_id) DO UPDATE SET member_id = excluded.member_id`).run(conversationId, memberId);
+    this.transaction(() => {
+      this.db.query(`INSERT INTO conversation_member_authority(conversation_id, member_id) VALUES (?, ?)
+        ON CONFLICT(conversation_id) DO UPDATE SET member_id = excluded.member_id`).run(conversationId, memberId);
+      if (!this.activeOwner(memberId)) this.writeTurnInput(conversationId, memberId, true);
+    });
+  }
+
+  private activeOwner(memberId: string): boolean {
+    const member = this.member(memberId);
+    return member?.role === "owner" && member.status === "active";
+  }
+
+  private writeTurnInput(conversationId: string, memberId: string, teammate: boolean): void {
+    this.db.query(`INSERT INTO conversation_turn_input(conversation_id, member_id, teammate) VALUES (?, ?, ?)
+      ON CONFLICT(conversation_id) DO UPDATE SET member_id = excluded.member_id, teammate = excluded.teammate`)
+      .run(conversationId, memberId, teammate ? 1 : 0);
+  }
+
+  /** The teammate whose input the conversation's newest turn may carry, whoever
+   * has written since. A conversation with no record yet answers with any
+   * teammate who ever wrote in it. */
+  turnTeammate(conversationId: string): string | null {
+    const row = this.db.query<{ member_id: string; teammate: number }, [string]>(
+      "SELECT member_id, teammate FROM conversation_turn_input WHERE conversation_id = ?").get(conversationId);
+    if (row) return row.teammate && !this.activeOwner(row.member_id) ? row.member_id : null;
+    const latest = this.latestConversationMember(conversationId);
+    if (latest && !this.activeOwner(latest)) return latest;
+    return this.db.query<{ member_id: string }, [string]>(`SELECT a.member_id FROM message_authors a LEFT JOIN members m ON m.id = a.member_id
+      WHERE a.conversation_id = ? AND (m.id IS NULL OR m.role <> 'owner' OR m.status <> 'active') ORDER BY a.at DESC LIMIT 1`)
+      .get(conversationId)?.member_id ?? null;
+  }
+
+  /** Recorded as an input is written to the engine: a teammate's joins the
+   * turn; any other one clears the record when it opens a turn of its own. */
+  recordTurnInput(conversationId: string, teammate: boolean): void {
+    const current = this.turnTeammate(conversationId);
+    if (teammate === (current !== null)) return;
+    const known = this.db.query<{ member_id: string }, [string]>("SELECT member_id FROM conversation_turn_input WHERE conversation_id = ?")
+      .get(conversationId)?.member_id;
+    this.writeTurnInput(conversationId, current ?? known ?? UNREADABLE_SENDER, teammate);
   }
 
   /** Activity's launch-chain fallback needs one author, without decoding messages. */

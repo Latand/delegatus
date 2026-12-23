@@ -103,7 +103,7 @@ import { markStructuredHostStartupProgress, type StructuredHostStartupPhase } fr
 import { startupDiagnostic } from "../startupDiagnostics";
 import { launchServiceTier } from "./codexTurnProfile";
 import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, type TelegramGrantCheck } from "./telegramConnectorEnv";
-import { telegramWithheld } from "./telegramAuthority";
+import { carryCutTurn, telegramWithheld, turnHasTeammateInput } from "./telegramAuthority";
 import {
   interruptionBackgroundDescriptions,
   interruptionContinuationText,
@@ -1496,6 +1496,7 @@ export async function deliverInterruptionContinuations(
     const conversation = snapshot.conversations[registry.canonicalConversationId(obligation.conversationId)];
     const generation = conversation?.generations.at(-1);
     if (!conversation || !generation) return;
+    const teammate = obligation.teammateInput ?? carryCutTurn(id => registry.conversation(id as ViewerConversationId), conversation.id);
     const result = await enqueueStructuredMessage({
       path: generation.path,
       conversationId: conversation.id,
@@ -1505,7 +1506,8 @@ export async function deliverInterruptionContinuations(
       ...(checkout && merger ? { operationId: checkoutMergerOperationId(checkout), policy: "queue" as const,
         ...(checkout.admissionProof === "fresh-cut-v1" ? { freshCheckoutCutAdmission: true as const } : {}) } : {}),
       images: [],
-      origin: delegatusOriginForRecipient(snapshot, conversation.id, RECOVERY_NOTICE_ORIGIN.role ?? "runtime-host"),
+      origin: { ...delegatusOriginForRecipient(snapshot, conversation.id, RECOVERY_NOTICE_ORIGIN.role ?? "runtime-host"),
+        ...(teammate ? { teammate: true as const } : {}) },
       admissionGuard: checkoutAuthority,
       recoveryAuthorityGuard: checkoutAuthority,
     }, {
@@ -1679,6 +1681,11 @@ async function rowsTheNudgeNeverAnswers(
   return answered;
 }
 
+function codexTurnInterrupted(conversation: RegistryFile["conversations"][string], entry: AgentRegistryEntry | undefined, running: boolean): boolean {
+  return conversation.turn.state === "busy"
+    || (conversation.turn.state === "unknown" && (Boolean(entry?.structuredHost?.activeTurnRef) || running));
+}
+
 function interruptedCodexContinuationOperationId(sessionId: string, claimEpoch: number): string {
   return `${INTERRUPTED_CODEX_CONTINUATION_OPERATION_PREFIX}-${sessionId}-${claimEpoch}`;
 }
@@ -1705,10 +1712,8 @@ async function interruptedCodexConversations(
        inherited from whoever wrote it last, so it says that just as loudly for
        a turn that ended hours ago (#1281). No current evidence, no nudge. */
     if (unreadableTranscriptHostKeys.has(sessionKeyId(key))) return [];
-    const interrupted = conversation.turn.state === "busy"
-      || (conversation.turn.state === "unknown"
-        && (Boolean(entry?.structuredHost?.activeTurnRef)
-          || runtimeRunningConversationIds.has(resolveConversationAlias(snapshot, conversation.id))));
+    const interrupted = codexTurnInterrupted(conversation, entry,
+      runtimeRunningConversationIds.has(resolveConversationAlias(snapshot, conversation.id)));
     return interrupted && entry?.structuredHost && shouldAdopt(entry)
       ? [[sessionKeyId(key), conversation.id] as const]
       : [];
@@ -1750,7 +1755,8 @@ async function enqueueInterruptedCodexContinuations(
       const entry = startupHostSnapshot(registry, item.key).entries[key];
       if (!entry) throw new Error(`adopted Codex registry row disappeared: ${key}`);
       const operationId = interruptedCodexContinuationOperationId(item.key.sessionId, entry.claimEpoch);
-      const origin = delegatusOriginForRecipient(registry.livenessConversationSnapshot(conversationId), conversationId, RECOVERY_NOTICE_ORIGIN.role ?? "runtime-host");
+      const origin = { ...delegatusOriginForRecipient(registry.livenessConversationSnapshot(conversationId), conversationId, RECOVERY_NOTICE_ORIGIN.role ?? "runtime-host"),
+        ...(turnHasTeammateInput(id => registry.conversation(id as ViewerConversationId), conversationId) ? { teammate: true as const } : {}) };
       const existing = existingByKey.get(key);
       if (existing) {
         if (existing.receipt.status === "failed" || existing.receipt.status === "rejected") {
@@ -3133,12 +3139,17 @@ export interface StructuredStartupDependencies {
  * launch's whole wait, and a grant withdrawn inside that wait refuses the
  * start the way it does on every other launch.
  */
-export function startupTelegramGrantCheck(registry: Pick<AgentRegistry, "readOnlySnapshot"> & Partial<Pick<AgentRegistry, "startupHostSnapshot" | "conversation">>, entry: AgentRegistryEntry, conversationId?: string): TelegramGrantCheck | undefined {
+export function startupTelegramGrantCheck(registry: Pick<AgentRegistry, "readOnlySnapshot"> & Partial<Pick<AgentRegistry, "startupHostSnapshot" | "conversation">>, entry: AgentRegistryEntry, conversationId?: string, resumesTurn = false): TelegramGrantCheck | undefined {
   if (!entry.launchProfile?.mcpServers.includes("telegram")) return undefined;
+  const lookup = (id: string) => registry.conversation?.(id as ViewerConversationId) ?? null;
   return () => {
     const current = (registry.startupHostSnapshot?.(entry.key) ?? registry.readOnlySnapshot()).entries[sessionKeyId(entry.key)];
     if (!current?.launchProfile?.mcpServers.includes("telegram")) throw new Error(TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH);
-    if (telegramWithheld(id => registry.conversation?.(id as ViewerConversationId) ?? null, conversationId)) return "withheld";
+    /* A turn the generic Codex nudge resumes has no cut record to carry its
+       authority. Once per start: a message sent while this waits is newer. */
+    if (resumesTurn && conversationId) carryCutTurn(lookup, conversationId);
+    resumesTurn = false;
+    if (telegramWithheld(lookup, conversationId)) return "withheld";
   };
 }
 
@@ -4116,6 +4127,16 @@ async function adoptStructuredHostsPass(
     interruptedHostKeys.clear();
     for (const obligation of currentInterruptions) if (obligation.state === "owed") interruptedHostKeys.add(obligation.hostKey);
     const adoptionCandidates = rows.filter(entry => entry.structuredHost && shouldAdopt(entry));
+    /* Before any host starts: a continuation runs with the authority of the
+       turn it resumes. A message sent since the cut keeps its own; the cut
+       waits for it, and is asked again if it still owes a continuation. */
+    const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
+    const cutAuthority = new Map(currentInterruptions.filter(row => row.teammateInput === undefined && row.reason !== "account-guard"
+      && !newerInterruptionMessages(registry, row, registry.livenessConversationSnapshot(row.conversationId), signals.admittedMessages)
+        .some(message => message.pending || message.delivered)).map(row => [row.id, carryCutTurn(lookup, row.conversationId)]));
+    if (cutAuthority.size) await admitInterruptions(store => {
+      for (const [id, teammateInput] of cutAuthority) store.update(id, { teammateInput });
+    });
     /* Nothing is launched that this pass cannot hand to a delivery controller.
        `controllerBoundEarly` is exactly "this pass has a runtime client", and it
        is also the condition on the claim assertion below — so without one, the
@@ -4294,7 +4315,9 @@ async function adoptStructuredHostsPass(
           developerInstructions: await learnedRulesForLaunchProfile(launchProfile, { engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd, home: owner?.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; }),
           memoryDelivery,
           mcpServers: launchProfile?.mcpServers ?? ["viewer"],
-          validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id),
+          validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id,
+            !interruptionHostKeys.has(sessionKeyId(entry.key)) && !recognition.settled.has(sessionKeyId(entry.key))
+              && codexTurnInterrupted(conversation, entry, signals.hostedRunningConversationIds.has(conversation.id))),
           /* Re-adoption replays the durable grant (issue #687) — a session never
              gains or loses Computer Use by being picked up again at startup. */
           plugins: launchProfile?.plugins ?? [],

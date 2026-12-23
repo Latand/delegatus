@@ -1034,6 +1034,21 @@ Telegram, a teammate's input stays in Delegatus until the agent is idle and neve
 enters Codex's own queue, because Codex sends a retained entry itself after a
 restart. A teammate's edit of an entry Codex already holds is refused.
 
+A continuation carries the authority of the turn it resumes. Who wrote last does
+not say whose turn is running, because the owner can steer into a teammate's.
+The team store therefore keeps, for each conversation, whether its newest turn
+may hold a teammate's input: set when that input is admitted and again when it
+is written to the engine, cleared when the owner or an agent of theirs opens a
+turn of their own or writes to an engine that takes no teammate's input. A turn cut by a restart, a release or the paid-credit guard
+reads that record before a host starts for its continuation. Where a teammate
+gave input, they become the latest author again, so the host starts without the
+connector, and the continuation is marked as a teammate's input; the cut keeps
+the answer. The owner's next own message restores the connector. A cut turn only
+the owner drove, and an installation seat's, resume with it. Unreadable or
+unrecorded authorship counts as a teammate's, and so does an owner's message the
+engine started itself behind a teammate's turn, which Delegatus did not write as
+a new turn.
+
 `publish_prototype_review` and `read_prototype_review` also pass through their
 HTTP workspace fence. Taskless form routes resolve their project from the
 authenticated current seat. A current seat's exact keyed replay reads its

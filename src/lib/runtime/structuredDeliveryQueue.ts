@@ -142,7 +142,7 @@ export interface StructuredDeliveryQueuePort {
       which is exactly when it has to be honoured. */
   settled?(operationId: string): boolean | Promise<boolean>;
   /** Synchronous live cutoff at the engine call, after all journal/health waits. */
-  authorizeDispatch?(operationId: string, conversationId: string, origin?: MessageOrigin): void;
+  authorizeDispatch?(operationId: string, conversationId: string, origin?: MessageOrigin, opensTurn?: boolean): void;
   /** Whether this input may run on the host's current Telegram connector:
       `restart` needs a host started without it, `refused` ends the input. */
   telegramFence?(conversationId: string, origin?: MessageOrigin): "restart" | "refused" | null;
@@ -3075,7 +3075,7 @@ export class StructuredDeliveryQueue {
         if (effect.roleMemoryRevision && roleMemoryRevisionToken() !== effect.roleMemoryRevision) {
           throw new RoleMemoryRefusal("LESSON_PRIVACY_UNAVAILABLE", ROLE_MEMORY_CHANGED_MESSAGE);
         }
-        this.port.authorizeDispatch?.(effect.operationId, effect.conversationId, effect.origin);
+        this.port.authorizeDispatch?.(effect.operationId, effect.conversationId, effect.origin, health.idle);
       };
       if (canCoalesce(effect)) {
         try { authorize(); }

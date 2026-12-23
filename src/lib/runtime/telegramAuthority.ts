@@ -1,6 +1,6 @@
 import type { RegistryConversation } from "@/lib/agent/registry";
 import { orchestratorWorkspacePrincipalsOrUnknown } from "@/lib/orchestrator/seats";
-import { existingTeamStore, type TeamStore } from "@/lib/team/store";
+import { existingTeamStore, UNREADABLE_SENDER, type TeamStore } from "@/lib/team/store";
 import { conversationWorkspaceReach } from "@/lib/team/workspacePrincipal";
 
 import type { MessageOrigin } from "./messageOrigin";
@@ -33,10 +33,6 @@ export function telegramWithheld(lookup: ConversationLookup, conversationId: str
     return reach.principal !== null || (teammateInput && (!seat || reach.fromMessage));
   } catch { return true; }
 }
-
-/** Recorded for a sender whose authority cannot be read. No member has this
- * id, so every reader answers it the way it answers a removed member. */
-const UNREADABLE_SENDER = "unreadable-sender";
 
 /** The member an agent's message speaks for: the current authority of the
  * conversation that wrote it. Null for the owner's agents and installation
@@ -84,6 +80,55 @@ export function admitAgentInput<T extends MessageOrigin | undefined>(lookup: Con
  * a retained entry itself after a restart, when no check can stop it, and that
  * restart may hold the connector. Delegatus keeps the input until idle. */
 export function teammateInputHeldFromNativeQueue(lookup: ConversationLookup, conversationId: string, origin: MessageOrigin | undefined): boolean {
-  return lookup(conversationId)?.generations.at(-1)?.launchProfile.mcpServers.includes("telegram") === true
+  return telegramGranted(lookup, conversationId)
     && isTeammateInput(lookup, origin) && telegramWithheld(lookup, conversationId, true);
+}
+
+function telegramGranted(lookup: ConversationLookup, conversationId: string): boolean {
+  return lookup(conversationId)?.generations.at(-1)?.launchProfile.mcpServers.includes("telegram") === true;
+}
+
+/**
+ * Recorded at every write to an engine, for conversations that hold the grant,
+ * so a turn cut later still says whether a teammate gave it input. The owner,
+ * or an agent of theirs, clears the record where the turn can hold nobody
+ * else's: this input opens it, or the host runs with the connector, which
+ * outside an installation seat takes no teammate's input. A controller message
+ * names no author and clears nothing.
+ * Throws when a teammate's input cannot be recorded; it is not written then.
+ */
+export function recordTurnInput(lookup: ConversationLookup, conversationId: string, origin: MessageOrigin | undefined, opensTurn: boolean, connector: boolean): void {
+  if (!telegramGranted(lookup, conversationId)) return;
+  const teammate = isTeammateInput(lookup, origin);
+  if (!teammate && !(origin?.kind === "operator" || origin?.conversationId)) return;
+  if (!teammate && !opensTurn && !(connector && telegramWithheld(lookup, conversationId, true))) return;
+  try { existingTeamStore()?.recordTurnInput(lookup(conversationId)!.id, teammate); }
+  catch (error) { if (teammate) throw error; /* an uncleared record only withholds */ }
+}
+
+/** Whether the turn being resumed carries a teammate's input. Unreadable
+ * authorship counts as one. An installation seat's turns are its own. */
+export function turnHasTeammateInput(lookup: ConversationLookup, conversationId: string): boolean {
+  try {
+    if (!telegramGranted(lookup, conversationId)) return false;
+    const store = existingTeamStore();
+    return Boolean(store && telegramWithheld(lookup, conversationId, true) && store.turnTeammate(lookup(conversationId)!.id));
+  } catch { return true; }
+}
+
+/**
+ * Asked once per cut, before a host is started for its continuation. A
+ * continuation carries the authority of the turn it resumes: where a teammate
+ * gave that turn input they become the conversation's latest author again, as
+ * if they had sent the continuation, so every start withholds the connector
+ * until the owner's next own message. The caller marks the continuation.
+ */
+export function carryCutTurn(lookup: ConversationLookup, conversationId: string): boolean {
+  if (!turnHasTeammateInput(lookup, conversationId)) return false;
+  try {
+    const store = existingTeamStore()!;
+    const id = lookup(conversationId)!.id;
+    store.admitConversationMember(id, store.turnTeammate(id) ?? UNREADABLE_SENDER);
+  } catch { /* the marked continuation is refused by a host with the connector */ }
+  return true;
 }
