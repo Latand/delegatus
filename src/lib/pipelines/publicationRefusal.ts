@@ -25,6 +25,8 @@ const REFUSAL_FILE_CHARS = 1024 * 1024;
 const REFUSAL_FILES_KEPT = 8;
 const LINE_CHARS = 160;
 const NOTE_CHARS = 260;
+/** One long first diagnostic waits for the others' remaining lines past this. */
+const FIRST_DIAGNOSTIC_CHARS = 400;
 
 /** The head of `text` within `max`, marked where it was cut, never inside a
     character. */
@@ -144,7 +146,7 @@ function boundRefusedTests(output: string, tests: RefusedTest[], rest: string, l
     // What the other checks printed keeps a part, half of it when privacy
     // refused: its findings are nowhere else in this record.
     const reserve = Math.min(rest.length, Math.floor(spare / (publicationFailurePhase({ outputTail: output }) === "privacy" ? 2 : 4)));
-    spare = grow(kept, shown.map(test => test.diagnosed), spare - reserve) + reserve;
+    spare = grow(kept, shown.map((test, index) => Math.min(test.diagnosed, names[index]! + FIRST_DIAGNOSTIC_CHARS)), spare - reserve) + reserve;
     const withRest = Math.min(rest.length, spare);
     spare = grow(kept, shown.map(test => test.text.length), spare - withRest) + withRest;
   }
