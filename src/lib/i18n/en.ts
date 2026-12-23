@@ -3388,6 +3388,7 @@ export const en = {
   "render.compactPre": "{n}k tokens before",
   "render.stdinSession": "stdin → session {id}",
   "render.record": "record",
+  "render.document": "Document: {name}",
   "render.turnInterrupted": "Turn interrupted",
   "render.image": "image",
   "render.imageOutput": "image output",

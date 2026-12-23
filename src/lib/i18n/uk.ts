@@ -3350,6 +3350,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "render.compactPre": "{n}k токенів до",
   "render.stdinSession": "stdin → сесія {id}",
   "render.record": "запис",
+  "render.document": "Документ: {name}",
   "render.turnInterrupted": "Хід перервано",
   "render.image": "зображення",
   "render.imageOutput": "вивід зображення",

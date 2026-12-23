@@ -13,9 +13,10 @@ import { drawingRoom, openingLeft, readBoxes, shownScale } from "./diagramView";
 import { checkDiagramSvg, withDiagramGround } from "./diagramSvg";
 import { comparison } from "./cards";
 import { axisTitle, splitTitle } from "./Chart";
-import { REPEATED_NAMES } from "./evidence/repeatedNames";
+import { HIDDEN_SIZE, HUGE_NODES, REPEATED_NAMES } from "./evidence/repeatedNames";
 import { drawnBlocks, replayTranscript, sourceCauses, type Drawn } from "./replayHarness";
 import { parseCompare, parseMetrics, parseTimeline } from "@/lib/visual/schemas";
+import { readVisualCall } from "@/lib/visual/tool";
 
 const chart = (extra: Record<string, unknown> = {}) => JSON.stringify({ type: "line", title: "Cost", x: ["a", "b", "c"], series: [{ name: "One", data: [1, 2, 3] }], ...extra });
 const fence = (lang: string, body: string) => "```" + lang + "\n" + body + "\n```";
@@ -368,6 +369,23 @@ describe("diagram limits and the SVG allow-list", () => {
   test.each(REPEATED_NAMES.map(({ name, source }) => [name, source] as const))("text whose YAML repeats a value by name never reaches the renderer: %s", (_, source) => {
     expect(source.length).toBeLessThan(500);
     expect(diagramInputRefusal(source)).toBe("source_names");
+  });
+
+  test.each(HUGE_NODES.map(({ name, source }) => [name, source] as const))("a node that asks for a huge size never reaches the renderer: %s", (_, source) => {
+    expect(diagramInputRefusal(source)).toBe("node_size");
+    expect(readVisualCall({ kind: "mermaid", data: source })).toMatchObject({ ok: false, error: expect.stringContaining("w or h") });
+  });
+
+  test("a node's size is refused however YAML writes it, and one within the limit is drawn", () => {
+    const icon = (settings: string) => `flowchart TD\nA --> B@{ icon: "x:y", ${settings} }`;
+    for (const settings of [
+      "h: 1001", "h: 1e6", "h: 0xFFFFFF", "h: 1_000_000", "h: 100.0e5", "h: +100000", "h: .inf", "h: 40px", '"h":1000000', "'w': '1000000'", 'h: "100\\\n0000"',
+      "h: !!int 1000000", "h:\n  1000000", "\n  icon: x:y\n  h: 1000000\n", 'label: "}", h: 1000000', "h%%{init: {}}%%: 1000000", "w: 40, h: 1000000",
+    ]) expect([settings, diagramInputRefusal(icon(settings))]).toEqual([settings, "node_size"]);
+    for (const settings of ["h: 48", "w: 1000, h: 60.5", '"h": "80"', "\n  w: 40\n  h: 40\n"]) expect([settings, diagramInputRefusal(icon(settings))]).toEqual([settings, null]);
+    expect(diagramInputRefusal('flowchart TD\n  A["w: 5000 px"] --> B')).toBeNull();
+    /* The frame reads this one once it is parsed. */
+    expect(diagramInputRefusal(HIDDEN_SIZE.source)).toBeNull();
   });
 
   test("a title, a node's own settings and the signs of YAML names elsewhere are drawn", () => {

@@ -14,6 +14,8 @@ export const DIAGRAM_LIMITS = {
      state diagram took 1.3 to 2.2 s on the page's thread at 4x throttle and
      expired once (docs/design/intelligent-ui/README.md). */
   state: { nodes: 20, edges: 25 },
+  /** The width and height a node may ask for, in px. */
+  nodeSide: 1_000,
   /** Measured by the host; a late reply is dropped. */
   deadlineMs: 2_000,
   /** The reply's SVG, before the XML pass. */
@@ -38,6 +40,22 @@ const YAML_REUSED = /\*[^ \t\r\n,[\]{}]/;
  */
 export const diagramRepeatsByName = (source: string): boolean =>
   DIAGRAM_YAML.test(source) && YAML_NAMED.test(source) && YAML_REUSED.test(source);
+
+/* What Mermaid takes out of a source before it reads one. */
+const DIAGRAM_ASIDE = /%%\{[\s\S]*?\}%%|^[ \t]*%%[^\n]*$/gm;
+const NODE_SETTINGS = /@\{((?:"[^"]*"|[^"}])*)/g;
+const NODE_SIDE = /(?:^|[\s{,?])(["']?)[wh]\1\s*:\s*["']?(\d{1,4}(?:\.\d+)?(?![\w.+\\]))?/g;
+
+/**
+ * A node may ask for any size (`A@{ icon: "x", h: 1000000 }`), and the cost of
+ * a drawing grows with its size and not with what the limits above count: 114
+ * bytes held the page for over 30 s. True when a side is anything but a plain
+ * number within the limit. The frame checks the sides it parsed as well, for a
+ * key written in a way this does not read.
+ */
+export const diagramNodeTooLarge = (source: string): boolean =>
+  [...source.replace(DIAGRAM_ASIDE, "").matchAll(NODE_SETTINGS)].some(([, settings]) =>
+    [...settings!.matchAll(NODE_SIDE)].some(([, , side]) => side === undefined || Number(side) > DIAGRAM_LIMITS.nodeSide));
 
 /** Mermaid detector ids: `flowchart`/`graph`, `sequenceDiagram`, both state keywords. */
 export const DIAGRAM_ADMITTED_TYPES = ["flowchart-v2", "sequence", "stateDiagram"] as const;

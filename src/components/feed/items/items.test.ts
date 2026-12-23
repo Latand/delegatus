@@ -317,7 +317,7 @@ describe("which calls are folded", () => {
   });
 
   test("a call that still runs in a folded block is counted there", () => {
-    const rows = markBlocks(read("claude", [claude.call(1, "one", "Bash", { command: "a" }), claude.text(2, "Meanwhile.")], { running: true }), true);
+    const rows = markBlocks(read("codex", [codex.fn(1, "one", "exec_command", { cmd: "a" }), codex.text(2, "Meanwhile.")], { running: true }), true);
     expect(blocksOf(rows)[0]).toMatchObject({ open: false, running: 1 });
   });
 
@@ -346,6 +346,50 @@ describe("which calls are folded", () => {
 /* ------------------------------------------------- how calls and turns end */
 
 describe("how a call ends", () => {
+  test("a call left by a turn that never ended is unknown once the engine goes on without it", () => {
+    const start = (at: number, turn: string) => ({ type: "event_msg", timestamp: clock(at), payload: { type: "task_started", turn_id: turn } });
+    const turns: Record<Engine, { dead: object[]; steer: object; next: object[] }> = {
+      claude: { dead: [claude.person(0, "Run it."), claude.call(1, "dead", "Bash", { command: "make dead" })], steer: claude.person(5, "Hurry."),
+        next: [claude.call(31, "live", "Bash", { command: "make live" })] },
+      codex: { dead: [start(0, "t1"), codex.person(0, "Run it."), codex.fn(1, "dead", "exec_command", { cmd: "make dead" })], steer: codex.person(5, "Hurry."),
+        next: [start(30, "t2"), codex.person(30, "Again."), codex.fn(31, "live", "exec_command", { cmd: "make live" })] },
+    };
+    const states = (items: ConversationItem[]) => calls(items).map((item) => [item.id, item.state]);
+    for (const engine of ["claude", "codex"] as const) {
+      const { dead, steer, next } = turns[engine];
+      const lines = [...dead, steer, ...next].map((record) => JSON.stringify(record));
+      const reader = session(engine);
+      /* A message sent into the turn does not end its call. */
+      expect(states(reader.read(lines.slice(0, dead.length + 1), 0, { running: true }).items)).toEqual([["dead", "running"]]);
+      const both = [["dead", "unknown"], ["live", "running"]];
+      expect(states(reader.read(lines, 0, { running: true }).items)).toEqual(both);
+      expect(states(session(engine).read(lines, 0, { running: true }).items)).toEqual(both);
+      /* The older page arrives after the end of the conversation was read. */
+      const paged = session(engine);
+      paged.read(lines.slice(-1), lines.length - 1, { running: true });
+      expect(states(paged.read(lines, 0, { running: true }).items)).toEqual(both);
+    }
+  });
+
+  test("calls of one Claude message run together", () => {
+    const together = (at: number, callId: string) => ({ ...claude.call(at, callId, "Bash", { command: callId }), message: { id: "one-answer", role: "assistant", content: [{ type: "tool_use", id: callId, name: "Bash", input: { command: callId } }] } });
+    expect(calls(read("claude", [together(1, "a"), together(2, "b")], { running: true })).map((item) => item.state)).toEqual(["running", "running"]);
+  });
+
+  test("a stopped call stays stopped when the next turn runs", () => {
+    const items = read("claude", [claude.call(1, "one", "Bash", { command: "ls" }), claude.person(2, "[Request interrupted by user]"), claude.call(3, "two", "Bash", { command: "ls" })], { running: true });
+    expect(calls(items).map((item) => item.state)).toEqual(["cancelled", "running"]);
+  });
+
+  test("a message to another agent that was not delivered is a failed call with its reason", () => {
+    const answered = (content: unknown) => calls(read("claude", [claude.call(1, "to", "SendMessage", { to: "bob", summary: "short", message: "Look again" }), claude.result(2, "to", content)]))[0]!;
+    const refused = JSON.stringify({ success: false, message: "no such peer" });
+    for (const content of [refused, [{ type: "text", text: refused }]]) {
+      expect(answered(content)).toMatchObject({ state: "failed", cause: "no such peer" });
+    }
+    expect(answered(JSON.stringify({ success: true, message: "Sent" }))).toMatchObject({ state: "done", cause: "" });
+  });
+
   test("an interruption cancels what ran; a lost result is not called running", () => {
     const ran: Record<Engine, [object[], object]> = {
       claude: [[claude.call(1, "one", "Bash", { command: "bun test" })], claude.person(2, "[Request interrupted by user]")],
@@ -568,6 +612,37 @@ describe("a folded block's work", () => {
 /* ------------------------------------------------- nothing is lost */
 
 describe("records", () => {
+  test("neighbouring errors keep their own words, and only a repeated one is counted", () => {
+    for (const type of ["error", "warning", "stream_error"]) {
+      const lines = ["stream lost", "quota gone", "quota gone"].map((message, at) => JSON.stringify({ type: "event_msg", timestamp: clock(at), payload: { type, message } }));
+      const live = session("codex");
+      live.read(lines.slice(0, 1), 0, { running: true });
+      for (const reader of [live, session("codex")]) {
+        expect(reader.read(lines, 0, { running: false }).items).toMatchObject([{ summary: "stream lost", count: 1 }, { summary: "quota gone", count: 2 }]);
+      }
+    }
+  });
+
+  test("a document is part of the read that gave it, or named under the person's words", () => {
+    const data = "QUJD".repeat(50);
+    const pdf = { type: "document", source: { type: "base64", media_type: "application/pdf", data } };
+    const given = (at: number, content: object[], extra: object = {}) => ({ ...claude.person(at, ""), message: { role: "user", content }, ...extra });
+    const items = read("claude", [
+      claude.call(1, "one", "Read", { file_path: "/a.pdf" }), claude.result(2, "one", "PDF read"), given(2, [pdf], { isMeta: true }),
+      claude.call(3, "two", "Read", { file_path: "/b.pdf" }), claude.result(4, "two", "PDF read"), claude.text(5, "Both say the same."),
+    ]);
+    expect(items.map((item) => item.kind)).toEqual(["call", "call", "answer"]);
+    expect(markBlocks(items, false)).toHaveLength(2);
+    const sent = read("claude", [
+      given(1, [{ type: "text", text: "Read these." }, pdf, { ...pdf, title: "terms.pdf" }]), claude.text(2, "Done."), given(3, [pdf]),
+    ]);
+    expect(sent).toMatchObject([
+      { kind: "message", from: "person", text: "Read these.\n\nDocument: PDF\nDocument: terms.pdf" }, { kind: "answer" },
+      { kind: "message", from: "person", text: "Document: PDF" },
+    ]);
+    expect(JSON.stringify(sent)).not.toContain(data);
+  });
+
   test("an unknown record of either engine is a plain visible item", () => {
     const unknown: Record<Engine, object[]> = {
       claude: [{ type: "weather", timestamp: clock(1), degrees: 21 }, claude.part(2, { type: "hologram", value: "x" }), { type: "system", subtype: "novelty", timestamp: clock(3) }],

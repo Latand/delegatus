@@ -8,7 +8,7 @@ import { openFixture, serveEvidenceFixture } from "@/components/kanban/issue1695
 
 import { componentSpans } from "@/lib/visual/componentSpans";
 
-import { REPEATED_NAMES } from "./repeatedNames";
+import { HIDDEN_SIZE, HUGE_NODES, REPEATED_NAMES } from "./repeatedNames";
 import { examples, laneSchema, REAL_TEXT, sequence, stateDiagram, type Engine, type Lang } from "./examples";
 
 /*
@@ -1175,18 +1175,21 @@ export async function measureSafety(browser: Browser, server: VisualEvidenceServ
     } finally { await context.close(); }
   }
 
-  /* A few hundred bytes of YAML that stand for millions of values: each ends in
-     the failure row, the page never stops, and the diagram after them is drawn. */
-  {
+  /* A few hundred bytes that stand for millions of values, or for a drawing of
+     a million px: each ends in the failure row, the page never stops, and the
+     diagram after them is drawn. */
+  for (const [part, cases, budgetMs] of [
+    ["repeatedNames", REPEATED_NAMES, DIAGRAM_LIMITS.deadlineMs], ["hugeNodes", [...HUGE_NODES, HIDDEN_SIZE], 1_000],
+  ] as const) {
     const { context, page, pageErrors } = await open(browser, server, "view=bench&engine=claude", 1440, "light", "en");
     try {
       const watch = await watchHost(page);
-      const states = await drawAll(page, [...REPEATED_NAMES.map((attack) => attack.source), "flowchart TD\n  After --> Them"]);
+      const states = await drawAll(page, [...cases.map((attack) => attack.source), "flowchart TD\n  After --> Them"]);
       const { longestGapMs } = await watch();
-      result.repeatedNames = { longestGapMs, states: states.map((state, at) => ({ name: REPEATED_NAMES[at]?.name ?? "a neighbour", ...state })) };
-      if (states.slice(0, -1).some((state) => !state.raw)) failures.push(`YAML that repeats a value by name reached the renderer: ${JSON.stringify(states)}`);
-      if (states.at(-1)?.state !== "drawn") failures.push("the diagram beside YAML that repeats a value by name is not drawn");
-      if (longestGapMs > DIAGRAM_LIMITS.deadlineMs) failures.push(`YAML that repeats a value by name held the page for ${longestGapMs} ms`);
+      result[part] = { longestGapMs, states: states.map((state, at) => ({ name: cases[at]?.name ?? "a neighbour", ...state })) };
+      if (states.slice(0, -1).some((state) => !state.raw)) failures.push(`${part}: a hostile diagram has no failure row: ${JSON.stringify(states)}`);
+      if (states.at(-1)?.state !== "drawn") failures.push(`${part}: the diagram beside them is not drawn`);
+      if (longestGapMs > budgetMs) failures.push(`${part}: the page was held for ${longestGapMs} ms`);
       if (pageErrors.length) failures.push(`page errors: ${pageErrors.join(" | ")}`);
     } finally { await context.close(); }
   }

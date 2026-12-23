@@ -24,8 +24,19 @@ const CAUSE_MAX = 240;
 const CAUSE_LINE = /\b(?:error|failed|failure|fatal|exception|denied|not found|cannot|refused|timed? ?out)\b|^\s*(?:✗|×|FAIL)|^E\s/i;
 const NOT_A_CAUSE = /^(?:exit code \d+|process exited with code \d+)$/i;
 
+/** What `{"success":false,"message":"…"}` says: Claude's answer to a message nobody got. */
+function refusal(output: string): string {
+  if (!output.startsWith("{")) return "";
+  try {
+    const { success, message } = JSON.parse(output) as { success?: unknown; message?: unknown };
+    return success === false && typeof message === "string" ? message : "";
+  } catch { return ""; }
+}
+
 /** The line of a failed result that says why. */
 export function failureCause(output: string): string {
+  const refused = refusal(output);
+  if (refused) return label(refused, CAUSE_MAX);
   const lines = output.slice(-12_000).replace(/<\/?tool_use_error>/g, "").split("\n").map((line) => line.trim())
     .filter((line) => line && !NOT_A_CAUSE.test(line));
   return label(lines.find((line) => CAUSE_LINE.test(line)) ?? lines.at(-1) ?? "", CAUSE_MAX);
@@ -306,6 +317,7 @@ export function projectRows<Row extends Source>(rows: readonly Row[], options: P
       if (item && !row.key && recorded.has(item.key)) item = null;
     } else item = row.item ?? null;
     if (!item) continue;
+    if (entry?.unanswered && item.kind === "call" && item.state === "running") item = change(item, { state: "unknown" });
     const line = entry ? entry.src : row.src;
     const last = out.at(-1);
     const joins = last?.kind === "message" && messageLine !== undefined && messageLine === line;
@@ -326,7 +338,9 @@ export function projectRows<Row extends Source>(rows: readonly Row[], options: P
     } else messageLine = undefined;
     /* Codex can write one thought as an event and as an item. */
     if (item.kind === "thought" && last?.kind === "thought" && last.text === item.text) continue;
-    if (item.kind === "unknown" && last?.kind === "unknown" && item.recordType && last.recordType === item.recordType) {
+    /* Only a record that says the same is counted; one that says something else has its own row. */
+    if (item.kind === "unknown" && last?.kind === "unknown" && item.recordType && last.recordType === item.recordType
+      && last.summary === item.summary && last.body === item.body) {
       out[out.length - 1] = { ...last, count: last.count + item.count };
       continue;
     }

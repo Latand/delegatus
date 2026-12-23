@@ -133,7 +133,7 @@ export type UnknownItem = Base & {
   recordType: string;
   summary: string;
   body: string;
-  /** Neighbouring records of one unknown type are one item. */
+  /** Neighbouring records that say the same are one item. */
   count: number;
 };
 

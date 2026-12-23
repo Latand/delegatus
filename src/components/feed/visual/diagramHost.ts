@@ -1,5 +1,5 @@
 import {
-  DIAGRAM_FRAME_BASE, DIAGRAM_FRAME_ENTRY, DIAGRAM_FRAME_SANDBOX, DIAGRAM_LIMITS, diagramRepeatsByName,
+  DIAGRAM_FRAME_BASE, DIAGRAM_FRAME_ENTRY, DIAGRAM_FRAME_SANDBOX, DIAGRAM_LIMITS, diagramNodeTooLarge, diagramRepeatsByName,
   type DiagramBox, type DiagramReply, type DiagramRequest, type DiagramTheme,
 } from "@/diagram-frame/protocol";
 
@@ -51,6 +51,7 @@ export function diagramInputRefusal(source: string): string | null {
   if (new TextEncoder().encode(source).length > DIAGRAM_LIMITS.sourceBytes) return "source_bytes";
   if (source.split("\n").length > DIAGRAM_LIMITS.sourceLines) return "source_lines";
   if (diagramRepeatsByName(source)) return "source_names";
+  if (diagramNodeTooLarge(source)) return "node_size";
   return null;
 }
 

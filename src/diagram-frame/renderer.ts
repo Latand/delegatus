@@ -155,6 +155,10 @@ let renders = 0;
 /** What a reader must see whole: nodes, participants, and the words on the lines. */
 const READ = ".node, rect.actor, .edgeLabel, .messageText, .note, .cluster-label";
 
+/** Most points read along the lines of one drawing, and most places tried for one title: a long line is read in longer steps. */
+const LINE_POINTS = 4_000;
+const TITLE_PLACES = 500;
+
 /** What a group's title keeps clear of lines and of their labels. */
 const TITLE_CLEAR = 4;
 
@@ -168,11 +172,12 @@ function clearTitles(root: SVGSVGElement, ground: string): boolean {
   const titles = [...root.querySelectorAll<SVGGElement>(".cluster-label")].filter((title) => title.textContent?.trim());
   if (!titles.length) return false;
   const spots: DOMRect[] = [...root.querySelectorAll(".edgeLabel")].map((label) => label.getBoundingClientRect()).filter((box) => box.width > 1);
-  for (const path of root.querySelectorAll<SVGPathElement>(".edgePaths path")) {
+  const paths = [...root.querySelectorAll<SVGPathElement>(".edgePaths path")].map((path) => ({ path, length: path.getTotalLength() }));
+  const step = Math.max(3, paths.reduce((sum, { length }) => sum + length, 0) / LINE_POINTS);
+  for (const { path, length } of paths) {
     const to = path.getScreenCTM();
     if (!to) continue;
-    const length = path.getTotalLength();
-    for (let at = 0; at <= length; at += 3) {
+    for (let at = 0; at <= length; at += step) {
       const point = path.getPointAtLength(at).matrixTransform(to);
       spots.push(new DOMRect(point.x, point.y, 0, 0));
     }
@@ -192,7 +197,7 @@ function clearTitles(root: SVGSVGElement, ground: string): boolean {
     const middle = (Math.min(...first.map((node) => node.left)) + Math.max(...first.map((node) => node.right))) / 2;
     const wanted = Math.max(from, Math.min(to, middle - words.width / 2));
     const places = [wanted];
-    for (let left = from; left <= to; left += 4) places.push(left);
+    for (let left = from; left <= to; left += Math.max(4, (to - from) / TITLE_PLACES)) places.push(left);
     places.sort((a, b) => Math.abs(a - wanted) - Math.abs(b - wanted));
     const free = places.find((left) => !crossed(left));
     if (free !== undefined) title.setAttribute("transform", `translate(${free - words.left}, 0) ${title.getAttribute("transform") ?? ""}`);
@@ -275,11 +280,14 @@ async function draw(request: DiagramRequest): Promise<DiagramReply> {
         return { ...base, ok: false, error: "over_limit", type, counts };
       }
     } else {
-      const data = call<{ nodes?: unknown[]; edges?: unknown[] }>(db, "getData");
+      const data = call<{ nodes?: { assetWidth?: number; assetHeight?: number }[]; edges?: unknown[] }>(db, "getData");
       if (!Array.isArray(data?.nodes) || !Array.isArray(data?.edges)) throw new Error("count_unreadable");
       counts = { nodes: data.nodes.length, edges: data.edges.length };
       const limit = type === "stateDiagram" ? DIAGRAM_LIMITS.state : DIAGRAM_LIMITS.flowchart;
-      if (counts.nodes > limit.nodes || counts.edges > limit.edges) return { ...base, ok: false, error: "over_limit", type, counts };
+      if (counts.nodes > limit.nodes || counts.edges > limit.edges
+        || data.nodes.some((node) => [node.assetWidth, node.assetHeight].some((side) => side !== undefined && !(side <= DIAGRAM_LIMITS.nodeSide)))) {
+        return { ...base, ok: false, error: "over_limit", type, counts };
+      }
     }
   } catch {
     return { ...base, ok: false, error: "count_unreadable", type };

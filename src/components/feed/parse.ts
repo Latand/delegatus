@@ -318,6 +318,8 @@ export interface FeedEntry {
   item: Item;
   /** Receipt-to-completion total attached to the response that closed a turn. */
   responseDurationMs?: number;
+  /** On a call with no result: the engine has gone on without one, so none is coming. */
+  unanswered?: true;
   /**
    * WHICH delivery wrote this row, as the record itself says (#1950 round 2):
    * the `dedup` token on the Codex structured-user marker, carried unchanged
@@ -564,6 +566,19 @@ function rec(value: unknown): Record<string, unknown> {
 
 function arr(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? value.filter((x): x is Record<string, unknown> => x && typeof x === "object" && !Array.isArray(x)) : [];
+}
+
+/** A message whose documents are named under its words: their data is never text to read. */
+function withDocumentNames(parts: Record<string, unknown>[]): Record<string, unknown>[] {
+  const names = parts.filter((part) => part.type === "document").map((part) => {
+    const source = rec(part.source);
+    return tr("render.document", { name: textPart(part.title) || textPart(source.media_type).split("/").pop()!.toUpperCase() || textPart(source.type) });
+  });
+  if (!names.length) return parts;
+  const rest = parts.filter((part) => part.type !== "document");
+  const words = rest.findLastIndex((part) => part.type === "text" && textPart(part.text).trim() && !looksLikeBlob(textPart(part.text)));
+  const named = { type: "text", text: [words < 0 ? "" : textPart(rest[words]!.text), names.join("\n")].filter(Boolean).join("\n\n") };
+  return words < 0 ? [...rest, named] : rest.map((part, index) => index === words ? named : part);
 }
 
 function jsonRecord(value: string): Record<string, unknown> | null {
@@ -1531,6 +1546,9 @@ interface StoredEntry {
   /** The engine id of the message record that produced this row, whatever
       kind the row has; two records naming one id are one delivery. */
   deliveryId?: string;
+  /** The Claude message that made this row. Every call of one is answered
+      before the next one begins. */
+  answerId?: string;
 }
 
 interface CallRec {
@@ -1813,6 +1831,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     turnResponseSeq: number | null;
     turnFailed: boolean;
     failedResponseSeq: number | null;
+    /** Where the last Codex turn began. */
+    codexTurnSrc: number | null;
     latestTurnTimestamp: number | null;
     unstructuredUsers: CodexUserRefs | null;
   } = {
@@ -1821,7 +1841,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     codexAssistantRecord: null, codexCompacted: null,
     turnStartedAt: null, turnHasStart: false, turnStartedSrc: null, turnOpen: false,
     turnResponseSeq: null, turnFailed: false, failedResponseSeq: null,
-    latestTurnTimestamp: null, unstructuredUsers: null,
+    codexTurnSrc: null, latestTurnTimestamp: null, unstructuredUsers: null,
   };
   const frontier = history?.fields("frontier", initialFrontier, {
     execWindow: value => value && ({ ...value, remaining: value.remaining.slice(), seen: new Set(value.seen) }),
@@ -1915,6 +1935,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   /** The engine id of the Claude message record being rendered, stamped on
       every row its text and pictures push. */
   let recordDeliveryId: string | undefined;
+  /** The id of the Claude answer being rendered, stamped the same way. */
+  let recordAnswerId: string | undefined;
   /** Absolute index just past the last consumed line; null before first feed. */
   let consumedEnd: number | null = null;
   /** Window start of the previous feed — a start that moved backwards means
@@ -1997,7 +2019,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     if (nativeRecordKey && (item.kind === "user" || item.kind === "tmsg")) nativeUserRefs.set(item, nativeRecordKey);
     const seq = nextPushSeq();
     const entry = { seq, bornSrc: curSrc, src: curSrc, item,
-      ...(submissionDedup ? { submissionDedup } : {}), ...(recordDeliveryId ? { deliveryId: recordDeliveryId } : {}) };
+      ...(submissionDedup ? { submissionDedup } : {}), ...(recordDeliveryId ? { deliveryId: recordDeliveryId } : {}),
+      ...(recordAnswerId ? { answerId: recordAnswerId } : {}) };
     if (storedRows) { storedRows.set(String(seq), entry); history!.emitted(); }
     else { entries.push(entry); pushSeq += 1; }
     emittedThisRecord.push(seq);
@@ -3265,7 +3288,10 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       if (p.type === "agent_message" && p.message) {
         return addCodexAssistant("event-agent", ts, textPart(p.message));
       }
-      if (p.type === "task_started") return addSvc(textPart(p.type));
+      if (p.type === "task_started") {
+        frontier.codexTurnSrc = curSrc;
+        return addSvc(textPart(p.type));
+      }
       if (p.type === "task_complete") {
         /* A turn that died on the provider says so here and nowhere else: the
            record that closed it is the only evidence in the transcript. */
@@ -3462,6 +3488,9 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     setEntry(idx, { ...entryAt(idx), item: call.event });
     snapshot = null;
   };
+  /* `SendMessage` marks no error when nobody got the message; its answer says so. */
+  const undelivered = (callId: string, output: string): boolean =>
+    calls.get(callId)?.event.tool === "SendMessage" && jsonRecord(output)?.success === false;
   /* The call whose picture result the last record carried: Claude Code writes
      the picture's dimension note as an isMeta user record right after it. */
   let imageResultId: string | null = null;
@@ -3469,6 +3498,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     const ts = record.timestamp;
     const followsImage = imageResultId;
     imageResultId = null;
+    recordAnswerId = undefined;
     /* A subagent's own records belong to a different conversation's context. */
     const sidechain = record.isSidechain === true;
     if (record.type === "attachment" && !sidechain && CONTEXT_ATTACHMENT_TYPES.has(textPart(rec(record.attachment).type))) ledger.contaminate();
@@ -3524,12 +3554,16 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       if (typeof content === "string") asDelivery(() => addUserText(ts, content, isHarness, deliveredMessage));
       else {
         const startedAgent = textPart(rec(obj.toolUseResult).agentId);
-        for (const part of arr(content)) {
+        const all = arr(content);
+        /* A document that comes with a result, or in the harness's own record after it, is what a Read gave the model. */
+        const ofRead = obj.isMeta === true || all.some((part) => part.type === "tool_result");
+        for (const part of ofRead ? all : withDocumentNames(all)) {
           if (part.type === "text") asDelivery(() => addUserText(ts, textPart(part.text), isHarness, deliveredMessage));
+          else if (part.type === "document") addSvc("document");
           else if (part.type === "image") asDelivery(() => pushImage(part, fileWrap, ownPictures));
           else if (part.type === "tool_result") {
             if (typeof part.content === "string") {
-              addOutput(textPart(part.tool_use_id), part.content, part.is_error === true, undefined, ts);
+              addOutput(textPart(part.tool_use_id), part.content, part.is_error === true || undelivered(textPart(part.tool_use_id), part.content), undefined, ts);
               if (startedAgent) nameStartedAgent(textPart(part.tool_use_id), startedAgent);
               continue;
             }
@@ -3542,7 +3576,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
             const output = pictures
               ? toolOutputFromBlocks(inner, (image) => (pictures === 1 ? withFileDimensions(image, fileWrap) : image))
               : { text: inner.map((x) => textPart(x.text)).join(" ") };
-            addOutput(textPart(part.tool_use_id), output.text, part.is_error === true, undefined, ts, output.blocks,
+            addOutput(textPart(part.tool_use_id), output.text, part.is_error === true || undelivered(textPart(part.tool_use_id), output.text), undefined, ts, output.blocks,
               output.rasters ?? pictures);
             if (startedAgent) nameStartedAgent(textPart(part.tool_use_id), startedAgent);
             if (pictures) imageResultId = textPart(part.tool_use_id) || null;
@@ -3569,6 +3603,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
         return addTurnError(ts, { reason: AUTH_TURN_ERROR_CODES.has(code) ? "auth" : "other", code: code || null, withheld: false,
           ...(text ? { text: redactTranscriptText(text).slice(0, OUTPUT_OK_MAX) } : {}) });
       }
+      recordAnswerId = sidechain ? undefined : textPart(message.id) || undefined;
       for (const part of arr(message.content)) {
         if (counted && part.type === "tool_use" && textPart(part.id)) ledger.member(textPart(part.id));
         if (part.type === "text" && textPart(part.text).trim()) {
@@ -3995,6 +4030,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     frontier.turnResponseSeq = null;
     frontier.turnFailed = false;
     frontier.failedResponseSeq = null;
+    frontier.codexTurnSrc = null;
     frontier.latestTurnTimestamp = null;
     snapshot = null;
     /* The sequential parser keeps counting across resets for fallback IDs. */
@@ -4210,6 +4246,22 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     }
     const visibleEntries = entries.filter(entry => !(entry.item.kind === "tool" && representedExecs.has(entry.item.id))
       && !repeatedDeliveries.has(entry.bornSrc));
+    /* A turn can die with no record of its end. A call it left with no result
+       is over once Codex begins another turn or Claude another message; a
+       message the person sends meanwhile does not end it, and a stopped one is
+       told by the notice after it. */
+    const unanswered = new Set<StoredEntry>();
+    let open: StoredEntry[] = [];
+    for (const entry of visibleEntries) {
+      if (entry.answerId && open.length) open = open.filter((call) => {
+        if (!call.answerId || call.answerId === entry.answerId) return true;
+        unanswered.add(call);
+        return false;
+      });
+      if (entry.item.kind === "tool" && entry.item.status === "run") open.push(entry);
+      else if (entry.item.kind === "note" && entry.item.event === "interrupted") open = [];
+    }
+    for (const call of open) if (frontier.codexTurnSrc !== null && call.bornSrc < frontier.codexTurnSrc) unanswered.add(call);
     const out: FeedEntry[] = [];
     const anchorOrdinals = new Map<string, number>();
     /* A thought keeps the place it was born at: its later echoes move `src`. */
@@ -4236,6 +4288,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       key: rowKey(entry),
       item: entry.item,
       ...(entry.responseDurationMs !== undefined ? { responseDurationMs: entry.responseDurationMs } : {}),
+      ...(unanswered.has(entry) ? { unanswered: true as const } : {}),
       ...(entry.submissionDedup ? { submissionDedup: entry.submissionDedup } : {}),
       ...(entry.deliveryId && entry.item.kind === "image" ? { deliveryId: entry.deliveryId } : {}),
       src: entry.bornSrc,

@@ -224,6 +224,7 @@ under its status line; what is refused before it became a message stays in the f
 | Floating voice head in a conversation | the row over the field; "Show voice" under ⋯ in the header |
 | Agent's status over the field | the live point at the end of the line |
 | Folder, exit code, start and end time on a command's card | the first row of the opened call, also when the command printed nothing |
+| Replay and retryable marks on a Delegatus call | in its opened result |
 | Card of a scheduled wake-up: the time | the call's line, "Wake up later: check CI · at 14:20" |
 | The same card: its countdown, the mark that a later one replaced it, its own "wake-up plan" heading | removed; the reason and the prompt are in the opened call |
 
@@ -256,12 +257,17 @@ reader's language (`titles.ts`, en and uk).
 
 A call ends as done, failed (with its cause), cancelled (refused, or stopped by
 the person) or unknown (its turn ended and no result was recorded). Nothing is
-"running" once its turn is over.
+"running" once its turn is over. A turn can die with no record of its end: its
+call is unknown from the next Codex `task_started`, or from the next Claude
+message by its id, because Claude answers every call of one message before it
+begins another. A message the person sends meanwhile ends nothing. A
+`SendMessage` answered with `"success": false` is failed, with the reason it gives.
 
 Bookkeeping is a closed list in each adapter: usage, settings, reminders added
 to the prompt, stream deltas and tool definitions being loaded (`ToolSearch`,
-`tool_search_call`). Neighbouring unknown records of one type are one item with
-a count.
+`tool_search_call`), and the document a `Read` of a PDF gives the model. One the
+person sent is named under their words. Neighbouring unknown records that say
+the same are one item with a count; one that says something else has its own row.
 
 A Codex script (`exec`) records each operation it ran as a call of its own. The
 script's row would repeat them, so it gives them its place and its context

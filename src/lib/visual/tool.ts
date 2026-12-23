@@ -1,6 +1,6 @@
 import type { z } from "zod";
 
-import { DIAGRAM_LIMITS, diagramRepeatsByName } from "@/diagram-frame/protocol";
+import { DIAGRAM_LIMITS, diagramNodeTooLarge, diagramRepeatsByName } from "@/diagram-frame/protocol";
 
 import { COMPONENT_LANGUAGES } from "./componentSpans";
 import { chartFault, chartSchema, compareFault, compareSchema, metricsSchema, tableFault, tableSchema, timelineSchema } from "./schemas";
@@ -66,6 +66,7 @@ function diagram(source: string): string | null {
   if (lines.length > DIAGRAM_LIMITS.sourceLines) return `data has ${lines.length} lines, at most ${DIAGRAM_LIMITS.sourceLines}`;
   if (lines.some((line) => /^\s*```/.test(line))) return "data holds a ``` line; send the diagram's text alone";
   if (diagramRepeatsByName(source)) return "data repeats a YAML value by name (&name, *name); write each value out";
+  if (diagramNodeTooLarge(source)) return `data gives a node a w or h that is not a plain number up to ${DIAGRAM_LIMITS.nodeSide}`;
   const first = lines.map((line) => line.trim()).find((line) => line && !line.startsWith("%%")) ?? "";
   return DIAGRAM_START.test(first) ? null : "data must begin with flowchart, sequenceDiagram or stateDiagram-v2";
 }

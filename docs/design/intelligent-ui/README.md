@@ -14,7 +14,7 @@ inside one message.
 | Block | Drawn as | Limits |
 |---|---|---|
 | ```` ```chart ```` with one JSON object | Line, bar (grouped or stacked), area or scatter chart: axes, tooltip, a legend that hides a series, a table view | 16 KiB, 8 series, 400 points per series and 2,000 in all, strings of 120 characters, numbers within 1e15 |
-| ```` ```mermaid ```` | `flowchart`/`graph`, `sequenceDiagram`, `stateDiagram-v2`, laid out in a sandboxed frame and shown as an image | 4 KiB and 50 lines; flowchart 50 nodes and 40 edges, sequence 60 entries and 12 participants, state 20 nodes and 25 edges; 2 s per render; no YAML value repeated by name |
+| ```` ```mermaid ```` | `flowchart`/`graph`, `sequenceDiagram`, `stateDiagram-v2`, laid out in a sandboxed frame and shown as an image | 4 KiB and 50 lines; flowchart 50 nodes and 40 edges, sequence 60 entries and 12 participants, state 20 nodes and 25 edges; 2 s per render; no YAML value repeated by name; a node's `w` and `h` up to 1,000 px |
 | A pipe table | The same table with sortable columns (text, number, date) and the first column pinned | 500 rows; a table with unequal rows is not sortable |
 | ```` ```timeline ```` | Events with a time, a label, a note and a state word | 40 events |
 | ```` ```metrics ```` | One to six figures with a change and what it is measured against | 6 items |
@@ -64,6 +64,11 @@ The frame shares the page's thread, so the 2 s limit cannot stop a renderer that
 front matter and its `@{…}` data as YAML, where a value named once (`&a`) and repeated (`*a`) can grow to millions of
 copies from a few hundred characters. A diagram that repeats a value by name is therefore refused before it reaches
 the frame, in a block and in `show_visual`. Plain front matter, such as a title, is drawn.
+
+A node may also ask for any size (`A@{ icon: "x", h: 1000000 }`), and the longer the lines of a drawing the longer it
+takes to place a group's title clear of them. A `w` or `h` that is not a plain number up to 1,000 is refused in the
+same two places, and once more in the frame after it is parsed. The frame reads at most 4,000 points along the lines of
+one drawing, so a drawing made huge in another way stays bounded too.
 
 A block that cannot be drawn keeps its text under one line that says why: the data is invalid, the block was cut off,
 it is too large, there are too many, the type is not supported, or drawing took too long.
