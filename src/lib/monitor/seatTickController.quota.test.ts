@@ -44,8 +44,8 @@ function quotaSeat(engine: Engine, root: string, options: { restarted?: boolean;
     fs.writeFileSync(transcript, "");
   }
   /** A native turn in the transcript and how it ended. */
-  const nativeTurn = (text: string, startedAt: number, ending: "answered" | "refused" | "signed-out") => {
-    const endedAt = startedAt + 1000;
+  const nativeTurn = (text: string, startedAt: number, ending: "answered" | "refused" | "signed-out", lastsMs = 1000) => {
+    const endedAt = startedAt + lastsMs;
     const signedOut = ending === "signed-out";
     const rows = engine === "claude" ? [
       { type: "user", timestamp: iso(startedAt), message: { role: "user", content: text } },
@@ -65,9 +65,9 @@ function quotaSeat(engine: Engine, root: string, options: { restarted?: boolean;
       turn: { state: "terminal", source: "assistant", terminalAt: iso(endedAt) }, observedAt: iso(endedAt) }]);
   };
   /** One delivered request and how its turn ended. */
-  const turn = (key: string, startedAt: number, ending: "answered" | "refused" | "signed-out") => {
+  const turn = (key: string, startedAt: number, ending: "answered" | "refused" | "signed-out", lastsMs?: number) => {
     const text = `Inspect ${key}.`;
-    nativeTurn(text, startedAt, ending);
+    nativeTurn(text, startedAt, ending, lastsMs);
     const conversationId = registry.conversationForPath(transcript)!.id;
     const now = Date.now();
     setSystemTime(startedAt - 1);
@@ -81,6 +81,17 @@ function quotaSeat(engine: Engine, root: string, options: { restarted?: boolean;
     const conversationId = registry.conversationForPath(transcript)!.id;
     beginOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "seat", mandate: "Coordinate the work.", mode: "existing", engine, model, now: iso(NOW - 30 * MINUTE) });
     if (completeOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "seat", conversationId, path: transcript, now: iso(NOW - 30 * MINUTE) }).kind !== "activated") throw new Error("the seat was not designated");
+  };
+  /** The operator moves the seat to a new conversation on `accountId`, whose
+   * handoff turn is still running. */
+  const movedTo = (accountId: string, at: number) => {
+    const successor = path.join(root, "successor.jsonl");
+    fs.writeFileSync(successor, `${JSON.stringify({ type: "user", timestamp: iso(at), message: { role: "user", content: "Take the seat over." } })}\n`);
+    registry.reconcileConversations([{ engine, path: successor, accountId, launchProfile: emptyLaunchProfile({ cwd: root, project: PROJECT, model }),
+      turn: { state: "busy", source: "assistant", terminalAt: null }, observedAt: iso(at) }]);
+    const conversationId = registry.conversationForPath(successor)!.id;
+    beginOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "moved", mandate: "Coordinate the work.", mode: "existing", engine, model, now: iso(at) });
+    if (completeOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "moved", conversationId, path: successor, now: iso(at) }).kind !== "activated") throw new Error("the seat was not moved");
   };
   const client = { ...journalClient(journal), readSnapshot: async () => journal.snapshot() };
   const ports = defaultSeatQuotaRecoveryPorts(() => client as never);
@@ -109,7 +120,7 @@ function quotaSeat(engine: Engine, root: string, options: { restarted?: boolean;
     return { chat: "owner", chatId: "1", messageIds: [1], sentAt: iso(Date.now()) } as never;
   } };
   return {
-    rig, ports, sample, turn, nativeTurn, seated, moves, continuations,
+    rig, ports, sample, turn, nativeTurn, seated, movedTo, moves, continuations,
     tick: () => runSeatTickCheck(PROJECT, rig.deps),
     /** What the owner's chat received: the bot posts one message per request id. */
     telegram: () => {
@@ -417,6 +428,63 @@ if (RESTARTED) {
         await seat.tick();
       }
       expect(notices(seat)).toEqual({ forms: claude ? ["closed"] : [], operator: claude ? ["resumed"] : ["stopped", "resumed"], legatus: ["stopped", "resumed"] });
+    } finally { seat.close(); }
+  }));
+
+  test.each([["at 10%", { usedPercent: 10 }], ["with no reading", null]] as const)("a refused Claude seat the operator moved to another account %s asks nothing about the old one", (_name, weekly) => isolated(async root => {
+    const seat = quotaSeat("claude", root);
+    try {
+      seatLegatus();
+      seat.turn("first", NOW - 3000, "refused");
+      seat.seated();
+      seat.sample("own", { usedPercent: 100 }, null);
+      expect((await seat.tick())?.detail).toContain("«own»");
+      expect(notices(seat)).toEqual({ forms: ["requested"], operator: [], legatus: ["stopped"] });
+      mutateClaudeAccountDecisions(rows => { rows[0]!.state = "answered"; });
+
+      seat.movedTo("spare", NOW + MINUTE);
+      for (const at of [NOW + 5 * MINUTE, NOW + 10 * MINUTE]) {
+        setSystemTime(at);
+        seat.sample("own", { usedPercent: 100 }, null);
+        if (weekly) seat.sample("spare", weekly, null);
+        const record = await seat.tick();
+        expect(orchestratorSeatFor(PROJECT).active?.seatEpoch).toBe(record!.seatEpoch!);
+        expect(readSeatQuotaObligation(PROJECT)).toMatchObject({ state: "owed", accountId: "own", seat: { seatEpoch: record!.seatEpoch } });
+        expect(record?.detail).not.toContain("«own»");
+        expect(notices(seat)).toEqual({ forms: ["closed"], operator: [], legatus: ["stopped"] });
+      }
+    } finally { seat.close(); }
+  }));
+
+  test.each(["a delivered request", "a background turn"] as const)("a Claude seat refused again in %s that started before a check saw the account answer gets its own form", second => isolated(async root => {
+    const seat = quotaSeat("claude", root);
+    const later = NOW / 1000 + 7 * 24 * 3600;
+    try {
+      seatLegatus();
+      seat.turn("first", NOW - 3000, "refused");
+      seat.seated();
+      seat.sample("own", { usedPercent: 100 }, null);
+      expect((await seat.tick())?.verdict).toBe("refused");
+      expect(readClaudeAccountDecisions()).toMatchObject([{ state: "requested", resetsAt: RESET }]);
+      mutateClaudeAccountDecisions(rows => { rows[0]!.state = "answered"; });
+
+      setSystemTime(NOW + 61 * MINUTE);
+      seat.sample("own", { usedPercent: 1 }, null, Date.now(), later);
+      await seat.tick();
+      expect(seat.continuations).toHaveLength(1);
+      // No check runs in the second between the answered turn and the next one.
+      const answeredFrom = NOW + 61 * MINUTE + 1000;
+      seat.nativeTurn(seat.continuations[0]!, answeredFrom, "answered", 30 * MINUTE);
+      const nextFrom = answeredFrom + 30 * MINUTE + 1000;
+      if (second === "a delivered request") seat.turn("second", nextFrom, "refused", 20 * MINUTE);
+      else seat.nativeTurn("Background task finished.", nextFrom, "refused", 20 * MINUTE);
+      for (let at = NOW + 115 * MINUTE; at <= NOW + 125 * MINUTE; at += 5 * MINUTE) {
+        setSystemTime(at);
+        seat.sample("own", { usedPercent: 100 }, null, at, later);
+        expect((await seat.tick())?.verdict).toBe("refused");
+        expect(readClaudeAccountDecisions()).toMatchObject([{ state: "closed", resetsAt: RESET },
+          { state: "requested", resetsAt: later, work: { refusedAt: nextFrom + 20 * MINUTE } }]);
+      }
     } finally { seat.close(); }
   }));
 

@@ -873,9 +873,12 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
   const answeredAt = evidence.turn === "terminal" && !evidence.terminalProviderMessage ? evidence.message?.ts ?? null : null;
   ports.reportWakes?.({ kind: "turn", conversationId: seat.conversationId, accountId: observation.accountId, answeredAt });
   /* The form of a refused Claude seat ends on the same evidence as the stop,
-     whatever became of the obligation: cancelled, failed or never recorded. */
+     whatever became of the obligation: cancelled, failed or never recorded.
+     Any output after the refusal counts: a later request may have started, or
+     been refused, before a check could see the answered turn as the last one. */
+  const outputAt = evidence.lastAgentOutputAt ?? 0;
   endClaudeSeatLimitEpisodes(projectAliasKeys(project), (work, accountId, refusedAt) => work.conversationId !== seat.conversationId
-    || accountId !== observation.accountId || (answeredAt ?? 0) > refusedAt, "the seat's account answered or the seat changed", ports.now());
+    || accountId !== observation.accountId || Math.max(answeredAt ?? 0, outputAt) > refusedAt, "the seat's account answered or the seat changed", ports.now());
   if (row?.state === "settled" && row.reason !== EPISODE_ENDED
     && (row.seat.conversationId !== seat.conversationId || (answeredAt ?? 0) > Math.max(row.cutAt, row.refusedAgain?.at ?? 0))) {
     const ended = row;
@@ -968,12 +971,17 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
   }
   /* Every refusal that holds the wakes is reported. A Claude seat also asks the
      operator from the first such check, and each later refusal belongs to that
-     form until the account answers. */
+     form until the account answers. A seat moved to another account still owes
+     the old account's request, and that asks nothing about the new one. */
   const hold = async (held: SeatProviderRefusal) => {
-    const asked = claudeStays ? claudeSeatLimitEpisode(seat.conversationId, held.accountId) : null;
-    const refusal = asked ? { ...held, episode: asked.episode, refusedAt: asked.refusedAt ?? held.refusedAt } : held;
+    const asks = claudeStays && held.accountId === observation.accountId;
+    const asked = asks ? claudeSeatLimitEpisode(seat.conversationId, held.accountId) : null;
+    // The obligation may still name a stretch that output has ended.
+    const cutAt = asks && !asked && outputAt > held.refusedAt ? cut(observation) : null;
+    const refusal = asked ? { ...held, episode: asked.episode, refusedAt: asked.refusedAt ?? held.refusedAt }
+      : cutAt !== null ? { ...held, episode: `cut-${seat.conversationId}-${cutAt}`, refusedAt: cutAt } : held;
     ports.reportWakes?.({ kind: "refused", refusal });
-    if (!claudeStays) return;
+    if (!asks) return;
     const { episode, refusedAt, accountId, resetsAt } = refusal;
     requestClaudeAccountDecision({ work: { kind: "seat", project: canonicalProject(project), seatEpoch: seat.seatEpoch,
       conversationId: seat.conversationId, episode, refusedAt }, accountId, problem: "limit", resetsAt, now: ports.now() });
