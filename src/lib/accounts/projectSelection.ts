@@ -120,7 +120,9 @@ export type ProjectAccountSelection =
   | { kind: "available"; accountId: string | null }
   | { kind: "not_allowed"; accountId: string; allowedAccountIds: string[] }
   | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[] }
-  | { kind: "unavailable"; allowedAccountIds: string[] }
+  /** `signInAgain`: the consulted accounts whose sign-in lacks its token or
+      its plan, so a refusal can say which ones to repair. */
+  | { kind: "unavailable"; allowedAccountIds: string[]; signInAgain?: string[] }
   /** The account the work names is hidden by the operator («Сховати»). Never
       substituted: the work waits until somebody names another account or
       shows this one again. */
@@ -265,9 +267,9 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
   );
   if (selected.kind === "available") return selected;
   const consulted = requestedId ? [requestedId] : (allowed ?? permitted.map((account) => account.id)).filter((id) => !inactive.has(id));
-  return selected.kind === "exhausted"
-    ? { kind: "exhausted", resetsAt: selected.resetsAt, allowedAccountIds: consulted }
-    : { kind: "unavailable", allowedAccountIds: consulted };
+  if (selected.kind === "exhausted") return { kind: "exhausted", resetsAt: selected.resetsAt, allowedAccountIds: consulted };
+  const signInAgain = permitted.filter((account) => account.credentialGap && consulted.includes(account.id)).map((account) => account.id);
+  return { kind: "unavailable", allowedAccountIds: consulted, ...(signInAgain.length ? { signInAgain } : {}) };
 }
 
 /**
@@ -292,6 +294,11 @@ export interface AutomaticAccountTargetInput {
   engine: BindingEngine;
   /** The account the machine already settled on, for everything at once. */
   targetId: string;
+  /** The catalog's rows for the project's accounts, read before the writer.
+      They say whether a primary account can work at all, which decides whether
+      a fallback target still has to wait for it. Omitted counts every primary
+      as signed in, and the work stays where it is. */
+  accounts?: readonly SelectionAccount[];
   observations: readonly DurableQuotaObservation[];
   bindings: readonly AccountProjectBinding[];
   /** The model this launch names, so capacity is judged on the window that
@@ -303,7 +310,7 @@ export interface AutomaticAccountTargetInput {
   inactiveIds?: readonly string[];
 }
 
-type OneAccountInput = Omit<AutomaticAccountTargetInput, "targetId" | "bindings">;
+type OneAccountInput = Omit<AutomaticAccountTargetInput, "targetId" | "bindings" | "accounts">;
 
 /** The paid-credit guard on one account, unless Turbo's approval covers it for this project. */
 function creditGuardBlock(input: OneAccountInput, accountId: string) {
@@ -346,7 +353,7 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
   const fallbackIds = fallbackAccountIdsForProject(input.project, input.engine, input.bindings);
   if (fallbackIds.includes(targetId)) {
     const primary = selectProjectAccount({ ...input,
-      accounts: allowed.filter(id => !fallbackIds.includes(id)).map(id => ({ id, authPresent: true })) });
+      accounts: (input.accounts ?? allowed.map(id => ({ id, authPresent: true }))).filter(({ id }) => !fallbackIds.includes(id)) });
     if (primary.kind === "available") return { kind: "unavailable", allowedAccountIds: allowed };
   }
   const selected = accountCapacity(input, targetId);

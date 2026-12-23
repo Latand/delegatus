@@ -384,6 +384,37 @@ for (const binding of ["unbound", "bound", "dropped by the list"] as const) {
   }
 }
 
+test.each(["intact", "without its plan"] as const)("a switch to a project's fallback account waits for a primary whose sign-in is %s only while it can work", async (primary) => {
+  const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
+  const { claudeSignIn } = await import("@/lib/accounts/claudeSignIn.fixture");
+  const signedIn = (label: string, over?: Record<string, unknown>) => {
+    const account = createManagedClaudeAccount(`${label} ${crypto.randomUUID().slice(0, 8)}`);
+    fs.writeFileSync(path.join(account.home, ".credentials.json"), claudeSignIn(over), { mode: 0o600 });
+    return account.id;
+  };
+  const kept = signedIn("Primary", primary === "intact" ? {} : { subscriptionType: null });
+  const fallback = signedIn("Fallback");
+  const seed = () => seedAccountSource(BINDINGS_SOURCE, { schemaVersion: 1, bindings: [kept, fallback].map((accountId) => ({ engine: "claude", accountId,
+    project: ATLAS, createdAt: "2026-08-30T00:00:00.000Z", ...(accountId === fallback ? { fallback: true } : {}) })) });
+  const moves = { [ATLAS]: primary === "intact" ? null : fallback };
+
+  const sent = registryWith([ATLAS], "claude");
+  seed();
+  operatorSwitch(sent.store, fallback, "active", "claude");
+  sendToEach(sent.store, sent.ids);
+  expect(queuedTargets(sent.store, sent.ids)).toEqual(moves);
+
+  const held = registryWith([ATLAS], "claude");
+  operatorSwitch(held.store, fallback, "active", "claude");
+  held.store.holdDelivery(held.ids.get(ATLAS)! as never, "Continue the fixture.", "fallback-send", "text", [], null, {}, { reseatToActiveAccount: {} });
+  expect(queuedTargets(held.store, held.ids)).toEqual(moves);
+
+  const drained = registryWith([ATLAS], "claude");
+  drained.store.commitMigrationIntent({ engine: "claude", targetId: fallback, origin: "auto", scope: "all",
+    requestId: `drain-${crypto.randomUUID()}`, expectedRevision: drained.store.engineRouting("claude").revision });
+  expect(queuedTargets(drained.store, drained.ids)).toEqual(moves);
+});
+
 for (const mode of ["off", "sqlite"] as const) {
   test(`${mode}: an engine-wide switch reaches hosted conversations at once and inactive ones with their next message`, () => {
     const filename = path.join(SANDBOX, `switch-${crypto.randomUUID()}.json`);

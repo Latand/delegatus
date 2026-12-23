@@ -30,7 +30,8 @@ process.env.LLV_CLAUDE_HOME = path.join(SANDBOX, "legacy-claude");
 
 const { createManagedCodexAccount, listCodexAccounts } = await import("./codex");
 const { setCodexAccountSpendCredits } = await import("./codex");
-const { createManagedClaudeAccount, listClaudeAccounts } = await import("./claude");
+const { createManagedClaudeAccount, listClaudeAccounts, setClaudeAccountInactive } = await import("./claude");
+const { catalogAccountRows, catalogAccountRowsAsync } = await import("./selectionCatalog");
 const { accountManager, resolveContinuityAccount, resolveHealthySpawnAccount, resolveProjectSpawnAfterLiveRead, resolveResumeAccountId } = await import("./manager");
 const { resetAdmissionReadsForTests } = await import("./liveLimits");
 const { codexObservationFromProbe } = await import("./migration/quotaController");
@@ -238,6 +239,10 @@ test.each([
     bind(claudeReserved, ATLAS, "claude");
     expect(await everySeam()).toMatchObject(refuses);
     await expect(resolveHealthySpawnAccount("claude", undefined, ATLAS)).rejects.toThrow("Re-login Reserved reviewer");
+    expect(accountManager.resolveProjectSpawn("claude", { project: ATLAS }))
+      .toEqual({ kind: "unavailable", allowedAccountIds: [claudeReserved], signInAgain: [claudeReserved] });
+    expect(() => resolveContinuityAccount("claude", null, ATLAS)).toThrow(`sign in again: ${claudeReserved}`);
+    expect(() => resolveResumeAccountId("claude", null, ATLAS)).toThrow(`sign in again: ${claudeReserved}`);
     /* Naming it by hand stays a deliberate choice, which the selector does not veto. */
     const named = accountManager.resolveProjectSpawn("claude", { project: ATLAS, requestedId: claudeReserved });
     expect(named.kind === "available" && named.account.accountId).toBe(claudeReserved);
@@ -247,6 +252,37 @@ test.each([
     globalThis.fetch = fetchBefore;
     setSystemTime();
   }
+});
+
+test("an unread Claude sign-in is never reported as one that lacks its token or its plan", async () => {
+  registryWith(spare, [], claudeSpare);
+  bind([claudeReserved, claudeSpare], ATLAS, "claude");
+  signIn(claudeReserved, { subscriptionType: null });
+  fs.writeFileSync(path.join(listClaudeAccounts().find((account) => account.id === claudeSpare)!.home, ".credentials.json"), "{", { mode: 0o600 });
+  expect(accountManager.resolveProjectSpawn("claude", { project: ATLAS })).toMatchObject({ kind: "unavailable", signInAgain: [claudeReserved] });
+  await expect(resolveHealthySpawnAccount("claude", undefined, ATLAS)).rejects.toThrow("credential store is unavailable");
+  expect(catalogAccountRows("claude", [claudeReserved, claudeSpare, "gone"])).toEqual([
+    { id: claudeReserved, authPresent: true, credentialGap: "no_subscription" }, { id: claudeSpare, authPresent: true, credentialGap: undefined }]);
+  expect(await catalogAccountRowsAsync("claude", [claudeSpare])).toEqual(catalogAccountRows("claude", [claudeSpare]));
+});
+
+test("a hidden Claude account is neither launched on by itself nor named among the sign-ins to repair", async () => {
+  registryWith(spare, [], claudeReserved);
+  const refusal = () => resolveHealthySpawnAccount("claude", undefined, ATLAS).then(() => "", (error: Error) => error.message);
+  /* Both sign-ins fail the health pass, so its refusal lists what it considered. */
+  expect(await refusal()).toContain("Spare reviewer");
+  setClaudeAccountInactive(claudeSpare, true);
+  expect(await refusal()).toContain("Re-login Main or Reserved reviewer in");
+  signIn(claudeReserved, { subscriptionType: null });
+  expect(await refusal()).toContain("Re-login Main or Reserved reviewer in");
+});
+
+test("a decision form offers only accounts whose sign-in can take the work", async () => {
+  const { signedInClaudeAccounts } = await import("./claudeAccountDecisionForms");
+  bind([claudeReserved, claudeSpare], ATLAS, "claude");
+  expect(signedInClaudeAccounts(ATLAS).map((account) => account.id)).toEqual([claudeReserved, claudeSpare]);
+  signIn(claudeSpare, { subscriptionType: null });
+  expect(signedInClaudeAccounts(ATLAS).map((account) => account.id)).toEqual([claudeReserved]);
 });
 
 test("an automatic pick on a bound project is drawn from the pool, not the engine's routing", () => {

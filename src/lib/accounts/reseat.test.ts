@@ -46,6 +46,13 @@ test("the healthiest known account wins and the exhausted source is excluded", (
   expect(target).toEqual({ accountId: "spare", label: "Spare", remainingPercent: 90, window: "session" });
 });
 
+test.each(["signed_out", "no_subscription"] as const)("a sign-in known to be %s is no successor, however much room it shows", credentialGap => {
+  const readings = [observation("limited", 100), observation("backup", 40), observation("spare", 10)];
+  const accounts = ACCOUNTS.map(account => account.id === "spare" ? { ...account, credentialGap } : account);
+  expect(chooseReseatTarget("limited", readings, accounts, NOW)?.accountId).toBe("backup");
+  expect(chooseReseatTarget("limited", [observation("spare", 10)], accounts, NOW)).toBeNull();
+});
+
 test("stale, unauthenticated, thresholded, or unknown accounts never qualify", () => {
   expect(chooseReseatTarget("limited", [
     observation("backup", 40, { observedAt: "2026-07-10T17:00:00.000Z" }),

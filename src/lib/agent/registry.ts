@@ -57,7 +57,8 @@ import { noteWriterAdmitted } from "@/lib/state/admissionWitness";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import type { CarrierSource } from "@/lib/accounts/projectAccountsView";
 import { accountProjectBindings, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
-import { admitAutomaticAccountTarget, placedAccountHolds } from "@/lib/accounts/projectSelection";
+import { admitAutomaticAccountTarget, placedAccountHolds, type SelectionAccount } from "@/lib/accounts/projectSelection";
+import { primaryRowsForTarget } from "@/lib/accounts/selectionCatalog";
 import {
   emptyLaunchProfile,
   DELIVERY_ATTEMPT_LIMIT,
@@ -2312,13 +2313,15 @@ function migrationEnrollmentAdmission(
   }
   const project = conversationProjectKey(conversation.projectOwnership, source.launchProfile);
   try {
+    const bindings = accountProjectBindings();
     const resolution = admitAutomaticAccountTarget({
       project,
       engine: conversation.engine,
       targetId: intent.targetId,
+      accounts: primaryRowsForTarget(conversation.engine, intent.targetId, bindings),
       model: source.launchProfile.model,
       observations: Object.values(file.quotaObservations[conversation.engine]),
-      bindings: accountProjectBindings(),
+      bindings,
     });
     return resolution.kind === "available"
       ? { kind: "accepted" }
@@ -13637,6 +13640,7 @@ export class AgentRegistry {
        carried out — outside the pool included — and an unreadable record does
        not veto it, so it reads no bindings at all. */
     const bindings = input.origin === "auto" ? accountProjectBindings() : null;
+    const accounts = bindings ? primaryRowsForTarget(input.engine, input.targetId, bindings) : undefined;
     return withAccountMutationLock(() => this.mutate((file) => {
       const repeated = Object.values(file.migrationIntents).find((intent) =>
         intent.engine === input.engine && intent.requestIds.includes(input.requestId));
@@ -13730,6 +13734,7 @@ export class AgentRegistry {
           project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
           engine: input.engine,
           targetId: input.targetId,
+          accounts,
           model: source.launchProfile.model,
           observations: Object.values(file.quotaObservations[input.engine]),
           bindings,
@@ -13791,7 +13796,19 @@ export class AgentRegistry {
     options: { launchId?: string | null } = {},
   ): RegistryConversation {
     const bindings = accountProjectBindings();
-    return this.mutate((file) => this.requestConversationMigrationToActiveAccountInFile(file, id, options, bindings));
+    const accounts = this.activeAccountPrimaryRows(id, bindings);
+    return this.mutate((file) => this.requestConversationMigrationToActiveAccountInFile(file, id, options, bindings, accounts));
+  }
+
+  /** The rows a move onto the engine's routed account is judged with, for a
+      conversation that runs on another one. Read before the writer. */
+  private activeAccountPrimaryRows(id: ViewerConversationId, bindings: ReturnType<typeof accountProjectBindings>): SelectionAccount[] | undefined {
+    if (!bindings.some((binding) => binding.fallback === true)) return undefined;
+    const conversation = this.conversation(id);
+    if (conversation?.engine !== "claude" && conversation?.engine !== "codex") return undefined;
+    const targetId = this.engineRouting(conversation.engine).activeAccountId;
+    return conversation.generations.at(-1)?.accountId === targetId ? undefined
+      : primaryRowsForTarget(conversation.engine, targetId, bindings);
   }
 
   private requestConversationMigrationToActiveAccountInFile(
@@ -13799,6 +13816,7 @@ export class AgentRegistry {
     id: ViewerConversationId,
     options: { launchId?: string | null },
     bindings: ReturnType<typeof accountProjectBindings>,
+    accounts?: readonly SelectionAccount[],
   ): RegistryConversation {
     const canonicalId = resolveConversationAlias(file, id);
     const conversation = file.conversations[canonicalId];
@@ -13826,6 +13844,7 @@ export class AgentRegistry {
       project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
       engine: conversation.engine,
       targetId,
+      accounts,
       model: source.launchProfile.model,
       observations: Object.values(file.quotaObservations[conversation.engine]),
       bindings,
@@ -14659,6 +14678,7 @@ export class AgentRegistry {
     assertStructuredTextEnvelope(text);
     const recoveryIntent = admission.recoveryIntent ?? null;
     const bindings = admission.reseatToActiveAccount ? accountProjectBindings() : null;
+    const accounts = bindings ? this.activeAccountPrimaryRows(conversationId, bindings) : undefined;
     return this.mutate((file) => {
       /* A send that arrives after a stop is not held behind the migration the
          stop ended: the rollback is written first, as it stood when the stop
@@ -14684,7 +14704,7 @@ export class AgentRegistry {
       // A later reservation failure rolls back the executable migration too.
       if (!existing) admission.admissionGuard?.();
       if (admission.reseatToActiveAccount && bindings) {
-        this.requestConversationMigrationToActiveAccountInFile(file, canonicalId, admission.reseatToActiveAccount, bindings);
+        this.requestConversationMigrationToActiveAccountInFile(file, canonicalId, admission.reseatToActiveAccount, bindings, accounts);
       }
       /* The stale terminal failed record stays for audit but releases the
          client message id: the new reservation below owns the key from now on

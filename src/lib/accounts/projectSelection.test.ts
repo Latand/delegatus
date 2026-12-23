@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import type { DurableQuotaObservation } from "./migration/contracts";
 import type { AccountProjectBinding } from "./projectBindings";
-import { admitAutomaticAccountTarget, placedAccountHolds, selectProjectAccount } from "./projectSelection";
+import { admitAutomaticAccountTarget, placedAccountHolds, selectProjectAccount, type SelectionAccount } from "./projectSelection";
 import { accountQuotaVerdict, selectHeadlessAccount } from "./headlessSelection";
 
 const NOW = Date.parse("2026-08-30T10:00:00.000Z");
@@ -469,6 +469,29 @@ test("automatic migration to fallback waits for primary capacity to be exhausted
     bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }], now: NOW };
   expect(admitAutomaticAccountTarget({ ...input, observations: [observation(RESERVED, 32), observation(SPARE, 70)] }).kind).toBe("unavailable");
   expect(admitAutomaticAccountTarget({ ...input, observations: [observation(RESERVED, 100), observation(SPARE, 70)] })).toEqual({ kind: "available", accountId: SPARE });
+});
+
+test("automatic migration to fallback does not wait for a primary whose sign-in cannot work", () => {
+  const input = { project: ATLAS, engine: "claude" as const, targetId: SPARE, observations: [observation(RESERVED, 32), observation(SPARE, 70)],
+    bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }], now: NOW };
+  const admit = (primary: Partial<SelectionAccount>) => admitAutomaticAccountTarget({ ...input,
+    accounts: [{ id: RESERVED, authPresent: true, ...primary }, { id: SPARE, authPresent: true }] }).kind;
+  expect(admit({})).toBe("unavailable");
+  expect(admit({ credentialGap: "no_subscription" })).toBe("available");
+  expect(admit({ credentialGap: "signed_out" })).toBe("available");
+  expect(admit({ authPresent: false })).toBe("available");
+});
+
+test("a refusal names the permitted sign-ins that lack a token or a plan, and only those", () => {
+  const third = "carrier-third";
+  const select = (inactiveIds: string[], bindings: ReturnType<typeof binding>[] = []) => selectProjectAccount({ project: ATLAS, engine: "claude",
+    accounts: [{ id: RESERVED, authPresent: true, credentialGap: "no_subscription" }, { id: SPARE, authPresent: true, credentialGap: "signed_out" }, { id: third, authPresent: false }],
+    observations: [], bindings, now: NOW, inactiveIds });
+  expect(select([])).toEqual({ kind: "unavailable", allowedAccountIds: [RESERVED, SPARE, third], signInAgain: [RESERVED, SPARE] });
+  expect(select([SPARE])).toEqual({ kind: "unavailable", allowedAccountIds: [RESERVED, third], signInAgain: [RESERVED] });
+  expect(select([], [binding(SPARE)])).toEqual({ kind: "unavailable", allowedAccountIds: [SPARE], signInAgain: [SPARE] });
+  /* An absent or unread sign-in is not known to lack anything. */
+  expect(select([], [binding(third)])).toEqual({ kind: "unavailable", allowedAccountIds: [third] });
 });
 
 test("fallback placement keeps ongoing work while new launches return to a primary", () => {
