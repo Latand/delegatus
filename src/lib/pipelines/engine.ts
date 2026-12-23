@@ -84,7 +84,7 @@ import { validateMigrationTargetRoot } from "@/lib/accounts/migration/targetRoot
 import { sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
 import type { AccountContext, ProjectSpawnResolution } from "@/lib/accounts/contracts";
 import { accountQuotaVerdict, selectHeadlessAccount } from "@/lib/accounts/headlessSelection";
-import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, memberAccountChoice, MemberAccountRefusedError, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
+import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, fallbackAccountIdsForProject, memberAccountChoice, MemberAccountRefusedError, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
 import { selectionInactiveIds } from "@/lib/accounts/projectSelection";
 import {
   ENGINE_NOT_CONNECTED,
@@ -630,6 +630,8 @@ export interface PipelinePorts {
   /** Accounts `project` allows for `engine`, or null when the project has no
       binding for it — which means every account, as it always did (#1279). */
   allowedAccountIds?(project: string, engine: FlowEngine): string[] | null;
+  /** The accounts among them the project keeps as fallbacks. */
+  fallbackAccountIds?(project: string, engine: FlowEngine): string[];
   /** Whether `engine`'s command resolves and it has a signed-in account
       `project` may use (#1876). Absent means no check, which is what a port
       set built for a test gets. */
@@ -678,6 +680,23 @@ function stageAccountPool(
     if (!(error instanceof AccountProjectBindingsUnreadableError)) throw error;
     return { refusal: { error: error.message, status: 409 } };
   }
+}
+
+/** Whether `accountId` is a fallback of the project. The note is disclosure
+    only, so an unreadable record leaves the launch to its own admission. */
+function isFallbackAccount(ports: PipelinePorts, project: string, engine: FlowEngine, accountId: string | null | undefined): boolean {
+  if (!accountId) return false;
+  try { return ports.fallbackAccountIds?.(project, engine).includes(accountId) ?? false; }
+  catch (error) {
+    if (!(error instanceof AccountProjectBindingsUnreadableError)) throw error;
+    return false;
+  }
+}
+
+/** Names a fallback account on the attempt that launched on it. */
+function noteFallbackAccount(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts): void {
+  if (isFallbackAccount(ports, pipeline.project, attempt.effectiveRole.engine, attempt.accountId)) attempt.fallbackAccountId = attempt.accountId!;
+  else delete attempt.fallbackAccountId;
 }
 
 /** A stage whose engine has nobody signed in, answered the same way at every
@@ -2220,6 +2239,7 @@ export function defaultPipelinePorts(
     preflightRepo: preparePipelineRepository,
     roleLookup: pipelineRoleLookup,
     allowedAccountIds: (project, engine) => engine === "antigravity" ? null : allowedAccountIdsForProject(project, engine),
+    fallbackAccountIds: (project, engine) => engine === "antigravity" ? [] : fallbackAccountIdsForProject(project, engine),
     engineReadiness: (engine, project) => engineReadiness(engine, project),
     resolveProjectSpawn: (engine, request) => accountManager.resolveProjectSpawn(engine, request),
     accountExhausted: (engine, accountId, model) => engine === "antigravity"
@@ -9740,6 +9760,7 @@ async function spawnCorrelatedRunStage(
           attempt.launchId = reservation.launchId;
           attempt.conversationId = reservation.conversationId;
           attempt.accountId = reservation.accountId ?? attempt.accountId ?? null;
+          noteFallbackAccount(pipeline, attempt, ports);
           /* The reservation committed this stage's membership (#1586); a
              fallback task it minted is the pipeline's task from here on,
              recorded before the agent is actuated. */
@@ -9906,6 +9927,7 @@ async function spawnCorrelatedRunStage(
     attempt.agentPath = spawned.transcript;
     attempt.paneId = spawned.paneId;
     attempt.accountId = spawned.accountId ?? attempt.accountId ?? null;
+    noteFallbackAccount(pipeline, attempt, ports);
     if (spawned.serviceTier !== undefined && attempt.effectiveRole.serviceTierSource === "role-default") {
       if (spawned.serviceTier === null) {
         attempt.effectiveRole.preferredServiceTier = attempt.effectiveRole.serviceTier;
@@ -11897,6 +11919,7 @@ async function tickRunStage(
       attempt.agentPath = receipt.transcript;
       attempt.paneId = receipt.paneId;
       attempt.accountId = receipt.accountId ?? attempt.accountId ?? null;
+      noteFallbackAccount(pipeline, attempt, ports);
       if (await adoptClaudeLimitTurn(pipeline, stage, attempt, ports, persist)) return;
       /* A launch the spawn layer ended `failed` for a transient reason gets
          the same bounded wait the live activation gets (#1678). The budget
@@ -20239,7 +20262,8 @@ async function applyPipelinePatch(
         };
         if (!allowed(accountId) || unavailableIds.includes(accountId!) || (offers && !offers.offering.includes(accountId!))) return { error: "no allowed target account is available", status: 409 };
         const to = { engine, model, effort,
-          serviceTier, accountId, accountPinned: !!target.account };
+          serviceTier, accountId, accountPinned: !!target.account,
+          ...(isFallbackAccount(ports, pipeline.project, engine, accountId) ? { accountFallback: true as const } : {}) };
         const open = pendingRuntimeSwitchRetry(live) ?? openRuntimeSwitch(live);
         if (open && typeof req.turbo === "string" && open.turbo !== req.turbo) return { error: "another runtime switch is in progress", status: 409, code: "RUNTIME_SWITCH_IN_PROGRESS" };
         if (open) return runtimeTargetsEqual(open.to, to) && open.to.accountPinned === to.accountPinned ? { pipeline, runtimeSwitch: open, replayed: true }
@@ -20319,7 +20343,7 @@ async function applyPipelinePatch(
       }
       if (runtimeSwitch && live) {
         graphEdit.runtimeSwitch = { attempt: live.n, id: runtimeSwitch.id };
-        graphEdit.summary += `; attempt ${live.n} continues on the runtime now`;
+        graphEdit.summary += `; attempt ${live.n} continues on the runtime now${runtimeSwitch.to.accountFallback ? ", on a fallback account of this project" : ""}`;
         await persist(); requestPipelineTick();
         return { pipeline, graphEdit, runtimeSwitch };
       }

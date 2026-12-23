@@ -251,6 +251,7 @@ export function pipelineStageRead(pipeline: Pipeline, stageId: string, attempt?:
         serviceTierSource: selected.effectiveRole.serviceTierSource ?? null,
       } : null),
       accountPin: attemptAccountPin(stage, selected),
+      ...(selected.fallbackAccountId && selected.fallbackAccountId === selected.accountId ? { fallbackAccount: selected.fallbackAccountId } : {}),
       roleParams: selected.definition?.role?.params ?? null,
       access: selected.effectiveRole?.access ?? null,
       promptMetadata: promptMetadata(selected.definition?.prompt),
