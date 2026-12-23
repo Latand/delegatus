@@ -8,6 +8,8 @@ interface ConversationPage {
   items: FileEntry[];
   nextCursor: string | null;
   total: number;
+  /** A search stopped at its time budget; the cursor continues it. */
+  partial?: true;
 }
 
 export interface ConversationCatalogData extends ConversationPage {
@@ -53,9 +55,14 @@ async function fetchConversationPage(
   signal: AbortSignal,
   pageSize: number,
 ): Promise<ConversationPage> {
-  const response = await fetch(conversationCatalogUrl(project, query, cursor, pageSize), { signal });
-  if (!response.ok) throw new ConversationCatalogRequestError(response.status);
-  return response.json() as Promise<ConversationPage>;
+  for (let next = cursor; ;) {
+    const response = await fetch(conversationCatalogUrl(project, query, next, pageSize), { signal });
+    if (!response.ok) throw new ConversationCatalogRequestError(response.status);
+    const page = await response.json() as ConversationPage;
+    // An interrupted search with no rows yet is not an empty result.
+    if (!page.partial || page.items.length > 0 || !page.nextCursor) return page;
+    next = page.nextCursor;
+  }
 }
 
 interface CatalogSnapshot extends ConversationPage {

@@ -1,6 +1,6 @@
 import { StateLockDeferredError } from "@/lib/state/lockWait";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
-import { assertSeatTickWork, seatTickQueueSpan, seatTickWorkRemainingMs } from "@/lib/monitor/seatTickWork";
+import { assertSeatTickWork, seatTickQueueSpan, seatTickSourceOwed, seatTickWorkRemainingMs } from "@/lib/monitor/seatTickWork";
 import { DeadlineExceededError } from "@/lib/deadline";
 import { spawn, type ChildProcess } from "node:child_process";
 import crypto, { createHash } from "node:crypto";
@@ -57,13 +57,17 @@ export type FilesResponseWorkerRequest = {
       Without `bodyFile` it names the base this worker built last for the
       scope; a worker that no longer holds it refuses with DELTA_BASE_MISSING. */
   deltaFrom?: { bodyFile?: string; etag: string };
+  /** Keep this v1 board as objects for `seat-agenda` requests that name its scope. */
+  holdBoard?: true;
   /** v2 structured base belongs to this Viewer epoch and deltaScope. */
   boardEpoch?: string;
 };
 
 export type SeatSourceWorkerRequest =
   | { type: "seat-liveness"; query: Parameters<import("@/lib/monitor/seatTickSources").SeatTickSources["liveness"]>[0]; scan: import("./scanCache").PersistedFileScanGeneration & { snapshotFile: string } }
-  | { type: "seat-agenda"; bodyFile: string; project: string; now: number; seatConversationId?: string; pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses }
+  /** The board is the one this worker built last for `boardScope`, or the body in `bodyFile`.
+      A worker that holds no such board refuses with DELTA_BASE_MISSING. */
+  | { type: "seat-agenda"; bodyFile?: string; boardScope?: string; project: string; now: number; seatConversationId?: string; pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses }
   | { type: "seat-reports"; project: string }
   | { type: "seat-rule-reports"; project: string; at: string; deadlineAt?: number };
 type WorkerRequest = FilesResponseWorkerRequest | SeatSourceWorkerRequest;
@@ -514,9 +518,11 @@ async function dispatch(
   };
   try {
     if (previous && deltaScope) {
-      /* The worker that built this base still holds it: name it. Any other
-         base (another worker's, one this process re-encoded) rides in a file. */
-      request = worker.deltaBases.get(deltaScope) === previous.etag
+      /* The worker that built this base still holds it, and a v1 base outlives
+         its worker on disk: name it. A base this process knows only itself (one
+         it re-encoded, a v2 base of another worker) rides in a file. */
+      const v1 = !(request as FilesResponseWorkerRequest).boardEpoch;
+      request = worker.deltaBases.get(deltaScope) === previous.etag || v1 && !worker.deltaBases.has(deltaScope)
         ? { ...request as FilesResponseWorkerRequest, deltaFrom: { etag: previous.etag } }
         : await withBaseFile();
     }
@@ -587,8 +593,11 @@ export function runSeatSourceInWorker(request: SeatSourceWorkerRequest, runtime:
      worker, stays `runtime.timeoutMs`. */
   const budget = seatTickWorkRemainingMs();
   /* While the worker still owes an answer nobody waits for, a seat check
-     would spend its time behind that work, so it retries on the next check. */
-  const deferred = () => budget !== undefined && (pool.__llvFilesResponseWorker?.abandoned.size ?? 0) > 0;
+     would spend its time behind that work, so it retries on the next check.
+     A source already cut on the previous check is that retry: it waits in the
+     queue within its own deadline, or it would be deferred again every check. */
+  const owed = seatTickSourceOwed();
+  const deferred = () => budget !== undefined && !owed && (pool.__llvFilesResponseWorker?.abandoned.size ?? 0) > 0;
   if (deferred()) return Promise.reject(new DeadlineExceededError("seat source worker deferred to the next check", 0));
   const deadline = Date.now() + Math.min(runtime.timeoutMs ?? FILES_RESPONSE_WORKER_TIMEOUT_MS, budget ?? Infinity);
   const previous = pool.__llvFilesResponseWorkerTail ?? Promise.resolve();
@@ -612,7 +621,16 @@ export function runSeatSourceInWorker(request: SeatSourceWorkerRequest, runtime:
   return Promise.race([current, timeout]).finally(() => { endQueue(); clearTimeout(timer); });
 }
 
-export async function seatAgendaInWorker(body: string, project: string, now: number, runtime: FilesResponseWorkerRuntime = testRuntime ?? {}, seatConversationId?: string, pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses): Promise<import("@/lib/monitor/types").SeatTickAgendaInput> {
+/** `board` names a representation the resident worker may have built itself.
+ * When it was its last build of the scope, the answer comes from the board the
+ * worker holds, which by its turn is this one or a newer one. */
+export async function seatAgendaInWorker(body: string, project: string, now: number, runtime: FilesResponseWorkerRuntime = testRuntime ?? {}, seatConversationId?: string, pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses,
+  board?: { scope: string; etag: string }): Promise<import("@/lib/monitor/types").SeatTickAgendaInput> {
+  const ask = { type: "seat-agenda" as const, project, now, seatConversationId, pauses };
+  if (board && pool.__llvFilesResponseWorker?.deltaBases.get(board.scope) === board.etag) {
+    try { return JSON.parse((await runSeatSourceInWorker({ ...ask, boardScope: board.scope }, runtime)).body); }
+    catch (error) { if (!(error instanceof FilesDeltaBaseMissingError)) throw error; }
+  }
   // The frame carries a filename. Serialising the whole board into the pipe
   // would recreate the large synchronous encode on the Viewer.
   const directory = runtime.env?.LLV_STATE_DIR ? path.resolve(runtime.env.LLV_STATE_DIR, "files-response-results") : statePath("files-response-results");
@@ -620,7 +638,7 @@ export async function seatAgendaInWorker(body: string, project: string, now: num
   const file = path.join(directory, `seat-agenda-${crypto.randomUUID()}.json`);
   try {
     await fs.promises.writeFile(file, body, { encoding: "utf8", mode: 0o600 });
-    const result = await runSeatSourceInWorker({ type: "seat-agenda", bodyFile: file, project, now, seatConversationId, pauses }, runtime);
+    const result = await runSeatSourceInWorker({ ...ask, bodyFile: file }, runtime);
     return JSON.parse(result.body);
   } finally { await fs.promises.rm(file, { force: true }); }
 }

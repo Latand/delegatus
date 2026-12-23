@@ -4,7 +4,8 @@ import { AGENT_STATE_POLICY } from "@/lib/agentState/model";
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { fileSignature, NATIVE_SIZE_REFUSALS } from "@/lib/agentState/transcript";
 import { servingAgentStateService } from "@/lib/agentState/service";
-import { agentScopeCommand, differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, type AgentScopeIdentity } from "./agentScope";
+import { agentScopeCommand, differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, stopAgentScope, type AgentScopeIdentity } from "./agentScope";
+import { agentScopeTaskCount, classifyAgentScopes, scanAgentScopes, type AgentScopeLeftover, type AgentScopeObservation } from "./agentScopeLeftovers";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
@@ -919,6 +920,19 @@ export interface StructuredHostRetirementReport {
     oldestUnvisited: { key: string; updatedAt: string } | null;
   };
   gone?: { key: string; conversationId: string | null; process: ProcessIdentity; unflushedEvents?: StructuredHostUnflushedEvents }[];
+  /** Scopes of exited hosts this sweep stopped, with the tasks they held. */
+  scopesStopped?: StructuredHostRetirementLeftoverStop[];
+  /** Agent scopes still holding processes after this sweep while their agent
+      is gone or unrecorded, or holding an alarming number of tasks. */
+  leftoverScopes?: AgentScopeLeftover[];
+}
+
+export interface StructuredHostRetirementLeftoverStop {
+  key: string;
+  conversationId: string | null;
+  unit: string;
+  /** pids.current before the stop; null when it could not be read. */
+  tasks: number | null;
 }
 
 /**
@@ -961,9 +975,18 @@ export interface StructuredHostRetirementDependencies {
   transcriptStat?: (pathname: string) => Determinable<{ mtimeMs: number } | null>;
   processIdentity?: (pid: number) => Determinable<string>;
   pidAlive?: (pid: number) => Determinable<boolean>;
-  /** Read-only scope observation. No kill/stop or runtime release belongs on
-      the gone path; a loaded or unreadable scope retains its custody. */
+  /** Scope observation on the gone path. An unreadable scope retains its
+      custody; a loaded one is stopped only through `stopScope`. */
   scopeLoadState?: (scope: AgentScopeIdentity) => Promise<string>;
+  /** Stops a gone host's still-loaded scope once the retirement verdict passes
+      for its row. Production uses the systemd stop; a caller that supplies its
+      own `snapshot` and no `stopScope` never stops a scope. */
+  stopScope?: typeof stopAgentScope;
+  /** Tasks the scope holds, for the report; the kernel's pids.current by default. */
+  scopeTasks?: (scope: AgentScopeIdentity) => number | null;
+  /** Agent scopes the kernel shows now; production scans the agent slices.
+      A caller that supplies its own `snapshot` and none of these scans nothing. */
+  agentScopes?: () => readonly AgentScopeObservation[];
   reconcileGone?: (entry: RegistryFile["entries"][string]) => Promise<GoneHostReconciliation>;
   readCursor?: () => string | null;
   writeCursor?: (afterKey: string | null) => void;
@@ -1184,6 +1207,12 @@ function recordRetirementReport(report: StructuredHostRetirementReport): void {
   }
   for (const failure of report.failed) {
     console.warn(`[host retirement] failed ${failure.key}: ${failure.error}`);
+  }
+  for (const stopped of report.scopesStopped ?? []) {
+    console.warn(`[host retirement] stopped ${stopped.unit} of exited host ${stopped.key}: ${stopped.tasks ?? "unknown"} task(s) left behind`);
+  }
+  for (const leftover of report.leftoverScopes ?? []) {
+    console.warn(`[host retirement] agent scope ${leftover.unit} holds ${leftover.tasks} task(s) (${leftover.reason}${leftover.key ? `, ${leftover.key}` : ""})`);
   }
   /* One aggregated line, not one per host: a broken seat store or ledger makes
      every candidate undetermined at once, and the operator needs the clause
@@ -1908,6 +1937,59 @@ export async function runStructuredHostRetirementSweep(
   };
   const scopeLoadState = dependencies.scopeLoadState
     ?? ((scope: AgentScopeIdentity) => agentScopeCommand(["show", "--value", "-p", "LoadState", scope.unit]));
+  const stopScope = dependencies.stopScope ?? (dependencies.snapshot ? null : stopAgentScope);
+  const leftoverScopesStopped: StructuredHostRetirementLeftoverStop[] = [];
+  /* The engine has exited, yet its scope is still loaded: processes the agent
+     started outlived it (a detached shell loop left 2,515 spinning children
+     in one scope on 2026-12-19, and every sweep after the agent's retirement
+     only observed that scope). The scope is stopped, every member included,
+     when the same verdict that would retire a live host passes for this row
+     now (its exit stands in for the host-idle and identity clauses), and the
+     row still records exactly this root, this scope and this custody. Anything
+     else keeps the scope and reports why. */
+  const stopLeftoverScope = async (observed: RegistryFile["entries"][string], scope: AgentScopeIdentity,
+    expected: ProcessIdentity): Promise<GoneHostReconciliation | null> => {
+    const kept = (reason: string): GoneHostReconciliation =>
+      ({ status: "failed", reason: `agent scope is still loaded; its leftover processes were kept: ${reason}` });
+    if (!stopScope) return { status: "failed", reason: "agent scope is still loaded or its boot identity differs" };
+    const key = sessionKeyId(observed.key);
+    const custody = (): string | null => {
+      if (publicationState() !== "ready") return "retirement publication is no longer ready";
+      const entry = snapshot().entries[key];
+      const process = recordedScopeProcess(entry?.structuredHost);
+      if (!entry || !process || !sameRecordedProcessIdentity(process, expected)) return "the row no longer records this host";
+      if (!sameAgentScope(recordedAgentScope(entry.structuredHost), scope)) return "the row no longer records this scope";
+      if (entry.claimEpoch !== observed.claimEpoch || entry.claimOwner !== observed.claimOwner && entry.claimOwner !== null
+        || entry.structuredHost?.writerClaimEpoch !== observed.structuredHost?.writerClaimEpoch) return "host custody changed";
+      if (processStatus(process) !== "dead") return "host exit can no longer be verified";
+      return null;
+    };
+    const before = custody();
+    if (before) return kept(before);
+    const inputs = retirementInputs(sources, now(), [key]);
+    const entry = inputs.file.entries[key];
+    if (!entry) return kept("the row no longer records this host");
+    const subject = retirementSubject(entry, inputs, readers, observed);
+    for (const clause of STRUCTURED_HOST_RETIREMENT_CLAUSES) {
+      // Proven above for the gone path: the recorded root exited on this boot,
+      // which a runtime release also records as an unhosted status.
+      if (clause === "process-identity" || clause === "host-idle-or-dead") continue;
+      const answer = CLAUSE_CHECKS[clause](subject, { now: now(), idleMs });
+      if (!answer.determined) return kept(`verdict ${clause}: ${answer.why}`);
+      if (answer.value !== null) return kept(`verdict ${clause}: ${answer.value}`);
+    }
+    const tasks = dependencies.scopeTasks ? dependencies.scopeTasks(scope) : agentScopeTaskCount(scope.unit);
+    try {
+      await stopScope(scope, { authorize: () => {
+        const changed = custody();
+        if (changed) throw new Error(changed);
+      } });
+    } catch (error) {
+      return kept(safeReason(error));
+    }
+    leftoverScopesStopped.push({ key, conversationId: subject.conversationId, unit: scope.unit, tasks });
+    return null;
+  };
   const reconcileGone = dependencies.reconcileGone ?? (async (observed: RegistryFile["entries"][string]): Promise<GoneHostReconciliation> => {
     const registry = agentRegistry();
     const expected = recordedScopeProcess(observed.structuredHost);
@@ -1927,11 +2009,14 @@ export async function runStructuredHostRetirementSweep(
     if (!expected || processStatus(expected) !== "dead") return { status: "failed", reason: "host exit can no longer be verified" };
     if (scope) {
       if (!scope.bootEpoch || !boot.determined) return { status: "failed", reason: "scope boot identity cannot be verified" };
-      // A previous kernel cannot retain its transient unit. On the same boot,
-      // observe collection without stopping anything, including descendants.
-      if (!differentKernelBoot(scope.bootEpoch, boot.value)
-        && (scope.bootEpoch !== boot.value || await scopeLoadState(scope) !== "not-found")) {
-        return { status: "failed", reason: "agent scope is still loaded or its boot identity differs" };
+      // A previous kernel cannot retain its transient unit, and a current
+      // unit reusing its name is unrelated: neither receives any command.
+      if (!differentKernelBoot(scope.bootEpoch, boot.value)) {
+        if (scope.bootEpoch !== boot.value) return { status: "failed", reason: "agent scope is still loaded or its boot identity differs" };
+        if (await scopeLoadState(scope) !== "not-found") {
+          const refused = await stopLeftoverScope(observed, scope, expected);
+          if (refused) return refused;
+        }
       }
     }
     if (capture?.preservePipelineWaiver) await refreshPipelineEvidence();
@@ -2035,7 +2120,8 @@ export async function runStructuredHostRetirementSweep(
     const identity = processStatus(process, alive);
     if (identity === "dead") {
       // Gone identities reconcile before live-work clauses. This path never
-      // enters runtime release, native release or a signal ladder.
+      // enters runtime release, native release or a signal ladder; a scope
+      // still loaded is stopped only when the full verdict passes for its row.
       goneCandidates.push(entry);
       continue;
     }
@@ -2321,10 +2407,35 @@ export async function runStructuredHostRetirementSweep(
       return [];
     });
   }
+  if (leftoverScopesStopped.length > 0) report.scopesStopped = leftoverScopesStopped;
+  // The census runs after every stop, so a scope reported here is one this
+  // sweep left loaded. It reads the kernel and the start snapshot only.
+  const census = dependencies.agentScopes ?? (dependencies.snapshot ? null : () => scanAgentScopes());
+  if (census && publicationState() === "ready") {
+    try {
+      const recorded = all.flatMap(entry => {
+        try {
+          const scope = recordedAgentScope(entry.structuredHost);
+          return scope ? [{ key: sessionKeyId(entry.key), unit: scope.unit, root: recordedScopeProcess(entry.structuredHost) }] : [];
+        } catch { return []; }
+      });
+      const { leftovers, unrecorded } = classifyAgentScopes(census(), recorded, {
+        rootExited: root => processStatus(root) === "dead", unrecordedBefore: unrecordedScopesBefore,
+      });
+      unrecordedScopesBefore = unrecorded;
+      report.leftoverScopes = leftovers.map(leftover => ({ ...leftover,
+        conversationId: leftover.key ? registryConversationsForEntryKey(file, leftover.key).at(-1)?.id ?? null : null }));
+    } catch (error) {
+      console.error("[host retirement] agent scope census deferred", safeReason(error));
+    }
+  }
   report.finishedAt = new Date(now()).toISOString();
   record(report);
   return report;
 }
+
+/** Units the previous census saw with no row recording them; see classifyAgentScopes. */
+let unrecordedScopesBefore: ReadonlySet<string> = new Set();
 
 /**
  * The seam behind the timer — the only thing in the Viewer that ends a host

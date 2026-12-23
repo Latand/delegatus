@@ -1068,7 +1068,7 @@ test("a recorded wake report settles its delivered set and its key is skipped on
     expect(firstRequestKey).not.toBe(firstKey);
     expect(first.sent[0]!.text).toContain(`lane park-fir parked, lane park-sec parked. File one report with key ${firstRequestKey}`);
     expect(state().reportsOwed?.map(entry => entry.key)).toEqual([firstKey, secondKey]);
-    expect(state().announcedLanes).toEqual(["park-first:needs_decision", "park-second:needs_decision"]);
+    expect(state().announcedLanes).toEqual(["park-first:needs_decision:build:1", "park-second:needs_decision:build:1"]);
 
     const filed = await fileReport(firstRequestKey, "first-wake-report", NOW + MINUTE, false);
     expect(filed).toMatchObject({ recorded: true, replayed: false, seq: 1,
