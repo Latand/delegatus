@@ -73,6 +73,11 @@ export function dayText({ t, locale, nowMs }: FaceWords, atMs: number): string {
   return new Intl.DateTimeFormat(intlLocale(locale), { day: "numeric", month: "short" }).format(atMs).replace(/ /g, NBSP);
 }
 
+/** The words as a line of their own: they start as a sentence does. */
+function sentence(line: string, locale: Locale): string {
+  return line.charAt(0).toLocaleUpperCase(intlLocale(locale)) + line.slice(1);
+}
+
 /** A stop that is a failure, not a question somebody is answering. */
 const FAILURES: ReadonlySet<LaneStopKind> = new Set(["review", "commit", "publish", "auth", "transport", "provisioning", "merge", "other"]);
 
@@ -164,7 +169,7 @@ function laneLine(words: FaceWords, lane: LaneState): string {
 }
 
 export function laneFace(words: FaceWords, summary: KanbanPipeline, state = laneState(summary.pipeline)): LaneFace {
-  return { summary, doing: laneDoing(state), places: laneChain(summary), line: laneLine(words, state) };
+  return { summary, doing: laneDoing(state), places: laneChain(summary), line: sentence(laneLine(words, state), words.locale) };
 }
 
 /** The bold name of a place that is no stage. */
@@ -262,7 +267,7 @@ export function cardFace(words: FaceWords, card: FaceInput, state: CardState | n
   const own = (): string => (state ? cardStateText(t, state, (ms) => clockText(ms, locale, browserZone())) : null) ?? motionWords(words, card);
   const doing = speaks ? lane!.doing : ownDoing(card, state);
   const overdue = overdueText(words, card.task);
-  const line = [speaks ? lane!.line : own(), overdue].filter(Boolean).join(", ");
+  const line = sentence([speaks ? lane!.line : own(), overdue].filter(Boolean).join(", "), locale);
   if (speaks) lane!.line = line;
   /* The card's line names the question; its lane would only repeat that one waits. */
   else if (lane?.doing === "ask" && doing === "ask") lane.line = "";

@@ -3812,6 +3812,12 @@ const SPEND_TASKS: Record<string, TaskSpendSummary> = {
     { ...spendProvider("codex", [spendAccount("codex:a", "A", "pro", 1.1, 23_000_000, 47, null)]), basis: "plan",
       budgets: [{ low: 650, mid: 900, high: 1200, grade: "measured" }] },
   ] },
+  /* The calm board's lane with a stopped merge, and its working one. */
+  "t-calm-merge": { providers: [
+    spendProvider("claude", [spendAccount("claude:a", "A", "max", 0.4, 610_000, 53, 0.4)]),
+    spendProvider("codex", [spendAccount("codex:a", "A", "pro", 0.2, 90_000, 61, 0.2)]),
+  ] },
+  "t-calm-run": { providers: [spendProvider("claude", [spendAccount("claude:a", "A", "max", 1.1, 1_100_000, 53, 1.1)])] },
   /* A tiny spend. */
   "t-links": { providers: [spendProvider("claude", [spendAccount("claude:b", "B", "max", 0.3, 17_000_000, 31, 0.3)])] },
   /* A Claude account with no limit readings: tokens only. */

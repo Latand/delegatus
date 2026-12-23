@@ -4837,7 +4837,7 @@ describe("CPU admission queue", () => {
           const waited = (minutes: number) => [Math.floor(minutes / 60) ? `${Math.floor(minutes / 60)}${lang === "en" ? "h" : " год"}` : "", `${minutes % 60}${lang === "en" ? "m" : " хв"}`].filter(Boolean).join(" ");
           const text = width !== 390
             ? translate(lang, stalled ? "boardCard.cpuStalled" : state === "pressure" ? "boardCard.cpuPressure" : "boardCard.cpuQueue",
-              stalled ? { position: 7, waited: waited(62) } : state === "pressure" ? { position: 1, waited: waited(4) } : { position: 2, waited: waited(7) })
+              stalled ? { position: 7, waited: waited(62) } : state === "pressure" ? { position: 1, waited: waited(4) } : { position: 2, waited: waited(7) }).replace(/^./, (letter) => letter.toUpperCase())
             : stalled
             ? lang === "en" ? "CPU queue is stalled · 7th · nothing started for 62 min · High" : "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
             : state === "pressure"
@@ -48043,7 +48043,7 @@ describe("the stage chain board", () => {
       const own = root.getBoundingClientRect();
       const text = lines(root);
       for (const line of text) if (line.left < own.left - 1 || line.right > own.right + 1) problems.push(`${name}: «${line.text}» leaves its card`);
-      for (const element of root.querySelectorAll<HTMLElement>("*")) if (element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).overflowX !== "visible" && element.innerText?.trim()) problems.push(`${name}: «${element.innerText.slice(0, 40)}» is cut`);
+      for (const element of root.querySelectorAll<HTMLElement>("*:not(.sr-only, .sr-only *)")) if (element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).overflowX !== "visible" && element.innerText?.trim()) problems.push(`${name}: «${element.innerText.slice(0, 40)}» is cut`);
       const all = [...text, ...marks(root)];
       all.forEach((a, index) => { for (const b of all.slice(index + 1)) if (a.holder !== b.holder && !a.holder.contains(b.holder) && !b.holder.contains(a.holder) && meet(a, b)) problems.push(`${name}: «${a.text}» lies on «${b.text}»`); });
     }
@@ -48122,12 +48122,10 @@ describe("the stage chain board", () => {
               await read(`column-menu-${status}`);
               await page.keyboard.press("Escape");
             }
-            const spender = column.locator(".card:has([data-spend])").first();
-            if (await spender.count()) {
-              await spender.locator("[data-spend]").click();
-              await read("spend");
-              await page.keyboard.press("Escape");
-            }
+            await lead.locator("[data-spend]").click();
+            await lead.locator("[data-spend-pop]").waitFor();
+            await read("spend");
+            await page.keyboard.press("Escape");
             await lead.locator(".title-trigger").click();
             await lead.locator("[data-technical-toggle]").click();
             await lead.scrollIntoViewIfNeeded();
@@ -48252,7 +48250,7 @@ describe("lane standing on the card", () => {
           if (reading.build !== (wanted === "working")) fail(wanted === "working" ? "Build is not active" : "Build stays active");
           if (wanted !== "working" && reading.live) fail("a working mark remains");
           if (want[1] && reading.place !== t(`boardCard.halt.${want[1]}`)) fail("the place is not named");
-          if (wanted === "paused" && !reading.line.includes(t("boardCard.by.unknown"))) fail("the line does not say who paused it");
+          if (wanted === "paused" && !reading.line.toLowerCase().includes(t("boardCard.by.unknown"))) fail("the line does not say who paused it");
           if (wanted === "queue" && !/2.*7/.test(reading.line)) fail("the line gives neither the place nor the wait");
           if (!reading.line) fail("the place says nothing");
         };

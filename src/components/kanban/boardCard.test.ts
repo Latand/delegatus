@@ -71,22 +71,22 @@ test("the chain stands on the stage at work, and on a place of its own wherever 
 test("a paused lane says who paused it and how long ago, and its card is neither working nor asking", () => {
   const face = faceOf(card([lane("paused", "committing", "passed", { pausedAt: iso(12), pause: { at: iso(12), actor: { kind: "operator" } } } as unknown as Partial<Pipeline>)]));
   expect(face.doing).toBe("pause");
-  expect(plain(face.lane!.line)).toMatch(/^by you, 12m ago/);
+  expect(plain(face.lane!.line)).toMatch(/^By you, 12m ago/);
   /* A pause from before pauses kept their author says that nobody is on record. */
-  expect(plain(faceOf(card([lane("paused", "running", "running")])).lane!.line)).toContain(en("boardCard.by.unknown"));
+  expect(plain(faceOf(card([lane("paused", "running", "running")])).lane!.line)).toMatch(/^No record of who paused it/);
 });
 
 test("a finished builder says what holds its commit: the publication, or the CPU queue with the place and the wait", () => {
   const publishing = faceOf(card([lane("running", "committing", "passed")]));
-  expect([publishing.doing, plain(publishing.lane!.line)]).toEqual(["publish", "started 3m ago"]);
+  expect([publishing.doing, plain(publishing.lane!.line)]).toEqual(["publish", "Started 3m ago"]);
   const queued = card([lane("running", "committing", "passed", { stateDetail: cpuQueueDetail(2, 7 * 60_000) })]);
-  expect([faceOf(queued).doing, plain(faceOf(queued).lane!.line)]).toEqual(["queue", "place 2, waiting 7m"]);
+  expect([faceOf(queued).doing, plain(faceOf(queued).lane!.line)]).toEqual(["queue", "Place 2, waiting 7m"]);
   expect(plain(faceOf(queued, "uk").lane!.line)).toContain("2");
 });
 
 test("only a stage at work gives the running tone, with how long it has worked", () => {
   const face = faceOf(card([lane("running", "running", "running")], { working: 1 }));
-  expect([face.doing, plain(face.lane!.line), face.line]).toEqual(["run", "at work for 40m", null]);
+  expect([face.doing, plain(face.lane!.line), face.line]).toEqual(["run", "At work for 40m", null]);
   expect(face.facts.length).toBeLessThanOrEqual(3);
 });
 
@@ -102,7 +102,7 @@ test("an overdue date is a few words at the end of the state line and changes no
   const task = { id: "t1", status: "assigned", dueAt: iso(3 * 24 * 60), dueTz: "UTC" } as BoardTask;
   const late = faceOf(card([lane("running", "running", "running")], { working: 1, task }));
   expect(late.doing).toBe("run");
-  expect(plain(late.lane!.line)).toMatch(/^at work for 40m, .*18/);
+  expect(plain(late.lane!.line)).toMatch(/^At work for 40m, .*18/);
 });
 
 test("the column's bar counts each card by its own dot, and a quiet card in no share", () => {
