@@ -6,7 +6,7 @@ import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTrans
 import { readControlProjection } from "@/lib/agentState/controlStore";
 import { cancelSendFailureNotice, recordSendFailureNotice } from "./sendFailureNotice";
 import { structuredDeliveryHostForConversation } from "./structuredDeliveryController";
-import { processIdentityStatus } from "@/lib/processIdentity";
+import { processIdentityMayOwn, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { SEND_SEAT_REVOKED_REASON, seatChannelRecord } from "@/lib/orchestrator/seatChannel";
@@ -47,7 +47,7 @@ import {
 } from "./contracts";
 import { readDeliveryProgress, deliveryProgressPath, ownedDeliveryProgressStore, type DeliveryProgressRecord, type DeliveryProgressSink } from "./deliveryProgress";
 import { readEvidence, readEvidenceSync, readEvidenceWithin, unreadableEvidence, type Evidence } from "./evidence";
-import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
+import { DELIVERY_NEVER_HANDED_OVER, DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
 
 /**
  * Settlement of accepted sends (#1131).
@@ -278,6 +278,9 @@ export interface SendSettlementPorts {
   /** An owning workflow may impose an earlier absolute cutoff on an admitted
       send. Started work remains governed by its durable activity evidence. */
   absoluteDeadline?: number;
+  /** The engine echoed this very operation, so even an ending that called it
+      never executed is open to the recipient's own evidence. */
+  echoed?: boolean;
   /** The bound on each evidence read; tests shorten it. */
   readMs?: number;
   /** The progress records a settled receipt is mirrored into; the Viewer's
@@ -546,7 +549,7 @@ export function journalVerdict(
   }
   if (status === "failed" || status === "rejected") {
     const primary = normalizeRuntimeDeliveryFailure(primaryFailure)
-      ?? (reason !== SEND_LOST_REASON && reason !== SEND_DISCARDED_REASON && reason !== SEND_SEAT_REVOKED_REASON
+      ?? (reason !== SEND_LOST_REASON && reason !== DELIVERY_NEVER_HANDED_OVER && reason !== SEND_DISCARDED_REASON && reason !== SEND_SEAT_REVOKED_REASON
         ? normalizeRuntimeDeliveryFailure({ status, reason: reason ?? null }) : undefined);
     return {
       state: "failed",
@@ -703,6 +706,16 @@ function recipientTranscriptVersion(file: RegistryFile, conversationId: ViewerCo
   } catch { return "unreadable"; }
 }
 
+/** Whether a send whose recipient cannot be read now was waiting for that
+ * recipient's turn when it last could be, and the recipient still runs. A read
+ * that failed does not show the turn ended, so the send stays pending for the
+ * next sweep. A recipient never seen in a turn keeps the ordinary window. */
+function waitedForLiveTurn(record: DeliveryProgressRecord | null, process: ProcessIdentity | null, bound: boolean): boolean {
+  const sawTurn = record?.waitReason === "awaiting-turn"
+    || record?.deadlinePolicy === "turn-boundary" || record?.deadlinePolicy === "in-turn-ceiling";
+  return sawTurn && (process ? processIdentityStatus(process) === "alive" : bound);
+}
+
 /** A live host's turn, read under its current generation and writer fence.
  * Registry checkpoints can lag; elapsed admission time cannot disprove a turn.
  * The durable renewed deadline leaves the ordinary window after that turn ends,
@@ -765,7 +778,7 @@ async function recipientStillWorking(
   const currentEntry = current.entries[key];
   const currentConversation = registry.conversation(subject.conversationId);
   if (sendReceiptFor(current, subject.operationId)?.state !== "in-flight") return false;
-  if (recipientProvenDead(current, subject.conversationId)) return false;
+  if (recipientProvenDead(registry, current, subject, ports)) return false;
   // A hand-over during the read is no proof that the successor is idle.
   // Leave the same operation pending for a fresh observation of its owner.
   if (currentConversation?.generations.at(-1)?.id !== generation.id
@@ -773,7 +786,8 @@ async function recipientStillWorking(
     || currentEntry?.structuredHost?.writerClaimEpoch !== entry?.structuredHost?.writerClaimEpoch
     || recipientObservation(current) !== recipientObservation(file)
     || (host && structuredDeliveryHostForConversation(subject.conversationId, registry) !== host)) return true;
-  if (!evidence.readable || !evidence.value) return false;
+  if (!evidence.readable) return waitedForLiveTurn(settlementProgress(ports, subject.operationId), currentEntry?.structuredHost?.process ?? null, host !== null);
+  if (!evidence.value) return false;
   const progress = ports.progress === undefined ? ownedDeliveryProgressStore() : ports.progress;
   progress?.deadline?.(subject.operationId, new Date(observedAt + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS)).toISOString(), "turn-boundary");
   return true;
@@ -878,8 +892,60 @@ function failedSwitchDeadlineAt(acceptedAt: number, ports: Pick<SendSettlementPo
   return Math.min(acceptedAt + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS), ports.absoluteDeadline ?? Infinity);
 }
 
+/** How long a send's own "the host is being resumed" note answers for a resume
+    nothing else shows yet. The note is written before the recovery registers
+    itself, and a reader in another process sees only the note until the
+    resume's launch is reserved. A crash leaves the note behind, so it expires. */
+const RESUME_NOTE_MS = 60_000;
+/** How long an untouched reservation without any progress record may still be
+    waiting for its first one. Admission commits it before it writes the note. */
+const FIRST_NOTE_MS = 5_000;
+
+/** Whether this process is resuming the conversation's host. Reads the map
+    `structuredRecovery.ts` keeps, keyed `registry:conversation:operation`,
+    without loading that module into every receipt reader. */
+function resumingHere(conversationId: string): boolean {
+  const recoveries = (globalThis as { __llvStructuredRecovery?: Map<string, unknown> }).__llvStructuredRecovery;
+  return [...recoveries?.keys() ?? []].some(key => key.includes(`:${conversationId}:`));
+}
+
+/** Whether a recorded launch is resuming the conversation's host: one whose
+    admitting process may be alive, or a staged one, which a successor Viewer
+    publishes or fails on its own bound. */
+function resumeRecorded(registry: AgentRegistry, conversationId: ViewerConversationId): boolean {
+  const launch = registry.latestAcceptedSpawnReceipt(conversationId);
+  if (launch?.purpose !== "resume-successor") return false;
+  return launch.state === "path-pending"
+    || (launch.state === "starting" && !!launch.admissionOwner && processIdentityMayOwn(launch.admissionOwner));
+}
+
+/** Whether this recipient's host is being resumed now: by this process, by a
+    recorded launch, or for this very send. The settlement window still bounds
+    the wait. */
+function hostResumeUnderWay(registry: AgentRegistry, file: RegistryFile, subject: SettlementSubject, ports: SendSettlementPorts): boolean {
+  const conversationId = resolveConversationAlias(file, subject.conversationId);
+  if (resumingHere(conversationId) || resumeRecorded(registry, conversationId)) return true;
+  const now = (ports.now ?? Date.now)();
+  const note = settlementProgress(ports, subject.operationId);
+  if (!note) {
+    const acceptedAt = parseTime(subject.acceptedAt);
+    const reserved = deliveryForOperation(file, subject.operationId);
+    return !!reserved && pristineReservation(reserved) && acceptedAt !== null && now - acceptedAt < FIRST_NOTE_MS
+      && (ownedDeliveryProgressStore() !== null || fs.existsSync(deliveryProgressPath()));
+  }
+  if (note.terminal || note.waitReason !== "recovering-host") return false;
+  const since = parseTime(note.phaseSince);
+  return since !== null && now - since < RESUME_NOTE_MS;
+}
+
+/** Dead, and nothing is bringing it back: no reason to wait out the window. A
+    send whose resume is under way waits for that resume's outcome instead. */
+function recipientProvenDead(registry: AgentRegistry, file: RegistryFile, subject: SettlementSubject, ports: SendSettlementPorts): boolean {
+  return recipientHostDead(file, subject.conversationId) && !hostResumeUnderWay(registry, file, subject, ports);
+}
+
 /** The current conversation can still owe a writer after its old process exits. */
-function recipientProvenDead(file: RegistryFile, conversationId: ViewerConversationId): boolean {
+function recipientHostDead(file: RegistryFile, conversationId: ViewerConversationId): boolean {
   const conversation = file.conversations[resolveConversationAlias(file, conversationId)];
   const generation = conversation?.generations.at(-1);
   if (!conversation || !generation) return false;
@@ -909,7 +975,7 @@ function pastSettlementDeadline(
   /* The model-only replacement barrier owns pristine context until the new
      writer publishes (or the switch is cancelled), even after admission age. */
   if (subject.kind === "inject" && conversation?.reconfigure?.status === "applying") return false;
-  if (recipientProvenDead(file, subject.conversationId)) return true;
+  if (recipientProvenDead(registry, file, subject, ports)) return true;
   const now = (ports.now ?? Date.now)();
   if (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline) return true;
   const acceptedAt = parseTime(subject.acceptedAt);
@@ -943,7 +1009,7 @@ function settlementDeadline(
   if (!subject.settleable) return null;
   const acceptedAt = parseTime(subject.acceptedAt);
   if (acceptedAt === null) return null;
-  const dead = recipientProvenDead(file, subject.conversationId);
+  const dead = recipientProvenDead(registry, file, subject, ports);
   if (subject.failedSwitch) {
     const deadline = failedSwitchDeadlineAt(acceptedAt, ports);
     return { deadlineAt: new Date(dead ? Math.min(deadline, now) : deadline).toISOString(), policy: "failed-switch" };
@@ -1268,14 +1334,16 @@ export const ECHO_SETTLEMENT_DELAYS_MS: readonly number[] = [0, 1_000, 5_000, 15
  * only open sends. The operation stayed failed while the agent was working on
  * the message.
  *
- * The delivery controller calls this for every echo its hosts report. Only an
- * ending that kept its duplicate risk is corrected, through the same
- * {@link resolveSendReceipt} a receipt read runs: canonical evidence, the
- * journal's own confirmation of the original operation, then the record. It
- * never writes to the engine and never rearms the queue, so a correction costs
- * no second delivery. A proven loss, a discard and a delivered send are left as
- * they are. An operation the queue still holds is looked at again on the next
- * delay, because the echo can arrive while the queue is writing the ending.
+ * The delivery controller calls this for every echo its hosts report. A failed
+ * ending is corrected through the same {@link resolveSendReceipt} a receipt
+ * read runs: canonical evidence, the journal's own confirmation of the original
+ * operation, then the record. An ending that called the send never executed is
+ * looked at too, because the echo contradicts it; without evidence it stays.
+ * A sender warning that has not gone out is cancelled either way. It never
+ * writes to the engine and never rearms the queue, so a correction costs no
+ * second delivery. A discard and a delivered send are left as they are. An
+ * operation the queue still holds is looked at again on the next delay, because
+ * the echo can arrive while the queue is writing the ending.
  */
 export async function settleEchoedSend(
   operationId: string,
@@ -1292,7 +1360,6 @@ export async function settleEchoedSend(
     ports.assertActive?.();
     const projected = sendReceiptFor(registry.deliverySnapshotForOperation(operationId), operationId);
     if (!projected || projected.state === "delivered") return projected;
-    if (projected.state === "failed" && !projected.duplicateRisk) return projected;
     if (projected.reason === SEND_DISCARDED_REASON || projected.reason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) return projected;
     if (projected.state === "in-flight") {
       /* Still the queue's, unless the journal already ended it and the record
@@ -1306,8 +1373,11 @@ export async function settleEchoedSend(
       const status = journal.readable ? journal.value?.receipt.status ?? null : null;
       if (status !== "failed" && status !== "uncertain") { last = projected; continue; }
     }
-    last = await resolveSendReceipt(operationId, ports);
-    if (last?.state === "delivered" || (last?.state === "failed" && !last.duplicateRisk)) return last;
+    /* The echo names this operation, so the agent has the message: a warning
+       still waiting to go out would tell the sender the opposite. */
+    cancelSendFailureNotice(operationId);
+    last = await resolveSendReceipt(operationId, { ...ports, echoed: true });
+    if (last?.state === "delivered") return last;
   }
   return last;
 }
@@ -1398,7 +1468,7 @@ async function settleSendReceipt(
   // A terminal unknown is a fence against replay, not a denial of a later
   // canonical acknowledgement. Keep explicit cancellation and proven loss.
   const mayConfirm = projected.state === "in-flight"
-    || (projected.duplicateRisk && projected.reason !== SEND_DISCARDED_REASON
+    || ((projected.duplicateRisk || ports.echoed) && projected.reason !== SEND_DISCARDED_REASON
       && !projected.reason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX));
   const readMs = ports.readMs ?? SEND_SETTLEMENT_READ_MS;
   /* The host's own evidence, bounded: a thread read nobody answers confirms
@@ -1470,7 +1540,7 @@ async function settleSendReceipt(
     const current = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
     const currentSubject = settlementSubject(current, operationId, ports);
     const forced = ports.absoluteDeadline !== undefined && (ports.now ?? Date.now)() >= ports.absoluteDeadline;
-    if (!forced && currentSubject && !recipientProvenDead(current, subject.conversationId)
+    if (!forced && currentSubject && !recipientProvenDead(registry, current, subject, ports)
       && (currentSubject.failedSwitch !== subject.failedSwitch
         || (observedRecipient && (recipientObservation(current) !== observedRecipient.publication
           || recipientTranscriptVersion(current, subject.conversationId) !== observedRecipient.transcriptVersion
@@ -1501,7 +1571,12 @@ async function settleSendReceipt(
         || !pristineReservation(row)) return false;
       // A matching live-turn observation can defer ordinary expiry, but a kill
       // or proven death fences the selected reservation immediately.
-      registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost");
+      /* The request resuming this host admits its reservation again when the
+         resume ends, and that re-arms a proven loss. While one is under way
+         only an unverified ending is a fence, so nothing calls a resend safe. */
+      if (hostResumeUnderWay(registry, current, subject, ports)) {
+        registry.recordDeliveryOutcome(row.id, "failed", SEND_UNSETTLEABLE_REASON, "unverified");
+      } else registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost");
       return true;
     });
     ports.assertActive?.();

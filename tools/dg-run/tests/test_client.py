@@ -1,5 +1,6 @@
 """Client argument parsing, runner.json lookup and receipt handling against a fake transport."""
 import contextlib
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -12,10 +13,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SOURCE = Path(__file__).resolve().parents[1]
 TESTS = Path(__file__).resolve().parent
 RUNNER = {"ssh": "test-runner-alias", "host": "test-runner-host", "hop": "test-hop-alias"}
+SECOND = {"ssh": "second-runner-alias", "host": "test-runner-host", "hop": "test-hop-alias"}
+SEVERAL = {"default": "first", "runners": {"first": RUNNER, "second": SECOND}}
 
 
 def install(root, origin="work", runner=RUNNER):
@@ -48,6 +52,11 @@ class Fixture(unittest.TestCase):
 class ParseArgs(Fixture):
     def setUp(self):
         super().setUp()
+        # The caller's own runner and timeout settings must not decide these cases.
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("DG_RUN_")}
+        patched = mock.patch.dict(os.environ, clean, clear=True)
+        patched.start()
+        self.addCleanup(patched.stop)
         self.client = load(install(self.root))
 
     def parse(self, *argv):
@@ -94,6 +103,26 @@ class ParseArgs(Fixture):
     def test_list_needs_no_command(self):
         self.assertTrue(self.parse("--list").list)
 
+    def test_runner_name_from_option_or_environment(self):
+        self.assertIsNone(self.parse("--", "true").runner)
+        self.assertEqual(self.parse("-r", "second", "--", "true").runner, "second")
+        with mock.patch.dict(os.environ, DG_RUN_RUNNER="from-env"):
+            self.assertEqual(self.parse("--", "true").runner, "from-env")
+            self.assertEqual(self.parse("--runner", "explicit", "--", "true").runner, "explicit")
+
+    def test_timeout_from_option_or_environment(self):
+        self.assertEqual(self.parse("--", "true").timeout, 3600)
+        with mock.patch.dict(os.environ, DG_RUN_TIMEOUT="10800"):
+            self.assertEqual(self.parse("--", "true").timeout, 10800)
+            self.assertEqual(self.parse("--timeout", "600", "--", "true").timeout, 600)
+        for bad, message in (("3h", "DG_RUN_TIMEOUT must be a whole number"), ("90000", "timeout must be between 1 and 86400")):
+            with self.subTest(bad), mock.patch.dict(os.environ, DG_RUN_TIMEOUT=bad):
+                self.assertIn(message, self.refused("--", "true"))
+
+    def test_runners_is_a_maintenance_word(self):
+        opts = self.parse("runners")
+        self.assertEqual((opts.action, opts.command), ("runners", []))
+
     def test_refusals(self):
         cases = {
             (): "supply a command after --",
@@ -109,6 +138,9 @@ class ParseArgs(Fixture):
             ("--timeout", "86401", "--", "true"): "timeout must be between 1 and 86400",
             ("--queue-timeout", "0", "--", "true"): "queue timeout must be between",
             ("--docker", "--image", "docker.io/library/rust:1", "--", "true"): "not allowed with argument",
+            ("-r", "Upper", "--", "true"): "use lowercase letters, digits and dashes for the runner name",
+            ("-r", "a/b", "status"): "use lowercase letters, digits and dashes for the runner name",
+            ("--light", "runners"): "run options cannot be combined",
         }
         for argv, message in cases.items():
             with self.subTest(argv=argv):
@@ -140,6 +172,53 @@ class RunnerSettings(Fixture):
                 client = load(install(Path(scratch), runner=content))
                 with self.assertRaisesRegex(ValueError, "no valid runner 'ssh' in runner.json"):
                     client.runner("ssh")
+
+    def test_a_project_prefix_keeps_client_caches_apart_and_none_keeps_the_old_ids(self):
+        root = Path(tempfile.mkdtemp(dir=self.root))
+        plain = load(install(Path(tempfile.mkdtemp(dir=self.root))))
+        self.assertEqual(plain.project_prefix(), "")
+        self.assertEqual(plain.project_id(root, "dg-shared", "work", plain.project_prefix()),
+                         hashlib.sha256(b"shared:dg-shared").hexdigest()[:32])
+        staging = load(install(Path(tempfile.mkdtemp(dir=self.root)), runner=json.dumps({**SEVERAL, "project_prefix": "staging"})))
+        other = load(install(Path(tempfile.mkdtemp(dir=self.root)), runner=json.dumps({**SEVERAL, "project_prefix": "other"})))
+        ids = {c.project_id(root, "dg-shared", "work", c.project_prefix()) for c in (plain, staging, other)}
+        self.assertEqual(len(ids), 3)
+        for bad in ("Upper", "a/b", 7):
+            with self.subTest(bad), tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                client = load(install(Path(scratch), runner=json.dumps({**SEVERAL, "project_prefix": bad})))
+                with self.assertRaisesRegex(ValueError, "invalid project_prefix"):
+                    client.project_prefix()
+
+    def test_several_runners_resolve_by_name_with_a_default(self):
+        client = load(install(self.root, runner=SEVERAL))
+        self.assertEqual(client.runner("ssh"), "test-runner-alias")
+        self.assertEqual(client.runner("ssh", "first"), "test-runner-alias")
+        self.assertEqual(client.runner("ssh", "second"), "second-runner-alias")
+        self.assertEqual(list(client.runners()[0]), ["first", "second"])
+        self.assertEqual(client.runners()[1], "first")
+
+    def test_a_single_runner_is_named_default(self):
+        client = load(install(self.root))
+        self.assertEqual(client.runner("ssh", "default"), "test-runner-alias")
+        with self.assertRaisesRegex(ValueError, "no runner 'second' in runner.json"):
+            client.runner("ssh", "second")
+
+    def test_refuses_unknown_names_and_broken_tables(self):
+        cases = {
+            "unknown name": (SEVERAL, "third", "no runner 'third' in runner.json"),
+            "no default": ({"runners": {"first": RUNNER}}, None, "no valid runner 'ssh' in runner.json"),
+            "default names nothing": ({"default": "gone", "runners": {"first": RUNNER}}, None, "no valid runner 'ssh' in runner.json"),
+            "table not an object": ({"default": "first", "runners": []}, None, "no valid runner 'ssh' in runner.json"),
+            "entry not an object": ({"default": "first", "runners": {"first": "alias"}}, None, "no valid runner 'ssh' in runner.json"),
+            "hostile entry": ({"default": "first", "runners": {"first": {**RUNNER, "ssh": "-oProxyCommand=sh"}}}, None,
+                              "no valid runner 'ssh' in runner.json"),
+            "invalid name in file": ({"default": "Bad Name", "runners": {"Bad Name": RUNNER}}, "Bad Name", "no runner 'Bad Name'"),
+        }
+        for name, (content, chosen, message) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                client = load(install(Path(scratch), runner=content))
+                with self.assertRaisesRegex(ValueError, message):
+                    client.runner("ssh", chosen)
 
 
 class ProjectId(Fixture):
@@ -267,6 +346,49 @@ class FakeTransport(Fixture):
                 self.assertIn(f"no valid runner {key!r} in runner.json", done.stderr.decode())
                 self.assertFalse((self.record / "ssh-argv.json").exists())
                 self.assertFalse((self.record / "request.json").exists())
+
+    def test_named_runner_gets_the_connection_and_its_host_is_checked(self):
+        done = self.run_client("ok", "-p", "selftest", "-r", "second", "--", "true", runner=SEVERAL)
+        self.assertEqual(done.returncode, 3, done.stderr)
+        self.assertEqual(self.recorded("ssh-argv.json")[-2], "second-runner-alias")
+        default = self.run_client("ok", "-p", "selftest", "--", "true", runner=SEVERAL)
+        self.assertEqual(default.returncode, 3, default.stderr)
+        self.assertEqual(self.recorded("ssh-argv.json")[-2], "test-runner-alias")
+        # A receipt from another host than the chosen runner's is refused.
+        elsewhere = {"default": "first", "runners": {"first": RUNNER, "second": {**SECOND, "host": "second-runner-host"}}}
+        refused = self.run_client("ok", "-p", "selftest", "-r", "second", "--", "true", runner=elsewhere)
+        self.assertEqual(refused.returncode, 125)
+        self.assertIn("dg-run: invalid response identity", refused.stderr.decode())
+
+    def test_project_prefix_reaches_the_request_and_a_malformed_one_stops_before_connecting(self):
+        plain = self.run_client("ok", "-p", "selftest", "status")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertEqual(self.recorded("request.json")["project"], hashlib.sha256(b"shared:selftest").hexdigest()[:32])
+        done = self.run_client("ok", "-p", "selftest", "status", runner={**RUNNER, "project_prefix": "staging"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.recorded("request.json")["project"],
+                         hashlib.sha256(b"client:staging\0shared:selftest").hexdigest()[:32])
+        refused = self.run_client("ok", "-p", "selftest", "status", runner={**RUNNER, "project_prefix": "Not Valid"})
+        self.assertEqual(refused.returncode, 125)
+        self.assertIn("invalid project_prefix in runner.json", refused.stderr.decode())
+        self.assertFalse((self.record / "ssh-argv.json").exists())
+
+    def test_unknown_runner_stops_before_connecting(self):
+        done = self.run_client("ok", "-p", "selftest", "-r", "third", "--", "true", runner=SEVERAL)
+        self.assertEqual(done.returncode, 125)
+        self.assertIn("no runner 'third' in runner.json", done.stderr.decode())
+        self.assertFalse((self.record / "ssh-argv.json").exists())
+
+    def test_runners_lists_the_table_without_connecting(self):
+        done = self.run_client("ok", "runners", runner=SEVERAL)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.decode().splitlines(), [
+            "first\ttest-runner-alias\ttest-runner-host\tdefault",
+            "second\tsecond-runner-alias\ttest-runner-host",
+        ])
+        self.assertFalse((self.record / "ssh-argv.json").exists())
+        empty = self.run_client("ok", "runners", runner=None)
+        self.assertEqual((empty.returncode, empty.stdout), (125, b""))
 
     def test_home_directory_is_refused(self):
         done = self.run_client("ok", "-p", "selftest", "-C", str(self.root), "--", "true")

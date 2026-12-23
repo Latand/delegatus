@@ -25,6 +25,7 @@ import {
   SEAT_TICK_WAKE_INTERVAL_MS,
   seatTickDecision,
   seatTickPolicy,
+  seatTickSignalVersion,
   seatTickSourceGapAfterFailure,
   seatTickSourceGapStanding,
   seatTickSourceRetryDue,
@@ -1645,6 +1646,19 @@ test("a full Legatus agenda keeps the disk alert inside the item and text budget
   expect(commit.itemsShown).not.toContain("seat-agenda:message-4");
 });
 
+test("a cleanup alarm wakes the seat once per cause, names itself in the reason and carries its whole label", () => {
+  const alarm = { id: "disk-cleaner:alarm:worktrees", actionable: true, episode: "2026-12-21T06:00:00Z", label: "Cleanup alarm: the worktree sweep has not finished for 5 h" };
+  const first = seatTickDecision(input({ signals: [alarm] }));
+  if (first.verdict.kind !== "wake") throw new Error(`expected an alarm wake, got ${first.verdict.kind}`);
+  expect(first.verdict.reasons.map(reason => reason.kind)).toContain("disk-cleaner");
+  expect(seatTickWakePayload({ ...first.verdict, project: PROJECT, signals: [alarm] }).text).toContain(alarm.label);
+  const commit = seatTickWakeCommitPlan(first.verdict, { fingerprint: "alarm", eventsThrough: 0 })!;
+  // Later wording of the same cause keeps the version the seat was shown.
+  const seat = input({}).seat!;
+  expect(commit.itemsShown).toContain(seatTickSignalVersion({ ...alarm, label: "Cleanup alarm: the worktree sweep has not finished for 9 h" }, seat));
+  expect(commit.itemsShown).not.toContain(seatTickSignalVersion({ ...alarm, episode: "2026-12-22T06:00:00Z" }, seat));
+});
+
 test("the wake commit records the wake, and only the commit advances lastWakeAt", () => {
   const decision = seatTickDecision(input({
     pipelines: [lane()],
@@ -2453,6 +2467,38 @@ describe("a board that waits only on the operator", () => {
     expect(replayDay({ pipelines: [parked] })).toEqual([["interval"], ["stalled"]]);
   });
 
+  test("each parked decision attempt keeps a distinct agenda version when its lane also fulfills a persisted stall", () => {
+    const updatedAt = new Date(NOW - 2 * MINUTE).toISOString();
+    const pipeline = lane({ state: "inert", updatedAt,
+      stageActivity: { lifecycle: "stalled", reason: "host_alive_transcript_silent" } });
+    const before = stateWith({ lastWakeAt: new Date(NOW - 61 * MINUTE).toISOString(), stalledSeen: [pipeline.id] });
+    const firstInput = input({ pipelines: [pipeline], ownLanes: [ownLane({ settled: "needs_decision",
+      decisionAttempt: { stageId: "build", attempt: 1 }, updatedAt })], state: before });
+    const first = seatTickDecision(firstInput);
+    expect(reasonsOf(first.verdict)).toContain("own-lane-settled");
+    if (first.verdict.kind !== "wake") throw new Error("expected first decision attempt wake");
+    const firstItem = first.verdict.items.find(item => item.laneAnnouncement)!;
+    expect(firstItem.stallToken).toBeDefined();
+    const firstCommit = plan(first.verdict, "attempt-one", 0);
+    const landed = seatTickWakeCommit(first.state, firstCommit, NOW);
+
+    const secondInput = input({ now: NOW + MINUTE, pipelines: [pipeline], ownLanes: [ownLane({ settled: "needs_decision",
+      decisionAttempt: { stageId: "build", attempt: 2 }, updatedAt })], state: landed });
+    const second = seatTickDecision(secondInput);
+    expect(reasonsOf(second.verdict)).toContain("own-lane-settled");
+    if (second.verdict.kind !== "wake") throw new Error("expected replacement decision attempt wake");
+    const secondItem = second.verdict.items.find(item => item.laneAnnouncement)!;
+    expect(secondItem.stallToken).toBe(firstItem.stallToken);
+    expect(secondItem.laneAnnouncement).not.toBe(firstItem.laneAnnouncement);
+    expect(secondItem.itemVersion).toBe(firstItem.itemVersion);
+    expect(firstItem.creditVersions).toContain("decision:pipeline_a1:needs_decision:build:1");
+    expect(secondItem.creditVersions).toContain("decision:pipeline_a1:needs_decision:build:2");
+    const secondCommit = plan(second.verdict, "attempt-two", 0);
+    expect(secondCommit.announcedLanes).toEqual(["pipeline_a1:needs_decision:build:2"]);
+    expect(secondCommit.reportedStalls).toEqual(firstCommit.reportedStalls);
+    expect(secondCommit.itemsShown).toContain("decision:pipeline_a1:needs_decision:build:2");
+  });
+
   test("a pull request waiting for the operator's merge word wakes the seat once", () => {
     expect(replayDay({ pullRequests: [pullRequest()] })).toEqual([["unmerged-pr"]]);
   });
@@ -2970,6 +3016,30 @@ describe("waits routed to the seat", () => {
     expect(seatTickWakeCommitPlan(decision.verdict, { fingerprint: "quota-deploy", eventsThrough: 0 })).toBeTruthy();
   });
 
+  test("a pause reminder keeps the parked decision visible before crediting its version", () => {
+    /* A pause with no resume condition is reminded once it is a day old. */
+    const since = new Date(NOW - 25 * 60 * MINUTE).toISOString();
+    const pipeline = lane({ state: "inert", updatedAt: since, pausedBy: "other", pausedAt: since,
+      pause: { reason: "awaiting operator" } });
+    const own = ownLane({ settled: "needs_decision", decisionAttempt: { stageId: "build", attempt: 2 }, updatedAt: since });
+    const decision = seatTickDecision(input({ pipelines: [pipeline], ownLanes: [own],
+      state: stateWith({ announcedLanes: ["pipeline_a1:needs_decision"], lastWakeAt: since }) }));
+    expect(reasonsOf(decision.verdict)).toContain("own-lane-settled");
+    expect(decision.verdict.kind).toBe("wake");
+    if (decision.verdict.kind !== "wake") return;
+    const item = decision.verdict.items.find(row => row.id === pipeline.id)!;
+    expect(item.reminderKind).toBe("pause");
+    expect(item.label).toContain("paused; reason: awaiting operator");
+    expect(item.label).toContain("lane you launched: parked on a decision");
+    expect(item.laneAnnouncement).toBe("pipeline_a1:needs_decision:build:2");
+    const commit = seatTickWakeCommitPlan(decision.verdict, { fingerprint: "pause-decision", eventsThrough: 0 })!;
+    expect(commit.announcedLanes).toEqual(["pipeline_a1:needs_decision:build:2"]);
+    expect(commit.acknowledgmentLines).toContainEqual(expect.objectContaining({
+      key: "lane:pipeline_a1:needs_decision:build:2",
+      line: expect.stringContaining("lane you launched: parked on a decision"),
+    }));
+  });
+
   test("an ask wakes the seat on the next check, without waiting for the interval, and names the question and the way to answer", () => {
     const decision = seatTickDecision(input({ workerAsks: [ask], state: stateWith({ lastWakeAt }) }));
     expect(reasonsOf(decision.verdict)).toEqual(["worker-ask"]);
@@ -3064,6 +3134,179 @@ test("a closed maintenance window leaves active pipeline wake decisions independ
     const settings = { ...before.settings, maintenance: { ...before.settings.maintenance, enabled: true, window: { timeZone: "Etc/UTC", weekdays: [1], startHour: 0, endHour: 1 } } };
     expect(seatTickDecision({ ...before, settings })).toEqual(expected);
   }
+});
+
+
+describe("#5419: a repeated ask keeps its place on a crowded page", () => {
+  const settings = { ...input().settings, wakeIntervalMs: 20 * MINUTE };
+  const at = (minute: number) => new Date(NOW + minute * MINUTE).toISOString();
+  const taskAsk = (id: string) => ({ id, key: `dismissed:${id}`, waitingTaskIds: [id],
+    label: `Resume ${id} (task ${id}) — its lane wait was dismissed. Verify the wait now.` });
+  /* Six lanes whose state moves at every check, ahead of forty signals. */
+  const crowd = (minute: number): Partial<SeatTickCheckInput> => ({
+    pipelines: Array.from({ length: 6 }, (_, n) => lane({ id: `pipeline_moving_${n}`, title: `moving lane ${n}`, updatedAt: at(minute) })),
+    signals: Array.from({ length: 40 }, (_, n) => ({ id: `signal-${n}`, label: `signal ${n}` })),
+  });
+  const form = (n: number) => ({ seq: n, id: `operator-launch-${n}`, kind: "operator-launch" as const, target: "seat",
+    source_project: PROJECT, ref: `launch-${n}`, task_id: null, text: "", sender: null, urgent: 0 as const, pending: 1 as const });
+
+  type Decide = (check: SeatTickCheckInput, stateFile: string) => ReturnType<typeof seatTickDecision>;
+  const sameProcess: Decide = (check, stateFile) => seatTickDecision({ ...check, state: readSeatTickState(PROJECT, stateFile) });
+  /** A process that holds nothing from the earlier checks: the repeat clock is
+      only what the state file carries. */
+  const freshProcess: Decide = (check, stateFile) => {
+    const run = Bun.spawnSync({ cmd: [process.execPath, "-e", `
+      const { seatTickDecision } = await import(${JSON.stringify(path.join(import.meta.dir, "seatTick.ts"))});
+      const { readSeatTickState } = await import(${JSON.stringify(path.join(import.meta.dir, "seatTickState.ts"))});
+      const check = await Bun.stdin.json();
+      console.log(JSON.stringify(seatTickDecision({ ...check, state: readSeatTickState(check.project, process.argv[1]) })));
+    `, stateFile], stdin: Buffer.from(JSON.stringify(check)), stdout: "pipe", stderr: "pipe", env: process.env });
+    expect(run.exitCode, run.stderr.toString()).toBe(0);
+    return JSON.parse(run.stdout.toString());
+  };
+
+  /** A check every five minutes for an hour. Each wake is rendered, landed with
+      the lines its text carries, and stored as the controller stores it. */
+  const hour = (scenario: (minute: number) => Partial<SeatTickCheckInput>, decide: Decide = sameProcess) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "seat-ask-page-"));
+    const stateFile = path.join(dir, "seat-tick.json");
+    const wakes: { minute: number; verdict: Extract<SeatTickVerdict, { kind: "wake" }>; asks: string[]; kinds: string[]; ids: string[]; text: string }[] = [];
+    try {
+      for (let minute = 0; minute <= 60; minute += 5) {
+        const check = input({ now: NOW + minute * MINUTE, settings, changeFingerprint: `fp-${minute}`, ...scenario(minute) });
+        const decision = decide(check, stateFile);
+        const { verdict } = decision;
+        if (verdict.kind !== "wake") {
+          writeSeatTickState(PROJECT, decision.state, stateFile);
+          continue;
+        }
+        const payload = seatTickWakePayload({ ...verdict, project: PROJECT, now: check.now, signals: check.signals, mandateCarriesContract: true });
+        const commit = seatTickWakeCommitPlan({ ...verdict, items: [...payload.items] },
+          { wakeIntervalMs: settings.wakeIntervalMs, fingerprint: check.changeFingerprint, eventsThrough: 0, frozenText: payload.text })!;
+        writeSeatTickState(PROJECT, seatTickWakeCommit(decision.state, commit, check.now), stateFile);
+        const lines = payload.text.split("\n");
+        wakes.push({ minute, verdict, text: payload.text,
+          asks: payload.items.filter(item => item.kind === "ask" && lines.includes(seatTickBullet(item))).map(item => item.id),
+          kinds: payload.items.map(item => item.kind), ids: payload.items.map(item => item.id) });
+      }
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    return wakes;
+  };
+  const minutesOf = (wakes: ReturnType<typeof hour>) => wakes.map(wake => wake.minute);
+  const kindsOf = (wake: ReturnType<typeof hour>[number]) => wake.verdict.reasons.map(reason => reason.kind);
+  /** No `worker-ask` wake without its ask, and the reason names that line. */
+  const expectNamed = (wakes: ReturnType<typeof hour>) => {
+    for (const wake of wakes) {
+      const reason = wake.verdict.reasons.find(row => row.kind === "worker-ask");
+      if (!reason) continue;
+      expect(wake.asks.length).toBeGreaterThan(0);
+      expect(reason.detail).toContain("[ask] line");
+      expect(wake.text).not.toContain("Waiting on seat");
+    }
+  };
+
+  for (const [label, decide] of [["in one process", sameProcess], ["restarted before every check", freshProcess]] as const) {
+    test(`one due ask behind moving lanes and signals is printed once an interval, ${label}`, () => {
+      const wakes = hour(minute => ({ ...crowd(minute), workerAsks: [taskAsk("task-wait")] }), decide);
+      expect(minutesOf(wakes)).toEqual([0, 20, 40, 60]);
+      expect(wakes.map(wake => wake.asks)).toEqual(Array(4).fill(["task-wait"]));
+      expect(wakes.every(wake => kindsOf(wake).includes("worker-ask") && wake.kinds.length === 5)).toBe(true);
+      expectNamed(wakes);
+    }, 60_000);
+  }
+
+  test("the same ask with nothing competing repeats on the wake interval", () => {
+    const wakes = hour(() => ({ workerAsks: [taskAsk("task-wait")] }));
+    expect(minutesOf(wakes)).toEqual([0, 20, 40, 60]);
+    expect(wakes.map(wake => wake.asks)).toEqual(Array(4).fill(["task-wait"]));
+    expectNamed(wakes);
+  });
+
+  test("the same crowded board with no ask wakes on the interval alone", () => {
+    const wakes = hour(crowd);
+    expect(minutesOf(wakes)).toEqual([0, 20, 40, 60]);
+    for (const wake of wakes.slice(1)) expect(kindsOf(wake)).toEqual(["interval"]);
+    for (const wake of wakes) expect(wake.text).not.toContain("[ask]");
+  });
+
+  test("several due asks take turns in at most half the page and never wake between intervals", () => {
+    const ids = ["task-a", "task-b", "task-c", "task-d"];
+    const wakes = hour(minute => ({ ...crowd(minute), workerAsks: ids.map(taskAsk) }));
+    expect(minutesOf(wakes)).toEqual([0, 20, 40, 60]);
+    expect(wakes.map(wake => wake.asks)).toEqual([ids, ["task-a", "task-b"], ["task-c", "task-d"], ["task-a", "task-b"]]);
+    for (const wake of wakes) expect(wake.kinds.length).toBe(5);
+    expectNamed(wakes);
+  });
+
+  test("several due asks with room for all of them all repeat every interval", () => {
+    const ids = ["task-a", "task-b", "task-c", "task-d"];
+    const wakes = hour(() => ({ workerAsks: ids.map(taskAsk) }));
+    expect(minutesOf(wakes)).toEqual([0, 20, 40, 60]);
+    expect(wakes.map(wake => wake.asks)).toEqual(Array(4).fill(ids));
+  });
+
+  test("a new ask is printed beside a due repeat, and on the next check when it arrives between intervals", () => {
+    const wakes = hour(minute => ({ ...crowd(minute), workerAsks: [taskAsk("task-old"),
+      ...(minute >= 20 ? [taskAsk("task-beside")] : []), ...(minute >= 25 ? [taskAsk("task-between")] : [])] }));
+    expect(minutesOf(wakes)).toEqual([0, 20, 25, 40, 60]);
+    expect(wakes.map(wake => wake.asks.toSorted())).toEqual([
+      ["task-old"], ["task-beside", "task-old"], ["task-between"], ["task-beside", "task-old"],
+      expect.arrayContaining(["task-between"]),
+    ]);
+    expect(wakes.at(-1)!.asks).toHaveLength(2);
+    expectNamed(wakes);
+  });
+
+  test("forms that fill the page leave the due ask and a new ask their lines", () => {
+    let launched = 0;
+    const wakes = hour(minute => ({ ...crowd(minute),
+      workerAsks: [taskAsk("task-old"), ...(minute >= 25 ? [taskAsk("task-new")] : [])],
+      seatAgenda: minute === 20 || minute === 25 ? Array.from({ length: 5 }, () => form(++launched)) : [] }));
+    expect(minutesOf(wakes)).toEqual([0, 20, 25, 40, 60]);
+    expect(wakes.slice(1, 3).map(wake => [wake.asks, wake.kinds.filter(kind => kind === "agenda").length])).toEqual([
+      [["task-old"], 4], [["task-new"], 4],
+    ]);
+    expectNamed(wakes);
+  });
+
+  test("a lane event keeps its line beside due repeats", () => {
+    const wakes = hour(minute => ({ ...crowd(minute), workerAsks: ["task-a", "task-b", "task-c"].map(taskAsk),
+      events: minute === 20 ? [event({ seq: 7, at: at(minute), pipelineId: "pipeline_parked" })] : [] }));
+    const due = wakes.find(wake => wake.minute === 20)!;
+    expect(due.kinds).toContain("event");
+    expect(due.asks).toEqual(["task-a", "task-b"]);
+  });
+
+  test("a due task ask keeps its line beside a long lane roster", () => {
+    const parked = Array.from({ length: 20 }, (_, n) => ({ id: `waiting-lane-${n}`, key: `waiting-lane-${n}`,
+      label: `waiting-lane-${n} — asks which format to keep`, sinceMs: NOW + n,
+      seatOwnedLane: { id: `waiting-lane-${n}`, title: `Repair export ${n}`, sinceMs: NOW + n, reason: "needs_decision: format" } }));
+    const wakes = hour(minute => ({ ...crowd(minute), workerAsks: [...parked, taskAsk("task-wait")] }));
+    // Twenty new lane asks drain five to a check before the cadence resumes.
+    for (const minute of [20, 40, 60]) {
+      expect(wakes.find(wake => wake.minute === minute)!.asks).toContain("task-wait");
+    }
+    for (const wake of wakes) {
+      expect(wake.text).toContain("Waiting on seat (20");
+      expect(wake.text.length).toBeLessThanOrEqual(4_000);
+    }
+  });
+
+  test("low disk space and a settled deploy stay ahead of a due repeat", () => {
+    const wakes = hour(minute => ({ ...crowd(minute), workerAsks: [taskAsk("task-wait")], ...(minute === 20 ? {
+      signals: [{ id: "disk-space", label: "Low disk space", episode: "pressure" }, ...crowd(minute).signals!],
+      settledDeploys: [{ deploymentId: "deploy-1", phase: "succeeded", sha: "b".repeat(40), error: null, settledAt: at(minute) }],
+    } : {}) }));
+    expect(wakes.find(wake => wake.minute === 20)!.ids.slice(0, 3)).toEqual(["disk-space", "deploy-1", "task-wait"]);
+  });
+
+  test("a parked lane's repeat waits for the wake interval while a child runs", () => {
+    const parked = { id: "waiting-lane", key: "waiting-lane", label: "waiting-lane — asks which format to keep", sinceMs: NOW,
+      seatOwnedLane: { id: "waiting-lane", title: "Repair export", sinceMs: NOW, reason: "needs_decision: format" } };
+    const wakes = hour(() => ({ workerAsks: [parked], children: [child()] }));
+    expect(minutesOf(wakes)).toEqual([0, 20, 40, 60]);
+    for (const wake of wakes) expect(wake.text).toContain("- waiting-lane |");
+  });
 });
 
 

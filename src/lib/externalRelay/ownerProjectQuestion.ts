@@ -12,7 +12,7 @@ import { submitDirective } from "./dmTask";
 import { liveOwnerRelayRunRecord, OWNER_RELAY_DIRECTIVE } from "./ownerAuthority";
 import { liveOwnerEntry } from "./profile";
 import { ownerRequesterTrigger, type ExternalRelayAnswer, type ExternalRelayRequest } from "./protocol";
-import { labelInWords, messageWords, ownerSpelling, relayLanguage, spokenProjectMatches, type RelayLanguage } from "./spokenProjects";
+import { labelInWords, messageWords, ownerSpelling, relayLanguage, type RelayLanguage } from "./spokenProjects";
 import { withFileLockAsync, writeRelayFile, type PairedRelay, type RunRecord } from "./store";
 import { markRelayServiceReply, relayServiceLanguage } from "./serviceStatus";
 
@@ -365,7 +365,8 @@ function projectSelectionMatches(name: string, directory: NamedProjectDirectory)
     return allowed.has(project) ? [project] : [];
   } catch (error) {
     if (!(error instanceof ProjectNameRefusal)) throw error;
-    if (error.details.code === "unknown_project") return spokenProjectMatches(name, directory, allowed, { wholeName: true });
+    // A name the resolver does not know is not matched by sound: the owner turn's agent reads it with the seat list.
+    if (error.details.code === "unknown_project") return [];
     const candidates = Array.isArray(error.details.candidates)
       ? error.details.candidates.filter((project): project is string => typeof project === "string" && allowed.has(project)) : [];
     // Eligibility may hide candidates, but it does not disambiguate an identity collision.
