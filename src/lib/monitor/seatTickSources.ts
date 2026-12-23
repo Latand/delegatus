@@ -30,6 +30,7 @@ import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
 import { readSeatContextUsage, type SeatContextUsage } from "./seatAutoRotation";
 import { readDiskPressure, diskPressureLabel, diskPressureWakeReady, type DiskPressure } from "@/lib/state/diskPressure";
 import { currentMemoryPressure, memoryPressureLine, memoryPressureSignals, type MemoryPressure } from "@/lib/state/memoryPressure";
+import { readPassState } from "@/lib/maintenance/passLedger";
 import { attemptTempSweepStatus, tempSweepMode, tempSweepStatus } from "@/lib/tempSweep";
 import { maintenanceRuns } from "@/lib/boardMaintenance/store";
 import { memoryProblemSignals, prepareMemoryProblemRead } from "@/lib/memory/roleProblems";
@@ -42,7 +43,7 @@ import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
 import { finishedLaneWorkDismissed, laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
 import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
-import type { DurableQuotaObservation, HeldDelivery } from "@/lib/accounts/migration/contracts";
+import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
 import path from "node:path";
 import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
@@ -64,8 +65,8 @@ import { sessionKeyFromTranscript, sessionKeyId, type SessionKey } from "@/lib/a
 import { statePath } from "@/lib/configDir";
 import { readAuto, type AutoState } from "@/lib/selfUpdate/auto";
 import { readJsonCache } from "@/lib/state/durableJson";
-import { pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
-import { refreshLifecycleJournal } from "@/lib/lifecycle/projector";
+import { journaledDeliveries, pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
+import { refreshLifecycleJournal, type LifecycleDelivery } from "@/lib/lifecycle/projector";
 import { scopedReportId } from "@/lib/bridge/store";
 import { recordDeploySnapshots } from "@/lib/bridge/taskChanges";
 import type { SeatTickReportLog } from "./seatTickReports";
@@ -579,7 +580,7 @@ export interface SeatTickSources {
   /** RAM, swap and the tmpfs /tmp; absent reads as no machine line. */
   memoryPressure?: () => MemoryPressure | null;
   /** The last temp sweep's stray counts, for the machine line. */
-  tempSweep?: () => ReturnType<typeof tempSweepStatus>;
+  tempSweep?: () => SeatTempSweep | Promise<SeatTempSweep>;
   attemptTempSweep?: () => ReturnType<typeof attemptTempSweepStatus>;
   maintenanceRuns?: (project: string) => readonly MaintenanceRun[];
   seatFor: typeof orchestratorSeatFor;
@@ -896,7 +897,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     deployment: (deploymentId) => ledgerDeployment(deploymentId),
     diskPressure: () => readDiskPressure(),
     memoryPressure: () => currentMemoryPressure(),
-    tempSweep: () => tempSweepStatus(),
+    tempSweep: latestTempSweep,
     attemptTempSweep: () => attemptTempSweepStatus(),
     retirementReport: () => {
       const report = readJsonCache(statePath("host-retirement-report.json"));
@@ -934,9 +935,9 @@ export function defaultSeatTickSources(): SeatTickSources {
       return withdrawn.acquired ? withdrawn.value : "unknown";
     },
     refreshLifecycle: (pipelines, deployments) => {
-      let deliveries: HeldDelivery[] = [];
+      let deliveries: LifecycleDelivery[] = [];
       try {
-        deliveries = agentRegistry().lifecycleDeliveries();
+        deliveries = agentRegistry().lifecycleDeliveries(journaledDeliveries());
       } catch (error) {
         console.error("[seat tick] lifecycle deliveries unavailable", error instanceof Error ? error.name : "unknown");
       }
@@ -1842,15 +1843,31 @@ function memoryPressureOf(sources: SeatTickSources): MemoryPressure | null {
   try { return sources.memoryPressure?.() ?? null; } catch { return null; }
 }
 
+type SeatTempSweep = Pick<NonNullable<ReturnType<typeof tempSweepStatus>>, "at" | "stray" | "failed" | "failureReason"> | null;
+
+async function latestTempSweep(): Promise<SeatTempSweep> {
+  const { last } = await readPassState("temp");
+  const report = tempSweepStatus();
+  // A helper stopped by the supervisor leaves the preceding report in place.
+  if (!last || last.outcome === "done" || (report && Date.parse(report.at) > Date.parse(last.at))) return report;
+  const fallback = last.outcome === "memory-cap" ? "memory cap exceeded"
+    : last.outcome === "time-cap" ? "time limit exceeded"
+    : last.termination ? `worker ended by ${last.termination}` : report?.failed ? report.failureReason : last.outcome;
+  return { at: last.at, failed: true, failureReason: last.reason?.split("\n", 1)[0]?.trim() || fallback };
+}
+
 /** The wake's machine line: memory, swap, the tmpfs /tmp, and what the last
     temp sweep removed from /tmp and /var/tmp, and the minute scratch worker's results. */
-export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: ReturnType<typeof tempSweepStatus> | undefined,
+export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: SeatTempSweep | undefined,
   scratch?: ReturnType<typeof attemptTempSweepStatus>): string | null {
-  if (!pressure && !scratch) return null;
+  if (!pressure && !scratch && !sweep?.failed) return null;
   const stray = sweep?.stray;
   const lines: string[] = [];
   if (pressure) lines.push(memoryPressureLine(pressure));
-  if (stray && sweep) lines.push(`Last temp sweep at ${sweep.at}: removed ${stray.removed} stray director${stray.removed === 1 ? "y" : "ies"} older than ${stray.maxAgeHours} h from /tmp and /var/tmp (${(stray.removedBytes / 1e9).toFixed(2)} GB), ${stray.deferred} deferred.`);
+  if (sweep?.failed) {
+    const reason = sweep.failureReason?.replace(/\s+/g, " ").trim().slice(0, 200) || "unknown error";
+    lines.push(`Last temp sweep failed at ${sweep.at}: ${reason}`);
+  } else if (stray && sweep) lines.push(`Last temp sweep at ${sweep.at}: removed ${stray.removed} stray director${stray.removed === 1 ? "y" : "ies"} older than ${stray.maxAgeHours} h from /tmp and /var/tmp (${(stray.removedBytes / 1e9).toFixed(2)} GB), ${stray.deferred} deferred.`);
   if (scratch) {
     const label = `Last stage scratch sweep at ${scratch.at}${scratch.status ? ` (${scratch.status})` : ""}`
       + (scratch.alarm === "legacy_lock_unproven" ? `, alarm ${scratch.alarm}: a sweep-journal claim of the previous lock protocol has no proof its writer ended; the attempt-temp report names it and its recovery`
@@ -3775,8 +3792,8 @@ async function gatherSeatTickInputWork(
 
   await yieldToRuntime();
   const memory = memoryPressureOf(sources);
-  let sweep: ReturnType<typeof tempSweepStatus> = null;
-  try { sweep = sources.tempSweep?.() ?? null; } catch { /* The line goes without the sweep. */ }
+  let sweep: SeatTempSweep = null;
+  try { sweep = await sources.tempSweep?.() ?? null; } catch { /* The line goes without the sweep. */ }
   let scratch: ReturnType<typeof attemptTempSweepStatus> = null;
   try { scratch = sources.attemptTempSweep?.() ?? null; } catch { /* The other observations still go in the wake. */ }
   const machine = seatTickMachineLine(memory, sweep, scratch);

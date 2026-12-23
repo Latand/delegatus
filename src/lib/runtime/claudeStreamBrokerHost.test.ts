@@ -10144,9 +10144,12 @@ describe("native evidence with admission contained", () => {
     { option: true, setting: "invalid", version: "2.1.325", enabled: false },
     { option: undefined, setting: undefined, version: "2.1.334", enabled: true },
     { option: true, setting: "0", version: "2.1.334", enabled: false },
+    { option: undefined, setting: undefined, version: "2.1.354", enabled: true },
     { option: true, setting: "1", version: "2.1.332", enabled: false },
     { option: true, setting: "1", version: "2.1.335", enabled: false },
     { option: true, setting: "1", version: "2.1.337", enabled: false },
+    { option: true, setting: "1", version: "2.1.353", enabled: false },
+    { option: true, setting: "1", version: "2.1.355", enabled: false },
     { option: true, setting: "1", version: "2.1.324", enabled: false },
     { option: true, setting: "1", version: undefined, enabled: false },
   ])("native admission uses the verified version and fail-closed kill switch: %j", async ({ option, setting, version, enabled }) => {
