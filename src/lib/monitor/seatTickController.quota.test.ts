@@ -2,12 +2,12 @@ import { expect, test, fs, path, SANDBOX, runSeatTickCheck, setAgentRegistryForT
 import { setSystemTime } from "bun:test";
 import { createManagedClaudeAccount } from "@/lib/accounts/claude";
 import { createManagedCodexAccount } from "@/lib/accounts/codex";
-import { readClaudeAccountDecisions } from "@/lib/accounts/claudeAccountDecisions";
+import { mutateClaudeAccountDecisions, readClaudeAccountDecisions } from "@/lib/accounts/claudeAccountDecisions";
 import type { DurableQuotaObservation, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { bindAccountToProject } from "@/lib/accounts/projectBindings";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor } from "@/lib/orchestrator/seats";
-import { defaultSeatQuotaRecoveryPorts, readSeatQuotaObligation, recoverSeatQuotaFromTick } from "./seatQuotaRecovery";
+import { cancelSeatQuotaOnControl, defaultSeatQuotaRecoveryPorts, readSeatQuotaObligation, recoverSeatQuotaFromTick } from "./seatQuotaRecovery";
 import { defaultSeatTickSources } from "./seatTickSources";
 
 type Engine = "claude" | "codex";
@@ -109,7 +109,7 @@ function quotaSeat(engine: Engine, root: string, options: { restarted?: boolean;
     return { chat: "owner", chatId: "1", messageIds: [1], sentAt: iso(Date.now()) } as never;
   } };
   return {
-    rig, sample, turn, nativeTurn, seated, moves, continuations,
+    rig, ports, sample, turn, nativeTurn, seated, moves, continuations,
     tick: () => runSeatTickCheck(PROJECT, rig.deps),
     /** What the owner's chat received: the bot posts one message per request id. */
     telegram: () => {
@@ -333,6 +333,112 @@ if (RESTARTED) {
       expect([stops(), legatus("stopped"), resumes(), legatus("resumed")]).toEqual([2, 2, 1, 1]);
     } finally { seat.close(); }
   }), 120_000);
+
+  const notices = (seat: ReturnType<typeof quotaSeat>) => ({ forms: readClaudeAccountDecisions().map(row => row.state),
+    operator: seat.telegram().map(text => /resumed|поновлено/.test(text) ? "resumed" : "stopped"),
+    legatus: seat.legatus().map(row => row.text.includes("resumed") ? "resumed" : "stopped") });
+
+  test.each(["operator control", "a failed delivery"] as const)("a Claude seat's form stays open after its continuation ended by %s and closes once a turn is answered", how => isolated(async root => {
+    const seat = quotaSeat("claude", root);
+    try {
+      seatLegatus();
+      const conversationId = seat.turn("first", NOW - 3000, "refused");
+      seat.seated();
+      seat.sample("own", { usedPercent: 100 }, null);
+      seat.sample("spare", { usedPercent: 100 }, null);
+      expect((await seat.tick())?.verdict).toBe("refused");
+      expect(notices(seat)).toEqual({ forms: ["requested"], operator: [], legatus: ["stopped"] });
+
+      let now = NOW + 61 * MINUTE;
+      const later = now / 1000 + 7 * 24 * 3600;
+      setSystemTime(now);
+      seat.sample("own", { usedPercent: 1 }, null, now, later);
+      await seat.tick();
+      expect(seat.continuations).toHaveLength(1);
+      if (how === "operator control") {
+        seat.ports.delivery = async () => "pending";
+        await cancelSeatQuotaOnControl(conversationId);
+      } else seat.ports.delivery = async () => "failed";
+      setSystemTime(now += 5 * MINUTE);
+      await seat.tick();
+      expect(readSeatQuotaObligation(PROJECT)?.state).toBe("cancelled");
+      // Nothing was answered yet, so the operator's form is still open.
+      expect(notices(seat)).toEqual({ forms: ["requested"], operator: [], legatus: ["stopped"] });
+
+      seat.turn("second", now + 1000, "answered");
+      for (let check = 0; check < 3; check++) {
+        setSystemTime(now += 5 * MINUTE);
+        await seat.tick();
+        expect(notices(seat)).toEqual({ forms: ["closed"], operator: ["resumed"], legatus: ["stopped", "resumed"] });
+      }
+    } finally { seat.close(); }
+  }));
+
+  test.each([["claude", "unanswered"], ["claude", "answered"], ["codex", "unanswered"]] as const)("a %s seat refused first for no known request and then for a delivered one has one stop, across a restart (form %s)", (engine, form) => isolated(async root => {
+    let seat = quotaSeat(engine, root);
+    const claude = engine === "claude";
+    const later = NOW / 1000 + 7 * 24 * 3600;
+    let now = NOW;
+    const refusedChecks = async (count: number) => {
+      for (let check = 0; check < count; check++) {
+        setSystemTime(now += 5 * MINUTE);
+        seat.sample("own", { usedPercent: 100 }, null, now, later);
+        seat.sample("spare", { usedPercent: 100 }, null, now, later);
+        expect((await seat.tick())?.verdict).toBe("refused");
+      }
+    };
+    const stopped = { forms: claude ? [form === "answered" ? "answered" : "requested"] : [], operator: claude ? [] : ["stopped"], legatus: ["stopped"] };
+    try {
+      seatLegatus();
+      seat.turn("first", NOW - MINUTE, "answered");
+      seat.seated();
+      seat.nativeTurn("Background task finished.", NOW - 3000, "refused");
+      await refusedChecks(1);
+      expect(readSeatQuotaObligation(PROJECT)).toBeNull();
+      expect(readClaudeAccountDecisions()).toHaveLength(claude ? 1 : 0);
+      // The operator's answer to wait keeps the stop open.
+      if (form === "answered") mutateClaudeAccountDecisions(rows => { rows[0]!.state = "answered"; });
+      seat.nativeTurn("Another background task finished.", now + 1000, "refused");
+      await refusedChecks(4);
+      expect(notices(seat)).toEqual(stopped);
+      seat.turn("worker-report", now + 1000, "refused");
+      seat.close();
+      now += 5 * MINUTE;
+      await restart(engine, root, now);
+      seat = quotaSeat(engine, root, { restarted: true });
+      expect(readSeatQuotaObligation(PROJECT)?.state).toBe("owed");
+      await refusedChecks(4);
+      expect(notices(seat)).toEqual(stopped);
+
+      seat.turn("again", now + 1000, "answered");
+      for (let check = 0; check < 2; check++) {
+        setSystemTime(now += 5 * MINUTE);
+        seat.sample("own", { usedPercent: 1 }, null, now, later);
+        await seat.tick();
+      }
+      expect(notices(seat)).toEqual({ forms: claude ? ["closed"] : [], operator: claude ? ["resumed"] : ["stopped", "resumed"], legatus: ["stopped", "resumed"] });
+    } finally { seat.close(); }
+  }));
+
+  test("a refused Claude seat asks by form while its control history is still being read", () => isolated(async root => {
+    const seat = quotaSeat("claude", root);
+    try {
+      seatLegatus();
+      seat.turn("first", NOW - 3000, "refused");
+      seat.seated();
+      const verified = seat.ports.stopped;
+      seat.ports.stopped = async (_conversation, _since, cursor) => ({ stopped: false, cursor, complete: false, through: cursor + 1 });
+      for (let check = 0; check < 6; check++) {
+        const at = NOW + check * 5 * MINUTE;
+        setSystemTime(at);
+        seat.sample("own", { usedPercent: 100 }, null);
+        seat.sample("spare", { usedPercent: 100 }, null);
+        if (check === 5) seat.ports.stopped = verified;
+        expect((await seat.tick())?.verdict).toBe("refused");
+        expect(notices(seat)).toEqual({ forms: ["requested"], operator: [], legatus: ["stopped"] });
+      }
+    } finally { seat.close(); }
+  }));
 
   test("a Codex seat refused twice below the threshold moves as soon as another account has room", () => isolated(async root => {
     const seat = quotaSeat("codex", root);

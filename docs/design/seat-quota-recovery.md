@@ -68,7 +68,10 @@ answered turn or a change of seat or account; a wake that was merely sent again
 is no proof. The episode is
 kept in the tick state before anything is sent, and each message carries an id
 built from it, so a restart repeats no notice. The decision form of a refused
-Claude seat counts as the operator's stop notice.
+Claude seat counts as the operator's stop notice. It is requested by the first
+check that holds the seat for a refusal, also when no known request was refused.
+Later refusals keep that form, and it closes on the evidence that ends the stop,
+whatever became of the retained request.
 
 A failed sign-in that stops the wakes reaches Legatus the same way, once per
 incident and once when it ends. The operator keeps the sign-in notice of

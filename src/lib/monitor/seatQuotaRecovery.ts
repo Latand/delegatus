@@ -32,7 +32,7 @@ import { assertSeatTickWork, seatTickWorkRemainingMs, seatTickWorkSignal } from 
 import { StateLockDeferredError, waitForStateLock } from "@/lib/state/lockWait";
 import { effectiveSeatTickSettings, readSeatTickSettings } from "./seatTickSettings";
 import type { SeatProviderRefusal, SeatQuotaWaitReason, SeatWakeEvidence } from "./types";
-import { claudeAccountWaitReason, closeClaudeAccountDecisions, requestClaudeAccountDecision } from "@/lib/accounts/claudeAccountDecisions";
+import { claudeAccountWaitReason, claudeSeatLimitEpisode, endClaudeSeatLimitEpisodes, requestClaudeAccountDecision } from "@/lib/accounts/claudeAccountDecisions";
 import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 
 type Seat = { conversationId: string; seatEpoch: number; designatedAt: string };
@@ -872,10 +872,13 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
   const { evidence } = observation;
   const answeredAt = evidence.turn === "terminal" && !evidence.terminalProviderMessage ? evidence.message?.ts ?? null : null;
   ports.reportWakes?.({ kind: "turn", conversationId: seat.conversationId, accountId: observation.accountId, answeredAt });
+  /* The form of a refused Claude seat ends on the same evidence as the stop,
+     whatever became of the obligation: cancelled, failed or never recorded. */
+  endClaudeSeatLimitEpisodes(projectAliasKeys(project), (work, accountId, refusedAt) => work.conversationId !== seat.conversationId
+    || accountId !== observation.accountId || (answeredAt ?? 0) > refusedAt, "the seat's account answered or the seat changed", ports.now());
   if (row?.state === "settled" && row.reason !== EPISODE_ENDED
     && (row.seat.conversationId !== seat.conversationId || (answeredAt ?? 0) > Math.max(row.cutAt, row.refusedAgain?.at ?? 0))) {
     const ended = row;
-    closeSeatForms(episodeOf(ended).id, "the seat's account answered or the seat changed");
     row = await change(project, current => current?.id === ended.id && current.state === "settled"
       ? { ...current, reason: EPISODE_ENDED, refusedAgain: undefined } : current);
   }
@@ -937,9 +940,6 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
       if (owed && open(owed) && (!threshold || !rotate)) ({ owed, controlVerified, ready } = await verifyContinuation(owed));
     }
   }
-  if (claudeStays && row && open(row) && !owed) {
-    closeSeatForms(episodeOf(row).id, "the seat's quota episode ended");
-  }
 
   // A known reset can make the retained request runnable even while the last
   // quota sample still holds the proactive alarm. Settle that delivery first
@@ -966,38 +966,34 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
       }
     }
   }
-  /* A Claude seat behind a refusal asks the operator, once per episode. */
-  const askOperator = async (episode: string, accountId: string, resetsAt: number | null) => {
+  /* Every refusal that holds the wakes is reported. A Claude seat also asks the
+     operator from the first such check, and each later refusal belongs to that
+     form until the account answers. */
+  const hold = async (held: SeatProviderRefusal) => {
+    const asked = claudeStays ? claudeSeatLimitEpisode(seat.conversationId, held.accountId) : null;
+    const refusal = asked ? { ...held, episode: asked.episode, refusedAt: asked.refusedAt ?? held.refusedAt } : held;
+    ports.reportWakes?.({ kind: "refused", refusal });
+    if (!claudeStays) return;
+    const { episode, refusedAt, accountId, resetsAt } = refusal;
     requestClaudeAccountDecision({ work: { kind: "seat", project: canonicalProject(project), seatEpoch: seat.seatEpoch,
-      conversationId: seat.conversationId, episode }, accountId, problem: "limit", resetsAt, now: ports.now() });
+      conversationId: seat.conversationId, episode, refusedAt }, accountId, problem: "limit", resetsAt, now: ports.now() });
     const label = (await listClaudeAccountsAsync()).find(account => account.id === accountId)?.label ?? accountId;
     ports.reportRotationWait?.(claudeAccountWaitReason("limit", label, resetsAt, operatorLocale() === "en" ? "en" : "uk", operatorTimeZone()), "no-candidate");
   };
   if (refusal) {
-    ports.reportWakes?.({ kind: "refused", refusal });
-    if (claudeStays && row?.state === "settled" && episodeOf(row).id === refusal.episode && !requestControlled(row)) {
-      await askOperator(refusal.episode, refusal.accountId, refusal.resetsAt);
-    }
+    await hold(refusal);
     return true;
   }
   if (!owed || !open(owed)) return false;
   if (!sameSeat(seat, owed.seat)) return true;
   const episode = episodeOf(owed);
-  if (owed.state === "owed") ports.reportWakes?.({ kind: "refused", refusal: { cause: "limit", conversationId: seat.conversationId,
-    episode: episode.id, engine: observation.engine, accountId: owed.accountId, refusedAt: episode.refusedAt, resetsAt: owed.resetsAt } });
-  if (claudeStays && controlVerified && owed.state === "owed" && quotaCutState(owed, observation) === "same") {
-    await askOperator(episode.id, owed.accountId, owed.resetsAt);
-    return true;
-  }
+  if (owed.state === "owed") await hold({ cause: "limit", conversationId: seat.conversationId, episode: episode.id,
+    engine: observation.engine, accountId: owed.accountId, refusedAt: episode.refusedAt, resetsAt: owed.resetsAt });
   if (rotate && !rotateFirst && controlVerified && owed.state === "owed" && quotaCutState(owed, observation) === "same") {
     try { await rotateQuotaSeat(canonicalProject(project), seat, observation, { ...ports, rotate }, owed); }
     catch (error) { if (!(error instanceof StructuredDispatchDeferredError)) throw error; }
   }
   return true;
-}
-
-function closeSeatForms(episode: string, reason: string): void {
-  closeClaudeAccountDecisions(work => work.kind === "seat" && work.episode === episode, reason);
 }
 
 async function submitContinuation(project: string, obligation: SeatQuotaObligation, observation: SeatQuotaObservation,
