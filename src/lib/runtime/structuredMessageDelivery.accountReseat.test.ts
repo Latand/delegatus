@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { afterAll, expect, test } from "bun:test";
 
+import { recordFullAccount } from "@/lib/accounts/fullAccount.fixture";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { advanceConversationMigration, drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
 import { emptyLaunchProfile, type SuccessorProviderPort, type TurnState } from "@/lib/accounts/migration/contracts";
@@ -39,6 +40,9 @@ function registryWithConversation(
     turn: { state: turnState, source: turnSource, terminalAt: null },
     observedAt: "2026-07-21T00:00:00.000Z",
   }]);
+  /* These suites follow a message through an account move, which a message
+     starts only when the conversation's own account is full. */
+  recordFullAccount(registry, engine, accountId);
   return { registry, conversation: registry.conversationForPath(artifactPath)! };
 }
 

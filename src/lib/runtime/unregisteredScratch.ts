@@ -316,6 +316,11 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
     const begun = new Map(ledger.removals().map(row => [row.identity, row.name]));
     const unreadable = new Map<string, string>();
     for (const name of fs.readdirSync(scratch)) {
+      // Partial enumeration cannot retire intents or prune saved walks.
+      if (remainingMs() <= 0 || attemptTempRemaining() <= 0) {
+        report.deferred = "scratch listing exceeded its pass budget";
+        return finish();
+      }
       // A claim tombstone is this pass's only when it recorded that identity first.
       const claim = TRASH_NAME.exec(name);
       const kind = ROOT_NAME.test(name) ? roots : claim && begun.has(`${claim[1]}:${claim[2]}`) ? leftovers : null;
@@ -714,7 +719,7 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
 export async function runUnregisteredScratchPass(store: AttemptTempStore, ports: UnregisteredScratchPorts): Promise<UnregisteredScratchReport | null> {
   try {
     return await withFileTransactionAsync(store.filename + ".sweep", "attempt-temp unregistered scratch", () => sweepUnregisteredScratch(store, ports),
-      { waitMs: Math.min(2_000, attemptTempRemaining(2_000)) });
+      { sweep: true, waitMs: Math.min(2_000, attemptTempRemaining(2_000)) });
   } catch (error) {
     if (error instanceof FileTransactionBusyError || stateDatabaseBusy(error)) return null;
     throw error;
