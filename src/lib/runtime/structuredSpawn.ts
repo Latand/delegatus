@@ -75,6 +75,7 @@ import { hasUserAuthoredMessage } from "@/lib/session/reader";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { withoutOperationLease } from "@/lib/operationLease";
+import { recordBlockingWait } from "@/lib/blockingWaits";
 
 import { ClaudeStreamBrokerHost, type ClaudeStreamBrokerHostOptions } from "./claudeStreamBrokerHost";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
@@ -127,8 +128,11 @@ const ADMISSION_RETRY_MAX_BACKOFF_MS = 2_000;
  * establish a concrete failure earlier; this bound supplies no causal claim.
  */
 export { STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS } from "./admissionBudget";
-const SETUP_WRITER_RETRY_MS = 2_000;
-const PRE_EXEC_WRITER_RETRY_MS = 5_000;
+/** How long one setup custody write waits, off the event loop, for another
+ * registry writer: the same before and after native exec. */
+const SPAWN_CUSTODY_WRITER_DEADLINE_MS = 5_000;
+/** Ends a custody refusal raised before any engine process. */
+export const SPAWN_NOTHING_STARTED = "no engine process was started, so launching again as a new request is safe";
 export const READ_ONLY_STAGE_PERMISSION_PROFILE = "llv-read-only-stage";
 const PINNED_SPAWN_HEALTH_TIMEOUT_MS = 600;
 
@@ -3861,18 +3865,33 @@ export async function spawnStructuredConversation(
     });
     hostStartRequested = true;
     nativeSetupPending = true;
-    let writerBudgetMs = 0;
-    let writerDeadline: number | undefined;
-    let writerRefusal: RegistryWriterBusyError | undefined;
-    let writerBackedOff = 0;
-    let writerBackoff = 25;
-    const writerRemaining = () => Math.min(
-      writerDeadline === undefined ? Infinity : writerDeadline - now(),
-      writerBudgetMs - writerBackedOff,
-      durableSetupDeadline - now(),
-      admissionDeadline === null ? Infinity : admissionDeadline - now(),
-    );
+    /* Only a waiter held at its start gate can precede the first process
+       record, so a custody refusal until then means no engine ran. */
+    let engineRecorded = false;
     const writeSetupCustodyOffLoop = async (native?: ProcessIdentity, waiter = false) => {
+      if (native && !waiter) engineRecorded = true;
+      /* Each write gets the whole deadline, from its own first refusal: an
+         earlier wait, or the time the engine took to start, costs it nothing. */
+      let contention: { holder: string | undefined; since: number; deadline: number } | undefined;
+      const budgetMs = Math.min(SPAWN_CUSTODY_WRITER_DEADLINE_MS, input.setupCustodyRetryMs ?? Infinity);
+      let backedOff = 0;
+      let backoff = 25;
+      const remaining = () => Math.min(
+        contention ? contention.deadline - now() : Infinity,
+        budgetMs - backedOff,
+        durableSetupDeadline - now(),
+        admissionDeadline === null ? Infinity : admissionDeadline - now(),
+      );
+      const waitedMs = () => Math.round(Math.max(0, now() - contention!.since));
+      const refusedPastDeadline = () => new RegistryWriterBusyError("spawn.setup-custody",
+        [contention!.holder, `waited ${waitedMs()}ms`, ...(engineRecorded ? [] : [SPAWN_NOTHING_STARTED])].filter(Boolean).join("; "));
+      const recordWait = (written: boolean) => {
+        if (!contention) return;
+        recordBlockingWait({ site: "registry-lock-async", synchronous: false, durationMs: waitedMs(),
+          correlation: { label: "spawn.setup-custody", operationId }, subject: "agent-registry", refused: !written });
+        console.warn(`[registry] spawn.setup-custody for ${operationId} waited ${waitedMs()}ms for the write lock and `
+          + `${written ? "wrote" : "wrote nothing"}; ${contention.holder ?? "holder unknown"}`);
+      };
       try {
         for (;;) {
           // Native evidence grants no publication. Keep recording cleanup custody
@@ -3884,38 +3903,30 @@ export async function spawnStructuredConversation(
           }
           if ((!native && (durableSetupTimedOut || now() >= durableSetupDeadline
             || admissionDeadline !== null && now() >= admissionDeadline))
-            || (writerRefusal && writerRemaining() <= 0))
-            throw writerRefusal ?? new Error("structured spawn setup deadline expired before native exec");
+            || (contention && remaining() <= 0))
+            throw contention ? refusedPastDeadline() : new Error("structured spawn setup deadline expired before native exec");
           try {
             if (waiter && native) input.registry.recordStructuredHostSetupWaiter(operationId, foregroundAdmissionOwner!, native);
             else input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner!, native);
-            writerRefusal = undefined;
+            recordWait(true);
             return;
           } catch (error) {
             // Replay only this custody write: tryWriter refused before its
             // mutation. Never recreate the host or resend its first message.
-            // The pipeline controller can retry after this in-place budget ends.
+            // The pipeline controller can retry after this in-place deadline.
             if (!(error instanceof RegistryWriterBusyError)
               || error.label !== "spawn.setup-custody") throw error;
-            writerRefusal = error;
-            if (writerDeadline === undefined) {
-              // Before exec the same admission can wait through a full writer
-              // window. After native setup begins, keep cleanup custody prompt.
-              const setup = input.registry.spawnReceipt(operationId)?.hostSetup;
-              const preparing = input.receipt.purpose === "launch"
-                && setup?.phase === "preparing" && setup.execPermitGranted !== true;
-              const budgetMs = preparing ? PRE_EXEC_WRITER_RETRY_MS : SETUP_WRITER_RETRY_MS;
-              writerBudgetMs = Math.min(budgetMs, input.setupCustodyRetryMs ?? Infinity);
-              writerDeadline = now() + writerBudgetMs;
-            }
-            const delay = Math.min(writerBackoff, writerRemaining());
-            if (delay <= 0) throw error;
-            writerBackedOff += delay;
-            writerBackoff = Math.min(250, writerBackoff * 2);
+            contention ??= { holder: error.holder, since: now(), deadline: now() + budgetMs };
+            contention.holder = error.holder;
+            const delay = Math.min(backoff, remaining());
+            if (delay <= 0) throw refusedPastDeadline();
+            backedOff += delay;
+            backoff = Math.min(250, backoff * 2);
             await (dependencies.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms))))(delay);
           }
         }
       } catch (error) {
+        recordWait(false);
         if (native) (setupCleanupEvidence.refused ??= []).push({ identity: native, engine: !waiter });
         throw error;
       }

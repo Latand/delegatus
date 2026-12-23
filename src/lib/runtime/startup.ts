@@ -135,7 +135,9 @@ let retryAdoptedHosts: AdoptedStructuredHost[] = [];
 let deferredAdoptionLogged = false;
 type RecipientStartupAuthority = Required<Pick<import("./structuredRecovery").StructuredRecoveryRequest,
   "admissionGuard" | "authorityGuard" | "acceptSuccessorClaim">> & {
-    refreshForRetry: () => Promise<void>;
+    /** Renews a refused proof once the startup pass has moved on, or at
+        once with `force` while that pass is stuck. */
+    refreshForRetry: (options?: { force?: boolean }) => Promise<void>;
   };
 type StartupPassState = {
   restartCutObservations?: Map<string, { owner: string; at: number; transcript: string; workAt: number | null }>;
@@ -3375,9 +3377,11 @@ async function prepareStructuredStartupRecipientOnce(
   finally { clearTimeout(timer); signal.removeEventListener("abort",onAbort); }
   check();
   prepared = true;
-  return { refreshForRetry: async () => {
+  return { refreshForRetry: async ({ force = false } = {}) => {
     const next = startupPassState(registry).recipientAttempt;
-    if (next === attempt) return;
+    // A census that never converges never starts a new attempt; the caller
+    // bounds how often it forces a fresh proof for the same recipient.
+    if (next === attempt && !force) return;
     const registration = structuredDeliveryRegistration(registry, key);
     const sameRecipient = () => {
       signal.throwIfAborted(); dependencies.assertActive?.();
