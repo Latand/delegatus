@@ -13,7 +13,7 @@ import { observeCooperativeQueue } from "./cooperative";
 
 export type ViewerOperation = "files.lane-standing" | "pipelines.from-conversation.preview" | "pipelines.from-conversation.capture" | "pipelines.from-conversation.create" | "state.index-repair" | "operator-decisions.import" | "temp.sweep" | "resources.read" | "worktrees.sweep" | "history.prepare" | "history.read" | "history.project-row" | "memory.curation-admission" | "pipelines.repository-initialization" | "memory.curation-panel" | "tasks.note" | "mcp.receipts" | "mcp.receipts.retention" | "mcp.tasks.executor" | "memory.engine-start" | "memory.curation-status" | "runtime.startup-row" | "controller.account-migration" | "orchestrator.deputy" | "voice.orchestrator-read" | "telegram.review-polls" | "accounts.migration-target" | "pipelines.startup-admission" | "pipelines.mutation" | "pipelines.controller-mutation" | "runtime.delivery.deputy-authority"
   | "loop-profiler.collect" | "loop-profiler.trim" | "loop-profiler.settings" | "diagnostics.heap" | "telegram.dm-task-recovery" | "telegram.group-intake"
-  | "cloud.environment-preparation"
+  | "cloud.environment-preparation" | "accounts.claude-decisions"
   | "voice-tools.catalog" | "accounting.timing-flush"
   | "transcript.index" | "catalog.search" | "memory.discovery" | "memory.refresh" | "scanner.worker"
   | "memory.privacy.compile" | "memory.privacy.match" | "memory.privacy.worker"
