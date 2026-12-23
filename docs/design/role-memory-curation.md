@@ -37,6 +37,25 @@ and successful no-op passes. This supersedes the original early-trigger and
 latest completed result and conversation, any live pass separately, and next
 eligibility.
 
+**Opposing rules, 2026-12-24.** The pass first decides which case a pair is.
+[One rule in force](role-memory.md#one-rule-in-force-2026-12-24-amendment)
+describes the links and dates it uses.
+
+| Case | What the curator does |
+| --- | --- |
+| Same action, same situation, two operator words | Archives the older as `contradicted` against the newer. The server refuses the reverse. |
+| Two situations | Merges with `situations`, quoting each condition from the merged text, or keeps two rules joined by `link`. A merge that cannot show every condition is refused. |
+| A temporary word | Gives it an end with `temporary`; the standing rule it covers returns by itself. |
+| A lesson against the operator's word | The word stands; the lesson leaves. |
+| Cannot tell | Leaves both texts and dates and records the pair with `conflict`. |
+
+Restoring one source of a `situations` merge undoes the merge as a whole while
+its text is unchanged. A `conflict` with a statement and evidence goes to the
+project seat and is allowed only between two operator rules. When a mistake would
+spend money, delete, publish or touch production, `stricter` names the rule that
+is delivered alone until the operator answers. The curator cannot settle such a
+pair. Rules of different projects never merge.
+
 ## Originating requirement
 
 Operator, 2026-10-11 01:59 Kyiv (2026-10-10 22:59 UTC), orchestrator seat
