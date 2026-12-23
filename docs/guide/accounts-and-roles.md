@@ -30,7 +30,9 @@ login.
   accounts retain priority. A named account keeps its identity.
 - **Switching.** Switch the active account to change the routing preference,
   or move a single agent to another account. Choose an account explicitly when
-  you want a launch to use it.
+  you want a launch to use it. A conversation that already runs stays on its
+  own account when you message it, as long as the project still allows that
+  account and it has room.
 - **Claude readings.** The existing Claude Code `/usage` command supplies fresh
   session, weekly and per-model reset windows, shared by the accounts panel,
   footer and `account_limits`. It runs no model turn. Direct subscription API

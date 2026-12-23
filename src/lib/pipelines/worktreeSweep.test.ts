@@ -50,6 +50,7 @@ import {
   sweepOwner,
   measureKeptWorktreeAllocation,
   worktreeSweepForeign,
+  worktreeSweepInFlight,
   worktreeSweepMode,
   worktreeSweepStatus,
   type MergedPullRequest,
@@ -60,6 +61,8 @@ import {
 import { readWorktreeProvenance, recordWorktreeProvenance, WORKTREE_PROVENANCE_FILE } from "./worktreeProvenance";
 import { WorktreeSweepCache } from "./worktreeSweepCache";
 import { archiveSettledPipelines, savePipelines, worktreeOwnerReader } from "./store";
+import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
+import { prepareControllerArtifactDirectory } from "./controllerArtifacts";
 import { finishedLane } from "../runtime/attemptTempRetention.testSupport";
 import { readDeletionPlan } from "@/lib/maintenance/deletionPlan";
 import { protectedPathsFile } from "@/lib/maintenance/protectedPaths";
@@ -1502,7 +1505,7 @@ test.each(["on", "dry-run"] as const)("a retained settled lane trims its nonempt
   expect(fs.existsSync(path.join(dir, ".git"))).toBe(true);
 });
 
-test.each(["tracked", "unignored", "nested-repository", "nested-artifacts", "late-repository", "late-worktree", "late-process", "late-symlink"])("build trim preserves %s contents", async guard => {
+test.each(["tracked", "unignored", "nested-repository", "nested-artifacts", "late-repository", "late-worktree", "late-process", "late-aliased-conversation", "late-symlink"])("build trim preserves %s contents", async guard => {
   const root = repository();
   if (guard !== "tracked" && guard !== "unignored") fs.appendFileSync(path.join(root, ".git/info/exclude"), "dist/\n");
   const { dir } = lane(root, path.join(caseDir, "widgets-pipeline-build"), "pipeline/build");
@@ -1519,8 +1522,13 @@ test.each(["tracked", "unignored", "nested-repository", "nested-artifacts", "lat
   }
   const outside = path.join(caseDir, "external-output");
   fs.mkdirSync(outside); fs.writeFileSync(path.join(outside, "keep"), "keep target");
-  let checks = 0, busy = false;
+  // A conversation that names the checkout through a link is outside the read
+  // of this checkout's own directory; only a read of all of them shows it.
+  const alias = path.join(caseDir, "checkout-alias");
+  fs.symlinkSync(dir, alias);
+  let checks = 0, busy = false, talking = false;
   const report = await sweepMergedWorktrees(ports({ pipelines: [owner],
+    conversationCwds: within => talking && !within ? [alias] : [],
     scan: () => busy ? { ...NO_PROCESSES, processes: [{ pid: 123, paths: [dir] }] } as ProcessScan : NO_PROCESSES,
     git: async (args, cwd) => {
       const result = await realGit(args, cwd);
@@ -1528,6 +1536,7 @@ test.each(["tracked", "unignored", "nested-repository", "nested-artifacts", "lat
         if (guard === "late-repository") git(["init", "-q", path.join(output, "source")], root);
         if (guard === "late-worktree") lane(root, path.join(output, "checkout"), "topic/private-build");
         if (guard === "late-process") busy = true;
+        if (guard === "late-aliased-conversation") talking = true;
         if (guard === "late-symlink") {
           fs.renameSync(output, path.join(dir, "previous-dist"));
           fs.symlinkSync(outside, output);
@@ -3792,6 +3801,16 @@ test("a missing continuation reply retries once without restarting a tight loop"
   expect(delays).toEqual([100, 5000, 30_000, 60_000]);
 });
 
+test("a failed slice is asked again within a minute, from the first pass on", async () => {
+  const callbacks: Array<() => void> = [], delays: number[] = [];
+  startWorktreeSweep({ env: {}, previous: null, firstDelayMs: 100, intervalMs: 3_600_000,
+    schedule: (callback, delay) => { callbacks.push(callback); delays.push(delay); return { unref() {} } as ReturnType<typeof setTimeout>; },
+    sweep: async () => { throw new Error("worktree sweep exceeded its 768 MiB memory cap"); },
+  });
+  for (let i = 0; i < 3; i++) { callbacks[i]!(); await new Promise(resolve => setImmediate(resolve)); }
+  expect(delays).toEqual([100, 30_000, 30_000, 30_000]);
+});
+
 test("repository rotation and independent cursors prevent unchanged repositories starving peers", async () => {
   const roots = [path.join(caseDir, "repo-a"), path.join(caseDir, "repo-b")];
   for (const root of roots) fs.mkdirSync(root);
@@ -4423,3 +4442,173 @@ test("an installation-sized backlog of merged lanes drains over successive slice
   expect(open.every(owner => fs.existsSync(owner.worktreeDir))).toBeTrue();
   expect(result.peakRss).toBeLessThan(SWEEP_RSS_CAP_BYTES);
 }, 300_000);
+
+test("one pass removes every finished checkout and keeps each live, paused, dirty, unpublished, open and protected one", async () => {
+  const root = repository(), names = ["done-a", "done-b", "live", "paused", "dirty", "unpublished", "open-file", "protected", "conversation"] as const;
+  const lanes = Object.fromEntries(names.map(name => [name, lane(root, path.join(caseDir, name), `pipeline/${name}`)])) as Record<typeof names[number], ReturnType<typeof lane>>;
+  fs.writeFileSync(path.join(lanes.dirty.dir, "README.md"), "unique edit\n");
+  writeProtectedPaths({ migrationHold: false, paths: [{ path: lanes.protected.dir, reason: "named by a migration" }] });
+  const pipelines = names.map(name => pipeline({ id: name, repoDir: root, worktreeDir: lanes[name].dir, branch: `pipeline/${name}`,
+    ...(name === "paused" ? { state: "paused" as const } : {}) }));
+  const scan: ProcessScan = { ownNamespace: null, processes: [
+    { pid: 2_000_000_001, namespace: null, stamped: true, paths: [lanes.live.dir] },
+    { pid: 2_000_000_002, namespace: null, stamped: true, paths: [path.join(lanes["open-file"].dir, "node_modules/dep/index.js")] }] };
+  const report = await sweepMergedWorktrees(ports({ pipelines, scan: () => scan, conversationCwds: () => [path.join(lanes.conversation.dir, "src")],
+    prs: names.filter(name => name !== "unpublished").map((name, index) => merged(index + 1, `pipeline/${name}`, lanes[name].tip)) }));
+  expect(report.errors).toEqual([]);
+  expect(report.removed.map(row => path.basename(row.path)).sort()).toEqual(["done-a", "done-b"]);
+  expect(Object.fromEntries(report.kept.map(row => [path.basename(row.path), row.reason]))).toEqual({ live: "in-use", paused: "open-pipeline", dirty: "uncommitted",
+    unpublished: "retention", "open-file": "in-use", protected: "skipped-protected", conversation: "live-conversation" });
+  for (const name of names) expect(fs.existsSync(lanes[name].dir)).toBe(!name.startsWith("done"));
+  expect(fs.readFileSync(path.join(lanes.dirty.dir, "README.md"), "utf8")).toBe("unique edit\n");
+});
+
+test.each([["a moved controller snapshot", () => new StateSnapshotChangedError(), 0], ["a failed Git read", () => new Error("git status was interrupted"), 1]] as const)(
+  "%s costs one checkout its turn and not the pass", async (_, failure, errors) => {
+    const root = repository(), dirs = ["a", "b", "c"].map(name => lane(root, path.join(caseDir, `row-${name}`), `row/${name}`));
+    const base = ports({});
+    let failed = false;
+    const input = ports({ pipelines: dirs.map(({ dir }, index) => pipeline({ repoDir: root, worktreeDir: dir, branch: `row/${"abc"[index]}` })),
+      prs: dirs.map(({ tip }, index) => merged(index + 1, `row/${"abc"[index]}`, tip)),
+      git: async (args, cwd) => {
+        if (!failed && args[0] === "status" && cwd === dirs[1]!.dir) { failed = true; throw failure(); }
+        return base.git(args, cwd);
+      } });
+    const first = await sweepMergedWorktrees(input);
+    expect(first.removed.map(row => row.path).sort()).toEqual([dirs[0]!.dir, dirs[2]!.dir]);
+    expect(first.progress?.complete).toBe(true);
+    expect(first.errors).toHaveLength(errors);
+    expect(first.kept).toEqual([expect.objectContaining({ path: dirs[1]!.dir, reason: "changed-during-inspection" })]);
+    // The row is proven afresh by the next pass.
+    input.previous = JSON.parse(JSON.stringify(first));
+    input.now = () => Date.now() + WORKTREE_SWEEP_INTERVAL_MS;
+    expect((await sweepMergedWorktrees(input)).removed.map(row => row.path)).toEqual([dirs[1]!.dir]);
+  });
+
+test("a checkout whose inspection ended the helper sits out that pass, across a restart, and gets its turn in the next one", async () => {
+  const root = repository(), dirs = ["heavy", "light"].map(name => lane(root, path.join(caseDir, name), `note/${name}`));
+  const pipelines = dirs.map(({ dir }) => pipeline({ repoDir: root, worktreeDir: dir, branch: `note/${path.basename(dir)}` }));
+  const prs = dirs.map(({ dir, tip }, index) => merged(index + 1, `note/${path.basename(dir)}`, tip));
+  // The note a killed helper leaves behind is a file; nothing in this process remembers it.
+  worktreeSweepInFlight().note(dirs[0]!.dir);
+  const first = await sweepMergedWorktrees(ports({ pipelines, prs, inFlight: worktreeSweepInFlight() }));
+  expect(first.removed.map(row => row.path)).toEqual([dirs[1]!.dir]);
+  expect(first.kept).toEqual([expect.objectContaining({ path: dirs[0]!.dir, reason: "deferred" })]);
+  expect(first.progress?.complete).toBe(true);
+  expect(worktreeSweepInFlight().read()).toBeNull();
+  const next = await sweepMergedWorktrees(ports({ pipelines, prs, inFlight: worktreeSweepInFlight(), previous: JSON.parse(JSON.stringify(first)),
+    now: () => Date.now() + WORKTREE_SWEEP_INTERVAL_MS }));
+  expect(next.removed.map(row => row.path)).toEqual([dirs[0]!.dir]);
+});
+
+test("a pass of many slices resolves each project directory's repository once", async () => {
+  const root = repository(), nested = path.join(root, "packages");
+  fs.mkdirSync(nested);
+  const dirs = ["a", "b", "c", "d"].map(name => lane(root, path.join(caseDir, `slice-${name}`), `slice/${name}`));
+  let resolutions = 0;
+  const base = ports({});
+  const input = ports({ repositories: [root, nested], maxCandidates: 1, minCandidates: 1,
+    pipelines: dirs.map(({ dir }) => pipeline({ repoDir: root, worktreeDir: dir, branch: `slice/${path.basename(dir).slice(-1)}` })),
+    git: async (args, cwd) => { if (args.includes("--git-common-dir") && [root, nested].includes(cwd)) resolutions++; return base.git(args, cwd); } });
+  let slices = 0;
+  do { input.previous = JSON.parse(JSON.stringify(await sweepMergedWorktrees(input))); slices++; } while (!input.previous!.progress!.complete && slices < 10);
+  expect(slices).toBe(4);
+  const once = resolutions;
+  input.previous = null;
+  await sweepMergedWorktrees({ ...input, maxCandidates: 8 });
+  expect(once).toBe(resolutions - once);
+});
+
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+test.each(["delegatus", "beside", "foreign-input", "edited", "capture"] as const)("stage inputs Delegatus wrote leave with a finished checkout; %s", async kind => {
+  const root = repository(), { dir, tip } = lane(root, path.join(caseDir, "inputs"), "stage/inputs");
+  const inputs = await prepareControllerArtifactDirectory(dir);
+  fs.writeFileSync(path.join(inputs, `stage-input-${sha256("handoff")}.md`), "handoff");
+  const extra = { delegatus: null, beside: path.join(dir, ".artifacts/report.md"), "foreign-input": path.join(inputs, "notes.md"),
+    edited: path.join(inputs, `stage-input-${sha256("handoff")}.md`), capture: path.join(inputs, "..", "capture.png") }[kind];
+  if (extra) fs.writeFileSync(extra, "unique");
+  if (kind === "beside") fs.appendFileSync(path.join(root, ".git/info/exclude"), ".artifacts/\n");
+  const report = await sweepMergedWorktrees(ports({ pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "stage/inputs" })], prs: [merged(1, "stage/inputs", tip)] }));
+  expect(report.errors).toEqual([]);
+  expect(report.removed.map(row => row.path)).toEqual(extra ? [] : [dir]);
+  if (extra) expect(fs.readFileSync(extra, "utf8")).toBe("unique");
+});
+
+test.each([["node_modules/dep/icon.png", true], ["node_modules/@scope/dep/docs/guide.pdf", true], ["node_modules/capture.png", false], ["node_modules/loose/capture.png", false],
+  [".venv/lib/python3.12/site-packages/pkg/logo.png", true], [".venv/capture.png", false]] as const)("a picture at %s belongs to an installed package: %s", async (file, shipped) => {
+  const root = repository(), { dir, tip } = lane(root, path.join(caseDir, "media"), "media");
+  fs.appendFileSync(path.join(root, ".git/info/exclude"), ".venv/\n");
+  const target = path.join(dir, file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, "picture");
+  for (const name of ["dep", "@scope/dep"]) if (fs.existsSync(path.join(dir, "node_modules", name))) fs.writeFileSync(path.join(dir, "node_modules", name, "package.json"), "{}");
+  const report = await sweepMergedWorktrees(ports({ pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "media" })], prs: [merged(1, "media", tip)] }));
+  expect(report.removed.map(row => row.path)).toEqual(shipped ? [dir] : []);
+  if (!shipped) expect(report.kept).toEqual([expect.objectContaining({ path: dir, reason: "ignored-files" })]);
+});
+
+test("a capture in a checkout that itself lies under node_modules is evidence", async () => {
+  const root = repository(), parent = path.join(caseDir, "node_modules/host");
+  fs.mkdirSync(parent, { recursive: true });
+  fs.writeFileSync(path.join(parent, "package.json"), "{}");
+  const { dir, tip } = lane(root, path.join(parent, "checkout"), "under/modules");
+  fs.appendFileSync(path.join(root, ".git/info/exclude"), "dist/\n");
+  const capture = path.join(dir, "dist/capture.png");
+  fs.mkdirSync(path.dirname(capture), { recursive: true });
+  fs.writeFileSync(capture, "unique");
+  const report = await sweepMergedWorktrees(ports({ pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "under/modules" })], prs: [merged(1, "under/modules", tip)] }));
+  expect(report.removed).toEqual([]);
+  expect(report.kept).toEqual([expect.objectContaining({ path: dir, reason: "ignored-files" })]);
+  expect(fs.readFileSync(capture, "utf8")).toBe("unique");
+});
+
+/** A finished lane under its own id, which its checkout and branch carry. */
+const finishedLaneNamed = (repo: string, id: string, closed: string): ReturnType<typeof finishedLane> =>
+  JSON.parse(JSON.stringify(finishedLane(repo, closed)).replaceAll("retention-lane", id));
+
+test("the lane projection decodes only the lanes written since its last read, and survives a write made while it reads", () => {
+  const repo = repository();
+  const owners = [1, 2, 3].map(index => finishedLaneNamed(repo, `aaaa000${index}`, "2031-01-01T00:00:00Z"));
+  savePipelines(owners);
+  let decoded: string[] = [], during: (() => void) | undefined;
+  const read = worktreeOwnerReader(row => { decoded.push(row.id); during?.(); return { id: row.id, state: row.state }; });
+  const paused = { ...owners[1]!, state: "paused" as const, pausedState: "running" as const, closedAt: null };
+  during = () => { during = undefined; savePipelines([owners[0]!, paused, owners[2]!]); };
+  expect(read().map(row => row.id)).toEqual(owners.map(owner => owner.id));
+  expect(new Set(decoded).size).toBe(3);
+  decoded = [];
+  // The write above shows at the next read, which decodes that lane alone.
+  expect(read().map(row => row.state)).toEqual(["completed", "paused", "completed"]);
+  expect(decoded.filter(id => id !== owners[1]!.id)).toEqual([]);
+  decoded = [];
+  savePipelines([owners[0]!, paused]);
+  expect(read().map(row => row.id)).toEqual([owners[0]!.id, paused.id]);
+  expect(decoded).toEqual([]);
+});
+
+test("a fresh helper takes archived lanes' facts from disk, adds the lanes archived since, and rereads the archive when the file is unusable", async () => {
+  const repo = repository(), closed = "2031-01-01T00:00:00Z", archiveAt = Date.parse("2031-02-01T00:00:00Z");
+  const first = finishedLaneNamed(repo, "aaaa0011", closed), second = finishedLaneNamed(repo, "aaaa0012", closed);
+  savePipelines([first]);
+  expect(await archiveSettledPipelines(archiveAt)).toBe(1);
+  const helper = async () => {
+    const child = Bun.spawn([process.execPath, "-e", `
+      import { productionWorktreeSweepPorts } from ${JSON.stringify(path.join(import.meta.dir, "worktreeSweep.ts"))};
+      const ports = await productionWorktreeSweepPorts("dry-run");
+      console.log(JSON.stringify(ports.pipelines.map(row => [row.id, row.task, [...row.archiveFacts.heads]])));
+      await ports.close?.();
+    `], { env: { ...process.env, LLV_STATE_OWNER: "tool" }, stdout: "pipe", stderr: "pipe" });
+    const [out, error] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(await child.exited, error).toBe(0);
+    return (JSON.parse(out.trim().split("\n").at(-1)!) as [string, string, string[]][]).sort();
+  };
+  expect(await helper()).toEqual([[first.id, first.task, [first.branch]]]);
+  const file = path.join(process.env.LLV_STATE_DIR!, "worktree-sweep-archive.json");
+  // A marked fact shows that the second helper reads the file and not the archive.
+  fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(JSON.stringify(first.task), JSON.stringify("saved fact")));
+  savePipelines([second]);
+  expect(await archiveSettledPipelines(archiveAt)).toBe(1);
+  expect(await helper()).toEqual([[first.id, "saved fact", [first.branch]], [second.id, second.task, [second.branch]]]);
+  fs.writeFileSync(file, "{ torn");
+  expect(await helper()).toEqual([[first.id, first.task, [first.branch]], [second.id, second.task, [second.branch]]]);
+}, 60_000);
