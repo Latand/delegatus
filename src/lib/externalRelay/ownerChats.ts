@@ -156,6 +156,8 @@ const notes: Partial<Record<OwnerChatReason, string>> = {
 /** memory_delete takes no clientRequestId: the entry's id already makes a repeat safe. */
 const deleteUncertain = "The deletion may or may not have happened. Repeat the identical call; not_found then means the entry is gone.";
 const writeActions = new Set<OwnerChatAction>(["business_reply", "memory_save", "memory_delete"]);
+/** The actions a caller must dispatch once: a second request could read as a definite answer to the first. */
+export const isOwnerChatWrite = (value: unknown): value is OwnerChatAction => isOwnerChatAction(value) && writeActions.has(value);
 const capability: Record<keyof typeof OWNER_RELAY_FENCES, string> = {
   private: "reading the clone's private chats", business: "Business chats and replies", memory: "chat memory",
 };
@@ -164,6 +166,9 @@ export type OwnerChatRefusal = { available: false; action: OwnerChatAction | nul
 const refuse = (action: OwnerChatAction | null, reason: OwnerChatReason, extra: Partial<OwnerChatRefusal> = {}): OwnerChatRefusal =>
   ({ available: false, action, reason, retryAfterSeconds: null,
     note: (reason === "outcome_unknown" && action === "memory_delete" ? deleteUncertain : notes[reason]) ?? "Celestia refused this call.", ...extra });
+/** A write whose answer never came back, on either hop: from Celestia, or from the Viewer to the MCP server. */
+export const ownerChatWriteUnknown = (action: OwnerChatAction, replyId?: string): OwnerChatRefusal =>
+  refuse(action, "outcome_unknown", replyId ? { replyId } : {});
 export function fenceOffRefusal(action: OwnerChatAction): OwnerChatRefusal {
   const family = familyOf(action), fence = OWNER_RELAY_FENCES[family];
   return refuse(action, "fence_off", { fence,

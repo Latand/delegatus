@@ -201,8 +201,9 @@ function readPrincipalLedger(): RunLedger | "absent" | "unreadable" {
  * first ledger write creates the record, the chain's conversations stand in
  * for it, since the ledger has already dropped the runs that settled.
  * "unreadable" means no source can prove the answer, and every caller refuses
- * on it: a foreign or corrupt record, or a corrupt chain or ledger while no
- * record exists yet.
+ * on it: a foreign or corrupt record, a corrupt chain or ledger while no
+ * record exists yet, or a record created after the chain was lost, for every
+ * conversation it does not name as a requester's or guest's.
  */
 export function relayRunPrincipal(conversationId: string): "owner" | "requester" | "guest" | "unreadable" | null {
   if (ownerRelayHandoffOnlyGrant(conversationId)) return "guest";

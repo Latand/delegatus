@@ -17,6 +17,7 @@ afterAll(() => {
 const { dropRun, externalRelayFile, updateRunLedger, reserveRunAsync } = await import("./store");
 const { recordedRelayPrincipal, relayPrincipalsFile } = await import("./relayPrincipals");
 const { relayRunPrincipal } = await import("./ownerAuthority");
+const { readConversations, sweepConversationsAsync } = await import("./conversations");
 type RunRecord = import("./store").RunRecord;
 
 const row = (requestId: string, conversationId: string | undefined, turn: Record<string, unknown>) => ({ requestId, leaseId: `${requestId}-lease`,
@@ -74,6 +75,54 @@ test("until the record exists the chain's conversations answer for settled runs,
   expect(record().conversations).toEqual({ conversation_settled: "requester", conversation_settled_owner: "owner" });
   fs.rmSync(chain);
   expect(answers()).toEqual(["requester", "owner", null]);
+});
+
+test("a chain the relay set aside still refuses what the surviving records cannot clear, before and after the first ledger write", async () => {
+  const names = () => fs.readdirSync(path.join(process.env.LLV_STATE_DIR!, "external-relay")).filter(name => name.startsWith("conversations.json"));
+  for (const [reader, read] of [["sync", async () => { readConversations(); }], ["async", () => sweepConversationsAsync([], Date.now(), Date.now() + 5_000)]] as const) {
+    process.env.LLV_STATE_DIR = path.join(sandbox, `aside-${reader}`);
+    const directory = path.join(process.env.LLV_STATE_DIR, "external-relay"), chain = path.join(directory, "conversations.json");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(chain, "{not json");
+    expect(relayRunPrincipal("conversation_settled")).toBe("unreadable");
+    await read();
+    expect([reader, names().filter(name => name.startsWith("conversations.json.corrupt-")).length]).toEqual([reader, 1]);
+    expect([reader, relayRunPrincipal("conversation_settled")]).toEqual([reader, "unreadable"]);
+
+    // The relay starts a new chain beside the lost one; its rows clear nobody either.
+    fs.writeFileSync(chain, JSON.stringify({ v: 2, conversations: [{ conversationId: "conversation_new_requester", authority: "trusted:entry-one" },
+      { conversationId: "conversation_new_owner", authority: "owner-tier" }] }));
+    const answers = () => ["conversation_settled", "conversation_new_requester", "conversation_new_owner", "conversation_run_requester"].map(relayRunPrincipal);
+    expect([reader, answers()]).toEqual([reader, ["unreadable", "requester", "unreadable", "unreadable"]]);
+    updateRunLedger(ledger => ({ ...ledger, runs: [row("run", "conversation_run_requester", entry("requester"))] }));
+    updateRunLedger(ledger => ({ ...ledger, runs: [] }));
+    const settled: ReturnType<typeof relayRunPrincipal>[] = ["unreadable", "requester", "unreadable", "requester"];
+    expect([reader, answers()]).toEqual([reader, settled]);
+    // The record keeps the loss when the set-aside file is cleaned up later.
+    for (const name of names()) fs.rmSync(path.join(directory, name));
+    updateRunLedger(ledger => ({ ...ledger, runs: [row("later", "conversation_later", entry("owner"))] }));
+    expect([reader, answers()]).toEqual([reader, settled]);
+    expect(record().incomplete).toBe(true);
+  }
+});
+
+test("a set-aside chain that still parses gives its rows back, and an install without a chain gets a normal record", async () => {
+  const directory = path.join(process.env.LLV_STATE_DIR!, "external-relay");
+  fs.mkdirSync(directory, { recursive: true });
+  // Valid JSON the relay refuses for its shape: the principals in it are still readable.
+  fs.writeFileSync(path.join(directory, "conversations.json"), JSON.stringify({ v: 2, conversations: [
+    { conversationId: "conversation_settled", authority: "trusted:entry-one" }, { conversationId: null, authority: "member" }] }));
+  expect(readConversations()).toEqual([]);
+  expect(fs.existsSync(path.join(directory, "conversations.json"))).toBe(false);
+  expect(["conversation_settled", "conversation_operator"].map(relayRunPrincipal)).toEqual(["requester", null]);
+  updateRunLedger(ledger => ({ ...ledger, runs: [] }));
+  expect(record()).toEqual({ v: 1, conversations: { conversation_settled: "requester" } });
+  expect(["conversation_settled", "conversation_operator"].map(relayRunPrincipal)).toEqual(["requester", null]);
+
+  process.env.LLV_STATE_DIR = path.join(sandbox, "never-chained");
+  updateRunLedger(ledger => ({ ...ledger, runs: [] }));
+  expect(record()).toEqual({ v: 1, conversations: {} });
+  expect(relayRunPrincipal("conversation_operator")).toBeNull();
 });
 
 test("prototype rows, rows with no conversation yet and verified guest handoffs record what the live reader decides", () => {

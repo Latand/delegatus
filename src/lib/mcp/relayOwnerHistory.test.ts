@@ -1,21 +1,23 @@
 import { expect, test, spyOn } from "bun:test";
 import fs from "node:fs";
+import http from "node:http";
 import { NextRequest } from "next/server";
 import { POST } from "@/app/api/external-relay/owner-history/route";
 import { setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
 import { ownerHistoryProduction } from "@/lib/externalRelay/ownerHistory";
 import { historyDouble, syntheticMessages } from "@/lib/externalRelay/ownerHistory.fixture";
 import { createMcpToolService, MemoryMcpReceiptStore, MCP_TOOL_NAMES, type McpToolBindings, McpToolRefusal } from "./server";
-import { productionDomainDependencies, viewerMcpBindings } from "./bindings";
+import { productionDomainDependencies, productionViewerControlDependencies, viewerMcpBindings } from "./bindings";
 import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { historyOwnerRun } from "@/lib/externalRelay/ownerHistory.caller.fixture";
 import { McpPageCursorStore } from "./pageCursors";
 import { internalServiceHeaders } from "@/lib/agent/callerClaims";
 import { ownerChatDouble } from "@/lib/externalRelay/ownerChats.fixture";
-import { ownerChatKey, ownerChatProduction } from "@/lib/externalRelay/ownerChats";
+import { OWNER_RELAY_FENCES, ownerChatKey, ownerChatProduction } from "@/lib/externalRelay/ownerChats";
 import { rootConversation } from "@/lib/externalRelay/ownerRoot.fixture";
 import { teamMode } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStoreFile } from "@/lib/team/store";
+import { systemScheduler } from "@/lib/deadline";
 import { runAsMcpHttpCaller, type McpHttpCaller } from "./callerContext";
 import { withWorkspaceMcpFence } from "./workspaceFence";
 
@@ -314,4 +316,120 @@ test("C5–C7: an MCP session without a conversation capability is refused befor
     for (const spy of spies) spy.mockRestore();
     await double.close();
   }
+});
+
+/** The real route behind a real socket, reached through the production control transport. */
+async function ownerChatViewer() {
+  const double = await ownerChatDouble();
+  const spies = [spyOn(ownerHistoryProduction, "switches").mockReturnValue({ owner_tools: true }),
+    spyOn(ownerHistoryProduction, "relays").mockReturnValue([double.relay]),
+    spyOn(ownerHistoryProduction, "timeZone").mockReturnValue("UTC"),
+    spyOn(ownerChatProduction, "descriptorFeatures").mockImplementation(async () => Object.values(OWNER_RELAY_FENCES))];
+  const root = rootConversation();
+  type Fault = "none" | "hold" | "reset" | "cut-body" | "status-502" | "error-500" | "refused-503";
+  const state = { fault: "none" as Fault, posts: 0, /** The fault ends with the request it hit. */ once: false };
+  const viewer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", chunk => chunks.push(chunk));
+    req.on("end", async () => {
+      if (req.method !== "POST") { res.writeHead(404, { "content-type": "application/json" }); res.end("{}"); return; }
+      state.posts++;
+      const fault = state.fault;
+      if (state.once) { state.fault = "none"; state.once = false; }
+      const json = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
+      // The Viewer's ingress refuses before the route when it cannot record the request.
+      if (fault === "refused-503") return json(503, { code: "mcp_evidence_unavailable", admission: "refused" });
+      const headers = Object.fromEntries(Object.entries(req.headers).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+      const answer = await POST(new NextRequest(`http://${req.headers.host}${req.url}`, { method: "POST", headers, body: Buffer.concat(chunks).toString() }));
+      const text = await answer.text();
+      if (fault === "hold") return;
+      if (fault === "reset") { res.socket!.destroy(); return; }
+      if (fault === "cut-body") { res.writeHead(200, { "content-type": "application/json" }); res.end(text.slice(0, 20)); return; }
+      if (fault === "status-502") { res.writeHead(502); res.end(); return; }
+      if (fault === "error-500") return json(500, { error: "Synthetic failure" });
+      res.writeHead(answer.status, { "content-type": "application/json" }); res.end(text);
+    });
+  });
+  await new Promise<void>(done => viewer.listen(0, "127.0.0.1", done));
+  const previous = process.env.LLV_VIEWER_CONTROL_URL;
+  process.env.LLV_VIEWER_CONTROL_URL = `http://127.0.0.1:${(viewer.address() as { port: number }).port}`;
+  const stop = async () => { viewer.closeAllConnections(); if (viewer.listening) await new Promise(done => viewer.close(done)); };
+  return { double, state, root, stop,
+    call: (args: Record<string, unknown>, budgetMs: number, scheduler = systemScheduler) => {
+      const service = createMcpToolService(viewerMcpBindings(undefined, productionViewerControlDependencies(false, scheduler)), new MemoryMcpReceiptStore());
+      return runAsMcpHttpCaller({ capability: root.token }, () => service.callTool("relay_owner_history", args, { deadlineAt: Date.now() + budgetMs, signal: AbortSignal.timeout(budgetMs) }));
+    },
+    close: async () => {
+      if (previous === undefined) delete process.env.LLV_VIEWER_CONTROL_URL; else process.env.LLV_VIEWER_CONTROL_URL = previous;
+      await stop();
+      resetTeamStoreForTests();
+      for (const spy of spies) spy.mockRestore();
+      await double.close();
+    } };
+}
+const replyWrite = (key: string) => ({ action: "business_reply", chat: "901", content: "Synthetic", clientRequestId: key });
+const saveWrite = (key: string) => ({ action: "memory_save", chat: "-101", kind: "searchable", title: "Synthetic title", content: "Synthetic note", clientRequestId: key });
+
+test("C5–C7: a write whose answer is lost between the MCP server and the Viewer is posted once and reads as outcome_unknown", async () => {
+  const viewer = await ownerChatViewer();
+  const { double, state } = viewer;
+  try {
+    for (const fault of ["hold", "reset", "cut-body", "status-502", "error-500"] as const) {
+      state.fault = "none";
+      const saved = await viewer.call(saveWrite(`kept-${fault}`), 20_000);
+      if (!saved.ok || typeof saved.documentId !== "number") throw new Error("missing saved entry");
+      const deletion = { action: "memory_delete", chat: "-101", documentId: saved.documentId };
+      for (const args of [replyWrite(`reply-${fault}`), saveWrite(`save-${fault}`), deletion]) {
+        const effects = double.state.effects;
+        state.fault = fault; state.posts = 0;
+        const replyId = args.action === "business_reply" ? ownerChatKey("business_reply", viewer.root.conversation, "901", `reply-${fault}`) : undefined;
+        const lost = await viewer.call(args, fault === "hold" ? 3_000 : 20_000);
+        expect([fault, args.action, lost]).toMatchObject([fault, args.action, { ok: true, available: false, action: args.action, reason: "outcome_unknown", ...(replyId ? { replyId } : {}) }]);
+        expect(lost).toHaveProperty("note", expect.stringContaining("Repeat the identical call"));
+        if (!replyId) expect(lost).not.toHaveProperty("replyId");
+        expect([fault, args.action, state.posts, double.state.effects - effects]).toEqual([fault, args.action, 1, 1]);
+        // The agent's own repeat finds the first effect instead of a second one.
+        state.fault = "none";
+        const again = await viewer.call(args, 20_000);
+        expect([fault, args.action, again]).toMatchObject([fault, args.action, args.action === "memory_delete" ? { ok: true, available: false, reason: "not_found" }
+          : { ok: true, available: true, status: replyId ? "ready" : "saved", ...(replyId ? { replyId } : {}) }]);
+        expect([fault, args.action, double.state.effects - effects]).toEqual([fault, args.action, 1]);
+      }
+    }
+  } finally { await viewer.close(); }
+}, 60_000);
+
+test("C5–C7: a write waits out the route's upload deadline, a read keeps its short retried attempts", async () => {
+  const viewer = await ownerChatViewer();
+  const waits: number[] = [];
+  const scheduler = { ...systemScheduler, setTimeout: (handler: () => void, ms: number) => { waits.push(ms); return systemScheduler.setTimeout(handler, ms); } };
+  try {
+    expect(await viewer.call(saveWrite("budget"), 30_000, scheduler)).toMatchObject({ ok: true, available: true, status: "saved" });
+    // The route gives an upload 25 seconds; the call itself ends at 30.
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThan(27_000); expect(waits[0]).toBeLessThan(29_000);
+    // A read without an answer is still asked again.
+    viewer.state.fault = "status-502"; viewer.state.once = true; viewer.state.posts = 0;
+    expect(await viewer.call({ action: "memory_list", chat: "-101" }, 20_000)).toMatchObject({ ok: true, available: true });
+    expect(viewer.state.posts).toBe(2);
+  } finally { await viewer.close(); }
+});
+
+test("C5–C7: a write the Viewer never admitted stays an error that says so, with nothing sent", async () => {
+  const viewer = await ownerChatViewer();
+  const { double, state } = viewer;
+  const writes = [replyWrite("never"), saveWrite("never"), { action: "memory_delete", chat: "-101", documentId: 5001 }];
+  try {
+    state.fault = "refused-503";
+    for (const args of writes) {
+      const refused = await viewer.call(args, 5_000);
+      expect([args.action, refused]).toMatchObject([args.action, { ok: false }]);
+      expect(refused).not.toHaveProperty("reason", "outcome_unknown");
+    }
+    expect([state.posts, double.state.requests]).toEqual([3, 0]);
+    await viewer.stop();
+    for (const args of writes) expect([args.action, await viewer.call(args, 5_000)]).toMatchObject([args.action, { ok: false, retryable: true,
+      error: expect.stringContaining("refused before the request was sent") }]);
+    expect([state.posts, double.state.requests]).toEqual([3, 0]);
+  } finally { await viewer.close(); }
 });

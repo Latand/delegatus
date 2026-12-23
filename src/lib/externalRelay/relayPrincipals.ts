@@ -18,10 +18,16 @@ import type { RunRecord } from "./store";
  * this file appeared. A principal only ever gets stricter: one requester or
  * guest turn marks the conversation for good. One short row per relay
  * conversation, the same growth as the agent registry's conversations.
+ *
+ * `incomplete` marks a record created after the chain file it copies had been
+ * lost. A requester or guest it names stays refused; for anyone else it proves
+ * nothing, so they read as "unreadable". Nothing clears the mark by itself.
  */
 export type RelayPrincipal = "owner" | "requester" | "guest";
 const rank: Record<RelayPrincipal, number> = { owner: 1, requester: 2, guest: 3 };
 const isPrincipal = (value: unknown): value is RelayPrincipal => value === "owner" || value === "requester" || value === "guest";
+/** The conversations' principals; `incomplete` when a source of them was lost. */
+type Rows = Map<string, RelayPrincipal> & { incomplete?: true };
 export const relayPrincipalsFile = () => statePath("external-relay/principals.json");
 
 export function guestOwnerTurn(turn: NonNullable<RunRecord["ownerTurn"]>): boolean {
@@ -44,12 +50,13 @@ export function runPrincipal(run: RunRecord): { conversationId: string; principa
 }
 
 /** null for a foreign version or shape: the caller refuses on it. */
-function parse(text: string): Map<string, RelayPrincipal> | null {
+function parse(text: string): Rows | null {
   let value: unknown;
   try { value = JSON.parse(text); } catch { return null; }
-  const record = value as { v?: unknown; conversations?: unknown } | null;
-  if (!record || record.v !== 1 || !record.conversations || typeof record.conversations !== "object" || Array.isArray(record.conversations)) return null;
-  const rows = new Map<string, RelayPrincipal>();
+  const record = value as { v?: unknown; incomplete?: unknown; conversations?: unknown } | null;
+  if (!record || record.v !== 1 || (record.incomplete !== undefined && record.incomplete !== true) || !record.conversations || typeof record.conversations !== "object" || Array.isArray(record.conversations)) return null;
+  const rows: Rows = new Map<string, RelayPrincipal>();
+  if (record.incomplete) rows.incomplete = true;
   for (const [id, principal] of Object.entries(record.conversations)) {
     if (!isPrincipal(principal)) return null;
     rows.set(id, principal);
@@ -59,14 +66,14 @@ function parse(text: string): Map<string, RelayPrincipal> | null {
 
 /* One parsed copy, keyed by the file's identity, so a ledger write costs a
    stat while the record is unchanged. Bounded to one entry and owned here. */
-type Cached = { ino: number; size: number; mtimeMs: number; rows: Map<string, RelayPrincipal> | null };
+type Cached = { ino: number; size: number; mtimeMs: number; rows: Rows | null };
 const cacheHost = globalThis as typeof globalThis & { __llvRelayPrincipals?: Map<string, Cached> };
 const cache = cacheHost.__llvRelayPrincipals ??= new Map();
 const sameFile = (a: Pick<fs.Stats, "ino" | "size" | "mtimeMs">, b: Pick<fs.Stats, "ino" | "size" | "mtimeMs">) =>
   a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
 
 /** The parsed record (null when unreadable as a record); an fs error, ENOENT included, is thrown. */
-function readRows(file: string): Map<string, RelayPrincipal> | null {
+function readRows(file: string): Rows | null {
   const before = fs.statSync(file);
   const cached = cache.get(file);
   if (cached && sameFile(cached, before)) return cached.rows;
@@ -84,38 +91,67 @@ function stricter(rows: Map<string, RelayPrincipal>, id: string, principal: Rela
   return true;
 }
 
-/** Settled chain conversations from before this record existed: none without
- * the file, null when it exists and cannot be read as the chain's record. */
-function chainRows(): Map<string, RelayPrincipal> | null {
-  const rows = new Map<string, RelayPrincipal>();
-  let text: string;
-  try { text = fs.readFileSync(statePath("external-relay/conversations.json"), "utf8"); }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? rows : null; }
+/** Adds one chain file's conversations; false when any of its rows cannot be read. */
+function addChainRows(rows: Rows, text: string): boolean {
   let conversations: unknown;
   try { conversations = (JSON.parse(text) as { conversations?: unknown } | null)?.conversations; }
-  catch { return null; }
-  if (!Array.isArray(conversations)) return null;
+  catch { return false; }
+  if (!Array.isArray(conversations)) return false;
+  let whole = true;
   for (const row of conversations as ({ conversationId?: unknown; authority?: unknown } | null)[]) {
-    if (typeof row?.conversationId !== "string" || !row.conversationId) continue;
+    if (row && typeof row === "object" && (row.conversationId === null || row.conversationId === undefined)) continue;
+    if (typeof row?.conversationId !== "string" || !row.conversationId) { whole = false; continue; }
     stricter(rows, row.conversationId, row.authority === "owner-tier" ? "owner" : "requester");
   }
+  return whole;
+}
+
+/**
+ * Settled chain conversations from before this record existed: none without
+ * the file, null while it exists and cannot be read as the chain's record. The
+ * relay renames a chain file it cannot use to conversations.json.corrupt-* and
+ * starts another (conversations.ts), so the set-aside files are read too, and
+ * one that cannot be read leaves the rows incomplete. They are listed after
+ * the chain is read: a rename in between is then seen on one side or the other.
+ */
+function chainRows(): Rows | null {
+  const rows: Rows = new Map<string, RelayPrincipal>();
+  const chain = statePath("external-relay/conversations.json"), directory = path.dirname(chain);
+  try { if (!addChainRows(rows, fs.readFileSync(chain, "utf8"))) return null; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null; }
+  let names: string[];
+  try { names = fs.readdirSync(directory); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? rows : null; }
+  for (const name of names) {
+    if (!name.startsWith(`${path.basename(chain)}.corrupt-`)) continue;
+    let read = false;
+    try { read = addChainRows(rows, fs.readFileSync(path.join(directory, name), "utf8")); } catch { /* lost */ }
+    if (!read) rows.incomplete = true;
+  }
   return rows;
+}
+
+/** What the rows prove about a conversation: with a source lost, only a refusal. */
+function principalIn(rows: Rows | null, conversationId: string): RelayPrincipal | null | "unreadable" {
+  const found = rows?.get(conversationId) ?? null;
+  return !rows || rows.incomplete && found !== "requester" && found !== "guest" ? "unreadable" : found;
 }
 
 /** Whom the chain names for a conversation while the record is absent: the
  * same rows the first ledger write copies into it. */
 export function chainRelayPrincipal(conversationId: string): RelayPrincipal | null | "unreadable" {
-  const rows = chainRows();
-  return rows ? rows.get(conversationId) ?? null : "unreadable";
+  return principalIn(chainRows(), conversationId);
 }
 
 /** Called under the run-ledger lock with the rows about to be written, before
  * they are. An unreadable record is left as it is, for the reader to refuse.
  * An unreadable chain leaves the record absent for the same reason: created
- * without the chain's rows, it would admit the requesters only they name. */
+ * without the chain's rows, it would admit the requesters only they name. One
+ * the relay already set aside is gone for good, so the record is created then,
+ * marked incomplete. */
 export function recordRelayPrincipals(runs: readonly RunRecord[]): void {
   const file = relayPrincipalsFile();
-  let rows: Map<string, RelayPrincipal> | null;
+  let rows: Rows | null;
   try { rows = readRows(file); if (!rows) return; }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -124,7 +160,7 @@ export function recordRelayPrincipals(runs: readonly RunRecord[]): void {
   const created = !rows;
   const known = rows ?? chainRows();
   if (!known) return;
-  const next = new Map(known);
+  const next: Rows = new Map(known);
   let changed = created;
   for (const run of runs) {
     const found = runPrincipal(run);
@@ -134,7 +170,7 @@ export function recordRelayPrincipals(runs: readonly RunRecord[]): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(temp, JSON.stringify({ v: 1, conversations: Object.fromEntries(next) }) + "\n", { flag: "wx", mode: 0o600 });
+    fs.writeFileSync(temp, JSON.stringify({ v: 1, ...(known.incomplete ? { incomplete: true } : {}), conversations: Object.fromEntries(next) }) + "\n", { flag: "wx", mode: 0o600 });
     fs.renameSync(temp, file);
   } finally { fs.rmSync(temp, { force: true }); }
   cache.clear();
@@ -143,11 +179,12 @@ export function recordRelayPrincipals(runs: readonly RunRecord[]): void {
 /**
  * The recorded principal for a conversation: null when the record exists and
  * does not name it, "absent" before the first ledger write created the record,
- * "unreadable" for any other read failure, a foreign version or a bad row.
+ * "unreadable" for any other read failure, a foreign version, a bad row, or a
+ * conversation an incomplete record cannot clear.
  */
 export function recordedRelayPrincipal(conversationId: string): RelayPrincipal | null | "absent" | "unreadable" {
-  let rows: Map<string, RelayPrincipal> | null;
+  let rows: Rows | null;
   try { rows = readRows(relayPrincipalsFile()); }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unreadable"; }
-  return rows ? rows.get(conversationId) ?? null : "unreadable";
+  return principalIn(rows, conversationId);
 }
