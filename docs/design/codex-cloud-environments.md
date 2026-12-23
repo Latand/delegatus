@@ -91,11 +91,27 @@ configuration Delegatus created, readiness therefore needs the receipt to
 record an approval operation that reported `SUCCEEDED` for the exact generated
 script, followed by a read-back that shows that script on a ready version
 (`approvedScriptHash`). A ready version that carries the script without such a
-record starts one approval (`approvalRequired`) and stays unpublished until it
-succeeds. A failed approval keeps `approval_failed`; an approval that never
-finishes within the window ends as `setup_unverified`, which says that the
-pinned toolchain is unproven. Rows written before this record existed count as
-proven when their own completed approval operation produced the current script.
+record starts one verification per script (`approvalRequired`) and stays
+unpublished until its approval succeeds. Retries belong to that verification:
+they keep its failure budget, deadline and cooldown, and a lost initiation
+reply reuses its idempotency key. A failed approval keeps `approval_failed`; an
+approval that never finishes within the window ends as `setup_unverified`,
+which says that the pinned toolchain is unproven. Rows written before this
+record existed count as proven when their own completed approval operation
+produced the current script.
+
+A version that reads ready while its script reads null before any approval ends
+in `setup_script_unavailable`, and this is intended. The ready flag does not
+prove that the setup ran, but neither does the null prove that the version has
+no script: the reply can be withholding an operator's edit. Starting the
+approval would repair and promote over a script nobody has read, and its
+read-back could not show the generated script either. Preparation therefore
+writes nothing and retries under the ordinary budget and cooldown, and goes on
+to the approval once the script can be read.
+
+The row schema is strict, so a release from before `approvedScriptHash`,
+`approvalRequired` and `setup_unverified` refuses, after a rollback, to read any
+row that carries one of them.
 
 Not observable through the provider interface: the setup log, the filesystem a
 task receives, the user and `PATH` a task runs with, and whether a task starts

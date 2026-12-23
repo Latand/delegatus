@@ -372,7 +372,10 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
       if (!ownConfiguration() || evidenced()) return ready(config);
       // A ready version holds the script, yet no approval of it was observed:
       // run one so the provider executes the setup before readiness is published.
-      if (!saved.setup.operationId) {
+      // It starts once per script: a failed approval clears operationId, and a
+      // lost begin reply never records one, yet both must keep this intent
+      // (the idempotency key), the retry budget and the deadline.
+      if (!saved.setup.operationId && !(saved.setup.approvalRequired && saved.setup.scriptHash === scriptHash)) {
         await checkpoint({ environmentId: config.id, state: "approving", validatedAt: null, retryAt: 0,
           deadlineAt: now() + 10 * 60_000, retries: 0, code: null,
           setup: { intent: digest(JSON.stringify([saved.setup.intent, config.id, config.revision, "verify", derived.installScript])), configId: config.id,
