@@ -7,6 +7,7 @@ import { internalServiceClaim } from "@/lib/agent/callerClaims";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { prepareAgentRegistry, type AgentRegistry } from "@/lib/agent/registry";
+import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { existingTeamStore } from "@/lib/team/store";
 import { voiceToolHub } from "./hub";
@@ -100,6 +101,7 @@ function voiceToolCallerScope(registry: AgentRegistry, conversationId: `conversa
     try { pairedOwner = ownerReviewDestination().chatId; } catch { /* A conversation without that proof keeps its own scope. */ }
     if (owner?.status === "active" && pairedOwner && owner.telegram?.userId === pairedOwner
       && author === owner.id
+      && !turnWorkspacePrincipal(id => registry.conversation(id as `conversation_${string}`), conversation.id, team)
       && team.events({ subjectId: conversation.id, actions: ["agent.started"], limit: 1 })
         .some(event => event.actor.kind === "member" && event.actor.memberId === owner.id))
       return `owner:${owner.id}`;

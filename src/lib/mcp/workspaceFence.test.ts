@@ -16,6 +16,7 @@ import { buildPipeline } from "@/lib/pipelines/store";
 import { conversationWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { createPipelineFromRequest, defaultPipelinePorts, patchPipeline } from "@/lib/pipelines/engine";
 import { findPipelineRecord } from "@/lib/pipelines/store";
+import { recordTurnInput } from "@/lib/runtime/telegramAuthority";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, readOrchestratorSeatFile } from "@/lib/orchestrator/seats";
 import { writeStoredSeatRecord } from "@/lib/orchestrator/seatStoreFixture";
 import { queuePipelineCreation, admitQueuedPipelineCreations, queuedPipelineCreationStatus } from "@/lib/pipelines/creationQueue";
@@ -998,6 +999,18 @@ test("the production dispatcher enforces the fence for an authenticated capabili
       { briefer: { kind: "agent", conversationId: caller.id } });
     if (!created.pipeline) throw new Error(JSON.stringify(created));
     expect(created.pipeline?.workspace).toEqual({ memberId: member.id, workspaceId: W1 });
+    // An unbound agent's lane belongs to the turn that opened it, whoever wrote since.
+    const unbound = registry.ensureForkedConversation("codex", path.join(root, "unbound.jsonl"), null, emptyLaunchProfile({ cwd: root, project: own }));
+    const lane = async () => (await createPipelineFromRequest({ task: "Unbound creator", repoDir: root, stages: [], autoStart: false, src: "owner.jsonl" },
+      { ...defaultPipelinePorts(), sourcePathAllowed: () => true, conversationIdForPath: () => "conversation_owner" },
+      { briefer: { kind: "agent", conversationId: unbound.id } })).pipeline;
+    store.admitConversationMember(unbound.id, member.id);
+    store.admitConversationMember(unbound.id, owner.id);
+    expect((await lane())?.workspace).toMatchObject({ memberId: member.id });
+    recordTurnInput(id => registry.conversation(id as `conversation_${string}`), unbound.id, { kind: "operator" }, true, false);
+    const owned = await lane();
+    expect(owned).toBeDefined();
+    expect(owned?.workspace).toBeUndefined();
   } finally { installSpawnCapabilityResolver(null); setAgentRegistryForTests(null); registry.close(); }
 });
 

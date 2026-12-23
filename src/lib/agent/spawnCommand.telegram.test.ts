@@ -22,7 +22,7 @@ import { telegramMcpUrl } from "@/lib/telegram/packaging";
 import { stopTelegramConnector } from "@/lib/telegram/connector";
 import { asRelease, endConnectorProcess, releaseTakeover, startConnectorFromRelease } from "@/lib/telegram/fixtures/releaseConnector";
 import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE } from "@/lib/runtime/telegramConnectorEnv";
-import { telegramWithheld } from "@/lib/runtime/telegramAuthority";
+import { recordTurnInput, telegramWithheld } from "@/lib/runtime/telegramAuthority";
 import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { deliverConversationMessage } from "@/lib/delivery";
 import { handleRuntimeCommand } from "@/lib/runtime/http";
@@ -247,12 +247,12 @@ async function agentLaunch(engine: "claude" | "codex", seatId: string, overrides
   return await launchWithAgentCapability(engine, capability, overrides);
 }
 
-async function launchWithAgentCapability(engine: "claude" | "codex", capability: string, overrides: Partial<SpawnCommandDependencies> = {}) {
+async function launchWithAgentCapability(engine: "claude" | "codex", capability: string, overrides: Partial<SpawnCommandDependencies> = {}, requested: { mcpServers?: string[] } = { mcpServers: ["telegram"] }) {
   const clientAttemptId = `telegram_agent_${crypto.randomUUID()}`;
   const request = new NextRequest("http://127.0.0.1/api/spawn", { method: "POST",
     headers: { host: "127.0.0.1", "content-type": "application/json", "x-llv-spawn-capability": capability },
     body: JSON.stringify({ clientAttemptId, title: "Seat child Telegram grant", engine, model: defaultModelFor(engine), cwd, role: "builder",
-      ["prompt"]: "inspect", mcpServers: ["telegram"] }) });
+      ["prompt"]: "inspect", ...requested }) });
   const response = await executeSpawnRequest(request, dependencies(engine, overrides));
   return { response, receipt: registry.spawnReceiptForClientAttempt(clientAttemptId) };
 }
@@ -1385,7 +1385,9 @@ const read = (id: string) => registry.conversation(id as `conversation_${string}
 /** A settled role-free agent of this person, and the capability it calls with. */
 async function agentOf(member: Member) {
   const cookie = `${MEMBER_COOKIE}=${mintSession(teamStore(), member.id, "telegram", { surface: "desktop", browser: "chrome" }).value}`;
-  const { receipt } = await launch("claude", null, undefined, {}, undefined, undefined, { cookie });
+  return settledAgent((await launch("claude", null, undefined, {}, undefined, undefined, { cookie })).receipt);
+}
+function settledAgent(receipt: Awaited<ReturnType<typeof launch>>["receipt"]) {
   const sessionId = crypto.randomUUID(), artifactPath = path.join(sandbox, `${sessionId}.jsonl`);
   fs.writeFileSync(artifactPath, "{}\n");
   registry.settleSpawn(receipt!.launchId, { key: { engine: "claude", sessionId }, artifactPath, cwd, accountId: "claude-test",
@@ -1422,7 +1424,26 @@ for (const engine of ["claude", "codex"] as const) test(`a teammate's agent wake
         origin: { kind: "agent", role: "agent", conversationId: mate.conversationId } }, { recover: async () => null });
       expect(await wake(mine.capability)).toEqual({ token: false, server: false });
       ownerWrites(mine.conversationId); ownerWrites(root.conversationId);
+      /* The turn that message opened runs on: the owner's next one only waits behind it. */
+      expect(await wake(mine.capability)).toEqual({ token: false, server: false });
+      ownerWrites(root.conversationId);
+      const child = async () => {
+        const { response, receipt } = await launchWithAgentCapability("claude", mine.capability, {}, {});
+        expect(response.status).toBe(202);
+        return { agent: settledAgent(receipt), workspace: receipt!.launchProfile.workspace };
+      };
+      const launchedForTeammate = await child();
+      expect(launchedForTeammate.workspace).toEqual({ memberId: teammate.id, workspaceId: `w_${"e".repeat(32)}` });
+      expect(await (await launchWithAgentCapability("claude", mine.capability)).response.json())
+        .toMatchObject({ error: "telegram MCP requires the installation owner's grant" });
+      /* The owner's own turn opens. */
+      recordTurnInput(read, mine.conversationId, { kind: "operator" }, true, false);
       expect(await wake(mine.capability)).toEqual({ token: true, server: true });
+      const launchedForOwner = await child();
+      expect(launchedForOwner.workspace).toBeUndefined();
+      expect(await wake(launchedForOwner.agent.capability)).toEqual({ token: true, server: true });
+      /* The child keeps the authority it was launched with. */
+      expect(await wake(launchedForTeammate.agent.capability)).toEqual({ token: false, server: false });
     } finally { setConversationHostDependenciesForTests(null); setCallerConversationResolverForTests(null); }
   }));
 

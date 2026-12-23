@@ -67,7 +67,8 @@ policy; the operator can turn it on per server.
 requires the verified MCP service tag and has only list, status and proposal
 branches. List and status return connector summaries for the verified caller's
 scope. Role-free roots share proposals within their member binding. The paired
-owner's root can also see operator proposals. Delegates see their own proposals.
+owner's root can also see operator proposals, except in a turn that may hold a
+teammate's input. Delegates see their own proposals.
 With no conversation capability the service can submit a new name and reads
 return an empty list. A mismatched capability is refused. A successful proposal
 acknowledges the submitted name in `proposed`. The paired owner's settings remain

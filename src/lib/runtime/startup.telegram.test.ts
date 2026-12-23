@@ -5,6 +5,7 @@ import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { continueAfterTierCut } from "@/lib/monitor/turboRuntime";
 import { personMessageOrigin } from "@/lib/team/authorship";
 import { resetTeamStoreForTests, teamStore, teamStoreFile } from "@/lib/team/store";
 import { RuntimeJournal } from "@/runtime-host/journal";
@@ -24,7 +25,7 @@ type Cut = "restart" | "release" | "codex nudge";
 /** One Codex conversation that holds the owner's Telegram grant, its turn cut
     by a Viewer restart. Only the engine host is fake. */
 async function withCutTurn(cut: Cut, run: (f: {
-  registry: AgentRegistry; id: `conversation_${string}`; artifactPath: string;
+  registry: AgentRegistry; client: ReturnType<typeof runtimeJournalClient>; id: `conversation_${string}`; artifactPath: string;
   send: (role: "owner" | "member", id: string) => void;
   /** A Viewer whose host runs `turn`, given these sends. */
   live: (turn: string | null, sends: () => void, connector?: boolean) => Promise<string[]>;
@@ -91,7 +92,7 @@ async function withCutTurn(cut: Cut, run: (f: {
     for (let pass = 0; pass < 6; pass += 1) await kickStructuredDeliveryQueue();
     return { connector, writes: ledger.writes.map(write => ({ text: write.text ?? "", teammate: write.origin?.teammate === true })) };
   };
-  try { await run({ registry, id, artifactPath, send, live, restart }); }
+  try { await run({ registry, client, id, artifactPath, send, live, restart }); }
   finally {
     await bindStructuredDeliveryQueue([], { registry, client: null });
     journal.close(); registry.close(); resetTeamStoreForTests();
@@ -125,6 +126,24 @@ test.each(["restart", "release", "codex nudge"] as const)("a cut turn only the o
     expect(await f.live(null, () => f.send("owner", "owner-turn"))).toEqual(["owner-turn"]);
     expect(await f.live("cut-turn", () => f.send("owner", "owner-steer"))).toEqual(["owner-steer"]);
     expect(await f.restart()).toEqual({ connector: true, writes: [{ text: continuation(cut), teammate: false }] });
+  }));
+
+test.each(["teammate", "owner"] as const)("Turbo's continuation of the %s's cut turn keeps its authority across a restart", async whose =>
+  withCutTurn("codex nudge", async f => {
+    await f.live(null, () => f.send(whose === "owner" ? "owner" : "member", "opening-turn"));
+    expect(await f.live("cut-turn", () => f.send("owner", "owner-steer"))).toEqual(["owner-steer"]);
+    const resume = () => continueAfterTierCut(f.id, "turbo-cut:continue", { registry: () => f.registry, client: () => f.client, enabled: () => true, kick: async () => {} });
+    await resume();
+    const lookup = (id: string) => f.registry.conversation(id as never);
+    expect(telegramWithheld(lookup, f.id)).toBe(whose === "teammate");
+    /* The sweep repeating its request does not undo the owner's later message. */
+    teamStore().admitConversationMember(f.id, "m_owner");
+    await resume();
+    expect(telegramWithheld(lookup, f.id)).toBe(false);
+    if (whose === "teammate") teamStore().admitConversationMember(f.id, "m_member");
+    const { connector, writes } = await f.restart();
+    expect([connector, writes.filter(write => write.text.includes("(Turbo)"))]).toEqual([whose === "owner",
+      [{ text: expect.any(String), teammate: whose === "teammate" }]]);
   }));
 
 test("the owner's turn on the connector's host stays theirs while a teammate's message waits", async () =>

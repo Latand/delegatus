@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +12,7 @@ const { VoiceToolHub, setVoiceToolHubForTests, voiceToolHub } = await import("@/
 const { VoiceToolSessions } = await import("@/lib/voiceTools/sessions");
 const { closeAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { VoiceToolsStore } = await import("@/lib/voiceTools/store");
+const { recordTurnInput } = await import("@/lib/runtime/telegramAuthority");
 setVoiceToolHubForTests(new VoiceToolHub(new VoiceToolsStore(path.join(root, "state"))));
 const { POST: proposalPOST } = await import("./proposals/route");
 const { internalServiceHeaders } = await import("@/lib/agent/callerClaims");
@@ -117,6 +118,24 @@ test("MCP status and proposal receipts stay within the verified caller's connect
     const unverified = await proposalPOST(request("POST", { action: "status", clientRequestId: "read-unverified",
       conversationId: owner.id }, internalServiceHeaders("mcp")));
     expect(await unverified.json()).toEqual({ version: 1, servers: {} });
+    /* A teammate's turn runs, and the owner's next message waits behind it or is steered into it. */
+    const lookup = (id: string) => registry.conversation(id as `conversation_${string}`);
+    const ownerProposed = await (await GET(request("GET"))).json();
+    team.admitConversationMember(owner.id, teammate.id);
+    team.admitConversationMember(owner.id, browserOwner.member.id);
+    for (const input of ["queued", "steered"]) {
+      if (input === "steered") recordTurnInput(lookup, owner.id, { kind: "operator" }, false, false);
+      for (const action of ["status", "list"] as const) expect(await (await call(owner, action)).json()).toEqual({ version: 1, servers: {} });
+      expect(await (await call(owner, "propose", "owner_proposal")).json()).toEqual({ code: "INVALID_PROPOSAL" });
+    }
+    expect(await (await GET(request("GET"))).json()).toEqual(ownerProposed);
+    /* A record that cannot be read gives no owner scope either. */
+    const unreadable = spyOn(team, "turnTeammate").mockImplementation(() => { throw new Error("fixture read refused"); });
+    try { expect((await call(owner, "status")).status).toBeGreaterThanOrEqual(400); } finally { unreadable.mockRestore(); }
+    /* The owner's own turn opens. */
+    recordTurnInput(lookup, owner.id, { kind: "operator" }, true, false);
+    expect(Object.keys((await (await call(owner, "status")).json()).servers).sort()).toEqual(["owner_proposal", "private_owner"]);
+    expect(await (await call(owner, "propose", "owner_proposal")).json()).toEqual({ proposed: "owner_proposal" });
     const store = voiceToolHub().store;
     const readStatus = store.callerStatus.bind(store);
     store.callerStatus = async scope => {

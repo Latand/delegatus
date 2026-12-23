@@ -1,7 +1,8 @@
 import type { RegistryConversation } from "@/lib/agent/registry";
 import { orchestratorWorkspacePrincipalsOrUnknown } from "@/lib/orchestrator/seats";
 import { existingTeamStore, UNREADABLE_SENDER, type TeamStore } from "@/lib/team/store";
-import { conversationWorkspaceReach } from "@/lib/team/workspacePrincipal";
+import { conversationProjectKey } from "@/lib/accounts/conversationProject";
+import { conversationWorkspacePrincipal, conversationWorkspaceReach, memberWorkspacePrincipal, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 
 import type { MessageOrigin } from "./messageOrigin";
 
@@ -34,14 +35,28 @@ export function telegramWithheld(lookup: ConversationLookup, conversationId: str
   } catch { return true; }
 }
 
-/** The member an agent's message speaks for: the current authority of the
- * conversation that wrote it. Null for the owner's agents and installation
- * seats, and for controller messages, which name no conversation. */
+/**
+ * Whom a conversation's own actions speak for: its workspace reach, or the
+ * teammate whose input its running turn carries after the owner wrote last.
+ * What it sends and what it launches take this authority. Null for the owner's
+ * turns and for installation seats. Throws when it cannot be read.
+ */
+export function turnWorkspacePrincipal(lookup: ConversationLookup, conversationId: string | null, store = existingTeamStore()): WorkspacePrincipal | null {
+  const principal = conversationWorkspacePrincipal(lookup, conversationId, store);
+  const conversation = conversationId ? lookup(conversationId) : null;
+  if (principal || !store || !conversation || !telegramWithheld(lookup, conversation.id, true)) return principal;
+  const memberId = store.turnTeammate(conversation.id);
+  return memberId ? memberWorkspacePrincipal(store, memberId,
+    conversationProjectKey(conversation.projectOwnership, conversation.generations.at(-1)?.launchProfile)) : null;
+}
+
+/** The member an agent's message speaks for. Null for the owner's agents and
+ * installation seats, and for controller messages, which name no conversation. */
 function senderMember(lookup: ConversationLookup, origin: MessageOrigin | undefined, store: TeamStore): string | null {
   if (origin?.kind !== "agent" || !origin.conversationId) return null;
   try {
     if (!lookup(origin.conversationId)) return UNREADABLE_SENDER;
-    return conversationWorkspaceReach(lookup, origin.conversationId, store).principal?.memberId ?? null;
+    return turnWorkspacePrincipal(lookup, origin.conversationId, store)?.memberId ?? null;
   } catch { return UNREADABLE_SENDER; }
 }
 
@@ -89,16 +104,15 @@ function telegramGranted(lookup: ConversationLookup, conversationId: string): bo
 }
 
 /**
- * Recorded at every write to an engine, for conversations that hold the grant,
- * so a turn cut later still says whether a teammate gave it input. The owner,
- * or an agent of theirs, clears the record where the turn can hold nobody
- * else's: this input opens it, or the host runs with the connector, which
- * outside an installation seat takes no teammate's input. A controller message
- * names no author and clears nothing.
+ * Recorded at every write to an engine, whatever the conversation is granted,
+ * for {@link turnWorkspacePrincipal} and for a turn cut later. The owner, or an
+ * agent of theirs, clears the record where the turn can hold nobody else's:
+ * this input opens it, or the host runs with the connector, which outside an
+ * installation seat takes no teammate's input. A controller message names no
+ * author and clears nothing.
  * Throws when a teammate's input cannot be recorded; it is not written then.
  */
 export function recordTurnInput(lookup: ConversationLookup, conversationId: string, origin: MessageOrigin | undefined, opensTurn: boolean, connector: boolean): void {
-  if (!telegramGranted(lookup, conversationId)) return;
   const teammate = isTeammateInput(lookup, origin);
   if (!teammate && !(origin?.kind === "operator" || origin?.conversationId)) return;
   if (!teammate && !opensTurn && !(connector && telegramWithheld(lookup, conversationId, true))) return;

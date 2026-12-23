@@ -32,6 +32,8 @@ import { setCallerConversationResolverForTests } from "@/lib/agent/operatorAutho
 import { setAgentRegistryForTests } from "@/lib/agent/registry";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { dispatchStructuredControl } from "./structuredControls";
+import { projectHostedRestart, runtimeJournalClient } from "./startupRecipient.fixture";
+import { enqueueStructuredMessage } from "./structuredMessageDelivery";
 import { handleRuntimeCommand } from "./http";
 
 const roots: string[] = [];
@@ -917,7 +919,7 @@ test("a teammate's agent never writes to a live host that holds the owner's Tele
   expect([released, written(connected), written(restarted)]).toEqual([1, ["mine"], ["mate-admitted"]]);
 }));
 
-test.each([["person", true], ["agent", true], ["person", false], ["agent", false]] as const)("a teammate's %s input reaches Codex's own queue only without a Telegram grant (granted: %s)", async (who, grant) => withTeamAgents(async (f, agents) => {
+test.each([["person", true], ["agent", true], ["owner-steered agent", true], ["person", false], ["agent", false]] as const)("a teammate's %s input reaches Codex's own queue only without a Telegram grant (granted: %s)", async (who, grant) => withTeamAgents(async (f, agents) => {
   const binding = { threadId: f.key.sessionId, accountId: "account-a" }, calls: string[] = [], started: string[] = [];
   const nativeHost = (host: FakeEngineHost, connector: boolean, turn: () => string | null) => {
     const health = host.health.bind(host);
@@ -940,6 +942,7 @@ test.each([["person", true], ["agent", true], ["person", false], ["agent", false
   const native = (action: "add" | "update", operationId: string, origin: MessageOrigin, entry?: { entryId: string; expectedRevision: number }) =>
     f.journal.executeOperation({ kind: "native-queue", action, binding, operationId, idempotencyKey: operationId, conversationId: f.conversation.id, text: operationId, origin, ...entry } as never);
   const settle = async () => { for (let pass = 0; pass < 4; pass += 1) await kickStructuredDeliveryQueue(); };
+  if (who === "owner-steered agent") teamStore().admitConversationMember(agents.member, "m_owner");
   await bindStructuredDeliveryQueue([{ key: f.key, host: nativeHost(f.host, false, () => "running") }], { registry: f.registry, client: f.client,
     hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
   /* The owner's own entry goes to Codex as before. */
@@ -1022,7 +1025,9 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["answer", "permissi
 "a teammate's agent never reaches a %s host that holds the owner's Telegram with its %s by %s", async (engine, action, target) => withTeamAgents(async (f, agents) => {
   const routes = await answerRoutes(f);
   try {
-    for (const [id, agent] of [["mate", agents.member], ["unknown", "conversation_unknown"]] as const) {
+    for (const [id, agent] of [["mate", agents.member], ["unknown", "conversation_unknown"], ["owner-waits", agents.member]] as const) {
+      /* The owner's message waits behind the teammate's turn on that agent. */
+      if (id === "owner-waits") teamStore().admitConversationMember(agent, "m_owner");
       teamStore().admitConversationMember(f.conversation.id, "m_owner");
       expect((await routes.send(id, action, target, { agent })).status).toBe(202);
       /* The next start and the next agent down the chain see whose answer it was. */
@@ -1072,3 +1077,89 @@ test.each([["answer", "member"], ["permission", "member"], ["answer", "agent"], 
     expect(routes.answered).toEqual(["mine", "earlier", "seat"]);
   } finally { routes.restore(); }
 }));
+
+/** An agent on its own fake host without the connector, whose turns this controls. */
+function hostedAgent(f: ReturnType<typeof fixture>, id: string) {
+  const generation = f.registry.conversation(id as never)!.generations.at(-1)!;
+  const key = { engine: "codex" as const, sessionId: generation.id };
+  f.registry.upsert({ key, artifactPath: generation.path, cwd: f.root, accountId: "account-a", launchProfile: generation.launchProfile, status: "idle", host: null,
+    structuredHost: { kind: "codex-app-server", endpoint: "fake:agent", process: null, eventCursor: 0, protocolVersion: "fake", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+    claimEpoch: 1, claimOwner: "fixture", pendingAction: null } as never);
+  const host = Object.assign(new FakeEngineHost(), { onStateChange: () => () => {}, telegramConnector: false });
+  const health = host.health.bind(host);
+  const running = { turn: null as string | null };
+  host.health = async () => ({ ...await health(), status: running.turn ? "active" : "idle", activeTurnRef: running.turn });
+  return { key, host, running, written: () => host.ledger.writes.map(entry => entry.id),
+    /** The order of every send route: authority first, then the command. */
+    person(role: "owner" | "member", operationId: string, policy: "queue" | "steer-or-queue" = "queue") {
+      teamStore().admitConversationMember(id, `m_${role}`);
+      f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId, conversationId: id as never, text: operationId, policy,
+        origin: personMessageOrigin({ kind: "member", memberId: `m_${role}` }) });
+    } };
+}
+
+const mixedTurns = (["claude", "codex"] as const).flatMap(engine => (["queued", "steered"] as const).map(input => [engine, input] as const));
+const settleQueue = async () => { for (let pass = 0; pass < 6; pass += 1) await kickStructuredDeliveryQueue(); };
+
+test.each(mixedTurns)("an agent on a teammate's turn never reaches the owner's live %s host with the connector once the owner's message is %s; the owner's own turn does", async (engine, input) => withTeamAgents(async (f, agents) => {
+  const agent = hostedAgent(f, agents.member), lookup = (id: string) => f.registry.conversation(id as never);
+  const connected = Object.assign(f.host, { telegramConnector: true });
+  await bindStructuredDeliveryQueue([{ key: f.key, host: connected }, { key: agent.key, host: agent.host }], { registry: f.registry, client: f.client,
+    hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+  const client = { ...f.client, ...runtimeJournalClient(f.journal) } as RuntimeHostClient;
+  projectHostedRestart(f.journal, engine, f.conversation.id, f.key.sessionId, f.root, f.conversation.generations.at(-1)!.path);
+  setAgentRegistryForTests(f.registry); setCallerConversationResolverForTests(() => agents.member);
+  const relay = async (id: string) => {
+    teamStore().admitConversationMember(f.conversation.id, "m_owner");
+    const response = await handleRuntimeCommand(new NextRequest("http://127.0.0.1/api/runtime/send", { method: "POST",
+      headers: { host: "127.0.0.1", "content-type": "application/json", "x-llv-spawn-capability": "a".repeat(43) },
+      body: JSON.stringify({ conversationId: f.conversation.id, operationId: id, idempotencyKey: id, text: id, policy: "queue" }) }), "send",
+      { enabled: () => true, structuredEnabled: () => true, registry: () => f.registry, client: () => client, kick: async () => {}, enqueue: enqueueStructuredMessage });
+    expect(response.status).toBeLessThan(300);
+  };
+  try {
+    agent.person("member", "teammate-turn"); await settleQueue();
+    agent.running.turn = "teammate-turn";
+    agent.person("owner", "owner-later", input === "steered" ? "steer-or-queue" : "queue"); await settleQueue();
+    expect(agent.written()).toEqual(input === "steered" ? ["teammate-turn", "owner-later"] : ["teammate-turn"]);
+    await relay("for-teammate");
+    /* The next start and the next agent down the chain see whose it is. */
+    expect(telegramWithheld(lookup, f.conversation.id)).toBe(true);
+    teamStore().admitConversationMember(f.conversation.id, "m_owner");
+    await settleQueue();
+    expect(connected.ledger.writes).toEqual([]);
+    expect(f.journal.operationResult("for-teammate")?.receipt).toMatchObject({ status: "failed", reason: TELEGRAM_HELD_FOR_OWNER });
+    /* The owner's own turn opens on the agent. */
+    agent.running.turn = null;
+    if (input === "steered") agent.person("owner", "owner-turn");
+    await settleQueue();
+    expect(agent.written().at(-1)).toBe(input === "steered" ? "owner-turn" : "owner-later");
+    await relay("for-owner"); await settleQueue();
+    expect(connected.ledger.writes.map(entry => entry.id)).toEqual(["for-owner"]);
+  } finally { setCallerConversationResolverForTests(null); setAgentRegistryForTests(null); }
+}, true, engine));
+
+test.each((["claude", "codex"] as const).flatMap(engine => (["teammate", "owner"] as const).map(whose => [engine, whose] as const)))(
+"a stopped %s agent of the owner starts as the %s's when an agent on their turn writes to it", async (engine, whose) => withTeamAgents(async (f, agents) => {
+  const agent = hostedAgent(f, agents.member), lookup = (id: string) => f.registry.conversation(id as never);
+  const started: boolean[] = [], woken = Object.assign(new FakeEngineHost(), { onStateChange: () => () => {}, telegramConnector: false });
+  await bindStructuredDeliveryQueue([{ key: agent.key, host: agent.host }], { registry: f.registry, client: f.client, hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+  const recover = async () => { /* The question every host start asks. */
+    woken.telegramConnector = !telegramWithheld(lookup, f.conversation.id); started.push(woken.telegramConnector);
+    await publishStructuredDeliveryHost({ key: f.key, host: woken });
+    projectHostedRestart(f.journal, engine, f.conversation.id, f.key.sessionId, f.root, f.conversation.generations.at(-1)!.path);
+    return { target: null, path: f.conversation.generations.at(-1)!.path, conversationId: f.conversation.id, spawned: true };
+  };
+  teamStore().admitConversationMember(f.conversation.id, "m_owner");
+  agent.person("member", "teammate-turn"); await settleQueue(); agent.running.turn = "teammate-turn";
+  agent.person("owner", "owner-later"); await settleQueue();
+  if (whose === "owner") { agent.running.turn = null; await settleQueue(); agent.running.turn = "owner-later"; }
+  expect(agent.written()).toEqual(whose === "owner" ? ["teammate-turn", "owner-later"] : ["teammate-turn"]);
+  const client = { ...f.client, ...runtimeJournalClient(f.journal) } as RuntimeHostClient;
+  await enqueueStructuredMessage({ path: f.conversation.generations.at(-1)!.path, conversationId: f.conversation.id, clientMessageId: "relayed", operationId: "relayed",
+    text: "relayed", policy: "queue", origin: { kind: "agent", role: "agent", conversationId: agents.member } },
+    { enabled: () => true, registry: () => f.registry, client: () => client, kick: async () => {}, recover: recover as never });
+  await settleQueue();
+  expect(started).toEqual([whose === "owner"]);
+  expect(woken.ledger.writes.map(entry => [entry.id, entry.origin?.teammate === true])).toEqual([["relayed", whose === "teammate"]]);
+}, true, engine));

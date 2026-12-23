@@ -1024,8 +1024,13 @@ whatever Fetch Metadata the request carries. An answer keeps its author in the
 journal, so one still waiting when the owner writes is refused as well. An
 answer journaled without an author is judged by the conversation's latest author.
 
-An agent's message carries the authority of the conversation that wrote it. When
-that is a teammate's, or cannot be read, the message counts as the teammate's
+An agent's message carries the authority of the turn that wrote it
+(`turnWorkspacePrincipal`): a teammate's while that turn may hold a teammate's
+input, even after the owner has queued or steered in a message of their own.
+Whatever the turn launches or creates is bound the same way (agents, pipelines,
+a rotated seat), and it reaches none of the owner's voice connectors, relay
+clones or relay requester enrolment. An installation seat's turn is its own. When
+the authority is a teammate's, or cannot be read, the message counts as the teammate's
 own: `admitAgentInput` records it on the recipient before a host is started and
 marks the message or answer, so the next agent down the chain inherits it. Every message
 delivery and Codex queue entry passes that admission, and the delivery fence
@@ -1039,7 +1044,7 @@ not say whose turn is running, because the owner can steer into a teammate's.
 The team store therefore keeps, for each conversation, whether its newest turn
 may hold a teammate's input: set when that input is admitted and again when it
 is written to the engine, cleared when the owner or an agent of theirs opens a
-turn of their own or writes to an engine that takes no teammate's input. A turn cut by a restart, a release or the paid-credit guard
+turn of their own or writes to an engine that takes no teammate's input. A turn cut by a restart, a release, the paid-credit guard or a Turbo speed change
 reads that record before a host starts for its continuation. Where a teammate
 gave input, they become the latest author again, so the host starts without the
 connector, and the continuation is marked as a teammate's input. The team store
