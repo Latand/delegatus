@@ -207,7 +207,12 @@ committed work. The supported route is explicit:
    uncommitted change. A read-only stage can settle only on the accepted head, so
    its lane refuses the request before anything is submitted. The head goes through the same publication gate as any other (a fast
    forward only, privacy and the repository's pre-push checks) and the request
-   is journaled as not accepted or reviewed.
+   is journaled as not accepted or reviewed. While the parked attempt still owns
+   its Cloud execution (a task that was not collected, for example after the time
+   limit, or a submission whose outcome is unknown) the request answers 409: that
+   work is bound to the head it started from and can no longer be collected once
+   the remote branch moves. Run `retry-stage` first, with the lane worktree on
+   that head, so the original task is collected.
 3. When the publication has settled, call `retry-stage`. Until then
    `retry-stage` and `resolve-decision` answer 409, because replacing the parked
    attempt would cancel the push. Call `override-stage` before `publish` or after

@@ -5897,7 +5897,10 @@ function passedStageCustodyPark(pipeline: Pipeline, attempt: PipelineStageAttemp
     start of a cloud retry. Only a read-write stage that did not pass
     qualifies: a pass (or a head already accepted for review) takes the
     passed-stage routes, a read-only stage can only settle on the accepted
-    head, and nothing here changes `lastPassedCommit` or the verdict. */
+    head, and nothing here changes `lastPassedCommit` or the verdict. An
+    attempt that still owns its Cloud execution does not qualify: that task is
+    bound to the head it started from, so a moved remote branch would leave its
+    result impossible to collect. */
 function failedStageContinuationAttempt(pipeline: Pipeline): PipelineStageAttempt | null {
   const stage = currentStage(pipeline);
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
@@ -5906,7 +5909,19 @@ function failedStageContinuationAttempt(pipeline: Pipeline): PipelineStageAttemp
   if (!continuesFailedHead(stage) || attempt.effectiveRole.access !== "read-write") return null;
   if (attempt.state !== "failed" && attempt.state !== "needs_decision") return null;
   if (attempt.verdict?.status === "pass" || attempt.acceptedForReview === true) return null;
+  if (ownsCloudExecution(attempt)) return null;
   return attempt;
+}
+
+/** Why the head of a parked stage cannot be published while its attempt still
+    owns the Cloud execution, and what collects that work first. */
+function cloudCustodyPublicationRefusal(pipeline: Pipeline): string | null {
+  const stage = currentStage(pipeline);
+  const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
+  if (!stage || !attempt?.cloud || pipeline.state !== "needs_decision" || !continuesFailedHead(stage) || !ownsCloudExecution(attempt)) return null;
+  const { taskId, headSha } = attempt.cloud, runtime = attemptCloudRuntime(stage, attempt), label = cloudLabel(runtime);
+  return `the parked attempt still holds ${taskId ? `its ${label} task` : `a ${label} submission whose outcome is unknown`}, bound to ${headSha}; publishing another head would leave its result impossible to collect. Run retry-stage first, so the original task is collected; the lane worktree must sit on ${headSha} for that, so keep the new commit on another branch until then${
+    !taskId && runtime === "claude-cloud" ? ". If the outcome stays unknown, resolve-decision gives the submission up" : ""}`;
 }
 
 function continuesFailedHead(stage: PipelineStage): boolean {
@@ -10666,6 +10681,18 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
 function terminalCloudResultRejected(attempt: PipelineStageAttempt): boolean {
   const cloud = attempt.cloud;
   return cloud?.phase === "completed" && !cloud.fallback && cloud.result !== undefined && "failureReason" in cloud.result;
+}
+
+/** The attempt still owns Cloud execution custody: a known task that has not
+ * been collected, given up or confirmed failed, or a submission that may have
+ * started one. Shared by retry-stage, which resumes that execution instead of
+ * paying for another, and by the publication of a failed stage's head. */
+function ownsCloudExecution(attempt: PipelineStageAttempt): boolean {
+  const cloud = attempt.cloud;
+  if (!cloud || cloud.submissionAbandoned || cloud.fallback || attempt.verdict || terminalCloudResultRejected(attempt)) return false;
+  if (cloud.fallbackEligible && (!cloud.taskId || cloud.failureConfirmed)) return false;
+  return !!cloud.taskId || cloud.phase !== "reserved" && (cloud.phase === "submitting" || cloud.submissionUnresolved === true
+    || cloud.submissionUnresolved === undefined && !!(cloud.accountId || attempt.accountId));
 }
 
 async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
@@ -18632,7 +18659,7 @@ async function applyPipelinePatch(
       ? failedStageContinuationAttempt(pipeline) : null;
     if (moved || custodyAcceptance) {
       if (!custodyAcceptance && !failedContinuation && (!awaitingPassedPublication(pipeline) || pipeline.state !== "needs_decision")) {
-        return { error: `accepting a moved head requires a parked passed stage in committing. ${
+        return { error: cloudCustodyPublicationRefusal(pipeline) ?? `accepting a moved head requires a parked passed stage in committing. ${
           currentStage(pipeline) && !continuesFailedHead(currentStage(pipeline)!) ? READ_ONLY_HEAD_WAY : FAILED_HEAD_CONTINUATION_WAY}`, status: 409 };
       }
       if (custodyAcceptance && !mayAnswerPipelineDecision(pipeline, actor, "decision")) {
@@ -19417,13 +19444,9 @@ async function applyPipelinePatch(
       // execution custody. Retry the original receipt, without a new attempt,
       // worktree reset, account rotation or paid submission. A completed result
       // rejected for its verdict is terminal and permits an explicit new attempt.
-      if (stage && attempt?.cloud && !attempt.cloud.submissionAbandoned && !attempt.cloud.fallback && !attempt.verdict
-        && pipeline.state === "needs_decision"
-        && !terminalCloudRejection
-        && !(attempt.cloud.fallbackEligible && (!attempt.cloud.taskId || attempt.cloud.failureConfirmed))) {
+      if (stage && attempt?.cloud && pipeline.state === "needs_decision" && ownsCloudExecution(attempt)) {
         const cloud = attempt.cloud;
-        if (!cloud.taskId && cloud.phase !== "reserved" && (cloud.phase === "submitting" || cloud.submissionUnresolved === true
-          || cloud.submissionUnresolved === undefined && (cloud.accountId || attempt.accountId))) {
+        if (!cloud.taskId) {
           return { error: `${cloudLabel(attemptCloudRuntime(stage, attempt))} submission outcome unknown; reconcile remote execution before retrying`, status: 409 };
         }
         if (cloud.taskId) {

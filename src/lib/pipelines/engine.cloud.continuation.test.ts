@@ -4,7 +4,9 @@ import { setClaudeCloudTasks, setCodexCloudEnvironmentId } from "@/lib/projects/
 import { createClaudeCloudStageClient } from "./cloudClaudeClient";
 import { fakeClaudeCloud } from "./claudeCloud.fixture";
 import { PUBLICATION_PENDING_DETAIL } from "./headContinuation";
-import { create, stage, lane, attempt, fixture, step, submitted } from "./engine.cloud.fixture";
+import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
+import { HostedCloudError } from "./cloudHostedErrors";
+import { create, stage, lane, attempt, fixture, step, submitted, taskId } from "./engine.cloud.fixture";
 
 const failVerdict = 'Partial.\n\n```json\n{"status":"fail","findings":["P1 — existing.txt:1 the work is unfinished"]}\n```';
 const passVerdict = 'Done.\n\n```json\n{"status":"pass","findings":[]}\n```';
@@ -12,14 +14,14 @@ const diffOf = (after: string, before = "before") => [
   "diff --git a/existing.txt b/existing.txt", "--- a/existing.txt", "+++ b/existing.txt", "@@ -1 +1 @@", `-${before}`, `+${after}`, "",
 ].join("\n");
 
-/** A Codex Cloud builder in a real repository whose first attempt returned a
-    partial diff and a fail verdict, with that diff committed by the seat. */
 const builder = { ...stage, id: "build", role: { roleId: "builder" }, access: "read-write", prompt: "Implement {{task}}", next: null };
 const fixer = { ...builder, id: "fix", role: { roleId: "builder", params: { mode: "apply-fixes" } }, next: "review" };
 const reviewer = { ...stage, id: "review", next: null };
 const failReason = "P1 — existing.txt:1 the work is unfinished";
 
-async function partialCloudBuilder(name: string, stages: unknown[] = [builder]) {
+/** A Codex Cloud builder in a real repository with a bare remote, before its
+    first submission. */
+async function cloudBuilder(name: string, stages: unknown[]) {
   const native = await realProvisioningRepo(name);
   const { repo, root, git, realExec } = native;
   fs.writeFileSync(path.join(repo, "existing.txt"), "before\n");
@@ -37,22 +39,36 @@ async function partialCloudBuilder(name: string, stages: unknown[] = [builder]) 
   let reply = failVerdict, diff = diffOf("partial");
   h.ports.cloudClient!.readDiff = async () => diff;
   h.ports.cloudClient!.readFinalMessage = async () => ({ message: reply, model: "gpt-6.1-sol" });
-  await submitted(h);
-  for (let i = 0; i < 6 && lane().state === "running"; i++) await step(h);
-  const base = lane().lastPassedCommit;
-  expect({ state: lane().state, detail: lane().stateDetail }).toMatchObject({ state: "needs_decision" });
-  expect(attempt().verdict?.status).toBe("fail");
-  if (attempt().effectiveRole.access === "read-write") {
-    expect(await git(lane().worktreeDir, "diff", "--cached", "--name-only")).toBe("existing.txt");
-    await git(lane().worktreeDir, "commit", "-m", "Land the partial cloud diff");
-  }
   const remoteHead = async () => (await git(repo, "ls-remote", "--heads", "origin", `refs/heads/${lane().branch}`)).split("\t")[0]!;
   const head = () => git(lane().worktreeDir, "rev-parse", "HEAD");
   const publish = async (acceptedSha: string) => patchPipeline(lane().id, { action: "publish", acceptedSha }, h.ports);
   const settle = async (h2: typeof h) => { for (let i = 0; i < 4; i++) await step(h2); };
-  return { ...context, ...native, base, origin, remoteHead, head, publish, settle, worktree: () => lane().worktreeDir,
+  const park = async () => { for (let i = 0; i < 6 && lane().state === "running"; i++) await step(h); expect(lane().state).toBe("needs_decision"); };
+  return { ...context, ...native, origin, remoteHead, head, publish, settle, park, worktree: () => lane().worktreeDir,
     reply: (next: string) => { reply = next; }, diff: (next: string) => { diff = next; },
     cleanup: async () => { await settlePipelineControllerJobs(); fs.rmSync(native.root, { recursive: true, force: true }); } };
+}
+
+/** The same builder after its first attempt returned a partial diff and a fail
+    verdict, with that diff committed by the seat. */
+async function partialCloudBuilder(name: string, stages: unknown[] = [builder]) {
+  const f = await cloudBuilder(name, stages);
+  await submitted(f.h);
+  await f.park();
+  const base = lane().lastPassedCommit;
+  expect(attempt().verdict?.status).toBe("fail");
+  if (attempt().effectiveRole.access === "read-write") {
+    expect(await f.git(lane().worktreeDir, "diff", "--cached", "--name-only")).toBe("existing.txt");
+    await f.git(lane().worktreeDir, "commit", "-m", "Land the partial cloud diff");
+  }
+  return { ...f, base };
+}
+
+/** The seat's own commit on top of the head the parked attempt started from. */
+async function seatCommit(f: Awaited<ReturnType<typeof cloudBuilder>>) {
+  fs.writeFileSync(path.join(f.worktree(), "existing.txt"), "seat work\n");
+  await f.git(f.worktree(), "commit", "-am", "Seat work");
+  return f.head();
 }
 
 const agentWithoutRole = { kind: "agent" as const, role: "worker", conversationId: "conversation-of-another-lane" };
@@ -490,46 +506,56 @@ test("a builder that fails again after a continuation publishes its next head an
   } finally { await f.cleanup(); }
 }, 120_000);
 
-test("a Claude Cloud builder that ended partial continues from its published head", async () => {
-  const native = await realProvisioningRepo("continuation-claude");
+/** A Claude Cloud builder in a real repository, driven by a fake Claude Cloud. */
+async function claudeCloudBuilder(name: string, first: ReturnType<typeof fakeClaudeCloud>) {
+  const native = await realProvisioningRepo(name);
   const { repo, root, git, realExec } = native;
+  fs.writeFileSync(path.join(repo, "existing.txt"), "before\n");
+  await git(repo, "add", "."); await git(repo, "commit", "-m", "base");
+  const origin = path.join(root, "origin.git"), remote = "https://github.com/sample/project.git";
+  await git(root, "init", "--bare", "--initial-branch=main", origin);
+  await git(repo, "remote", "add", "origin", origin); await git(repo, "push", "origin", "main");
+  const h = harness();
+  let clock = Date.UTC(2026, 10, 1);
+  h.ports.now = () => new Date(clock).toISOString();
+  h.ports.resolveProjectSpawn = (engine, request) => ({ kind: "available", account: { engine, accountId: request.requestedId ?? "account-a", kind: "managed",
+    home: path.resolve("fixture-account"), transcriptRoot: path.resolve("fixture-account"), env: { NODE_ENV: "test" } } });
+  const connect = (cloud: typeof first) => { h.ports.claudeCloudClient = createClaudeCloudStageClient({ ...cloud.dependencies, queueTaskPreparation: () => {} }); };
+  connect(first);
+  await createLane(h.ports, [{ ...builder, runtime: "claude-cloud", engine: "claude", model: "opus", effort: "high" }] as never,
+    { publication: "remote-branch", repoDir: repo });
+  const record = lane();
+  record.project = "claude-cloud-continuation"; record.inputContext = { handoffDigest: "Preserve the accepted scope." };
+  record.delivery!.target.remote = remote; record.baseBranch = "main";
+  savePipelines([record]);
+  expect(setClaudeCloudTasks(record.project, [{ accountId: "account-a", taskId: "task-1" }])).toBe(true);
+  h.ports.exec = async (command, args, cwd, env, options) => realExec(command, args.map(arg => arg === remote ? origin : arg), cwd, env, options);
+  const { realProvisionExec } = await import("./git"); h.ports.provisionExec = realProvisionExec;
+  const run = async () => {
+    for (let i = 0; i < 16 && ["provisioning", "running"].includes(lane().state); i++) {
+      clock += 30_000; await tickPipelines([], h.ports); await settlePipelineControllerJobs();
+    }
+  };
+  const settle = async () => { for (let i = 0; i < 4; i++) { await tickPipelines([], h.ports); await settlePipelineControllerJobs(); } };
+  const remoteHead = async () => (await git(repo, "ls-remote", "--heads", "origin", `refs/heads/${lane().branch}`)).split("\t")[0]!;
+  const cleanup = async () => { await settlePipelineControllerJobs(); fs.rmSync(root, { recursive: true, force: true }); };
+  return { h, git, connect, run, settle, remoteHead, cleanup };
+}
+
+test("a Claude Cloud builder that ended partial continues from its published head", async () => {
   const token = "Receipt {TOKEN}\n";
   const one = fakeClaudeCloud({ exportDiff: diffOf("partial"), finalMessage: token + failVerdict });
   const two = fakeClaudeCloud({ sessionId: "cse_fixture0002", exportDiff: diffOf("complete", "partial") });
+  const f = await claudeCloudBuilder("continuation-claude", one);
   try {
-    fs.writeFileSync(path.join(repo, "existing.txt"), "before\n");
-    await git(repo, "add", "."); await git(repo, "commit", "-m", "base");
-    const origin = path.join(root, "origin.git"), remote = "https://github.com/sample/project.git";
-    await git(root, "init", "--bare", "--initial-branch=main", origin);
-    await git(repo, "remote", "add", "origin", origin); await git(repo, "push", "origin", "main");
-    const h = harness();
-    let clock = Date.UTC(2026, 10, 1);
-    h.ports.now = () => new Date(clock).toISOString();
-    h.ports.resolveProjectSpawn = (engine, request) => ({ kind: "available", account: { engine, accountId: request.requestedId ?? "account-a", kind: "managed",
-      home: path.resolve("fixture-account"), transcriptRoot: path.resolve("fixture-account"), env: { NODE_ENV: "test" } } });
-    const connect = (cloud: typeof one) => { h.ports.claudeCloudClient = createClaudeCloudStageClient({ ...cloud.dependencies, queueTaskPreparation: () => {} }); };
-    connect(one);
-    await createLane(h.ports, [{ ...builder, runtime: "claude-cloud", engine: "claude", model: "opus", effort: "high" }] as never,
-      { publication: "remote-branch", repoDir: repo });
-    const record = lane();
-    record.project = "claude-cloud-continuation"; record.inputContext = { handoffDigest: "Preserve the accepted scope." };
-    record.delivery!.target.remote = remote; record.baseBranch = "main";
-    savePipelines([record]);
-    expect(setClaudeCloudTasks(record.project, [{ accountId: "account-a", taskId: "task-1" }])).toBe(true);
-    h.ports.exec = async (command, args, cwd, env, options) => realExec(command, args.map(arg => arg === remote ? origin : arg), cwd, env, options);
-    const { realProvisionExec } = await import("./git"); h.ports.provisionExec = realProvisionExec;
-    const run = async () => {
-      for (let i = 0; i < 16 && ["provisioning", "running"].includes(lane().state); i++) {
-        clock += 30_000; await tickPipelines([], h.ports); await settlePipelineControllerJobs();
-      }
-    };
+    const { h, git, connect, run } = f;
     await run();
     expect({ state: lane().state, detail: lane().stateDetail }).toEqual({ state: "needs_decision", detail: failReason });
     const base = lane().lastPassedCommit;
     await git(lane().worktreeDir, "commit", "-m", "Land the partial cloud diff");
     const head = await git(lane().worktreeDir, "rev-parse", "HEAD");
     expect((await patchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports)).error).toBeUndefined();
-    for (let i = 0; i < 4; i++) { await tickPipelines([], h.ports); await settlePipelineControllerJobs(); }
+    await f.settle();
     expect(lane()).toMatchObject({ state: "needs_decision", stateDetail: failReason, lastPassedCommit: base, publishedCommit: head });
     connect(two);
     expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
@@ -539,5 +565,157 @@ test("a Claude Cloud builder that ended partial continues from its published hea
     expect([one.runCalls(), two.runCalls()]).toEqual([1, 1]);
     expect(await git(lane().worktreeDir, "show", "HEAD:existing.txt")).toBe("complete");
     expect(await git(lane().worktreeDir, "rev-parse", "HEAD~1")).toBe(head);
-  } finally { one.stop(); two.stop(); await settlePipelineControllerJobs(); fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { one.stop(); two.stop(); await f.cleanup(); }
 }, 120_000);
+
+test.each(["pass", "fail"] as const)("an attempt parked on the time limit keeps its task: publish is refused and retry-stage collects it (%s)", async outcome => {
+  const f = await cloudBuilder(`continuation-custody-${outcome}`, [builder]);
+  try {
+    const { h, git, submits } = f;
+    const poll = h.ports.cloudClient!.poll;
+    h.ports.cloudClient!.poll = async () => ({ state: "pending", model: "gpt-6.1-sol" });
+    await submitted(h);
+    h.advanceWallClock(Date.parse(attempt().cloud!.deadlineAt) - Date.parse(h.ports.now()));
+    await f.park();
+    expect(attempt()).toMatchObject({ n: 1, state: "failed", verdict: null, cloud: { phase: "failed", taskId } });
+    const base = lane().lastPassedCommit;
+    const head = await seatCommit(f);
+    const parked = JSON.stringify(lane());
+    const refused = await f.publish(head);
+    expect(refused.status).toBe(409);
+    expect(refused.error).toContain("still holds its Codex Cloud task");
+    expect(refused.error).toContain("Run retry-stage first, so the original task is collected");
+    expect(refused.error).toContain(`must sit on ${base}`);
+    await f.settle(h);
+    expect(JSON.stringify(lane())).toBe(parked);
+    expect(await f.remoteHead()).toBe(base);
+
+    // The remote task finished meanwhile. Following the refusal collects it.
+    h.ports.cloudClient!.poll = poll;
+    f.reply(outcome === "pass" ? passVerdict : failVerdict); f.diff(diffOf("collected"));
+    await git(f.worktree(), "branch", "seat-work");
+    await git(f.worktree(), "reset", "--hard", base);
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await f.settle(h);
+    expect(submits).toHaveLength(1);
+    expect(lane().runs[0]!.attempts).toHaveLength(1);
+    expect(attempt().cloud?.taskId).toBe(taskId);
+    expect(attempt().verdict?.status).toBe(outcome);
+    if (outcome === "pass") {
+      expect(lane().state).toBe("completed");
+      expect(await git(f.worktree(), "show", "HEAD:existing.txt")).toBe("collected");
+      expect(await f.remoteHead()).toBe(lane().lastPassedCommit);
+      return;
+    }
+    // The collected task ended with a fail verdict and holds nothing any more.
+    await git(f.worktree(), "commit", "-m", "Land the partial cloud diff");
+    const collected = await f.head();
+    expect((await f.publish(collected)).error).toBeUndefined();
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(collected);
+    expect(lane().lastPassedCommit).toBe(base);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test.each(["recorded", "legacy"] as const)("a submission whose outcome is unknown keeps its custody: publish is refused (%s record)", async shape => {
+  const f = await cloudBuilder(`continuation-unknown-${shape}`, [builder]);
+  try {
+    const { h, submits } = f;
+    h.ports.cloudClient!.submit = async input => {
+      submits.push(input);
+      throw new HostedCloudError("Cloud connection lost after submission", "unavailable");
+    };
+    for (let i = 0; i < 8 && lane().state !== "needs_decision"; i++) await step(h);
+    expect(lane().state).toBe("needs_decision");
+    expect(attempt().cloud).toMatchObject({ phase: "failed", taskId: null, submissionUnresolved: true });
+    if (shape === "legacy") {
+      // Older controllers recorded only the account of such a submission.
+      const record = lane();
+      delete record.runs[0]!.attempts.at(-1)!.cloud!.submissionUnresolved;
+      savePipelines([record]);
+    }
+    const base = lane().lastPassedCommit;
+    const head = await seatCommit(f);
+    const refused = await f.publish(head);
+    expect(refused.status).toBe(409);
+    expect(refused.error).toContain("a Codex Cloud submission whose outcome is unknown");
+    expect(refused.error).toContain("Run retry-stage first, so the original task is collected");
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(base);
+    expect(attempt().headContinuation).toBeUndefined();
+    // Both actions read the same custody.
+    expect(await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
+    expect(submits).toHaveLength(1);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test("a submission that never started holds nothing and its lane publishes", async () => {
+  const f = await cloudBuilder("continuation-not-started", [builder]);
+  try {
+    const { h } = f;
+    h.ports.cloudClient!.submit = async () => { throw new CloudSubmissionNotStartedError("Cloud model setup refused", "invalid"); };
+    for (let i = 0; i < 8 && lane().state !== "needs_decision"; i++) await step(h);
+    expect(attempt().cloud).toMatchObject({ phase: "failed", taskId: null, submissionUnresolved: false });
+    const head = await seatCommit(f);
+    expect((await f.publish(head)).error).toBeUndefined();
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(head);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test("custody that appears while the head is verified stops the publication inside the mutation", async () => {
+  const f = await cloudBuilder("continuation-custody-race", [builder]);
+  try {
+    const { h } = f;
+    h.ports.cloudClient!.submit = async () => { throw new CloudSubmissionNotStartedError("Cloud model setup refused", "invalid"); };
+    for (let i = 0; i < 8 && lane().state !== "needs_decision"; i++) await step(h);
+    const base = lane().lastPassedCommit;
+    const head = await seatCommit(f);
+    const exec = h.ports.exec;
+    let raced = 0;
+    h.ports.exec = async (command, args, ...rest) => {
+      const result = await exec(command, args, ...rest);
+      if (args[0] === "status" && !raced++) {
+        const record = lane();
+        Object.assign(record.runs[0]!.attempts.at(-1)!.cloud!, { taskId, taskUrl: `https://example.com/cloud/${taskId}` });
+        savePipelines([record]);
+      }
+      return result;
+    };
+    const refused = await f.publish(head);
+    h.ports.exec = exec;
+    expect(raced).toBeGreaterThan(0);
+    expect(refused).toMatchObject({ status: 409, error: expect.stringContaining("the lane changed during accepted-head verification") });
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(base);
+    expect(attempt().headContinuation).toBeUndefined();
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test("a Claude Cloud submission with an unknown outcome is refused until a decision gives it up", async () => {
+  const cloud = fakeClaudeCloud({ runAnswer: () => new Response("{}", { status: 503 }) });
+  const f = await claudeCloudBuilder("continuation-claude-unknown", cloud);
+  try {
+    const { h, git } = f;
+    await f.run();
+    expect(lane().state).toBe("needs_decision");
+    expect(attempt().cloud).toMatchObject({ phase: "failed", taskId: null, submissionUnresolved: true });
+    const base = lane().lastPassedCommit;
+    fs.writeFileSync(path.join(lane().worktreeDir, "existing.txt"), "seat work\n");
+    await git(lane().worktreeDir, "commit", "-am", "Seat work");
+    const head = await git(lane().worktreeDir, "rev-parse", "HEAD");
+    const refused = await rawPatchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports, operator);
+    expect(refused.status).toBe(409);
+    expect(refused.error).toContain("a Claude Cloud submission whose outcome is unknown");
+    expect(refused.error).toContain("resolve-decision gives the submission up");
+    await f.settle();
+    expect(await f.remoteHead()).toBe(base);
+    expect((await rawPatchPipeline(lane().id, { action: "resolve-decision", clientRequestId: "give-up", answer: "The remote session was checked.",
+      expectedStageId: "build", expectedAttempt: 1, expectedRevision: pipelineRevision(lane()) }, h.ports, operator)).error).toBeUndefined();
+    expect((await rawPatchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports, operator)).error).toBeUndefined();
+    await f.settle();
+    expect(await f.remoteHead()).toBe(head);
+    expect(lane().lastPassedCommit).toBe(base);
+    expect(cloud.runCalls()).toBe(1);
+  } finally { cloud.stop(); await f.cleanup(); }
+}, 90_000);
