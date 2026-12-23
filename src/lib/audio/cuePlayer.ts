@@ -214,6 +214,16 @@ export function createCuePlayer(options: CuePlayerOptions): CuePlayer {
     }
   };
 
+  /* A caption that is the message itself is shown though its sound is not heard. */
+  function showSilent(sound: EventSoundId, captions: CueCaption[] | null): void {
+    const shown = captions?.filter((caption) => caption.evenSilent) ?? [];
+    if (shown.length) options.onPlayed?.(sound, shown.length, shown);
+  }
+
+  function showUnplayed(request: CueRequest, now: CueContext): void {
+    if (request.caption?.evenSilent && !isTypingCue(request.cue) && !(now.phone && now.hidden) && now.ownsEvents()) showSilent(request.cue, [request.caption]);
+  }
+
   const lane: EventLane = createEventLane({
     timers,
     start(sound, batch, captions) {
@@ -221,8 +231,10 @@ export function createCuePlayer(options: CuePlayerOptions): CuePlayer {
          waited in its window wins. */
       const prefs = options.prefs();
       const now = context();
-      if (!prefs.cuesEnabled) return null;
-      if (now.voiceCall && QUIET_DURING_CALL.has(sound)) return null;
+      if (!prefs.cuesEnabled || (now.voiceCall && QUIET_DURING_CALL.has(sound))) {
+        showSilent(sound, captions);
+        return null;
+      }
       const handle = options.transport.startEvent({
         sound,
         volume: clampVolume(prefs.cueVolume) * (now.voiceCall ? VOICE_CALL_FACTOR : 1),
@@ -231,6 +243,7 @@ export function createCuePlayer(options: CuePlayerOptions): CuePlayer {
       });
       if (handle && isPriorityCue(sound)) options.onPriorityCue?.(sound);
       if (handle && captions && prefs.cueVolume > 0) options.onPlayed?.(sound, batch, captions);
+      else showSilent(sound, captions);
       return handle;
     },
   });
@@ -273,8 +286,11 @@ export function createCuePlayer(options: CuePlayerOptions): CuePlayer {
 
       if (request.occurredAt !== undefined && timers.now() - request.occurredAt >= (request.maxAgeMs ?? STALE_AFTER_MS)) return "stale";
       const prefs = options.prefs();
-      if (!prefs.cuesEnabled) return "disabled";
       const now = context();
+      if (!prefs.cuesEnabled) {
+        if (!request.preview) showUnplayed(request, now);
+        return "disabled";
+      }
       if (isTypingCue(request.cue)) return playTyping(request, prefs, now);
       if (request.preview) {
         const handle = options.transport.startEvent({ sound: request.cue, volume: clampVolume(prefs.cueVolume), pan: 0, batch: 1 });
@@ -283,7 +299,10 @@ export function createCuePlayer(options: CuePlayerOptions): CuePlayer {
 
       /* A hidden phone has suspended its transport; nothing plays (§8). */
       if (now.phone && now.hidden) return "disabled";
-      if (now.voiceCall && QUIET_DURING_CALL.has(request.cue)) return "disabled";
+      if (now.voiceCall && QUIET_DURING_CALL.has(request.cue)) {
+        showUnplayed(request, now);
+        return "disabled";
+      }
       /* One device, one sound per event: only the tab that owns them. */
       if (!now.ownsEvents()) return "dropped";
       const outcome = lane.request({ sound: request.cue, obligation: request.obligation, pipeline: request.pipeline, caption: request.caption });
