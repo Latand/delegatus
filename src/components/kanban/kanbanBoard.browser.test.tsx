@@ -4506,7 +4506,7 @@ describe("Overview incremental catalog", () => {
 
   /* Every press is timed inside the page, from the click to the second frame after the asked-for board is drawn, in the
      sidebar an operator with 40 projects and 300 tasks has. `OVERVIEW_BASELINE_BUNDLE` names a bundle of another
-     revision's fixture to time beside this one, turn about in fresh pages. */
+     revision's fixture to time beside this one in fresh pages; which goes first changes every round. */
   browserTest("switching projects and opening the Overview over 40 projects and 300 tasks", async () => {
     const out = path.resolve(".artifacts/project-switch");
     fs.mkdirSync(out, { recursive: true });
@@ -4516,7 +4516,7 @@ describe("Overview incremental catalog", () => {
     const samples: Record<string, { open: number[]; overview: number[] }> = {};
     const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
     try {
-      for (let round = 0; round < 4; round++) for (const variant of baseline ? ["baseline", "candidate"] : ["candidate"]) {
+      for (let round = 0; round < 8; round++) for (const variant of !baseline ? ["candidate"] : round % 2 ? ["candidate", "baseline"] : ["baseline", "candidate"]) {
         const { context, page, pageErrors } = await openFixture(browser, "about:blank", VIEWPORT, "light", "en", "reduce");
         try {
           if (variant === "baseline") await page.route("**/app.js", (route) => route.fulfill({ path: baseline!, contentType: "text/javascript" }));
@@ -4558,7 +4558,7 @@ describe("Overview incremental catalog", () => {
       fs.mkdirSync("evidence/navigation-rewrite", { recursive: true });
       fs.writeFileSync("evidence/navigation-rewrite/project-switch.json", JSON.stringify({ catalog: { projects: 40, tasks: 300 }, viewport: VIEWPORT, readings }, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
-  }, 120_000);
+  }, 240_000);
 });
 
 describe("prototype Telegram resend", () => {

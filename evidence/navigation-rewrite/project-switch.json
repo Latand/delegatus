@@ -9,14 +9,14 @@
   },
   "readings": {
     "baseline": {
-      "presses": 24,
-      "openProjectMedianMs": 57,
-      "openOverviewMedianMs": 83
+      "presses": 48,
+      "openProjectMedianMs": 140,
+      "openOverviewMedianMs": 203
     },
     "candidate": {
-      "presses": 24,
-      "openProjectMedianMs": 53,
-      "openOverviewMedianMs": 82
+      "presses": 48,
+      "openProjectMedianMs": 133,
+      "openOverviewMedianMs": 201
     }
   }
 }
