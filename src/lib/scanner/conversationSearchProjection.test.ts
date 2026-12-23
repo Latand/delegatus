@@ -386,6 +386,23 @@ test("persisted text survives a real process restart", async () => {
   } finally { cache.close(); }
 });
 
+test("a file at its page ceiling refuses new rows, and removing its three files rebuilds the cache", async () => {
+  const { store, filename } = fixture();
+  const catalog = [row(1), row(2)];
+  const added = [...catalog, row(3)];
+  const readText = async (entry: ConversationCatalogEntry) => ({ title: null, firstPrompt: "orchard ".repeat(4_000) + entry.name });
+  await store.prepare(catalog, { readText });
+  // SQLite raises a lower ceiling to the current size: this is how a release
+  // with a smaller limit opens a file that has outgrown it.
+  (store as unknown as { db: Database }).db.exec("PRAGMA max_page_count=1");
+  expect(await store.search(catalog, "orchard", { readText })).toHaveLength(2);
+  await expect(store.search(added, "orchard", { readText })).rejects.toThrow("database or disk is full");
+  await expect(store.prepare(added, { readText })).rejects.toThrow();
+  store.close();
+  for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(filename + suffix, { force: true });
+  expect(await store.search(added, "orchard", { readText })).toHaveLength(3);
+});
+
 test("a peer replacing an untouched row during hydration cannot supply another version's matches", async () => {
   const { store, filename } = fixture();
   const catalog = [row(1), row(2)];

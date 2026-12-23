@@ -257,4 +257,18 @@ rows, evicted 31 and wrote 2.4 MB; the former code with the same limit wrote
 
 An existing file is kept as it is: no schema change and no rebuild. The first
 pass adds the conversations that are missing, and the file grows with the
-catalog. An earlier release opens the grown file and trims it to its own limit.
+catalog.
+
+An earlier release allows 262,144 pages (1 GiB). While the file is well below
+that, it opens the file and trims it to its own limit. It stores new rows before
+it trims, so once the file is at or near 1 GiB, or above it, every search or
+pass that has to store a new conversation fails with `SQLiteError: database or
+disk is full`, and the file is never trimmed. Before starting an earlier release
+with such a file, stop the service and remove `conversation-search-v1.sqlite`
+from the state directory together with its `-wal` and `-shm` files. The cache
+holds only text derived from transcripts and rebuilds itself.
+
+Checked with the real limits of both releases, 24 new conversations and files of
+280,270 and 262,139 pages without free ones: every search and pass of the earlier
+release failed with that error. After the removal the same search returned all 24
+matches, and a pass over the catalog completed.
