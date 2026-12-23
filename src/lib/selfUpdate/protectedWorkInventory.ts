@@ -15,6 +15,9 @@ export type CutIdentity = Pick<DeploymentWorkItem, "conversationId" | "hostKey" 
   /** The lane was already awaiting intervention when the census was taken,
       with an attempt that had not failed. */
   parkedAtCut?: true;
+  /** The stage attempt had already failed when the census was taken, and its
+      host was gone too: a turn left open on it was not cut by this switch. */
+  goneAtCut?: true;
   /** An idle predecessor can still produce a startup cut, e.g. for background work. */
   watching: boolean;
 };

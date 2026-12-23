@@ -61,12 +61,12 @@ function successorHost(ports: EvidencePorts, row: Readonly<WorkRow>) {
   return host;
 }
 
-function retained(ports: EvidencePorts, row: Readonly<WorkRow>) {
+function retained(ports: EvidencePorts, row: Readonly<WorkRow>, requireAlive = false) {
   if (!row.process) return false;
   const host = successorHost(ports, row);
   return !!host?.process?.startIdentity && host.kind === "codex-app-server"
     && codexSocketPath(host.endpoint) !== null && sameRecordedProcessIdentity(host.process, row.process)
-    && (!row.parkedAtCut || processIdentityStatus(host.process) === "alive");
+    && (!requireAlive || processIdentityStatus(host.process) === "alive");
 }
 
 /** An idle parked host had no turn to lose, and startup has recorded no cut.
@@ -80,6 +80,26 @@ function idleHostKept(ports: EvidencePorts, row: Readonly<WorkRow>) {
   if (!row.process || !row.hostKey?.startsWith("codex:")) return true;
   const current = ports.hostEntry?.(row.hostKey)?.structuredHost?.process;
   return !!current && sameRecordedProcessIdentity(current, row.process) && processIdentityStatus(current) === "alive";
+}
+
+/** An attempt that failed before the cut has no work left to lose, so only a
+    turn someone started on its host since then counts. Startup has recorded no
+    cut; a Codex host that is gone can still show the turn it died with. */
+function endedHostLostNoTurn(ports: EvidencePorts, row: Readonly<WorkRow>) {
+  if (row.completedAtHandoff || ports.completed?.(row)) return true;
+  if (!row.watching || row.turnRef) return false;
+  const entry = row.hostKey?.startsWith("codex:") ? ports.hostEntry?.(row.hostKey) : null;
+  const host = entry?.structuredHost;
+  return !host?.activeTurnRef || entry!.claimEpoch !== row.claimEpoch
+    || !!host.process && processIdentityStatus(host.process) === "alive";
+}
+
+/** Whether the host was already gone when the census was taken. A turn still
+    open on it was left by an earlier exit. */
+function hostGone(ports: EvidencePorts, host: CutIdentity) {
+  if (host.process) return processIdentityStatus(host.process) === "dead";
+  if (!host.watching || !host.hostKey) return false;
+  return !!host.turnRef || ["dead", "unhosted"].includes(ports.hostEntry?.(host.hostKey)?.status ?? "");
 }
 
 function staleStageHost(host: CutIdentity, lane: Pipeline | null): boolean {
@@ -111,7 +131,9 @@ function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
         const lane = lanes.get(id) ?? ports.pipeline(id);
         if (staleStageHost(host, lane)) return false;
         const ended = lane && host.stage.stageId && latestOperationalStageAttempt(lane, host.stage.stageId)?.state;
-        if ((lane?.state === "paused" || lane?.state === "needs_decision") && ended !== "failed" && ended !== "skipped") host.parkedAtCut = true;
+        if (ended === "failed" || ended === "skipped") {
+          if (hostGone(ports, host)) host.goneAtCut = true;
+        } else if (lane?.state === "paused" || lane?.state === "needs_decision") host.parkedAtCut = true;
         return true;
       } catch {
         errors.add("Stage cut inventory is unreadable");
@@ -147,6 +169,10 @@ const notInterrupted = (reason: string) => ({ state: "not_interrupted" as const,
 const givenUp = (reason: string) => ({ state: "given_up" as const, reason, watching: false });
 
 const decision = givenUp("The stage controller requires an operator decision");
+// The attempt failed before the cut. This stands only if the cut took a turn
+// its conversation was running since.
+const endedEarlier = { failed: givenUp("The interrupted attempt was failed without a report"),
+  skipped: givenUp("The interrupted attempt was skipped without a report") };
 
 function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next: number): WorkObservation | null {
   const stage = row.stage!;
@@ -191,7 +217,9 @@ function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: numbe
   if (link && inWindow(link.requestedAt) && lane?.state !== "closed") return { watching: false, reason: "Awaiting the stage controller's replacement" };
   // A retry can fail a parked attempt later and keep its earlier completion time.
   if ((attempt.state === "failed" || attempt.state === "skipped") && !row.parkedAtCut
-    && attempt.completedAt && Date.parse(attempt.completedAt) < cutAt) return notInterrupted("The attempt had ended before the deployment");
+    && attempt.completedAt && Date.parse(attempt.completedAt) < cutAt) {
+    return row.goneAtCut ? notInterrupted("The attempt had ended before the deployment") : endedEarlier[attempt.state];
+  }
   if (attempt.state === "failed" || attempt.state === "skipped") return givenUp(`The interrupted attempt was ${attempt.state} without a report`);
   if (lane?.state === "closed" || attempt.state === "needs_decision") return decision;
   return null;
@@ -203,7 +231,8 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
   // The predecessor can sample before ownership transfers. A decision that
   // predates the cut must stay observable until the successor checks custody.
   const parked = row.parkedAtCut && row.stage && !row.obligationId;
-  if (stage?.working || stage?.state && !(parked && stage === decision)) return stage;
+  const ended = !row.obligationId && (stage === endedEarlier.failed || stage === endedEarlier.skipped);
+  if (stage?.working || stage?.state && !ended && !(parked && stage === decision)) return stage;
   if (row.reviewer && row.reviewer.round !== null) {
     const round = ports.flow?.(row.reviewer.flowId)?.rounds.find(candidate => candidate.n === row.reviewer!.round);
     if (round?.verdict && round.reviewedAt && Date.parse(round.reviewedAt) >= cutAt && Date.parse(round.reviewedAt) < next) {
@@ -231,12 +260,16 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
   }
   if (matching.length > 1) return { watching: false, reason: "Multiple interruption records match this predecessor" };
   const cut = matching[0];
-  if (!cut && parked && (!successor || !row.hostKey || !ports.recognitionComplete(row.hostKey))) {
-    return { reason: "Awaiting startup recognition of the parked stage" };
+  if (!cut && (parked || ended)) {
+    // Recognition decides the cut. Adoption can still be running, so a host it
+    // may yet take over is a loss only once the whole startup has finished.
+    if (!successor || !row.hostKey || !recognized(row.hostKey)) return { reason: "Awaiting startup recognition of the parked stage" };
+    if (retained(ports, row, true)) return notInterrupted("The successor adopted the same live engine");
+    if (ended ? endedHostLostNoTurn(ports, row) : idleHostKept(ports, row)) return notInterrupted("Startup found no interruption for the parked stage");
+    if (!ports.recognitionComplete(row.hostKey)) return { reason: "Awaiting startup adoption of the parked stage host" };
+    return stage ?? { reason: "The parked stage host has not been retained" };
   }
   if (!cut && !row.obligationId && successor && retained(ports, row)) return { state: "not_interrupted", reason: "The successor adopted the same live engine" };
-  if (parked && !cut && idleHostKept(ports, row)) return notInterrupted("Startup found no interruption for the parked stage");
-  if (parked && !cut) return stage ?? { reason: "The parked stage host has not been retained" };
   if (stage?.state) return stage;
   if (!cut && !row.obligationId && !row.stage && (row.completedAtHandoff
     || successor && row.hostKey && recognized(row.hostKey) && ports.completed?.(row))) {
