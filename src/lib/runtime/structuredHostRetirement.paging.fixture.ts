@@ -53,7 +53,7 @@ if (!fs.existsSync(filename)) {
     const pathname = path.join(path.dirname(filename), `${id}.jsonl`);
     const columns = codexHostColumns({
       status: "idle", sessionKey: key, endpoint: "stdio:fixture", pid: 2_000_000_000 + index,
-      processStartIdentity: `fixture:${index}`, eventCursor: gone && !lateGone || liveLag || index <= 520 && scenario === "paging" ? 10 : 12,
+      processStartIdentity: `fixture:${index}`, eventCursor: scenario === "gone-scope-leftover" ? 12 : gone && !lateGone || liveLag || index <= 520 && scenario === "paging" ? 10 : 12,
       protocolVersion: null, activeTurnRef: index === 2 && !paging ? "busy-turn" : null,
       pendingAttention: [], activeFlags: index === 4 && !paging ? ["protected"] : [], account: null,
     }, 1);
@@ -89,6 +89,10 @@ let bootChanged = false;
 let identityUnknown = false;
 let curatorPidReused = false;
 const scopeReads: string[] = [];
+// Leftover scopes: units the injected systemd stop ended, in order.
+const leftover = scenario === "gone-scope-leftover" || scenario.startsWith("scope-release-leftover");
+const scopesStopped: string[] = [];
+const unrecordedUnit = "delegatus-agent-claude-aaaaaaaaaaaa.scope";
 if (["gone-cleared", "gone-replaced", "gone-survivor", "gone-revived", "gone-unbound", "gone-failure", "gone-scope-changed", "gone-scope-boot-changed", "gone-claim", "gone-owner", "gone-writer", "gone-start", "gone-boot", "gone-unknown-after-admission"].includes(scenario)) {
   const admit = registry.deliveryWriteOrBusy.bind(registry);
   let first = true;
@@ -220,8 +224,31 @@ const dependencies: StructuredHostRetirementDependencies = {
       }
       if (scenario === "gone-scope-unknown") throw new Error("scope read unavailable");
       if (scenario === "scope-release-unreadable") throw new Error("fixture scope read failed");
+      if (leftover) return scopesStopped.includes(scope.unit) ? "not-found" : "loaded";
       return scenario === "gone-scope-live" || scenario === "scope-release-loaded" ? "loaded" : "not-found";
     },
+    ...(leftover ? {
+      scopeTasks: () => 7,
+      // Stands in for systemctl kill and stop: asks authority first, as the
+      // real stop does before each command, then collects the unit.
+      stopScope: async (scope: { unit: string }, options: { authorize(): void }) => {
+        options.authorize();
+        await Promise.resolve();
+        const key = { engine: "codex" as const, sessionId: session(1) };
+        if (scenario === "scope-release-leftover-claim") {
+          const entry = registry.hostEntry(key)!;
+          registry.upsert({ ...entry, claimEpoch: entry.claimEpoch + 1 });
+        }
+        if (scenario === "scope-release-leftover-refused") throw new Error("fixture scope stop refused");
+        options.authorize();
+        scopesStopped.push(scope.unit);
+      },
+      agentScopes: () => [
+        ...Array.from({ length: scenario === "gone-scope-leftover" ? 6 : 1 }, (_, index) => `delegatus-agent-fixture-${index + 1}.scope`)
+          .filter(unit => !scopesStopped.includes(unit)).map(unit => ({ unit, tasks: 5 })),
+        { unit: unrecordedUnit, tasks: 3 },
+      ],
+    } : {}),
     treePss: async (pids: readonly number[]) => {
       await Promise.resolve();
       if (lateGone) for (const pid of pids) disappeared.add(pid);
@@ -311,9 +338,9 @@ if (curator) {
     retirementReport: () => JSON.parse(fs.readFileSync(statePath("host-retirement-report.json"), "utf8")),
     retirementJournal: () => ({ covered: false, sweeps: [] }),
   });
-  signals = input.signals.filter(signal => signal.id === "host-retirement");
+  signals = input.signals.filter(signal => signal.id === "host-retirement" || signal.id === "agent-scope-leftovers");
 }
-console.log(JSON.stringify({ report, terminated, attempted, scopeReads, historyIntact, curation, signals, terminationErrors,
+console.log(JSON.stringify({ report, terminated, attempted, scopeReads, scopesStopped, historyIntact, curation, signals, terminationErrors,
   status: status.status,
   remaining: Object.values(registry.readOnlySnapshot().entries).filter(entry => entry.structuredHost?.process).map(entry => sessionKeyId(entry.key)),
   remainingRows: Object.values(registry.readOnlySnapshot().entries).filter(entry => entry.structuredHost?.process)

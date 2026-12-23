@@ -461,6 +461,13 @@ function stripAlarmProvenance(operationId: string) {
   } finally { store.close(); }
 }
 
+/** Retention as releases before it consulted open warnings ran it: the
+    original's receipt goes with the rest, and its warning outlives it. */
+async function withEarlierRetention(run: () => void | Promise<void>): Promise<void> {
+  const blind = spyOn(failureNotices, "sendFailureNoticeOpen").mockReturnValue(false);
+  try { await run(); } finally { blind.mockRestore(); }
+}
+
 for (const [kind, writer] of [["automatic", "legacy"], ["deliberate", "legacy"], ["deliberate", "current"]] as const)
 for (const recovery of ["retained", "before-sweep", "after-sweep"] as const)
 test(`${writer} real-writer pending warning survives failed-owner retention: ${kind} ${recovery}`, async () => {
@@ -501,7 +508,7 @@ test(`${writer} real-writer pending warning survives failed-owner retention: ${k
     expect(alarm).toMatchObject({ state: "pending", recipientConversationId: child.conversationId, reason: SEND_LOST_REASON });
     expect(alarm.suppressSenderWake).toBeUndefined();
     expect(alarm.provenance).toBe(writer === "current" ? "deliberate" : undefined);
-    if (recovery !== "retained") {
+    if (recovery !== "retained") await withEarlierRetention(() => {
       for (let i = 0; i < 205; i++) {
         clock += 1_000; setSystemTime(clock);
         const newer = acceptSend(active, { clientMessageId: `newer-failed-${i}` });
@@ -509,7 +516,7 @@ test(`${writer} real-writer pending warning survives failed-owner retention: ${k
         active.registry.recordDeliveryOutcome(newer.deliveryId, "failed", SEND_LOST_REASON, "lost");
       }
       active.registry.compactDeliveryReservations();
-    }
+    });
     expect(!!snapshotForOperation(original.operationId).deliveryOperationOwners[original.operationId]).toBe(recovery === "retained");
     const childProcess = Bun.spawn([process.execPath, "--eval", `
       const { setSystemTime } = await import("bun:test"); setSystemTime(new Date(${clock}));
@@ -602,13 +609,15 @@ test(`retention during an awaited warning receipt: ${writer} writer`, async () =
       receipt: async () => {
         reads++;
         await Promise.resolve();
-        for (let i = 0; i < 205; i++) {
-          clock += 1_000; setSystemTime(clock);
-          const newer = acceptSend(active, { clientMessageId: `race-newer-failed-${i}` });
-          active.journal.transitionOperation(newer.operationId, "failed", { reason: SEND_LOST_REASON });
-          active.registry.recordDeliveryOutcome(newer.deliveryId, "failed", SEND_LOST_REASON, "lost");
-        }
-        active.registry.compactDeliveryReservations();
+        await withEarlierRetention(() => {
+          for (let i = 0; i < 205; i++) {
+            clock += 1_000; setSystemTime(clock);
+            const newer = acceptSend(active, { clientMessageId: `race-newer-failed-${i}` });
+            active.journal.transitionOperation(newer.operationId, "failed", { reason: SEND_LOST_REASON });
+            active.registry.recordDeliveryOutcome(newer.deliveryId, "failed", SEND_LOST_REASON, "lost");
+          }
+          active.registry.compactDeliveryReservations();
+        });
         expect(active.registry.deliverySnapshotForOperation(original.operationId).deliveryOperationOwners[original.operationId]).toBeUndefined();
         return receipt;
       },
