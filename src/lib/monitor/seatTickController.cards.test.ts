@@ -9,6 +9,7 @@ import { installPrefix } from "@/lib/links/stamp";
 import { applyTaskRows } from "@/lib/links/taskApply";
 import { readScanPage } from "@/lib/links/taskFeed";
 import { monitorClientRequestId, taskMonitorRef } from "./cards";
+import { taskShowsOnBoard } from "@/lib/tasks/boardVisibility";
 import { taskRevision } from "@/lib/tasks/revision";
 import type { SeatHolding } from "@/lib/tasks/commands";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -462,75 +463,89 @@ for (const receipt of [true, false]) for (const rewritten of [true, false]) test
   });
 });
 
-/** The board's Hide control writes this field through the same command. */
-const hideInput = (task: BoardTask) => ({ hide: true, expectedProject: task.project, expectedRevision: taskRevision(task) });
+/** The two ways a card leaves the board: the Hide control, and the board choice
+    a task update carries. Both go through the same command. */
+const HIDES = {
+  "Hide": (task: BoardTask) => ({ hide: true, expectedProject: task.project, expectedRevision: taskRevision(task) }),
+  "its board choice": () => ({ board: "hidden" }),
+} as const;
+const HIDE_WAYS = ["Hide", "its board choice"] as const;
+const hiddenBy = (task: BoardTask) => ({ groupHidden: task.groupHidden, board: task.board });
+const expectVisible = (task: BoardTask) => {
+  expect(task.groupHidden).toBeUndefined();
+  expect(taskShowsOnBoard(task, false, { now: NOW })).toBe(true);
+};
 const HIDE_OPTIONS = { actor: "operator", seatHolding: (): SeatHolding => "free" } as const;
 const later = (stamp: string, ms = 1_000) => new Date(Date.parse(stamp) + ms).toISOString();
 
-for (const hidden of ["after the close", "while active"] as const) test(`the next schedule opens a visible card when the last one was hidden ${hidden}`, async () => {
+for (const way of HIDE_WAYS) for (const end of ["default", "expiry"] as const) for (const hidden of ["after the close", "while active"] as const) test(`the next schedule opens a visible card when the last one was hidden by ${way} ${hidden} (${end})`, async () => {
   await boardCase(async file => {
     const { loadTasks, mutateTasksFile } = await import("@/lib/tasks/store");
     const { patchTask } = await import("@/lib/tasks/commands");
     const project = "hidden-schedule-card";
     const cards = () => loadTasks(file).filter(task => task.project === project && taskMonitorRef(task) === "seat-tick-settings");
-    const check = async (settings: SeatTickSettings) => {
-      const rig = harness({ pipelines: OPEN_LANE, settings });
+    const check = async (settings: SeatTickSettings, now = NOW) => {
+      const rig = harness({ pipelines: OPEN_LANE, settings, now });
       await runSeatTickCheck(project, { ...rig.deps, ensureCard: undefined });
     };
     const hide = () => mutateTasksFile(({ tasks, recentCreates }) => {
       const card = cards()[0]!;
-      const result = patchTask(tasks, card.id, hideInput(card), later(card.updatedAt, hidden === "while active" ? 0 : 1_000), HIDE_OPTIONS);
+      const result = patchTask(tasks, card.id, HIDES[way](card), later(card.updatedAt, hidden === "while active" ? 0 : 1_000), HIDE_OPTIONS);
       if (!result.ok) throw new Error(result.error);
       return { state: { tasks: result.tasks, recentCreates }, result: null };
     }, file);
-    let settings = write(defaultSeatTickSettings(project), { wakeIntervalMinutes: 30, reason: "First schedule" });
-    await check(settings);
+    let settings = write(defaultSeatTickSettings(project), { wakeIntervalMinutes: 30, reason: "First schedule",
+      ...(end === "expiry" ? { until: new Date(NOW - MINUTE).toISOString() } : {}) });
+    await check(settings, NOW - 2 * MINUTE);
     const { id } = cards()[0]!;
     if (hidden === "while active") hide();
-    settings = write(settings, { wakeIntervalMinutes: null });
+    if (end === "default") settings = write(settings, { wakeIntervalMinutes: null });
     await check(settings);
     if (hidden === "after the close") hide();
     const closed = cards();
-    expect(closed).toMatchObject([{ id, status: "done", groupHidden: { by: "operator" } }]);
-    settings = write(settings, { wakeIntervalMinutes: 45, reason: "Second schedule" });
+    expect(closed).toMatchObject([{ id, status: "done", ...(way === "Hide" ? { groupHidden: { by: "operator" } } : { board: "hidden" }) }]);
+    settings = write(settings, { wakeIntervalMinutes: 45, reason: "Second schedule", until: null });
     await check(settings);
     await restartCheck(file, settings);
     const open = cards().filter(task => task.status !== "done");
     expect(open).toHaveLength(1);
     expect(open[0]!.text).toContain("Second schedule");
-    expect(open[0]!.groupHidden).toBeUndefined();
+    expectVisible(open[0]!);
     expect(cards().filter(task => task.id === id)).toEqual(closed);
   });
 });
 
-for (const hidden of ["while active", "after the close"] as const) test(`a card hidden ${hidden} answers an older linked release's close`, async () => {
+for (const way of HIDE_WAYS) for (const hidden of ["while active", "after the close"] as const) test(`a card hidden by ${way} ${hidden} answers an older linked release's close`, async () => {
   await linkedBoards(async ({ send, ownedBy, cards, check, patch, evictReceipts }) => {
     let settings = slowed(30, UNTIL);
     await check("a", settings);
     const { id, updatedAt } = ownedBy("a")[0]!;
-    if (hidden === "while active") patch("a", id, hideInput(ownedBy("a")[0]!), updatedAt, HIDE_OPTIONS);
+    if (hidden === "while active") patch("a", id, HIDES[way](ownedBy("a")[0]!), updatedAt, HIDE_OPTIONS);
     send("a");
     const card = ownedBy("b", "a")[0]!;
     const at = later(updatedAt);
     patch("b", id, { status: "done", details: `monitor-resolved-at: ${at}\n\n${card.details}` }, at);
     send("b");
     expect(ownedBy("a")).toMatchObject([{ id, status: "done", updatedAt: at }]);
-    if (hidden === "after the close") patch("a", id, hideInput(ownedBy("a")[0]!), later(at), HIDE_OPTIONS);
-    const { groupHidden } = cards("a")[0]!;
-    expect(groupHidden).toBeDefined();
+    if (hidden === "after the close") patch("a", id, HIDES[way](ownedBy("a")[0]!), later(at), HIDE_OPTIONS);
+    const hide = hiddenBy(cards("a")[0]!);
+    expect(way === "Hide" ? hide.groupHidden?.by : hide.board).toBe(way === "Hide" ? "operator" : "hidden");
     evictReceipts("a");
     await check("a", settings);
     // Hidden after the close is a dismissal of this schedule revision.
-    expect(cards("a")).toMatchObject([{ id, status: hidden === "while active" ? "inbox" : "done", groupHidden }]);
+    expect(cards("a")).toMatchObject([{ id, status: hidden === "while active" ? "inbox" : "done" }]);
+    expect(hiddenBy(cards("a")[0]!)).toEqual(hide);
     settings = write(settings, { reason: "Written after the close" });
     await check("a", settings);
     const open = cards("a").filter(task => task.status !== "done");
     expect(open).toHaveLength(1);
     expect(open[0]!.text).toContain("Written after the close");
-    if (hidden === "while active") expect(open[0]).toMatchObject({ id, groupHidden });
-    else {
+    if (hidden === "while active") {
+      expect(open[0]!.id).toBe(id);
+      expect(hiddenBy(open[0]!)).toEqual(hide);
+    } else {
       expect(open[0]!.id).not.toBe(id);
-      expect(open[0]!.groupHidden).toBeUndefined();
+      expectVisible(open[0]!);
     }
   });
 });

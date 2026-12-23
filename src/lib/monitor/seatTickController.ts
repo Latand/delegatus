@@ -387,12 +387,13 @@ function monitorResolved(task: BoardTask, card: SeatTickCard): boolean {
 }
 
 /** Whether a closed schedule card carries the schedule again under its own id.
-    A hidden one does so only when a linked installation closed it: the schedule
-    it was hidden under is still running. Once this installation ended that
-    schedule, the next one needs a notice the operator can see. */
+    One taken off the board, by Hide or by its board choice, does so only when a
+    linked installation closed it: the schedule it was hidden under is still
+    running. Once this installation ended that schedule, the next one needs a
+    notice the operator can see. */
 function scheduleCardReturns(task: BoardTask, card: SeatTickCard): boolean {
   if (!monitorResolved(task, card) || !seatTickCardRunsHere(task, card)) return false;
-  if (!task.groupHidden) return true;
+  if (!task.groupHidden && task.board !== "hidden") return true;
   const closed = task.sync?.s.status;
   const self = linkedContext().self;
   return Boolean(closed && self && !closed.endsWith(`.${self.prefix}`));
