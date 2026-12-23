@@ -92,22 +92,35 @@ record an approval operation that reported `SUCCEEDED` for the exact generated
 script, followed by a read-back that shows that script on a ready version
 (`approvedScriptHash`). A ready version that carries the script without such a
 record starts one verification per script (`approvalRequired`) and stays
-unpublished until its approval succeeds. Retries belong to that verification:
-they keep its failure budget, deadline and cooldown, and a lost initiation
-reply reuses its idempotency key. A failed approval keeps `approval_failed`; an
-approval that never finishes within the window ends as `setup_unverified`,
-which says that the pinned toolchain is unproven. Rows written before this
-record existed count as proven when their own completed approval operation
-produced the current script.
+unpublished until its approval succeeds. Retries belong to that verification
+and keep its failure budget, deadline and cooldown. A failed approval keeps
+`approval_failed`; an approval that never finishes within the window ends as
+`setup_unverified`, which says that the pinned toolchain is unproven. Rows
+published before this record existed count as proven when their own completed
+approval operation produced the current script.
 
-A version that reads ready while its script reads null before any approval ends
-in `setup_script_unavailable`, and this is intended. The ready flag does not
-prove that the setup ran, but neither does the null prove that the version has
-no script: the reply can be withholding an operator's edit. Starting the
-approval would repair and promote over a script nobody has read, and its
-read-back could not show the generated script either. Preparation therefore
-writes nothing and retries under the ordinary budget and cooldown, and goes on
-to the approval once the script can be read.
+One rule identifies an approval: the generated script, the draft that carries
+it and that draft's revision. The receipt records all three before
+`approve/begin` leaves, and the idempotency key changes exactly when one of them
+changes or the provider reports the previous attempt `FAILED`. A lost reply
+therefore reuses its key, also across a restart. A changed script gets its own
+key whether or not the version still reads ready, and so does a script changed
+back to an earlier one, because its draft has a new revision. An operation begun
+for one script is never evidence for another. A draft that answers 404 is
+replaced within the same attempt when no operation is recorded; when its
+operation succeeded but can no longer be completed, that attempt counts as one
+failure and the next one uses a replacement. Replacing a draft moves neither the
+failure budget nor the deadline.
+
+A version that reads ready while its script reads null ends in
+`setup_script_unavailable`, whether or not Delegatus has seen an approval, and
+this is intended. The ready flag does not prove that the setup ran, but neither
+does the null prove that the version has no script: the reply can be
+withholding an operator's edit. Starting the approval would repair and promote
+over a script nobody has read, and its read-back could not show the generated
+script either. Preparation therefore writes nothing and retries under the
+ordinary budget and cooldown, and goes on to the approval once the script can
+be read.
 
 The row schema is strict, so a release from before `approvedScriptHash`,
 `approvalRequired` and `setup_unverified` refuses, after a rollback, to read any
@@ -200,8 +213,8 @@ window, so the pair stays due until its binding is revalidated or that budget
 is spent. Pending approval is
 scheduled two seconds later. A confirmed terminal FAILED approval clears its
 active operation receipt and advances a persisted approval-attempt counter. The
-next permitted attempt uses a fresh idempotency key with the same configuration
-and draft; a lost initiation reply reuses that attempt's key. Terminal failures
+next permitted attempt uses a fresh idempotency key with the same configuration,
+and with the same draft while that draft exists; a lost initiation reply reuses that attempt's key. Terminal failures
 consume the same three-failure budget and cooldown across restarts. A failed
 runtime observation with a running or uncertain operation keeps its receipt.
 A confirmed terminal failure retires its operation even if runtime status is

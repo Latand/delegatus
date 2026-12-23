@@ -16,6 +16,9 @@ export function stubCloudBackend(options: { create?: boolean;
   const calls: { method: string; path: string; account: string; body: Row }[] = [];
   const configs = new Map<string, Row>();
   const approvals = new Map<string, { id: string; failed: boolean }>();
+  /** Drafts that answer 404, even while their configuration still names them. */
+  const missingDrafts = new Set<string>();
+  const draftCounts = new Map<string, number>();
   const setupFiles = options.setupFiles ?? { ".bun-version": "1.4.0", "bun.lock": "" };
   const defaultScript = options.installScript ?? deriveRepositorySetup(setupFiles).installScript;
   let approved = !options.create;
@@ -55,10 +58,16 @@ export function stubCloudBackend(options: { create?: boolean;
         return Response.json(value);
       }
       const targetId = url.pathname.split("/")[3] ?? "";
+      const draftId = /\/drafts\/([^/]+)/.exec(url.pathname)?.[1];
+      if (draftId && (missingDrafts.has(draftId) || (configs.get(targetId)?.draft as Row | undefined)?.id !== draftId)) {
+        return Response.json({ error: { code: "not_found" } }, { status: 404 });
+      }
       if (/\/drafts$/.test(url.pathname)) {
-        const value = config(account, targetId);
-        Object.assign(value, { draft: { id: "draft-fixture", revision: 1, base_version_id: value.version_id, install_script: value.install_script }, environment_id: "ccarenv_setup" });
-        return Response.json({ draft_id: "draft-fixture", environment_id: "ccarenv_setup", thread_id: null });
+        const value = config(account, targetId), count = (draftCounts.get(targetId) ?? 0) + 1;
+        draftCounts.set(targetId, count);
+        const id = count === 1 ? "draft-fixture" : `draft-fixture-${count}`;
+        Object.assign(value, { draft: { id, revision: 1, base_version_id: value.version_id, install_script: value.install_script }, environment_id: "ccarenv_setup" });
+        return Response.json({ draft_id: id, environment_id: "ccarenv_setup", thread_id: null });
       }
       if (/\/approve\/begin$/.test(url.pathname)) {
         const key = `${account}:${body.idempotency_key}`;
@@ -75,7 +84,7 @@ export function stubCloudBackend(options: { create?: boolean;
         value.install_script = (value.draft as Row).install_script;
         return Response.json(value);
       }
-      if (/\/drafts\/draft-fixture$/.test(url.pathname)) {
+      if (/\/drafts\/[^/]+$/.test(url.pathname)) {
         const value = config(account, targetId), draft = value.draft as Row;
         if (request.method === "PATCH") {
           if (body.expected_revision !== draft.revision || body.base_version_id !== draft.base_version_id) return Response.json({}, { status: 409 });
@@ -129,5 +138,5 @@ export function stubCloudBackend(options: { create?: boolean;
     },
     uuid: () => "command-fixture",
   };
-  return { url, dependencies, calls, configs, setHead: (value: string) => { head = value; }, stop: () => server.stop(true) };
+  return { url, dependencies, calls, configs, missingDrafts, setHead: (value: string) => { head = value; }, stop: () => server.stop(true) };
 }
