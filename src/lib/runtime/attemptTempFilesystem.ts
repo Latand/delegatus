@@ -11,7 +11,7 @@ import { recordedRootHeld } from "@/lib/recordedChecks/store";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
 import { AttemptProtectionInventory } from "./attemptProtectionInventory";
-import { CheckoutChangeFeed, CheckoutFeedUnavailable, type FedCheckout } from "./checkoutChangeFeed";
+import { assertReadableNames, CheckoutChangeFeed, CheckoutFeedUnavailable, maybeLossy, readCheckoutLink, type FedCheckout } from "./checkoutChangeFeed";
 import { SWEEP_RECYCLE_RSS_BYTES } from "@/lib/maintenance/limits";
 import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
 
@@ -70,10 +70,9 @@ type RepositoryLinkSnapshot = { lexicalTargets: string[]; directories: Repositor
 type RepositoryLinkRead = { at: number; targets: Promise<string[]>; directories?: RepositoryDirectoryVersion[]; physicalTargets?: string[]; validatedAt?: number;
   /** Set for a read the change feed keeps current. It lists no directories. */
   fed?: FedCheckout;
-  /** The fed link revision {@link RepositoryLinkInventory.unchangedAll} last admitted. */
-  clearedRevision?: number;
-  /** The fed link revision whose destinations the mutation fence watches. */
-  watchedRevision?: number };
+  /** What the current mutation fence watches of a fed read: its link targets,
+   * and every place they led to when the fence chose its watches. */
+  watched?: { lexical: ReadonlySet<string>; places: ReadonlySet<string> } };
 type RepositoryDiscovery = { repository: string | null; signature: string };
 /** Completed checkout reads that outlive one tick, keyed by checkout. Each is
  * used again only while every directory it lists still validates. */
@@ -162,12 +161,16 @@ function followLinkChain(candidate: string, read: (file: string) => PathComponen
 /** The physical places a link target names. The kernel answers for a path
  * that resolves and holds no `..`; this runtime's realpath collapses `..`
  * before it resolves links, so such a path, like every path the kernel
- * refuses, is walked by hand. */
+ * refuses, is walked by hand. A path that passes another link is walked too:
+ * each link on the way can be pointed elsewhere, so each is a place to
+ * compare with the root and to watch. */
 function resolveObservedPhysicalPaths(candidate: string): string[] {
   const target = path.isAbsolute(candidate) ? candidate : path.resolve(candidate);
   if (!segments(target).includes("..")) {
-    try { return [fs.realpathSync(target)]; }
-    catch (error) {
+    try {
+      const physical = fs.realpathSync(target);
+      return physical === target ? [physical] : [...followLinkChain(target), physical];
+    } catch (error) {
       if (!UNRESOLVED_LINK_CODES.has((error as NodeJS.ErrnoException).code ?? "")) throw error;
     }
   }
@@ -241,6 +244,8 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
   const saved = progress?.loadCheckoutLinks(directory, now);
   let checkpointChanged = false, allStable = true;
   const links: string[] = [], directories: RepositoryDirectoryVersion[] = [];
+  /** Subdirectories that were listed and then not there. */
+  const missing: string[] = [];
   const record = (version: RepositoryDirectoryVersion, birthtimeMs: number, children: string[], found: string[], save = true) => {
     directories.push(version);
     for (const link of found) links.push(link);
@@ -272,11 +277,12 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
     // A subdirectory removed while the walk was under way has no links left to find.
     if (!tolerateChange && !fed || current === directory) return visitDirectory(current);
     try { return await visitDirectory(current); }
-    catch (error) { if (vanished(error)) return []; throw error; }
+    catch (error) { if (!vanished(error)) throw error; missing.push(current); return []; }
   };
   const visitDirectory = async (current: string): Promise<string[]> => {
     if (fed && !fed.watch(current)) {
       if (current === directory) throw Object.assign(new Error(`checkout is gone: ${directory}`), { code: "ENOENT" });
+      missing.push(current);
       return [];
     }
     let before = fs.lstatSync(current);
@@ -318,15 +324,19 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
       checkBudget();
       after = fs.lstatSync(current, { throwIfNoEntry: false });
     }
-    if (!after?.isDirectory() || after.isSymbolicLink()) return [];
+    if (!after?.isDirectory() || after.isSymbolicLink()) { missing.push(current); return []; }
     // The budget is read once per directory (above), not once per entry: a
     // dependency tree holds millions of plain files, and reading the clock for
     // each of them made a walk thirty times slower than the listing it performs.
     const subdirectories: string[] = [], found: string[] = [];
+    let unreadable = false;
     for (const entry of entries) {
       if (entry.isSymbolicLink()) found.push(path.join(current, entry.name));
       else if (entry.isDirectory() && entry.name !== ".git") subdirectories.push(path.join(current, entry.name));
+      else continue;
+      unreadable ||= maybeLossy(entry.name);
     }
+    if (unreadable) assertReadableNames(current);
     return record(versionOf(after), after.birthtimeMs, subdirectories, found, !fed || stable);
   };
   // Directory reads overlap on the thread pool; a large checkout is one walk
@@ -346,10 +356,11 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
         // Keep the kernel's bounded queue short while a long walk runs.
         if (fed && ++visited % 1024 === 0) fed.collect();
         const cached = saved?.get(current);
-        if (cached && !cached.version.mount) {
+        // An earlier version saved a lost name as if it could be read back.
+        if (cached && !cached.version.mount && !cached.children.some(maybeLossy) && !cached.links.some(maybeLossy)) {
           try {
             checkBudget();
-            if (fed && !fed.watch(current)) { if (current !== directory) continue; throw Object.assign(new Error(`checkout is gone: ${directory}`), { code: "ENOENT" }); }
+            if (fed && !fed.watch(current)) { if (current !== directory) { missing.push(current); continue; } throw Object.assign(new Error(`checkout is gone: ${directory}`), { code: "ENOENT" }); }
             const stat = fs.lstatSync(current);
             if (stat.dev === rootDevice && cached.birthtimeMs === stat.birthtimeMs && directoryVersionHolds(cached.version, stat)) {
               directories.push(cached.version);
@@ -358,8 +369,7 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
               continue;
             }
           } catch (error) {
-            // Its parent's queued change reads this name again.
-            if (fed && current !== directory && vanished(error)) continue;
+            if (fed && current !== directory && vanished(error)) { missing.push(current); continue; }
             failed = true; failure = error; break;
           }
         }
@@ -372,8 +382,22 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
     };
     pump();
   });
+  /** A directory that went away during a fed walk is skipped because the
+   * kernel queued its removal, and the queued name is read again. An absence
+   * with no such change is unexplained, and its links are unknown. */
+  const explainMissing = async (feed: FedCheckout) => {
+    for (let wait = 0; missing.length; wait++) {
+      feed.collect();
+      // The name goes a moment before its event is queued.
+      if (missing.every(name => feed.reported(name))) return;
+      if (wait >= TOLERATED_DIRECTORY_READS) throw new AttemptTempBudgetDeferred("checkout directory is missing without a change; retry next tick");
+      checkBudget();
+      await new Promise(resolve => setTimeout(resolve, TIMESTAMP_GRANULE_MS));
+    }
+  };
   try {
     await walk();
+    if (fed) await explainMissing(fed);
     // Stale branches are useful during a partial read, but a completed walk
     // has proved which ones are still reachable.
     if (saved && saved.size !== directories.length) {
@@ -413,7 +437,7 @@ async function repositoryLinkTargets(repository: string, timeout?: number, toler
   for (const link of inventory.links) {
     checkAttemptTempDeadline();
     let target: string;
-    try { target = uncollapsedLinkTarget(repository, link, fs.readlinkSync(link)); }
+    try { target = uncollapsedLinkTarget(repository, link, readCheckoutLink(link)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
     if (!uniqueTargets.has(target)) {
       uniqueTargets.add(target);
@@ -519,8 +543,7 @@ export class RepositoryLinkInventory {
    * the same too. A fed read may have gained links since: each is compared
    * with the root here, or, where the caller names none, must lead to a place
    * the earlier answer already listed. */
-  private targetsClear(read: RepositoryLinkRead, roots?: readonly string[]) {
-    const lexical = this.lexicalOf(read);
+  private targetsClear(read: RepositoryLinkRead, roots?: readonly string[], lexical = this.lexicalOf(read)) {
     if (!lexical || !read.physicalTargets) return false;
     try {
       const observed = observedTargets(lexical);
@@ -529,6 +552,17 @@ export class RepositoryLinkInventory {
       const compared = new Set(read.physicalTargets);
       return observed.every(target => compared.has(target));
     } catch { return false; }
+  }
+  /** The last check of a fed read's destinations, inside a mutation fence.
+   * The fence sees a change only at the places it watches, so a target it was
+   * given must lead where it led when the watches were chosen: an alias
+   * pointed elsewhere since then passes places nobody watches. A link made
+   * later is compared with the root by itself. */
+  private watchedTargetsHold(read: RepositoryLinkRead) {
+    const { watched } = read;
+    if (!watched) return true;
+    try { return observedTargets(read.fed!.targets().filter(target => watched.lexical.has(target))).every(place => watched.places.has(place)); }
+    catch { return false; }
   }
   /** Synchronous last check after the inventory's asynchronous observations. */
   unchanged(repository: string, roots?: readonly string[]) {
@@ -539,23 +573,24 @@ export class RepositoryLinkInventory {
    * fence itself does not watch: applies what the kernel queued while the
    * other proofs ran. All checkouts share one queue, so reading a change of
    * one can queue a change for another that was already checked. Only a round
-   * that ends with nothing left to read, in any of them, answers true. */
+   * that ends with nothing left to read, in any of them, answers true. The
+   * destinations no watch covers are resolved last. */
   feedCurrent(roots?: readonly string[]) {
     const feed = this.options.feed;
     if (!feed) return true;
     for (;;) {
       checkAttemptTempDeadline();
       feed.drain();
-      const fed: FedCheckout[] = [];
+      const reads: RepositoryLinkRead[] = [];
       for (const [repository, read] of this.reads) {
         if (!read.fed || this.released(repository)) continue;
         if (!read.fed.current(true)) return false;
-        const { revision } = read.fed;
-        if ((revision !== read.clearedRevision || revision !== read.watchedRevision) && !this.targetsClear(read, roots)) return false;
-        fed.push(read.fed);
+        reads.push(read);
       }
+      if (!reads.every(read => this.watchedTargetsHold(read))) return false;
+      if (!reads.every(read => this.targetsClear(read, roots, read.fed!.targets().filter(target => !read.watched?.lexical.has(target))))) return false;
       feed.drain();
-      if (fed.every(checkout => checkout.settled)) return true;
+      if (reads.every(read => read.fed!.settled)) return true;
     }
   }
   /** Last synchronous fence for every checkout observed during this sweep.
@@ -575,9 +610,7 @@ export class RepositoryLinkInventory {
     for (const [repository, read] of this.reads) {
       if (this.released(repository)) continue;
       if (!this.readUnchanged(read, false, true)) return false;
-      const revision = read.fed?.revision;
       if (!this.targetsClear(read, roots)) return false;
-      read.clearedRevision = revision;
     }
     for (const [cwd, observed] of this.repositoriesOf) {
       checkAttemptTempDeadline();
@@ -601,8 +634,12 @@ export class RepositoryLinkInventory {
     const paths: AttemptMutationWatch[] = [];
     for (const read of this.reads.values()) {
       for (const directory of read.directories ?? []) paths.push({ directory: directory.path, content: false });
-      read.watchedRevision = read.fed?.revision;
-      paths.push(...attemptPathWatches([...(this.lexicalOf(read) ?? []), ...(read.physicalTargets ?? [])]));
+      const lexical = this.lexicalOf(read) ?? [];
+      // Links may have been made since the last answer, so a fed read's
+      // destinations are taken now.
+      const places = read.fed ? observedTargets(lexical) : read.physicalTargets ?? [];
+      if (read.fed) read.watched = { lexical: new Set(lexical), places: new Set(places) };
+      paths.push(...attemptPathWatches([...lexical, ...places]));
     }
     for (const [cwd, observed] of this.repositoriesOf) {
       paths.push(...attemptPathWatches([cwd]));

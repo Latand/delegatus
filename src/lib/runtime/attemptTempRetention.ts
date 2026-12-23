@@ -1573,7 +1573,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         }
         catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
-          if (code === "ENOENT" || code === "EACCES" || code === "EPERM") {
+          if (code === "ENOENT" || code === "EACCES" || code === "EPERM" || code === "EILSEQ") {
             disposition = "operator";
             // The detail names what vanished or refused: a process cwd or a
             // consumer checkout whose process is still alive.

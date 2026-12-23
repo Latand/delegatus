@@ -23,6 +23,32 @@ const ONLY_DIRECTORY = 0x1000000, DONT_FOLLOW = 0x2000000;
  * keeps the full directory validation. */
 const LOCAL_FILE_SYSTEMS = new Set([0xEF53, 0x58465342, 0x9123683E, 0xF2F52010, 0x2FC12FC1, 0x01021994, 0x794C7630]);
 
+/** Paths are held as text here, and text cannot carry a name that is not valid
+ * UTF-8: it decodes to another name, which nothing has. Such an entry would
+ * read as absent, so it is an unread part of the checkout and refuses. */
+export class UnreadableCheckoutName extends Error {
+  readonly code = "EILSEQ";
+  constructor(directory: string) { super(`checkout entry is not valid UTF-8 in ${directory}`); }
+}
+/** Whether text may have lost bytes. The character also occurs in valid names. */
+export const maybeLossy = (text: string) => text.includes("\uFFFD");
+const lossy = (bytes: Buffer) => !Buffer.from(bytes.toString("utf8")).equals(bytes);
+/** Refuses a directory with a link or a subdirectory whose name was lost. */
+export function assertReadableNames(directory: string) {
+  // Bun returns plain names here even when asked for entry types.
+  for (const name of fs.readdirSync(directory, { encoding: "buffer" })) {
+    if (!lossy(name)) continue;
+    const stat = fs.lstatSync(Buffer.concat([Buffer.from(directory + path.sep), name]), { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink() || stat?.isDirectory()) throw new UnreadableCheckoutName(directory);
+  }
+}
+/** A link's target as written, or a refusal when text cannot carry it. */
+export function readCheckoutLink(link: string): string {
+  const value = fs.readlinkSync(link);
+  if (maybeLossy(value) && lossy(fs.readlinkSync(link, "buffer"))) throw new UnreadableCheckoutName(path.dirname(link));
+  return value;
+}
+
 /** The kernel refused a watch, or a directory answers under two names. The
  * caller validates this checkout directory by directory instead. */
 export class CheckoutFeedUnavailable extends Error {}
@@ -56,13 +82,13 @@ export class FedCheckout {
   /** Names that changed since they were last read, and whether a directory
    * was moved away from that name. */
   readonly pending = new Map<string, boolean>();
+  /** Directories where a name changed that text cannot carry. */
+  readonly unreadable = new Set<string>();
   readonly identity: string;
   readonly device: number;
   complete = false;
   /** Set when events can no longer account for this checkout. It is read again. */
   broken = false;
-  /** Moves whenever the set of links may have changed. */
-  revision = 0;
   constructor(readonly repository: string, readonly mounts: string, private readonly feed: CheckoutChangeFeed,
     private readonly targetOf: (link: string, value: string) => string) {
     const stat = fs.lstatSync(repository);
@@ -81,13 +107,19 @@ export class FedCheckout {
   }
   addLink(link: string) {
     let value: string;
-    try { value = fs.readlinkSync(link); }
+    try { value = readCheckoutLink(link); }
     catch (error) { if (gone(error) || (error as NodeJS.ErrnoException).code === "EINVAL") return; throw error; }
     this.links.set(link, this.targetOf(link, value));
-    this.revision++;
+  }
+  /** Whether the kernel reported a change of this name or of a directory above
+   * it. A listed name that is absent now has such a change, or the absence is
+   * unexplained and proves nothing. */
+  reported(file: string) {
+    for (let current = file; inside(current, this.repository); current = path.dirname(current)) if (this.pending.has(current)) return true;
+    return this.broken;
   }
   /** Whether every change drained so far has been applied. */
-  get settled() { return !this.broken && this.pending.size === 0; }
+  get settled() { return !this.broken && this.pending.size === 0 && this.unreadable.size === 0; }
   targets(): string[] { return [...new Set(this.links.values())]; }
   /** Applies every change queued so far. False when the checkout must be read
    * again. A caller that asks about many checkouts drains the queue once. */
@@ -203,8 +235,9 @@ export class CheckoutChangeFeed {
             if (root) root.broken = true;
           } else if (directory !== undefined && mask & ENTRY_EVENTS) {
             const start = offset + 16, end = this.buffer.indexOf(0, start);
-            const name = this.buffer.toString("utf8", start, end < 0 || end > start + length ? start + length : end);
-            this.queueChange(path.join(directory, name), (mask & MOVED_DIRECTORY) === MOVED_DIRECTORY);
+            const bytes = this.buffer.subarray(start, end < 0 || end > start + length ? start + length : end), name = bytes.toString("utf8");
+            if (maybeLossy(name) && lossy(bytes)) this.queueUnreadable(directory);
+            else this.queueChange(path.join(directory, name), (mask & MOVED_DIRECTORY) === MOVED_DIRECTORY);
           }
         }
         offset += 16 + length;
@@ -225,18 +258,26 @@ export class CheckoutChangeFeed {
       if (covers(checkout, file)) checkout.pending.set(file, movedDirectory || checkout.pending.get(file) === true);
     }
   }
+  private queueUnreadable(directory: string) {
+    for (const checkout of this.checkouts.values()) if (covers(checkout, path.join(directory, "entry"))) checkout.unreadable.add(directory);
+  }
   /** Reads each changed name again. A directory that appeared is walked whole,
    * and events raised meanwhile are applied before this returns. */
   settle(checkout: FedCheckout): boolean {
     try {
-      while (checkout.pending.size) {
-        const changed = [...checkout.pending];
-        checkout.pending.clear();
+      while (!checkout.settled) {
+        const changed = [...checkout.pending], unreadable = [...checkout.unreadable];
+        checkout.pending.clear(); checkout.unreadable.clear();
+        for (const directory of unreadable) {
+          checkAttemptTempDeadline();
+          try { assertReadableNames(directory); }
+          catch (error) { if (!gone(error)) throw error; }
+        }
         const moved = changed.filter(([, directory]) => directory).map(([file]) => file);
         if (moved.length) this.forgetMoved(checkout, moved);
         for (const [file] of changed) {
           checkAttemptTempDeadline();
-          if (checkout.links.delete(file)) checkout.revision++;
+          checkout.links.delete(file);
           this.readName(checkout, file);
         }
         this.drain();
@@ -253,7 +294,7 @@ export class CheckoutChangeFeed {
   }
   private forgetMoved(checkout: FedCheckout, moved: readonly string[]) {
     for (const link of checkout.links.keys()) {
-      if (moved.some(root => inside(link, root))) { checkout.links.delete(link); checkout.revision++; }
+      if (moved.some(root => inside(link, root))) checkout.links.delete(link);
     }
     for (const [wd, directory] of this.watched) if (moved.some(root => inside(directory, root))) this.unwatch(wd);
   }
@@ -263,14 +304,25 @@ export class CheckoutChangeFeed {
       const current = pending.pop()!;
       checkAttemptTempDeadline();
       const stat = fs.lstatSync(current, { throwIfNoEntry: false });
-      if (!stat || stat.dev !== checkout.device) continue;
+      // The changed name itself may be gone. A name below it was just listed.
+      if (!stat) { if (current !== file) this.assertReported(checkout, current); continue; }
+      // An overlay over two file systems reports its directories under its own
+      // device and its links under the layer's, so only a directory's device
+      // tells a mount.
       if (stat.isSymbolicLink()) { checkout.addLink(current); continue; }
-      if (!stat.isDirectory() || path.basename(current) === ".git" || !this.watch(checkout, current)) continue;
+      if (!stat.isDirectory() || stat.dev !== checkout.device || path.basename(current) === ".git") continue;
+      if (!this.watch(checkout, current)) { this.assertReported(checkout, current); continue; }
       let entries: fs.Dirent[];
       try { entries = fs.readdirSync(current, { withFileTypes: true }); }
-      catch (error) { if (gone(error)) continue; throw error; }
-      for (const entry of entries) if (entry.isSymbolicLink() || entry.isDirectory()) pending.push(path.join(current, entry.name));
+      catch (error) { if (!gone(error)) throw error; this.assertReported(checkout, current); continue; }
+      const found = entries.filter(entry => entry.isSymbolicLink() || entry.isDirectory()).map(entry => entry.name);
+      if (found.some(maybeLossy)) assertReadableNames(current);
+      for (const name of found) pending.push(path.join(current, name));
     }
+  }
+  private assertReported(checkout: FedCheckout, file: string) {
+    this.drain();
+    if (!checkout.reported(file)) throw new Error(`checkout entry is missing without a change: ${file}`);
   }
 }
 

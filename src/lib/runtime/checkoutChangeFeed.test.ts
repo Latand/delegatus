@@ -159,6 +159,96 @@ linux("a link made after the fence chose its watches is resolved again at the la
   expect(f.inventory.feedCurrent([held])).toBeFalse();
 });
 
+linux("an existing alias pointed elsewhere after the fence chose its watches refuses", async () => {
+  const f = fixture(), held = path.join(f.scratch, "held");
+  const [first, second, end] = ["first/alias", "second/alias", "end"].map(name => path.join(f.root, name)) as [string, string, string];
+  for (const directory of [held, path.dirname(first), path.dirname(second), end]) fs.mkdirSync(directory);
+  fs.symlinkSync(end, first); fs.symlinkSync(end, second);
+  fs.symlinkSync(first, path.join(f.checkout, "cache"));
+  await f.inventory.targets(f.checkout);
+  f.inventory.mutationDirectories();
+  expect(f.inventory.feedCurrent([held])).toBeTrue();
+  // The chain now passes a second alias the fence was never told of.
+  fs.rmSync(first); fs.symlinkSync(second, first);
+  expect(f.inventory.unchangedAll(undefined, [held])).toBeTrue();
+  expect(f.inventory.feedCurrent([held])).toBeFalse();
+  // The next fence watches every hop of the new chain.
+  const watches = f.inventory.mutationDirectories();
+  for (const alias of [first, second]) expect(watches.some(watch => typeof watch !== "string" && "entries" in watch
+    && watch.directory === path.dirname(alias) && watch.entries?.includes(path.basename(alias)))).toBeTrue();
+  expect(f.inventory.feedCurrent([held])).toBeTrue();
+  fs.symlinkSync(end, path.join(f.checkout, "ordinary"));
+  expect(f.inventory.feedCurrent([held])).toBeTrue();
+});
+
+/** A name that is not valid UTF-8, which text cannot carry. */
+const lostName = (directory: string, name = "d") => Buffer.concat([Buffer.from(`${directory}/${name}`), Buffer.from([0xff])]);
+
+linux.each(["first walk", "resumed walk", "unfed walk"] as const)("a directory whose name is not valid UTF-8 refuses the %s", async kind => {
+  const f = fixture(), held = path.join(f.scratch, "held"), lost = lostName(path.join(f.checkout, "src"));
+  fs.mkdirSync(lost);
+  fs.symlinkSync(held, Buffer.concat([lost, Buffer.from("/cache")]));
+  // What a walk before this check saved: the parent lists the lost name.
+  const saved = new Map([f.checkout, path.join(f.checkout, "src")].map((directory, index) => {
+    const stat = fs.lstatSync(directory);
+    return [directory, { version: { path: directory, identity: `${stat.dev}:${stat.ino}`, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs },
+      birthtimeMs: stat.birthtimeMs, children: index ? [lost.toString()] : [path.join(f.checkout, "src")], links: [] }];
+  }));
+  const inventory = kind === "first walk" ? f.inventory : new RepositoryLinkInventory(kind === "unfed walk" ? {}
+    : { feed: f.feed, progress: { loadCheckoutLinks: () => saved, saveCheckoutLinks: () => {} } });
+  await expect(inventory.targets(f.checkout)).rejects.toMatchObject({ code: "EILSEQ" });
+  // The same directory with a name that can be read back is walked.
+  fs.renameSync(lost, path.join(f.checkout, "src/d\uFFFD"));
+  expect(await new RepositoryLinkInventory({ feed: f.feed }).targets(f.checkout)).toEqual([held]);
+});
+
+linux.each(["link", "directory", "link in a new directory", "link target", "file"] as const)("a %s that is not valid UTF-8, made after the walk", async kind => {
+  const f = fixture(), held = path.join(f.scratch, "held");
+  await f.inventory.targets(f.checkout);
+  if (kind === "file") fs.writeFileSync(lostName(f.checkout), "");
+  else if (kind === "link") fs.symlinkSync(held, lostName(f.checkout));
+  else if (kind === "link target") fs.symlinkSync(lostName(f.root), path.join(f.checkout, "cache"));
+  else {
+    const directory = kind === "directory" ? f.checkout : path.join(f.checkout, "new");
+    if (kind !== "directory") fs.mkdirSync(directory);
+    fs.mkdirSync(lostName(directory)); fs.symlinkSync(held, Buffer.concat([lostName(directory), Buffer.from("/cache")]));
+  }
+  expect(f.inventory.unchangedAll(undefined, [held])).toBe(kind === "file");
+  if (kind === "file") expect(f.inventory.walks).toHaveLength(1);
+  else await expect(f.inventory.targets(f.checkout)).rejects.toMatchObject({ code: "EILSEQ" });
+});
+
+linux.each([true, false])("a directory missing from the walk is skipped only when its removal was reported (%p)", async reported => {
+  const f = fixture(2), one = path.join(f.checkout, "src/package-1"), watch = f.feed.watch.bind(f.feed);
+  const spy = spyOn(f.feed, "watch").mockImplementation((checkout, directory) => {
+    if (directory !== one) return watch(checkout, directory);
+    if (reported) fs.rmSync(one, { recursive: true, force: true });
+    return false;
+  });
+  cleanup.push(() => spy.mockRestore());
+  if (reported) expect(await f.inventory.targets(f.checkout)).toEqual([]);
+  else await expect(f.inventory.targets(f.checkout)).rejects.toThrow("missing without a change");
+});
+
+linux("a new link is read whatever device it reports, and a mounted directory is not entered", async () => {
+  const f = fixture(), held = path.join(f.scratch, "held"), other = path.join(f.scratch, "other"), mounted = path.join(f.checkout, "mounted");
+  await f.inventory.targets(f.checkout);
+  // An overlay whose layers are on two file systems reports links under
+  // another device than its directories.
+  const lstat = fs.lstatSync, elsewhere = [path.join(f.checkout, "cache"), mounted];
+  const spy = spyOn(fs, "lstatSync").mockImplementation(((file: string, options: never) => {
+    const stat = lstat(file, options) as fs.Stats | undefined;
+    if (stat && elsewhere.includes(String(file))) stat.dev += 1;
+    return stat;
+  }) as never);
+  cleanup.push(() => spy.mockRestore());
+  fs.mkdirSync(mounted); fs.symlinkSync(other, path.join(mounted, "inside"));
+  expect(f.inventory.unchangedAll(undefined, [held, other])).toBeTrue();
+  fs.symlinkSync(held, elsewhere[0]!);
+  expect(f.inventory.unchangedAll(undefined, [other])).toBeTrue();
+  expect(f.inventory.unchangedAll(undefined, [held])).toBeFalse();
+});
+
 linux("lost events repeat the walk", async () => {
   const f = fixture(), held = path.join(f.scratch, "held");
   await f.inventory.targets(f.checkout);

@@ -7,6 +7,8 @@ import { statePath } from "@/lib/configDir";
 import { pipelineIdentity, savePipelines } from "@/lib/pipelines/store";
 import type { ProcessScan } from "@/lib/tempSweep";
 import { ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS } from "./attemptScratchPolicy";
+import * as attemptMutationFence from "./attemptMutationFence";
+import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
 import * as attemptTempFilesystem from "./attemptTempFilesystem";
 import { attemptReferencesClear } from "./attemptTempFilesystem";
 import { runAttemptTempSweep } from "./attemptTempProduction";
@@ -21,6 +23,9 @@ afterEach(() => { removeKeepMarkers(); });
 const PAGE = 32;
 const PASS_MS = 90_000;
 const HOUR = 3600_000;
+/** The real fence refuses a root while anything mounts on this host, and that
+ * root waits for its retry. Other processes of the machine decide when. */
+const MOUNT_REFUSAL = "attempt mutation fence mount namespace changed";
 
 /** Failures the ledger of a large installation had recorded on expired roots. */
 const recordedFailures = [
@@ -126,14 +131,33 @@ test.skipIf(process.platform !== "linux")("an expired backlog clears a full page
       if (args[1] === failing && failures++ < 2) throw Object.assign(new Error("ENAMETOOLONG: name too long, lstat"), { code: "ENAMETOOLONG" });
       return remove(...args);
     });
+    // One root is refused that way on purpose; the rest are whatever this
+    // machine does during the test.
+    const mountDeferred = new Set<string>(), outcomes = new Map<string, string>();
+    const interrupted = overdue[41]!, fence = attemptMutationFence.attemptMutationCurrent;
+    let interruptions = 0;
+    const mounting = spyOn(attemptMutationFence, "attemptMutationCurrent").mockImplementation((directories, ...rest) => {
+      if (interruptions === 0 && directories.some(watch => typeof watch !== "string" && "directory" in watch && watch.entries?.includes(path.basename(interrupted)))) {
+        interruptions++;
+        throw new AttemptTempBudgetDeferred(MOUNT_REFUSAL);
+      }
+      return fence(directories, ...rest);
+    });
     for (const directory of overdue.slice(140, 148)) fs.rmSync(directory, { recursive: true });
     try {
       const removable = overdue.filter(directory => !held.includes(directory) && directory !== failing);
-      let passes = 0, first: Awaited<ReturnType<typeof pass>> | undefined;
+      // A pass that ends on its time budget leaves the rest of its page to the
+      // next one. How many do is this machine's speed, so the page bound counts
+      // the passes that reached the end of their page.
+      let passes = 0, cut = 0, first: Awaited<ReturnType<typeof pass>> | undefined;
       const bound = Math.ceil(expired / PAGE) + 1;
-      while (passes < bound && removable.some(directory => store.has(directory))) {
+      const waiting = () => removable.filter(directory => store.has(directory) && !mountDeferred.has(directory));
+      while (passes < bound && cut < 40 && waiting().length) {
         const report = await pass();
-        first ??= report; passes++;
+        for (const row of report.outcomes) if (row.disposition === "deferred" && row.reason.includes(MOUNT_REFUSAL)) mountDeferred.add(row.directory);
+        for (const row of report.outcomes) outcomes.set(row.directory, `${row.disposition} ${row.reasonCode}: ${row.reason}`);
+        first ??= report;
+        if (report.outcomes.some(row => row.reasonCode === "tick_budget")) cut++; else passes++;
         // A pass that spends its page on the expired never reaches the young.
         expect(report.outcomes.some(row => young.includes(row.directory))).toBeFalse();
         // The line names what is left, and why each kept root stayed.
@@ -145,31 +169,45 @@ test.skipIf(process.platform !== "linux")("an expired backlog clears a full page
         expect(Object.values(report.keptReasons).flatMap(rows => Object.values(rows)).reduce((sum, row) => sum + row.count, 0)).toBe(kept.length);
         for (const row of kept) expect(lines.at(-1)).toContain(row.reasonCode);
       }
-      if (process.env.LLV_ATTEMPT_TEMP_WORK_BENCHMARK === "1") process.stderr.write(JSON.stringify({ fixture: "expired-backlog", passes, bound,
+      if (process.env.LLV_ATTEMPT_TEMP_WORK_BENCHMARK === "1") process.stderr.write(JSON.stringify({ fixture: "expired-backlog", passes, cut, bound,
         firstPass: { checked: first!.checked, removed: first!.removed, ms: first!.durationMs, reasons: first!.outcomes.map(row => row.reasonCode).slice(0, 8) } }) + "\n");
-      expect(removable.filter(directory => store.has(directory) || fs.existsSync(directory))).toHaveLength(0);
+      // Whatever is left names the last reason it was kept for.
+      expect(waiting().map(directory => outcomes.get(directory) ?? directory)).toEqual([]);
+      expect(removable.filter(directory => !mountDeferred.has(directory) && fs.existsSync(directory))).toEqual([]);
+      expect(mountDeferred.has(interrupted) && store.has(interrupted) && fs.existsSync(path.join(interrupted, "payload"))).toBeTrue();
       expect(passes).toBeLessThanOrEqual(bound);
       expect(held.filter(directory => !fs.existsSync(path.join(directory, "payload")))).toEqual([]);
       expect(young.every(directory => store.has(directory) && fs.existsSync(directory))).toBeTrue();
-      // The failed root was kept, waited out its retry and is served then.
+      // The failed root and those a mount deferred were kept, waited out their
+      // retry and are served then. A mount can interrupt a retry as well.
       expect(fs.existsSync(failing)).toBeTrue();
-      for (let retry = 0; retry < 2; retry++) { advance(EXPIRED_HOLD_RETRY_MS); await pass(); }
-      expect(fs.existsSync(failing)).toBeFalse();
+      const retried = [failing, ...mountDeferred];
+      for (let retry = 0; retry < 12 && retried.some(directory => store.has(directory)); retry++) { advance(EXPIRED_HOLD_RETRY_MS); await pass(); }
+      expect(failures).toBeGreaterThan(2);
+      expect(retried.filter(directory => store.has(directory) || fs.existsSync(directory))).toEqual([]);
       expect(held.filter(directory => !fs.existsSync(path.join(directory, "payload")))).toEqual([]);
-    } finally { refused.mockRestore(); }
+    } finally { refused.mockRestore(); mounting.mockRestore(); }
   });
 }, process.env.LLV_ATTEMPT_TEMP_WORK_BENCHMARK === "1" ? 1_800_000 : 280_000);
 
-/** One expired root and two running lanes, `a` read before `b`. A directory
- * appears in `b` at every process scan of the removal, and a link to the root
- * appears in `a` while the sweep reads the `turn`-th of them. */
-async function linkDuringRemoval(turn: number) {
+/** The real reader, whatever a case has put in its place. */
+const listDirectory = fs.readdirSync;
+type OneRoot = { root: string; directory: string; a: string; b: string; quarantined: () => boolean; intact: () => boolean };
+/** One production sweep over one expired root and two running lanes, `a` read
+ * before `b`. `prepare` sets up the case and returns what happens at each
+ * process scan. A run a host mount interrupted says nothing about the case and
+ * is made again from the start. */
+async function sweepOneRoot(prepare: (f: OneRoot) => (() => void) | void) {
+  for (let run = 1;; run++) {
+    const { interrupted, ...result } = await sweepOneRootOnce(prepare);
+    if (!interrupted || run === 10) return result;
+  }
+}
+async function sweepOneRootOnce(prepare: (f: OneRoot) => (() => void) | void) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "retention-late-link-"))), previousState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(root, "state");
   const clock = spyOn(Date, "now").mockReturnValue(WORK_TICK), log = spyOn(console, "log").mockImplementation(() => {});
   let store: AttemptTempStore | undefined;
-  const list = fs.readdirSync;
-  let reads: { mockRestore(): void } | undefined;
   try {
     const repository = path.join(root, "repo"); fs.mkdirSync(path.join(repository, ".git"), { recursive: true });
     const finished = finishedLane(repository, new Date(WORK_TICK - 3 * 24 * HOUR).toISOString());
@@ -184,31 +222,82 @@ async function linkDuringRemoval(turn: number) {
     store.register({ directory, pipelineId: finished.id, launchId: "fixture-launch", retainUntilClose: true, createdAt: WORK_TICK - 10 * 24 * HOUR });
     store.measure(directory, 8192, WORK_TICK);
     store.retainRoot(directory, Date.parse(finished.closedAt!) + ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS);
-    const quarantined = () => (list(scratch) as string[]).some(name => name.startsWith(".delegatus-trash-"));
-    let made = 0, read = 0, linked = false;
-    reads = spyOn(fs, "readdirSync").mockImplementation(((target: string, options: never) => {
-      if (String(target).startsWith(path.join(b, "package-")) && ++read === turn) { linked = true; fs.symlinkSync(directory, path.join(a, "cache")); }
-      return list(target, options);
-    }) as never);
+    const trash = () => (listDirectory(scratch) as string[]).filter(name => name.startsWith(".delegatus-trash-")).map(name => path.join(scratch, name));
+    const onScan = prepare({ root, directory, a, b, quarantined: () => trash().length > 0,
+      intact: () => [directory, ...trash()].some(tree => fs.existsSync(path.join(tree, "payload"))) });
     const report = await runAttemptTempSweep({ availableBytes: () => 412e9,
-      scan: () => { if (quarantined()) fs.mkdirSync(path.join(b, `package-${made++}`)); return { ownNamespace: null, processes: [] }; },
+      scan: () => { onScan?.(); return { ownNamespace: null, processes: [] }; },
       references: (original, current, scan) => attemptReferencesClear(original, current, scan, async () => true),
     }, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on", LLV_ATTEMPT_TEMP_CAP_BYTES: "1e12" });
-    return { linked, removed: report!.removed, payload: fs.existsSync(payload), registered: store.has(directory) };
+    return { interrupted: report!.outcomes.some(row => row.reason.includes(MOUNT_REFUSAL)), reasons: report!.outcomes.map(row => row.reasonCode),
+      root: { removed: report!.removed, payload: fs.existsSync(payload), registered: store.has(directory) } };
   } finally {
-    reads?.mockRestore(); clock.mockRestore(); log.mockRestore(); store?.close(); closeAgentRegistryForTests();
+    clock.mockRestore(); log.mockRestore(); store?.close(); closeAgentRegistryForTests();
     if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
+const KEPT = { removed: 0, payload: true, registered: true }, REMOVED = { removed: 1, payload: false, registered: false };
+
+/** A directory appears in `b` at every process scan of the removal, and a link
+ * to the root appears in `a` while the sweep reads the `turn`-th of them. */
+async function linkDuringRemoval(turn: number) {
+  let reads: { mockRestore(): void } | undefined, made = 0, read = 0, linked = false;
+  try {
+    const { root } = await sweepOneRoot(({ directory, a, b, quarantined }) => {
+      reads?.mockRestore(); made = 0; read = 0; linked = false;
+      reads = spyOn(fs, "readdirSync").mockImplementation(((target: string, options: never) => {
+        if (String(target).startsWith(path.join(b, "package-")) && ++read === turn) { linked = true; fs.symlinkSync(directory, path.join(a, "cache")); }
+        return listDirectory(target, options);
+      }) as never);
+      return () => { if (quarantined()) fs.mkdirSync(path.join(b, `package-${made++}`)); };
+    });
+    return { linked, ...root };
+  } finally { reads?.mockRestore(); }
+}
+
+test.skipIf(process.platform !== "linux")("a link below a directory whose name is not valid UTF-8 keeps the root", async () => {
+  const link = (name: Buffer) => sweepOneRoot(({ directory, a }) => {
+    const parent = Buffer.concat([Buffer.from(a + path.sep), name]);
+    fs.mkdirSync(parent); fs.symlinkSync(directory, Buffer.concat([parent, Buffer.from("/cache")]));
+  });
+  expect(await link(Buffer.from([0x64, 0xff]))).toEqual({ reasons: ["checkout_unreadable"], root: KEPT });
+  expect(await link(Buffer.from("d"))).toEqual({ reasons: ["checkout_link_reference"], root: KEPT });
+}, 60_000);
+
+test.skipIf(process.platform !== "linux")("an alias chain pointed at the root around any step of its removal keeps it", async () => {
+  /** The checkout's link leads through `first`. At scan `turn` that alias is
+   * pointed at `second`, and one scan later `second` at the root. */
+  const redirected = async (turn: number) => {
+    let scans = 0, linked = false;
+    const { root } = await sweepOneRoot(f => {
+      const [first, second, end] = ["one/alias", "two/alias", "end/place"].map(name => path.join(f.root, "aliases", name)) as [string, string, string];
+      for (const file of [first, second, end]) fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.mkdirSync(end); fs.symlinkSync(end, first); fs.symlinkSync(end, second); fs.symlinkSync(first, path.join(f.a, "cache"));
+      scans = 0; linked = false;
+      const point = (alias: string, target: string) => { fs.rmSync(alias); fs.symlinkSync(target, alias); };
+      return () => { scans++; if (scans === turn) point(first, second);
+        if (scans === turn + 1) { linked = f.intact(); point(second, f.directory); } };
+    });
+    return { linked, reached: scans >= turn, ...root };
+  };
+  let covered = 0, last: Awaited<ReturnType<typeof redirected>> | undefined;
+  for (let turn = 1; turn <= 40 && last?.reached !== false; turn++) {
+    last = await redirected(turn);
+    if (last.linked) { covered++; expect({ turn, ...last }).toEqual({ turn, linked: true, reached: true, ...KEPT }); }
+  }
+  // Past the last scan no alias moved, and the root goes.
+  expect(last).toEqual({ linked: false, reached: false, ...REMOVED });
+  expect(covered).toBeGreaterThanOrEqual(5);
+}, 280_000);
 
 test.skipIf(process.platform !== "linux")("a link made in one checkout while another is read keeps the root at every step of its removal", async () => {
   const kept: Awaited<ReturnType<typeof linkDuringRemoval>>[] = [];
   let last = await linkDuringRemoval(1);
   for (let turn = 2; last.linked && turn <= 20; turn++) { kept.push(last); last = await linkDuringRemoval(turn); }
-  expect(kept).toEqual(kept.map(() => ({ linked: true, removed: 0, payload: true, registered: true })));
+  expect(kept).toEqual(kept.map(() => ({ linked: true, ...KEPT })));
   // The last run made no link in time: every step was covered, the final
   // dispatch included, and the same root goes when nothing holds it.
   expect(kept.length).toBeGreaterThanOrEqual(3);
-  expect(last).toEqual({ linked: false, removed: 1, payload: false, registered: false });
+  expect(last).toEqual({ linked: false, ...REMOVED });
 }, 120_000);

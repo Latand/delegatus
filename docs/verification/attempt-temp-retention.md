@@ -113,6 +113,21 @@ events do not cover other writers (network and FUSE mounts), a refused watch
 and any other platform fall back to validating every directory, and there a
 changed directory still refuses. An overlay mount reports the changes made
 through it and uses the feed.
+
+Three rules keep an unread link from passing as an absent one:
+
+- A link or directory whose name, or a link whose target, is not valid UTF-8
+  holds the root with `checkout_unreadable`; the reason names its directory.
+  Rename or remove the entry to release the checkout.
+- A directory that was listed and then is not there is skipped only when the
+  feed reports its removal or that of a directory above it.
+- A new link is read whatever device it reports. Only a directory on another
+  device is a mount and is not entered.
+
+A link target that passes further links is recorded with every link on the way.
+The removal fence watches all of them, and its last check refuses when a target
+it watches leads anywhere else than when the watches were chosen. A link made
+after that is compared with the root by itself, at the very end.
 An argument path this user may not inspect is left out when the process itself
 could be inspected. For a process that could not, it still holds the root.
 
@@ -253,7 +268,10 @@ earlier `root_budget`, `ENAMETOOLONG`, unreadable working directory and
 mutation fence failures, and two open lanes whose checkouts are written during
 every pass. Sizes are recorded values; the trees hold a few bytes. One pass
 serves at most 32 roots, so a backlog of `n` expired roots is bounded by
-`ceil(n / 32) + 1` passes when each pass completes its page.
+`ceil(n / 32) + 1` passes when each pass completes its page. A mount or unmount
+anywhere on the host defers the root whose fence is open at that moment; the
+test counts such roots apart and shows them removed after their retry. A pass
+that ends on its time budget is outside the bound and is counted apart as well.
 
 | Ledger | Before the change feed | With it |
 |---|---|---|

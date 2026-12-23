@@ -1373,6 +1373,9 @@ test("consumer checkouts that take longer than one tick are each read once, and 
     fs.mkdirSync(path.join(checkout, ".git"), { recursive: true }); fs.mkdirSync(cwd);
     return { pid: 500 + n, namespace: null, stamped: false, cwd, paths: [cwd] };
   });
+  // A listing taken within one timestamp granule of the directory's last change
+  // is not kept for a later tick. These checkouts were made long ago.
+  await Bun.sleep(50);
   let now = NOW;
   let shared: InstanceType<typeof filesystem.RepositoryLinkInventory> | undefined;
   const readdirApi = fs.promises as unknown as {
