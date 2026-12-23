@@ -5,10 +5,11 @@ import { useId, useRef, useSyncExternalStore } from "react";
 
 import { copyText } from "../CopyButton";
 import { DecisionPointer, decisionPointerOf } from "@/components/decisions/DecisionPointer";
+import { fmtWakeClock } from "@/components/wakeupFormat";
 import { useLocale } from "@/lib/i18n";
 import { conversationAvailabilitySnapshot, subscribeConversationAvailability, type ConversationAvailabilitySnapshot } from "@/lib/mcp/availability";
 
-import { blockTitle, blockWork, callDetail, callEvent, callTitle, type AgentLink, type Block, type CallItem } from "../items";
+import { blockTitle, blockWork, callDetail, callEvent, callTitle, wakeAt, type AgentLink, type Block, type CallItem } from "../items";
 import { CallDetailView } from "./CallDetail";
 import { CopyIcon, Figures, Point, type Tone } from "./parts";
 import { useTimeline } from "./surface";
@@ -31,11 +32,13 @@ const attributes = (call: CallItem) => ({
     while the block still runs keeps that block open afterwards. `nested` calls
     stand under their block's own line, right of the rail. */
 function CallRow({ call, open, nested = false, within }: { call: CallItem; open: boolean; nested?: boolean; within?: readonly CallItem[] }) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const { toggle } = useTimeline();
   if (call.state === "failed") return <FailedRow call={call} open={open} nested={nested} within={within} />;
   const title = callTitle(call, t);
-  const state = call.state === "running" || call.state === "done" ? "" : t(`conversation.state.${call.state}`);
+  const wakes = wakeAt(call);
+  const state = wakes !== null ? t("conversation.call.wakeAt", { time: fmtWakeClock(wakes, locale) })
+    : call.state === "running" || call.state === "done" ? "" : t(`conversation.state.${call.state}`);
   return (
     <Point tone={nested ? "small" : TONES[call.state]} data-nested={nested ? "" : undefined} {...attributes(call)}>
       <button type="button" className="tl-line" aria-expanded={open} title={state ? `${title} · ${state}` : title}

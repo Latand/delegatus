@@ -20,6 +20,25 @@ export const DIAGRAM_LIMITS = {
   svgBytes: 1024 * 1024,
 } as const;
 
+/* Front matter, and the `@{ … }` of a node, an edge or a participant. Mermaid
+   takes `%%{…}%%` out before it parses, so one may stand inside the opening. */
+const DIAGRAM_YAML = /^\s*---|@(?:\{|%%\{)/;
+/* A name YAML gives a value (`&a`) and a use of it (`*a`). In YAML's own
+   terms: only its white space and brackets end a name. */
+const YAML_NAMED = /&[^ \t\r\n,[\]{}]/;
+const YAML_REUSED = /\*[^ \t\r\n,[\]{}]/;
+
+/**
+ * Mermaid reads those places with a YAML loader and writes the values out as
+ * text. There a value may repeat another by name, so a list of ten names of a
+ * list of ten names grows tenfold a line: 449 bytes held the page for 15 s,
+ * before anything could be counted. The frame shares the page's thread, so no
+ * deadline ends that. A diagram needs no such name, and text with one never
+ * reaches Mermaid.
+ */
+export const diagramRepeatsByName = (source: string): boolean =>
+  DIAGRAM_YAML.test(source) && YAML_NAMED.test(source) && YAML_REUSED.test(source);
+
 /** Mermaid detector ids: `flowchart`/`graph`, `sequenceDiagram`, both state keywords. */
 export const DIAGRAM_ADMITTED_TYPES = ["flowchart-v2", "sequence", "stateDiagram"] as const;
 

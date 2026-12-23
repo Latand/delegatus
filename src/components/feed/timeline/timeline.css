@@ -82,6 +82,9 @@
 
 /* ── What a call opens to ─────────────────────────────────────────────── */
 
+.tl-detail-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; padding: 2px 0; font-size: var(--text-ui); line-height: 18px; color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.tl-detail-folder { display: inline-flex; align-items: center; min-width: 0; max-width: 100%; }
+.tl-detail-folder code { min-width: 0; overflow-wrap: anywhere; font: 12px/18px var(--font-mono); }
 .tl-detail { margin: 2px 0 8px; border-radius: var(--radius-control); background: var(--color-card); overflow: hidden; }
 .tl-detail > section + section { border-top: 1px solid var(--color-border); }
 .tl-detail-head { display: flex; align-items: center; justify-content: space-between; min-height: max(30px, var(--tl-hit)); padding: 0 2px 0 12px; font-size: var(--text-ui); color: var(--color-muted); }

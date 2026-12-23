@@ -134,10 +134,11 @@ function timelineSource(row: ConversationRow): FeedSource {
   if (row.kind === "item") return row.live ? { live: row.live, key: row.key, row }
     : { entry: row.item === row.record.item ? row.record : { ...row.record, item: row.item }, ...(row.key === row.record.key ? {} : { key: row.key }), row };
   if (row.kind === "message") {
+    const recorded = row.canonical?.at ?? null;
     const item: MessageItem = {
-      kind: "message", key: row.key, anchorKey: row.anchorKey ?? null, at: row.entry?.at ?? row.canonical?.at ?? null,
+      kind: "message", key: row.key, anchorKey: row.anchorKey ?? null, at: recorded ?? row.entry?.at ?? null,
       from: "person", name: "", conversationId: null, text: row.entry?.text || row.canonical?.text || "", pictures: [], files: [],
-      entry: null, sent: row, ...(row.waiting ? { waiting: true as const } : {}),
+      entry: null, sent: row, ...(row.waiting ? { waiting: true as const } : {}), ...(recorded === null ? { browserTime: true as const } : {}),
     };
     return { item, src: row.src, row };
   }
@@ -165,7 +166,8 @@ function stepOf(rows: readonly Row[]): LiveStep {
 
 /** How long a press may take to open what it opens. */
 const PRESS_SETTLE_MS = 250;
-/** A message sent this long after the turn began was sent into that turn. */
+/** A message sent this long after the turn began was sent into that turn: for
+    one whose submission did not say (`intoTurn`). */
 const TURN_START_SLACK_MS = 1_500;
 
 /* How many screens from the top the reader is when the next page of history
@@ -1711,7 +1713,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     /* Sent into a turn that was already running, a message waits for the agent
        to take it: it stands after the work it waits for, and the calls above
        it stay in full until its own record says it was taken. */
-    const waits = (entry: OutboxEntry) => turnRuns && turnStartedAt !== null && !entry.launchOwned && entry.at > turnStartedAt + TURN_START_SLACK_MS;
+    const waits = (entry: OutboxEntry) => turnRuns && turnStartedAt !== null && !entry.launchOwned
+      && (entry.intoTurn === undefined ? entry.at > turnStartedAt + TURN_START_SLACK_MS : entry.intoTurn === turnStartedAt);
     const tailMessage = (entry: OutboxEntry): ConversationRow[] => (
       adopted.has(entry.id) || hoisted.has(entry.id) ? [] : [{ kind: "message", key: `msg:${entry.id}`, entry, canonical: null, ...(waits(entry) ? { waiting: true } : {}) }]
     );
@@ -1749,8 +1752,10 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
           engine: file?.engine === "codex" ? "codex" : file?.engine === "copilot" ? "copilot" : file?.engine === "antigravity" ? "antigravity" : "claude",
           ...(live.itemId ? { sourceId: live.itemId } : {}) },
       }), row => row.kind === "message"
-        /* What the agent writes meanwhile stands above a waiting message. */
-        ? row.waiting ? Infinity : row.entry?.at ?? rowInstants.get(row.anchorKey ?? row.key) ?? null
+        /* What the agent writes meanwhile stands above a waiting message. With
+           no record yet a message has only this browser's clock, and one that
+           waits for no turn was sent before the running one began. */
+        ? row.waiting ? Infinity : row.canonical?.at ?? (row.entry ? Math.min(row.entry.at, turnStartedAt ?? Infinity) : rowInstants.get(row.anchorKey ?? row.key) ?? null)
         : row.kind === "delta" ? row.instant ?? null
           : row.kind === "item" ? transcriptInstant(row.item)
             : row.kind === "deputy" ? Date.parse(row.deputy.startedAt) : null,

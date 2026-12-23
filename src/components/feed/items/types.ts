@@ -48,6 +48,8 @@ export type MessageItem = Base & {
   /** The agent has not taken the message yet: it stands after the work it
       waits for, and does not count as coming after it. */
   waiting?: true;
+  /** `at` is this browser's clock: no record of the message is here yet. */
+  browserTime?: true;
 };
 
 export type AnswerItem = Base & {
@@ -121,6 +123,8 @@ export type PicturesItem = Base & { kind: "pictures"; pictures: readonly ImageSo
 export type CardItem = Base & {
   kind: "card";
   card: Extract<Item, { kind: "review" | "voice" | "mandate" | "mem-citation" | "blob" }>;
+  /** The whole turn, on a card that closed it: an answer can end in one. */
+  turnMs: number | null;
 };
 
 /** A record no adapter knows. It is shown as it is and never dropped. */

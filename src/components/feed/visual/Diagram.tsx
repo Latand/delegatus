@@ -65,7 +65,7 @@ const BESIDE = 24;
 function failureOf(reason: string): ComponentFailure {
   if (reason === "source_bytes" || reason === "source_lines" || reason === "over_limit") return "too-large";
   if (reason === "type_refused") return "unsupported";
-  if (reason === "not_a_diagram" || reason === "parse_error") return "invalid";
+  if (reason === "source_names" || reason === "not_a_diagram" || reason === "parse_error") return "invalid";
   if (reason === "expired" || reason === "over_budget") return "slow";
   return "failed";
 }

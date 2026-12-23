@@ -7,9 +7,10 @@ import { projectEngineHostEvent } from "@/lib/runtime/engineHostEvents";
 import { projectRuntimeLiveTurnItem, runtimeLiveTurnItems, type RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
 import { VISUAL_CALL_MAX } from "@/lib/visual/tool";
 
+import { createFeedSession } from "../parse";
 import {
   blockTitle, blockWork, callDetail, callTitle, createItemsSession, markBlocks, noticeTitle, unknownTitle,
-  type Block, type CallItem, type ConversationItem, type MessageItem, type ReadOptions, type Row,
+  projectRows, wakeAt, type Block, type CallItem, type ConversationItem, type MessageItem, type ReadOptions, type Row,
 } from "./index";
 
 const words = (locale: Locale): TFunction => (key, params) => translate(locale, key, params);
@@ -176,6 +177,19 @@ describe("one scene, two engines", () => {
     }
   });
 
+  test("a command that still runs already says its folder", () => {
+    const lines = [JSON.stringify(codex.fn(1, "run", "exec_command", { cmd: "make test", workdir: "/work/shop/api" }))];
+    const [item] = calls(session("codex").read(lines, 0, { running: true }).items);
+    expect(callDetail(item!, lines[0])).toMatchObject({ input: { kind: "command", cwd: "/work/shop/api" }, output: null });
+  });
+
+  test("a wake-up fires when its result says, and one that was refused never does", () => {
+    const wake = (result: object[]) => calls(read("claude", [claude.call(1, "wake", "ScheduleWakeup", { delaySeconds: 60, reason: "check CI", prompt: "go on" }), ...result]))[0]!;
+    expect(wakeAt(wake([claude.result(2, "wake", "Next wakeup scheduled for 10:20:06 (in 1205s).")]))).toBe(ms(1) + 1_205_000);
+    expect(wakeAt(wake([claude.result(2, "wake", "delaySeconds is too short", { is_error: true })]))).toBeNull();
+    expect(wakeAt(calls(read("claude", scene.claude))[0]!)).toBeNull();
+  });
+
   test("a script replaced by the call it made stays in the same block", () => {
     const names = new Map<string, string>();
     const say = codex.text(0, "Looking.");
@@ -278,6 +292,22 @@ describe("which calls are folded", () => {
       .toEqual(["message", "folded slow", "answer"]);
   });
 
+  test("a browser clock that is ahead moves no call above the message it answers", () => {
+    const reader = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
+    const [asked, ...work] = reader.feed([
+      claude.person(0, "Find it."), claude.call(3, "one", "Bash", { command: "ls src" }), claude.result(4, "one", "a"),
+      claude.call(6, "two", "Read", { file_path: "/a" }), claude.result(7, "two", "b"), claude.text(9, "Found."),
+    ].map((record) => JSON.stringify(record)), 0).items;
+    for (const skew of [0, 5, 60]) {
+      const sent: MessageItem = {
+        kind: "message", key: "msg:1", anchorKey: null, at: ms(0) + skew * 1_000, from: "person", name: "", conversationId: null, text: "Find it.",
+        pictures: [], files: [], entry: null, sent: {}, browserTime: true,
+      };
+      const { items } = projectRows([{ item: sent, src: asked!.src }, ...work.map((entry) => ({ entry }))], { running: false });
+      expect(items.map((item) => item.kind)).toEqual(["message", "call", "call", "answer"]);
+    }
+  });
+
   test("results out of order change no block", () => {
     const start = [claude.person(0, "Go"), claude.call(1, "one", "Bash", { command: "a" }), claude.call(1, "two", "Bash", { command: "b" })];
     const results = [claude.result(3, "one", "1"), claude.result(2, "two", "2")];
@@ -339,6 +369,21 @@ describe("how a call ends", () => {
     expect(calls(read("codex", [
       codex.item(1, 2, { type: "CommandExecution", id: "one", command: ["bash", "-lc", "rm a"], status: "declined" }),
     ]))[0]!.state).toBe("cancelled");
+  });
+
+  const quote = "<oai-mem-citation>\n<citation_entries>\nMEMORY.md:1-2|note=[x]\n</citation_entries>\n<rollout_ids>\n</rollout_ids>\n</oai-mem-citation>";
+  const verdict = "VERDICT: APPROVE\n\nSummary: the total is right.";
+  for (const [name, card, closing] of [
+    ["quoted memory", "mem-citation", `Done.\n\n${quote}`], ["a review", "review", verdict], ["a long paste", "blob", "x".repeat(20_001)],
+  ] as const) test(`a turn whose answer ends in ${name} ends there, and says how long it took`, () => {
+    const turn = (type: string, at: number, extra: object = {}) => ({ type: "event_msg", timestamp: clock(at), payload: { type, turn_id: `t-${at}`, ...extra } });
+    const items = read("codex", [
+      turn("user_message", 0, { message: "Check it." }), codex.fn(1, "lost", "exec_command", { cmd: "sleep 9" }),
+      { type: "response_item", timestamp: clock(40), payload: { type: "message", id: "last", role: "assistant", content: [{ type: "output_text", text: closing }] } },
+      turn("task_complete", 41, { last_agent_message: "Done." }), turn("user_message", 50, { message: "And now?" }), codex.fn(51, "next", "exec_command", { cmd: "ls" }),
+    ], { running: true });
+    expect(items.filter((item) => item.kind === "card")).toMatchObject([{ card: { kind: card }, turnMs: 41_000 }]);
+    expect(calls(items).map((item) => [item.id, item.state])).toEqual([["lost", "unknown"], ["next", "running"]]);
   });
 
   test("a turn the provider refused says so", () => {

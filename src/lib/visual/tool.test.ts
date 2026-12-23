@@ -61,6 +61,7 @@ test.each([
   [{ kind: "mermaid", data: { a: 1 } }, "data: "],
   [{ kind: "mermaid", data: "gantt\n  title x" }, "data must begin with"],
   [{ kind: "mermaid", data: "flowchart TD\n```\n<script>" }, "data holds a ``` line"],
+  [{ kind: "mermaid", data: "flowchart TD\nA@{\n  a: &a [x]\n  label: [*a, *a]\n}\nA --> B" }, "data repeats a YAML value by name"],
   [{ kind: "mermaid", data: ["flowchart TD", ...Array(DIAGRAM_LIMITS.sourceLines).fill("  A --> B")].join("\n") }, `data has ${DIAGRAM_LIMITS.sourceLines + 1} lines`],
 ] as const)("a refusal names the field that is wrong: %j", (args, start) => {
   const error = refused(args);

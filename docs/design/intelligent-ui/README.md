@@ -14,7 +14,7 @@ inside one message.
 | Block | Drawn as | Limits |
 |---|---|---|
 | ```` ```chart ```` with one JSON object | Line, bar (grouped or stacked), area or scatter chart: axes, tooltip, a legend that hides a series, a table view | 16 KiB, 8 series, 400 points per series and 2,000 in all, strings of 120 characters, numbers within 1e15 |
-| ```` ```mermaid ```` | `flowchart`/`graph`, `sequenceDiagram`, `stateDiagram-v2`, laid out in a sandboxed frame and shown as an image | 4 KiB and 50 lines; flowchart 50 nodes and 40 edges, sequence 60 entries and 12 participants, state 20 nodes and 25 edges; 2 s per render |
+| ```` ```mermaid ```` | `flowchart`/`graph`, `sequenceDiagram`, `stateDiagram-v2`, laid out in a sandboxed frame and shown as an image | 4 KiB and 50 lines; flowchart 50 nodes and 40 edges, sequence 60 entries and 12 participants, state 20 nodes and 25 edges; 2 s per render; no YAML value repeated by name |
 | A pipe table | The same table with sortable columns (text, number, date) and the first column pinned | 500 rows; a table with unequal rows is not sortable |
 | ```` ```timeline ```` | Events with a time, a label, a note and a state word | 40 events |
 | ```` ```metrics ```` | One to six figures with a change and what it is measured against | 6 items |
@@ -59,6 +59,11 @@ The set of components is fixed and first-party. Nothing from a transcript become
 built from checked numbers, and a diagram is drawn only inside a sandboxed frame with no credentials and comes back
 as an image. The frame's renderer is served from `/diagram-frame/`, which the proxy admits without credentials after
 the Host check. `src/components/feed/visual/evidence/driver.ts` holds the hostile cases.
+
+The frame shares the page's thread, so the 2 s limit cannot stop a renderer that is busy. Mermaid reads a diagram's
+front matter and its `@{…}` data as YAML, where a value named once (`&a`) and repeated (`*a`) can grow to millions of
+copies from a few hundred characters. A diagram that repeats a value by name is therefore refused before it reaches
+the frame, in a block and in `show_visual`. Plain front matter, such as a title, is drawn.
 
 A block that cannot be drawn keeps its text under one line that says why: the data is invalid, the block was cut off,
 it is too large, there are too many, the type is not supported, or drawing took too long.

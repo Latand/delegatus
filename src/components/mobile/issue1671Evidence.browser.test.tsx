@@ -3153,6 +3153,11 @@ const readInk = (page: Page) => page.evaluate((): InkReading => {
    operator does. */
 async function openTheRun(page: Page, cdp: CDPSession, phone: boolean): Promise<void> {
   for (const line of [page.locator("[data-block-line]").last(), page.locator("[data-call] .tl-line", { hasText: "Run the board tests" })]) {
+    /* The opened run ends under the way back, where a finger would press that instead. */
+    if (await line.evaluate((row) => row.closest("[data-call]") !== null)) {
+      await line.evaluate((row) => row.scrollIntoView({ block: "center" }));
+      await feedAtRest(page);
+    }
     const r = await line.boundingBox();
     if (!r) throw new Error("the run's line is not on screen");
     if (phone) await touch(cdp, [[r.x + r.width / 2, r.y + r.height / 2]]);

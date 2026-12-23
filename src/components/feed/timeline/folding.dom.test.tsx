@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 
 import { setLocale } from "@/lib/i18n";
 import { publishConversationAvailability } from "@/lib/mcp/availability";
+import { fmtWakeClock } from "@/components/wakeupFormat";
 
 import { claudePhoneRowLines, codexPhoneRowLines, ENV_PREFIXED_COMMAND, FAILING_STDERR, SUBSTITUTION_COMMAND, WRAPPED_COMMAND } from "../__fixtures__/codexPhoneRows";
 import { createFeedSession } from "../parse";
@@ -265,6 +266,18 @@ test("the same work reads the same from both engines, line for line", () => {
   const codex = read("codex");
   expect(codex.length).toBeGreaterThan(18);
   expect(codex).toEqual(read("claude"));
+});
+
+test("a scheduled wake-up says on its line when it fires, in the reader's language", () => {
+  const { host, draw } = feed("claude");
+  draw([
+    json({ type: "assistant", uuid: "wake", timestamp: at(1), message: { role: "assistant", content: [{ type: "tool_use", id: "wake", name: "ScheduleWakeup", input: { delaySeconds: 1200, reason: "check CI", prompt: "go on" } }] } }),
+    ...WRITE.claude.end(2, "wake", "Next wakeup scheduled for 09:20:01 (in 1200s)."),
+  ], true);
+  const time = fmtWakeClock(Date.parse(at(1)) + 1_200_000, "en");
+  expect(call(host, "wake")!.querySelector("[data-call-outcome]")!.textContent).toBe(`· at ${time}`);
+  flushSync(() => setLocale("uk"));
+  expect(call(host, "wake")!.querySelector("[data-call-outcome]")!.textContent).toBe(`· о ${time}`);
 });
 
 test("a command is titled by what it runs, and opens to the command as it ran", () => {

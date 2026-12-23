@@ -8,6 +8,7 @@ import { MOBILE_LAYOUT_QUERY, mobileLayoutViewport } from "@/lib/attention/eligi
 import { en } from "@/lib/i18n/en";
 import { setLocale, translate } from "@/lib/i18n";
 
+import { hhmm } from "../../utils";
 import { CodeBlock } from "../markdown";
 import type { AnswerItem } from "../items";
 import { buildFeed, createFeedSession, type Item } from "../parse";
@@ -153,6 +154,22 @@ for (const [surface, viewportName] of [["phone", "narrowPhone"], ["desktop", "de
   });
 }
 
+/* Claude's own sentence says when a limit ends and what to change; nothing else on the row does. */
+for (const surface of ["narrowPhone", "desktop"] as const) for (const [code, words, reason] of [
+  ["rate_limit", "You've hit your session limit · resets 3pm", "other"],
+  ["server_error", "API Error: 529 Overloaded. Try again in a moment.", "other"],
+  ["invalid_request", "Prompt is too long", "other"],
+  ["authentication_failed", "Please run /login · your session has ended", "auth"],
+] as const) test(`${surface}: a failed Claude turn says the provider's own words: ${words}`, () => {
+  setViewport(surface);
+  const line = JSON.stringify({ type: "assistant", uuid: "e-1", timestamp: "2026-09-20T02:49:12.136Z", isApiErrorMessage: true, error: code, message: { role: "assistant", model: "<synthetic>", content: [{ type: "text", text: words }] } });
+  const { items } = createFeedSession({ engine: "claude", fmt: "claude", cwd: null, showSvc: false, lineFilter: "" }).feed([line], 0);
+  const row = mount(<Timeline entries={items} />).querySelector(`[data-turn-error="${reason}"]`)!;
+  expect(row.querySelector(".tl-notice-text")!.textContent).toStartWith(words);
+  expect(row.textContent).not.toContain(en["render.turnFailedBody"]);
+  if (reason === "auth") expect(row.textContent).toContain(en["render.turnFailedAuthHint"]);
+});
+
 /*
  * Rendered sentinels, review round 2. Round 1 answered a leak with more
  * patterns and more shapes kept arriving, so the row stopped echoing the
@@ -267,6 +284,31 @@ for (const surface of ["narrowPhone", "desktop"] as const) {
     expect(copyOf(block)).toHaveLength(1);
   });
 }
+
+/* Where a command ran, when, and its exit code are known also of one that printed nothing. */
+for (const surface of ["narrowPhone", "desktop"] as const) for (const engine of ["claude", "codex"] as const) test(`${surface}: an opened ${engine} command says its exit code, its times and its folder`, () => {
+  setViewport(surface);
+  const [from, to] = ["2026-09-02T13:44:01Z", "2026-09-02T13:44:04Z"];
+  const lines = engine === "codex" ? [
+    { type: "response_item", timestamp: from, payload: { type: "function_call", call_id: "c1", name: "exec_command", arguments: JSON.stringify({ cmd: "make test", workdir: "/work/shop" }) } },
+    { type: "response_item", timestamp: to, payload: { type: "function_call_output", call_id: "c1", output: "Chunk ID: 1\nWall time: 3 seconds\nProcess exited with code 2\nOutput:\n" } },
+  ] : [
+    { type: "assistant", uuid: "a-1", timestamp: from, message: { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "cd /work/shop && make test" } }] } },
+    { type: "user", uuid: "u-1", timestamp: to, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", is_error: true, content: "Exit code 2" }] } },
+  ];
+  const { items } = createFeedSession({ engine, fmt: engine, cwd: null, showSvc: false, lineFilter: "" }).feed(lines.map((line) => JSON.stringify(line)), 0);
+  const host = mount(<Timeline entries={items} engine={engine} />);
+  flushSync(() => host.querySelector<HTMLButtonElement>('[data-call="c1"] .tl-failed')!.click());
+  const facts = host.querySelector("[data-detail-facts]")!;
+  expect([...facts.children].map((fact) => fact.textContent)).toEqual(["exit code 2", `${hhmm(from)}–${hhmm(to)}`, "/work/shop"]);
+  expect(facts.querySelector("button")!.getAttribute("aria-label")).toBe(en["conversation.detail.copyFolder"]);
+});
+
+for (const surface of ["narrowPhone", "desktop"] as const) test(`${surface}: a card that closed the turn says how long the turn took`, () => {
+  setViewport(surface);
+  const citation = { kind: "mem-citation", ts: "2026-09-02T13:44:00Z", entries: [], rolloutIds: [], raw: "", truncated: false } as unknown as Item;
+  expect(mount(<TimelineItem item={citation} responseDurationMs={76_000} />).querySelector("[data-response-duration]")!.textContent!.replace(/\s/gu, " ")).toBe("turn 1 min 16 s");
+});
 
 test("a long own message opens at its beginning and whole on a press", () => {
   const text = `${"A sentence of the request. ".repeat(40)}The last words.`;

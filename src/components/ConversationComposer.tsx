@@ -60,6 +60,7 @@ import { documentHidden } from "@/lib/client/hiddenTraffic";
 
 import { DormantView } from "./conversation/DormantView";
 import { ComposerBar, RECEIPTS_FIRST_ROW_CLOSING, type SendMenuAction } from "./ComposerBar";
+import { turnIsRunning } from "./turnDuration";
 import { publishPhoneVoiceSlot } from "./voiceCompanion/phoneVoiceStore";
 import { canMessageWithoutPane } from "./agentCapabilities";
 import { AgentControlStatus, AgentInterruptButton, AgentMoreMenu, useAgentControlActionsWith } from "./AgentControlStrip";
@@ -3857,6 +3858,13 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
        the reference: chips added after Send belong to the next message. */
     const chipsAtSubmit = options?.idleParallelFallback?.chips ?? (chipProject && !preserveDraft ? readTaskChips(chipProject) : []);
     const submittedContext = withSelectedTasks(composerSelectedContext(), taskChipRefs(chipsAtSubmit));
+    const turnAtSubmit = (): Pick<OutboxEntry, "intoTurn"> => {
+      const turn = structuredSession?.session.turn;
+      const runs = turn && turn !== "unknown" ? turn !== "idle" : turnIsRunning(file);
+      if (runs) return file.lastTurn?.endedAt === null ? { intoTurn: file.lastTurn.startedAt } : {};
+      /* An earlier message on its way will start a turn this one may wait for. */
+      return readOutbox(cardId).some((entry) => entry.state === "queued" || entry.state === "delivering") ? {} : { intoTurn: null };
+    };
     /**
      * The row, at the instant the operator pressed Send.
      *
@@ -3900,6 +3908,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           },
         } : {}),
         ...(preparing ? { preparing: true as const } : {}),
+        ...turnAtSubmit(),
         at: nowMs(),
         /* Submission watermark (finding 2): the echoes of this exact text that
            already exist, so a pre-existing identical message never retires this

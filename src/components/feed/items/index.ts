@@ -7,7 +7,7 @@ import type { ConversationItem } from "./types";
 export { callEvent, projectItems, projectRows, recordOf, type Projected, type Source } from "./project";
 export { markBlocks, type Block, type Row } from "./blocks";
 export { pageStart } from "./window";
-export { callDetail, type CallDetail, type CallInput } from "./detail";
+export { callDetail, wakeAt, type CallDetail, type CallInput } from "./detail";
 export { blockTitle, blockWork, callTitle, noticeTitle, unknownTitle } from "./titles";
 export type * from "./types";
 

@@ -400,6 +400,25 @@ test("composer follow-up stays after the answer while both echoes are pending", 
   expect(row.compareDocumentPosition(followUp) & dom.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
+/* No record is here yet: the message has this browser's clock, the calls and the answer the engine's. */
+test.each([0, 5, 60])("a message that began the turn stays above its live work with a browser clock %i s ahead", (skew) => {
+  const running = { ...file, lastTurn: { startedAt: Date.parse(AT(0)), endedAt: null } } as FileEntry;
+  enqueueOutbox(CONVERSATION_ID, { id: "began", text: "Fix issue 1100", images: 0, at: Date.parse(AT(0)) + skew * 1_000, intoTurn: null });
+  const { host } = render(undefined, running);
+  const kinds = [...host.querySelectorAll<HTMLElement>("[data-feed-kind]")].map((row) => row.dataset.feedKind);
+  expect(kinds[0]).toBe("user");
+  expect(kinds.filter((kind) => kind === "user")).toHaveLength(1);
+  expect(kinds).toContain("answer");
+});
+
+test("a message sent into the running turn waits under its live work with a browser clock behind", () => {
+  const running = { ...file, lastTurn: { startedAt: Date.parse(AT(0)), endedAt: null } } as FileEntry;
+  enqueueOutbox(CONVERSATION_ID, { id: "waits", text: "And the docs", images: 0, at: Date.parse(AT(0)) - 60_000, intoTurn: Date.parse(AT(0)) });
+  const { host } = render(undefined, running);
+  const kinds = [...host.querySelectorAll<HTMLElement>("[data-feed-kind]")].map((row) => row.dataset.feedKind);
+  expect(kinds.at(-1)).toBe("user");
+});
+
 test("one host message keeps prose before its same-timestamp tool", () => {
   const liveTurn = projectRuntimeLiveTurnItem(null, "one-message", {
     type: "assistant", uuid: "one-message-prose", message: { content: [

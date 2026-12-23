@@ -320,6 +320,31 @@ test("the transcript's own record is adopted into the row the operator already h
   host.remove();
 });
 
+/* The person's computer can run ahead of the one the agent works on. */
+test.each([0, 5, 60])("a browser clock %i s ahead leaves the message above the work it started, before and after its record", async (skew) => {
+  const began = Date.now();
+  const at = (second: number) => new Date(began + second * 1_000).toISOString();
+  const running = { ...file, lastTurn: { startedAt: began, endedAt: null } } as FileEntry;
+  const feed = () => <LogFeed file={running} showSvc={false} lineFilter="" onStatus={() => {}} paused={false} follow={false} setFollow={() => {}} />;
+  const call = (second: number, id: string) => JSON.stringify({ type: "response_item", timestamp: at(second), payload: { type: "function_call", call_id: id, name: "exec_command", arguments: JSON.stringify({ cmd: `echo ${id}` }) } });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root: Root = createRoot(host);
+  /* Sent while no turn ran, so it waits for none, whatever the clocks say. */
+  enqueueOutbox(CARD, { id: "key-skew", text: "Find it.", images: 0, at: began + skew * 1_000, intoTurn: null });
+  updateOutbox(CARD, "key-skew", { state: "delivering", operationId: "operation-skew" });
+  await settle(() => root.render(feed()));
+  expect(readOutbox(CARD)[0]).toMatchObject({ intoTurn: null });
+  const kinds = () => [...host.querySelectorAll("[data-feed-kind]")].map((row) => (row as HTMLElement).dataset.feedKind);
+  expect(kinds()).toEqual(["user"]);
+  await settle(() => { lines = [codexStructuredUserLine(at(0), "Find it.", deliveryDedupToken("operation-skew")), call(3, "one"), call(6, "two"), codexAgentLine(at(9), "Found.")]; });
+  await settle(() => root.render(feed()));
+  expect(kinds()).toEqual(["user", "block", "answer"]);
+  expect(reading(host).rows).toBe(1);
+  await act(async () => root.unmount());
+  host.remove();
+});
+
 test("an attachment-bearing submission paints its final row before its payload is durable", async () => {
   const host = document.createElement("div");
   document.body.append(host);
@@ -480,6 +505,8 @@ test("every submission path paints the same final-form row", async () => {
 
   /* Three submissions, three rows, one rendering. */
   expect(readOutbox(CARD)).toHaveLength(3);
+  /* The first found the agent idle. The next two may wait for the turn it starts. */
+  expect(readOutbox(CARD).map((entry) => entry.intoTurn)).toEqual([null, undefined, undefined]);
   expect(host.querySelectorAll("[data-message-row]")).toHaveLength(3);
   expect(new Set(renderings).size).toBe(1);
   await act(async () => root.unmount());

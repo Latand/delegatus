@@ -13,6 +13,7 @@ import { drawingRoom, openingLeft, readBoxes, shownScale } from "./diagramView";
 import { checkDiagramSvg, withDiagramGround } from "./diagramSvg";
 import { comparison } from "./cards";
 import { axisTitle, splitTitle } from "./Chart";
+import { REPEATED_NAMES } from "./evidence/repeatedNames";
 import { drawnBlocks, replayTranscript, sourceCauses, type Drawn } from "./replayHarness";
 import { parseCompare, parseMetrics, parseTimeline } from "@/lib/visual/schemas";
 
@@ -362,6 +363,19 @@ describe("diagram limits and the SVG allow-list", () => {
     expect(diagramInputRefusal("flowchart TD\n  A --> B")).toBeNull();
     expect(diagramInputRefusal(`flowchart TD\n${"  A --> B\n".repeat(50)}`)).toBe("source_lines");
     expect(diagramInputRefusal(`flowchart TD\n  A[${"x".repeat(DIAGRAM_LIMITS.sourceBytes)}]`)).toBe("source_bytes");
+  });
+
+  test.each(REPEATED_NAMES.map(({ name, source }) => [name, source] as const))("text whose YAML repeats a value by name never reaches the renderer: %s", (_, source) => {
+    expect(source.length).toBeLessThan(500);
+    expect(diagramInputRefusal(source)).toBe("source_names");
+  });
+
+  test("a title, a node's own settings and the signs of YAML names elsewhere are drawn", () => {
+    for (const source of [
+      "---\ntitle: Orders & *refunds*\nconfig:\n  theme: dark\n---\nflowchart TD\n  A --> B",
+      "flowchart TD\n  A@{ shape: rounded, label: \"Save *now*\" } --> B & C",
+      "flowchart TD\n  A[\"&copy; *shop*\"] --> B",
+    ]) expect(diagramInputRefusal(source)).toBeNull();
   });
 
   const svg = (inner: string, attributes = "") => `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80" ${attributes}><title>Lane schema</title>${inner}</svg>`;

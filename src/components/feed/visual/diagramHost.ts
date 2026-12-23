@@ -1,5 +1,5 @@
 import {
-  DIAGRAM_FRAME_BASE, DIAGRAM_FRAME_ENTRY, DIAGRAM_FRAME_SANDBOX, DIAGRAM_LIMITS,
+  DIAGRAM_FRAME_BASE, DIAGRAM_FRAME_ENTRY, DIAGRAM_FRAME_SANDBOX, DIAGRAM_LIMITS, diagramRepeatsByName,
   type DiagramBox, type DiagramReply, type DiagramRequest, type DiagramTheme,
 } from "@/diagram-frame/protocol";
 
@@ -50,6 +50,7 @@ function sourceId(source: string): number {
 export function diagramInputRefusal(source: string): string | null {
   if (new TextEncoder().encode(source).length > DIAGRAM_LIMITS.sourceBytes) return "source_bytes";
   if (source.split("\n").length > DIAGRAM_LIMITS.sourceLines) return "source_lines";
+  if (diagramRepeatsByName(source)) return "source_names";
   return null;
 }
 

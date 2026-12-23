@@ -5,6 +5,7 @@ import { useMemo, useState, type ReactNode } from "react";
 import { useLocale } from "@/lib/i18n";
 import { mcpLinkLabel, type McpCallLink } from "@/lib/mcp/presentation";
 
+import { hhmm } from "../../utils";
 import { DiffCard } from "../cards/DiffCard";
 import { callDetail, type CallItem } from "../items";
 import { useRawLine } from "../rawLine";
@@ -60,6 +61,21 @@ export function EntityLinks({ links }: { links: readonly McpCallLink[] }) {
   );
 }
 
+/** How a call ended, when it ran and where: known also of one that printed nothing. */
+function Facts({ item, exitCode, cwd }: { item: CallItem; exitCode: number | null; cwd: string }) {
+  const { t } = useLocale();
+  const from = hhmm(item.at);
+  const to = item.at === null || item.durationMs === null ? "" : hhmm(item.at + item.durationMs);
+  if (!from && exitCode === null && !cwd) return null;
+  return (
+    <div className="tl-detail-facts" data-detail-facts="">
+      {exitCode === null ? null : <span>{t("conversation.detail.exit", { code: exitCode })}</span>}
+      {from ? <span>{to && to !== from ? `${from}–${to}` : from}</span> : null}
+      {cwd ? <span className="tl-detail-folder"><code>{cwd}</code><CopyIcon text={cwd} label={t("conversation.detail.copyFolder")} /></span> : null}
+    </div>
+  );
+}
+
 export function CallDetailView({ item, outputOnly = false }: { item: CallItem; outputOnly?: boolean }) {
   const { t } = useLocale();
   const { phone } = useTimeline();
@@ -76,6 +92,7 @@ export function CallDetailView({ item, outputOnly = false }: { item: CallItem; o
   return (
     <div data-call-detail={item.id}>
       <EntityLinks links={item.links} />
+      <Facts item={item} exitCode={output?.exitCode ?? null} cwd={input?.kind === "command" ? input.cwd : ""} />
       {input?.kind === "changes" ? <DiffCard body={{ type: "diff", files: [...input.files], filesTruncated: input.more }} /> : null}
       {(input?.kind === "command" || fields.length || text || errors || item.pictures.length || nothing) ? (
         <div className="tl-detail">
@@ -89,8 +106,7 @@ export function CallDetailView({ item, outputOnly = false }: { item: CallItem; o
             </Section>
           ) : null}
           {text ? (
-            <Section title={output?.exitCode ? `${t("conversation.detail.output")} · ${t("conversation.detail.exit", { code: output.exitCode })}` : t("conversation.detail.output")}
-              copy={text} copyLabel={t("tools.copyOutput")} data-detail-output="">
+            <Section title={t("conversation.detail.output")} copy={text} copyLabel={t("tools.copyOutput")} data-detail-output="">
               <LongText text={text} fromEnd={failed} truncated={output?.truncated} />
             </Section>
           ) : null}

@@ -8,6 +8,7 @@ import { openFixture, serveEvidenceFixture } from "@/components/kanban/issue1695
 
 import { componentSpans } from "@/lib/visual/componentSpans";
 
+import { REPEATED_NAMES } from "./repeatedNames";
 import { examples, laneSchema, REAL_TEXT, sequence, stateDiagram, type Engine, type Lang } from "./examples";
 
 /*
@@ -1066,7 +1067,7 @@ async function drawAll(page: Page, sources: string[]): Promise<{ state: string |
 }
 
 /** Elements added to the host document outside the application root while diagrams render. */
-async function watchHost(page: Page): Promise<() => Promise<{ outsideRoot: string[]; styles: number; hostSvg: number }>> {
+async function watchHost(page: Page): Promise<() => Promise<{ outsideRoot: string[]; styles: number; hostSvg: number; longestGapMs: number }>> {
   await page.evaluate(() => {
     const added: string[] = [];
     let styles = 0;
@@ -1078,9 +1079,12 @@ async function watchHost(page: Page): Promise<() => Promise<{ outsideRoot: strin
       }
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });
-    Object.assign(window, { llvHostWatch: () => ({ outsideRoot: added, styles, hostSvg: document.querySelectorAll("svg.flowchart, svg[aria-roledescription]").length }) });
+    let longestGapMs = 0;
+    let last = performance.now();
+    setInterval(() => { const now = performance.now(); longestGapMs = Math.max(longestGapMs, Math.round(now - last)); last = now; }, 10);
+    Object.assign(window, { llvHostWatch: () => ({ longestGapMs, outsideRoot: added, styles, hostSvg: document.querySelectorAll("svg.flowchart, svg[aria-roledescription]").length }) });
   });
-  return () => page.evaluate(() => (window as unknown as { llvHostWatch: () => { outsideRoot: string[]; styles: number; hostSvg: number } }).llvHostWatch());
+  return () => page.evaluate(() => (window as unknown as { llvHostWatch: () => { outsideRoot: string[]; styles: number; hostSvg: number; longestGapMs: number } }).llvHostWatch());
 }
 
 export async function measureSafety(browser: Browser, server: VisualEvidenceServer, out: string): Promise<{ failures: string[]; result: Record<string, unknown> }> {
@@ -1168,6 +1172,22 @@ export async function measureSafety(browser: Browser, server: VisualEvidenceServ
       const stray = outsideManifest(requests, since);
       if (stray.length) failures.push(`requests outside the manifest: ${stray.join(", ")}`);
       if (pageErrors.length) failures.push(`safety page errors: ${pageErrors.join(" | ")}`);
+    } finally { await context.close(); }
+  }
+
+  /* A few hundred bytes of YAML that stand for millions of values: each ends in
+     the failure row, the page never stops, and the diagram after them is drawn. */
+  {
+    const { context, page, pageErrors } = await open(browser, server, "view=bench&engine=claude", 1440, "light", "en");
+    try {
+      const watch = await watchHost(page);
+      const states = await drawAll(page, [...REPEATED_NAMES.map((attack) => attack.source), "flowchart TD\n  After --> Them"]);
+      const { longestGapMs } = await watch();
+      result.repeatedNames = { longestGapMs, states: states.map((state, at) => ({ name: REPEATED_NAMES[at]?.name ?? "a neighbour", ...state })) };
+      if (states.slice(0, -1).some((state) => !state.raw)) failures.push(`YAML that repeats a value by name reached the renderer: ${JSON.stringify(states)}`);
+      if (states.at(-1)?.state !== "drawn") failures.push("the diagram beside YAML that repeats a value by name is not drawn");
+      if (longestGapMs > DIAGRAM_LIMITS.deadlineMs) failures.push(`YAML that repeats a value by name held the page for ${longestGapMs} ms`);
+      if (pageErrors.length) failures.push(`page errors: ${pageErrors.join(" | ")}`);
     } finally { await context.close(); }
   }
 

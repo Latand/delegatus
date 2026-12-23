@@ -66,6 +66,11 @@ arrived after text that began later. Such a call goes back to where it began.
 It joins the folded block there, and neither opens nor splits it. A block is
 named after the item before it, so a late first call keeps the block the same.
 
+A message with no record yet has only the browser's clock, which can be ahead of
+the agent's machine. No call moves above such a message, and once its record is
+here the record's time is used. Whether the message waits for a running turn is
+noted when it is sent (`intoTurn` in the outbox), so no clocks are compared.
+
 ## The feed
 
 `Timeline.tsx` draws a list of rows from the items; `LogFeed.tsx` keeps the
@@ -218,6 +223,9 @@ under its status line; what is refused before it became a message stays in the f
 | Opening in a terminal, compacting | desktop: ⋯ in the field; phone: ⋯ in the header |
 | Floating voice head in a conversation | the row over the field; "Show voice" under ⋯ in the header |
 | Agent's status over the field | the live point at the end of the line |
+| Folder, exit code, start and end time on a command's card | the first row of the opened call, also when the command printed nothing |
+| Card of a scheduled wake-up: the time | the call's line, "Wake up later: check CI · at 14:20" |
+| The same card: its countdown, the mark that a later one replaced it, its own "wake-up plan" heading | removed; the reason and the prompt are in the opened call |
 
 ## Records and items
 
@@ -232,18 +240,18 @@ reader's language (`titles.ts`, en and uk).
 | call: read | `Read` | command `cat`, `nl`, `head`, `tail`, `sed -n` | Read bank.ts, lines 1–40 | path or command; content |
 | call: search, list | `Grep`, `Glob`, or the command | command `rg`, `grep`, `ls`, `find`, `tree` | Search "paidAt" in src | pattern or command; matches |
 | call: edit | `Edit`, `MultiEdit`, `Write`, `NotebookEdit` | `FileChange`, `apply_patch` | Edit bank.ts (+34 −12) | the changed lines |
-| call: command | `Bash` | `CommandExecution`, `exec_command`, `local_shell_call` | Claude's description, else Command bun test | whole command, folder, output, exit code |
+| call: command | `Bash` | `CommandExecution`, `exec_command`, `local_shell_call` | Claude's description, else Command bun test | exit code, time, folder; whole command; output |
 | call: web | `WebSearch`, `WebFetch` | `Extension` `web.*`, `WebSearch`, `web_search_call` | Web search "…", Open web page: … | request; results |
 | call: MCP | `mcp__server__tool` | `McpToolCall`, `mcp_tool_call_*`, `function_call` with an MCP namespace | catalog: find item; a Delegatus call by what it did, without ids | arguments; result |
 | call: agent | `Agent`, `Task`, `SendMessage`, Delegatus calls | `spawn_agent` and its family, `CollabAgentToolCall`, `SubAgentActivity`, Delegatus calls | Start agent: …, Message to agent: … | task; result; a link to the conversation |
 | call: plan | `TodoWrite`, `Task*`, plan mode | `update_plan` | Update plan | the plan |
 | call: picture | `Read` of a picture | `ImageView`, `view_image`, `ImageGeneration` | Look at picture: a.png | the picture |
-| call: background | `Monitor`, `TaskOutput`, `TaskStop`, `ScheduleWakeup`, `Cron*` | `wait`, `write_stdin`, `Sleep` | Wait for command output, Wake up later: … | arguments; output |
+| call: background | `Monitor`, `TaskOutput`, `TaskStop`, `ScheduleWakeup`, `Cron*` | `wait`, `write_stdin`, `Sleep` | Wait for command output, Wake up later: … · at 14:20 | arguments; output |
 | call: question, skill | `AskUserQuestion`, `Skill` | `request_user_input` | Question to you: … | arguments; answer |
 | call: script | none | `exec` with no recorded operation, or failed by itself | Script: first step | source; output |
 | call: unknown tool | any other name | any other name | Unknown tool: … | arguments; output |
-| notice | `compact_boundary`, interruption text, `api_error`, `isApiErrorMessage`, other `system` text | `context_compacted`, `compacted`, `turn_aborted`, `task_complete` with an error, review mode, role developer | Context compacted, Turn stopped, … | summary or text, where there is one |
-| card | review, quoted memory, long paste, mandate, voice turn | the same | its own | its own |
+| notice | `compact_boundary`, interruption text, `api_error`, `isApiErrorMessage`, other `system` text | `context_compacted`, `compacted`, `turn_aborted`, `task_complete` with an error, review mode, role developer | Context compacted, Turn stopped, … | summary or text, where there is one; a failed Claude turn says Claude's own words on its row |
+| card | review, quoted memory, long paste, mandate, voice turn | the same | its own; the one that closed the turn has its duration | its own |
 | unknown | any type outside the bookkeeping list | any type outside the bookkeeping list | Unknown record: … | the record |
 
 A call ends as done, failed (with its cause), cancelled (refused, or stopped by

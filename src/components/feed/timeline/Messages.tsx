@@ -228,8 +228,9 @@ export function NoticeRow({ item }: { item: NoticeItem }) {
         <div role="status">
           <div className="tl-line tl-failed"><b className="tl-whole font-semibold">{title}</b></div>
           <div className="tl-notice-text">
-            {t(auth ? "render.turnFailedAuthBody" : "render.turnFailedBody")}
-            {auth ? ` ${t("render.turnFailedAuthHint")}` : ""}
+            {/* The provider's own words, where the reader may show them: when the limit ends, what to change. */}
+            {item.text || t(auth ? "render.turnFailedAuthBody" : "render.turnFailedBody")}
+            {auth ? <>{item.text ? <br /> : " "}{t("render.turnFailedAuthHint")}</> : null}
             {item.failure?.code ? <> <code data-turn-error-code="">{item.failure.code}</code></> : null}
             {item.failure?.withheld ? ` · ${t("render.turnFailedWithheld")}` : ""}
           </div>
@@ -257,7 +258,7 @@ export function UnknownRow({ item }: { item: UnknownItem }) {
 export const PicturesRow = ({ item }: { item: PicturesItem }) => <Point tone="small"><div className="tl-card"><PictureRows pictures={item.pictures} /></div></Point>;
 
 export function CardRow({ item }: { item: CardItem }) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const { card } = item;
   if (card.kind === "voice") return <UserMessageRow text={card.input} copyText={card.input || card.delta} at={item.at} spoken={t("feed.voiceTurn")} transcript={card.delta} />;
   return (
@@ -268,6 +269,7 @@ export function CardRow({ item }: { item: CardItem }) {
           : card.kind === "mem-citation" ? <MemCitationCard item={card} />
           : <BlobCard bytes={card.bytes} text={card.text} />}
       </div>
+      {item.turnMs !== null ? <div className="tl-elapsed" data-response-duration="">{t("conversation.turn.took", { d: spellDuration(item.turnMs, locale, t) })}</div> : null}
     </Point>
   );
 }

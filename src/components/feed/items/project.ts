@@ -104,7 +104,7 @@ function read(entry: FeedEntry, item: Item, key: string): ConversationItem | nul
       ...base, kind: "notice", event: "turn-failed", text: item.text ?? "", label: "", count: 1, entry,
       failure: { reason: item.reason, code: item.code, withheld: item.withheld },
     };
-    case "review": case "voice": case "mandate": case "mem-citation": case "blob": return { ...base, kind: "card", card: item };
+    case "review": case "voice": case "mandate": case "mem-citation": case "blob": return { ...base, kind: "card", card: item, turnMs: entry.responseDurationMs ?? null };
     case "record": return { ...base, kind: "unknown", recordType: item.recordType, summary: item.summary, body: item.body, count: 1 };
     case "raw": return { ...base, kind: "unknown", recordType: item.processingError?.recordType ?? "", summary: item.processingError?.message ?? label(item.text), body: item.text, count: 1 };
     case "svc": return { ...base, kind: "unknown", recordType: item.text, summary: "", body: "", count: 1 };
@@ -211,7 +211,7 @@ function unwrapScripts(items: ConversationItem[]): ConversationItem[] {
 }
 
 const endsTurn = (item: ConversationItem): boolean =>
-  (item.kind === "answer" && item.turnMs !== null) || (item.kind === "notice" && (item.event === "interrupted" || item.event === "turn-failed"));
+  ((item.kind === "answer" || item.kind === "card") && item.turnMs !== null) || (item.kind === "notice" && (item.event === "interrupted" || item.event === "turn-failed"));
 
 /** A call with no result is running only while its own turn is. */
 function settle(items: ConversationItem[], running: boolean): ConversationItem[] {
@@ -234,7 +234,8 @@ const LATE_MAX = 200;
 /**
  * A call, and the figure one shows, belongs where it began. An engine can record it only when it ends,
  * after words that came later; put back, it joins the block it was part of and
- * neither splits that block nor starts one after the words.
+ * neither splits that block nor starts one after the words. A message timed by
+ * the browser holds its place: its clock is not the one that timed the call.
  */
 export function placeByStart(items: readonly ConversationItem[]): ConversationItem[] {
   const out: ConversationItem[] = [];
@@ -244,7 +245,7 @@ export function placeByStart(items: readonly ConversationItem[]): ConversationIt
       const floor = Math.max(0, out.length - LATE_MAX);
       for (; at > floor; at -= 1) {
         const before = out[at - 1]!;
-        if (before.at === null || before.at <= item.at) break;
+        if (before.at === null || before.at <= item.at || (before.kind === "message" && before.browserTime)) break;
       }
     }
     if (at === out.length) out.push(item);
