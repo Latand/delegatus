@@ -6760,7 +6760,11 @@ function publicationRepairProducerRefusal(pipeline: Pipeline, attempt: PipelineS
   if (!evidence || evidence.conversationId !== (worker.conversationId ?? null)
     || evidence.repairIdentity !== publicationRepairIdentity(pipeline, attempt)) return refusal;
   if (!worker.conversationId) return abandon("the producer has no conversation.");
-  const { active, durable } = evidence;
+  const { durable } = evidence;
+  // The activity read also answers false for a host ownership conflict. While
+  // the head waits for acceptance, only a confirmed exit proves that nothing
+  // can still write to the checkout; anything less is unknown activity.
+  const active = custodyPark && evidence.active === false && !evidence.dead ? null : evidence.active;
   const outstanding = ports.conversationDeliveryOutstanding?.(worker.conversationId) === true;
   const repairDeliverySettled = delivery?.state === "failed" && delivery.safeToReplace
     || delivery?.state === "unreserved" && delivery.safeToReplace && !repair?.requestedAt;
@@ -6779,8 +6783,7 @@ function publicationRepairProducerRefusal(pipeline: Pipeline, attempt: PipelineS
   // its own lifecycle can settle it later.
   if (outstanding && !canProceedWithUnrelatedHeldDelivery) return refusal;
   if (active === true) return refusal;
-  if (active === false && evidence.hostGone !== false
-    && (repair || !custodyPark || evidence.dead || durable?.turn !== "busy")) return abandon("the producer is gone or idle.");
+  if (active === false && evidence.hostGone !== false) return abandon("the producer is gone or idle.");
   const background = liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(now));
   const progressAt = durable?.lastRecordAt ?? durable?.message?.ts;
   // Before the head is accepted, a present host's background work can still
@@ -18054,10 +18057,8 @@ async function resolveDecision(
   if (pipeline.runs.some((run) => run.attempts.some((item) => item.activation))) {
     return { error: "the original stage activation is still reconciling", status: 409 };
   }
-  const survivor = pipelineSurvivorRefusal(pipeline);
-  if (survivor) return survivor;
-  const termination = unresolvedTerminationRefusal(attempt);
-  if (termination) return { error: termination, status: 409 };
+  const survivor = pipelineSurvivorRefusal(pipeline)?.error ?? unresolvedTerminationRefusal(attempt);
+  if (survivor) return { error: `${survivor}; ${SURVIVOR_NEXT_STEP}`, status: 409 };
   if (publicationDecision && (pipeline.delivery?.operation?.state === "running"
     || pipeline.delivery?.operation?.state === "pending")) {
     return { error: "the publication or its producer repair is still settling", status: 409 };
@@ -18098,8 +18099,11 @@ async function resolveDecision(
   return { pipeline, decisionAnswer: decision, replayed: false };
 }
 
+const SURVIVOR_NEXT_STEP = "repeat this action once those processes have ended";
+
 /** What does work, in the lane's present state, for a caller whose acceptedSha
- * was refused. Only a custody park takes any reviewed HEAD in place. */
+ * was refused. Only a custody park takes any reviewed HEAD in place, and the
+ * publisher pushes the passed commit only from a worktree that stands on it. */
 function refusedHeadNextStep(pipeline: Pipeline, head: string): string {
   const stage = currentStage(pipeline);
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
@@ -18115,7 +18119,11 @@ function refusedHeadNextStep(pipeline: Pipeline, head: string): string {
     || (attempt.state === "needs_decision" && attempt.verdict?.status === "needs_decision"))) {
     return "use resolve-decision to continue from the current head in a fresh attempt";
   }
-  return `omit acceptedSha to publish the passed commit ${shortId(pipeline.lastPassedCommit)}; later work needs a successor pipeline`;
+  if (head === pipeline.lastPassedCommit) return `omit acceptedSha to publish the passed commit ${shortId(head)}; later work needs a successor pipeline`;
+  if (pipeline.state === "needs_decision" && stage?.kind === "run" && !terminalReviewBudgetSpent(attempt, true)) {
+    return `use retry-stage to continue from the current head ${shortId(head)}`;
+  }
+  return "start a successor pipeline from the lane head";
 }
 
 /** Who may continue a needs_review lane (#1938): the creator, its project's
@@ -18589,8 +18597,11 @@ async function applyPipelinePatch(
     };
     // The guard records an abandoned repair as rejected, which would later
     // discard repair output. Acceptance keeps the head, so ask on a copy.
+    // A process an earlier stop could not end still writes to this checkout.
     const custodyProducerRefusal = (row: Pipeline): string | null => {
       const observed = structuredClone(row);
+      const survivor = pipelineSurvivorRefusal(observed)?.error;
+      if (survivor) return `${survivor}; ${SURVIVOR_NEXT_STEP}`;
       return publicationRepairProducerRefusal(observed, currentAttempt(observed, observed.cursor!.stageId)!, custodyProducer, ports);
     };
     if (moved || custodyAcceptance) {

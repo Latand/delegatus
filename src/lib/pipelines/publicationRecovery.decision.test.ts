@@ -1,9 +1,18 @@
 import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, savePipelines, pipelineRevision, rawPatchPipeline, entry, engineModule, finishReported } from "./engine.fixture";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { OPERATOR_PAUSE_RESUME_ACTOR } from "@/lib/pauseResumeActor";
+import { captureProcessIdentity } from "@/lib/processIdentity";
 import { current, fixture, stages, isolatePublicationGit } from "./publicationRecovery.fixture";
 
 isolatePublicationGit();
+
+/** A live process an earlier stop could not end. `end` waits for its exit. */
+function survivor(verifiable = true) {
+  const child = Bun.spawn(["sleep", "600"], { stdout: "ignore", stderr: "ignore" });
+  const identity = captureProcessIdentity(child.pid);
+  return { pid: child.pid, end: async () => { child.kill("SIGKILL"); await child.exited; },
+    record: { survivors: [verifiable ? identity : { ...identity, startIdentity: null }], error: "could not end the producer", recordedAt: "2026-12-23T00:00:00.000Z" } };
+}
 
 test("a passed replacement's custody refusal can be answered without resetting its checkout", async () => {
   const f = await fixture();
@@ -389,6 +398,7 @@ test("a reviewed commit made outside the attempt's worktree is accepted in place
     const parked = current();
     expect(parked.state).toBe("needs_decision");
     expect(parked.stateDetail).toContain(`commit ${head} was not created in the attempt worktree`);
+    f.h.ports.conversationTurnInterrupted = async () => "dead";
     const accepted = await rawPatchPipeline(parked.id, { action: "publish", acceptedSha: head }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
     expect(accepted.error).toBeUndefined();
     await tickPipelines([], f.h.ports);
@@ -455,7 +465,38 @@ test.each(["diverged", "rewound", "dirty", "replaced", "unknown", "unreadable"] 
     } finally { f.close(); }
   }, 30_000);
 
-test.each(["publication", "park", "creator", "delivery"] as const)("a rewritten head is not accepted when the %s changed during its verification", async changed => {
+for (const action of ["publish", "resolve-decision"] as const) {
+  test.each([["still running", 2], ["cannot be verified", 1]] as const)(
+    `a custody park refuses ${action} while a process of an unfinished stop %s (attempt %i)`, async (status, attempt) => {
+      const left = survivor(status === "still running");
+      const f = await fixture();
+      try {
+        const { parked, head, published, remoteTip, publish } = await rewrittenCustodyPark(f, "amended");
+        const row = current(); row.runs[0]!.attempts[attempt - 1]!.unresolvedTermination = left.record; savePipelines([row]);
+        const held = current();
+        const act = () => action === "publish" ? publish(head) : rawPatchPipeline(parked.id, { action, clientRequestId: "survivor",
+          answer: "Continue from the reviewed branch.", expectedStageId: "build", expectedAttempt: 2,
+          expectedRevision: pipelineRevision(held) }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+        const refused = await act();
+        expect(refused.status).toBe(409);
+        expect(refused.error).toContain(`pid ${left.pid} ${status === "still running" ? "is " : ""}${status}; repeat this action once those processes have ended`);
+        expect(current()).toEqual(held);
+        expect(await remoteTip()).toBe(published);
+
+        await left.end();
+        expect((await act()).error).toBeUndefined();
+        if (action === "resolve-decision") expect(current().runs[0]!.attempts).toHaveLength(3);
+        else {
+          await tickPipelines([], f.h.ports);
+          expect(current()).toMatchObject({ lastPassedCommit: head, publishedCommit: head, cursor: { stageId: "review" } });
+          expect(await remoteTip()).toBe(head);
+        }
+      } finally { await left.end(); f.close(); }
+    }, 30_000);
+}
+
+test.each(["publication", "park", "creator", "delivery", "survivor"] as const)("a rewritten head is not accepted when the %s changed during its verification", async changed => {
+  const left = changed === "survivor" ? survivor() : null;
   const f = await fixture();
   try {
     const { parked, head } = await rewrittenCustodyPark(f, "amended");
@@ -471,6 +512,7 @@ test.each(["publication", "park", "creator", "delivery"] as const)("a rewritten 
         // Queued after the producer read: only the check inside the lease sees it.
         let asked = 0;
         if (changed === "delivery") f.h.ports.conversationDeliveryOutstanding = () => ++asked > 1;
+        else if (left) row.runs[0]!.attempts[1]!.unresolvedTermination = left.record;
         else if (changed === "publication") row.publishedCommit = "a".repeat(40);
         else if (changed === "creator") row.srcConversationId = "conversation_successor";
         else row.stateDetail = "settling the stage push: another refusal";
@@ -481,28 +523,33 @@ test.each(["publication", "park", "creator", "delivery"] as const)("a rewritten 
     const lastPassed = current().lastPassedCommit;
     expect(await rawPatchPipeline(parked.id, { action: "publish", acceptedSha: head }, f.h.ports, creator)).toMatchObject(changed === "creator"
       ? { status: 403, error: expect.stringContaining("can repeat publish") }
-      : { status: 409, error: expect.stringContaining(changed === "delivery" ? "repeat this action after that turn ends" : "read it again") });
+      : { status: 409, error: expect.stringContaining(changed === "delivery" ? "repeat this action after that turn ends"
+        : changed === "survivor" ? "repeat this action once those processes have ended" : "read it again") });
     expect(raced).toBe(true);
     expect(current()).toMatchObject({ state: "needs_decision", lastPassedCommit: lastPassed });
-  } finally { f.close(); }
+  } finally { await left?.end(); f.close(); }
 }, 30_000);
 
 for (const action of ["resolve-decision", "publish"] as const) {
-  test.each(["ended", "idle", "gone", "expired", "dead-background", "running", "queued", "background", "recent"] as const)(
+  test.each(["ended", "idle", "gone", "expired", "dead-background", "conflict-ended", "running", "queued", "background", "recent", "conflict"] as const)(
     `a custody park admits ${action} only once the producer turn is over (%s)`, async producer => {
       const f = await fixture();
       try {
         const { parked, head, published, remoteTip, publish } = await rewrittenCustodyPark(f, "amended");
         const reportedAt = Date.parse(parked.runs[0]!.attempts[1]!.report!.at);
-        const held = ["running", "queued", "background", "recent"].includes(producer);
+        const held = ["running", "queued", "background", "recent", "conflict"].includes(producer);
+        // Two hosts claiming one conversation also read as inactive, with no
+        // interruption answer. Only a finished turn releases that park early.
+        const conflict = producer.startsWith("conflict");
         const dead = producer === "gone" || producer === "dead-background";
-        f.h.setConversationActive(producer === "running" ? true : dead ? false : null);
+        f.h.setConversationActive(producer === "running" ? true : dead || conflict ? false : null);
         f.h.ports.conversationTurnInterrupted = async () => producer === "idle" ? "idle" : dead ? "dead" : null;
         if (producer === "queued") f.h.ports.conversationDeliveryOutstanding = () => true;
         // The gone host is released inside the window, by its death alone.
-        if (producer !== "ended" && producer !== "gone") f.h.advanceWallClock(20 * 60_000);
+        const finished = producer === "ended" || producer === "conflict-ended";
+        if (!finished && producer !== "gone" && producer !== "conflict") f.h.advanceWallClock(20 * 60_000);
         const now = Date.parse(f.h.ports.now());
-        if (producer !== "ended") f.h.ports.durableTurnEvidence = async () => producer === "recent" || producer === "gone"
+        if (!finished) f.h.ports.durableTurnEvidence = async () => producer === "recent" || producer === "gone"
           ? { turn: "busy", message: { text: "still working", ts: now - 1_000 }, lastRecordAt: now - 1_000 }
           : producer.endsWith("background") ? { turn: "terminal", message: { text: "reported", ts: reportedAt }, lastRecordAt: reportedAt,
             backgroundTasks: [{ id: "custody-background", kind: "command", startedAt: reportedAt - 1_000, expiresAt: null }] }
@@ -564,7 +611,7 @@ test.each(["amended", "dirtied"] as const)("a head %s during the remote read is 
   } finally { f.close(); }
 }, 30_000);
 
-test.each(["running", "paused", "extra commit", "amended"] as const)(
+test.each(["running", "paused", "extra commit", "amended", "failed"] as const)(
   "a refused acceptedSha outside a custody park names an action the lane takes (%s)", async shape => {
     const f = await fixture();
     try {
@@ -582,16 +629,21 @@ test.each(["running", "paused", "extra commit", "amended"] as const)(
           const made = await f.execute("git", args, f.lane());
           expect(made.code, made.stderr).toBe(0);
         }
+      } else if (shape === "failed") {
+        await tickPipelines([f.h.finish("/codex/stage-1.jsonl", "fail", "one check is still red")], f.h.ports);
+        expect(current()).toMatchObject({ state: "needs_decision", runs: [{ attempts: [{ state: "failed" }] }, {}] });
       } else if (shape === "paused") expect((await patch({ action: "pause" })).error).toBeUndefined();
       const head = await f.git(f.lane(), "rev-parse", "HEAD");
       const before = current();
-      const next = parkedPublication ? "use resolve-decision" : shape === "paused" ? "use resume" : "wait for the stage";
+      const next = parkedPublication ? "use resolve-decision" : shape === "failed" ? "use retry-stage"
+        : shape === "paused" ? "use resume" : "wait for the stage";
       // An unmatched SHA and the real HEAD both lead to the same working action.
       for (const acceptedSha of ["f".repeat(40), head]) {
         const refused = await patch({ action: "publish", acceptedSha });
         expect(refused.status).toBe(409);
         expect(refused.error).toContain(next);
         expect(refused.error).not.toContain("publish acceptedSha=");
+        expect(refused.error).not.toContain("omit acceptedSha");
       }
       expect(current()).toEqual(before);
 
@@ -602,8 +654,31 @@ test.each(["running", "paused", "extra commit", "amended"] as const)(
         expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(head);
       } else {
         if (shape === "paused") expect((await patch({ action: "resume" })).error).toBeUndefined();
-        await f.finish();
+        if (shape === "failed") {
+          expect((await patch({ action: "retry-stage" })).error).toBeUndefined();
+          await tickPipelines([], f.h.ports);
+          expect(current().runs[0]!.attempts).toHaveLength(2);
+        }
+        await f.finish(shape === "failed" ? 2 : 1);
         expect(current()).toMatchObject({ lastPassedCommit: head, publishedCommit: head, cursor: { stageId: "review" } });
       }
     } finally { f.close(); }
   }, 30_000);
+
+test("a refused acceptedSha on a failed stage that committed nothing names the passed commit, which publishes", async () => {
+  const f = await fixture();
+  try {
+    await tickPipelines([f.h.finish("/codex/stage-1.jsonl", "fail", "nothing to change")], f.h.ports);
+    const parked = current();
+    const passed = parked.lastPassedCommit;
+    expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(passed);
+    const patch = (request: Parameters<typeof rawPatchPipeline>[1]) => rawPatchPipeline(parked.id, request, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+    const refused = await patch({ action: "publish", acceptedSha: "f".repeat(40) });
+    expect(refused).toMatchObject({ status: 409, error: expect.stringContaining("omit acceptedSha to publish the passed commit") });
+    expect(current()).toEqual(parked);
+    expect((await patch({ action: "publish" })).error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    expect(current().publishedCommit).toBe(passed);
+    expect(await f.git(f.remote, "rev-parse", parked.delivery!.target.branch)).toBe(passed);
+  } finally { f.close(); }
+}, 30_000);
