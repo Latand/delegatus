@@ -65,7 +65,7 @@ function observation(project: string, accountId: string, engine: "claude" | "cod
 
 /** A registry holding one idle conversation per named project, all on the
     account the migration is moving away from. */
-function registryWith(projects: readonly string[], engine: "claude" | "codex" = "codex"): { store: Registry; ids: Map<string, string> } {
+function registryWith(projects: readonly string[], engine: "claude" | "codex" = "codex", accountId = ORIGIN_ACCOUNT): { store: Registry; ids: Map<string, string> } {
   sequence = 0;
   const store = new AgentRegistry(
     path.join(SANDBOX, `registry-${crypto.randomUUID()}.json`),
@@ -73,7 +73,7 @@ function registryWith(projects: readonly string[], engine: "claude" | "codex" = 
     undefined,
     { sqliteMode: "off" },
   );
-  const observations = projects.map((project) => observation(project, ORIGIN_ACCOUNT, engine));
+  const observations = projects.map((project) => observation(project, accountId, engine));
   store.reconcileConversations(observations);
   const ids = new Map(observations.map((item, index) =>
     [projects[index]!, store.conversationForPath(item.path)!.id] as const));
@@ -415,6 +415,47 @@ test.each(["intact", "without its plan"] as const)("a switch to a project's fall
   expect(queuedTargets(drained.store, drained.ids)).toEqual(moves);
 });
 
+/* A hidden account no longer holds its work, so a message moves it to the
+   engine's default, unless that account is known to lack what work needs. */
+for (const binding of ["unbound", "bound"] as const) {
+  test.each(["intact", "unread", "without its plan", "without its token", "without its credentials"] as const)(`${binding}: a message of work on a hidden account finds the default account %s`, async (state) => {
+    const { createManagedClaudeAccount, setClaudeAccountInactive } = await import("@/lib/accounts/claude");
+    const { claudeSignIn } = await import("@/lib/accounts/claudeSignIn.fixture");
+    const create = (label: string, text: string | null) => {
+      const account = createManagedClaudeAccount(`${label} ${crypto.randomUUID().slice(0, 8)}`);
+      if (text !== null) fs.writeFileSync(path.join(account.home, ".credentials.json"), text, { mode: 0o600 });
+      return account.id;
+    };
+    const hidden = create("Hidden", claudeSignIn());
+    const target = create("Default", { intact: claudeSignIn(), unread: "{", "without its plan": claudeSignIn({ subscriptionType: null }),
+      "without its token": claudeSignIn({ ["access" + "Token"]: "" }), "without its credentials": null }[state]);
+    setClaudeAccountInactive(hidden, true);
+    if (binding === "bound") bind([hidden, target].map((accountId) => ({ project: ATLAS, accountId })), "claude");
+    const moves = { [ATLAS]: state === "intact" || state === "unread" ? target : null };
+
+    const sent = registryWith([ATLAS], "claude", hidden);
+    sent.store.setEngineRouting("claude", target);
+    sendToEach(sent.store, sent.ids);
+    expect(queuedTargets(sent.store, sent.ids)).toEqual(moves);
+
+    const held = registryWith([ATLAS], "claude", hidden);
+    held.store.setEngineRouting("claude", target);
+    held.store.holdDelivery(held.ids.get(ATLAS)! as never, "Continue the fixture.", "hidden-send", "text", [], null, {}, { reseatToActiveAccount: {} });
+    expect(queuedTargets(held.store, held.ids)).toEqual(moves);
+
+    const drained = registryWith([ATLAS], "claude", hidden);
+    drained.store.commitMigrationIntent({ engine: "claude", targetId: target, origin: "auto", scope: "all",
+      requestId: `drain-${crypto.randomUUID()}`, expectedRevision: drained.store.engineRouting("claude").revision });
+    expect(queuedTargets(drained.store, drained.ids)).toEqual(moves);
+
+    /* The operator's own engine-wide switch goes through whatever the sign-in lacks. */
+    const switched = registryWith([ATLAS], "claude", hidden);
+    operatorSwitch(switched.store, target, "active", "claude");
+    sendToEach(switched.store, switched.ids);
+    expect(queuedTargets(switched.store, switched.ids)).toEqual({ [ATLAS]: target });
+  });
+}
+
 for (const mode of ["off", "sqlite"] as const) {
   test(`${mode}: an engine-wide switch reaches hosted conversations at once and inactive ones with their next message`, () => {
     const filename = path.join(SANDBOX, `switch-${crypto.randomUUID()}.json`);
@@ -493,9 +534,9 @@ test("choosing another default account ends a switch still waiting for messages"
 const UNBOUND = "project-unbound";
 
 /** A spawn reserved on the birth account, settled as a fresh conversation. */
-function settleFreshSpawn(store: Registry, project: string): string {
+function settleFreshSpawn(store: Registry, project: string, engine: "claude" | "codex" = "codex"): string {
   const begun = store.beginSpawnRequest({
-    engine: "codex",
+    engine,
     cwd: `/checkouts/${project}`,
     accountId: ORIGIN_ACCOUNT,
     launchProfile: { cwd: `/checkouts/${project}`, project, title: `Settling ${project} worker` },
@@ -503,7 +544,7 @@ function settleFreshSpawn(store: Registry, project: string): string {
   if (begun.kind !== "created") throw new Error(`expected a fresh spawn, got ${begun.kind}`);
   const sessionId = crypto.randomUUID();
   const settled = store.settleSpawn(begun.receipt.launchId, {
-    key: { engine: "codex", sessionId },
+    key: { engine, sessionId },
     artifactPath: `/sessions/settled-${sessionId}.jsonl`,
     cwd: `/checkouts/${project}`,
     accountId: ORIGIN_ACCOUNT,
@@ -535,6 +576,21 @@ test("a settlement enrolls into an automatic drain when the project's own pool a
   const settled = settleFreshSpawn(store, ATLAS);
 
   expect(settlementOutcome(store, settled)).toEqual({ enrolledTo: TARGET, account: ORIGIN_ACCOUNT });
+});
+
+test.each(["intact", "without its plan"] as const)("a Claude spawn that settles into an automatic drain finds the target's sign-in %s", async (state) => {
+  const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
+  const { claudeSignIn } = await import("@/lib/accounts/claudeSignIn.fixture");
+  const target = createManagedClaudeAccount(`Drained ${crypto.randomUUID().slice(0, 8)}`);
+  const signIn = (over?: Record<string, unknown>) => fs.writeFileSync(path.join(target.home, ".credentials.json"), claudeSignIn(over), { mode: 0o600 });
+  signIn();
+  const { store, ids } = registryWith([ATLAS], "claude");
+  store.commitMigrationIntent({ engine: "claude", targetId: target.id, origin: "auto", scope: "all",
+    requestId: `drain-${crypto.randomUUID()}`, expectedRevision: store.engineRouting("claude").revision });
+  expect(queuedTargets(store, ids)).toEqual({ [ATLAS]: target.id });
+  if (state === "without its plan") signIn({ subscriptionType: null });
+  expect(settlementOutcome(store, settleFreshSpawn(store, ATLAS, "claude")))
+    .toEqual({ enrolledTo: state === "intact" ? target.id : null, account: ORIGIN_ACCOUNT });
 });
 
 test("a settlement whose project forbids the drain's target parks on its birth account", () => {

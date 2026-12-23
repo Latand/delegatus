@@ -17,7 +17,7 @@ import type { SelectionAccount } from "./projectSelection";
 type SelectionEngine = "claude" | "codex";
 
 const claudeRow = ({ id, authPresent, credentialState, credentialGap }: ClaudeAccount): SelectionAccount =>
-  ({ id, authPresent: authPresent || credentialState === "unknown", credentialGap });
+  ({ id, authPresent: authPresent || credentialState === "unknown", credentialGap, credentialState });
 const codexRows = (ids: ReadonlySet<string>): SelectionAccount[] =>
   listCodexAccounts(ids).map(({ id, authPresent }) => ({ id, authPresent }));
 
@@ -34,16 +34,18 @@ export async function catalogAccountRowsAsync(engine: SelectionEngine, accountId
 
 /**
  * The rows {@link admitAutomaticAccountTarget} needs for one engine-wide target.
- * Only a target some project keeps as a fallback waits for that project's other
- * accounts, so every other move reads no credentials and answers `undefined`.
- * A send and an engine-wide move read them before the registry's writer, since a
- * Claude row can cost a Keychain read; a spawn that settles into an automatic
- * drain is already inside it.
+ * A Claude target is judged by its own row, since its sign-in can lack the token
+ * or the plan that work needs. A target some project keeps as a fallback also
+ * waits for that project's other accounts. Any other move reads no credentials
+ * and answers `undefined`. A send and an engine-wide move read the rows before
+ * the registry's writer, since a Claude row can cost a Keychain read; a spawn
+ * that settles into an automatic drain is already inside it.
  */
-export function primaryRowsForTarget(engine: SelectionEngine, targetId: string | null | undefined,
+export function rowsForTarget(engine: SelectionEngine, targetId: string | null | undefined,
   bindings: readonly AccountProjectBinding[]): SelectionAccount[] | undefined {
   const own = bindings.filter(binding => binding.engine === engine);
   const waiting = new Set(own.filter(binding => binding.fallback === true && binding.accountId === targetId).map(binding => binding.project));
-  if (!waiting.size) return undefined;
-  return catalogAccountRows(engine, own.filter(binding => waiting.has(binding.project)).map(binding => binding.accountId));
+  const ids = own.filter(binding => waiting.has(binding.project)).map(binding => binding.accountId);
+  if (engine === "claude" && targetId) ids.push(targetId);
+  return ids.length ? catalogAccountRows(engine, ids) : undefined;
 }

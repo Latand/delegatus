@@ -224,6 +224,10 @@ test.each([
   };
   const direct = () => resolveHealthySpawnAccount("claude", undefined, ATLAS).then((picked) => picked.accountId, () => null);
   const everySeam = async () => ({ next: await forecast(), stage: stage(), headless: headless(), direct: await direct() });
+  /* `account_limits` with its own production source; the call names no project. */
+  const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
+  const limits = async () => (await viewerMcpBindings().account_limits({ clientRequestId: crypto.randomUUID(), engine: "claude" }) as
+    { accounts: { accountId: string; nextChosen?: boolean }[] }).accounts.find((account) => account.nextChosen)?.accountId ?? null;
   const observe = (usedPercent: number) => registry.recordQuotaObservations([{ ...observation(claudeSpare, usedPercent), engine: "claude" as const,
     limits: { session: { usedPercent, resetsAt: reset }, weekly: { usedPercent, resetsAt: reset }, plan: "max", capturedAt: Math.floor(NOW / 1_000) - 1 } }]);
   const takes = { next: { nextChosenAccountId: claudeSpare, launchable: true }, stage: claudeSpare, headless: claudeSpare, direct: claudeSpare };
@@ -231,10 +235,12 @@ test.each([
   try {
     /* The other account is unread, then has room, then is full. */
     expect(await everySeam()).toMatchObject(takes);
+    expect(await limits()).toBe(claudeSpare);
     observe(40);
     expect(await everySeam()).toMatchObject(takes);
     observe(100);
     expect(await everySeam()).toMatchObject(refuses);
+    expect(await limits()).toBeNull();
     /* The lacking account is all the project may use: the refusal says which one to sign in. */
     bind(claudeReserved, ATLAS, "claude");
     expect(await everySeam()).toMatchObject(refuses);
@@ -262,8 +268,95 @@ test("an unread Claude sign-in is never reported as one that lacks its token or 
   expect(accountManager.resolveProjectSpawn("claude", { project: ATLAS })).toMatchObject({ kind: "unavailable", signInAgain: [claudeReserved] });
   await expect(resolveHealthySpawnAccount("claude", undefined, ATLAS)).rejects.toThrow("credential store is unavailable");
   expect(catalogAccountRows("claude", [claudeReserved, claudeSpare, "gone"])).toEqual([
-    { id: claudeReserved, authPresent: true, credentialGap: "no_subscription" }, { id: claudeSpare, authPresent: true, credentialGap: undefined }]);
+    { id: claudeReserved, authPresent: true, credentialGap: "no_subscription", credentialState: "present" },
+    { id: claudeSpare, authPresent: true, credentialGap: undefined, credentialState: "unknown" }]);
   expect(await catalogAccountRowsAsync("claude", [claudeSpare])).toEqual(catalogAccountRows("claude", [claudeSpare]));
+});
+
+/** A Claude account's credentials file. */
+const credentialsOf = (accountId: string) => path.join(listClaudeAccounts().find((account) => account.id === accountId)!.home, ".credentials.json");
+
+test("a Claude account whose credentials are gone is named as one to sign in again", async () => {
+  registryWith(spare, [], claudeReserved);
+  bind(claudeReserved, ATLAS, "claude");
+  const stage = () => accountManager.resolveProjectSpawn("claude", { project: ATLAS });
+  const direct = () => resolveHealthySpawnAccount("claude", undefined, ATLAS).then(() => "", (error: Error) => error.message);
+  fs.rmSync(credentialsOf(claudeReserved));
+  expect(stage()).toEqual({ kind: "unavailable", allowedAccountIds: [claudeReserved], signInAgain: [claudeReserved] });
+  expect(await direct()).toContain("Re-login Reserved reviewer in");
+  expect(() => resolveContinuityAccount("claude", null, ATLAS)).toThrow(`sign in again: ${claudeReserved}`);
+  expect(() => resolveResumeAccountId("claude", null, ATLAS)).toThrow(`sign in again: ${claudeReserved}`);
+
+  /* One that cannot be read, or whose file others can read, is not known to be gone. */
+  fs.writeFileSync(credentialsOf(claudeReserved), "{", { mode: 0o600 });
+  expect(stage()).toEqual({ kind: "unavailable", allowedAccountIds: [claudeReserved] });
+  expect(await direct()).toContain("credential store is unavailable");
+  signIn(claudeReserved);
+  fs.chmodSync(credentialsOf(claudeReserved), 0o644);
+  expect(stage()).toEqual({ kind: "unavailable", allowedAccountIds: [claudeReserved] });
+  expect(await direct()).not.toContain("Re-login");
+
+  /* Beside another: only the one known to be gone is named, and a hidden one is
+     neither named nor taken for the store being unavailable. */
+  bind([claudeReserved, claudeSpare], ATLAS, "claude");
+  fs.rmSync(credentialsOf(claudeSpare));
+  expect(stage()).toMatchObject({ kind: "unavailable", signInAgain: [claudeSpare] });
+  expect(await direct()).toContain("Re-login Spare reviewer in");
+  fs.writeFileSync(credentialsOf(claudeReserved), "{", { mode: 0o600 });
+  fs.chmodSync(credentialsOf(claudeReserved), 0o600);
+  setClaudeAccountInactive(claudeReserved, true);
+  expect(await direct()).toContain("Re-login Spare reviewer in");
+  setClaudeAccountInactive(claudeReserved, false);
+  fs.rmSync(credentialsOf(claudeReserved));
+  setClaudeAccountInactive(claudeSpare, true);
+  expect(stage()).toEqual({ kind: "unavailable", allowedAccountIds: [claudeReserved], signInAgain: [claudeReserved] });
+  expect(await direct()).toContain("Re-login Reserved reviewer in");
+
+  /* A project with no list of its own hears the same. */
+  setClaudeAccountInactive(claudeSpare, false);
+  clearAccountFixture(BINDINGS_SOURCE);
+  expect(await direct()).toContain("Re-login Main, Reserved reviewer or Spare reviewer in");
+});
+
+/* A seat replacement keeps to accounts with room when one is known. Room read
+   on an account no launch may take says nothing about the others. */
+test.each(["hidden", "without its plan", "without its token", "without its credentials", "signed in"] as const)("a seat replacement beside a default account with room that is %s", async (state) => {
+  registryWith(spare, [], claudeReserved);
+  agentRegistry().recordQuotaObservations([{ ...observation(claudeReserved, 40), engine: "claude" as const }]);
+  bind([claudeReserved, claudeSpare], ATLAS, "claude");
+  const expiresAt = NOW + 3_600_000;
+  signIn(claudeSpare, { expiresAt });
+  signIn(claudeReserved, { expiresAt, ...(state === "without its plan" ? { subscriptionType: null } : state === "without its token" ? { ["access" + "Token"]: "" } : {}) });
+  if (state === "without its credentials") fs.rmSync(credentialsOf(claudeReserved));
+  if (state === "hidden") setClaudeAccountInactive(claudeReserved, true);
+  const taken = state === "signed in" ? claudeReserved : claudeSpare;
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(null, { status: 503 })) as unknown as typeof globalThis.fetch;
+  setSystemTime(new Date(NOW));
+  try {
+    for (const ranking of ["seat-recovery", undefined] as const) {
+      const stage = accountManager.resolveProjectSpawn("claude", { project: ATLAS, ranking });
+      expect(stage.kind === "available" && stage.account.accountId).toBe(taken);
+      expect((await resolveHealthySpawnAccount("claude", undefined, ATLAS, null, undefined, ranking)).accountId).toBe(taken);
+    }
+  } finally {
+    globalThis.fetch = fetchBefore;
+    setSystemTime();
+  }
+});
+
+test("the health pass never settles on a sign-in without its plan, and its refusal names both to repair", async () => {
+  registryWith(spare, [], claudeReserved);
+  bind([claudeReserved, claudeSpare], ATLAS, "claude");
+  signIn(claudeReserved, { expiresAt: Date.now() + 3_600_000, subscriptionType: null });
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(null, { status: 503 })) as unknown as typeof globalThis.fetch;
+  try {
+    /* The other sign-in names no expiry, so the health pass refuses it. */
+    for (const ranking of ["seat-recovery", undefined] as const) {
+      await expect(resolveHealthySpawnAccount("claude", undefined, ATLAS, null, undefined, ranking)).rejects.toThrow("Re-login Reserved reviewer or Spare reviewer in");
+    }
+  } finally { globalThis.fetch = fetchBefore; }
 });
 
 test("a hidden Claude account is neither launched on by itself nor named among the sign-ins to repair", async () => {

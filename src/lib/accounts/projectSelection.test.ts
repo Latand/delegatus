@@ -482,16 +482,32 @@ test("automatic migration to fallback does not wait for a primary whose sign-in 
   expect(admit({ authPresent: false })).toBe("available");
 });
 
-test("a refusal names the permitted sign-ins that lack a token or a plan, and only those", () => {
+test.each(["bound", "unbound"] as const)("an automatic move to a target of a %s project whose sign-in is known to be missing is refused, and the operator's switch is not", pool => {
+  const admit = (target: Partial<SelectionAccount>, over: { operatorSwitch?: boolean } = {}) => admitAutomaticAccountTarget({ project: ATLAS, engine: "claude",
+    targetId: SPARE, accounts: [{ id: SPARE, authPresent: true, ...target }], observations: [], now: NOW, ...over,
+    bindings: pool === "bound" ? [binding(RESERVED), binding(SPARE)] : [] });
+  const refused = { kind: "unavailable" as const, allowedAccountIds: pool === "bound" ? [RESERVED, SPARE] : [SPARE], signInAgain: [SPARE] };
+  const taken = { kind: "available" as const, accountId: SPARE };
+  for (const missing of [{ credentialGap: "no_subscription" }, { credentialGap: "signed_out" }, { authPresent: false, credentialState: "absent" }] as const) {
+    expect(admit(missing)).toEqual(refused);
+    expect(admit(missing, { operatorSwitch: true })).toEqual(taken);
+  }
+  for (const state of ["present", "unknown", "unsafe"] as const) expect(admit({ credentialState: state })).toEqual(taken);
+});
+
+test("a refusal names the permitted sign-ins that are gone or lack a token or a plan, and only those", () => {
   const third = "carrier-third";
+  const unread = "carrier-unread";
   const select = (inactiveIds: string[], bindings: ReturnType<typeof binding>[] = []) => selectProjectAccount({ project: ATLAS, engine: "claude",
-    accounts: [{ id: RESERVED, authPresent: true, credentialGap: "no_subscription" }, { id: SPARE, authPresent: true, credentialGap: "signed_out" }, { id: third, authPresent: false }],
+    accounts: [{ id: RESERVED, authPresent: true, credentialGap: "no_subscription" }, { id: SPARE, authPresent: true, credentialGap: "signed_out" },
+      { id: third, authPresent: false, credentialState: "absent" }, { id: unread, authPresent: false, credentialState: "unknown" }],
     observations: [], bindings, now: NOW, inactiveIds });
-  expect(select([])).toEqual({ kind: "unavailable", allowedAccountIds: [RESERVED, SPARE, third], signInAgain: [RESERVED, SPARE] });
-  expect(select([SPARE])).toEqual({ kind: "unavailable", allowedAccountIds: [RESERVED, third], signInAgain: [RESERVED] });
+  expect(select([])).toEqual({ kind: "unavailable", allowedAccountIds: [RESERVED, SPARE, third, unread], signInAgain: [RESERVED, SPARE, third] });
+  expect(select([SPARE])).toEqual({ kind: "unavailable", allowedAccountIds: [RESERVED, third, unread], signInAgain: [RESERVED, third] });
   expect(select([], [binding(SPARE)])).toEqual({ kind: "unavailable", allowedAccountIds: [SPARE], signInAgain: [SPARE] });
-  /* An absent or unread sign-in is not known to lack anything. */
-  expect(select([], [binding(third)])).toEqual({ kind: "unavailable", allowedAccountIds: [third] });
+  expect(select([], [binding(third)])).toEqual({ kind: "unavailable", allowedAccountIds: [third], signInAgain: [third] });
+  /* An unread sign-in is not known to lack anything. */
+  expect(select([], [binding(unread)])).toEqual({ kind: "unavailable", allowedAccountIds: [unread] });
 });
 
 test("fallback placement keeps ongoing work while new launches return to a primary", () => {

@@ -58,7 +58,7 @@ import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import type { CarrierSource } from "@/lib/accounts/projectAccountsView";
 import { accountProjectBindings, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
 import { admitAutomaticAccountTarget, placedAccountHolds, type SelectionAccount } from "@/lib/accounts/projectSelection";
-import { primaryRowsForTarget } from "@/lib/accounts/selectionCatalog";
+import { rowsForTarget } from "@/lib/accounts/selectionCatalog";
 import {
   emptyLaunchProfile,
   DELIVERY_ATTEMPT_LIMIT,
@@ -1722,8 +1722,8 @@ function routeEngineTo(route: EngineRoute, accountId: string | null): void {
 }
 
 /** Whether the operator's engine-wide switch still owes this conversation its move. */
-function engineSwitchAwaitsMessage(file: RegistryFile, conversation: RegistryConversation): boolean {
-  const awaited = file.engineRouting[conversation.engine].switchOnMessage;
+function engineSwitchAwaitsMessage(route: EngineRoute, conversation: Pick<RegistryConversation, "stopsSettledThrough">): boolean {
+  const awaited = route.switchOnMessage;
   return awaited !== undefined && (conversation.stopsSettledThrough ?? -1) < awaited.order;
 }
 
@@ -2318,7 +2318,7 @@ function migrationEnrollmentAdmission(
       project,
       engine: conversation.engine,
       targetId: intent.targetId,
-      accounts: primaryRowsForTarget(conversation.engine, intent.targetId, bindings),
+      accounts: rowsForTarget(conversation.engine, intent.targetId, bindings),
       model: source.launchProfile.model,
       observations: Object.values(file.quotaObservations[conversation.engine]),
       bindings,
@@ -13640,7 +13640,7 @@ export class AgentRegistry {
        carried out — outside the pool included — and an unreadable record does
        not veto it, so it reads no bindings at all. */
     const bindings = input.origin === "auto" ? accountProjectBindings() : null;
-    const accounts = bindings ? primaryRowsForTarget(input.engine, input.targetId, bindings) : undefined;
+    const accounts = bindings ? rowsForTarget(input.engine, input.targetId, bindings) : undefined;
     return withAccountMutationLock(() => this.mutate((file) => {
       const repeated = Object.values(file.migrationIntents).find((intent) =>
         intent.engine === input.engine && intent.requestIds.includes(input.requestId));
@@ -13796,19 +13796,25 @@ export class AgentRegistry {
     options: { launchId?: string | null } = {},
   ): RegistryConversation {
     const bindings = accountProjectBindings();
-    const accounts = this.activeAccountPrimaryRows(id, bindings);
+    const accounts = this.activeAccountRows(id, bindings);
     return this.mutate((file) => this.requestConversationMigrationToActiveAccountInFile(file, id, options, bindings, accounts));
   }
 
   /** The rows a move onto the engine's routed account is judged with, for a
-      conversation that runs on another one. Read before the writer. */
-  private activeAccountPrimaryRows(id: ViewerConversationId, bindings: ReturnType<typeof accountProjectBindings>): SelectionAccount[] | undefined {
-    if (!bindings.some((binding) => binding.fallback === true)) return undefined;
+      conversation that runs on another one. Read before the writer, and only
+      when something can move the conversation: Claude work stays put unless its
+      account is hidden or the operator switched the engine, so an ordinary send
+      reads no credentials. */
+  private activeAccountRows(id: ViewerConversationId, bindings: ReturnType<typeof accountProjectBindings>): SelectionAccount[] | undefined {
     const conversation = this.conversation(id);
     if (conversation?.engine !== "claude" && conversation?.engine !== "codex") return undefined;
-    const targetId = this.engineRouting(conversation.engine).activeAccountId;
-    return conversation.generations.at(-1)?.accountId === targetId ? undefined
-      : primaryRowsForTarget(conversation.engine, targetId, bindings);
+    const route = this.engineRouting(conversation.engine);
+    const targetId = route.activeAccountId;
+    const accountId = conversation.generations.at(-1)?.accountId;
+    if (!accountId || accountId === targetId) return undefined;
+    if (conversation.engine === "claude" && !engineSwitchAwaitsMessage(route, conversation)
+      && placedAccountHolds({ project: null, engine: "claude", accountId, observations: [] })) return undefined;
+    return rowsForTarget(conversation.engine, targetId, bindings);
   }
 
   private requestConversationMigrationToActiveAccountInFile(
@@ -13840,11 +13846,13 @@ export class AgentRegistry {
        held continuation on the chosen account. */
     if (file.migrationIntents[conversation.migration?.intentId ?? ""]?.scope === "conversation"
       && migrationTargetWithPendingDelivery(file, conversation)) return clone(conversation);
+    const operatorSwitch = engineSwitchAwaitsMessage(file.engineRouting[conversation.engine], conversation);
     if (admitAutomaticAccountTarget({
       project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
       engine: conversation.engine,
       targetId,
       accounts,
+      operatorSwitch,
       model: source.launchProfile.model,
       observations: Object.values(file.quotaObservations[conversation.engine]),
       bindings,
@@ -13855,7 +13863,7 @@ export class AgentRegistry {
        the account since: a list decides new launches. Claude work holds
        without room too. Beyond that only the operator's own engine-wide
        switch, by its record, moves it. */
-    if (!engineSwitchAwaitsMessage(file, conversation) && placedAccountHolds({
+    if (!operatorSwitch && placedAccountHolds({
       project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
       engine: conversation.engine,
       accountId: source.accountId,
@@ -14678,7 +14686,7 @@ export class AgentRegistry {
     assertStructuredTextEnvelope(text);
     const recoveryIntent = admission.recoveryIntent ?? null;
     const bindings = admission.reseatToActiveAccount ? accountProjectBindings() : null;
-    const accounts = bindings ? this.activeAccountPrimaryRows(conversationId, bindings) : undefined;
+    const accounts = bindings ? this.activeAccountRows(conversationId, bindings) : undefined;
     return this.mutate((file) => {
       /* A send that arrives after a stop is not held behind the migration the
          stop ended: the rollback is written first, as it stood when the stop

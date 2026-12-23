@@ -2,7 +2,7 @@ import { selectHeadlessAccount, type AccountCapacityRanking } from "./headlessSe
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import type { DurableQuotaObservation } from "./migration/contracts";
-import type { ClaudeCredentialGap } from "./claudeCredentials";
+import type { ClaudeCredentialGap, ClaudeCredentialRead } from "./claudeCredentials";
 import { readInactiveAccountIds } from "./accountsStore";
 import {
   allowedAccountIdsForProject,
@@ -120,8 +120,8 @@ export type ProjectAccountSelection =
   | { kind: "available"; accountId: string | null }
   | { kind: "not_allowed"; accountId: string; allowedAccountIds: string[] }
   | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[] }
-  /** `signInAgain`: the consulted accounts whose sign-in lacks its token or
-      its plan, so a refusal can say which ones to repair. */
+  /** `signInAgain`: the consulted accounts whose sign-in is known to be gone
+      or to lack its token or its plan, so a refusal can say which to repair. */
   | { kind: "unavailable"; allowedAccountIds: string[]; signInAgain?: string[] }
   /** The account the work names is hidden by the operator («Сховати»). Never
       substituted: the work waits until somebody names another account or
@@ -139,8 +139,16 @@ export function selectionInactiveIds(engine: ProjectAccountSelectionInput["engin
 }
 
 /** One account as its engine's catalog lists it. Pass the catalog's own rows:
-    `credentialGap` is what keeps a sign-in that cannot work out of the pick. */
-export interface SelectionAccount { id: string; authPresent: boolean; credentialGap?: ClaudeCredentialGap }
+    `credentialGap` is what keeps a sign-in that cannot work out of the pick, and
+    `credentialState` tells a sign-in that is gone from one that cannot be read. */
+export interface SelectionAccount { id: string; authPresent: boolean; credentialGap?: ClaudeCredentialGap; credentialState?: ClaudeCredentialRead["state"] }
+
+/** Whether the account is known to need a new sign-in: its credentials are
+    gone, or the readable ones lack the token or the plan. A store that could
+    not be read proves neither. */
+export function signInMissing(account: Pick<SelectionAccount, "credentialGap" | "credentialState">): boolean {
+  return account.credentialGap !== undefined || account.credentialState === "absent";
+}
 
 export interface ProjectAccountSelectionInput {
   project: string | null;
@@ -268,7 +276,7 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
   if (selected.kind === "available") return selected;
   const consulted = requestedId ? [requestedId] : (allowed ?? permitted.map((account) => account.id)).filter((id) => !inactive.has(id));
   if (selected.kind === "exhausted") return { kind: "exhausted", resetsAt: selected.resetsAt, allowedAccountIds: consulted };
-  const signInAgain = permitted.filter((account) => account.credentialGap && consulted.includes(account.id)).map((account) => account.id);
+  const signInAgain = permitted.filter((account) => signInMissing(account) && consulted.includes(account.id)).map((account) => account.id);
   return { kind: "unavailable", allowedAccountIds: consulted, ...(signInAgain.length ? { signInAgain } : {}) };
 }
 
@@ -294,10 +302,11 @@ export interface AutomaticAccountTargetInput {
   engine: BindingEngine;
   /** The account the machine already settled on, for everything at once. */
   targetId: string;
-  /** The catalog's rows for the project's accounts, read before the writer.
-      They say whether a primary account can work at all, which decides whether
-      a fallback target still has to wait for it. Omitted counts every primary
-      as signed in, and the work stays where it is. */
+  /** The catalog's rows for the target and, when a project keeps it as a
+      fallback, for that project's accounts, read before the writer. A target
+      whose sign-in is known to be missing takes no work. A primary that cannot
+      work holds no fallback back. No row for the target proves nothing about
+      it; no rows at all count every primary as signed in. */
   accounts?: readonly SelectionAccount[];
   observations: readonly DurableQuotaObservation[];
   bindings: readonly AccountProjectBinding[];
@@ -308,9 +317,12 @@ export interface AutomaticAccountTargetInput {
   now?: number;
   /** Accounts the operator hid from work. Omitted reads the durable record. */
   inactiveIds?: readonly string[];
+  /** The operator switched the whole engine to this account by hand, and this
+      work follows that switch: its sign-in is not asked about. */
+  operatorSwitch?: boolean;
 }
 
-type OneAccountInput = Omit<AutomaticAccountTargetInput, "targetId" | "bindings" | "accounts">;
+type OneAccountInput = Omit<AutomaticAccountTargetInput, "targetId" | "bindings" | "accounts" | "operatorSwitch">;
 
 /** The paid-credit guard on one account, unless Turbo's approval covers it for this project. */
 function creditGuardBlock(input: OneAccountInput, accountId: string) {
@@ -323,7 +335,8 @@ function accountCapacity(input: OneAccountInput, accountId: string) {
   return selectHeadlessAccount(
     /* `authPresent` is asserted rather than read from a catalog on purpose:
        this seam judges CAPACITY, and the observation itself reports a signed
-       out account as unavailable. Whether the target's home exists at all is
+       out account as unavailable. The target's sign-in is judged by the caller
+       from the catalog's row, and whether its home exists at all is
        the migration's own question and it answers it where it resolves the
        account, not here. */
     [{ id: accountId, authPresent: true }],
@@ -342,14 +355,17 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
   if (selectionInactiveIds(input.engine, input.inactiveIds).has(targetId)) return { kind: "inactive", accountId: targetId, allowedAccountIds: allowed ?? [] };
   const guarded = creditGuardBlock(input, targetId);
   if (guarded) return { kind: "exhausted", ...guarded, allowedAccountIds: allowed ?? [targetId] };
+  const target = input.accounts?.find(({ id }) => id === targetId);
+  const signedOut = target && !input.operatorSwitch && signInMissing(target);
   if (allowed === null) {
     /* An unbound migration already names its target. Preserve its historical
        admission; the reset-aware ranking applies when choosing a new account. */
-    return { kind: "available", accountId: targetId };
+    return signedOut ? { kind: "unavailable", allowedAccountIds: [targetId], signInAgain: [targetId] } : { kind: "available", accountId: targetId };
   }
   if (!allowed.includes(targetId)) {
     return { kind: "not_allowed", accountId: targetId, allowedAccountIds: allowed };
   }
+  if (signedOut) return { kind: "unavailable", allowedAccountIds: allowed, signInAgain: [targetId] };
   const fallbackIds = fallbackAccountIdsForProject(input.project, input.engine, input.bindings);
   if (fallbackIds.includes(targetId)) {
     const primary = selectProjectAccount({ ...input,

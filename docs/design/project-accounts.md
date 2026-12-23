@@ -28,7 +28,8 @@ account itself.
   (signed out, no subscription, hidden, a failed provider key) gets neither,
   and its row says why. For a Claude sign-in without its token or its plan that
   rule sits in the selector itself, so a launch passes over the account too, and
-  a refusal with no account left names the sign-ins to repair;
+  a refusal with no account left names the sign-ins to repair, one whose
+  credentials are gone included. A sign-in that could not be read is not named;
   naming it by hand still works. "Subscription ended" needs an earlier reading that
   named a paid plan. An account with no reading says "No data".
 - "No work is running on Claude accounts" names its engine and stands only when
@@ -47,6 +48,9 @@ account itself.
   list that drops the account moves no conversation. Hiding the account and an
   engine-wide switch still do. A Codex conversation also leaves an account that
   is full or signed out; a Claude one stays there and the operator decides.
+  Work on a hidden account goes to the engine's default account with its next
+  message, unless that Claude account is known to have no sign-in, token or
+  plan; then it stays. A switch the operator makes by hand still goes through.
 
 ## What lives in the accounts screen
 
