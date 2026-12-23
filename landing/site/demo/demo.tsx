@@ -902,6 +902,8 @@ async function navigateView(view: string) {
       const rulesWindow = await openRules(PROJECT_LEVEL, null);
       rulesWindow.querySelector<HTMLDetailsElement>("details[data-curation-history]")!.open = true;
       await press(() => rulesWindow.querySelector<HTMLElement>('[data-rules-history="project"][aria-expanded="false"]'));
+      /* What left the level is read once its list is opened. */
+      await waitFor(() => rulesWindow.querySelector("[data-left-rule]"));
       headToTop(rulesWindow.querySelector('[data-rules-section="project"]')!, 6);
     }
     /* The phone has no limit history; its frame shows the cards instead. */
@@ -953,6 +955,8 @@ async function navigateView(view: string) {
     const rulesWindow = await openRules(PROJECT_LEVEL, null);
     rulesWindow.querySelector<HTMLDetailsElement>("details[data-curation-history]")!.open = true;
     await press(() => rulesWindow.querySelector<HTMLElement>('[data-rules-history="project"][aria-expanded="false"]'));
+    /* What left the level is read once its list is opened. */
+    await waitFor(() => rulesWindow.querySelector("[data-left-rule]"));
     return;
   }
   if (view === "spend") {
