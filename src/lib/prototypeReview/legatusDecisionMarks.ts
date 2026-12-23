@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { statePath } from "@/lib/configDir";
-import { adoptLegatusAnswer, legatusAdoption, legatusAnswers, legatusLogCutoff, legatusLogEntry, legatusLogReadable, type Adoption, type LegatusAnswer } from "@/lib/decisions/legatusLog";
+import { adoptLegatusAnswer, legatusAdoption, legatusAnswers, legatusLogCutoff, legatusLogEntry, legatusLogReadable, type LegatusAnswer } from "@/lib/decisions/legatusLog";
 import { keepRuleForOperator } from "@/lib/memory/roleStore";
 import { stateTransactionAsync } from "@/lib/state/sqliteStateStore";
 import type { PrototypeDecision } from "./types";
@@ -22,8 +22,6 @@ export function legatusAuthor(answer: LegatusAnswer): LegatusAuthor {
     ...(answer.cited_rule_id ? { ruleId: answer.cited_rule_id } : {}), ...(answer.cited_rule_hash ? { ruleHash: answer.cited_rule_hash } : {}),
     ...(answer.answered_via === "deadline" ? { via: "deadline" as const } : {}) };
 }
-/** The table names the kind of person and no member (design §1). */
-export const adoptedBy = (adoption: Adoption) => ({ at: adoption.at, by: { kind: adoption.by } });
 
 export class LegatusDecisionNotFound extends Error {}
 /** Someone answered the form again after Legatus, so its choice no longer stands. */
@@ -39,10 +37,13 @@ export async function markLegatusDecisionMine(reviewId: string, authorize: () =>
     // The read's window: a decision the log no longer shows cannot be adopted.
     const entry = legatusLogReadable(db) ? legatusLogEntry(db, legatusLogCutoff(Date.parse(now)), reviewId) : null;
     if (!entry) return null;
-    if (!legatusAdoption(db, reviewId) && !adoptLegatusAnswer(db, reviewId, { at: now, by: by.kind }, now)) {
+    if (!legatusAdoption(db, reviewId) && !adoptLegatusAnswer(db, reviewId, { at: now, by }, now)) {
       throw new LegatusDecisionReplaced("this decision was answered again after Legatus");
     }
-    return { author: legatusAuthor(legatusAnswers(db, entry)[0]!), mine: adoptedBy(legatusAdoption(db, reviewId)!) };
+    const mine = legatusAdoption(db, reviewId)!;
+    // Until S5 the previous release finds the mark where it looks after a rollback.
+    db.query("INSERT INTO legatus_decision_marks(review_id, mine_at, mine_by) VALUES (?, ?, ?) ON CONFLICT(review_id) DO NOTHING").run(reviewId, mine.at, JSON.stringify(mine.by));
+    return { author: legatusAuthor(legatusAnswers(db, entry)[0]!), mine };
   });
   if (!marked) throw new LegatusDecisionNotFound("no such Legatus decision");
   const kept = marked.author.ruleId ? keepRuleForOperator(marked.author.ruleId, marked.mine.at) : null;

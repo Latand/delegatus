@@ -34,7 +34,7 @@ How this design reads points that admit more than one reading:
 - Point 4 covers rules drawn from decisions. The curator's other work (merging,
   rewording and archiving learned rules from stage lessons) is unchanged.
 - "Who answered" is a role: operator, team member, Legatus or seat. No member
-  identity is stored, as the stage brief requires.
+  identity is stored, as the stage brief requires, except on an adoption (§3.6).
 
 ## 2. Inventory: where decisions live and are written today
 
@@ -170,9 +170,13 @@ SELECT d.project, d.question, r.answered_by, r.outcome, r.choice_json,
 FROM operator_decisions d
 JOIN operator_decision_revisions r ON r.revision_key = (
   SELECT revision_key FROM operator_decision_revisions
-  WHERE decision_id = d.id ORDER BY answered_at DESC, revision_key DESC LIMIT 1)
+  WHERE decision_id = d.id AND source <> 'adoption'
+  ORDER BY answered_at DESC, revision_key DESC LIMIT 1)
 WHERE d.superseded_by IS NULL;
 ```
+
+An adoption repeats Legatus's choice and may stand after an answer that
+replaced it (§3.6), so it never is the latest answer.
 
 `project` keeps the key the source recorded. A folder that later became a
 repository has two keys (`AGENTS.md`, "the same folder can change key"); the
@@ -397,6 +401,24 @@ the cited rule for the operator (`legatusDecisionMarks.ts:80`).
   comment appends a revision, so `item` and `decision_already_recorded` do not
   exist. A decision the operator changes in a later message is a new decision
   that names the earlier one.
+- Two agents word one question differently, so a new question first meets the
+  decisions its message already holds. The same choice from an overlapping quote
+  is the same decision: the reply is `already-recorded` with the first
+  `decisionId` and its question, and nothing is written. Anything else is
+  refused with `message_holds_decisions`, which lists the ids, questions and
+  choices. The caller repeats a listed question to mean that decision, or names
+  the listed ids in `separateFrom` to record one more.
+- Only words the operator typed count (`src/lib/decisions/operatorWords.ts`).
+  What Delegatus put into the message answers `quote_agent_authored`: pending
+  bridge reports, task chips, the view line, the redirect note and a task sent
+  with its button. Markdown quotes, fenced blocks and triple-backtick spans
+  answer `quote_in_quoted_block`. A quote answers `quote_repeats_agent` when it,
+  or the sentence around it, is five or more words long and stands in something
+  an agent wrote earlier in the conversation: a delivered message, or the
+  newest 200 messages of the conversation's own agent within the transcript
+  reader's bound. Shorter answers count, because they often name an option the
+  agent offered. Unmarked text pasted from anywhere else, and a copy of up to
+  four words, cannot be told from typed words.
 - `choice` is `decision` and `supersedes` is `replaces`. `replaces` takes a
   decision id; a form answer's is `form:<reviewId>/<questionId>`.
 - `conversationId` names another conversation the caller may read, and
@@ -406,14 +428,19 @@ the cited rule for the operator (`legatusDecisionMarks.ts:80`).
 - `operator_decisions` gains `form_title` and `question_index`, and
   `operator_decision_revisions` gains `answered_by_conversation_id` and
   `cited_rule_hash`, so the Legatus log answers as before from the table. The
-  startup import fills them once from the retired log, and turns its marks into
-  adoption revisions.
-- `legatus_decision_log` and its marks receive no writes from S3 on, and the
-  prune clock is gone. The empty trigger and both tables stay until S5, because
-  an MCP process of an earlier release needs the names. The 90-day window and
-  the 2,000-row cap are now bounds of the read.
-- An adoption stores the kind of person and no member id. An answer somebody
-  already replaced cannot be adopted (409).
+  startup import fills them once from the old log.
+- Until S5 the previous release must find its log complete after a rollback
+  (§3.5). Its trigger keeps writing `legatus_decision_log`, and «It's mine»
+  also writes `legatus_decision_marks`. This release reads neither: only the
+  startup import does. The prune clock is gone; the trigger still trims the log
+  with every Legatus answer. The 90-day window and the 2,000-row cap are now
+  bounds of the read.
+- Every start turns each mark without an adoption into one, with its time and
+  its author, also a mark set after somebody had replaced Legatus's answer. A
+  new adoption of a replaced answer is refused (409).
+- `operator_decision_revisions.adopted_by_member_id` keeps the member who
+  adopted, as the mark did. It is the one member identity in the table: S5 drops
+  the marks, and the log has shown who adopted since before this table.
 
 ### 3.7 Curator: nightly analysis and the morning form
 
@@ -496,8 +523,8 @@ nightly analysis starts once its first seat is designated.
 
 | Writer | Retirement | Lane |
 |---|---|---|
-| `legatus_decision_log` trigger and table (C) | Reader moves to the table in S3; the trigger and table are dropped in S5 with `DROP TRIGGER IF EXISTS` / `DROP TABLE IF EXISTS` in the fenced schema path, as `sqliteStateStore.ts:1002-1010` already drops retired objects | S3, S5 |
-| `legatus_decision_marks` (D) and the prune clock (`formDeadlineClock.ts:32`) | Replaced by adoption revisions in S3; dropped in S5 | S3, S5 |
+| `legatus_decision_log` trigger and table (C) | Reader moves to the table in S3; the trigger keeps the log for a rollback until it and the table are dropped in S5 with `DROP TRIGGER IF EXISTS` / `DROP TABLE IF EXISTS` in the fenced schema path, as `sqliteStateStore.ts:1002-1010` already drops retired objects | S3, S5 |
+| `legatus_decision_marks` (D) and the prune clock (`formDeadlineClock.ts:32`) | Replaced by adoption revisions in S3, with the marks still written for a rollback; dropped in S5 | S3, S5 |
 | Curator `adoptDecision` and the registry message scan (E) | Replaced by proposals and table evidence | S4 |
 | Seat and Legatus instructions | The seat directive (`src/lib/orchestrator/prompt.ts:582`) and the Legatus scaffold (`src/lib/roles/defaults.ts:274`) gain one sentence each: a decision the operator gives in chat is recorded with `record_operator_decision` in the same turn | S3 |
 | QUEUE.md (G) | Operational, outside the repository: the seat rewrites the Legatus learned rule that asks for a QUEUE.md entry per decision, so the file keeps only the WORK slot queue, with the operator's answer of 2026-12-11 as its reason. No new form, since point 6 already decided it | S5 |

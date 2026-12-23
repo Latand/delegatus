@@ -139,11 +139,11 @@ test("a Legatus answer and the operator's replacement are two revisions of each 
     ["legatus", "legatus", '["Existing review"]', "r_fixture", 1, null],
     ["operator", "viewer", '["New window"]', null, 2, "Keep it separate."],
   ]);
-  /* The Legatus log shows Legatus's first answer, and nothing copies it to the retired table. */
+  /* The Legatus log shows Legatus's first answer, and the previous release's table keeps its copy. */
   const db = live();
   try {
     expect(legatusLogPage(db, CREATED, undefined, 10)).toEqual([{ review_id: roundId(1), at: at(10) }]);
-    expect(db.query("SELECT review_id FROM legatus_decision_log").all()).toEqual([]);
+    expect(db.query("SELECT review_id FROM legatus_decision_log").all()).toEqual([{ review_id: roundId(1) }]);
   }
   finally { db.close(); }
 });

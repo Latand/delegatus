@@ -5,7 +5,7 @@ import { legatusTaskForReviewSql } from "./legatusDecisionSchema";
 import { legatusAdoption, legatusAnswers, legatusLogCutoff, legatusLogPage, legatusLogReadable } from "@/lib/decisions/legatusLog";
 import { citedRuleForOperator } from "@/lib/memory/roleStore";
 import type { PrototypeQuestion, PrototypeReviewRound } from "./types";
-import { adoptedBy, legatusAuthor } from "./legatusDecisionMarks";
+import { legatusAuthor } from "./legatusDecisionMarks";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import { loadPrototypeTask } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -80,7 +80,7 @@ export function readLegatusDecisions(limit: number, before?: { at: string; revie
       ...(owner ? { taskTitle: firstLineTitle(owner.text) } : {}), subject: first!.form_title ?? first!.question,
       decidedBy: author, chosen, ...(current ? { current } : {}),
       ...(author.via === "deadline" ? { afterDeadline: true as const } : {}),
-      ...(adoption ? { mine: adoptedBy(adoption) } : {}), ...(rule ? { rule } : {}) };
+      ...(adoption ? { mine: adoption } : {}), ...(rule ? { rule } : {}) };
   });
   return { decisions, nextBefore: last ? `${last.at}/${last.review_id}` : null };
 }

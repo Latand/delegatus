@@ -152,7 +152,7 @@ test("adoption checks the owner's session after SQLite write admission and befor
     expect(rule()).toEqual(beforeRule);
     const accepted = await adopt(session().value);
     expect(accepted.status).toBe(200);
-    expect(await accepted.json()).toMatchObject({ mine: { at: AT, by: { kind: "member" } }, rule: { id: ruleId, kept: true } });
+    expect(await accepted.json()).toMatchObject({ mine: { at: AT, by: { kind: "member", memberId: "m_owner" } }, rule: { id: ruleId, kept: true } });
     expect(rule()).toMatchObject({ keptByOperatorAt: AT });
   } finally { setSystemTime(); }
 });

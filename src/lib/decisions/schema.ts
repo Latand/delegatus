@@ -277,7 +277,8 @@ export const operatorDecisionSchema = [
     answered_at TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
     answered_by_conversation_id TEXT,
-    cited_rule_hash TEXT
+    cited_rule_hash TEXT,
+    adopted_by_member_id TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS operator_decision_revisions_by_decision
     ON operator_decision_revisions(decision_id, answered_at)`,
@@ -338,7 +339,7 @@ export const operatorDecisionSchema = [
 /** Columns the Legatus log reads (S3), absent from tables S2 created. */
 const LOG_COLUMNS = {
   operator_decisions: { form_title: "TEXT", question_index: "INTEGER" },
-  operator_decision_revisions: { answered_by_conversation_id: "TEXT", cited_rule_hash: "TEXT" },
+  operator_decision_revisions: { answered_by_conversation_id: "TEXT", cited_rule_hash: "TEXT", adopted_by_member_id: "TEXT" },
 } as const;
 
 function missingLogColumns(db: Database): Array<{ table: string; column: string; type: string }> {

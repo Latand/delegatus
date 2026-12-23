@@ -2,8 +2,9 @@
  * Legatus's answers as a log over the decisions table
  * (docs/design/operator-decisions-table.md §3.6 and §3.8, S3): which rows the
  * log shows, the operator's «It's mine» as an `adoption` revision, and the
- * one-time carry-over of what only the retired `legatus_decision_log` and
- * `legatus_decision_marks` tables knew.
+ * carry-over of what only the previous release's `legatus_decision_log` and
+ * `legatus_decision_marks` tables knew. Both tables stay current until S5: the
+ * log by its trigger, a mark beside each adoption.
  */
 import type { Database } from "bun:sqlite";
 import { LEGATUS_LOG_LIMIT, LEGATUS_LOG_MAX_AGE_MS } from "@/lib/prototypeReview/legatusDecisionSchema";
@@ -50,34 +51,37 @@ export function legatusAnswers(db: Database, entry: LegatusLogEntry): LegatusAns
     ORDER BY d.question_index, d.rowid`).all(entry.review_id, entry.at);
 }
 
-export interface Adoption { at: string; by: "operator" | "member" }
+export type Adopter = { kind: "operator" } | { kind: "member"; memberId?: string };
+export interface Adoption { at: string; by: Adopter }
 export function legatusAdoption(db: Database, reviewId: string): Adoption | null {
-  return db.query<Adoption, [string]>(`SELECT r.answered_at AS at, r.answered_by AS by
+  const row = db.query<{ at: string; kind: Adopter["kind"]; memberId: string | null }, [string]>(`SELECT r.answered_at AS at, r.answered_by AS kind, r.adopted_by_member_id AS memberId
     FROM operator_decisions d JOIN operator_decision_revisions r ON r.decision_id = d.id
     WHERE ${ofReview("?1")} AND r.source = 'adoption' ORDER BY r.answered_at LIMIT 1`).get(reviewId);
+  return row && { at: row.at, by: row.kind === "member" ? { kind: "member", ...(row.memberId ? { memberId: row.memberId } : {}) } : { kind: "operator" } };
 }
 
 /** Appends the adoption, one revision per question with Legatus's choice.
     Answers false when a later answer had already replaced that choice, which
-    leaves nothing of Legatus's to adopt. */
-export function adoptLegatusAnswer(db: Database, reviewId: string, adoption: Adoption, recordedAt: string): boolean {
-  return db.query<never, string[]>(`INSERT INTO operator_decision_revisions(revision_key, decision_id, source, form_revision, answered_by,
-      answered_via, outcome, choice_json, chose_recommended, comment, form_comment, cited_rule_id, cited_rule_hash, answered_at, recorded_at)
+    leaves nothing of Legatus's to adopt. A mark the previous release accepted
+    after such an answer is a fact and is `carried` as it stands. */
+export function adoptLegatusAnswer(db: Database, reviewId: string, adoption: Adoption, recordedAt: string, carried = false): boolean {
+  return db.query<never, Array<string | number | null>>(`INSERT INTO operator_decision_revisions(revision_key, decision_id, source, form_revision, answered_by,
+      answered_via, outcome, choice_json, chose_recommended, comment, form_comment, cited_rule_id, cited_rule_hash, answered_at, recorded_at, adopted_by_member_id)
     SELECT d.decision_key || '@adopted:' || ?2, d.id, 'adoption', NULL, ?3,
-      'viewer', r.outcome, r.choice_json, r.chose_recommended, r.comment, r.form_comment, r.cited_rule_id, r.cited_rule_hash, ?2, ?4
+      'viewer', r.outcome, r.choice_json, r.chose_recommended, r.comment, r.form_comment, r.cited_rule_id, r.cited_rule_hash, ?2, ?4, ?5
     FROM operator_decisions d JOIN operator_decision_revisions r ON r.decision_id = d.id
-    WHERE ${ofReview("?1")} AND ${LEGATUS_ANSWER} AND NOT EXISTS (SELECT 1 FROM operator_decision_revisions later
-      WHERE later.decision_id = d.id AND later.answered_at > r.answered_at AND later.answered_at <= ?2)`)
-    .run(reviewId, adoption.at, adoption.by, recordedAt).changes > 0;
+    WHERE ${ofReview("?1")} AND ${LEGATUS_ANSWER} AND (?6 OR NOT EXISTS (SELECT 1 FROM operator_decision_revisions later
+      WHERE later.decision_id = d.id AND later.answered_at > r.answered_at AND later.answered_at <= ?2))`)
+    .run(reviewId, adoption.at, adoption.by.kind, recordedAt, adoption.by.kind === "member" ? adoption.by.memberId ?? null : null, carried ? 1 : 0).changes > 0;
 }
 
 const APPEND_ONLY = "operator_decision_revisions_append_only";
 
 /**
- * Carries over what the retired tables alone knew about answers recorded
- * before S3: the form's title and question order, which Legatus conversation
- * answered and the wording it cited, and the adoptions. Runs inside one
- * transaction of the startup import and finds nothing on later starts. The
+ * Carries over what the previous release's tables alone knew: the form's title
+ * and question order, which Legatus conversation answered and the wording it
+ * cited, and the marks, also those set while it ran again after a rollback.
+ * Runs inside one transaction of the startup import and adds nothing twice. The
  * append-only trigger is lifted for the fill of the new, still empty columns
  * and restored before the same commit; no recorded answer changes.
  */
@@ -97,8 +101,11 @@ export function carryLegatusLog(db: Database, recordedAt: string): void {
       WHERE ${unattributed}`);
     db.exec(operatorDecisionSchema.find(sql => sql.includes(APPEND_ONLY))!);
   }
-  for (const mark of db.query<{ review_id: string; at: string; by: string | null }, []>(`SELECT review_id, mine_at AS at,
-      CASE WHEN json_valid(mine_by) THEN json_extract(mine_by, '$.kind') END AS by FROM legatus_decision_marks`).all()) {
-    if (!legatusAdoption(db, mark.review_id)) adoptLegatusAnswer(db, mark.review_id, { at: mark.at, by: mark.by === "member" ? "member" : "operator" }, recordedAt);
+  for (const mark of db.query<{ review_id: string; at: string; by: string | null; memberId: string | null }, []>(`SELECT review_id, mine_at AS at,
+      CASE WHEN json_valid(mine_by) THEN json_extract(mine_by, '$.kind') END AS by,
+      CASE WHEN json_valid(mine_by) THEN json_extract(mine_by, '$.memberId') END AS memberId FROM legatus_decision_marks`).all()) {
+    if (legatusAdoption(db, mark.review_id)) continue;
+    const by: Adopter = mark.by === "member" ? { kind: "member", ...(mark.memberId ? { memberId: mark.memberId } : {}) } : { kind: "operator" };
+    adoptLegatusAnswer(db, mark.review_id, { at: mark.at, by }, recordedAt, true);
   }
 }

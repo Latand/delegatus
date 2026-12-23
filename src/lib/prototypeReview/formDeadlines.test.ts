@@ -503,6 +503,9 @@ test("the Legatus log is operator-only, newest first, bounded, marks deadline de
   expect(adopted).toEqual({ id: first.id, decidedBy: { kind: "legatus", conversationId: LEGATUS, via: "deadline" }, mine: { at: new Date(NOW + 6 * MINUTE).toISOString(), by: { kind: "operator" } } });
   clock.advance(MINUTE);
   expect(await (await mine(first.id)).json()).toEqual(adopted);
+  // The release before reads its own mark after a rollback, once per decision.
+  { using db = new Database(path.join(STATE(), "state.sqlite"));
+    expect(db.query("SELECT review_id, mine_at AS at, mine_by AS by FROM legatus_decision_marks").all()).toEqual([{ review_id: first.id, at: adopted.mine.at, by: JSON.stringify(adopted.mine.by) }]); }
   const read = (await (await log()).json()).decisions;
   expect(read.find((row: { reviewId: string }) => row.reviewId === first.id)).toMatchObject({ mine: adopted.mine, decidedBy: { kind: "legatus" } });
   expect(read.find((row: { reviewId: string }) => row.reviewId === second.id)?.mine).toBeUndefined();

@@ -25,12 +25,9 @@ const answers = [{ questionId: "place", options: [1] }, { questionId: "scope", o
 function previousRelease(db: Database): void {
   for (const name of OPERATOR_DECISION_PROJECTION_TRIGGERS) db.exec(`DROP TRIGGER ${name}`);
   db.exec(`ALTER TABLE operator_decisions DROP COLUMN form_title; ALTER TABLE operator_decisions DROP COLUMN question_index;
-    ALTER TABLE operator_decision_revisions DROP COLUMN answered_by_conversation_id; ALTER TABLE operator_decision_revisions DROP COLUMN cited_rule_hash;`);
+    ALTER TABLE operator_decision_revisions DROP COLUMN answered_by_conversation_id; ALTER TABLE operator_decision_revisions DROP COLUMN cited_rule_hash;
+    ALTER TABLE operator_decision_revisions DROP COLUMN adopted_by_member_id;`);
   for (const name of OPERATOR_DECISION_PROJECTION_TRIGGERS) db.exec(`CREATE TRIGGER ${name} AFTER UPDATE ON state_rows WHEN 0 BEGIN SELECT 1; END`);
-  db.exec(`DROP TRIGGER legatus_decision_log_update;
-    CREATE TRIGGER legatus_decision_log_update AFTER UPDATE OF value_json ON state_rows WHEN NEW.collection = 'seat-decisions'
-    BEGIN INSERT INTO legatus_decision_log(review_id, at, project, task_id, subject, author, answers, questions)
-      VALUES (NEW.row_key, '${at(9)}', 'project-a', NULL, 'copied', '{}', '[]', '[]') ON CONFLICT(review_id) DO NOTHING; END`);
   // The questions are stored out of the form's order, so only the log knows it.
   for (const [question, choice] of [["scope", "Desktop"], ["place", "New window"]] as const) {
     const key = `form:${roundId(1)}/${question}`;
@@ -47,7 +44,7 @@ function previousRelease(db: Database): void {
 const startupImport = (file: string) => importOperatorDecisions({ filename: file, now: () => new Date(at(60)),
   snapshotDir: path.join(path.dirname(file), "no-snapshots"), transcriptIndex: path.join(path.dirname(file), "no-transcripts") });
 
-test("an upgrade carries the retired log's title, order, author and adoption into the table once, and stops writing the log", async () => {
+test("an upgrade carries the previous release's title, order, author and adoption into the table once, and keeps its log written", async () => {
   const { file, db } = scratchState(roots);
   try {
     putRow(db, "seat-decisions", roundId(2), fixtureRound(2));
@@ -63,7 +60,7 @@ test("an upgrade carries the retired log's title, order, author and adoption int
       ["place", '["New window"]', "Synthetic form 1", LEGATUS.conversationId, LEGATUS.ruleId, LEGATUS.ruleHash],
       ["scope", '["Desktop"]', "Synthetic form 1", LEGATUS.conversationId, LEGATUS.ruleId, LEGATUS.ruleHash],
     ]);
-    expect(legatusAdoption(db, roundId(1))).toEqual({ at: at(7), by: "member" });
+    expect(legatusAdoption(db, roundId(1))).toEqual({ at: at(7), by: { kind: "member", memberId: "m_fixture" } });
     // The table stays append-only after the carry-over.
     expect(() => db.exec("UPDATE operator_decision_revisions SET comment = 'rewritten'")).toThrow("append-only");
 
@@ -71,11 +68,36 @@ test("an upgrade carries the retired log's title, order, author and adoption int
     await startupImport(file);
     expect(count(db, "operator_decision_revisions")).toBe(held);
 
-    // A new Legatus answer goes to the table with its metadata, and to nothing else.
+    // A new Legatus answer goes to the table with its metadata, and to the log a rollback reads.
     putRow(db, "seat-decisions", roundId(2), { ...fixtureRound(2), decision: fixtureDecision(at(61), LEGATUS, answers) });
     expect(legatusLogPage(db, at(0), undefined, 10).map(row => row.review_id)).toEqual([roundId(2), roundId(1)]);
     expect(legatusAnswers(db, { review_id: roundId(2), at: at(61) })[0]).toMatchObject({ form_title: "Synthetic form 2", answered_by_conversation_id: LEGATUS.conversationId, cited_rule_hash: LEGATUS.ruleHash });
-    expect(db.query("SELECT review_id FROM legatus_decision_log").all()).toEqual([{ review_id: roundId(1) }]);
+    expect(db.query("SELECT review_id, at, subject FROM legatus_decision_log ORDER BY at").all()).toEqual([
+      { review_id: roundId(1), at: at(5), subject: "Synthetic form 1" }, { review_id: roundId(2), at: at(61), subject: "Synthetic form 2" }]);
+  } finally { db.close(); }
+});
+
+test("every mark of the previous release is carried with its time and author, also after a later answer and after a rollback", async () => {
+  const { file, db } = scratchState(roots);
+  const decide = (n: number, minute: number, by: Parameters<typeof fixtureDecision>[1], revision = 1) =>
+    putRow(db, "seat-decisions", roundId(n), { ...fixtureRound(n), decision: fixtureDecision(at(minute), by, answers, { revision }) });
+  const mark = (n: number, minute: number, by: object) => db.query("INSERT INTO legatus_decision_marks(review_id, mine_at, mine_by) VALUES (?, ?, ?)").run(roundId(n), at(minute), JSON.stringify(by));
+  const read = () => legatusLogPage(db, at(0), undefined, 10).map(entry => [entry.review_id, legatusAdoption(db, entry.review_id)]);
+  try {
+    for (const n of [1, 2, 3]) { putRow(db, "seat-decisions", roundId(n), fixtureRound(n)); decide(n, n, LEGATUS); }
+    decide(1, 10, { kind: "operator" }, 2);
+    mark(1, 20, { kind: "operator" });
+    mark(2, 21, { kind: "member", memberId: "m_fixture" });
+    await startupImport(file);
+    const first = [[roundId(3), null], [roundId(2), { at: at(21), by: { kind: "member", memberId: "m_fixture" } }], [roundId(1), { at: at(20), by: { kind: "operator" } }]];
+    expect(read()).toEqual(first);
+    // The previous release ran again and took a mark; the next start brings it over and repeats nothing.
+    mark(3, 30, { kind: "member", memberId: "m_other" });
+    await startupImport(file);
+    const held = decisionRows(db);
+    expect(read()).toEqual([[roundId(3), { at: at(30), by: { kind: "member", memberId: "m_other" } }], ...first.slice(1)]);
+    await startupImport(file);
+    expect(decisionRows(db)).toEqual(held);
   } finally { db.close(); }
 });
 

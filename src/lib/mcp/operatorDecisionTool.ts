@@ -2,7 +2,7 @@ import fs from "node:fs";
 import type { DeliveryOperationOwner } from "@/lib/agent/registry";
 import type { AttentionCallerAuthority } from "@/lib/attention/callerAuthority";
 import { statePath } from "@/lib/configDir";
-import { ChatDecisionRefusal, findQuotedMessage, recordChatDecision } from "@/lib/decisions/chatDecision";
+import { ChatDecisionRefusal, findQuotedMessage, recordChatDecision, type AgentText } from "@/lib/decisions/chatDecision";
 import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { stateTransactionAsync } from "@/lib/state/sqliteStateStore";
@@ -25,6 +25,8 @@ export interface OperatorDecisionPorts {
   conversationProject(conversationId: string): string | null;
   /** The conversation's settled deliveries, with the origin stamped at admission. */
   deliveries(conversationId: string): readonly DeliveryOperationOwner[];
+  /** What the conversation's own agent wrote lately, from its transcript. */
+  agentMessages(conversationId: string): readonly AgentText[];
   /** A project named by Legatus, resolved to its key and checked against its reach. */
   resolveProject(named: string): string;
 }
@@ -76,14 +78,15 @@ export function recordOperatorDecisionBinding(ports: OperatorDecisionPorts): Mcp
     const project = named && seat.legatus ? ports.resolveProject(named) : seat.legatus ? spokenIn : seat.project;
     assert(project);
     try {
-      const message = findQuotedMessage(ports.deliveries(conversationId), String(args.quote), optional(args.messageRef));
+      const message = findQuotedMessage(ports.deliveries(conversationId), String(args.quote), optional(args.messageRef), () => ports.agentMessages(conversationId));
       const answeredBy = existingTeamStore()?.messageAuthors([message.clientMessageId]).has(message.clientMessageId) ? "member" : "operator";
       const filename = statePath("state.sqlite");
       if (!fs.existsSync(filename)) throw new ChatDecisionRefusal("decisions_table_unavailable", "Delegatus has not prepared the decisions table yet; retry shortly");
       const recorded = await stateTransactionAsync(filename, "operator-decisions.chat", db => {
         assert(project);
         return recordChatDecision(db, { project, conversationId, message, answeredBy, question: String(args.question), decision: String(args.decision),
-          options: args.options as string[] | undefined, recommendation: optional(args.recommendation), comment: optional(args.comment), replaces: optional(args.replaces) },
+          options: args.options as string[] | undefined, recommendation: optional(args.recommendation), comment: optional(args.comment), replaces: optional(args.replaces),
+          separateFrom: args.separateFrom as string[] | undefined },
         new Date().toISOString());
       }, undefined, commit => { assert(project); commit(); });
       return { ...recorded, project, message: { conversationId, messageRef: message.messageRef, at: message.at } };

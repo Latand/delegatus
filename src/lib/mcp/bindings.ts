@@ -4134,6 +4134,19 @@ function conversationEngineForRoot(rootName: PinnedTranscript["rootName"]): "cla
   return null;
 }
 
+/** The newest messages the conversation's own agent wrote, within one page of the
+    bounded transcript read; none when the transcript cannot be read. */
+function conversationAgentTexts(conversationId: string, dependencies: Pick<ViewerMcpDomainDependencies, "pinnedTranscript">): Array<{ text: string; at: string | null }> {
+  const pathname = agentRegistry().conversation(conversationId as `conversation_${string}`)?.generations.at(-1)?.path;
+  const pinned = pathname ? (dependencies.pinnedTranscript ?? openPinnedTranscript)(pathname) : undefined;
+  if (!pinned) return [];
+  try {
+    const engine = conversationEngineForRoot(pinned.rootName);
+    return engine ? readMessagesPage({ descriptor: pinned.descriptor, size: pinned.stat.size, engine },
+      { kinds: new Set(["message"]), roles: new Set(["assistant"]), limit: 200, maxChars: 16_000 }).records.map(record => ({ text: record.text, at: record.ts })) : [];
+  } finally { fs.closeSync(pinned.descriptor); }
+}
+
 function conversationMessageSet<T extends string>(
   value: unknown,
   fallback: readonly T[],
@@ -10419,6 +10432,7 @@ export function viewerMcpBindings(
         .find(seat => seat.conversationId === id)?.project ?? null,
       conversationProject: id => conversationProject(agentRegistry().conversation(id as `conversation_${string}`)),
       deliveries: id => agentRegistry().recentTerminalDeliveryOwners(id as `conversation_${string}`),
+      agentMessages: id => conversationAgentTexts(id, domainDependencies),
       resolveProject: named => resolveOrchestratorToolProject(named, domainDependencies, false),
     }),
     bridge_report: (args, context) => bridgeReport(args, domainDependencies, viewerControlForCall(controlDependencies, context)),

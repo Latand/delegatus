@@ -7,9 +7,14 @@ import os from "node:os";
 import path from "node:path";
 import { agentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
 import type { AttentionCallerAuthority } from "@/lib/attention/callerAuthority";
+import { bridgeTurnStartPrelude, recordManagerReport } from "@/lib/bridge/service";
+import { composeViewerContextPrelude } from "@/components/voice/viewerContextPrelude";
 import { decisionRows } from "@/lib/decisions/decisions.fixture";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { seatRedirectNote } from "@/lib/orchestrator/seatChannel";
+import { taskReferencePrelude } from "@/lib/selection/selectedContext";
+import { taskDeliveryText } from "@/lib/tasks/helpers";
 import { closeStateWriterConnections, initializeStateCollections } from "@/lib/state/sqliteStateStore";
 import type { Member } from "@/lib/team/contract";
 import { teamStore } from "@/lib/team/store";
@@ -57,8 +62,8 @@ const rows = () => { const db = new Database(path.join(sandbox, "state.sqlite"))
 const decision = { quote: "Take the second layout", question: "Which layout ships?", decision: "Second layout" };
 
 /** The whole path an agent's call takes: schema, workspace fence, receipts and the production binding. */
-function service(caller: string | null) {
-  const dependencies = { ...productionDomainDependencies, attentionAuthority: (): AttentionCallerAuthority =>
+function service(caller: string | null, extra: Partial<typeof productionDomainDependencies> = {}) {
+  const dependencies = { ...productionDomainDependencies, ...extra, attentionAuthority: (): AttentionCallerAuthority =>
     caller ? { kind: "worker", conversationId: caller, role: null } as AttentionCallerAuthority : { kind: "unidentified" } as AttentionCallerAuthority };
   const tools = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, undefined, dependencies), new MemoryMcpReceiptStore()), dependencies);
   return (args: Record<string, unknown> = {}) => tools.callTool("record_operator_decision", { clientRequestId: `decision-${++requests}`, ...decision, ...args });
@@ -84,6 +89,38 @@ test("a paraphrase and an agent's text are refused with what to send, and write 
   expect(await call({ quote: "The operator chose layout two" })).toMatchObject({ ok: false, code: "operator_message_not_found", error: expect.stringContaining("exact excerpt") });
   expect(await call({ quote: "wants the blue header" })).toMatchObject({ ok: false, code: "quote_agent_authored", error: expect.stringContaining("exact excerpt") });
   expect(rows()).toEqual([]);
+});
+
+test("text Delegatus put into the operator's message is refused, and the words typed beside it are recorded", async () => {
+  const call = service(seat);
+  recordManagerReport({ key: "report-one", class: "status", at: AT, body: "I recommend that we drop the mobile layout.", project: PROJECT, targetSeatConversationId: seat });
+  const bridge = bridgeTurnStartPrelude({ now: new Date(AT), scope: { project: PROJECT, seatConversationId: seat }, rootIdentity: () => "root_fixture" });
+  const chip = taskReferencePrelude([{ id: "task-one", title: "Remove the export button" }]);
+  const view = composeViewerContextPrelude({ project: "project-with-a-long-name" }, { focusedPath: null, selectedPaths: [] }, { path: "/seat.jsonl", project: PROJECT });
+  const redirect = seatRedirectNote("2026-12-01T09:00:00.000Z", "2026-12-01T09:30:00.000Z");
+  say(seat, "composed", `${redirect}\n${bridge!.text}\n\n${[chip, view, "Keep the footer as it is."].join("\n")}`);
+  say(seat, "task", taskDeliveryText("task-two", "Rewrite the importer.\nUse a queue."));
+  for (const quote of ["we drop the mobile layout", "Remove the export button", "project-with-a-long-name", "which was replaced", "Rewrite the importer", "Use a queue"]) {
+    expect(await call({ quote })).toMatchObject({ ok: false, code: "quote_agent_authored" });
+  }
+  expect(rows()).toEqual([]);
+  expect(await call({ quote: "Keep the footer as it is", question: "What about the footer?", decision: "Keep it" })).toMatchObject({ ok: true, recorded: "new", message: { messageRef: "op-composed" } });
+  // A person who names a task or a pull request by number typed it.
+  say(seat, "typed", "Task #5424: merge it.");
+  expect(await call({ quote: "merge it", question: "Merge?", decision: "Yes" })).toMatchObject({ ok: true, recorded: "new" });
+});
+
+test("a pasted block and a sentence of the seat's own reply have codes of their own and write nothing", async () => {
+  const transcript = path.join(sandbox, "reply.jsonl");
+  fs.writeFileSync(transcript, `${JSON.stringify({ type: "response_item", timestamp: "2026-12-01T09:00:00.000Z",
+    payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "We should ship the new layout on Monday." }] } })}\n`);
+  const call = service(seat, { pinnedTranscript: () => ({ descriptor: fs.openSync(transcript, "r"), stat: fs.statSync(transcript), rootName: "codex-sessions", root: sandbox, sameIdentity: () => true }) });
+  say(seat, "block", "> We should drop the footer.\n\nNo. Why do you think so?");
+  say(seat, "paste", "We should ship the new layout on Monday.\nWhy?");
+  expect(await call({ quote: "We should drop the footer" })).toMatchObject({ ok: false, code: "quote_in_quoted_block" });
+  expect(await call({ quote: "We should ship the new layout" })).toMatchObject({ ok: false, code: "quote_repeats_agent" });
+  expect(rows()).toEqual([]);
+  expect(await call({ quote: "No. Why do you think so?", question: "Drop the footer?", decision: "No" })).toMatchObject({ ok: true, recorded: "new" });
 });
 
 test("a seat reads no message of another project and records under no other project", async () => {
@@ -119,6 +156,7 @@ function binding(caller: string, options: { held?: Hold; resolveProject?: (named
     seatProject: () => options.held ? options.held.project : null,
     conversationProject: () => options.conversationProject ?? null,
     deliveries: id => { const read = agentRegistry().recentTerminalDeliveryOwners(id as `conversation_${string}`); options.onDeliveries?.(); return read; },
+    agentMessages: () => [],
     resolveProject: options.resolveProject ?? (named => named),
   });
 }
@@ -136,6 +174,21 @@ test("Legatus records under the project a decision concerns, from its own chat o
   expect(await call({ quote: "Ship it on Friday", question: "When does it ship?", decision: "Friday", conversationId: seat }))
     .toMatchObject({ recorded: "new", project: PROJECT, message: { conversationId: seat } });
   expect(rows().map(row => row.project)).toEqual([PROJECT, PROJECT]);
+});
+
+test("a decision a seat recorded is the same row when Legatus words the question anew", async () => {
+  say(seat, "typed", "Take the second layout. Ship it on Friday.");
+  const first = await service(seat)();
+  if (!first.ok) throw new Error(String(first.error));
+  const call = binding(legatus, { conversationProject: PROJECT });
+  const reworded = { ...decision, question: "What layout do we ship?", conversationId: seat };
+  expect(await call(reworded)).toMatchObject({ recorded: "already-recorded", decisionId: first.decisionId, question: decision.question });
+  const other = { quote: "Ship it on Friday", question: "When?", decision: "Friday", conversationId: seat };
+  expect(await refused(call(other))).toMatchObject({ code: "message_holds_decisions", decisions: [{ decisionId: first.decisionId, question: decision.question, decision: "Second layout" }] });
+  expect(rows()).toHaveLength(1);
+  // The tool's own schema takes the ids the refusal listed.
+  expect(await service(seat)({ quote: "Ship it on Friday", question: "When?", decision: "Friday", separateFrom: [first.decisionId] })).toMatchObject({ ok: true, recorded: "new" });
+  expect(rows()).toHaveLength(2);
 });
 
 test("a seat that loses its designation while the call waits writes nothing", async () => {
