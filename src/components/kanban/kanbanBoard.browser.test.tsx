@@ -20025,6 +20025,8 @@ describe("optimistic UI fix line: refusals and older pages say so in place", () 
             if (!(await page.locator(card("t-stopped")).isVisible())) await page.locator(`.tabs-nav [data-tab="${await page.locator(card("t-stopped")).evaluate((element) => element.closest<HTMLElement>(".column")?.dataset.status ?? "")}"]`).first().click().catch(() => {});
             await page.locator(card("t-stopped")).scrollIntoViewIfNeeded();
             await openLaneStage(page, card("t-stopped"), "p-closed", "build");
+            /* Read from the middle of the window, where somebody pressing the row has it. */
+            await page.locator(`${card("t-stopped")} [data-full-chain="p-closed"]`).evaluate((element) => element.scrollIntoView({ block: "center" }));
             const reader = page.locator('[data-reader-path="spawn:launch-closed"]');
             await reader.locator("[data-launch-dismiss]").waitFor({ state: "visible" });
             await reader.locator("[data-launch-dismiss]").click();
