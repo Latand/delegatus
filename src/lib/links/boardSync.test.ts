@@ -26,7 +26,12 @@ const fixtures = createLinkTestInstalls();
 const { root, remote, key, install, stopInstall, request, link, sync, tasksOf, taskOn, createOn, patchOn, captured, oldSource, seedTranscript } = fixtures;
 const waitingForOperator = { status: "blocked", hold: { kind: "operator", note: "Approve the proposed change." } };
 const meters: Meter[] = [];
-afterEach(fixtures.stopAll);
+// Runs after a failed case and after one cut off at its limit too. Stopping two
+// busy servers can outlast Bun's five-second default for a hook.
+afterEach(async () => {
+  await fixtures.stopAll();
+  expect(fixtures.servers().map((server) => server.pid)).toEqual([]);
+}, 30_000);
 afterAll(async () => {
   for (const counts of meters) counts.close();
   await fixtures.cleanup();
@@ -59,6 +64,32 @@ test("a conflicting finding reopen converges back to Done over the peer routes",
   expect(reopened.find(task => task.id === first.id)?.status).toBe("inbox");
   expect(reopened.filter(task => task.findingKey === body.findingKey && task.status !== "done")).toHaveLength(1);
 }, 30_000);
+
+test("the servers of a case that is cut off end by their own handles, with the helpers they started", async () => {
+  const a = await install("cut-A");
+  const b = await install("cut-B");
+  const peerId = await link(a, b);
+  // A case cut off at its limit keeps running: here it still syncs and starts a third server.
+  const syncing = (async () => { for (;;) await sync(a, peerId); })().catch(() => "stopped");
+  const starting = install("cut-C").catch(() => null);
+  const servers = fixtures.servers();
+  expect(servers).toHaveLength(3);
+  const helpers = ["cut-A", "cut-B"].flatMap((name) => {
+    const records = path.join(root, name, "helpers");
+    return fs.readdirSync(records).map((file) => (JSON.parse(fs.readFileSync(path.join(records, file), "utf8")) as { pid: number }).pid);
+  });
+  expect(helpers.length).toBeGreaterThanOrEqual(2);
+  await fixtures.stopAll();
+  // The signal the teardown sent through each handle ended it, not the runner's exit.
+  expect(servers.map((server) => [server.exitCode, server.signalCode])).toEqual(servers.map(() => [null, "SIGTERM"]));
+  expect(await syncing).toBe("stopped");
+  await starting;
+  expect(fixtures.servers()).toEqual([]);
+  const running = () => helpers.filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
+  // A helper whose server did not answer in time ends by its lease, within seconds.
+  for (const deadline = Date.now() + 10_000; running().length && Date.now() < deadline;) await Bun.sleep(50);
+  expect(running()).toEqual([]);
+}, 60_000);
 
 /** Merge-base processes used to seed state as it existed before this fix. */
 function mergeBaseSource(revision = "4baabbec88d86b5a9a69d178e2be9881d12fa7fe"): string {
