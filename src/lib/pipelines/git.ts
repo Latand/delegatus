@@ -12,6 +12,7 @@ export { publicationFailurePhase } from "./publicationHistory";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
+import { defaultPipCacheDir, packageCacheDefaults } from "@/lib/packageCacheEnv";
 import path from "node:path";
 import { realExec, type ExecPort, type ExecResult } from "@/lib/workflows/provision";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
@@ -1124,14 +1125,14 @@ export async function commitPipelineStage(
       if (add.code !== 0) return stagingFailure(add);
     }
   } else {
-    const tracked = await exec("git", ["add", "-u", "--", ...changedOutputPaths.map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
-    if (tracked.code !== 0) return stagingFailure(tracked);
-    const untracked = await exec("git", ["ls-files", "--others", "--exclude-standard", "-z", "--", ...declaredOutputs], pipeline.worktreeDir);
-    if (untracked.code !== 0) return stagingFailure(untracked);
-    const outputPaths = new Set(changedOutputPaths);
-    const eligibleUntracked = untracked.stdout.split("\0").filter((candidate) => candidate && outputPaths.has(candidate));
-    for (let start = 0; start < eligibleUntracked.length; start += 100) {
-      const add = await exec("git", ["add", "--", ...eligibleUntracked.slice(start, start + 100).map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
+    // Git 2.56 rejects new files passed to add -u and paths already
+    // removed from the index. Stage only outputs still needing an update.
+    const pending = await exec("git", ["ls-files", "--modified", "--others", "--exclude-standard", "-z", "--", ...declaredOutputs], pipeline.worktreeDir);
+    if (pending.code !== 0) return stagingFailure(pending);
+    const pendingPaths = new Set(pending.stdout.split("\0"));
+    const outputs = changedOutputPaths.filter(file => pendingPaths.has(file));
+    for (let start = 0; start < outputs.length; start += 100) {
+      const add = await exec("git", ["add", "--", ...outputs.slice(start, start + 100).map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
       if (add.code !== 0) return stagingFailure(add);
     }
   }
@@ -2038,8 +2039,11 @@ export function pipelinePublicationHookEnv(source: NodeJS.ProcessEnv = process.e
   const home = source.HOME?.trim() || os.homedir();
   env.BUN_INSTALL_CACHE_DIR = source.BUN_INSTALL_CACHE_DIR?.trim() || path.join(home, ".bun", "install", "cache");
   env.UV_CACHE_DIR = source.UV_CACHE_DIR?.trim() || path.join(source.XDG_CACHE_HOME?.trim() || path.join(home, ".cache"), "uv");
+  env.PIP_CACHE_DIR = source.PIP_CACHE_DIR || defaultPipCacheDir(source, home);
   const goPath = source.GOPATH?.split(path.delimiter).map(value => value.trim()).find(Boolean) || path.join(home, "go");
   env.GOMODCACHE = source.GOMODCACHE?.trim() || path.join(goPath, "pkg", "mod");
+  env.GOCACHE = source.GOCACHE?.trim() || packageCacheDefaults(source).GOCACHE;
+  env.GOTOOLCHAIN = source.GOTOOLCHAIN?.trim() || "auto";
   if (source.LLV_DOCKER_NSENTER_SHIMS === "1") env.LLV_DOCKER_NSENTER_SHIMS = "1";
   return env;
 }

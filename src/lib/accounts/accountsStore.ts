@@ -584,6 +584,35 @@ export function readRetiredAccountIds(engine: "claude" | "codex", directory = ac
   };
 }
 
+/** The ids a registry body records as hidden by the operator. Shared by both
+    engine registries' normalizers and by the selection read below, so one
+    parse decides what counts as hidden. */
+export function inactiveIdsOf(body: unknown): string[] {
+  const raw = isRecord(body) ? body.inactive : null;
+  return Array.isArray(raw) ? [...new Set(raw.filter((id): id is string => typeof id === "string" && id.length > 0))] : [];
+}
+
+/**
+ * Accounts the operator hid from work (the accounts panel's «Сховати»). Read
+ * here, beside the retirement read, so the selection rule can ask without
+ * importing either engine module. A hidden account keeps its home, its
+ * sign-in and its project bindings; only automatic and new named choices
+ * skip it. A registry nobody could read answers with no hidden account: the
+ * same registry then lists only the engine default, so nothing hidden can be
+ * widened into the candidates by this answer.
+ */
+export function readInactiveAccountIds(engine: "claude" | "codex", directory = accountsStateDirectory()): Set<string> {
+  try {
+    const read = readAccountSource(engine === "claude" ? CLAUDE_ACCOUNTS_SOURCE : CODEX_ACCOUNTS_SOURCE, directory);
+    if (read.kind === "gap") return new Set();
+    if (read.kind === "collection") return new Set(inactiveIdsOf(read.body));
+    const legacy = readLegacyRegistryFile(engine, directory);
+    return legacy.kind === "body" ? new Set(inactiveIdsOf(legacy.body)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
 /** Thrown for a registry that could not be read, where the ids it records
     decide whether a launch may proceed. */
 export class AccountRegistryUnreadableError extends Error {
