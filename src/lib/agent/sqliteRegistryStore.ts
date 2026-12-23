@@ -2750,14 +2750,15 @@ export class SqliteAgentRegistryStore {
     // mappings even if their retained payload still describes a busy turn.
     const source = this.recordsSource === "registry_records" ? "registry_hot_rows" : "registry_rows";
     const rows = this.db.query<{
-      engine: CarrierSource["engine"]; accountId: string; path: string;
+      conversationId: string; engine: CarrierSource["engine"]; accountId: string; path: string;
       ownershipProject: string | null; ownershipSource: string | null; project: string | null; cwd: string | null;
-    }, []>(`SELECT ${carrierSelect} FROM ${source} WHERE ${busyCarrierRows}
+    }, []>(`SELECT row_key AS conversationId,${carrierSelect} FROM ${source} WHERE ${busyCarrierRows}
         AND ${carrierColumns.engine} IN ('claude','codex') AND ${carrierColumns.accountId} IS NOT NULL
       ORDER BY row_order`).all();
     return rows.filter(row => row.accountId).map(row => ({
       engine: row.engine,
       busy: true,
+      conversationId: row.conversationId,
       path: row.path,
       accountId: row.accountId,
       ownership: normalizeProjectOwnership({ project: row.ownershipProject, source: row.ownershipSource }),

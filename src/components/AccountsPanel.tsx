@@ -954,75 +954,6 @@ function LimitsCaption({ className }: { className: string }) {
   return <span data-accounts-caption className={`whitespace-nowrap text-muted ${className}`}>{t("accounts.limitsCaption")}</span>;
 }
 
-export type ProjectAccountContext = {
-  project: string;
-  nextChosenAccountId?: string | null;
-  restricted: boolean;
-  allowed: { accountId: string; label: string }[];
-  carrying: { accountId: string; label: string }[];
-  outsidePool: { accountId: string; label: string; at: string; actor: "operator" | "agent" }[];
-};
-
-/** Project pool detail formerly painted as one chip per account in the primary
-    toolbar. It now lives inside the engine panel, where full labels and the
-    reason each account is present remain available without consuming the row. */
-function ProjectAccountDetail({ context }: { context: ProjectAccountContext }) {
-  const { t } = useLocale();
-  const carrying = new Set(context.carrying.map((account) => account.accountId));
-  const chosen = new Map(context.outsidePool.map((account) => [account.accountId, account] as const));
-  const extra = [...context.carrying, ...context.outsidePool]
-    .filter((account, index, list) => list.findIndex((item) => item.accountId === account.accountId) === index);
-  const rows = context.restricted
-    ? [...context.allowed, ...extra.filter((account) => !context.allowed.some((item) => item.accountId === account.accountId))]
-    : extra;
-
-  return (
-    <section data-project-account-detail={context.project} className="border-b border-border bg-canvas/55 px-3.5 py-2.5">
-      <div className="mb-1.5 flex items-center gap-2 text-[10px] font-semibold text-muted">
-        <span>{t("projectAccounts.label")}</span>
-        {!context.restricted ? (
-          <span className="rounded-full border border-border bg-card px-1.5 py-0.5 text-secondary">
-            {t("projectAccounts.any")}
-          </span>
-        ) : null}
-      </div>
-      {rows.length ? (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {rows.map((account) => {
-            const choice = chosen.get(account.accountId);
-            return (
-              <span
-                key={account.accountId}
-                title={choice
-                  ? t(choice.actor === "agent" ? "projectAccounts.chosenByAgent" : "projectAccounts.chosenByOperator", {
-                      label: account.label,
-                      at: choice.at,
-                    })
-                  : carrying.has(account.accountId)
-                    ? t("projectAccounts.carryingAria", { label: account.label })
-                    : account.accountId}
-                {...(carrying.has(account.accountId) ? { "data-project-account-carrying": account.accountId } : {})}
-                {...(choice ? { "data-project-account-outside-pool": account.accountId } : {})}
-                className={`max-w-full break-words rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                  choice
-                    ? "border-warning/45 bg-warning-soft text-warning"
-                    : carrying.has(account.accountId)
-                      ? "border-accent/45 bg-accent/10 text-primary"
-                      : "border-border bg-card text-secondary"
-                }`}
-              >
-                {account.label}
-                {carrying.has(account.accountId) ? ` · ${t("projectAccounts.carrying")}` : ""}
-                {choice ? ` · ${t("projectAccounts.outsidePool")}` : ""}
-              </span>
-            );
-          })}
-        </div>
-      ) : null}
-    </section>
-  );
-}
-
 /** The Claude sign-in slice for one account row (issue #61). Renders the live
     login phase (browser link + bounded code entry, Cancel), a sanitized failure
     with Retry, or a Sign in / Retry affordance for any account stranded in
@@ -1529,7 +1460,6 @@ export function AccountsPanel({
   placement = "footer",
   focusAccountId = null,
   quotaOverride,
-  projectContext,
 }: {
   state: EngineAccountsState;
   onClose: () => void;
@@ -1538,7 +1468,6 @@ export function AccountsPanel({
       (issue #229 — a header account badge steers here). */
   focusAccountId?: string | null;
   quotaOverride?: { accountId: string; quota: ReconciledQuota; now: number };
-  projectContext?: ProjectAccountContext;
 }) {
   const { t } = useLocale();
   const { accounts, active, status, notice, mutation, engine } = state;
@@ -1613,9 +1542,7 @@ export function AccountsPanel({
   };
 
   const rows = accounts.map((account) => ({
-    account: projectContext
-      ? { ...account, nextChosen: projectContext.nextChosenAccountId != null && account.id === projectContext.nextChosenAccountId }
-      : account,
+    account,
     quota: quotaOverride?.accountId === active && account.id === active ? quotaOverride.quota : accountQuota(account, quotaNow),
   })).sort((a, b) => Number(b.account.nextChosen === true) - Number(a.account.nextChosen === true)
     || Number(b.account.id === active) - Number(a.account.id === active));
@@ -1667,8 +1594,6 @@ export function AccountsPanel({
         </header>
 
         <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
-
-        {projectContext ? <ProjectAccountDetail context={projectContext} /> : null}
 
         {mutation ? (
           <div role="status" aria-live="polite" className="flex items-center gap-2 border-b border-border bg-accent/5 px-3 py-2 text-[11px] font-semibold text-primary">

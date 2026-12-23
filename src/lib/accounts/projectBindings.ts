@@ -257,6 +257,9 @@ export type BindingMutationFailure =
       distinct from every other failure here because nothing was refused on the
       merits and nothing was written. */
   | "BUSY"
+  /** The project's list is not the one the caller was looking at. Nothing was
+      written, so a choice made over an old list never drops a newer one. */
+  | "CHANGED"
   | "STORE_ERROR"
   /** The write reported success and the re-read does not show it. Reported as
       its own failure rather than folded into STORE_ERROR: the caller has to be
@@ -409,6 +412,68 @@ export function unbindAccountFromProject(
       return { ok: false, code: "NOT_CONFIRMED", message: "the binding is still present in the record read back", bindings: confirmed };
     }
     return { ok: true, changed: existed, bindings: confirmed };
+  });
+}
+
+/** The accounts bound to `project` itself, or null when it has no list of its own. */
+export function ownAccountIdsForProject(project: string, engine: BindingEngine, bindings: readonly AccountProjectBinding[] = readBindings()): string[] | null {
+  const key = bindingKey(project);
+  const ids = bindings.filter((binding) => binding.engine === engine && binding.project === key).map((binding) => binding.accountId);
+  return ids.length ? [...new Set(ids)].sort() : null;
+}
+
+/** An engine's account ids for one project: `null` is "any account", an empty list is nothing. */
+function accountIdList(value: unknown): string[] | null | undefined {
+  if (value === null) return null;
+  if (!Array.isArray(value) || value.length === 0 || value.length > 200) return undefined;
+  const ids = value.map((id) => typeof id === "string" ? id.trim() : "");
+  return ids.every((id) => id && id.length <= 200) ? [...new Set(ids)].sort() : undefined;
+}
+
+/**
+ * Replaces one engine's whole list for a project in a single transaction:
+ * `null` allows any account, new ones included, and a list allows exactly its
+ * members. An empty list is refused, because a project with no list at all is
+ * the one that allows everything. `expected` is the list the caller was looking
+ * at; a list that has moved since is refused as CHANGED. A kept account keeps
+ * its whole row.
+ */
+export function chooseProjectAccounts(
+  engine: unknown,
+  accountIds: unknown,
+  expected: unknown,
+  project: unknown,
+  now: () => string = () => new Date().toISOString(),
+): BindingMutationResult {
+  const chosen = accountIdList(accountIds);
+  const seen = accountIdList(expected);
+  if (chosen === undefined || seen === undefined) {
+    return refusalWithRecord({ ok: false, code: "INVALID_ACCOUNT", message: "accountIds and expected must each be null or a list of account ids with at least one account" });
+  }
+  const input = normalized(engine, chosen?.[0] ?? "any", project);
+  if (!input.ok) return refusalWithRecord(input);
+  return inRecordTransaction(() => {
+    const current = readBindings();
+    const before = ownAccountIdsForProject(input.project, input.engine, current);
+    if (JSON.stringify(before) !== JSON.stringify(seen)) {
+      return { ok: false, code: "CHANGED", message: "the project's account list changed since it was read", bindings: accountProjectBindings() };
+    }
+    const changed = JSON.stringify(before) !== JSON.stringify(chosen);
+    if (changed) {
+      const own = (binding: AccountProjectBinding) => binding.engine === input.engine && binding.project === input.project;
+      const next = current.filter((binding) => !own(binding) || chosen?.includes(binding.accountId));
+      for (const accountId of chosen ?? []) {
+        if (!before?.includes(accountId)) next.push({ engine: input.engine, accountId, project: input.project, createdAt: now(), fallback: false });
+      }
+      if (!writeBindings(next)) {
+        return { ok: false, code: "STORE_ERROR", message: "the project's account list could not be written", bindings: accountProjectBindings() };
+      }
+    }
+    const confirmed = accountProjectBindings();
+    if (JSON.stringify(ownAccountIdsForProject(input.project, input.engine, confirmed)) !== JSON.stringify(chosen)) {
+      return { ok: false, code: "NOT_CONFIRMED", message: "the record read back does not hold the chosen list", bindings: confirmed };
+    }
+    return { ok: true, changed, bindings: confirmed };
   });
 }
 

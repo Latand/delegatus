@@ -267,3 +267,88 @@ test.each(["off", "sqlite"] as const)("the %s view follows routing and quota cha
     registry.close();
   }
 });
+
+test("choosing accounts answers with the project's re-read view, and a list that moved answers with the current one", async () => {
+  const chosen = await mutate({ action: "choose", engine: "claude", project: ATLAS, accountIds: [MAIN], expected: null });
+  expect(chosen).toMatchObject({ status: 200, payload: { ok: true, changed: true, project: { engines: { claude: { restricted: true, bound: [MAIN] }, codex: { bound: null } } } } });
+  const stale = await mutate({ action: "choose", engine: "claude", project: ATLAS, accountIds: null, expected: null });
+  expect(stale).toMatchObject({ status: 409, payload: { error: "CHANGED", project: { engines: { claude: { bound: [MAIN] } } } } });
+  const empty = await mutate({ action: "choose", engine: "claude", project: ATLAS, accountIds: [], expected: [MAIN] });
+  expect(empty).toMatchObject({ status: 400, payload: { error: "INVALID_ACCOUNT" } });
+  expect(accountProjectBindings()).toMatchObject([{ accountId: MAIN, project: ATLAS }]);
+  const any = await mutate({ action: "choose", engine: "claude", project: ATLAS, accountIds: null, expected: [MAIN] });
+  expect(any).toMatchObject({ status: 200, payload: { project: { engines: { claude: { restricted: false, bound: null } } } } });
+});
+
+test("an account whose sign-in lacks a token or a plan is named with its reason and is never the next launch", async () => {
+  const claude = await import("@/lib/accounts/claude");
+  const { AgentRegistry, agentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
+  const previous = agentRegistry();
+  const registry = new AgentRegistry(path.join(fs.mkdtempSync(path.join(STATE, "unfit-")), "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const account = claude.listClaudeAccounts()[0]!;
+  const catalog = spyOn(claude, "listClaudeAccounts").mockReturnValue([
+    { ...account, id: "lapsed", label: "lapsed", authPresent: true, credentialGap: "no_subscription" },
+    { ...account, id: "never", label: "never", authPresent: true, credentialGap: "no_subscription" },
+    { ...account, id: "emptied", label: "emptied", authPresent: true, credentialGap: "signed_out" },
+    { ...account, id: "ready", label: "ready", authPresent: true, credentialGap: undefined },
+  ]);
+  try {
+    setAgentRegistryForTests(registry);
+    registry.setEngineRouting("claude", "lapsed");
+    const now = new Date();
+    registry.recordQuotaObservation({
+      engine: "claude", accountId: "lapsed", authenticated: true, observedAt: now.toISOString(), authCheckedAt: now.toISOString(), bootId: "fixture",
+      provenance: { source: "live", reason: null, staleSince: null },
+      limits: { session: null, weekly: { usedPercent: 10, resetsAt: Math.floor(+now / 1000) + 3600 }, plan: "max", capturedAt: Math.floor(+now / 1000) },
+    });
+    expect(await read(ATLAS)).toMatchObject({ engines: { claude: {
+      nextChosenAccountId: "ready", launchable: true,
+      unfit: [{ accountId: "lapsed", reason: "subscription_ended" }, { accountId: "never", reason: "no_subscription" }, { accountId: "emptied", reason: "signed_out" }],
+    } } });
+    catalog.mockReturnValue([{ ...account, id: "emptied", label: "emptied", authPresent: true, credentialGap: "signed_out" }]);
+    expect(await read(ATLAS)).toMatchObject({ engines: { claude: { nextChosenAccountId: null, launchable: false } } });
+  } finally {
+    catalog.mockRestore();
+    setAgentRegistryForTests(previous);
+    registry.close();
+  }
+});
+
+test("a turn somebody started on a named account outside the list says who and when; the workspace's list is told apart from the project's", async () => {
+  const overrides = await import("@/lib/accounts/accountOverrides");
+  const workspace = await import("@/lib/team/workspaceDefaultsRead");
+  const { AgentRegistry, agentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
+  const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
+  const previous = agentRegistry();
+  const directory = fs.mkdtempSync(path.join(STATE, "named-"));
+  const defaults = spyOn(workspace, "workspaceDefaultsForProject");
+  try {
+    for (const sqliteMode of ["off", "sqlite"] as const) {
+      const registry = new AgentRegistry(path.join(directory, `${sqliteMode}.json`), undefined, undefined, { sqliteMode });
+      try {
+        setAgentRegistryForTests(registry);
+        registry.reconcileConversations([{
+          engine: "claude", path: path.join(directory, "named.jsonl"), accountId: "outside",
+          launchProfile: { ...emptyLaunchProfile(), project: ATLAS }, turn: { state: "busy", source: "assistant", terminalAt: null }, observedAt: new Date().toISOString(),
+        }], { snapshot: false });
+        const conversation = registry.busyAccountCarriers()[0]!.conversationId!;
+        expect(conversation).toBeTruthy();
+        const journal = spyOn(overrides, "accountProjectOverrides").mockReturnValue([{
+          at: "2026-12-21T13:06:00.000Z", engine: "claude", project: ATLAS, accountId: "outside", allowedAccountIds: [MAIN], reason: "outside-pool",
+          actor: "operator", actorConversationId: null, conversationId: conversation, via: "launch",
+        }]);
+        try {
+          expect(await read(ATLAS)).toMatchObject({ engines: { claude: { named: [{ accountId: "outside", at: "2026-12-21T13:06:00.000Z", actor: "operator", how: "launch" }] } } });
+        } finally { journal.mockRestore(); }
+      } finally {
+        setAgentRegistryForTests(previous);
+        registry.close();
+      }
+    }
+    defaults.mockReturnValue({ accounts: { claude: [MAIN], codex: [] }, reportChat: null, directiveChats: [] });
+    expect(await read(ATLAS)).toMatchObject({ engines: { claude: { restricted: true, bound: null, workspace: [MAIN] }, codex: { workspace: null } } });
+  } finally {
+    defaults.mockRestore();
+    setAgentRegistryForTests(previous);
+  }
+});

@@ -1,0 +1,40 @@
+# Accounts of one project
+
+The panel under an engine's switch in the project header answers one question:
+which accounts may this project use. The accounts screen (the limits footer in
+the desktop rail, "Accounts & limits" on the phone) keeps everything about an
+account itself.
+
+## The panel
+
+- `ProjectAccounts` draws one switch per engine; `EngineAccountSwitch` opens
+  `ProjectAccountsPanel`. On the phone the project menu has one row per engine
+  and opens the same panel as a sheet.
+- Every account is one row in one of two groups: "For this project" and "Not
+  for this project". The checkbox on the row moves it. "Any account, including
+  new ones" is the first checkbox. Unticking a row while it is on keeps the
+  others as a list; ticking every row by hand stays a list.
+- A tick is saved at once. `projectAccountsStore.ts` shows it immediately,
+  sends one `choose` mutation at a time with the list it was made against, and
+  puts the tick back with a reason when the save fails. The server refuses a
+  list that changed meanwhile (`CHANGED`) and an empty list. The last account
+  cannot be unticked.
+- "Working now" comes from the accounts whose turns are open, and "Next
+  launch" from the selector that launches use. An account that cannot work
+  (signed out, no subscription, hidden, a failed provider key) gets neither,
+  and its row says why. "Subscription ended" needs an earlier reading that
+  named a paid plan. An account with no reading says "No data".
+- A press on the row opens it: the weekly limit since the week began, and
+  "Make default". Each fact or control there is one line in
+  `data-account-details`, so another line needs no layout work.
+- A project that takes its workspace's list shows it and is changed in the
+  workspace. A project with its own list inside a workspace can tick only the
+  accounts the workspace allows.
+- A choice starts with the next launch. Running work stays on its account.
+
+## What lives in the accounts screen
+
+Adding an account, signing in, hiding, removing, providers, cleanup, paid
+credits, limit resets, moving sign-ins between computers and copying the CLI
+command. The project panel links there from an account that needs a sign-in,
+and Show brings a hidden account back in place.

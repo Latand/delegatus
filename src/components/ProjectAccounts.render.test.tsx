@@ -1,95 +1,40 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { ProjectAccountsStrip, parseProjectAccountsView, type ProjectAccountsView } from "./ProjectAccounts";
+import { ProjectAccountsStrip } from "./ProjectAccounts";
+import { createProjectAccountsStore, EMPTY_PROJECT_ACCOUNTS, type ProjectAccountsSnapshot } from "./projectAccountsStore";
+import type { ProjectAccountsEngineView } from "./projectAccountsView";
 
 const ATLAS = "project-atlas";
+const store = createProjectAccountsStore(ATLAS);
 
-function view(over: Partial<ProjectAccountsView["engines"][number]> = {}): ProjectAccountsView {
-  return {
-    project: ATLAS,
-    engines: [{
-      engine: "claude",
-      restricted: true,
-      allowed: [{ accountId: "acct-reserved", label: "Reserved" }],
-      carrying: [],
-      outsidePool: [],
-      ...over,
-    }],
-  };
+function engine(over: Partial<ProjectAccountsEngineView> = {}): ProjectAccountsEngineView {
+  return { engine: "claude", nextChosenAccountId: null, launchable: true, restricted: true, allowed: [{ accountId: "acct-reserved", label: "Reserved" }],
+    carrying: [], bound: ["acct-reserved"], workspace: null, named: [], unfit: [], ...over };
 }
+const read = (...engines: ProjectAccountsEngineView[]): ProjectAccountsSnapshot => ({ ...EMPTY_PROJECT_ACCOUNTS, view: { project: ATLAS, engines } });
+const render = (snapshot: ProjectAccountsSnapshot) => renderToStaticMarkup(<ProjectAccountsStrip store={store} snapshot={snapshot} />);
+const switches = (html: string) => [...html.matchAll(/data-account-switch-engine="(\w+)"/g)].map((match) => match[1]);
 
-const render = (value: ProjectAccountsView | null) => renderToStaticMarkup(<ProjectAccountsStrip view={value} />);
-
-test("a fenced project collapses its account row into one engine switch", () => {
-  const html = render(view());
+test("a project's accounts are one collapsed switch per engine, with no account named beside it", () => {
+  const html = render(read(engine({ carrying: [{ accountId: "account-harbor", label: "Harbor light" }] }), engine({ engine: "codex", restricted: false, bound: null })));
   expect(html).toContain(`data-project-accounts="${ATLAS}"`);
-  expect(html.match(/aria-haspopup="dialog"/g)?.length).toBe(1);
-  expect(html).toContain("Claude");
-  expect(html).not.toContain("Reserved");
-});
-
-test("many project accounts still paint one collapsed control for their engine", () => {
-  const html = render(view({
-    allowed: [
-      { accountId: "account-north", label: "North star" },
-      { accountId: "account-harbor", label: "Harbor light" },
-    ],
-    carrying: [{ accountId: "account-harbor", label: "Harbor light" }],
-  }));
-  expect(html.match(/aria-haspopup="dialog"/g)?.length).toBe(1);
-  expect(html).not.toContain("North star");
-  expect(html).not.toContain("Harbor light");
-  expect(html).not.toContain("truncate rounded-full");
-});
-
-test("a project that is neither fenced nor busy renders nothing", () => {
-  expect(render(view({ restricted: false, allowed: [], carrying: [] }))).toBe("");
-  expect(render(null)).toBe("");
-});
-
-test("an unfenced busy project still gets one on-demand engine control", () => {
-  const html = render(view({ restricted: false, allowed: [], carrying: [{ accountId: "acct-spare", label: "Spare" }] }));
-  expect(html.match(/aria-haspopup="dialog"/g)?.length).toBe(1);
-  expect(html).not.toContain("any account");
-  expect(html).not.toContain("Spare");
-});
-
-test("two relevant engines render at most one control each", () => {
-  const html = render({
-    project: ATLAS,
-    engines: [
-      view().engines[0],
-      { engine: "codex", restricted: false, allowed: [], carrying: [{ accountId: "account-south", label: "South ridge" }], outsidePool: [] },
-    ],
-  });
+  expect(switches(html)).toEqual(["claude", "codex"]);
   expect(html.match(/aria-haspopup="dialog"/g)?.length).toBe(2);
-  expect(html.match(/data-account-switch-engine="claude"/g)?.length).toBe(1);
-  expect(html.match(/data-account-switch-engine="codex"/g)?.length).toBe(1);
+  expect(html).not.toContain("Reserved");
+  expect(html).not.toContain("Harbor light");
 });
 
-test("a malformed payload parses to nothing rather than throwing", () => {
-  expect(parseProjectAccountsView(null)).toBeNull();
-  expect(parseProjectAccountsView({ project: ATLAS })).toBeNull();
-  expect(parseProjectAccountsView({ project: ATLAS, engines: { claude: { restricted: "yes", allowed: 4 } } })).toEqual({
-    project: ATLAS,
-    engines: [{ engine: "claude", restricted: false, allowed: [], carrying: [], outsidePool: [] }],
-  });
+test("an idle project nobody restricted still has its way in", () => {
+  expect(switches(render(read(engine({ restricted: false, bound: null }))))).toEqual(["claude"]);
 });
 
-test("the project view parser preserves a present next-choice id", () => {
-  const parsed = parseProjectAccountsView({
-    project: ATLAS,
-    engines: { claude: { nextChosenAccountId: "acct-next", restricted: true, allowed: [], carrying: [] } },
-  });
-  expect(parsed?.engines[0]?.nextChosenAccountId).toBe("acct-next");
+test("an engine with no accounts at all has no switch, and neither does a view not read yet", () => {
+  expect(render(read(engine({ restricted: false, bound: null, allowed: [] })))).toBe("");
+  expect(render(EMPTY_PROJECT_ACCOUNTS)).toBe("");
 });
 
-test("an account chosen outside the pool stays collapsed at rest", () => {
-  const html = render(view({
-    outsidePool: [{ accountId: "acct-outside", label: "Outside", at: "2026-08-30T09:00:00.000Z", actor: "operator" }],
-  }));
-  expect(html.match(/aria-haspopup="dialog"/g)?.length).toBe(1);
-  expect(html).not.toContain("Outside");
-  expect(html).not.toContain("2026-08-30T09:00:00.000Z");
+test("a failed read keeps both switches, so the panel can say so; a hidden view offers none", () => {
+  expect(switches(render({ ...EMPTY_PROJECT_ACCOUNTS, failed: true }))).toEqual(["claude", "codex"]);
+  expect(render({ ...read(engine()), hidden: true })).toBe("");
 });

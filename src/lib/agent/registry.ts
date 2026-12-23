@@ -13380,6 +13380,7 @@ export class AgentRegistry {
         return [{
           engine: row.engine,
           busy: true,
+          conversationId: row.id,
           path: latest.path,
           accountId: latest.accountId,
           ownership: row.projectOwnership,

@@ -884,6 +884,12 @@ function ViewerApp() {
     if (!isMobile) return;
     return onAccountPanelRequest(() => getMobileNav().push({ kind: "accounts" }));
   }, [isMobile]);
+  /* On the desktop the limits footer answers, and it is in the rail: a hidden
+     rail comes back, and the footer claims the retained request on mount. */
+  useEffect(() => {
+    if (isMobile || !railHidden) return;
+    return onAccountPanelRequest(toggleRail);
+  }, [isMobile, railHidden, toggleRail]);
 
   /* A file open (overview card, deep link) becomes a column of its project.
      One deliberate gesture, one typed history entry: the card focus record

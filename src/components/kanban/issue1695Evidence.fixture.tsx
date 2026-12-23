@@ -1,6 +1,10 @@
 import { installIsolationStream, isolationCorpus } from "./composerIsolation.fixture";
 import { AccountsPanel, MobileAccountsPanel } from "@/components/AccountsPanel";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
+import { DelegatusMark } from "@/components/brand/BrandMark";
+import { ProjectAccounts } from "@/components/ProjectAccounts";
+import { DashboardBar } from "@/components/ProjectBar";
+import { FIXTURE_PROJECT } from "@/components/projectAccountsFixture";
 import type { Flow as ArchivedReview } from "@/lib/reviewHistory/types";
 import { RoundDeck } from "@/components/flows/RoundDeck";
 import { directReviewFlows } from "@/components/flows/directReviewGroups";
@@ -2231,7 +2235,7 @@ const CLAUDE_ALLOWED = ["default", "account-c", "account-e"];
 const bindingsBody = {
   project: PROJECT, projectName: PROJECT, bindings: [],
   engines: {
-    claude: { engine: "claude", restricted: true, allowed: CLAUDE_ALLOWED.map((accountId) => ({ accountId, label: accountId })), carrying: [], outsidePool: [] },
+    claude: { engine: "claude", restricted: true, bound: CLAUDE_ALLOWED, allowed: CLAUDE_ALLOWED.map((accountId) => ({ accountId, label: accountId })), carrying: [], outsidePool: [] },
     codex: { engine: "codex", restricted: false, allowed: accountsBody.codex.accounts.map((row) => ({ accountId: row.id, label: row.label })), carrying: [], outsidePool: [] },
   },
 };
@@ -4879,7 +4883,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
   if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
   if (SCENARIO === "spend-credits" && url.pathname.startsWith("/api/accounts")) return serverFetch(input, init);
-  if (SCENARIO === "account-row" && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
+  if ((SCENARIO === "account-row" || SCENARIO === "project-accounts") && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
   if (SECRETS && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
   const method = (init?.method ?? "GET").toUpperCase();
   // #4273's rendered driver owns the board window, the seat reads and the
@@ -6410,9 +6414,20 @@ function AccountRowScene() {
     return <main data-account-row-scene="phone" className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-canvas text-primary"><MobileAccountsPanel project={next ? "atlas" : null} /></main>;
   }
   const state = params.get("engine") === "claude" ? claude : codex;
-  const projectContext = next ? { project: "atlas", nextChosenAccountId: next, restricted: false, allowed: [], carrying: [], outsidePool: [] } : undefined;
   return <main data-account-row-scene="dialog" className="relative flex min-h-screen items-start justify-center bg-canvas p-2 pt-4 text-primary">
-    <div className="relative w-full max-w-[400px]"><AccountsPanel state={state} onClose={() => {}} placement="header" projectContext={projectContext} /></div>
+    <div className="relative w-full max-w-[400px]"><AccountsPanel state={state} onClose={() => {}} placement="header" /></div>
+  </main>;
+}
+
+/* The project's own accounts in the engine popover (`scenario=project-accounts`): the header bar's real switch and panel over
+   the real stores, answered by the case's routes (`projectAccountsFixture.ts`). */
+function ProjectAccountsScene() {
+  return <main className="min-h-screen bg-canvas text-primary">
+    <DashboardBar
+      lead={() => <h1 className="flex items-center gap-2 text-title font-bold"><DelegatusMark size={24} />{FIXTURE_PROJECT}</h1>}
+      status={null} trail={() => null}
+      find={<div className="w-fit sm:fixed sm:left-1/2 sm:top-2 sm:-translate-x-1/2"><ProjectAccounts project={FIXTURE_PROJECT} appearance="bar" /></div>}
+    />
   </main>;
 }
 
@@ -6427,7 +6442,7 @@ if (SCENARIO === "accepted-creation") Object.assign(window, {
   refreshAcceptedEvidence: () => acceptedFilesCache.retryPipelineCreationRead?.(),
 });
 
-createRoot(document.getElementById("root")!).render(location.pathname === "/year" ? <YearDeck /> : SCENARIO === "link-authorize" ? <LinkAuthorize /> : SCENARIO === "account-row" ? <AccountRowScene /> : SCENARIO === "spend-credits" ? <SpendCreditsScene /> : SCENARIO === "retired-review" && new URLSearchParams(location.search).has("surface") ? <RetiredReviewScene /> : SCENARIO === "workspaces-team" ? <TeamPage initialTab={WORKSPACE_PARAMS.has("members") ? "members" : "workspaces"} initialCreate={WORKSPACE_PARAMS.has("create")} />
+createRoot(document.getElementById("root")!).render(location.pathname === "/year" ? <YearDeck /> : SCENARIO === "link-authorize" ? <LinkAuthorize /> : SCENARIO === "account-row" ? <AccountRowScene /> : SCENARIO === "project-accounts" ? <ProjectAccountsScene /> : SCENARIO === "spend-credits" ? <SpendCreditsScene /> : SCENARIO === "retired-review" && new URLSearchParams(location.search).has("surface") ? <RetiredReviewScene /> : SCENARIO === "workspaces-team" ? <TeamPage initialTab={WORKSPACE_PARAMS.has("members") ? "members" : "workspaces"} initialCreate={WORKSPACE_PARAMS.has("create")} />
   : SCENARIO === "workspaces-page" ? <WorkspacePage id={FIXTURE_WORKSPACE_IDS[(WORKSPACE_PARAMS.get("page") ?? "client") as keyof typeof FIXTURE_WORKSPACE_IDS]} />
   /* `attach`: the draft is created and attaching its issue fails, so the picker keeps it with the reason. */
   : PIPELINE_LINK ? <PipelineTemplatePicker repoDir="/project" onCreate={async () => (PIPELINE_LINK === "attach" ? { pipeline: linkDraft, warning: "the pipeline store is busy; retry" } : {})} onCreated={() => {}} onClose={() => {}} />

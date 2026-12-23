@@ -6,10 +6,12 @@ import { type EngineAccountsState, useEngineAccounts } from "@/hooks/useEngineAc
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale } from "@/lib/i18n";
 
-import { AccountsPanel, type ProjectAccountContext } from "./AccountsPanel";
+import { AccountsPanel } from "./AccountsPanel";
 import { ChevronDown, Loader2 } from "./icons";
-import { BAR_CONTROL, BAR_MENU_ROW, BAR_OUTLINED } from "./ProjectBar";
+import { BAR_CONTROL, BAR_MENU_ROW, BAR_OUTLINED, BAR_PRESSED } from "./ProjectBar";
 import { getMobileNav } from "./mobile/mobileNav";
+import { ProjectAccountsPanel, ProjectAccountsPanelFrame } from "./ProjectAccountsPanel";
+import type { ProjectAccountsSnapshot, ProjectAccountsStore } from "./projectAccountsStore";
 import { engineTintOf } from "./utils";
 
 const ENGINE_LABEL: Record<"claude" | "codex", string> = { claude: "Claude", codex: "Codex" };
@@ -28,31 +30,36 @@ const TRIGGER_CLASS: Record<EngineAccountSwitchAppearance, string> = {
  * Compact per-engine account trigger in account-bearing headers (#40, #1331).
  * One button per engine opens the canonical {@link AccountsPanel}, sharing the
  * limits footer's direct account selection, add-account form, and sign-in
- * controls. The trigger stays mounted while account data loads or recovers, so
+ * controls. With a `project` it opens that project's own list
+ * ({@link ProjectAccountsPanel}) instead. The trigger stays mounted while account data loads or recovers, so
  * it always offers a path to Accounts. The engine name is spelled out in text
  * (tinted, never color-alone) because Claude and Codex triggers sit side by
  * side; the active account label joins it from `sm:` up, and always lives in
  * the accessible name.
  */
-export function EngineAccountSwitch({ engine, projectContext, appearance }: { engine: "claude" | "codex"; projectContext?: ProjectAccountContext; appearance?: EngineAccountSwitchAppearance }) {
+export function EngineAccountSwitch({ engine, project, appearance }: { engine: "claude" | "codex"; project?: ProjectAccountsOf; appearance?: EngineAccountSwitchAppearance }) {
   const isMobile = useIsMobile();
   /* The phone has one accounts surface (mobile v2 lane 9, README §4.8): the
      Accounts & limits screen. The trigger pushes it instead of floating the
      desktop dialog over whatever the operator is looking at. */
-  const openScreen = isMobile ? () => getMobileNav().push({ kind: "accounts" }) : undefined;
-  return <EngineAccountSwitchControl state={useEngineAccounts(engine)} projectContext={projectContext} onOpenScreen={openScreen} appearance={appearance} />;
+  const openScreen = isMobile && !project ? () => getMobileNav().push({ kind: "accounts" }) : undefined;
+  return <EngineAccountSwitchControl state={useEngineAccounts(engine)} project={project} onOpenScreen={openScreen} appearance={appearance} />;
 }
+
+/** One project's account view, as the board's bar and its menu share it. */
+export interface ProjectAccountsOf { store: ProjectAccountsStore; snapshot: ProjectAccountsSnapshot }
 
 /** Interactive rendering half, separated so collapsed and expanded behavior
     can be exercised with a deterministic account state. With `onOpenScreen`
     the trigger hands over to that screen and never opens the dialog. */
-export function EngineAccountSwitchControl({ state, projectContext, onOpenScreen, appearance = "chip" }: {
+export function EngineAccountSwitchControl({ state, project, onOpenScreen, appearance = "chip" }: {
   state: EngineAccountsState;
-  projectContext?: ProjectAccountContext;
+  project?: ProjectAccountsOf;
   onOpenScreen?: () => void;
   appearance?: EngineAccountSwitchAppearance;
 }) {
   const { t } = useLocale();
+  const phone = useIsMobile();
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -79,6 +86,8 @@ export function EngineAccountSwitchControl({ state, projectContext, onOpenScreen
   const activeAccount = state.accounts.find((account) => account.id === state.active);
   const label = activeAccount?.label ?? t("accounts.trigger");
   const draining = state.migration?.state === "draining";
+  /* In the bar an open panel shows on its switch, as the bar's other panels do. */
+  const pressed = open && project !== undefined && appearance === "bar";
 
   return (
     <div ref={containerRef} data-account-switch-engine={state.engine} className={`relative shrink-0 ${appearance === "menu" ? "w-full" : ""}`}>
@@ -87,21 +96,25 @@ export function EngineAccountSwitchControl({ state, projectContext, onOpenScreen
         type="button"
         aria-expanded={onOpenScreen ? undefined : open}
         aria-haspopup="dialog"
-        aria-label={`${t("accounts.triggerAria", { engine: engineName })} — ${label}`}
+        aria-label={`${t(project ? "projectAccounts.triggerAria" : "accounts.triggerAria", { engine: engineName })} — ${label}`}
         title={`${engineName} · ${label}`}
         onClick={() => (onOpenScreen ? onOpenScreen() : setOpen((value) => !value))}
         data-account-switch-appearance={appearance}
-        className={TRIGGER_CLASS[appearance]}
+        className={pressed ? `${BAR_CONTROL} ${BAR_PRESSED}` : TRIGGER_CLASS[appearance]}
       >
-        <span className={`shrink-0 ${appearance === "chip" ? "font-bold" : ""}`} style={{ color: tint.color }}>{engineName}</span>
+        <span className={`shrink-0 ${appearance === "chip" ? "font-bold" : ""}`} style={pressed ? undefined : { color: tint.color }}>{engineName}</span>
         <span className={appearance === "menu" ? "min-w-0 flex-1 truncate" : "hidden max-w-32 truncate sm:inline"}>{label}</span>
         {draining ? (
           <Loader2 className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none text-accent" aria-hidden />
         ) : (
-          <ChevronDown className="h-3 w-3 shrink-0 text-muted" aria-hidden />
+          <ChevronDown className={`h-3 w-3 shrink-0 ${pressed ? "" : "text-muted"}`} aria-hidden />
         )}
       </button>
-      {open && !onOpenScreen ? <AccountsPanel state={state} onClose={close} placement="header" projectContext={projectContext} /> : null}
+      {!open || onOpenScreen ? null : project ? (
+        <ProjectAccountsPanelFrame phone={phone} onClose={close}>
+          <ProjectAccountsPanel state={state} store={project.store} snapshot={project.snapshot} phone={phone} onClose={close} />
+        </ProjectAccountsPanelFrame>
+      ) : <AccountsPanel state={state} onClose={close} placement="header" />}
     </div>
   );
 }

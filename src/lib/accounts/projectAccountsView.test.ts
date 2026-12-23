@@ -4,6 +4,7 @@ import {
   accountProjectRows,
   carrierConversations,
   carryingAccountIds,
+  namedCarriers,
   projectEngineAccounts,
 } from "./projectAccountsView";
 import type { AccountProjectOverride } from "./accountOverrides";
@@ -156,4 +157,16 @@ test("a conversation that names its own project never pays for a transcript read
   );
   expect(carriers[0]?.project).toBe(BEACON);
   expect(read).toEqual([]);
+});
+
+test("an open turn is somebody's choice only while the conversation they chose for still works on that account", () => {
+  const working = (over: Partial<Parameters<typeof namedCarriers>[0][number]> = {}) => ({ engine: "claude" as const, project: ATLAS, accountId: SPARE, busy: true, conversationId: "conversation_one", ...over });
+  const launched = override({ via: "launch", at: "2026-08-30T09:00:00.000Z" });
+  const moved = override({ via: "structured-reconfigure", at: "2026-08-30T10:00:00.000Z", actor: "agent" });
+  expect(namedCarriers([working()], ATLAS, "claude", [launched])).toEqual([{ accountId: SPARE, at: launched.at, actor: "operator", how: "launch" }]);
+  expect(namedCarriers([working()], ATLAS, "claude", [moved, launched])).toEqual([{ accountId: SPARE, at: moved.at, actor: "agent", how: "move" }]);
+  for (const other of [working({ conversationId: "conversation_two" }), working({ conversationId: undefined }), working({ busy: false }),
+    working({ accountId: RESERVED }), working({ project: BEACON }), working({ engine: "codex" })]) {
+    expect(namedCarriers([other], ATLAS, "claude", [launched])).toEqual([]);
+  }
 });

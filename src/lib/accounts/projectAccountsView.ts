@@ -45,12 +45,14 @@ export interface CarrierConversation {
   project: string | null;
   accountId: string | null;
   busy: boolean;
+  conversationId?: string;
 }
 
 /** A registered conversation, reduced to what the carrier projection reads. */
 export interface CarrierSource {
   engine: BindingEngine;
   busy: boolean;
+  conversationId?: string;
   accountId: string | null;
   ownership: { project?: string | null } | null | undefined;
   launchProfile: { project?: string | null; cwd?: string | null } | null | undefined;
@@ -91,6 +93,7 @@ export function carrierConversations(
       }),
       accountId: source.accountId,
       busy: true,
+      ...(source.conversationId ? { conversationId: source.conversationId } : {}),
     }];
   });
 }
@@ -107,6 +110,40 @@ export function carryingAccountIds(
       && conversation.project === project
       && conversation.accountId !== null)
     .map((conversation) => conversation.accountId!))].sort();
+}
+
+/** How a named account came to carry a turn that is open right now. */
+export interface NamedCarrier {
+  accountId: string;
+  at: string;
+  actor: "operator" | "agent";
+  /** The account was named at the launch, or the running work was moved to it. */
+  how: "launch" | "move";
+}
+
+/**
+ * The accounts whose open turn somebody put there by name, one row each with
+ * the latest such choice. A recorded choice counts only while the conversation
+ * it was made for is the one working on that account: an old choice says
+ * nothing about today's work.
+ */
+export function namedCarriers(
+  conversations: readonly CarrierConversation[],
+  project: string,
+  engine: BindingEngine,
+  overrides: readonly AccountProjectOverride[],
+): NamedCarrier[] {
+  const latest = new Map<string, NamedCarrier>();
+  for (const conversation of conversations) {
+    const { accountId, conversationId } = conversation;
+    if (!conversation.busy || conversation.engine !== engine || conversation.project !== project || !accountId || !conversationId) continue;
+    for (const override of overrides) {
+      if (override.engine !== engine || override.accountId !== accountId || override.conversationId !== conversationId) continue;
+      if ((latest.get(accountId)?.at ?? "") >= override.at) continue;
+      latest.set(accountId, { accountId, at: override.at, actor: override.actor, how: override.via === "launch" ? "launch" : "move" });
+    }
+  }
+  return [...latest.values()].sort((left, right) => left.accountId.localeCompare(right.accountId));
 }
 
 export function projectEngineAccounts(
