@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import type { DeploymentWorkVerdict } from "@/lib/runtime/contracts";
 import type { InterruptionObligation } from "@/lib/runtime/interruptionObligations";
+import { structuredStartupStatus } from "@/lib/runtime/startupStatus";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { fileToken } from "@/lib/state/cachedJsonFile";
 import { withFileTransactionAttempt } from "@/lib/state/fileTransaction";
@@ -19,6 +20,9 @@ export interface WorkEvidence {
   capture(): { identities: CutIdentity[]; inventoryError?: string };
   prepare?(file: string, id: string, generation: string, now: number): Promise<DeploymentWorkVerdict>;
   read(row: Readonly<WorkRow>, cutAt: number, nextCutAt: number, successor: boolean): WorkObservation;
+  /** False while structured startup can still find evidence moved under a row
+      it decided. The seal lets rows settle; the verdict waits for this. */
+  cutsFinal?(): boolean;
 }
 
 export type WorkObservation = Partial<Pick<WorkRow, "obligationId" | "watching" | "stage" | "owner" | "state" | "reason">>;
@@ -52,9 +56,22 @@ export function deploymentHandoff(dir: string, side: "predecessor" | "successor"
   const path = handoffDirectory(dir, id);
   let complete = true;
   let closed = false;
+  let heldBy: { phase: string; phaseMs: number | null } | undefined;
+  const reportMissed = () => {
+    const startup = side === "successor" ? structuredStartupStatus() : null;
+    // The phase running at the deadline is the one that held the seal. A close
+    // arriving later names that phase, whatever startup has reached since.
+    heldBy ??= { phase: startup?.phase ?? "releasing structured hosts",
+      phaseMs: startup?.phaseStartedAt ? Math.max(0, Date.now() - Date.parse(startup.phaseStartedAt)) : null };
+    console.error("[protected work] handoff seal missed its deadline", { deploymentId: id, side,
+      deadlineAt: new Date(deadline).toISOString(), lateMs: Math.max(0, Date.now() - deadline), ...heldBy });
+  };
+  const alarm = setTimeout(reportMissed, Math.max(0, deadline - Date.now()));
+  alarm.unref?.();
   return {
+    // A re-probe can still find the cut of a row the seal left undecided.
     onCut(cut: InterruptionObligation) {
-      if (closed || cut.reason === "account-guard" || Date.now() >= deadline
+      if (cut.reason === "account-guard" || Date.now() >= deadline
         || side === "successor" && Date.parse(cut.recordedAt) < cutAt || binding !== fileToken(pendingFile(dir, id))) return;
       const row: WorkRow = { conversationId: cut.conversationId, hostKey: cut.hostKey, process: cut.owner,
         claimEpoch: cut.claimEpoch, turnRef: cut.turnRef, stage: cut.stage ?? null,
@@ -65,6 +82,13 @@ export function deploymentHandoff(dir: string, side: "predecessor" | "successor"
         if (!existsSync(file)) writeJsonDurably(file, row, { space: 0 });
       } catch (error) { complete = false; console.error("[protected work] handoff could not be saved", error); }
     },
+    onUnresolved(row: CutIdentity) {
+      if (Date.now() >= deadline || binding !== fileToken(pendingFile(dir, id))) return;
+      const key = createHash("sha256").update(JSON.stringify([row.conversationId, row.hostKey, row.claimEpoch])).digest("hex");
+      const file = join(path, key + ".undecided");
+      try { if (!existsSync(file)) writeJsonDurably(file, row, { space: 0 }); }
+      catch (error) { complete = false; console.error("[protected work] undecided row could not be saved", error); }
+    },
     onCompletedTurn(hostKey: string, epoch: number, turnRef: string) {
       if (closed || Date.now() >= deadline) return;
       const key = createHash("sha256").update(JSON.stringify([hostKey, epoch, turnRef])).digest("hex");
@@ -72,7 +96,9 @@ export function deploymentHandoff(dir: string, side: "predecessor" | "successor"
       catch (error) { complete = false; console.error("[protected work] terminal turn could not be saved", error); }
     },
     close(released: boolean) {
-      if (closed || Date.now() >= deadline) return;
+      if (closed) return;
+      clearTimeout(alarm);
+      if (Date.now() >= deadline) { reportMissed(); return; }
       closed = true;
       if (binding !== fileToken(pendingFile(dir, id))) return;
       try { writeJsonDurably(join(path, "closed.json"), { complete: complete && released }); }
@@ -225,7 +251,7 @@ export class CheckoutWorkObserver {
           Object.assign(row, evidence);
         } catch { row.reason = "Recovery evidence is unavailable"; }
       }
-      if (!report.discoveryOpen && report.rows.every(row => row.state !== "owed")) report.settledAt = new Date(this.now()).toISOString();
+      if (!report.discoveryOpen && report.rows.every(row => row.state !== "owed") && (this.evidence.cutsFinal?.() ?? true)) report.settledAt = new Date(this.now()).toISOString();
     }
     if (this.now() >= deadline) return expire();
     if (before !== JSON.stringify(report) || report.settledAt

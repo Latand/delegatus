@@ -172,7 +172,7 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
         await holder.release();
       }
       expect(failure).toBeInstanceOf(Error);
-      expect((failure as Error).message).toBe(FAILURE);
+      expect((failure as Error).message).toStartWith(`${FAILURE}; holder=migration.stop.sweep pid=`);
       const cleanupEvidence = { refused: withheldIdentity ? [{ identity: withheldIdentity, engine: false }] : [],
         startWithheld: withheldIdentity ? [withheldIdentity] : [],
         ...(outcome === "cleanup-incomplete" ? captureStructuredSetupCleanupTree([withheldIdentity!]) : {}),

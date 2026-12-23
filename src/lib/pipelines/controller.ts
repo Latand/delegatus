@@ -99,8 +99,10 @@ export function writeFlowPipelineControllerHeartbeat(
   filename = statePath(HEARTBEAT_FILE),
 ): void {
   fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+  // No disk sync: the record names this live process, so a power loss that could
+  // lose the write has already ended what it describes.
   writeJsonDurably(filename, { ...heartbeat, pid: process.pid,
-    processIdentity: procBackend.processIdentity(process.pid), remoteActions: PIPELINE_REMOTE_ACTIONS });
+    processIdentity: procBackend.processIdentity(process.pid), remoteActions: PIPELINE_REMOTE_ACTIONS }, { sync: false });
 }
 
 export async function controllerFileScan(): Promise<{ files: FileEntry[]; complete: boolean }> {

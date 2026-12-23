@@ -908,7 +908,7 @@ function requestMigrationProgress(
 }
 
 function deliveredReservationReplay(
-  reservation: HeldDelivery,
+  reservation: Pick<HeldDelivery, "command" | "runtimeConversationId" | "createdAt"> & { deliveredAt?: string | null },
   idempotencyKey: string,
   target: ViewerConversationId | null,
   spawned: boolean,
@@ -1964,6 +1964,33 @@ export async function enqueueStructuredMessage(
    * simply inject again once the switch has landed.
    */
   if (request.kind === "inject" && deliveryFence(conversation) === "held") {
+    /* A resend of a key whose injection was already admitted. While that
+       reservation is unsettled a rolled-back switch returns it to this thread,
+       and a "nothing was reserved" answer would invite a second insertion
+       under a new key, so the resend names the original operation. A settled
+       one answers its recorded ending. Changed text under a settled key was
+       never reserved and gets the refusal below. */
+    const admitted = registry.deliveryAdmissionForKey(conversation.id, idempotencyKey);
+    if (admitted.outcome === "admitted") {
+      if (admitted.state !== "failed" && admitted.state !== "delivered") {
+        return injectionAckUnavailable(admitted.operationId, "this context injection was already admitted and its account switch is still pending");
+      }
+      const rows = registry.conversationDeliverySnapshot({ conversationId: conversation.id });
+      const reserved = rows.heldDeliveries[admitted.deliveryId];
+      const owner = rows.deliveryOperationOwners[admitted.operationId];
+      const settled = reserved ?? owner;
+      if (settled?.command.kind === "inject" && settled.contentDigest === content.contentDigest) {
+        if (admitted.state === "delivered") return deliveredReservationReplay(settled, idempotencyKey, conversation.id, false);
+        return {
+          ok: false,
+          structured: true,
+          outcome: "failed",
+          error: reserved?.error || owner?.terminalReason || "context injection failed",
+          status: 409,
+          operationId: admitted.operationId,
+        };
+      }
+    }
     return refusedBeforeReservation({
       ok: false,
       structured: true,

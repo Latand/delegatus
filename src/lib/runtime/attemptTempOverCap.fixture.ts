@@ -20,7 +20,8 @@ let answer: unknown;
 
 if (mode === "--seed-previous-release") {
   // A lane whose one attempt ended `value` hours ago, holding an unreleased stage root.
-  const completedAt = new Date(NOW - Number(value) * HOUR).toISOString(), base = finishedLane(repo!, completedAt), id = "lane-upgraded";
+  const completedAt = new Date(NOW - Number(value) * HOUR).toISOString();
+  const base = finishedLane(repo!, Number(value) < 24 ? new Date(NOW - 60_000).toISOString() : completedAt), id = "lane-upgraded";
   const pipeline = { ...base, ...pipelineIdentity(id, base.task, repo!), id, repoDir: repo!,
     runs: [{ stageId: "build", attempts: [{ n: 1, state: "passed" as const, launchId: id, effectiveRole: base.stages[0]!.effectiveRole,
       conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null, startedAt: completedAt, completedAt,

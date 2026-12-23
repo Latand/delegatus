@@ -341,8 +341,9 @@ jobs:
             bun scripts/ci-test.ts src/lib/runtime/claudeStreamBrokerHost.nativeQueue.test.ts -- -t "$selection"
           )
           verify_claude_delivery 2.1.337 'loopback API: (combined-replay|guarded-delivery|serialized-delivery|restart|interruption)$'
-          # Keep native membership and restart coverage on a wire-proven version.
-          verify_claude_delivery 2.1.334 'combined B/C boundary|loopback API: native-enabled|native Viewer delivery-controller process restart'
+          # Native membership, ambiguity and restart coverage follows the newest admitted version.
+          admitted=$(bun -e 'import { CLAUDE_NATIVE_DELIVERY_VERSIONS } from "./src/lib/runtime/claudeNativeDelivery.ts"; console.log(CLAUDE_NATIVE_DELIVERY_VERSIONS.at(-1))')
+          verify_claude_delivery "$admitted" 'combined B/C boundary|loopback API: native-enabled|native-ambiguous|native Viewer delivery-controller process restart'
 
       - name: Verify deployment handoff adoption
         shell: bash

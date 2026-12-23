@@ -37,7 +37,7 @@ const changes = host.__llvPipelineControllerJobChanges ??= new Set<string>();
 const active = host.__llvPipelineControllerActiveJobs ??= new Set(jobs.keys());
 const resumes = host.__llvPipelineControllerJobResumes ??= new Map<string, () => void>();
 export function takePipelineControllerJobChanges(): boolean { return changes.delete(statePath("pipelines")); }
-type JobKind = "settlement" | "provisioning" | "publication";
+type JobKind = "settlement" | "provisioning" | "publication" | "cloud-export";
 const key = (id: string, kind: JobKind) => JSON.stringify([statePath("pipelines"), id, ...(kind === "settlement" ? [] : [kind])]);
 export const PIPELINE_CONTROLLER_MAX_JOBS = 4;
 const jobKind = (identity: string): JobKind => JSON.parse(identity)[2] ?? "settlement";
@@ -117,6 +117,10 @@ function canTakeHandoff(id: string, pool: HandoffPool, forWake = false): boolean
 /** These are scheduling hints only. The committing cursor and pending receipt
  * own restart recovery. A delayed handoff always re-enters normal selection. */
 export function controllerCapacityAvailable(id: string, kind: JobKind): boolean {
+  // Long exports have their own four slots. Pause/resume still leaves a
+  // single owner of the lane while an observation or export is in flight.
+  if (kind === "cloud-export") return hasCapacity(kind) && !controllerJobRunning(id, "settlement");
+  if (kind === "settlement" && controllerJobRunning(id, "cloud-export")) return false;
   if (grants.has(key(id, kind))) return true;
   const free = freeSlots(kind);
   if (free <= 0 || kind === "provisioning") return free > 0;
@@ -292,7 +296,7 @@ export function pipelineControllerJobLanes(): string[] {
  * This owner holds only scheduling custody. The existing executors retain
  * their kernel locks, inherited child descriptors and durable receipts until
  * every child and checkpoint settles, including after a phase deadline. */
-export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity: (wait: Promise<void>) => Promise<void>) => Promise<unknown>, version: () => Promise<string>, kind: JobKind = "settlement"): boolean {
+export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity: (wait: Promise<void>) => Promise<void>, takeExportSlot: () => boolean) => Promise<unknown>, version: () => Promise<string>, kind: JobKind = "settlement"): boolean {
   assertOperationLease();
   const identity = key(id, kind);
   // Publishers can wait on CPU admission for minutes. Settlement and
@@ -301,7 +305,8 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
   const root = statePath("pipelines");
   const queued = localPools();
   const pendingReads = readWaits.get(root);
-  if (pendingReads && kind !== "provisioning") {
+  const handoff = kind === "settlement" || kind === "publication";
+  if (pendingReads && handoff) {
     if (kind === "settlement" && queued?.get("settlement")?.has(id))
       completeCapacityPeerTurns("settlement", pendingReads, id);
     if (grants.has(key(id, "publication")) || kind === "publication" && queued?.get("publication")?.has(id))
@@ -309,6 +314,18 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
   }
   grants.delete(identity);
   active.add(identity);
+  // A running poll discovers it needs a transfer only after admission.
+  // Keep the original job (and its lane exclusion and waiters) until it
+  // settles, but charge the rest of that job to the shared export pool.
+  let slot = identity;
+  const takeExportSlot = () => {
+    if (kind !== "settlement" || slot !== identity || !hasCapacity("cloud-export")) return false;
+    active.delete(identity);
+    slot = key(id, "cloud-export");
+    active.add(slot);
+    resumeWaitingJobs();
+    return true;
+  };
   const waitOutsideCapacity = async (wait: Promise<void>) => {
     // Keep scheduling custody while a repository predecessor owns the work.
     // Its completion must reacquire capacity before this job can execute again.
@@ -331,11 +348,11 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
         const pools = localPools();
         // A publication waiter can also be entering its settlement job.
         if ((kind === "settlement" && pools?.get("settlement")?.has(id))
-          || (kind !== "provisioning" && pools?.get("publication")?.has(id))) retryControllerCapacityRead(id);
+          || (handoff && pools?.get("publication")?.has(id))) retryControllerCapacityRead(id);
         throw error;
       }
-      if (kind !== "provisioning") forgetControllerCapacityWait(id, kind);
-      try { await run(waitOutsideCapacity); }
+      if (handoff) forgetControllerCapacityWait(id, kind);
+      try { await run(waitOutsideCapacity, takeExportSlot); }
       finally {
         try { changed = await version() !== before; }
         catch (error) { console.error("[pipelines] controller job result revision unavailable", error); }
@@ -344,7 +361,7 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
     .catch(error => console.error("[pipelines] controller job failed; durable intent retained", error))
     .finally(() => {
       jobs.delete(identity);
-      active.delete(identity);
+      active.delete(slot);
       resumeWaitingJobs();
       if (changed) {
         changes.add(root);
