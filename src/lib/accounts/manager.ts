@@ -19,7 +19,7 @@ import { inactiveAccountIds, InactiveAccountChoiceError, setAccountInactive } fr
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import { refreshStaleExhaustion, type LiveLimitsDeps } from "./liveLimits";
-import { ClaudeCredentialUnavailableError, selectHealthyClaudeAccount } from "./spawnHealth";
+import { ClaudeCredentialUnavailableError, NoHealthyClaudeAccountError, selectHealthyClaudeAccount } from "./spawnHealth";
 import { classifySpawnAccountAdmission, type SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
 import { readProviderMessageHealth } from "./claudeProviderHealth";
 import { gatingWindows } from "./migration/quotaPolicy";
@@ -220,6 +220,14 @@ export async function resolveHealthySpawnAccount(
       (allowed === null || allowed.has(account.id)) && "credentialState" in account && account.credentialState === "unknown")) {
       throw new ClaudeCredentialUnavailableError();
     }
+    /* No sign-in here can work, at least one because it lacks its token or its
+       plan: name the accounts to sign in again, as the health pass below does. */
+    if (automatic.kind === "unavailable" && claudeAccounts.some(account => account.credentialGap)
+      && claudeAccounts.every(account => account.credentialGap || !account.authPresent)) {
+      const unhealthy = new NoHealthyClaudeAccountError(claudeAccounts);
+      if (allowedAccountIds === null) throw unhealthy;
+      throw new ProjectAccountRefusedError(automatic, engine, project, unhealthy.message);
+    }
     throw new ProjectAccountRefusedError(automatic, engine, project, appliedTier ? `serviceTier ${appliedTier} is offered by: ${labels}` : undefined);
   }
   if (named !== null) {
@@ -284,12 +292,14 @@ export async function resolveHealthySpawnAccount(
   const claudeCapacity = new Map(claudeAccounts.map(account => [account.id,
     accountQuotaVerdict(selectionInput.observations, account.id, selectionTime, model).capacity]));
   const hasVerifiedHeadroom = [...claudeCapacity.values()].includes("available");
-  const accounts = named === null ? claudeAccounts.filter(account => {
+  const accounts = (named === null ? claudeAccounts.filter(account => {
     const capacity = claudeCapacity.get(account.id);
     return ranking
       ? capacity === "available" || (!hasVerifiedHeadroom && capacity === "unknown")
       : capacity !== "exhausted";
-  }) : claudeAccounts;
+  }) : claudeAccounts)
+    // Only a caller's own choice reaches a sign-in that lacks its token or plan.
+    .filter(account => account.id === named || !account.credentialGap);
   const requestedExists = named === null || accounts.some((account) => account.id === named);
   /* ...and with the record unreadable, a named account the machine does not
      have leaves that set EMPTY. The health pass would then refuse with "no

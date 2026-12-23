@@ -2,6 +2,7 @@ import { selectHeadlessAccount, type AccountCapacityRanking } from "./headlessSe
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import type { DurableQuotaObservation } from "./migration/contracts";
+import type { ClaudeCredentialGap } from "./claudeCredentials";
 import { readInactiveAccountIds } from "./accountsStore";
 import {
   allowedAccountIdsForProject,
@@ -135,10 +136,14 @@ export function selectionInactiveIds(engine: ProjectAccountSelectionInput["engin
   return engine === "claude" || engine === "codex" ? readInactiveAccountIds(engine) : new Set();
 }
 
+/** One account as its engine's catalog lists it. Pass the catalog's own rows:
+    `credentialGap` is what keeps a sign-in that cannot work out of the pick. */
+export interface SelectionAccount { id: string; authPresent: boolean; credentialGap?: ClaudeCredentialGap }
+
 export interface ProjectAccountSelectionInput {
   project: string | null;
   engine: BindingEngine | "copilot" | "antigravity";
-  accounts: readonly { id: string; authPresent: boolean }[];
+  accounts: readonly SelectionAccount[];
   observations: readonly DurableQuotaObservation[];
   bindings: readonly AccountProjectBinding[];
   /** The account the launch named, if it named one. */
@@ -236,7 +241,9 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
   const permitted = allowed === null
     ? [...input.accounts]
     : input.accounts.filter((account) => allowed.includes(account.id));
-  const candidates = permitted.filter((account) => !unavailable.has(account.id) && (!requestedId || account.id === requestedId));
+  /* A sign-in that lacks its token or its plan is refused by the engine host,
+     so it is no candidate, here for launches and forecasts alike. */
+  const candidates = permitted.filter((account) => !unavailable.has(account.id) && !account.credentialGap && (!requestedId || account.id === requestedId));
   /* A preference outside the allowed set only orders candidates, so dropping it
      changes the order and never the set — the set is the fence. */
   const preferred = input.preferredId && inactive.has(input.preferredId) ? null

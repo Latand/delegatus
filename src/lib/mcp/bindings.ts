@@ -6418,7 +6418,7 @@ function productionAccountLimitsSource(): Omit<AccountLimitsInput, "engine" | "a
   const project = caller ? callerProjectFromSnapshot(snapshot, caller.id) : null;
   return {
     accounts: {
-      claude: listClaudeAccounts().map((account) => ({ accountId: account.id, authPresent: account.authPresent })),
+      claude: listClaudeAccounts().map((account) => ({ accountId: account.id, authPresent: account.authPresent, credentialGap: account.credentialGap })),
       codex: listCodexAccounts().map((account) => ({ accountId: account.id, authPresent: account.authPresent, spendCredits: account.spendCredits === true })),
       copilot: listCopilotAccounts().map((account) => ({ accountId: account.id })),
       antigravity: listAntigravityAccounts().map((account) => ({ accountId: account.id })),

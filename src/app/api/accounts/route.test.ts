@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
+import { claudeSignIn } from "@/lib/accounts/claudeSignIn.fixture";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -93,8 +94,8 @@ function authenticateCodex(account: { home: string }): void {
   fs.writeFileSync(path.join(account.home, "auth.json"), "{}", { mode: 0o600 });
 }
 
-function authenticateClaude(account: { home: string }): void {
-  fs.writeFileSync(path.join(account.home, ".credentials.json"), "{}", { mode: 0o600 });
+function authenticateClaude(account: { home: string }, plan: string | null = "max"): void {
+  fs.writeFileSync(path.join(account.home, ".credentials.json"), claudeSignIn({ subscriptionType: plan }), { mode: 0o600 });
 }
 
 for (const kind of ["legacy", "managed"] as const) {
@@ -723,6 +724,11 @@ test("accounts GET marks the same reset-aware next choice when it differs from a
   expect(body.claude.active).toBe(active.id);
   expect(body.claude.accounts.find((row) => row.id === active.id)?.nextChosen).toBe(false);
   expect(body.claude.accounts.find((row) => row.id === next.id)?.nextChosen).toBe(true);
+  /* Without its plan the account takes no launch, so the mark moves to the other one. */
+  authenticateClaude(next, null);
+  const lapsed = await (await GET()).json() as typeof body;
+  expect(lapsed.claude.accounts.find((row) => row.id === next.id)?.nextChosen).toBe(false);
+  expect(lapsed.claude.accounts.find((row) => row.id === active.id)?.nextChosen).toBe(true);
 });
 
 test("Hide moves an account out of the list into the inactive rows, never as the next choice, and Show brings it back", async () => {

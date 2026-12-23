@@ -61,17 +61,15 @@ function projectView(project: string, bindings = accountProjectBindings()) {
     projectName: displayNames[project] ?? project,
     engines: Object.fromEntries(ENGINES.map((engine) => {
       const claude = engine === "claude" ? listClaudeAccounts() : [];
-      /* A sign-in that lacks its token or its plan cannot take a launch, so the
-         forecast does not name it and the panel can say why. */
+      /* The selector passes over a sign-in that lacks its token or its plan;
+         this is how the panel can say why. */
       const unfit = claude.flatMap((account) => !account.credentialGap ? [] : [{
         accountId: account.id,
         /* An earlier reading that named a paid plan is what makes it an ended one. */
         reason: account.credentialGap === "no_subscription" && (facts.quotaObservations.claude[account.id]?.limits?.plan ?? "free") !== "free"
           ? "subscription_ended" as const : account.credentialGap,
       }]);
-      const catalog = engine === "claude"
-        ? claude.map((account) => account.credentialGap ? { ...account, authPresent: false } : account)
-        : listCodexAccounts();
+      const catalog = engine === "claude" ? claude : listCodexAccounts();
       const selected = selectProjectAccount({
         project,
         engine,

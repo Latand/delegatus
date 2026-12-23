@@ -26,7 +26,9 @@ account itself.
 - "Working now" comes from the accounts whose turns are open, and "Next
   launch" from the selector that launches use. An account that cannot work
   (signed out, no subscription, hidden, a failed provider key) gets neither,
-  and its row says why. "Subscription ended" needs an earlier reading that
+  and its row says why. For a Claude sign-in without its token or its plan that
+  rule sits in the selector itself, so a launch passes over the account too;
+  naming it by hand still works. "Subscription ended" needs an earlier reading that
   named a paid plan. An account with no reading says "No data".
 - "No work is running on Claude accounts" names its engine and stands only when
   the server answers `idle`: no open turn of that engine is known in the

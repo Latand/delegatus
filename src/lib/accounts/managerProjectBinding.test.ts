@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { claudeSignIn } from "./claudeSignIn.fixture";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -92,6 +93,12 @@ let spare = "";
 let claudeReserved = "";
 let claudeSpare = "";
 
+/** Writes one invented Claude sign-in; `over` is what this case is about. */
+function signIn(accountId: string, over?: Record<string, unknown>): void {
+  const { home } = listClaudeAccounts().find((account) => account.id === accountId)!;
+  fs.writeFileSync(path.join(home, ".credentials.json"), claudeSignIn(over), { mode: 0o600 });
+}
+
 function seedAccounts(): void {
   const created = new Map<string, string>();
   for (const label of ["Reserved carrier", "Spare carrier"]) {
@@ -101,14 +108,14 @@ function seedAccounts(): void {
   }
   reserved = created.get("Reserved carrier")!;
   spare = created.get("Spare carrier")!;
-  /* Credentials with no OAuth expiry in them: the account is present enough to
+  /* A signed-in plan with no OAuth expiry in it: the account is present enough to
      be a candidate, and the Claude health pass then reads its metadata, finds
      nothing current or refreshable, and refuses by NAMING every account it
      considered — which is how the tests below read the candidate set without a
      network probe or a fake dependency between them and the rule. */
   for (const label of ["Reserved reviewer", "Spare reviewer"]) {
     const account = createManagedClaudeAccount(label);
-    fs.writeFileSync(path.join(account.home, ".credentials.json"), "{}", { mode: 0o600 });
+    signIn(account.id);
     created.set(label, account.id);
   }
   claudeReserved = created.get("Reserved reviewer")!;
@@ -183,6 +190,63 @@ afterAll(() => {
     else process.env[key] = value;
   }
   fs.rmSync(SANDBOX, { recursive: true, force: true });
+});
+
+/* The panel's "Next launch" and both launch seams answer from one rule: a
+   default account whose sign-in lacks its token or its plan is passed over. */
+test.each([
+  ["no plan", { subscriptionType: null }],
+  ["an empty token", { ["access" + "Token"]: "" }],
+] as const)("a default Claude account with %s is never forecast and never launched on by itself", async (_gap, lacking) => {
+  const { GET } = await import("@/app/api/account-project-bindings/route");
+  const { NextRequest } = await import("next/server");
+  const registry = new AgentRegistry(path.join(STATE, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const reset = Math.floor(NOW / 1_000) + 3_600;
+  const expiresAt = NOW + 3_600_000;
+  registry.setEngineRouting("claude", claudeReserved);
+  setAgentRegistryForTests(registry);
+  signIn(claudeSpare, { expiresAt });
+  signIn(claudeReserved, { expiresAt, ...lacking });
+  setSystemTime(new Date(NOW));
+  // The health probe reads live usage when it may; never from the network here.
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(null, { status: 503 })) as unknown as typeof globalThis.fetch;
+  const forecast = async () => (await (await GET(new NextRequest(`http://127.0.0.1/api/account-project-bindings?project=${ATLAS}`))).json() as
+    { engines: { claude: { nextChosenAccountId: string | null; launchable: boolean } } }).engines.claude;
+  const stage = () => {
+    const picked = accountManager.resolveProjectSpawn("claude", { project: ATLAS });
+    return picked.kind === "available" ? picked.account.accountId : null;
+  };
+  const headless = () => {
+    const picked = accountManager.resolveHeadlessSpawn("claude", null, [], ATLAS);
+    return picked.kind === "available" ? picked.account.accountId : null;
+  };
+  const direct = () => resolveHealthySpawnAccount("claude", undefined, ATLAS).then((picked) => picked.accountId, () => null);
+  const everySeam = async () => ({ next: await forecast(), stage: stage(), headless: headless(), direct: await direct() });
+  const observe = (usedPercent: number) => registry.recordQuotaObservations([{ ...observation(claudeSpare, usedPercent), engine: "claude" as const,
+    limits: { session: { usedPercent, resetsAt: reset }, weekly: { usedPercent, resetsAt: reset }, plan: "max", capturedAt: Math.floor(NOW / 1_000) - 1 } }]);
+  const takes = { next: { nextChosenAccountId: claudeSpare, launchable: true }, stage: claudeSpare, headless: claudeSpare, direct: claudeSpare };
+  const refuses = { next: { nextChosenAccountId: null, launchable: false }, stage: null, headless: null, direct: null };
+  try {
+    /* The other account is unread, then has room, then is full. */
+    expect(await everySeam()).toMatchObject(takes);
+    observe(40);
+    expect(await everySeam()).toMatchObject(takes);
+    observe(100);
+    expect(await everySeam()).toMatchObject(refuses);
+    /* The lacking account is all the project may use: the refusal says which one to sign in. */
+    bind(claudeReserved, ATLAS, "claude");
+    expect(await everySeam()).toMatchObject(refuses);
+    await expect(resolveHealthySpawnAccount("claude", undefined, ATLAS)).rejects.toThrow("Re-login Reserved reviewer");
+    /* Naming it by hand stays a deliberate choice, which the selector does not veto. */
+    const named = accountManager.resolveProjectSpawn("claude", { project: ATLAS, requestedId: claudeReserved });
+    expect(named.kind === "available" && named.account.accountId).toBe(claudeReserved);
+    const chosen = await resolveHealthySpawnAccount("claude", claudeReserved, ATLAS).then((picked) => picked.accountId, (error: Error) => error.name);
+    expect(chosen).toBe("subscriptionType" in lacking ? claudeReserved : "NoHealthyClaudeAccountError");
+  } finally {
+    globalThis.fetch = fetchBefore;
+    setSystemTime();
+  }
 });
 
 test("an automatic pick on a bound project is drawn from the pool, not the engine's routing", () => {

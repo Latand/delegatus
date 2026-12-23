@@ -12,7 +12,7 @@
  */
 import { createHash } from "node:crypto";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
-import { selectProjectAccount } from "@/lib/accounts/projectSelection";
+import { selectProjectAccount, type SelectionAccount } from "@/lib/accounts/projectSelection";
 import { isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota";
 import type { AccountProjectBinding } from "@/lib/accounts/projectBindings";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
@@ -362,11 +362,13 @@ export type AccountLimitEngine = "claude" | "codex" | "copilot" | "antigravity";
 
 type RequiredLimitEngine = "claude" | "codex" | "copilot";
 
+type LimitAccount = Omit<SelectionAccount, "id" | "authPresent"> & { accountId: string; authPresent?: boolean; spendCredits?: boolean };
+
 export type AccountLimitsInput = {
   engine?: AccountLimitEngine;
   accountId?: string;
-  accounts: Record<RequiredLimitEngine, ReadonlyArray<{ accountId: string; authPresent?: boolean; spendCredits?: boolean }>>
-    & { antigravity?: ReadonlyArray<{ accountId: string; authPresent?: boolean; spendCredits?: boolean }> };
+  accounts: Record<RequiredLimitEngine, ReadonlyArray<LimitAccount>>
+    & { antigravity?: ReadonlyArray<LimitAccount> };
   active: Record<RequiredLimitEngine, string | null> & { antigravity?: string | null };
   observations: Record<RequiredLimitEngine, Readonly<Record<string, DurableQuotaObservation>>>
     & { antigravity?: Readonly<Record<string, DurableQuotaObservation>> };
@@ -401,7 +403,7 @@ export function accountLimitRows(input: AccountLimitsInput) {
     const nextChosen = engine === "copilot" || engine === "antigravity" ? null : selectProjectAccount({
       project: input.project ?? null,
       engine,
-      accounts: engineAccounts.map((account) => ({ id: account.accountId, authPresent: account.authPresent ?? true })),
+      accounts: engineAccounts.map((account) => ({ id: account.accountId, authPresent: account.authPresent ?? true, credentialGap: account.credentialGap })),
       observations: Object.values(observationMap),
       bindings: [...(input.bindings ?? [])],
       preferredId: input.active[engine] ?? null,

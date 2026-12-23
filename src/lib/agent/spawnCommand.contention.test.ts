@@ -652,7 +652,7 @@ test("Claude replacement leaves the Viewer responsive while the reservation disc
     return read(home, { platform: "darwin", security: async () => {
       entered.resolve();
       await release.promise;
-      return { status: 0, stdout: JSON.stringify({ claudeAiOauth: { ["accessToken"]: "fixture", expiresAt } }) };
+      return { status: 0, stdout: JSON.stringify({ claudeAiOauth: { ["accessToken"]: "fixture", expiresAt, subscriptionType: "max" } }) };
     } });
   });
   const usage = spyOn(limits, "fetchClaudeLimits").mockResolvedValue({

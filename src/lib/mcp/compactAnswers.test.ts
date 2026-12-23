@@ -814,9 +814,10 @@ test("account_limits answers each account's windows and tiers, narrowed by engin
   expect(one.accounts.map((account) => account.accountId)).toEqual(["claude-b"]);
   await expect(bindings.account_limits({ clientRequestId: "limits-missing", accountId: "nobody" })).rejects.toThrow("no claude, codex, copilot or antigravity account has the id nobody");
 
+  let gapOfB: "no_subscription" | undefined = undefined;
   const selectedBindings = viewerMcpBindings(undefined, undefined, {
     accountLimitsSource: () => ({
-      accounts: { claude: [{ accountId: "a", authPresent: true }, { accountId: "b", authPresent: true }], codex: [], copilot: [] },
+      accounts: { claude: [{ accountId: "a", authPresent: true }, { accountId: "b", authPresent: true, credentialGap: gapOfB }], codex: [], copilot: [] },
       active: { claude: "a", codex: null, copilot: null },
       project: "project-fixture",
       model: "opus",
@@ -854,6 +855,10 @@ test("account_limits answers each account's windows and tiers, narrowed by engin
     expect.objectContaining({ accountId: "a", active: true, nextChosen: false }),
     expect.objectContaining({ accountId: "b", active: false, nextChosen: true }),
   ]);
+  /* A sign-in without a plan takes no launch, so it is not named as the next one. */
+  gapOfB = "no_subscription";
+  const lapsed = await selectedBindings.account_limits({ clientRequestId: "limits-next-lapsed", engine: "claude" }) as typeof selected;
+  expect(lapsed.accounts.map((account) => account.nextChosen)).toEqual([true, false]);
 });
 
 test("runtimeLine shows a role tier and the actual fallback after launch", async () => {
