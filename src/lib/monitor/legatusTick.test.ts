@@ -15,7 +15,7 @@ import { POST as messagePOST } from "@/app/api/orchestrator/message/route";
 import { GET as settingsGET, PUT as settingsPUT } from "@/app/api/monitor/seat-tick/settings/route";
 import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
 import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
-import { productionDomainDependencies, viewerMcpBindings, type ViewerControlDependencies } from "@/lib/mcp/bindings";
+import { productionDomainDependencies, viewerMcpBindings, viewerMcpRecoverableTools, type ViewerControlDependencies } from "@/lib/mcp/bindings";
 import { runAsMcpHttpCaller } from "@/lib/mcp/callerContext";
 import type { PrototypeRoundRead } from "@/lib/prototypeReview/types";
 import { createMcpToolService, MemoryMcpReceiptStore } from "@/lib/mcp/server";
@@ -39,7 +39,9 @@ import { proxy } from "@/proxy";
 import { GET as nativeMediaGET } from "@/app/api/prototype-reviews/media/route";
 import { GET as imageGET } from "@/app/api/image/route";
 import { POST as formReadPOST } from "@/app/api/prototype-reviews/read/route";
-import { decisionsPOST } from "@/lib/prototypeReview/http";
+import { decisionsPOST, publishPOST } from "@/lib/prototypeReview/http";
+import { prototypeWorld } from "@/lib/prototypeReview/world";
+import { LEGATUS_REMOTE_SEAT_REFUSAL } from "@/lib/links/seatMessageContract";
 import { prototypeDelivery } from "@/lib/prototypeReview/decision";
 import { prototypeReviewReplica } from "@/lib/prototypeReview/model";
 import { settlePrototypeDeliveriesForTests } from "@/lib/prototypeReview/deliveryWorker";
@@ -986,6 +988,136 @@ test("Legatus reads a reachable form by id, including media, and loses both the 
   designate(project, "conversation_form_successor");
   expect(await read(form.id)).toMatchObject({ ok: false });
   expect((await image()).status).toBe(403);
+}));
+
+test("Legatus reads its own taskless form before and after the operator answers, with the route and the tool in agreement", () => isolated(async project => {
+  designate(project, LEGATUS);
+  let caller = LEGATUS;
+  setCallerConversationResolverForTests(() => caller);
+  const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: caller, role: null }) };
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, formRouteControl(), dependencies), new MemoryMcpReceiptStore()), dependencies);
+  const viaTool = (reviewId: string, clientRequestId?: string) => runAsMcpHttpCaller({ capability: "a".repeat(43) }, () =>
+    service.callTool("read_prototype_review", { reviewId, ...(clientRequestId ? { clientRequestId } : {}) }));
+  const viaRoute = async (reviewId: string) => {
+    const response = await formReadPOST(request("/api/prototype-reviews/read", "POST", { reviewId }));
+    return { status: response.status, body: await response.json() };
+  };
+  const readable = async (reviewId: string) => {
+    const [tool, route] = [await viaTool(reviewId), await viaRoute(reviewId)];
+    expect(route.status).toBe(200);
+    expect(tool).toMatchObject({ ok: true, ...route.body });
+    return route.body as { taskId: null; waitingReviewId: string | null; rounds: PrototypeRoundRead[] };
+  };
+  const refused = async (reviewId: string) => {
+    const [tool, route] = [await viaTool(reviewId), await viaRoute(reviewId)];
+    expect(route.status).toBe(403);
+    expect(tool.ok).toBe(false);
+    return { tool, route };
+  };
+
+  // The publication route itself stores the identity the read is matched against.
+  const world = { ...prototypeWorld, caller: () => ({ conversationId: caller, project }), stage: () => null, orchestrator: () => LEGATUS };
+  const published = await publishPOST(request("/api/prototype-reviews", "POST", { title: "Choose a window", clientRequestId: "own-form", questions }), world);
+  expect(published.status).toBe(200);
+  const own = (await published.json()).reviewId as string;
+  expect(findPrototypeRound(null, own)).toMatchObject({ project, taskId: null, source: { conversationId: LEGATUS } });
+  expect(await readable(own)).toMatchObject({ taskId: null, waitingReviewId: own, rounds: [{ id: own, questions }] });
+  expect(await viaTool(own, "own-replay")).toMatchObject({ ok: true, replayed: false });
+  // The wake for its own form stays a bare pointer.
+  expect(pendingSeatAgenda(project, 10)).toMatchObject([{ ref: own, text: "" }]);
+
+  const form = (key: string, source: string | null, target = project, submitted = questions, taskId: string | null = null) =>
+    publishPrototype({ title: key, clientRequestId: key, questions: submitted }, taskId, { conversationId: source }, target);
+  const operatorOnly = await form("Operator approval", LEGATUS, project, questions.map((question, index) => index ? question : { ...question, skippable: false }));
+  expect(await readable(operatorOnly.id)).toMatchObject({ waitingReviewId: operatorOnly.id });
+
+  saveTasks([{ id: "agenda-task", project, text: "Choose next steps", status: "inbox", placement: "unplaced", assignments: [], createdAt: AT, updatedAt: AT }]);
+  const native = await form("Native association", LEGATUS);
+  mutatePrototypeRound(null, native.id, held => { held.nativeAssociation = {} as NonNullable<typeof held.nativeAssociation>; });
+  const foreign = [
+    await form("Neighbour in the agenda project", "conversation_agenda_neighbour"),
+    await form("No recorded publisher", null),
+    await form("Agenda project of another installation", LEGATUS, "legatus:another-installation"),
+    await form("Bound to a task", LEGATUS, project, questions, "agenda-task"),
+    native,
+  ];
+  for (const round of foreign) {
+    const { tool, route } = await refused(round.id);
+    expect(tool).toMatchObject({ code: "workspace_forbidden", error: route.body.error, details: { status: 403 } });
+  }
+
+  const operator = { kind: "operator" as const };
+  expect(updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } }, AT)).toBeTruthy();
+  const send = spyOn(prototypeDelivery, "send").mockResolvedValue({ state: "sent" });
+  try {
+    expect(await runAsMcpHttpCaller({ capability: "a".repeat(43) }, () => service.callTool("legatus_decide",
+      { reviewId: own, clientRequestId: "own-decision", skip: true }))).toMatchObject({ ok: false, code: "legatus_decision_refused" });
+    expect(findPrototypeRound(null, own)?.decision).toBeUndefined();
+
+    const team = teamStore();
+    const owner = { id: "workspace-owner-fixture", name: "Owner", role: "owner" as const, status: "active" as const,
+      color: "teal" as const, telegram: null, createdAt: AT, createdBy: "claim", revokedAt: null };
+    if (!team.member(owner.id)) team.insertMember(owner);
+    const answers = questions.map(question => ({ questionId: question.id, options: [0] }));
+    const answered = await decisionsPOST(new NextRequest("http://localhost/api/projects/decisions", { method: "POST",
+      headers: { host: "localhost", cookie: `${MEMBER_COOKIE}=${mintSession(team, owner.id, "passkey", { surface: "desktop", browser: "other" }).value}` },
+      body: JSON.stringify({ project, reviewId: own, chosen: [], comment: "", answers }) }));
+    expect(answered.status).toBe(200);
+    await settlePrototypeDeliveriesForTests();
+    expect(await readable(own)).toMatchObject({ taskId: null, waitingReviewId: null, rounds: [{ id: own, decision: { answers } }] });
+
+    // An ordinary seat, then the publisher once a successor holds the seat, then that successor.
+    caller = destinationWorker;
+    designate(DESTINATION, destinationWorker);
+    await refused(own);
+    caller = LEGATUS;
+    await readable(own);
+    const successor = `conversation_own_form_successor_${fixtureSequence}`;
+    designate(project, successor);
+    await refused(own);
+    expect(await viaTool(own, "own-replay")).toMatchObject({ ok: false });
+    caller = successor;
+    await refused(own);
+  } finally {
+    updateOperatorSettings({ legatus: { enabled: false, changedBy: operator } }, AT);
+    await settlePrototypeDeliveriesForTests();
+    send.mockRestore();
+  }
+}));
+
+test("a member-bound Legatus gains no reach from having published an agenda form", () => isolated(async project => {
+  memberSeat(project);
+  const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: LEGATUS, role: null }) };
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, formRouteControl(), dependencies), new MemoryMcpReceiptStore()), dependencies);
+  const own = await publishPrototype({ title: "Choose a window", clientRequestId: "member-own-form", questions }, null, { conversationId: LEGATUS }, project);
+  expect(await runAsMcpHttpCaller({ capability: "a".repeat(43) }, () => service.callTool("read_prototype_review", { reviewId: own.id })))
+    .toMatchObject({ ok: false, code: "workspace_forbidden" });
+  expect((await formReadPOST(request("/api/prototype-reviews/read", "POST", { reviewId: own.id }))).status).toBe(403);
+}));
+
+test("a Legatus send to another machine is refused with the local-seat route at the tool, the fence and the HTTP route", () => isolated(async project => {
+  designate(DESTINATION, destinationWorker);
+  const posts: string[] = [];
+  const dependencies = { ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "worker" as const, conversationId: LEGATUS, role: null }),
+    callerAttribution: () => ({ kind: "agent" as const, conversationId: LEGATUS, role: "legatus" as const }) };
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, { post: async target => {
+    posts.push(target);
+    throw new Error("Unexpected dispatch");
+  } }, dependencies), new MemoryMcpReceiptStore(), undefined, { recovery: viewerMcpRecoverableTools(dependencies) }), dependencies);
+  const body = { project: DESTINATION, machine: "Other", text: "Hold the release window." };
+  const send = (urgent: boolean, key: string) => service.callTool("send_message_to_orchestrator", { ...body, urgent, clientRequestId: key });
+  const refusal = { code: "orchestrator_relay_refused", error: LEGATUS_REMOTE_SEAT_REFUSAL.message };
+  designate(project, LEGATUS);
+  for (const urgent of [false, true]) expect(await send(urgent, `installation-${urgent}`)).toMatchObject({ ok: false, ...refusal });
+  LEGATUS = `conversation_legatus_member_bound_${fixtureSequence}`;
+  memberSeat(project);
+  for (const urgent of [false, true]) expect(await send(urgent, `member-${urgent}`)).toMatchObject({ ok: false, ...refusal });
+  const direct = await messagePOST(request("/api/orchestrator/message", "POST", { ...body, clientMessageId: "remote-direct" }));
+  expect(direct.status).toBe(400);
+  expect(await direct.json()).toMatchObject({ ...refusal, admission: "refused" });
+  expect(posts).toEqual([]);
+  expect(pendingSeatAgenda(DESTINATION, 10)).toEqual([]);
 }));
 
 test("native form media authorizes one file through the team perimeter and rechecks the seat and membership", () => isolated(async project => {
