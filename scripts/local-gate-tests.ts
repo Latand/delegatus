@@ -82,6 +82,9 @@ export function comparisonPhaseBudgetMs(fileCount: number): number {
 
 export const nestedComparisonFile = (file: string): boolean => {
   const relative = file.split(path.sep).join("/");
+  // These process-isolation fixtures await a second Bun test runner. Reserve
+  // capacity before starting the parent so sibling files cannot occupy it.
+  if (/^src\/lib\/pipelines\/engine\.(?:claudeLimit|fencedMessage|launchLease|mechanicalRecovery(?:\.launch)?|rolePrivacyEffects(?:\.part[23])?)\.test\.ts$/.test(relative)) return true;
   if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
   // These launch tests wait for a second Bun test process. Reserve its
   // slot before the parent starts spending the test's wall-clock budget.

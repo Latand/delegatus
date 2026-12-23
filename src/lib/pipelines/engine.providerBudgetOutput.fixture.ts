@@ -115,7 +115,12 @@ export function registerProviderOutputBudgetCases(
         expect({ sends: f.sends.length, state: loadPipelines()[0]!.state, detail: loadPipelines()[0]!.stateDetail?.split("\n")[0] ?? null })
           .toMatchObject(owed ? { sends: 1, state: "running" } : activity === "reply-after" ? { sends: 0 } : { sends: 0, state: "needs_decision" });
         expect(f.h.spawnInputs).toHaveLength(1);
-      }, 60_000);
+      // "operator-refused" drives about 490 controller ticks (19:00 to 23:05
+      // in 30-second steps) where the other activities drive about 190, and
+      // on the shared runner it finished at 57-60 seconds. A case past its
+      // limit keeps ticking into the next case and into the removed state
+      // directory, so the budget leaves room for that case on a loaded host.
+      }, 150_000);
     }
   }
 }

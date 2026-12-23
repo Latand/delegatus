@@ -287,3 +287,61 @@ test("headless selection honours a fresh reached-limit reading that carries no p
   expect(selectHeadlessAccount([accounts[0]!], [bare], "default", [], NOW + 5 * 60_000)).toEqual({ kind: "available", accountId: "default" });
   expect(selectHeadlessAccount([accounts[0]!], [{ ...bare, provenance: { source: "cache", reason: "quota-probe-failed", staleSince: null } }], "default", [], NOW)).toEqual({ kind: "available", accountId: "default" });
 });
+
+/** A Codex reading taken hours ago whose weekly window was spent. */
+function agedSpentWeekly(accountId: string, resetsAt: number | null, source: "live" | "cache" | "transcript" = "live"): DurableQuotaObservation {
+  const sample = observation(accountId, 10, RESET);
+  const at = NOW - 9 * 60 * 60_000;
+  sample.observedAt = sample.authCheckedAt = new Date(at).toISOString();
+  sample.limits!.capturedAt = Math.floor(at / 1_000);
+  sample.limits!.weekly = { usedPercent: 100, resetsAt };
+  sample.provenance = { source, reason: null, staleSince: null };
+  return sample;
+}
+
+test.each(["live", "cache", "transcript"] as const)("a Codex week spent until a future reset keeps the account out after its %s reading aged", source => {
+  const weekReset = Math.floor(NOW / 1_000) + 6 * 86_400;
+  const spent = agedSpentWeekly("default", weekReset, source);
+  // The routed account with the spent week loses to an account nothing has read.
+  expect(selectHeadlessAccount(accounts, [spent], "default", [], NOW)).toEqual({ kind: "available", accountId: "spare" });
+  // Alone, it is exhausted until its own reset rather than unknown and launchable.
+  expect(selectHeadlessAccount([accounts[0]!], [spent], "default", [], NOW)).toEqual({ kind: "exhausted", resetsAt: weekReset });
+  expect(accountQuotaVerdict([spent], "default", NOW)).toEqual({ capacity: "exhausted", resetsAt: weekReset, observedAt: spent.observedAt });
+});
+
+test("an aged Codex 100% with a passed or missing reset, or in the session window, is no evidence, so the account stays launchable", () => {
+  for (const resetsAt of [Math.floor(NOW / 1_000) - 60, null]) {
+    const spent = agedSpentWeekly("default", resetsAt);
+    expect(selectHeadlessAccount([accounts[0]!], [spent], "default", [], NOW)).toEqual({ kind: "available", accountId: "default" });
+    expect(accountQuotaVerdict([spent], "default", NOW).capacity).toBe("unknown");
+  }
+  // An aged five-hour session at 100% keeps its short horizon and stays unknown.
+  const session = observation("default", 100, Math.floor(NOW / 1_000) + 3_600);
+  session.observedAt = session.authCheckedAt = new Date(NOW - 9 * 60 * 60_000).toISOString();
+  expect(selectHeadlessAccount([accounts[0]!], [session], "default", [], NOW)).toEqual({ kind: "available", accountId: "default" });
+  // Once the reset passes, the same aged reading stops holding the account.
+  const weekReset = Math.floor(NOW / 1_000) + 3_600;
+  const spent = agedSpentWeekly("default", weekReset);
+  expect(selectHeadlessAccount([accounts[0]!], [spent], "default", [], NOW)).toEqual({ kind: "exhausted", resetsAt: weekReset });
+  expect(selectHeadlessAccount([accounts[0]!], [spent], "default", [], (weekReset + 1) * 1_000)).toEqual({ kind: "available", accountId: "default" });
+});
+
+test("spendable paid credits still admit a Codex account whose aged reading shows the week spent", () => {
+  const spent = agedSpentWeekly("default", Math.floor(NOW / 1_000) + 86_400);
+  expect(selectHeadlessAccount([accounts[0]!], [spent], "default", [], NOW, null, () => true)).toEqual({ kind: "available", accountId: "default" });
+});
+
+test("a Codex weekly sample expires at reset even inside the freshness interval", () => {
+  const reset = NOW / 1_000;
+  const sample = observation("default", 10, RESET);
+  sample.limits!.weekly = { usedPercent: 100, resetsAt: reset, observedAt: reset - 2 };
+  const verdict = (time: number) => accountQuotaVerdict([sample], "default", time).capacity;
+  expect(verdict(NOW - 1)).toBe("exhausted");
+  expect(verdict(NOW)).toBe("unknown");
+  expect(verdict(NOW + 1)).toBe("unknown");
+  expect(selectHeadlessAccount(accounts.slice(0, 1), [sample], "default", [], NOW))
+    .toEqual({ kind: "available", accountId: "default" });
+  // A later read can independently confirm exhaustion.
+  sample.limits!.weekly.observedAt = reset + 1;
+  expect(verdict(NOW + 1_000)).toBe("exhausted");
+});

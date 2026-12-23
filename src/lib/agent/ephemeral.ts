@@ -55,7 +55,26 @@ export type EphemeralAgentRequest = {
   /** A test runtime may shorten the timer without weakening the configured cap. */
   runtime?: HeadlessReviewRuntime & { timeoutMs?: number };
 };
+/**
+ * Whether one `codex exec --json` line is the provider's refusal of the turn
+ * for a spent usage window. Only an error record counts (`error` or
+ * `turn.failed`), never an agent message that happens to quote the wording.
+ */
+export function codexUsageLimitRecord(item: unknown): boolean {
+  if (!item || typeof item !== "object") return false;
+  const record = item as { type?: unknown; message?: unknown; codex_error_info?: unknown; error?: unknown };
+  if (record.type !== "error" && record.type !== "turn.failed") return false;
+  const error = record.error && typeof record.error === "object"
+    ? record.error as { message?: unknown; codex_error_info?: unknown } : null;
+  const code = [record.codex_error_info, error?.codex_error_info].find(value => typeof value === "string");
+  if (code === "usage_limit" || code === "usage_limit_exceeded") return true;
+  const message = typeof record.message === "string" ? record.message : typeof error?.message === "string" ? error.message : "";
+  return /^You['’]ve (?:hit|reached) your (?:[\w-]+ )?usage limit\b/i.test(message.trim());
+}
+
 export type EphemeralAgentResult = {
+  /** The run failed because the provider refused it for a spent usage window. */
+  usageLimited?: true;
   providerOpens?: ProviderOpen[];
   diagnostic?: OwnerTurnDiagnostic;
   threadId?: string | null;
@@ -250,6 +269,8 @@ export function buildEphemeralCommand(
     request.runDir,
   );
   const output = path.join(request.runDir, "answer.json");
+  // A rerun in the same directory never reads an earlier run's answer.
+  fs.rmSync(output, { force: true });
   const binary = resolveBinary("codex");
   const args = [
     "exec",
@@ -359,6 +380,7 @@ export async function runEphemeralAgent(
   let cancelled = false;
   let violation = false;
   let sawClaudeInit = false;
+  let usageLimited = false;
   const providerOpens: ProviderOpen[] = [];
   let providerOpened = false;
   let sessionId: string | null = null;
@@ -399,6 +421,7 @@ export async function runEphemeralAgent(
       try {
         const item = JSON.parse(line);
         if (item?.type === "result") resultEvent = item;
+        if (request.engine === "codex" && codexUsageLimitRecord(item)) usageLimited = true;
         if ((request.session || request.imageGeneration) && item?.type === "thread.started" && typeof item.thread_id === "string" && (!request.imageGeneration || /^[A-Za-z0-9_-]{1,128}$/.test(item.thread_id))) sessionId = item.thread_id;
         if (request.session) {
           if (item?.type === "system" && item.subtype === "init" && typeof item.session_id === "string") sessionId = item.session_id;
@@ -472,6 +495,7 @@ export async function runEphemeralAgent(
                 ? "done"
                 : "failed";
       finish({
+        ...(status === "failed" && usageLimited ? { usageLimited: true as const } : {}),
         providerOpens,
         ...(request.imageGeneration && request.engine === "codex" ? { threadId: sessionId, imageHome: built.env.CODEX_HOME } : {}),
         ...(request.session ? { sessionId, promptTokens, compacted } : {}),

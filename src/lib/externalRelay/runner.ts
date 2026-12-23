@@ -385,6 +385,8 @@ export async function runClaimedRequest(
     : failureNotice ? RELAY_FAILURE_NOTICE_OUTCOME : "answered";
   // One journal line per request this process finished: fields only, no text.
   const journal: { outcome: string; delivery: RelayAnswerDelivery | null; written: boolean } = { outcome: "lease_lost", delivery: null, written: false };
+  // At most one rerun per request, after the provider refused the run for a spent usage window.
+  let quotaRetry: { from: string; to: string } | null = null;
   const journalFinished = () => {
     if (journal.written) return;
     journal.written = true;
@@ -392,6 +394,7 @@ export async function runClaimedRequest(
       targetId: typeof targetId === "string" ? targetId : null, owner: ownerExecution, outcome: journal.outcome, delivery: journal.delivery,
       ownerIntent, answerRoute, answerEngine, diagnosticSource: diagnostic?.source ?? null,
       ...(journal.outcome === "failed:profile_violation" ? { profileViolation } : {}),
+      ...(quotaRetry ? { quotaRetry } : {}),
       durationMs: Date.now() - deadline.receivedAt, promptBytes: chain?.promptBytes ?? null }));
   };
   let leaseUnavailable = false;
@@ -1343,11 +1346,11 @@ export async function runClaimedRequest(
       if (caps?.generate && conversation?.sessionId) {
         try { previousImages = new Set(await withViewerOperation("relay.attachments", () => fs.promises.readdir(path.join(conversationCodexHome(conversation!), "generated_images", conversation!.sessionId!)))); } catch { /* New image directory. */ }
       }
-      if (rounds === 1 && activeDrain()) {
+      if (rounds === 1 && !quotaRetry && activeDrain()) {
         await releaseAdmission();
         if (!await admit()) return admissionDecline ? await finish(admissionDecline) : null;
       }
-      if (rounds === 1 && hasInboundMedia(request)) {
+      if (rounds === 1 && !quotaRetry && hasInboundMedia(request)) {
         if (!await lease.ack()) return null;
         await inbound?.dispose();
         inbound = await prepareInboundMedia(relay, request, runDir, { signal: callAbort.signal, deadlineAt: Math.min(deadline.at, serviceDeadline.at), skipRejected: true,
@@ -1677,6 +1680,25 @@ export async function runClaimedRequest(
         profileViolation ??= answerEngine === "claude" ? "missing Claude init" : "provider open";
       if (owner && !prototype && (cloud || requesterTier || result.status === "timeout") && Date.now() >= executionDeadline)
         return await finishOwnerTimeout(started);
+      // A local answer the provider refused for a spent usage window runs once
+      // more on another account this target may use. The refused account is
+      // passed as unavailable, so the choice stays inside the project's allowed
+      // set and never returns to it; with no such account the failure stands.
+      if (!owner && !prototype && (!usingCloud || cloudFailed) && result.status === "failed" && result.usageLimited
+        && !quotaRetry && selection?.kind === "available" && selection.account.accountId && !activeDrain()) {
+        const from = selection.account.accountId;
+        const retry = accountManager.resolveHeadlessSpawn(target.engine!, null, [], target.project, target.model, [from]);
+        if (retry.kind === "available" && retry.account.accountId && retry.account.accountId !== from) {
+          quotaRetry = { from, to: retry.account.accountId };
+          selection = retry;
+          if (conversation) { prepareConversationAccount(conversation, retry.account); conversation.accountId = retry.account.accountId; }
+          recorder?.noteQuotaRetry(quotaRetry.from, quotaRetry.to);
+          console.info("External relay usage limit; retrying once on another allowed account", JSON.stringify({ requestId, ...quotaRetry }));
+          rounds--;
+          continue;
+        }
+        console.info("External relay usage limit; no other allowed account has capacity", JSON.stringify({ requestId, from }));
+      }
       if (!usingCloud || cloudFailed || result.status !== "done") ownerParts?.close();
       if (result.diagnostic) recordDiagnostic(result.diagnostic);
       else if (result.status === "failed") {
