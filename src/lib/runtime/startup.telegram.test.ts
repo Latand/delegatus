@@ -9,12 +9,12 @@ import { personMessageOrigin } from "@/lib/team/authorship";
 import { resetTeamStoreForTests, teamStore, teamStoreFile } from "@/lib/team/store";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { createFakeDeliveryLedger, FakeEngineHost } from "./fixtures/fakeEngineHost";
-import { interruptionObligationDirectory, interruptionObligationStore } from "./interruptionObligations";
+import { interruptionObligationDirectory, interruptionObligationStore, recipientInterruptionEvidence } from "./interruptionObligations";
 import { adoptStructuredHostsAtStartup } from "./startup";
 import { projectHostedRestart, runtimeJournalClient } from "./startupRecipient.fixture";
 import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
-import { telegramWithheld, turnHasTeammateInput } from "./telegramAuthority";
+import { carryCutTurn, telegramWithheld, turnHasTeammateInput } from "./telegramAuthority";
 
 const SESSION = "11111111-5555-0555-0555-111111111111";
 const NUDGE = "Continue the interrupted turn from the transcript.";
@@ -113,6 +113,10 @@ test.each(["restart", "release", "codex nudge"] as const)("a teammate's cut turn
     expect(telegramWithheld(lookup, f.id)).toBe(true);
     teamStore().admitConversationMember(f.id, "m_owner");
     expect([telegramWithheld(lookup, f.id), turnHasTeammateInput(lookup, f.id)]).toEqual([false, true]);
+    // Asking about the same cut again keeps its answer and the owner's authority.
+    const cuts = recipientInterruptionEvidence(interruptionObligationDirectory(f.registry.filename), [f.id]).records;
+    expect(cuts).toHaveLength(cut === "codex nudge" ? 0 : 1);
+    for (const { id } of cuts) expect([carryCutTurn(lookup, f.id, id), telegramWithheld(lookup, f.id)]).toEqual([true, false]);
   }));
 
 test.each(["restart", "release", "codex nudge"] as const)("a cut turn only the owner drove resumes with Telegram after a teammate's earlier turn (%s)", async cut =>

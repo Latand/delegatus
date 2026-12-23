@@ -106,29 +106,31 @@ export function recordTurnInput(lookup: ConversationLookup, conversationId: stri
   catch (error) { if (teammate) throw error; /* an uncleared record only withholds */ }
 }
 
-/** Whether the turn being resumed carries a teammate's input. Unreadable
- * authorship counts as one. An installation seat's turns are its own. */
+/** The team store, where the turn being resumed could carry a teammate's input:
+ * the conversation holds the grant and is no installation seat, whose turns are
+ * its own. */
+function cutTurnStore(lookup: ConversationLookup, conversationId: string): TeamStore | null {
+  if (!telegramGranted(lookup, conversationId)) return null;
+  const store = existingTeamStore();
+  return store && telegramWithheld(lookup, conversationId, true) ? store : null;
+}
+
+/** Whether the conversation's newest turn carries a teammate's input.
+ * Unreadable authorship counts as one. */
 export function turnHasTeammateInput(lookup: ConversationLookup, conversationId: string): boolean {
-  try {
-    if (!telegramGranted(lookup, conversationId)) return false;
-    const store = existingTeamStore();
-    return Boolean(store && telegramWithheld(lookup, conversationId, true) && store.turnTeammate(lookup(conversationId)!.id));
-  } catch { return true; }
+  try { return Boolean(cutTurnStore(lookup, conversationId)?.turnTeammate(lookup(conversationId)!.id)); }
+  catch { return true; }
 }
 
 /**
- * Asked once per cut, before a host is started for its continuation. A
- * continuation carries the authority of the turn it resumes: where a teammate
- * gave that turn input they become the conversation's latest author again, as
- * if they had sent the continuation, so every start withholds the connector
- * until the owner's next own message. The caller marks the continuation.
+ * Asked before a host is started for a cut turn's continuation, which carries
+ * the authority of the turn it resumes. Where a teammate gave that turn input
+ * they become the conversation's latest author again, as if they had sent the
+ * continuation, so every start withholds the connector until the owner's next
+ * own message. The caller marks the continuation as a teammate's input; if the
+ * authority could not be recorded, a host with the connector refuses it.
  */
-export function carryCutTurn(lookup: ConversationLookup, conversationId: string): boolean {
-  if (!turnHasTeammateInput(lookup, conversationId)) return false;
-  try {
-    const store = existingTeamStore()!;
-    const id = lookup(conversationId)!.id;
-    store.admitConversationMember(id, store.turnTeammate(id) ?? UNREADABLE_SENDER);
-  } catch { /* the marked continuation is refused by a host with the connector */ }
-  return true;
+export function carryCutTurn(lookup: ConversationLookup, conversationId: string, cutId: string | null = null): boolean {
+  try { return cutTurnStore(lookup, conversationId)?.carryCutTurn(lookup(conversationId)!.id, cutId) ?? false; }
+  catch { return true; }
 }

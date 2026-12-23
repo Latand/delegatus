@@ -1042,8 +1042,8 @@ is written to the engine, cleared when the owner or an agent of theirs opens a
 turn of their own or writes to an engine that takes no teammate's input. A turn cut by a restart, a release or the paid-credit guard
 reads that record before a host starts for its continuation. Where a teammate
 gave input, they become the latest author again, so the host starts without the
-connector, and the continuation is marked as a teammate's input; the cut keeps
-the answer. The owner's next own message restores the connector. A cut turn only
+connector, and the continuation is marked as a teammate's input. The team store
+keeps that answer under the cut's id. The owner's next own message restores the connector. A cut turn only
 the owner drove, and an installation seat's, resume with it. Unreadable or
 unrecorded authorship counts as a teammate's, and so does an owner's message the
 engine started itself behind a teammate's turn, which Delegatus did not write as

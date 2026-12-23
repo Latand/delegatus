@@ -409,7 +409,9 @@ export class TeamStore {
         CREATE TABLE IF NOT EXISTS conversation_turn_input (
           conversation_id TEXT PRIMARY KEY,
           member_id TEXT NOT NULL,
-          teammate INTEGER NOT NULL
+          teammate INTEGER NOT NULL,
+          cut_id TEXT,
+          cut_teammate INTEGER
         );
         CREATE TABLE IF NOT EXISTS workspaces (
           id TEXT PRIMARY KEY,
@@ -980,11 +982,13 @@ export class TeamStore {
 
   /** Authorization is independent of the browser's optional, reusable feed id. */
   admitConversationMember(conversationId: string, memberId: string): void {
-    this.transaction(() => {
-      this.db.query(`INSERT INTO conversation_member_authority(conversation_id, member_id) VALUES (?, ?)
-        ON CONFLICT(conversation_id) DO UPDATE SET member_id = excluded.member_id`).run(conversationId, memberId);
-      if (!this.activeOwner(memberId)) this.writeTurnInput(conversationId, memberId, true);
-    });
+    this.transaction(() => this.writeConversationMember(conversationId, memberId));
+  }
+
+  private writeConversationMember(conversationId: string, memberId: string): void {
+    this.db.query(`INSERT INTO conversation_member_authority(conversation_id, member_id) VALUES (?, ?)
+      ON CONFLICT(conversation_id) DO UPDATE SET member_id = excluded.member_id`).run(conversationId, memberId);
+    if (!this.activeOwner(memberId)) this.writeTurnInput(conversationId, memberId, true);
   }
 
   private activeOwner(memberId: string): boolean {
@@ -1020,6 +1024,23 @@ export class TeamStore {
     const known = this.db.query<{ member_id: string }, [string]>("SELECT member_id FROM conversation_turn_input WHERE conversation_id = ?")
       .get(conversationId)?.member_id;
     this.writeTurnInput(conversationId, current ?? known ?? UNREADABLE_SENDER, teammate);
+  }
+
+  /** Whether the turn a cut ended carried a teammate's input. The first ask for
+   * a cut makes that teammate the latest author again and keeps the answer
+   * under the cut's id, so asking again never overrides a later message. */
+  carryCutTurn(conversationId: string, cutId: string | null): boolean {
+    return this.transaction(() => {
+      const kept = this.db.query<{ cut_id: string | null; cut_teammate: number }, [string]>(
+        "SELECT cut_id, cut_teammate FROM conversation_turn_input WHERE conversation_id = ?").get(conversationId);
+      if (cutId && kept?.cut_id === cutId) return Boolean(kept.cut_teammate);
+      const memberId = this.turnTeammate(conversationId);
+      if (memberId) this.writeConversationMember(conversationId, memberId);
+      if (cutId) this.db.query(`INSERT INTO conversation_turn_input(conversation_id, member_id, teammate, cut_id, cut_teammate) VALUES (?, ?, 0, ?, ?)
+        ON CONFLICT(conversation_id) DO UPDATE SET cut_id = excluded.cut_id, cut_teammate = excluded.cut_teammate`)
+        .run(conversationId, UNREADABLE_SENDER, cutId, memberId ? 1 : 0);
+      return memberId !== null;
+    });
   }
 
   /** Activity's launch-chain fallback needs one author, without decoding messages. */

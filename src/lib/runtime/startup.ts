@@ -1496,7 +1496,7 @@ export async function deliverInterruptionContinuations(
     const conversation = snapshot.conversations[registry.canonicalConversationId(obligation.conversationId)];
     const generation = conversation?.generations.at(-1);
     if (!conversation || !generation) return;
-    const teammate = obligation.teammateInput ?? carryCutTurn(id => registry.conversation(id as ViewerConversationId), conversation.id);
+    const teammate = carryCutTurn(id => registry.conversation(id as ViewerConversationId), conversation.id, obligation.id);
     const result = await enqueueStructuredMessage({
       path: generation.path,
       conversationId: conversation.id,
@@ -4131,12 +4131,10 @@ async function adoptStructuredHostsPass(
        turn it resumes. A message sent since the cut keeps its own; the cut
        waits for it, and is asked again if it still owes a continuation. */
     const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
-    const cutAuthority = new Map(currentInterruptions.filter(row => row.teammateInput === undefined && row.reason !== "account-guard"
-      && !newerInterruptionMessages(registry, row, registry.livenessConversationSnapshot(row.conversationId), signals.admittedMessages)
-        .some(message => message.pending || message.delivered)).map(row => [row.id, carryCutTurn(lookup, row.conversationId)]));
-    if (cutAuthority.size) await admitInterruptions(store => {
-      for (const [id, teammateInput] of cutAuthority) store.update(id, { teammateInput });
-    });
+    for (const row of new Map(currentInterruptions.map(item => [registry.canonicalConversationId(item.conversationId), item])).values()) {
+      if (row.reason !== "account-guard" && !newerInterruptionMessages(registry, row, registry.livenessConversationSnapshot(row.conversationId), signals.admittedMessages)
+        .some(message => message.pending || message.delivered)) carryCutTurn(lookup, row.conversationId, row.id);
+    }
     /* Nothing is launched that this pass cannot hand to a delivery controller.
        `controllerBoundEarly` is exactly "this pass has a runtime client", and it
        is also the condition on the claim assertion below — so without one, the

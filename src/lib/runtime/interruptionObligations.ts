@@ -63,9 +63,6 @@ export interface InterruptionObligation {
   /** The pipeline stage attempt the conversation ran, when it ran one. Its
       controller retries the attempt, so such a record is never delivered. */
   stage?: InterruptionStage | null;
-  /** Whether a teammate, or an agent working for one, gave the cut turn input.
-      Decided once, before a host is started for the continuation. */
-  teammateInput?: boolean;
   state: InterruptionObligationState;
   operationId: string | null;
   attempts: number;
@@ -108,7 +105,7 @@ export interface InterruptionObligationStore {
   list(): InterruptionObligation[];
   record(input: InterruptionObligationInput, options?: { importPending?: boolean }): { obligation: InterruptionObligation; created: boolean };
   update(id: string, patch: Partial<Pick<InterruptionObligation,
-    "state" | "operationId" | "attempts" | "resolvedAt" | "resolution" | "teammateInput">>,
+    "state" | "operationId" | "attempts" | "resolvedAt" | "resolution">>,
     isCurrent?: (record: InterruptionObligation) => boolean): InterruptionObligation | null;
   /** Removes a restart record the evidence no longer supports, from the
       directory and from the pending journal, so nothing continues it, counts
@@ -1215,7 +1212,6 @@ function createInterruptionObligationStore(
           checkpoint: input.checkpoint,
           seat: input.seat,
           ...(input.stage ? { stage: input.stage } : {}),
-          ...(input.teammateInput === undefined ? {} : { teammateInput: input.teammateInput }),
           state: input.answeredBy ? "discharged" : "owed",
           operationId: null,
           attempts: 0,

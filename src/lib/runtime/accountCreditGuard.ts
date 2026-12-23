@@ -127,8 +127,8 @@ async function runAccountCreditGuard(registry: AgentRegistry,
       owner: health?.pid ? { pid: health.pid, startIdentity: health.processStartIdentity } : entry.structuredHost?.process ?? null,
       claimEpoch: entry.claimEpoch, turnRef, boundary: "paid-credit-guard", reason: "account-guard",
       checkpoint: { lastEventKind: null, lastEventAt: Date.now() }, seat: seat ? { project: seat.project, seatEpoch: seat.seatEpoch } : null,
-      teammateInput: carryCutTurn(lookup, conversation.id),
       ...(owner?.stage?.kind === "run" ? { answeredBy: STAGE_CUT_RESOLUTION } : reviewer ? { answeredBy: REVIEWER_CUT_RESOLUTION } : {}) });
+    carryCutTurn(lookup, conversation.id, currentCut.id);
     // A native directory cursor can move while older pointers are removed.
     // Verify an empty cleanup pass before stopping; each read still admits
     // at most 64 records, and each discharge keeps its ordinary durable row.
@@ -248,7 +248,7 @@ async function runAccountCreditGuard(registry: AgentRegistry,
     };
     authorizeTarget();
     // Before a successor or a resumed host starts for the continuation.
-    const teammateInput = obligation.teammateInput ?? carryCutTurn(lookup, conversation.id);
+    const teammateInput = carryCutTurn(lookup, conversation.id, obligation.id);
     if (target !== generation.accountId) {
       const reseated = await withAccountMutationLockAsync(() =>
         registry.deliveryWriteOrBusy({ label: "account-credit-guard.reseat", operationId: obligation.id }, () => {
