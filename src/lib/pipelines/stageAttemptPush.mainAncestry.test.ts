@@ -512,6 +512,32 @@ test("a launch without a transport record cannot excuse a setting, and its retry
   }
 });
 
+test("a launch that cannot read its transport settings goes on and excuses none later", async () => {
+  const { f, exec, real } = await sshFixture(true);
+  const launch = `stage-proof-transport-unread-${nextFixture}`;
+  try {
+    await fs.rm(f.receipt, { recursive: true, force: true });
+    const unread: typeof realExec = (command, args, cwd, env, options) => args[0] === "config"
+      ? { code: null, stdout: "", stderr: "command timed out after 60000ms" } : realExec(command, args, cwd, env, options);
+    await prepareStageGitGuard(f.attempt.launchId!, f.lane, unread, START, async () => {});
+    expect(JSON.parse(await fs.readFile(path.join(f.receipt, "start.json"), "utf8")).transport).toBeNull();
+    await f.commit("lane output");
+    const refusal = { ok: false, error: expect.stringContaining("Git configuration sets core.sshcommand") };
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW)).toMatchObject(refusal);
+    const attempt = { ...f.attempt, n: 2, launchId: launch } as PipelineStageAttempt;
+    f.pipeline.runs = [{ stageId: "build", attempts: [{ ...f.attempt, n: 1 }, attempt] }] as never;
+    await prepareStageGitGuard(launch, f.lane, realExec, START, async () => {});
+    expect(await settleStageAttemptPush(f.pipeline, attempt, exec, NOW)).toMatchObject(refusal);
+    // The operator's global configuration is no lane setting.
+    await f.own("config", "--unset", "core.sshCommand");
+    await fs.writeFile(path.join(f.root, "operator-git-config"), `[core]\n\tsshCommand = ${real}\n`);
+    expect(await settleStageAttemptPush(f.pipeline, attempt, exec, NOW)).toBeNull();
+  } finally {
+    await fs.rm(stageGitReceiptDirectory(launch), { recursive: true, force: true });
+    await f.close();
+  }
+});
+
 test.each([["core.gitProxy", "core.gitproxy"], ["http.proxy", "http.proxy"], ["http.sslVerify", "http.sslverify"],
   ["http.https://forge.invalid/private.curloptResolve", "http.*.curloptresolve"]] as const)(
   "settlement names the transport setting %s without its value", async (key, shown) => {

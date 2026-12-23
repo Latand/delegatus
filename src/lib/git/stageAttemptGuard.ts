@@ -102,8 +102,9 @@ export async function prepareStageGitGuard(launchId: string, worktree: string, e
   const head = await exec("git", ["rev-parse", "HEAD"], worktree);
   if (head.code !== 0 || !/^[0-9a-f]{40}$/.test(head.stdout.trim())) throw new Error("stage Git guard cannot read the starting head");
   // Settlement reads the remote through this configuration after the agent
-  // could edit it; what it held before the agent ran is recorded here.
-  const transport = (await stageTransportSettings(worktree, exec)).map(setting => setting.digest);
+  // could edit it; what it held before the agent ran is recorded here. A
+  // failed read does not stop the launch: null excuses no setting later.
+  const transport = await stageTransportSettings(worktree, exec).then(settings => settings.map(setting => setting.digest), () => null);
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   let releaseTag: { head: string; remote: string; branch: string; tag: string; pushRemote: string } | { refused: string } | null = null;
   if (releasePolicy) {

@@ -595,6 +595,7 @@ transfer tuning, and `remote.*.proxy` from the common and worktree
 configuration. A setting that any recorded launch of the pipeline did not have
 refuses settlement and names the key. Settings present before the first launch
 keep working. A launch older than this record cannot excuse a setting; a retry
-records it. Global configuration, commands' own `-c` values and hand-written
+records it. A launch that could not read its configuration continues with an
+unknown record, and settlement refuses any setting in that pipeline. Global configuration, commands' own `-c` values and hand-written
 objects under a real tip's hash remain outside this check. An interrupted
 configuration read defers settlement.
