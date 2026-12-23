@@ -47,6 +47,19 @@ controller imports `seatQuotaRecovery.ts`, so that module never references the
 seat command module, even through a dynamic import. Otherwise the route-only
 graph would enter the delivery controller's production build.
 
+Usage alone never holds the seat's wakes. A Codex seat at 95% keeps looking for
+a replacement on each check, and with none it is woken as usual while its own
+account answers. Wakes stop only behind a provider refusal whose request is
+still unanswered, or while a replacement is on its way.
+
+`src/lib/monitor/seatWakeStop.ts` tells the Legatus seat and the operator once
+when such a refusal stops a project's wakes and once when they resume, naming
+the project, the account and the reset when it is known. It speaks at once when
+no replacement exists, otherwise 15 minutes after the refusal. The episode is
+kept in the tick state before anything is sent, and each message carries an id
+built from it, so a restart repeats no notice. The decision form of a refused
+Claude seat counts as the operator's stop notice.
+
 Incoming delivery recovery has its own receipts and host proofs. An orphan reap
 with a verified settled turn and a matching retired signal domain can admit a
 host-only restart while earlier delivery outcomes remain unverified. A pending
@@ -137,6 +150,7 @@ obligation; a restored unchanged designation keeps its original delivery key.
 
 Focused checks are `src/lib/monitor/seatQuotaRecovery.test.ts`,
 `src/lib/monitor/seatTickController.delivery.test.ts`,
+`src/lib/monitor/seatTickController.quota.test.ts`,
 `src/lib/runtime/structuredDeliveryQueue.test.ts`,
 `src/lib/runtime/structuredMessageDelivery.test.ts` and
 `src/lib/runtime/structuredControls.test.ts`. Run them by explicit path in

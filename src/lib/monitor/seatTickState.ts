@@ -28,6 +28,7 @@ import {
   type SeatTickRetirementReason,
   type SeatTickSourceGap,
   type SeatTickTelegramFailureShown,
+  type SeatWakeStop,
   type SeatTickWakeCommit,
   type SeatTickWakeReasonKind,
 } from "./types";
@@ -53,6 +54,16 @@ interface SeatTickStateFile {
 
 export function seatTickStatePath(): string {
   return process.env.LLV_SEAT_TICK_STATE_FILE?.trim() || statePath("seat-tick.json");
+}
+
+/** Accepts every episode `seatWakeStop.ts` stores; anything else is dropped. */
+function normalizeSeatWakeStop(value: unknown): SeatWakeStop | undefined {
+  const row = value as SeatWakeStop | null;
+  return row && typeof row === "object" && typeof row.episode === "string" && row.episode
+    && (row.engine === "claude" || row.engine === "codex") && typeof row.accountId === "string"
+    && Number.isFinite(row.refusedAt) && (row.resetsAt === null || Number.isFinite(row.resetsAt))
+    && (row.phase === "stopped" || row.phase === "resumed") && Number.isFinite(Date.parse(row.phaseAt))
+    && typeof row.operatorTold === "boolean" && typeof row.legatusTold === "boolean" ? row : undefined;
 }
 
 function isoOrNull(value: unknown): string | null {
@@ -347,6 +358,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
       && typeof raw.quotaAlarm.seatEpoch === "number" && Number.isSafeInteger(raw.quotaAlarm.seatEpoch)
       && SEAT_QUOTA_WAIT_REASONS.some(reason => reason === (raw.quotaAlarm as { reason: unknown }).reason)
       ? { quotaAlarm: raw.quotaAlarm as SeatTickProjectState["quotaAlarm"] } : {}),
+    ...(normalizeSeatWakeStop(raw.wakeStop) ? { wakeStop: normalizeSeatWakeStop(raw.wakeStop) } : {}),
     ...(typeof raw.checkErrorAlarmPending === "boolean" ? { checkErrorAlarmPending: raw.checkErrorAlarmPending } : {}),
     ...(typeof raw.checkErrorAlarmEpisodeActive === "boolean" ? { checkErrorAlarmEpisodeActive: raw.checkErrorAlarmEpisodeActive } : {}),
     ...(Number.isSafeInteger(raw.checkErrorAlarmVersion) && Number(raw.checkErrorAlarmVersion) >= 0 ? { checkErrorAlarmVersion: Number(raw.checkErrorAlarmVersion) } : {}),
@@ -476,6 +488,7 @@ export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: numb
     ...emptySeatTickState(),
     seatEpoch,
     ...(row.quotaAlarmPending !== undefined ? { quotaAlarmPending: row.quotaAlarmPending } : {}),
+    ...(row.wakeStop ? { wakeStop: row.wakeStop } : {}),
     ...(row.checkErrorAlarmPending !== undefined ? { checkErrorAlarmPending: row.checkErrorAlarmPending } : {}),
     ...(row.checkErrorAlarmEpisodeActive !== undefined ? { checkErrorAlarmEpisodeActive: row.checkErrorAlarmEpisodeActive } : {}),
     ...(row.checkErrorAlarmVersion !== undefined ? { checkErrorAlarmVersion: row.checkErrorAlarmVersion } : {}),

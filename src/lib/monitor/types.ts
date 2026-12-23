@@ -233,7 +233,9 @@ export type SeatTickWakeReasonKind =
   | "legatus-question"
   | "capacity-critical"
   | "operator-launch"
-  | "legatus-message";
+  | "legatus-message"
+  /** A project's seat wakes stopped behind a provider refusal, or resumed. */
+  | "seat-wakes";
 
 export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "lane-event",
@@ -259,6 +261,7 @@ export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "capacity-critical",
   "operator-launch",
   "legatus-message",
+  "seat-wakes",
 ];
 
 export interface SeatTickWakeReason {
@@ -1239,6 +1242,28 @@ export interface SeatTickTelegramFailureShown {
 export const SEAT_QUOTA_WAIT_REASONS = ["no-candidate", "turn", "pending", "admission", "custody", "evidence", "capacity"] as const;
 export type SeatQuotaWaitReason = typeof SEAT_QUOTA_WAIT_REASONS[number];
 
+/** The provider refused the seat's own account, so its wakes are held. */
+export interface SeatProviderRefusal {
+  /** The refused request; stable across checks and restarts. */
+  episode: string;
+  engine: "claude" | "codex";
+  accountId: string;
+  refusedAt: number;
+  /** Unix seconds, when the provider or a reading named one. */
+  resetsAt: number | null;
+}
+
+/**
+ * One stretch of checks in which a refusal held a seat's wakes, and who has
+ * been told about its current phase (`seatWakeStop.ts`).
+ */
+export interface SeatWakeStop extends SeatProviderRefusal {
+  phase: "stopped" | "resumed";
+  phaseAt: string;
+  operatorTold: boolean;
+  legatusTold: boolean;
+}
+
 export interface SeatTickProjectState {
   wakeResponse?: import("./seatWakeResponse").SeatWakeResponse;
   formPageAfter?: string;
@@ -1279,6 +1304,8 @@ export interface SeatTickProjectState {
   /** The standing quota card still needs a confirmed close. */
   quotaAlarmPending?: boolean;
   quotaAlarm?: { seatEpoch: number; reason: SeatQuotaWaitReason };
+  /** The provider refusal holding this project's wakes, and who knows. */
+  wakeStop?: SeatWakeStop;
   /** A check-error notice may still be open, including a refused close. */
   checkErrorAlarmPending?: boolean;
   /** Whether the current consecutive-error episode has been observed by the watchdog. */

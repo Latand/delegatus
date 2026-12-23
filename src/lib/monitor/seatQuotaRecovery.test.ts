@@ -51,6 +51,13 @@ function harness() {
     guard: () => seatQuotaDispatchGuard("fixture", ports) };
 }
 
+/** The refusal a Codex turn records when its account is out of quota. */
+const codexRefusal = (observation: SeatQuotaObservation) => {
+  observation.engine = "codex";
+  observation.evidence = { ...observation.evidence, terminalProviderMessage: {
+    ts: CUT, text: "usage limit", errorClass: "usage_limit_exceeded", usageLimit: { resetsAt: RESET / 1000 } } };
+};
+
 test.each(["recovered", "rotated", "deadline", "permanent"] as const)("quota observation retries only transient store admission: %s", async scenario => {
   const f = harness();
   let instant = 0, calls = 0;
@@ -230,40 +237,47 @@ test("a same-conversation rollback transfers the retained obligation to its rest
 
 test("an unattributed Codex quota cut evaluates rotation without creating a continuation", async () => {
   const f = harness();
-  f.h.observation.engine = "codex";
+  codexRefusal(f.h.observation);
   f.h.observation.request = null;
   f.h.observation.usedPercent = 100;
   let rotations = 0;
   let report = "";
   f.ports.rotate = (async () => { rotations++; return { status: 202, body: { ok: true } }; }) as never;
+  const refusals: unknown[] = [];
   f.ports.reportRotationWait = detail => { report = detail; };
+  f.ports.reportRefusal = refusal => { refusals.push(refusal); };
   expect(await f.recover()).toBe(true);
+  expect(refusals).toEqual([{ episode: `cut-conversation_seat-${CUT}`, engine: "codex", accountId: "account-a", refusedAt: CUT, resetsAt: RESET / 1000 }]);
   expect(rotations).toBe(0);
   expect(report).toContain("No allowed account");
   expect(f.read()).toBeNull();
   expect(f.h.sent).toEqual([]);
 });
 
-test("a proactive Codex no-candidate alarm survives stale probes and clears only on fresh capacity recovery", async () => {
+test("a Codex seat above the threshold with no other account keeps its wakes, also through a stale probe", async () => {
   const f = harness();
   f.h.observation.engine = "codex";
   f.h.observation.request = null;
+  f.h.observation.evidence = { turn: "terminal", message: { ts: CUT, text: "Inspected." } as never };
   f.h.observation.usedPercent = 95;
-  const baseline = { ...f.h.observation };
-  f.ports.reportRotationWait = () => {};
+  f.h.observation.capacity = "available";
+  const reports: string[] = [];
+  f.ports.reportRotationWait = detail => { reports.push(detail); };
   f.ports.rotate = async () => { throw new Error("no eligible replacement"); };
-  expect(await f.recover()).toBe(true);
-  expect(f.read()).toBeNull();
-  f.h.observation = null as never;
-  expect(await f.recover()).toBe(true);
-  f.h.observation = {
-    ...baseline,
-    request: null,
-    observedAt: CUT + 1,
-    usedPercent: 94,
-    capacity: "available",
-  };
   expect(await f.recover()).toBe(false);
+  expect(f.read()).toBeNull();
+  const above = f.h.observation;
+  f.h.observation = null as never;
+  expect(await f.recover()).toBe(false);
+  // The threshold is remembered, so a free account is still looked for.
+  f.h.observation = { ...above, usedPercent: null };
+  reports.length = 0;
+  expect(await f.recover()).toBe(false);
+  expect(reports).toEqual([expect.stringContaining("No allowed account")]);
+  f.h.observation = { ...above, observedAt: CUT + 1, usedPercent: 94 };
+  reports.length = 0;
+  expect(await f.recover()).toBe(false);
+  expect(reports).toEqual([]);
 });
 
 test("a Claude seat at 95% stays on its account and keeps working", async () => {
@@ -327,7 +341,7 @@ test("binding revocation fences a continuation at the final admission check", as
 
 test("operator-cancelled request does not suppress the Codex 95% capacity alarm or replay", async () => {
   const f = harness();
-  f.h.observation.engine = "codex";
+  codexRefusal(f.h.observation);
   const begun = beginOrchestratorSeatIntent({ project: "fixture", mandate: "seat", clientRequestId: "fixture-seat-control",
     mode: "existing", conversationId: f.h.seat!.conversationId, engine: "claude", now: new Date(CUT - 60_000).toISOString() });
   if (begun.kind !== "begun") throw new Error("fixture seat intent was not begun");

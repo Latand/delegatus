@@ -18,7 +18,9 @@ reset remains a hold when the reading was captured at or after that reset;
 evidence captured before an elapsed reset expires. Older partial readings leave
 quota unknown. Auth and context rotation can consider an unknown account only
 when the allowed pool has no confirmed headroom. Quota
-rotation requires fresh readings for both general windows and usage below 95%.
+rotation requires a fresh weekly reading and usage below 95%. The provider
+leaves the session window out while no session runs, so its absence does not
+disqualify an account; a session window that is reported must be fresh and valid.
 Auth and context rotation use the stage selector's `seat-recovery` policy at
 selection, health continuation and activation: fresh usage below 100% is
 eligible, including 97%, and an unknown primary yields to an allowed fallback
