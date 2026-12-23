@@ -19,6 +19,8 @@ export type CutIdentity = Pick<DeploymentWorkItem, "conversationId" | "hostKey" 
 
 export interface WorkRow extends CutIdentity {
   completedAtHandoff?: true;
+  /** Startup could not decide this row when it sealed the handoff, or later. */
+  undecidedAtHandoff?: true;
   obligationId: string | null;
   state: DeploymentWorkItem["state"] | "not_interrupted";
   reason: string;

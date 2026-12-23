@@ -193,8 +193,8 @@ test.each(["turn", "wakeup"])("a fresh %s recovers a restored stage without a de
 test("the inventory drops completed and closed lanes, including archived stage hosts", () => {
   const hosts = [stageHost(1, "done", "build", 1), stageHost(2, "closed", "fix", 2)];
   const archived = { id: "done", state: "completed", runs: [{ stageId: "build", attempts: [
-    { n: 1, state: "failed", conversationId: hosts[0].conversationId }, { n: 3, state: "passed", verdict: "pass" },
-  ] }] } as Pipeline;
+    { n: 1, state: "failed", conversationId: hosts[0].conversationId }, { n: 3, state: "passed", verdict: { status: "pass" } },
+  ] }] } as unknown as Pipeline;
   const closed = { id: "closed", state: "closed", runs: [{ stageId: "fix", attempts: [
     { n: 2, state: "running", conversationId: hosts[1].conversationId },
   ] }] } as Pipeline;
@@ -211,11 +211,11 @@ test("a running lane protects its live host once and skips superseded and settle
   const live = stageHost(3, "lane", "build", 3);
   const f = fixture([old, review, live]);
   f.stages.push({ id: "lane", state: "running", cursor: { stageId: "build", state: "running" }, runs: [
-    { stageId: "review", attempts: [{ n: 2, conversationId: review.conversationId, state: "failed", verdict: "fail" }] },
+    { stageId: "review", attempts: [{ n: 2, conversationId: review.conversationId, state: "failed", verdict: { status: "fail" } }] },
     { stageId: "build", attempts: [
       { n: 1, conversationId: old.conversationId, state: "failed" },
       { n: 3, conversationId: live.conversationId, state: "running", verdict: null },
-      { n: 4, historical: true, state: "passed", verdict: "pass" },
+      { n: 4, historical: true, state: "passed", verdict: { status: "pass" } },
     ] },
   ] } as Pipeline);
   f.deploy("checkout-active");
@@ -227,7 +227,7 @@ test("a missing round uses conversation evidence and an unknown lane stays prote
   const unknown = stageHost(2, "unknown", "build", 1);
   const f = fixture([review, unknown]);
   f.stages.push({ id: "lane", state: "running", cursor: { stageId: "review", state: "running" }, runs: [
-    { stageId: "review", attempts: [{ n: 1, conversationId: review.conversationId, state: "reviewing", verdict: "fail" }] },
+    { stageId: "review", attempts: [{ n: 1, conversationId: review.conversationId, state: "reviewing", verdict: { status: "fail" } }] },
   ] } as Pipeline);
   expect(f.evidence.capture()).toEqual({ identities: [unknown] });
 });

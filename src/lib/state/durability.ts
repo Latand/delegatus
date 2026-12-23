@@ -48,8 +48,10 @@ const DAY = 24 * HOUR;
 export const BACKUP_DIRECTORY = path.join("backups", "sqlite");
 export const STORAGE_INCIDENTS_FILE = "storage-incidents.json";
 export const BACKUP_BUDGET_BYTES = 2 * 1024 ** 3;
-/** Backups are never evicted below this many per database, even over budget. */
-const PROTECTED_GENERATIONS = 3;
+/** Backups are never evicted below this many per database, even over budget.
+    Two: one generation is whole copies of every store, 9 GB on a measured
+    installation, and a second copy covers a newest one that proves unreadable. */
+const PROTECTED_GENERATIONS = 2;
 /** The two large stores change all day, so every due pass copies them whole
     (2.85 GB together on a measured installation). An hour bounds that write
     volume; the loss bound for media corruption is the same hour. */
@@ -954,7 +956,7 @@ export function backupDatabase(
 }
 
 /** Apply each database's retention, then the shared size budget: the oldest
-    generations go first and the newest three of each database never do. */
+    generations go first and the newest two of each database never do. */
 export function pruneBackups(
   backupDirectory: string,
   databases: readonly StateDatabase[],
