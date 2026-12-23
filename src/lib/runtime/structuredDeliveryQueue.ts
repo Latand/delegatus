@@ -385,6 +385,8 @@ interface ControlEffect {
   providerRecovery?: import("./contracts").RuntimeProviderRecoveryRef;
   attentionId?: string;
   resolution?: unknown;
+  /** `answer` only: who answered. */
+  origin?: MessageOrigin;
   turnId?: string | null;
   sessionKey?: { engine: "codex" | "claude" | "copilot" | "antigravity"; sessionId: string };
   pendingSendIds?: string[];
@@ -615,7 +617,8 @@ function controlEffect(effect: StructuredDeliveryEffect): ControlEffect | null {
   if (effect.kind === "runtime.answer") {
     const attentionId = typeof effect.payload.attentionId === "string" ? effect.payload.attentionId : "";
     if (!attentionId || !("resolution" in effect.payload)) return null;
-    return { operationId, conversationId, kind: "answer", attentionId, resolution: effect.payload.resolution, ...(binding ? { binding } : {}), eventSeq: effect.eventSeq };
+    const origin = parseMessageOrigin(effect.payload.origin);
+    return { operationId, conversationId, kind: "answer", attentionId, resolution: effect.payload.resolution, ...(origin ? { origin } : {}), ...(binding ? { binding } : {}), eventSeq: effect.eventSeq };
   }
   if (effect.kind === "runtime.kill") {
     if (effect.payload.providerRecovery !== undefined && effect.payload.onlyIfIdle === undefined) return null;
@@ -4637,7 +4640,7 @@ export class StructuredDeliveryQueue {
         throw new StructuredAnswerError("attention changed before dispatch", "unavailable");
       }
       if (effect.kind === "answer") {
-        if (this.port.telegramFence?.(effect.conversationId)) throw new StructuredSendRefusedError(TELEGRAM_HELD_FOR_OWNER);
+        if (this.port.telegramFence?.(effect.conversationId, effect.origin)) throw new StructuredSendRefusedError(TELEGRAM_HELD_FOR_OWNER);
         hostCallStarted = true;
         await host.answer(effect.attentionId!, effect.resolution);
         await this.transitionUnlessSettled(effect.operationId, "answered");

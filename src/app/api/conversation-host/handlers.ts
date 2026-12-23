@@ -24,7 +24,8 @@ import type { AccountChoiceActor } from "@/lib/accounts/accountOverrides";
 import { callerConversationId, directOperatorActivityAuthority, operatorBrowserRequest } from "@/lib/agent/operatorAuthority";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { recordOperatorMessageAdmission } from "@/lib/suggestions/store";
-import { API_CLIENT_ORIGIN, parseMessageOrigin } from "@/lib/runtime/messageOrigin";
+import { API_CLIENT_ORIGIN, parseMessageOrigin, type MessageOrigin } from "@/lib/runtime/messageOrigin";
+import { admitAgentInput } from "@/lib/runtime/telegramAuthority";
 import { claimMessageAuthor, recordConversationEvent, refuseAnonymous, settleMessageAuthor, teamActor, type MessageAuthorClaim } from "@/lib/team";
 import { teamMode } from "@/lib/team/sessions";
 import { existingTeamStore } from "@/lib/team/store";
@@ -316,6 +317,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
       const anonymous = refuseAnonymous(person);
       if (anonymous) return anonymous;
     }
+    let answerOrigin: MessageOrigin | undefined;
     if (answering) {
       const clientMessageId = typeof body.clientMessageId === "string" ? body.clientMessageId.trim().slice(0, 128) : "";
       const target = { pid, hasPid, filePath, conversationId };
@@ -329,6 +331,17 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
           inProcessPerson,
         );
         admitConversationMember(person!, activity.conversationId || conversationId, filePath);
+        /* An agent's answer carries its authority to the conversation it
+           answers, exactly as its message does. */
+        if (person!.kind === "agent") {
+          const registry = agentRegistry();
+          answerOrigin = admitAgentInput(id => registry.conversation(id as `conversation_${string}`),
+            { kind: "agent" as const, conversationId: person!.conversationId },
+            conversationId || (filePath ? registry.conversationForPath(filePath)?.id : null));
+        } else {
+          answerOrigin = person!.kind === "member" || inProcessPerson || operatorBrowserRequest(req)
+            ? personMessageOrigin(person!) : API_CLIENT_ORIGIN;
+        }
       } catch (error) {
         if (error instanceof OperatorActivityTargetConflictError) {
           return NextResponse.json({ error: error.message }, { status: 409 });
@@ -342,6 +355,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
       ...(["interrupt", "kill"].includes(explicitAction) ? { controlOrigin: controlCaller
         ? { kind: "agent" as const, conversationId: controlCaller }
         : inProcessPerson || operatorBrowserRequest(req) ? { kind: "operator" as const } : API_CLIENT_ORIGIN } : {}),
+      ...(answerOrigin ? { controlOrigin: answerOrigin } : {}),
       conversationId,
       transcriptPath: filePath,
       action: explicitAction,

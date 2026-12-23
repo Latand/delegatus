@@ -142,6 +142,29 @@ test("an agent queued version keeps its server author across admission", async (
   });
 });
 
+test.each([undefined, "same-origin", "none"])("a member's queue entry and edit keep the teammate mark whatever Fetch Metadata says (sec-fetch-site %s)", async (site) => {
+  const store = teamStore();
+  const owner = claimInstall(store, "Owner", DESKTOP);
+  const member = redeemJoin(store, createInvite(store, owner.member, null).code, "Member", DESKTOP);
+  setCallerConversationResolverForTests(() => null);
+  const headers: Record<string, string> = site ? { "sec-fetch-site": site } : {};
+  const sent: NativeQueueCommand[] = [];
+  const journal = makeJournal();
+  const execute = journal.executeOperation.bind(journal);
+  journal.executeOperation = (command, options) => { sent.push(command as NativeQueueCommand); return execute(command, options); };
+  for (const [id, cookie] of [["mate", member.cookie], ["mine", owner.cookie]] as const) {
+    const response = await post(add(id, id), journal, cookie, headers);
+    expect(response.status).toBe(202);
+    const { receipt } = await response.json() as { receipt: { nativeQueue: { entryId: string; revision: number } } };
+    await post({ ...add(`${id}-edit`, `${id} again`), action: "update", entryId: receipt.nativeQueue.entryId,
+      expectedRevision: receipt.nativeQueue.revision }, journal, cookie, headers);
+  }
+  expect(sent.map(command => [command.action, "origin" in command ? command.origin : null])).toEqual([
+    ["add", { kind: "operator", teammate: true }], ["update", { kind: "operator", teammate: true }],
+    ["add", { kind: "operator" }], ["update", { kind: "operator" }],
+  ]);
+});
+
 test("a failed native queue authority write refuses without a journal effect", async () => {
   const owner = claimInstall(teamStore(), "Owner", DESKTOP);
   const journal = makeJournal();

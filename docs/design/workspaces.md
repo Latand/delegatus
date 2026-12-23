@@ -1014,14 +1014,20 @@ current authority is a teammate, or cannot be read, starts without the server
 and the token. Its durable grant stays, so the next start the owner causes has
 both. An installation-owned seat keeps the connector whoever writes. An engine
 that already runs with the connector never takes a teammate's turn: once idle it
-is restarted without it. A teammate's answer to its open question is refused,
-and so is a teammate's queued message the owner has written after. A member
-cannot designate a conversation that holds the connector as their seat.
+is restarted without it. A teammate's answer to its open question or tool
+request is refused, and so is a teammate's queued message the owner has written
+after. A member cannot designate a conversation that holds the connector as
+their seat.
+
+A signed-in person's message, queue entry and answer are named by their session,
+whatever Fetch Metadata the request carries. An answer keeps its author in the
+journal, so one still waiting when the owner writes is refused as well. An
+answer journaled without an author is judged by the conversation's latest author.
 
 An agent's message carries the authority of the conversation that wrote it. When
 that is a teammate's, or cannot be read, the message counts as the teammate's
 own: `admitAgentInput` records it on the recipient before a host is started and
-marks the message, so the next agent down the chain inherits it. Every message
+marks the message or answer, so the next agent down the chain inherits it. Every message
 delivery and Codex queue entry passes that admission, and the delivery fence
 resolves the sender again at dispatch. While a conversation's grant includes
 Telegram, a teammate's input stays in Delegatus until the agent is idle and never

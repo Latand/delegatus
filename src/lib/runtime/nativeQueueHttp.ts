@@ -99,13 +99,14 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
     /* #1117: this route is the operator's own composer surface, exactly as
        `/api/runtime/send` is, so authorship is stamped HERE and never read off
        the body — a queued message keeps the same provenance a sent one has,
-       the operator's only from a Viewer page. */
+       the operator's only from a Viewer page. A signed-in person is named by
+       their session, never by a request header they write. */
     let agentOrigin = API_CLIENT_ORIGIN;
     if (person.kind === "agent") {
       try { agentOrigin = agentMessageOrigin(agentRegistry().readOnlySnapshot(), person.conversationId); }
       catch { agentOrigin = { kind: "agent", role: "agent", conversationId: person.conversationId }; }
     }
-    body = { ...payload, origin: operatorBrowserRequest(request) ? personMessageOrigin(person) : agentOrigin };
+    body = { ...payload, origin: person.kind === "member" || operatorBrowserRequest(request) ? personMessageOrigin(person) : agentOrigin };
     if (Array.isArray(payload.images) && payload.images.some((image) => image && typeof image === "object" && "base64" in image)) {
       const admitted = dependencies.admitImages(payload.images);
       if (admitted.error) return NextResponse.json({ error: admitted.error.error }, { status: admitted.error.status });

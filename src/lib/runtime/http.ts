@@ -358,10 +358,13 @@ async function dispatchRuntimeCommand(
     if (["send", "steer", "inject", "answer"].includes(command.kind)) {
       admitConversationMember(person, command.conversationId);
     }
-    // An answer carries no origin and is not enqueued, so its author is admitted here.
-    if (command.kind === "answer" && person.kind === "agent") {
-      const registry = (dependencies.registry ?? agentRegistry)();
-      admitAgentInput(id => registry.conversation(id as `conversation_${string}`), { kind: "agent", conversationId: person.conversationId }, command.conversationId);
+    /* An answer is not enqueued, so its author is admitted here. The origin
+       stays on it: the owner may write before the answer reaches the host. */
+    if (command.kind === "answer") {
+      const registry = dependencies.registry ?? agentRegistry;
+      const origin = person.kind === "agent" ? { kind: "agent" as const, conversationId: person.conversationId }
+        : person.kind === "member" || operatorBrowserRequest(request) ? personMessageOrigin(person) : API_CLIENT_ORIGIN;
+      command = { ...command, origin: admitAgentInput(id => registry().conversation(id as `conversation_${string}`), origin, command.conversationId) };
     }
   } catch {
     attachments.outcome = "refused";
@@ -370,7 +373,9 @@ async function dispatchRuntimeCommand(
   try {
     const byOperator = operatorBrowserRequest(request);
     if (command.kind === "send" || command.kind === "steer" || command.kind === "inject" || command.kind === "interrupt" || command.kind === "kill") {
-      const origin = byOperator ? personMessageOrigin(person)
+      /* A signed-in person is named by their session, never by a request
+         header they write, so a teammate's mark cannot be left out. */
+      const origin = byOperator || person.kind === "member" ? personMessageOrigin(person)
         : person.kind === "agent" ? (() => {
           try { return agentMessageOrigin((dependencies.registry ?? agentRegistry)().readOnlySnapshot(), person.conversationId); }
           catch { return { kind: "agent" as const, role: "agent", conversationId: person.conversationId }; }

@@ -24,6 +24,15 @@ import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { TEAMMATE_EDIT_HELD, TELEGRAM_HELD_FOR_OWNER } from "./structuredDeliveryQueue";
 import { admitAgentInput, telegramWithheld } from "./telegramAuthority";
 import type { MessageOrigin } from "./messageOrigin";
+import { NextRequest } from "next/server";
+import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
+import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
+import { applyConversationAction } from "@/lib/conversation/actions";
+import { setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
+import { setAgentRegistryForTests } from "@/lib/agent/registry";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { dispatchStructuredControl } from "./structuredControls";
+import { handleRuntimeCommand } from "./http";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -32,8 +41,8 @@ afterEach(async () => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
-function fixture() {
-  const f = migrationDeliveryFixture();
+function fixture<Engine extends "codex" | "claude" = "codex">(engine: Engine = "codex" as Engine) {
+  const f = migrationDeliveryFixture(engine);
   roots.push(f.root);
   return f;
 }
@@ -847,8 +856,8 @@ test("a teammate's turn never runs on a host that holds the owner's Telegram", a
 });
 
 /** The fixture conversation as the owner's Telegram agent, and one settled agent of the owner and of a member. */
-async function withTeamAgents(run: (f: ReturnType<typeof fixture>, agents: { owner: string; member: string }) => Promise<void>, grant = true) {
-  const f = fixture();
+async function withTeamAgents(run: (f: ReturnType<typeof fixture>, agents: { owner: string; member: string }) => Promise<void>, grant = true, engine: "codex" | "claude" = "codex") {
+  const f = fixture(engine) as ReturnType<typeof fixture>;
   const previousState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(f.root, "team-agents-state");
   resetTeamStoreForTests();
@@ -954,3 +963,112 @@ test.each([["person", true], ["agent", true], ["person", false], ["agent", false
   expect([calls, started]).toEqual([["thread/queue/add"], []]);
   expect(f.journal.operationResult("mate")?.receipt).toMatchObject({ status: "failed", reason: TELEGRAM_HELD_FOR_OWNER });
 }, grant));
+
+type AnswerSender = { agent: string } | { person: "owner" | "member" };
+
+/** The answer routes, the runtime journal and the delivery queue as they run,
+ * over a host that holds the connector. Only the transcript read of the
+ * pending question is synthetic. Nothing drains until `drain`. */
+async function answerRoutes(f: ReturnType<typeof fixture>) {
+  const answered: string[] = [];
+  let pending = "";
+  const connected = Object.assign(f.host, { telegramConnector: true, answer: async (id: string) => { answered.push(id); } });
+  const client = { ...f.client, command: async (command: Parameters<typeof f.journal.executeOperation>[0]) => f.journal.executeOperation(command) } as RuntimeHostClient;
+  await bindStructuredDeliveryQueue([{ key: f.key, host: connected }], { registry: f.registry, client: f.client,
+    hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+  setAgentRegistryForTests(f.registry);
+  setConversationHostDependenciesForTests({ recordOperatorRequest: () => null, applyConversationAction: request => applyConversationAction(request, {
+    registry: () => f.registry, structuredEnabled: () => true,
+    dispatchStructuredControl: input => dispatchStructuredControl(input, { registry: f.registry, client, enabled: () => true, kick: () => {} }),
+    resumeConversation: async () => { throw new Error("unexpected resume"); },
+    pendingQuestion: async () => ({ kind: "question", toolUseId: `tool-${pending}`, questions: [{ question: "Go on?", options: [{ label: "Yes" }] }] }) as never,
+  }) });
+  return {
+    answered,
+    async send(id: string, action: "answer" | "permission" | "runtime", target: "id" | "path", sender: AnswerSender) {
+      pending = id;
+      f.journal.append({ scope: `session:${f.conversation.id}`, kind: "attention", payload: { id, conversationId: f.conversation.id, sessionKey: f.key, turnId: null,
+        kind: "question", title: "question", body: "", resolvable: true, resolution: null, openedAt: "2026-01-01T00:00:00.000Z" } } as never);
+      const entry = Object.values(f.registry.snapshot().entries).find(row => row.key.sessionId === f.key.sessionId)!;
+      f.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, attentionVerified: true, pendingAttention: [id],
+        pendingPermissions: action === "permission" ? [{ id, tool: "Bash", command: null, reason: null, reasonType: null, since: "2026-01-01T00:00:00.000Z" }] : [],
+        pendingToolUses: action === "answer" ? [{ id, toolUseId: `tool-${id}` }] : [] } });
+      setCallerConversationResolverForTests(() => "agent" in sender ? sender.agent : null);
+      const address = target === "id" ? { conversationId: f.conversation.id } : { path: f.conversation.generations.at(-1)!.path };
+      const request = (body: unknown) => new NextRequest("http://127.0.0.1/api/conversation-host", { method: "POST",
+        headers: { host: "127.0.0.1", "content-type": "application/json", ..."agent" in sender ? { "x-llv-spawn-capability": "a".repeat(43) } : {} }, body: JSON.stringify(body) });
+      if (action === "runtime") {
+        return handleRuntimeCommand(request({ ...address, operationId: id, idempotencyKey: id, attentionId: id, resolution: { behavior: "allow" } }), "answer",
+          { enabled: () => true, structuredEnabled: () => true, registry: () => f.registry, client: () => client, kick: async () => {} });
+      }
+      const body = request({ ...address, action, operationId: id, requestId: action === "answer" ? `tool-${id}` : id, decision: "allow", answer: { answers: [1] } });
+      return "person" in sender ? conversationHostPOST(body, { actor: { kind: "member", memberId: `m_${sender.person}` } }) : conversationHostPOST(body);
+    },
+    async drain() { for (let pass = 0; pass < 4; pass += 1) await kickStructuredDeliveryQueue(); },
+    outcome: (id: string) => { const receipt = f.journal.operationResult(id)?.receipt; return [receipt?.status, receipt?.reason ?? null]; },
+    restore() { setConversationHostDependenciesForTests(null); setCallerConversationResolverForTests(null); setAgentRegistryForTests(null); },
+  };
+}
+
+/** Designates the fixture conversation as a seat the installation owns. */
+function designateInstallationSeat(f: ReturnType<typeof fixture>) {
+  teamStore().insertWorkspace({ id: "w_fixture", name: "Fixture", nameKey: "fixture", color: "teal", createdAt: "2026-01-01T00:00:00.000Z", createdBy: "m_owner", updatedAt: "2026-01-01T00:00:00.000Z" });
+  const seat = { project: "telegram-answer-seat", clientRequestId: "seat-intent", conversationId: f.conversation.id };
+  expect(beginOrchestratorSeatIntent({ ...seat, mandate: "Own the board", mode: "existing" }).kind).toBe("begun");
+  expect(completeOrchestratorSeatIntent({ ...seat, path: f.conversation.generations.at(-1)!.path }).kind).toBe("activated");
+}
+
+test.each((["claude", "codex"] as const).flatMap(engine => (["answer", "permission"] as const).flatMap(action => (["id", "path"] as const).map(target => [engine, action, target] as const))))(
+"a teammate's agent never reaches a %s host that holds the owner's Telegram with its %s by %s", async (engine, action, target) => withTeamAgents(async (f, agents) => {
+  const routes = await answerRoutes(f);
+  try {
+    for (const [id, agent] of [["mate", agents.member], ["unknown", "conversation_unknown"]] as const) {
+      teamStore().admitConversationMember(f.conversation.id, "m_owner");
+      expect((await routes.send(id, action, target, { agent })).status).toBe(202);
+      /* The next start and the next agent down the chain see whose answer it was. */
+      expect(telegramWithheld(key => f.registry.conversation(key as never), f.conversation.id)).toBe(true);
+      await routes.drain();
+      expect([id, ...routes.outcome(id)]).toEqual([id, "failed", TELEGRAM_HELD_FOR_OWNER]);
+    }
+    teamStore().admitConversationMember(f.conversation.id, "m_owner");
+    const write = spyOn(teamStore(), "admitConversationMember").mockImplementation(() => { throw new Error("fixture write refused"); });
+    try { expect((await routes.send("unrecorded", action, target, { agent: agents.member })).status).toBe(503); }
+    finally { write.mockRestore(); }
+    expect(routes.outcome("unrecorded")).toEqual([undefined, null]);
+    expect((await routes.send("mine", action, target, { agent: agents.owner })).status).toBe(202);
+    await routes.drain();
+    expect(routes.answered).toEqual(["mine"]);
+    designateInstallationSeat(f);
+    expect((await routes.send("seat", action, target, { agent: agents.member })).status).toBe(202);
+    await routes.drain();
+    expect(routes.answered).toEqual(["mine", "seat"]);
+  } finally { routes.restore(); }
+}, true, engine));
+
+test.each([["answer", "member"], ["permission", "member"], ["answer", "agent"], ["permission", "agent"], ["runtime", "agent"]] as const)(
+"a teammate's %s still waiting when the owner writes is refused (from the %s)", async (action, who) => withTeamAgents(async (f, agents) => {
+  const routes = await answerRoutes(f);
+  try {
+    const ownerWrites = () => teamStore().admitConversationMember(f.conversation.id, "m_owner");
+    ownerWrites();
+    expect((await routes.send("late", action, "id", who === "member" ? { person: "member" } : { agent: agents.member })).status).toBe(202);
+    expect(routes.outcome("late")).toEqual(["pending", null]);
+    ownerWrites();
+    await routes.drain();
+    expect(routes.outcome("late")).toEqual(["failed", TELEGRAM_HELD_FOR_OWNER]);
+    /* The owner's own waiting answer, and one an earlier build journaled without an author, still arrive. */
+    await routes.send("mine", action, "id", action === "runtime" ? { agent: agents.owner } : { person: "owner" });
+    expect(routes.outcome("mine")).toEqual(["pending", null]);
+    await routes.drain();
+    f.journal.append({ scope: `session:${f.conversation.id}`, kind: "attention", payload: { id: "earlier", conversationId: f.conversation.id, sessionKey: f.key, turnId: null,
+      kind: "question", title: "question", body: "", resolvable: true, resolution: null, openedAt: "2026-01-01T00:00:00.000Z" } } as never);
+    f.journal.executeOperation({ kind: "answer", operationId: "earlier", idempotencyKey: "earlier", conversationId: f.conversation.id, attentionId: "earlier", resolution: { behavior: "allow" } });
+    await routes.drain();
+    expect(routes.answered).toEqual(["mine", "earlier"]);
+    designateInstallationSeat(f);
+    await routes.send("seat", action, "id", who === "member" ? { person: "member" } : { agent: agents.member });
+    ownerWrites();
+    await routes.drain();
+    expect(routes.answered).toEqual(["mine", "earlier", "seat"]);
+  } finally { routes.restore(); }
+}));
