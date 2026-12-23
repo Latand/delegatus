@@ -32,6 +32,23 @@ SQLite maintains the projections from the canonical rows in the writer's transac
 - The last reading of eight projects stays in memory. Reopening the window draws it at once and refreshes behind it.
 - A read that failed names what it was (the levels, this level, removed rules, earlier texts, the linked rule, the topic, earlier passes, the next pass) beside Retry, and what was already drawn stays. The poll every 15 seconds asks again too.
 
+## Measured on a retained history
+
+One installation's role memory (32,482 rule, scope and request rows, 69,282 history rows, 830 MB), copied read-only into a private database. The project measured holds 595 active and 4,225 removed rules over 30 levels, the longest history there. One idle process per run, three runs, each cold in its process with the file already in the OS cache.
+
+| Read | Time | Longest synchronous slice | Answer | JSON decoded |
+| --- | --- | --- | --- | --- |
+| Whole project (removed), cold | 1,641 to 1,873 ms | 378 to 497 ms | 10.1 MB | 38.7 MB |
+| Whole project (removed), warm | 1,496 to 1,899 ms | in the same range | 10.1 MB | 38.7 MB |
+| `overview`, cold | 32 to 41 ms | 16 to 36 ms | 18 KB | 10 KB |
+| `overview`, warm | p50 3.9 to 6.0 ms, max 7.5 ms | 3.0 to 4.5 ms | 18 KB | 10 KB |
+| `active`, first page of 30 levels | p50 2.1 to 2.7 ms, max 24.3 ms | at most 22.8 ms | at most 37 KB | at most 76 KB |
+| Every page of one level | p50 2.0 ms, max 48.5 ms | one page at a time | | |
+| `left`, first page of 20 levels | p50 2.4 to 2.9 ms, max 9.1 ms | at most 8.1 ms | at most 41 KB | at most 67 KB |
+| `schedule` after the overview | cold 711 to 1,787 ms, warm 15 to 18 ms | cold 30.5 ms, warm 8.9 ms | under 1 KB | |
+
+The whole answer was larger than the reader's memo, so a warm read cost as much as a cold one. The bounded pages gave the same active rules, order, texts, sizes, task counts, curation marks and version counts for all 595 active rules, and the same texts, version counts and counterparts for the 1,738 removed rules compared. The saved counters of a curator pass differ from the counters summed over history in 27 of 1,113 passes; the window shows the saved ones, which are the higher.
+
 ## Paired synthetic measurement
 
 Run this on an authorized isolated runner with the Bun version pinned by the candidate's Dockerfile. The baseline is the implementation commit's parent. The baseline has to predate the removal of the whole-project GET. Compare that GET with the candidate's panel overview. The two timed shapes perform different work. Record their times separately and complete the content comparison below.

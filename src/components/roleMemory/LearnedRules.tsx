@@ -191,9 +191,9 @@ export interface EarlierReader { of: (rule: PanelRule) => { rows: Rows<PanelVers
 /** A read that failed: what it was, and the way to ask again. */
 function ReadFailed({ text, onRetry, className = "" }: { text: string; onRetry: () => void; className?: string }) {
   const { t } = useLocale();
-  return <p role="alert" data-rules-read-failed="" className={`m-0 flex flex-wrap items-center gap-x-2 text-[12px] leading-[17px] text-danger ${className}`}>
+  return <p role="alert" data-rules-read-failed="" className={`m-0 flex flex-wrap items-center gap-x-3 text-[12px] leading-[17px] text-danger ${className}`}>
     <span className="min-w-0 [overflow-wrap:anywhere]">{text}</span>
-    <button type="button" data-rules-retry="" onClick={onRetry} className="min-h-7 rounded-[6px] px-1 font-semibold text-accent underline underline-offset-2 hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:min-h-11">{t("memoryProfile.retry")}</button>
+    <button type="button" data-rules-retry="" onClick={onRetry} className="min-h-7 rounded-[6px] -mx-1 px-1 font-semibold text-accent underline underline-offset-2 hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:min-h-11">{t("memoryProfile.retry")}</button>
   </p>;
 }
 
