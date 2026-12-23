@@ -20,6 +20,7 @@ import { SeatTickWork } from "./seatTickWork";
 import { bindAccountToProject, unbindAccountFromProject } from "@/lib/accounts/projectBindings";
 import { createManagedClaudeAccount } from "@/lib/accounts/claude";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
+import { readClaudeAccountDecisions } from "@/lib/accounts/claudeAccountDecisions";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-quota-check-"));
 const previous = process.env.LLV_STATE_DIR;
@@ -227,8 +228,9 @@ test("a same-conversation rollback transfers the retained obligation to its rest
   expect(f.h.sent).toHaveLength(1);
 });
 
-test("an unattributed quota cut evaluates rotation without creating a continuation", async () => {
+test("an unattributed Codex quota cut evaluates rotation without creating a continuation", async () => {
   const f = harness();
+  f.h.observation.engine = "codex";
   f.h.observation.request = null;
   f.h.observation.usedPercent = 100;
   let rotations = 0;
@@ -242,8 +244,9 @@ test("an unattributed quota cut evaluates rotation without creating a continuati
   expect(f.h.sent).toEqual([]);
 });
 
-test("a proactive no-candidate alarm survives stale probes and clears only on fresh capacity recovery", async () => {
+test("a proactive Codex no-candidate alarm survives stale probes and clears only on fresh capacity recovery", async () => {
   const f = harness();
+  f.h.observation.engine = "codex";
   f.h.observation.request = null;
   f.h.observation.usedPercent = 95;
   const baseline = { ...f.h.observation };
@@ -263,6 +266,52 @@ test("a proactive no-candidate alarm survives stale probes and clears only on fr
   expect(await f.recover()).toBe(false);
 });
 
+test("a Claude seat at 95% stays on its account and keeps working", async () => {
+  const f = harness();
+  f.h.observation.request = null;
+  f.h.observation.usedPercent = 95;
+  f.h.observation.capacity = "available";
+  let rotations = 0;
+  const reports: string[] = [];
+  f.ports.rotate = (async () => { rotations++; return { status: 202, body: { ok: true } }; }) as never;
+  f.ports.reportRotationWait = detail => { reports.push(detail); };
+  expect(await f.recover()).toBe(false);
+  f.h.observation.usedPercent = 99;
+  expect(await f.recover()).toBe(false);
+  expect(rotations).toBe(0);
+  expect(reports).toEqual([]);
+  expect(f.h.sent).toEqual([]);
+  expect(readClaudeAccountDecisions()).toEqual([]);
+});
+
+test("a Claude seat cut by its limit waits on its account and raises one decision form", async () => {
+  const f = harness();
+  let rotations = 0;
+  const reports: string[] = [];
+  f.ports.rotate = (async () => { rotations++; return { status: 202, body: { ok: true } }; }) as never;
+  f.ports.reportRotationWait = detail => { reports.push(detail); };
+  expect(await f.recover()).toBe(true);
+  expect(await f.recover()).toBe(true);
+  f.h.now = CUT + 60_000;
+  expect(await f.recover()).toBe(true);
+  expect(rotations).toBe(0);
+  expect(f.h.sent).toEqual([]);
+  const rows = readClaudeAccountDecisions();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ accountId: "account-a", problem: "limit", resetsAt: RESET / 1000, state: "requested",
+    work: { kind: "seat", project: "fixture", seatEpoch: 7, conversationId: "conversation_seat", episode: f.read()!.id } });
+  expect(reports.length).toBeGreaterThan(0);
+  expect(reports.at(-1)).toContain("account-a");
+
+  f.h.now = RESET;
+  f.h.observation.observedAt = RESET + 1;
+  f.h.observation.capacity = "available";
+  expect(await f.recover()).toBe(true);
+  expect(f.h.sent).toHaveLength(1);
+  expect(rotations).toBe(0);
+  expect(readClaudeAccountDecisions()).toMatchObject([{ state: "closed" }]);
+});
+
 test("binding revocation fences a continuation at the final admission check", async () => {
   const f = harness();
   expect(bindAccountToProject("claude", "account-a", "fixture").ok).toBe(true);
@@ -276,8 +325,9 @@ test("binding revocation fences a continuation at the final admission check", as
   expect(assert).toThrow(StructuredSendRefusedError);
 });
 
-test("operator-cancelled request does not suppress the 95% capacity alarm or replay", async () => {
+test("operator-cancelled request does not suppress the Codex 95% capacity alarm or replay", async () => {
   const f = harness();
+  f.h.observation.engine = "codex";
   const begun = beginOrchestratorSeatIntent({ project: "fixture", mandate: "seat", clientRequestId: "fixture-seat-control",
     mode: "existing", conversationId: f.h.seat!.conversationId, engine: "claude", now: new Date(CUT - 60_000).toISOString() });
   if (begun.kind !== "begun") throw new Error("fixture seat intent was not begun");
@@ -297,8 +347,9 @@ test("operator-cancelled request does not suppress the 95% capacity alarm or rep
   expect(f.read()).toBeNull();
 });
 
-test.each(["fresh", "missing"] as const)("an owned pending quota intent is reconciled before selection with %s telemetry", async telemetry => {
+test.each(["fresh", "missing"] as const)("an owned pending Codex quota intent is reconciled before selection with %s telemetry", async telemetry => {
   const f = harness();
+  f.h.observation.engine = "codex";
   f.h.observation.request = null;
   f.h.observation.usedPercent = 95;
   if (telemetry === "missing") f.ports.observe = async () => null;

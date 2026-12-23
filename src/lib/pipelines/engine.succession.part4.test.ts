@@ -13,7 +13,7 @@ for (const pinned of [false, true]) {
 }
 
 
-test("authentication required switches an unpinned Claude stage to an allowed account", async () => {
+test("authentication required keeps an unpinned Claude stage on its account while another allowed account is free", async () => {
   const f = await providerRecoveryHarness("claude", "authentication_failed", "expired");
   f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: {
     engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } });
@@ -23,8 +23,10 @@ test("authentication required switches an unpinned Claude stage to an allowed ac
   await tickPipelines([], f.h.ports);
   expect(switches).toEqual([]);
   expect(f.sends).toHaveLength(0);
-  expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(SPARE_ACCOUNT);
-  expect(loadPipelines()[0]!.state).toBe("running");
+  // Operator decision, 2026-12-19: the stage parks on its account and the operator decides in a form.
+  expect(f.h.spawnInputs).toHaveLength(1);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
+  expect(loadPipelines()[0]!.stateDetail).toContain("Claude work stays on its account");
 });
 
 
