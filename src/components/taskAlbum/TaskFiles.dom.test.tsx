@@ -61,7 +61,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   return new Response("{}", { status: 404 });
 }) as unknown as typeof fetch;
 
-const { CardAlbumButton, PhoneAlbumRow } = await import("./AlbumButton");
+const { PhoneAlbumRow } = await import("./AlbumButton");
 const { resetAlbumSummaries } = await import("./albumSummaries");
 const { ArtifactPreviewHost } = await import("@/components/preview/ArtifactPreviewHost");
 
@@ -93,16 +93,14 @@ const settle = async (ms = 80) => {
 const filesCalls = () => calls.filter((call) => call.url.startsWith("/api/tasks/task-1/files"));
 const albumCalls = () => calls.filter((call) => call.url.startsWith("/api/tasks/task-1/album"));
 
-async function mount(pipelines: Pipeline[], options: { phone?: boolean } = {}): Promise<HTMLElement> {
+async function mount(pipelines: Pipeline[]): Promise<HTMLElement> {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
   roots.push(root);
   act(() => root.render(
     <>
-      {options.phone
-        ? <PhoneAlbumRow taskId="task-1" title="Task title" pipelines={pipelines} files={[]} filesAvailable rowClass="row" />
-        : <CardAlbumButton taskId="task-1" title="Task title" pipelines={pipelines} files={[]} filesAvailable />}
+      <PhoneAlbumRow taskId="task-1" title="Task title" pipelines={pipelines} files={[]} filesAvailable rowClass="row" />
       <ArtifactPreviewHost mobile={false} />
     </>,
   ));
@@ -111,14 +109,14 @@ async function mount(pipelines: Pipeline[], options: { phone?: boolean } = {}): 
   return host;
 }
 const openFiles = async (host: HTMLElement) => {
-  await act(async () => host.querySelector<HTMLButtonElement>("[data-album-button='task-1'], [data-phone-task-files='task-1']")!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-phone-task-files='task-1']")!.click());
   await settle();
 };
 const text = () => document.querySelector("[data-task-album]")?.textContent ?? "";
 
 test("a task with lanes and no pictures shows a files entry; nothing is read until it opens", async () => {
   const host = await mount([pipeline("a", "2026-11-01T00:00:00Z")]);
-  const button = host.querySelector<HTMLButtonElement>("[data-album-button='task-1']");
+  const button = host.querySelector<HTMLButtonElement>("[data-phone-task-files='task-1']");
   expect(button).not.toBeNull();
   expect(button!.getAttribute("aria-label")).toBe("Open the files of «Task title»");
   expect(filesCalls()).toEqual([]);
@@ -146,7 +144,8 @@ test("a task with pictures opens on Images and reads no file list until Files is
   summary = { count: 2, newCount: 0, newestAt: 1 };
   lanesAnswer = () => ({ lanes: [okLane("a", [file("docs/summary.md")])], omitted: 0 });
   const host = await mount([pipeline("a", "2026-11-01T00:00:00Z")]);
-  await openFiles(host);
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-phone-task-album='task-1']")!.click());
+  await settle();
   expect(document.querySelector("h2")!.textContent).toBe("Images");
   expect(filesCalls()).toEqual([]);
   await act(async () => document.querySelector<HTMLButtonElement>("[data-album-view='files']")!.click());
@@ -156,7 +155,7 @@ test("a task with pictures opens on Images and reads no file list until Files is
 
 test("the phone row opens the same dialog on Files", async () => {
   lanesAnswer = () => ({ lanes: [okLane("a", [file("docs/summary.md")])], omitted: 0 });
-  const host = await mount([pipeline("a", "2026-11-01T00:00:00Z")], { phone: true });
+  const host = await mount([pipeline("a", "2026-11-01T00:00:00Z")]);
   expect(host.querySelector("[data-phone-task-files='task-1']")!.textContent).toContain("Files");
   await openFiles(host);
   expect(filesCalls()).toHaveLength(1);

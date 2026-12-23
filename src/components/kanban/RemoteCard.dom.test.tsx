@@ -78,7 +78,7 @@ async function mount(payload: unknown, tasks: BoardTask[]) {
 const remoteTask = (extra: Partial<BoardTask> = {}) => task(REMOTE_ID, "Ship the synced card", { machine: STAGE, ...extra });
 const cardOf = (host: HTMLElement, id: string) => host.querySelector<HTMLElement>(`.card[data-id="task:${id}"]`);
 
-test("a task another machine runs takes the remote look, names its host where + Agent was, and a local card is untouched", async () => {
+test("a task another machine runs takes the remote look, names its host, and a local card is untouched", async () => {
   const host = await mount(feed([lane("running")]), [remoteTask(), task(LOCAL_ID, "A local task")]);
   const remote = cardOf(host, REMOTE_ID)!;
   expect(remote.classList.contains("remote")).toBe(true);
@@ -89,11 +89,9 @@ test("a task another machine runs takes the remote look, names its host where + 
   expect(chip.dataset.remoteHost).toBe(STAGE);
   expect(chip.title).toBe(translate("en", "kanban.remote.hint", { host: "Stage" }));
   expect(remote.getAttribute("aria-label")).toContain("Runs on Stage");
-  expect(remote.querySelector("[data-add-agent]")).toBeNull();
   const local = cardOf(host, LOCAL_ID)!;
   expect(local.classList.contains("remote")).toBe(false);
   expect(local.querySelector(".host-chip")).toBeNull();
-  expect(local.querySelector("[data-add-agent]")).not.toBeNull();
   expect(local.querySelector("[data-pipeline]")).toBeNull();
 });
 

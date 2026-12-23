@@ -23,6 +23,9 @@
  *             (`PROFILE_CPU`, default 4). Frames per second, long tasks and React
  *             commits per event are kept.
  *
+ * - `open`  — on the desktop, twelve cards of the board opened and closed one at a
+ *             time, each to the second frame after the press.
+ *
  * Diagnostics, all opt-in so a timing run stays a timing run:
  * `PROFILE_RENDERS=1` names the components that re-rendered per event and the
  * props that changed on them; `PROFILE_TRACE=1` adds a browser trace (layout,
@@ -79,7 +82,8 @@ fixture = fixture.replace("Object.assign(window, { evidence });", `Object.assign
 const stage = path.join(repo, ".artifacts/profile-kanban");
 fs.mkdirSync(stage, { recursive: true });
 const fixturePath = path.join(stage, "fixture.tsx");
-fs.writeFileSync(fixturePath, fixture);
+/* The staged copy lives outside the component directory, so what the fixture imports beside itself is named in full. */
+fs.writeFileSync(fixturePath, fixture.replaceAll(' from "./', ' from "@/components/kanban/'));
 /* The evidence builder stubs server actions the way Next does for the client
    bundle (#2009); a plain browser build fails on the first Node import. */
 const build = Bun.spawnSync([
@@ -391,7 +395,7 @@ try {
   const presence = await page.evaluate(() => {
     const posts = (window as unknown as { evidence: { presence: Array<{ visiblePaths: string[] }> } }).evidence.presence;
     const last = posts[posts.length - 1] ?? null;
-    const tiles = [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .tile[data-member]")].map((tile) => {
+    const tiles = [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card [data-member]")].map((tile) => {
       const card = tile.closest<HTMLElement>(".card")!;
       const body = card.closest<HTMLElement>(".col-body")!.getBoundingClientRect();
       const rect = card.getBoundingClientRect();
@@ -406,6 +410,36 @@ try {
     getBoundingClientRectSelfMs: Math.round(selfMs(scrollProfile as never, "getBoundingClientRect")),
     presence,
   };
+  /* ── open: one card at a time, each measured from the press to the second
+     frame after it, so its render, layout and paint are inside. ─────────── */
+  if (!phone) {
+    await start();
+    const opened = await page.evaluate(async () => {
+      const buttons = [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card :is(.fold, .title-trigger)[aria-expanded]")].slice(0, 12);
+      const press = async (button: HTMLElement) => {
+        const begin = performance.now();
+        button.click();
+        for (let frame = 0; frame < 2; frame++) await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+        const ms = performance.now() - begin;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        return ms;
+      };
+      const openMs: number[] = [];
+      const closeMs: number[] = [];
+      for (const button of buttons) {
+        openMs.push(await press(button));
+        closeMs.push(await press(button));
+      }
+      return { openMs, closeMs };
+    });
+    const pressed = await stop();
+    const median = (values: number[]) => Math.round([...values].sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? -1);
+    results.open = {
+      cards: opened.openMs.length, openMedianMs: median(opened.openMs), openMaxMs: Math.round(Math.max(...opened.openMs)),
+      closeMedianMs: median(opened.closeMs), closeMaxMs: Math.round(Math.max(...opened.closeMs)),
+      longTasks: pressed.longTasks.length, longTaskMaxMs: Math.round(Math.max(0, ...pressed.longTasks.map((entry) => entry.ms))), commits: pressed.commits,
+    };
+  }
   /* ── switch (#2218): to a board with no cards and back to the full one, the
      CPU throttled. `paintMs` is the first frame that shows a card, `settleMs`
      the last React commit before the board has been quiet for 400 ms. ───── */
@@ -481,7 +515,7 @@ try {
             w.evidence.setTaskStatus("t-pending", status);
           }
           if (sentAt >= 0) {
-            const renamed = document.querySelector(phone ? '[data-phone-card="task:t-export"] [data-phone-card-title]' : '.card[data-id="task:t-export"] .title');
+            const renamed = document.querySelector(phone ? '[data-phone-card="task:t-export"] [data-phone-card-title]' : '.card[data-id="task:t-export"] :is(.title, .bc-title)');
             const moved = document.querySelector(phone ? '[data-phone-card="task:t-pending"]' : '.card[data-id="task:t-pending"]');
             const column = moved?.closest<HTMLElement>(phone ? "[data-phone-kanban-column]" : ".column");
             if (renameMs < 0 && renamed?.textContent?.includes(title)) renameMs = at - sentAt;

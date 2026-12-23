@@ -462,10 +462,10 @@ Ask the orchestrator for one small, well-defined change, such as a single bug
 fix or a small feature in one file. Then watch it appear:
 
 1. A task card appears on the board.
-2. A pipeline row appears on the card, with its stages as a chain: typically
-   a builder, a reviewer and sometimes a verifier.
-3. Each stage is an agent with its own conversation. Open the row to see the
-   stage graph beside the conversations.
+2. The card shows the pipeline's stages as a chain: typically a builder, a
+   reviewer and sometimes a verifier.
+3. Each stage is an agent with its own conversation. Press a stage's name to
+   see it; **Open stages** in the card's ⋯ shows the stage graph.
 4. The reviewer reads the builder's change. If it finds problems, the builder
    fixes them and a fresh reviewer looks again, up to the pipeline's review
    budget.

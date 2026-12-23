@@ -6,6 +6,7 @@ import type { SeatRefs } from "@/lib/tasks/groupHide";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
+import { cardMenuDom } from "./cardMenuDom.fixture";
 import type { AssignmentPorts } from "./kanbanAssignments";
 import type { PatchBody, PatchResult, TaskMutationPorts } from "./useTaskMutations";
 import { setKanbanCardsOpenByDefault } from "@/components/kanban/cardOpenDefault";
@@ -188,6 +189,13 @@ const click = (element: Element | null | undefined) => {
   expect(element).toBeTruthy();
   flushSync(() => (element as HTMLElement).click());
 };
+const { menuItem, openTechnical } = cardMenuDom(click);
+/* A row of the card's ⋯, by its name. */
+const fromMenu = (host: HTMLElement, id: string, label: string) => {
+  click(cardEl(host, id)?.querySelector("[data-menu]"));
+  click(menuItem(host, label));
+};
+const titleOf = (host: HTMLElement, id: string) => cardEl(host, id)?.querySelector(".title-trigger")?.textContent ?? null;
 const key = (element: Element | null | undefined, name: string) => {
   expect(element).toBeTruthy();
   flushSync(() => element!.dispatchEvent(new dom.KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }) as unknown as Event));
@@ -201,17 +209,16 @@ const type = (field: HTMLInputElement | HTMLTextAreaElement, value: string) => {
   });
 };
 const editor = (host: HTMLElement, id: string) => cardEl(host, id)?.querySelector<HTMLInputElement & HTMLTextAreaElement>("[data-card-editor]") ?? null;
-const menuItem = (host: HTMLElement, label: string) => [...host.querySelectorAll<HTMLElement>('.menu [role^="menuitem"]')].find((item) => item.querySelector(".lbl")?.firstChild?.textContent === label || item.querySelector(".cm-cap")?.textContent === label || item.getAttribute("aria-label") === label) ?? null;
 
 test("a title is renamed in place: Enter saves the whole text with the guard, the card shows it at once, and focus stays on the card", async () => {
   const view = mount([task("a", "assigned", "Repair old links\nKeep the anchors stable")]);
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  fromMenu(view.host, "a", "Rename");
   const field = editor(view.host, "a")!;
   expect(field.value).toBe("Repair old links");
   expect(document.activeElement).toBe(field);
   type(field, "Repair every old link");
   key(field, "Enter");
-  expect(cardEl(view.host, "a")?.querySelector(".title")?.textContent).toBe("Repair every old link");
+  expect(titleOf(view.host, "a")).toBe("Repair every old link");
   expect(cardEl(view.host, "a")?.getAttribute("data-pending")).toBe("1");
   expect(document.activeElement).toBe(cardEl(view.host, "a"));
   await tick();
@@ -222,11 +229,11 @@ test("Esc cancels without a write; E edits the description and leaving the field
   const view = mount([task("a", "assigned", "Repair old links"), task("b", "assigned", "Write the release notes")]);
   const card = cardEl(view.host, "a")!;
   card.focus();
-  key(card, "Enter");
+  key(card, "F2");
   type(editor(view.host, "a")!, "Something else");
   key(editor(view.host, "a"), "Escape");
   expect(editor(view.host, "a")).toBeNull();
-  expect(cardEl(view.host, "a")?.querySelector(".title")?.textContent).toBe("Repair old links");
+  expect(titleOf(view.host, "a")).toBe("Repair old links");
   expect(document.activeElement).toBe(cardEl(view.host, "a"));
 
   key(cardEl(view.host, "a"), "e");
@@ -248,24 +255,24 @@ test("Esc cancels without a write; E edits the description and leaving the field
 test("a refused save keeps the draft with Retry and Discard, and the card shows the stored title again", async () => {
   const view = mount([task("a", "assigned", "Repair old links")]);
   view.server.answers.push({ ok: false, status: 500, error: "disk full" });
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  fromMenu(view.host, "a", "Rename");
   type(editor(view.host, "a")!, "Repair every old link");
   key(editor(view.host, "a"), "Enter");
   await tick();
   await tick();
   const notice = cardEl(view.host, "a")?.querySelector("[data-edit-failed]");
   expect(notice?.querySelector(".msg")?.textContent).toBe("Not saved: disk full. Your text is kept.");
-  expect(cardEl(view.host, "a")?.querySelector(".title")?.textContent).toBe("Repair old links");
+  expect(titleOf(view.host, "a")).toBe("Repair old links");
   expect([...notice!.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["Retry", "Discard"]);
   click([...notice!.querySelectorAll("button")][0]);
   await tick();
   await tick();
   expect(view.server.patches.map((patch) => (patch.body as { text: string }).text)).toEqual(["Repair every old link", "Repair every old link"]);
   expect(cardEl(view.host, "a")?.querySelector("[data-edit-failed]")).toBeNull();
-  expect(cardEl(view.host, "a")?.querySelector(".title")?.textContent).toBe("Repair every old link");
+  expect(titleOf(view.host, "a")).toBe("Repair every old link");
 
   /* An empty title is refused on the card before anything is sent. */
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  fromMenu(view.host, "a", "Rename");
   type(editor(view.host, "a")!, "   ");
   key(editor(view.host, "a"), "Enter");
   expect(cardEl(view.host, "a")?.querySelector("[data-edit-failed] .msg")?.textContent).toBe("Not saved: A task needs a title. Your text is kept.");
@@ -276,7 +283,7 @@ test("a refused save keeps the draft with Retry and Discard, and the card shows 
 
 test("text an agent writes into the field being edited is offered beside the draft, never over it", async () => {
   const view = mount([task("a", "assigned", "Repair old links")]);
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  fromMenu(view.host, "a", "Rename");
   type(editor(view.host, "a")!, "Operator title");
   view.render([task("a", "assigned", "Agent title", { revision: REV(2) })]);
   await tick();
@@ -292,11 +299,11 @@ test("text an agent writes into the field being edited is offered beside the dra
 test("a poll older than this device's own rename is not mistaken for an agent's title", async () => {
   const original = task("a", "assigned", "Repair old links");
   const view = mount([original]);
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  fromMenu(view.host, "a", "Rename");
   type(editor(view.host, "a")!, "Repair every old link");
   key(editor(view.host, "a"), "Enter");
   await tick();
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  fromMenu(view.host, "a", "Rename");
   expect(editor(view.host, "a")?.value).toBe("Repair every old link");
   /* A poll that left before the save lands with the old title. */
   view.render([{ ...original }]);
@@ -318,7 +325,7 @@ test("a save that meets an agent's newer title is a conflict: the editor returns
     changed: () => {},
   };
   const view = mount([task("a", "assigned", "Repair old links")], { ports });
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  fromMenu(view.host, "a", "Rename");
   type(editor(view.host, "a")!, "Operator title");
   key(editor(view.host, "a"), "Enter");
   await tick();
@@ -353,7 +360,7 @@ test("× hides the group at once with a receipt and Undo, focus moves to the nex
   expect(calls).toEqual([]);
 });
 
-test("the group holding the seat has a lock instead of ×, H explains, and a stored hide cannot keep it off the board", async () => {
+test("the group holding the seat refuses Hide and says why, H explains, and a stored hide cannot keep it off the board", async () => {
   const seat: SeatRefs = { conversationIds: ["conversation_fixture_1"], paths: [] };
   const view = mount([
     task("a", "assigned", "Keep the project moving", { assignments: [assignment(1)], groupHidden: { at: "2026-09-14T09:00:00.000Z", by: "agent", admitted: [] } }),
@@ -361,8 +368,7 @@ test("the group holding the seat has a lock instead of ×, H explains, and a sto
   ], { seat });
   const card = cardEl(view.host, "a")!;
   expect(columnOf(view.host, "a")).toBe("assigned");
-  expect(card.querySelector("[data-lock]")).toBeTruthy();
-  expect(card.querySelector("[data-hide]")).toBeNull();
+  expect(card.getAttribute("data-protected")).toBe("1");
   expect(card.querySelector("[data-resurfaced=seat] .msg")?.textContent).toBe("Back on the board: it holds the orchestrator's conversation");
   expect(card.querySelector("[data-resurfaced=seat] button")).toBeNull();
   card.focus();
@@ -371,8 +377,7 @@ test("the group holding the seat has a lock instead of ×, H explains, and a sto
   click(card.querySelector("[data-menu]"));
   const hide = menuItem(view.host, "Hide from board");
   expect(hide?.getAttribute("aria-disabled")).toBe("true");
-  /* The cell says why in words under the row of cells. */
-  expect(view.host.querySelector('.menu [data-cm-note="hide"]')?.textContent).toBe("Hide: Holds the orchestrator's conversation, so it stays on the board");
+  expect(hide?.getAttribute("title")).toBe("Holds the orchestrator's conversation, so it stays on the board");
   await tick();
   expect(view.server.patches).toHaveLength(0);
 });
@@ -398,7 +403,7 @@ test("learning the seat on its first read shows its hidden group without announc
 test("a hide the server refuses for the seat returns the card with the reason, and withdraws its Undo", async () => {
   const view = mount([task("a", "assigned", "Keep the project moving")]);
   view.server.answers.push({ ok: false, status: 409, code: "TASK_HIDE_PROTECTED", error: "holds the seat" });
-  click(cardEl(view.host, "a")?.querySelector("[data-hide]"));
+  fromMenu(view.host, "a", "Hide from board");
   expect(columnOf(view.host, "a")).toBeNull();
   await tick();
   await tick();
@@ -429,11 +434,10 @@ for (const lang of ["en", "uk"] as const) test(`Hide finished tasks keeps workin
     changed: () => {},
   };
   const view = mount(tasks, { ports, seat, files: [working], manual: [working] });
-  expect(cardEl(view.host, "w")?.querySelector('[data-motion="working"]')?.textContent).toBe(tr("kanban.motion.workingN", { count: 1 }));
-  expect(cardEl(view.host, "w")?.querySelector(".foot-meta.working")).toBeNull();
+  expect(cardEl(view.host, "w")?.dataset.doing).toBe("run");
   click(view.host.querySelector('[data-colmenu="done"]'));
-  const item = menuItem(view.host, tr("kanban.hideFinished", { count: 3 }));
-  expect(item?.querySelector(".why")?.textContent).toBe(tr("kanban.hideFinishedKeeps", { count: 1 }));
+  const item = menuItem(view.host, tr("boardMenu.hideFinished", { count: 3 }));
+  expect(item?.getAttribute("title")).toBe(tr("kanban.hideFinishedKeeps", { count: 1 }));
   click(item);
   expect(["a", "b", "c"].map((id) => columnOf(view.host, id))).toEqual([null, null, null]);
   expect(columnOf(view.host, "w")).toBe("done");
@@ -490,7 +494,7 @@ test("an Undo of Hide finished tasks that fails for several groups counts them, 
   };
   const view = mount(tasks, { ports });
   click(view.host.querySelector('[data-colmenu="done"]'));
-  click(menuItem(view.host, "Hide finished tasks (2)"));
+  click(menuItem(view.host, translate("en", "boardMenu.hideFinished", { count: 2 })));
   const text = "Hidden 2 finished tasks";
   for (let at = 0; at < 2; at += 1) {
     await tick();
@@ -514,14 +518,14 @@ test("an Undo of Hide finished tasks that fails for several groups counts them, 
 test("colour comes from the card menu or C, shows at once, and is written on its own", async () => {
   const view = mount([task("a", "inbox", "Write the release notes")]);
   click(cardEl(view.host, "a")?.querySelector("[data-menu]"));
-  /* The colours are behind Appearance, which names the one chosen and opens in place. */
-  const appearance = view.host.querySelector<HTMLElement>('.menu [data-cm-section="appearance"]');
-  expect([appearance?.querySelector(".cm-val")?.textContent, appearance?.getAttribute("aria-expanded")]).toEqual(["No colour", "false"]);
-  click(appearance);
-  const swatches = [...view.host.querySelectorAll<HTMLElement>(".menu .swatch")];
+  /* The colours are behind «Look», which opens in place. */
+  const look = view.host.querySelector<HTMLElement>('.gm [data-menu-row="look"]');
+  expect(look?.getAttribute("aria-expanded")).toBe("false");
+  click(look);
+  const swatches = [...view.host.querySelectorAll<HTMLElement>(".gm .gm-swatch")];
   expect(swatches.map((swatch) => swatch.getAttribute("aria-label"))).toEqual(["No colour", "Coral", "Amber", "Lime", "Teal", "Sky", "Violet", "Pink", "Slate"]);
   expect(swatches[0]!.getAttribute("aria-checked")).toBe("true");
-  click(swatches.find((swatch) => swatch.dataset.swatch === "sky"));
+  click(swatches.find((swatch) => swatch.dataset.menuRow === "colour:sky"));
   expect(cardEl(view.host, "a")?.getAttribute("data-color")).toBe("sky");
   await tick();
   expect(view.server.patches.map((patch) => patch.body)).toEqual([{ color: "sky", expectedProject: "fixture", expectedRevision: REV(1) }]);
@@ -535,45 +539,36 @@ test("colour comes from the card menu or C, shows at once, and is written on its
   expect((view.server.patches[1]!.body as { color: string }).color).toBe("none");
 });
 
-test("an icon leads the title and comes from the card's own icon, the card menu or I; it shows at once and is written on its own", async () => {
+test("a stored icon leads the title; it comes from the card's ⋯ or I, shows at once and is written on its own", async () => {
   resetTaskIconLoaderForTests(async (names) => Object.fromEntries(names.map((name) => [name, [["path", { d: `M0 0 ${name}`, key: name }]]])));
   const view = mount([task("a", "inbox", "Fix the crash"), task("b", "inbox", "Quiet evening", { icon: "rocket" })]);
-  const head = (id: string) => cardEl(view.host, id)!.querySelector(".head")!;
-  const shownIcon = (id: string) => head(id).querySelector("[data-task-icon]");
-  /* Before the title, in its own box: stored, else the title's suggestion. */
-  expect(head("a").firstElementChild?.classList.contains("task-icon")).toBe(true);
-  expect(head("a").firstElementChild?.nextElementSibling?.classList.contains("title")).toBe(true);
-  expect([shownIcon("a")?.getAttribute("data-task-icon"), shownIcon("a")?.getAttribute("data-icon-source")]).toEqual(["bug", "suggested"]);
-  expect([shownIcon("b")?.getAttribute("data-task-icon"), shownIcon("b")?.getAttribute("data-icon-source")]).toEqual(["rocket", "stored"]);
-  expect(head("a").querySelector("[data-icon-menu]")?.getAttribute("aria-label")).toBe("Change the icon of «Fix the crash»");
+  const shownIcon = (id: string) => cardEl(view.host, id)!.querySelector(".bc-title [data-task-icon]")?.getAttribute("data-task-icon") ?? null;
+  /* Only an icon someone chose stands on the face. */
+  expect([shownIcon("a"), shownIcon("b")]).toEqual([null, "rocket"]);
 
-  click(head("a").querySelector("[data-icon-menu]"));
+  click(cardEl(view.host, "a")?.querySelector("[data-menu]"));
+  click(menuItem(view.host, "Look"));
+  click(menuItem(view.host, "Icon"));
+  await tick();
   const picker = view.host.querySelector(".popover.icon-popover [data-task-icon-picker]");
   expect(picker).toBeTruthy();
   expect(document.activeElement).toBe(picker!.querySelector("[data-task-icon-search]"));
-  /* The suggestion the card shows is offered first, marked, while nothing is stored. */
+  /* The title's own suggestion is offered first, marked, while nothing is stored. */
   expect(picker!.querySelector("[data-icon-choice]")?.getAttribute("data-icon-choice")).toBe("bug");
   expect(picker!.querySelector("[data-suggested]")?.getAttribute("data-icon-choice")).toBe("bug");
   click(picker!.querySelector('[data-icon-choice="rocket"]'));
   expect(view.host.querySelector(".icon-popover")).toBeNull();
-  expect([shownIcon("a")?.getAttribute("data-task-icon"), shownIcon("a")?.getAttribute("data-icon-source")]).toEqual(["rocket", "stored"]);
+  expect(shownIcon("a")).toBe("rocket");
   await tick();
   expect(view.server.patches.map((patch) => patch.body)).toEqual([{ icon: "rocket", expectedProject: "fixture", expectedRevision: REV(1) }]);
 
-  /* I opens it from the keyboard; «No icon» clears it and the quiet default returns. */
+  /* I opens it from the keyboard; «No icon» clears it. */
   cardEl(view.host, "b")!.focus();
   key(cardEl(view.host, "b"), "i");
   click(view.host.querySelector(".icon-popover [data-icon-choice-none]"));
-  expect([shownIcon("b")?.getAttribute("data-task-icon"), shownIcon("b")?.getAttribute("data-icon-source")]).toEqual(["circle-dashed", "default"]);
+  expect(shownIcon("b")).toBeNull();
   await tick();
   expect(view.server.patches[1]!.body).toEqual({ icon: "none", expectedProject: "fixture", expectedRevision: REV(1) });
-
-  /* The card menu names it beside the colour. */
-  click(cardEl(view.host, "a")?.querySelector("[data-menu]"));
-  click(view.host.querySelector('.menu [data-cm-section="appearance"]'));
-  click(menuItem(view.host, "Icon…"));
-  await tick();
-  expect(view.host.querySelector(".icon-popover [data-icon-choice=\"rocket\"]")?.getAttribute("aria-pressed")).toBe("true");
 });
 
 test("the Hidden tray lists hidden groups, empty tasks and closed conversations, and each comes back from it", async () => {
@@ -627,7 +622,7 @@ test("a hidden group that admits a new conversation comes back with a receipt sa
 
 test("pressing Use theirs or Keep mine stays inside the edit: no save, however long the press, and leaving both saves the draft", async () => {
   const view = mount([task("a", "assigned", "Repair old links"), task("b", "assigned", "Write the release notes")]);
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  fromMenu(view.host, "a", "Rename");
   type(editor(view.host, "a")!, "Operator title");
   view.render([task("a", "assigned", "Agent title", { revision: REV(2) }), task("b", "assigned", "Write the release notes")]);
   await tick();
@@ -684,7 +679,7 @@ test("a title saved while an agent rewrote only the description keeps both, is s
     changed: () => {},
   };
   const view = mount([task("a", "assigned", "Repair old links\nOld description")], { ports });
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  fromMenu(view.host, "a", "Rename");
   type(editor(view.host, "a")!, "Repair every old link");
   key(editor(view.host, "a"), "Enter");
   await tick();
@@ -693,20 +688,20 @@ test("a title saved while an agent rewrote only the description keeps both, is s
   expect(stored.text).toBe("Repair every old link\nAgent description");
   expect(cardEl(view.host, "a")?.querySelector("[data-edit-incoming]")).toBeNull();
   expect(editor(view.host, "a")).toBeNull();
-  expect(cardEl(view.host, "a")?.querySelector(".title")?.textContent).toBe("Repair every old link");
-  expect(cardEl(view.host, "a")?.querySelector(".desc")?.textContent).toBe("Agent description");
+  expect(titleOf(view.host, "a")).toBe("Repair every old link");
+  expect(cardEl(view.host, "a")?.querySelector("[data-describe]")?.textContent).toBe("Agent description");
 });
 
 test("reopening a field after a refused save starts from the kept draft", async () => {
   const view = mount([task("a", "assigned", "Repair old links")]);
   view.server.answers.push({ ok: false, status: 500, error: "disk full" });
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  fromMenu(view.host, "a", "Rename");
   type(editor(view.host, "a")!, "Repair every old link");
   key(editor(view.host, "a"), "Enter");
   await tick();
   await tick();
   expect(cardEl(view.host, "a")?.querySelector("[data-edit-failed]")).toBeTruthy();
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  fromMenu(view.host, "a", "Rename");
   expect(editor(view.host, "a")?.value).toBe("Repair every old link");
   expect(cardEl(view.host, "a")?.querySelector("[data-edit-failed]")).toBeNull();
   key(editor(view.host, "a"), "Enter");
@@ -717,7 +712,7 @@ test("reopening a field after a refused save starts from the kept draft", async 
 test("after hide and Undo, a poll that left before the Undo keeps the card on the board and focused", async () => {
   const original = task("a", "done", "Merge the approved queue adapter");
   const view = mount([original, task("b", "done", "Compact board stages")]);
-  click(cardEl(view.host, "a")?.querySelector("[data-hide]"));
+  fromMenu(view.host, "a", "Hide from board");
   await tick();
   const hiddenRow = view.server.patches.length === 1 ? { ...original, revision: REV(11), groupHidden: { at: "2026-09-14T12:00:00.000Z", by: "operator" as const, admitted: [] } } : null;
   expect(hiddenRow).toBeTruthy();
@@ -734,7 +729,7 @@ test("after hide and Undo, a poll that left before the Undo keeps the card on th
 
 test("an Undo the server refuses takes back its success receipt and offers Retry", async () => {
   const view = mount([task("a", "done", "Merge the approved queue adapter")]);
-  click(cardEl(view.host, "a")?.querySelector("[data-hide]"));
+  fromMenu(view.host, "a", "Hide from board");
   await tick();
   view.server.answers.push({ ok: false, status: 500, error: "disk full" });
   click(receiptAction(view.host, "Hidden «Merge the approved queue adapter»"));
@@ -747,9 +742,13 @@ test("an Undo the server refuses takes back its success receipt and offers Retry
 });
 
 const inboxOrder = (host: HTMLElement) => [...host.querySelectorAll<HTMLElement>('.column[data-status="inbox"] .card')].map((card) => card.getAttribute("data-id")!.replace("task:", ""));
-const prioMark = (host: HTMLElement, id: string) => cardEl(host, id)?.querySelector<HTMLElement>(".prio-mark") ?? null;
+/* The levels away from Normal are said in the technical details. */
+const priorityLine = (host: HTMLElement, id: string) => {
+  openTechnical(cardEl(host, id)!);
+  return cardEl(host, id)!.querySelector("[data-technical-line]")!.textContent!.match(/(high|low) priority/i)?.[0].toLowerCase() ?? null;
+};
 
-test("the Inbox draws high first and low last with a quiet mark on those two only, while Assigned keeps its order", () => {
+test("the Inbox draws high first and low last, and the technical details name those two levels, while Assigned keeps its order", () => {
   const view = mount([
     task("low", "inbox", "Tidy the helpers", { priority: "low", updatedAt: "2026-09-14T12:00:00.000Z" }),
     task("normal-new", "inbox", "Write the notes", { updatedAt: "2026-09-14T11:00:00.000Z" }),
@@ -761,64 +760,51 @@ test("the Inbox draws high first and low last with a quiet mark on those two onl
   expect(inboxOrder(view.host)).toEqual(["high", "normal-new", "normal-old", "low"]);
   const assigned = [...view.host.querySelectorAll<HTMLElement>('.column[data-status="assigned"] .card')].map((card) => card.getAttribute("data-id"));
   expect(assigned).toEqual(["task:a-low", "task:a-high"]);
-  expect([prioMark(view.host, "high")?.dataset.priority, prioMark(view.host, "high")?.getAttribute("aria-label")]).toEqual(["high", "High priority"]);
-  expect([prioMark(view.host, "low")?.dataset.priority, prioMark(view.host, "low")?.getAttribute("aria-label")]).toEqual(["low", "Low priority"]);
-  expect(prioMark(view.host, "normal-new")).toBeNull();
-  /* The mark shows in every column, not only where it sorts. */
-  expect(prioMark(view.host, "a-high")?.dataset.priority).toBe("high");
+  expect(["high", "low", "normal-new", "a-high"].map((id) => priorityLine(view.host, id))).toEqual(["high priority", "low priority", null, "high priority"]);
 });
 
-test("the priority hints name the Inbox's ends, so an In progress card's menu carries none and its levels keep their plain titles", () => {
-  const view = mount([task("a", "inbox", "Write the release notes"), task("w", "assigned", "Ship the new header")]);
-  click(cardEl(view.host, "w")?.querySelector("[data-menu]"));
-  expect(view.host.querySelector('.menu [data-cm-segments][aria-label="Priority"]')).not.toBeNull();
-  expect(view.host.querySelector('.menu [data-cm-ends="priority"]')).toBeNull();
-  expect(view.host.querySelector(".menu [data-cm-end]")).toBeNull();
-  const levels = ["High", "Normal", "Low"].map((label) => menuItem(view.host, label));
-  expect(levels.map((item) => item?.getAttribute("title"))).toEqual(["High", "Normal", "Low"]);
-  expect(view.host.querySelector(".menu")?.textContent ?? "").not.toContain("of the Inbox");
-});
-
-test("priority comes from the card menu: three levels with the current one checked; a choice moves the card at once and is written on its own", async () => {
+test("priority comes from the card's ⋯ under Move: three levels with the current one checked; a choice moves the card at once and is written on its own", async () => {
   const view = mount([
     task("a", "inbox", "Write the release notes", { updatedAt: "2026-09-14T12:00:00.000Z" }),
     task("b", "inbox", "Fix the broken deploy", { updatedAt: "2026-09-14T08:00:00.000Z" }),
+    task("w", "assigned", "Ship the new header"),
   ]);
+  const levels = (id: string) => {
+    click(cardEl(view.host, id)?.querySelector("[data-menu]"));
+    click(menuItem(view.host, "Move"));
+    return ["high", "normal", "low"].map((level) => menuItem(view.host, `Priority: ${level}`)!);
+  };
+  /* The hints name the ends of the Inbox, so an In progress card's levels carry none. */
+  expect(levels("w").map((item) => item.getAttribute("title"))).toEqual([null, null, null]);
   expect(inboxOrder(view.host)).toEqual(["a", "b"]);
-  click(cardEl(view.host, "b")?.querySelector("[data-menu]"));
-  /* The columns and the priorities are two rows of choices, and the priority row says what its ends do. */
-  expect([...view.host.querySelectorAll(".menu [data-cm-segments]")].map((group) => group.getAttribute("aria-label"))).toEqual(["Move to", "Priority"]);
-  expect([...view.host.querySelectorAll('.menu [data-cm-ends="priority"] span')].map((end) => end.textContent)).toEqual(["Top of the Inbox", "Bottom of the Inbox"]);
-  const levels = ["High", "Normal", "Low"].map((label) => menuItem(view.host, label));
-  expect(levels.map((item) => [item?.getAttribute("role"), item?.getAttribute("aria-checked")])).toEqual([
-    ["menuitemradio", "false"], ["menuitemradio", "true"], ["menuitemradio", "false"],
+  const shown = levels("b");
+  expect(shown.map((item) => [item.getAttribute("role"), item.getAttribute("aria-checked"), item.getAttribute("title")])).toEqual([
+    ["menuitemradio", "false", "Top of the Inbox"], ["menuitemradio", "true", null], ["menuitemradio", "false", "Bottom of the Inbox"],
   ]);
-  expect(levels[0]?.getAttribute("title")).toBe("Top of the Inbox");
-  click(levels[0]);
+  click(shown[0]);
   expect(inboxOrder(view.host)).toEqual(["b", "a"]);
-  expect(prioMark(view.host, "b")?.dataset.priority).toBe("high");
   await tick();
   expect(view.server.patches.map((patch) => patch.body)).toEqual([{ priority: "high", expectedProject: "fixture", expectedRevision: REV(1) }]);
 
-  /* Normal clears the mark and returns the card to its place. */
-  click(cardEl(view.host, "b")?.querySelector("[data-menu]"));
-  expect(menuItem(view.host, "High")?.getAttribute("aria-checked")).toBe("true");
-  click(menuItem(view.host, "Normal"));
+  /* Normal returns the card to its place. */
+  const again = levels("b");
+  expect(again[0]!.getAttribute("aria-checked")).toBe("true");
+  click(again[1]);
   expect(inboxOrder(view.host)).toEqual(["a", "b"]);
-  expect(prioMark(view.host, "b")).toBeNull();
   await tick();
   expect((view.server.patches[1]!.body as { priority: string }).priority).toBe("normal");
 });
+
+const lineOf = (host: HTMLElement, id: string) => cardEl(host, id)?.querySelector("[data-card-line]")?.textContent ?? "";
 
 test("stopped work and waiting reasons are visible without expanding a card", () => {
   const held = task("hold-visible", "blocked", "Wait for capacity", { hold: { kind: "worker", note: "After the worker is free", since: "2026-09-14T10:00:00.000Z", by: "agent" } });
   const stopped = task("stopped-visible", "assigned", "Finish the audit", { assignments: [assignment(1)] });
   const { host } = mount([held, stopped], { files: [conversation(1)] });
-  expect(host.querySelector('[data-motion="waiting"]')?.textContent).toContain("Queued: waiting for a free worker");
-  expect(host.querySelector('[data-motion="stopped"]')?.textContent).toContain("Stopped, no reason given");
+  expect(lineOf(host, "hold-visible")).toContain("Queued: waiting for a free worker");
+  expect(lineOf(host, "stopped-visible")).toContain("Stopped, no reason given");
   expect(host.querySelector('[data-status="assigned"] h2')?.textContent).toBe("In progress");
   expect(host.querySelector('[data-status="blocked"] h2')?.textContent).toBe("Waiting");
-  expect(host.querySelector('[role="separator"]')?.textContent).toBe("Stopped · 1");
 });
 
 
@@ -830,12 +816,10 @@ test("a worker slot wait has its own wording and a resource hold shows its note,
     const short = task("memory-wait", "blocked", "Heavy build", { hold: { kind: "resource", note: "4 GB of memory available, 8 GB needed", since, by: "agent" } });
     const bare = task("bare-resource", "blocked", "Old resource hold", { hold: { kind: "resource", note: "", since, by: "agent" } });
     const { host } = mount([slot, short, bare]);
-    const line = (id: string) => host.querySelector(`[data-id="task:${id}"] [data-motion="waiting"]`);
-    expect(line("slot-wait")?.firstElementChild?.textContent).toBe(translate(locale, "kanban.hold.worker"));
-    expect(line("slot-wait")?.textContent).not.toContain(translate(locale, "kanban.hold.resource"));
-    expect(line("memory-wait")?.textContent).toContain(`${translate(locale, "kanban.hold.resource")} · 4 GB of memory available, 8 GB needed`);
-    expect(line("bare-resource")?.firstElementChild?.textContent).toBe(translate(locale, "kanban.hold.resource"));
-    expect(line("bare-resource")?.children[1]?.className).toBe("motion-age");
+    expect(lineOf(host, "slot-wait")).toStartWith(translate(locale, "kanban.hold.worker"));
+    expect(lineOf(host, "slot-wait")).not.toContain(translate(locale, "kanban.hold.resource"));
+    expect(lineOf(host, "memory-wait")).toStartWith(`${translate(locale, "kanban.hold.resource")}, 4 GB of memory available, 8 GB needed`);
+    expect(lineOf(host, "bare-resource")).toStartWith(`${translate(locale, "kanban.hold.resource")}, `);
     for (const root of roots.splice(0)) flushSync(() => root.unmount());
     document.body.replaceChildren();
   }
@@ -845,9 +829,7 @@ test("a worker slot wait has its own wording and a resource hold shows its note,
 
 test("the status menu opens an inline reason editor and saves a Waiting hold", async () => {
   const view = mount([task("hold-edit", "assigned", "Wait for a worker")]);
-  click(cardEl(view.host, "hold-edit")?.querySelector("[data-menu]"));
-  click(view.host.querySelector('.menu [data-cm-section="more"]'));
-  click([...view.host.querySelectorAll('[role="menuitem"]')].find(node => node.textContent === "Set waiting reason"));
+  fromMenu(view.host, "hold-edit", translate("en", "boardMenu.hold"));
   const form = view.host.querySelector("[data-hold-editor]")!;
   expect(form).toBeTruthy();
   const select = form.querySelector("select")!;
@@ -865,9 +847,8 @@ test("a step operator hold displays its note and age in the collapsed card in bo
     setLocale(locale);
     const hold = { kind: "operator" as const, note: "Choose release A or B", since: new Date((NOW - 1200) * 1000).toISOString(), by: "agent" as const };
     const { host } = mount([task("step-ask", "blocked", "Choose release", { steps: [{ id: "ask", text: "Choose", state: "open", hold }] })]);
-    const line = host.querySelector('[data-id="task:step-ask"] [data-motion="needs-you"]');
-    expect(line?.textContent).toContain(translate(locale, "kanban.hold.operator", { note: hold.note }));
-    expect(line?.querySelector(".motion-age")?.textContent).toContain(translate(locale, "time.agoMin", { n: 20 }));
+    expect(lineOf(host, "step-ask")).toStartWith(translate(locale, "kanban.hold.operator", { note: hold.note }));
+    expect(lineOf(host, "step-ask")).toContain("20");
     expect(host.querySelector('[data-id="task:step-ask"] [data-task-steps]')?.textContent).toContain(translate(locale, "kanban.steps.needsYou.one"));
   }
 });

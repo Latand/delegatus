@@ -195,7 +195,7 @@ export interface FilesClientCache {
   readScope(pinnedPath?: string | null): FilesData;
   revalidate(pinnedPath?: string | null, revision?: number, signal?: AbortSignal): Promise<FilesData>;
   /** Read machine write health without scanning or building a representation. */
-  revalidateWriteHealth(signal?: AbortSignal): Promise<void>;
+  revalidateWriteHealth(signal?: AbortSignal): Promise<string | null>;
   subscribe(
     listener: (data: FilesData, priority?: "background" | "urgent") => void,
     pinnedPath?: string | null,
@@ -1433,8 +1433,9 @@ export function createFilesClientCache(
     };
   };
 
-  const revalidateWriteHealth = async (signal?: AbortSignal): Promise<void> => {
-    if (disposed || signal?.aborted) return;
+  /** Resolves to the lanes' standing the answer carries, for the view to compare with the one it drew. */
+  const revalidateWriteHealth = async (signal?: AbortSignal): Promise<string | null> => {
+    if (disposed || signal?.aborted) return null;
     const request = ++requestedWriteHealth;
     const controller = new AbortController();
     healthControllers.add(controller);
@@ -1446,21 +1447,22 @@ export function createFilesClientCache(
       rejectAbort = () => reject(new DOMException("storage health aborted", "AbortError"));
       controller.signal.addEventListener("abort", rejectAbort, { once: true });
     });
-    const read = async () => {
+    const read = async (): Promise<string | null> => {
       const response = await fetcher("/api/files?view=storage-health", { signal: controller.signal, cache: "no-store" });
-      if (disposed || controller.signal.aborted) return;
+      if (disposed || controller.signal.aborted) return null;
       if (response.status === 401 || response.status === 403) hooks.accessDenied?.();
       if (!response.ok) throw new Error(`storage health request failed: ${response.status}`);
-      const writes = await response.json() as StateWriteHealth;
+      const { laneStanding, ...writes } = await response.json() as StateWriteHealth & { laneStanding?: unknown };
       if ((writes.state !== "ok" && writes.state !== "disk-full")
         || (writes.freeBytes !== null && (typeof writes.freeBytes !== "number" || !Number.isFinite(writes.freeBytes)))
         || (writes.since !== null && typeof writes.since !== "string")) throw new Error("invalid storage write health");
-      if (disposed || controller.signal.aborted || request < appliedWriteHealth) return;
+      if (disposed || controller.signal.aborted || request < appliedWriteHealth) return null;
       const changed = !equalValue(currentStateWrites, writes);
       acceptWriteHealth(writes, request);
       if (changed) publish(undefined, "urgent");
+      return typeof laneStanding === "string" ? laneStanding : null;
     };
-    try { await Promise.race([read(), cancelled]); }
+    try { return await Promise.race([read(), cancelled]); }
     finally {
       signal?.removeEventListener("abort", abort);
       controller.signal.removeEventListener("abort", rejectAbort);
@@ -1913,11 +1915,14 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
 
     /* Live catalog freshness rides files.revision. Write failures cannot emit
        durable events, so live views separately read write-free health every 10s.
+       A pipeline write (a pause, a publication, a CPU wait) emits none either:
+       that read carries the lanes' standing, and a changed one reloads the catalog.
        Degraded connections keep the existing full-catalog fallback poll. */
     let timer: ReturnType<typeof setInterval> | null = null;
     let mode: "poll" | "live" | null = null;
     let lastPollAt = 0;
     let healthController: AbortController | null = null;
+    let drawnStanding: string | null = null;
     const healthTick = async () => {
       if (!alive || mode !== "live" || documentHidden() || healthController) return;
       // Queue settlement can leave the catalog revision unchanged. Reuse the
@@ -1926,12 +1931,15 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       const controller = new AbortController();
       healthController = controller;
       const timeout = setTimeout(() => controller.abort(), POLL_MS);
-      try { await cache.revalidateWriteHealth(controller.signal); }
+      let standing: string | null = null;
+      try { standing = await cache.revalidateWriteHealth(controller.signal); }
       catch { /* Retain known health; the next bounded read retries. */ }
       finally {
         clearTimeout(timeout);
         if (healthController === controller) healthController = null;
       }
+      /* Recorded only once the catalog was read after it, so a failed read is owed to the next tick. */
+      if (alive && standing !== null && standing !== drawnStanding && await load()) drawnStanding = standing;
     };
     const pollTick = () => {
       const now = Date.now();

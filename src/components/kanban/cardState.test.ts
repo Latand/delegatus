@@ -224,3 +224,17 @@ test("an accepted answer waiting for its launch names the wait, and the lane is 
   /* Spawning, the stage launches with it: the lane works again. */
   expect(laneState(answeredLane("spawning")).owner).toBe("working");
 });
+
+test("a lane whose agent finished waits on its publication or its CPU slot, never as working", () => {
+  const passed = (extra: Partial<Pipeline> = {}) => lane("publish", "running", {
+    cursor: { stageId: "build", state: "committing" }, runs: [{ stageId: "build", attempts: [{ n: 1, state: "passed", startedAt: iso(40), completedAt: iso(4) }] }], ...extra,
+  } as unknown as Partial<Pipeline>);
+  expect(laneState(passed())).toMatchObject({ owner: "waiting", sinceMs: NOW - 4 * 60_000 });
+  expect(laneState(passed({ stateDetail: "Waiting for the CPU queue · 2nd · waited 7 min · high priority" })).owner).toBe("waiting");
+  const publishing: TaskMotion = { ...motion("waiting"), reason: "publishing", since: iso(4) };
+  /* The lane under way is named before one that waits on a merge's checks beside it. */
+  const merging = lane("merge", "completed", { merge: { state: "waiting", prNumber: 12, reason: null, updatedAt: iso(9) } } as unknown as Partial<Pipeline>);
+  for (const lanes of [[passed()], [merging, passed()]]) {
+    expect(cardState(card(lanes, { motion: publishing }), NOW / 1000)).toMatchObject({ owner: "waiting", subject: { kind: "motion" }, sinceMs: NOW - 4 * 60_000 });
+  }
+});

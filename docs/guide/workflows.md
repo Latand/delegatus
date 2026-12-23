@@ -48,21 +48,22 @@ Read the board to see what is moving, what is stuck and what waits on you.
   waiting or stopped, and why it waits. When it needs you it shows
   **Answer**.
 - The status note says what is happening now, in up to 280 characters.
-- The pipeline row shows the stages as a chain, the pipeline's state, its
-  pull request and the issues that pull request closes.
+- The chain shows the pipeline's stages; the dot stands on the stage the work has
+  got to, with the state written there. Pull requests and issues are in
+  **Technical details** of the opened card.
 - **Needs you** at the top counts what waits on you across all projects. Its
   filter beside the search, or the F key, dims every card that does not wait
   on you.
-- **Images** on a card opens every screenshot and render its agents made.
+- **Images** on an opened card opens every screenshot and render its agents made.
 
-A card's ⋯ holds the four columns in one row, icon actions to rename,
-describe, attach a pull request or issue, or hide the task, the three
-priorities, **Appearance** (colour and icon), **Pipeline actions** and
-**More**. Hidden tasks are under **Hidden** in the board's ⋯ menu. Ctrl+Z
+A card's ⋯ holds the pipeline's actions first (pause, **Open stages**, **Retry
+or skip**), then the task's (rename, description, **Look** for colour and icon,
+**Move** for the column, waiting reason and priority), then hide and close the
+pipeline. Hidden tasks are under **Hidden** in the board's ⋯ menu. Ctrl+Z
 undoes your own moves, edits and hides on the board; Ctrl+Shift+Z redoes
 them.
 
-![A task card's ⋯ menu open in the In progress column: the four columns in a row, icon actions to rename, describe, attach and hide with a line saying one agent keeps working, the three priorities, and the Appearance, Pipeline actions and More rows](../media/readme/card-menu.svg)
+![A task card's ⋯ menu beside its card: the pipeline first, then the task, then what takes the card away](../media/readme/card-menu.svg)
 
 The Overview board shows every project. The sidebar's system block shows free
 memory, every account with what is left of its weekly limit, Copilot and
@@ -137,7 +138,7 @@ says the pipeline stopped, or when you are curious.
   account by itself.
 
 When a pipeline stops, its card says why. Press **Answer** for a decision, or
-use **Pipeline actions** in the card's ⋯:
+use the card's ⋯ (skip and retry are under **Retry or skip**):
 
 - **Retry {stage}** runs the named stage again, for example "Retry Build";
 - **Skip {stage}** moves past it;

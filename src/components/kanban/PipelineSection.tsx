@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 
 import { roleNameById } from "@/components/builderCopy";
 import { useLocale, type TFunction } from "@/lib/i18n";
-import { ordinal, parseCpuQueueDetail } from "@/lib/runtime/cpuQueueText";
+import { ordinal } from "@/lib/runtime/cpuQueueText";
 import { edgeRoundsUsed, failEdgeExhaustion, failEdgeMaxRounds } from "@/lib/pipelines/failEdgeBudget";
 import { PIPELINE_CONTROLLER_ROLE, PIPELINE_GRAPH_EDIT_CAUSES, type Pipeline, type PipelineGraphEdit, type PipelineStage, type PipelineStageReportEntry, type StageFinding } from "@/lib/pipelines/types";
 import { attemptStateLabel, latestAttempt, pipelineReviewHeads, pipelineStateLabel, type StageChipState } from "@/components/pipelines/pipelineModel";
@@ -14,6 +14,7 @@ import { attemptStateLabel, latestAttempt, pipelineReviewHeads, pipelineStateLab
 export { stageDisplayName, stageNames } from "@/components/pipelines/pipelineModel";
 import { StageLessonLine } from "@/components/roleMemory/LearnedRules";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
+import { laneCpuWait, stageHeld } from "@/lib/pipelines/laneStanding";
 import { pipelineReason } from "@/components/pipelines/pipelineBlockModel";
 import { fmtAge } from "@/components/utils";
 
@@ -52,7 +53,7 @@ const LIVE_CHIP_STATES = new Set<StageChipState>(["running", "reviewing", "commi
 /** Keep real agent work visible when only another lane is queued. */
 export function cardWaitsForCpu(pipelines: readonly KanbanPipeline[], working: number): boolean {
   const active = pipelines.filter(({ pipeline }) => pipeline.state === "running" || pipeline.state === "provisioning");
-  return working === 0 && active.length > 0 && active.every(({ pipeline }) => !!parseCpuQueueDetail(pipeline.stateDetail));
+  return working === 0 && active.length > 0 && active.every(({ pipeline }) => !!laneCpuWait(pipeline));
 }
 
 /** How many findings of the card's ranked list it shows before counting. */
@@ -147,7 +148,7 @@ export function GraphEditLine({ edit }: { edit: PipelineGraphEdit }) {
 export function pipelineProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: PipelineStage) => string): string {
   const { pipeline, chips } = summary;
   if (currentProviderWait(pipeline)) return pipelineReason(t, pipeline, nameOf) ?? t("pipelinePresentation.waiting");
-  const cpuWait = parseCpuQueueDetail(pipeline.stateDetail);
+  const cpuWait = laneCpuWait(pipeline);
   if (cpuWait) return t(cpuWait.stalled ? "kanban.progress.cpuQueueStalled" : cpuWait.heldBy === "pressure" ? "kanban.progress.cpuPressure" : "kanban.progress.cpuQueue", { position: cpuWait.position, ordinal: ordinal(cpuWait.position), minutes: cpuWait.minutes, priority: t(`kanban.priority.${cpuWait.priority ?? "normal"}`) });
   if (pipeline.state === "provisioning") return t("kanban.progress.provisioning");
   /* #1938: the spent review budget, with its verdict and both heads. */
@@ -160,7 +161,7 @@ export function pipelineProgress(t: TFunction, summary: KanbanPipeline, nameOf: 
     /* One attempt caption (#1892): «Review · 2 running». */
     const attempts = summary.views.get(live.stage.id)?.attempts ?? 0;
     const stage = attempts > 1 ? t("kanban.stageAttempt", { stage: nameOf(live.stage), n: attempts }) : nameOf(live.stage);
-    return t("kanban.progress.live", { stage, state: attemptStateLabel(t, live.state) });
+    return t("kanban.progress.live", { stage, state: stageHeld(pipeline, live.state) ? pipelineStateLabel(t, pipeline.state) : attemptStateLabel(t, live.state) });
   }
   if (pipeline.state === "completed") return pipelineStateLabel(t, pipeline.state);
   const failed = chips.find((chip) => chip.state === "failed");

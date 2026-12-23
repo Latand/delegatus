@@ -121,7 +121,7 @@ test("a launch that never started is no conversation: the card lists it apart an
   const ghostCard = card(host, "ghost")!;
   expect(ghostCard).not.toBeNull();
   /* No «1 conversation»: nothing on this card opens. */
-  expect(ghostCard.querySelector("[data-foot-conversations]")).toBeNull();
+  expect(ghostCard.querySelector("[data-open-talks]")).toBeNull();
   expect(ghostCard.querySelector("[data-elsewhere-toggle]")).toBeNull();
   const row = ghostCard.querySelector('[data-launch-not-started="launch-ghost"]') as HTMLElement | null;
   expect(row?.textContent).toContain("Launch did not start");
@@ -149,7 +149,7 @@ test("stage attempts that started are no launch rows: the card counts them and l
   expect(lanesCard.querySelectorAll("[data-launch-not-started]").length).toBe(0);
   expect(lanesCard.querySelector("[data-launches-not-started]")).toBeNull();
   expect(lanesCard.querySelector("[data-elsewhere-toggle]")).toBeNull();
-  expect(lanesCard.querySelector("[data-foot-conversations]")?.getAttribute("data-foot-conversations")).toBe("43");
+  expect(lanesCard.querySelector("[data-open-talks]")?.getAttribute("data-open-talks")).toBe("43");
 });
 
 test("several launches that did not start fold behind one summary row that opens on click, with Dismiss all beside it", async () => {
@@ -188,8 +188,9 @@ test("several launches that did not start fold behind one summary row that opens
 test("every conversation a card counts opens on click, loaded on this board or not", () => {
   const host = mount([elsewhere]);
   const elsewhereCard = card(host, "elsewhere")!;
-  expect(elsewhereCard.querySelector("[data-foot-conversations]")?.getAttribute("data-foot-conversations")).toBe("1");
-  /* One line folds the conversation; its list opens it. */
+  expect(elsewhereCard.querySelector("[data-open-talks]")?.getAttribute("data-open-talks")).toBe("1");
+  /* The technical details fold the conversation behind one line; its list opens it. */
+  flushSync(() => (elsewhereCard.querySelector("[data-technical-toggle]") as HTMLElement).click());
   flushSync(() => (elsewhereCard.querySelector("[data-elsewhere-toggle]") as HTMLElement).click());
   const open = elsewhereCard.querySelectorAll("[data-elsewhere-row] button");
   expect(open.length).toBe(1);
@@ -215,7 +216,7 @@ test.each([
   const retried: string[] = [];
   const host = mount([failed], [placeholder], { onOpened: (path) => opened.push(path), onRetry: (file) => retried.push(file.path) });
   const failedCard = card(host, "failed")!;
-  expect(failedCard.querySelector("[data-foot-conversations]")).toBeNull();
+  expect(failedCard.querySelector("[data-open-talks]")).toBeNull();
   expect(failedCard.querySelector("[data-member]")).toBeNull();
   const row = failedCard.querySelector('[data-launch-failed="launch-failed"]') as HTMLElement | null;
   expect(row?.textContent).toContain("Launch failed");
@@ -239,15 +240,17 @@ const wall = (count: number) => Array.from({ length: count }, (_, index) => ({
   conversationId: `conversation_wall_${index}`, path: `/elsewhere/wall-${index}.jsonl`, panePid: null, state: "linked", error: null, at: iso(NOW - 3600 + index * 60),
 }));
 
-test("many conversations the board did not load fold into one line inside the collapsed Past attempts section, and the line opens a list that opens each", () => {
+test("many conversations the board did not load fold into one line inside the technical details' collapsed Past attempts, and the line opens a list that opens each", () => {
   const busy = task("busy", { text: "Finish the privacy gate", assignments: wall(30) as BoardTask["assignments"] });
   const host = mount([busy]);
   const busyCard = card(host, "busy")!;
   /* The card counts all thirty and lists none by itself. */
-  expect(busyCard.querySelector("[data-foot-conversations]")?.getAttribute("data-foot-conversations")).toBe("30");
+  expect(busyCard.querySelector("[data-open-talks]")?.getAttribute("data-open-talks")).toBe("30");
   expect(busyCard.querySelectorAll("[data-not-loaded]").length).toBe(0);
   expect(busyCard.querySelectorAll("[data-elsewhere-row]").length).toBe(0);
-  /* One line, inside the section that is closed until the operator opens it. */
+  expect(busyCard.querySelectorAll("[data-elsewhere-toggle]").length).toBe(0);
+  /* One line, inside the technical details and the section there, both closed until the operator opens them. */
+  flushSync(() => (busyCard.querySelector("[data-technical-toggle]") as HTMLElement).click());
   const toggles = busyCard.querySelectorAll("[data-elsewhere-toggle]");
   expect(toggles.length).toBe(1);
   expect(toggles[0]!.textContent).toBe("+30 conversations outside this board · Open list");

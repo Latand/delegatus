@@ -21,10 +21,10 @@
   /* An empty column's strip: its count and its name on end. */
   --strip-w: 48px;
   /* A balanced shelf on a large screen: 264 px plus a third of 35 % of what
-     Assigned would hold beside three 264 px shelves and their three 16 px
+     Assigned would hold beside three 264 px shelves and their three 20 px
      gaps. Assigned keeps the other 65 %. `100%` is the board's content width:
      the value is substituted where the board's grid reads it. */
-  --shelf-balanced: calc(var(--shelf-w) + (100% - 3 * var(--shelf-w) - 3 * 16px) * 0.35 / 3);
+  --shelf-balanced: calc(var(--shelf-w) + (100% - 3 * var(--shelf-w) - 3 * 20px) * 0.35 / 3);
   --target: 28px;
   /* One spacing scale, and one inset per container on it (#2185): what a
      container holds starts on its inset, so a title, the text under it, a chip
@@ -47,7 +47,6 @@
      agent window's list rows hold their content on a card's inset. */
   --kb-edge: 20px;
   --kb-stack: var(--space-3);
-  --kb-grid-dot: color-mix(in srgb, var(--color-primary) 9%, transparent);
   position: relative;
   display: flex;
   flex: 1 1 auto;
@@ -244,7 +243,7 @@
 
 /* ── Board / columns ──────────────────────────────────────────────────────── */
 .kb .board {
-  flex: 1 1 auto; min-height: 0; display: grid; gap: 16px; padding: var(--kb-stack) var(--kb-edge) 20px;
+  flex: 1 1 auto; min-height: 0; display: grid; gap: 20px; padding: var(--kb-stack) var(--kb-edge) 20px;
   /* The tracks come from `kanbanColumnTracks` in KanbanBoard.tsx, one per
      column: balanced shelves wide, 220 px shelves narrow (1200–1399), the
      Overview's capped shelves, reading widths and the wide share (#1841). */
@@ -261,24 +260,14 @@
 .kb .board.tabs .column { display: none; }
 .kb .board.tabs .column.active { display: flex; flex: 1 1 auto; min-height: 0; }
 
-/* Every column has the 1 px frame Assigned and a widened shelf draw, clear on
-   a shelf, so a title and a card sit at the same place in each. */
-.kb .column { contain: layout style; display: flex; flex-direction: column; min-height: 0; min-width: 0; border-radius: var(--radius-surface); background: var(--surface-well); border: 1px solid transparent; }
+/* A column has no ground and no frame: the cards alone stand on the board. */
+.kb .column { contain: layout style; display: flex; flex-direction: column; min-height: 0; min-width: 0; border-radius: var(--radius-surface); }
 .kb .column[data-status="inbox"] { grid-area: inbox; }
 .kb .column[data-status="assigned"] { grid-area: assigned; }
 .kb .column[data-status="blocked"] { grid-area: blocked; }
 .kb .column[data-status="done"] { grid-area: done; }
-/* The workspace column keeps the board's dot grid. */
-.kb .column[data-status="assigned"] {
-  background-color: var(--surface-canvas);
-  background-image: radial-gradient(var(--kb-grid-dot) 1px, transparent 1px);
-  background-size: 18px 18px; background-position: 9px 9px;
-  border: 1px solid var(--border-default);
-}
 /* The column under a dragged card: an attribute no other rule names, so crossing a column restyles that column and nothing in it. */
-.kb .column[data-drop] { box-shadow: inset 0 0 0 2px var(--color-accent); }
-/* The wide share (#1841): a widened shelf takes the workspace's dot grid and
-   Assigned the shelf's fill, and the swap animates. */
+.kb .column[data-drop] { outline: 2px solid var(--color-accent); outline-offset: 5px; }
 /* The layout helper owns the visible width transition. Reflowing tracks on
    every frame repeatedly wraps every card on the board. */
 .kb .board:not(.scroll):not(.tabs) { contain: strict; transition: none; }
@@ -309,26 +298,16 @@
 .kb [data-column-text-held] :is(.mg-turn, .mg-breathe, .mg-write, .mg-sway, .mg-tilt, .mg-corona, .mg-core, .mg-spin, .mg-phase, .mg-flick, .mg-neon-gas),
 .kb :is([data-layout-animating="content"], [data-column-text-held]) :is(.pedge, .pdot, .pmark),
 .kb :is([data-layout-animating="content"], [data-column-text-held]) .pmark::before { animation-play-state: paused !important; }
-.kb .column.wide {
-  background-color: var(--surface-canvas);
-  background-image: radial-gradient(var(--kb-grid-dot) 1px, transparent 1px);
-  background-size: 18px 18px; background-position: 9px 9px;
-  border: 1px solid var(--border-default);
-}
-.kb .column[data-status="assigned"].shelf { background: var(--surface-well); border-color: transparent; }
 .kb .board.scroll .column.wide { --kb-column-width: 480px; }
 .kb .board.scroll .column[data-status="assigned"].shelf { --kb-column-width: 280px; }
-.kb .col-head .icon-btn.col-pin[aria-pressed="true"] { background: var(--color-accent-soft); color: var(--color-accent); }
 /* The mouse resting in a narrow column is about to widen it
-   (`useColumnDwell`): the column's frame and its Widen button take the accent,
-   and a line sweeps under the head for what is left of the dwell. Under
-   reduced motion the frame and the button light and nothing moves. */
-.kb .column[data-dwell] { border-color: color-mix(in srgb, var(--color-accent) 45%, transparent); }
-.kb .column[data-dwell] .col-head .icon-btn.col-width { background: var(--color-accent-soft); color: var(--color-accent); }
+   (`useColumnDwell`): its ⋯, where the width lives, takes the accent, and a
+   line sweeps under the head for what is left of the dwell. Under reduced
+   motion the button lights and nothing moves. */
+.kb .column[data-dwell] .col-more { background: var(--color-accent-soft); color: var(--color-accent); }
 @media (prefers-reduced-motion: no-preference) {
-  .kb .column { transition: border-color var(--motion-base) var(--ease-standard); }
   .kb .column[data-dwell] > .col-head::after {
-    content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px; border-radius: 1px;
+    content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 1px;
     background: var(--color-accent); transform-origin: left center; pointer-events: none;
     animation: kb-dwell var(--kb-dwell) linear forwards;
   }
@@ -338,50 +317,15 @@
   to { transform: scaleX(1); opacity: 1; }
 }
 
-/* The head is one line from a 220 px shelf up: the title, its count and the
-   buttons keep their size, and the «working» and «waiting on you» counters
-   end in an ellipsis before anything wraps; under 300 px they shorten to a
-   sign and their number, the stopped and no-reason counters included. Each carries its full text as a title. */
-.kb .col-head { display: flex; align-items: center; gap: 8px; padding: 12px 12px 8px; position: sticky; top: 0; z-index: 2; white-space: nowrap; container: col-head / inline-size; }
 /* While the layout helper scales the head surface and counter-scales its text
    layer, the end-aligned buttons sit at their final wide position. The head
    clips them to its own box, so none paints over the gutter before the frame
-   edge reaches it. The buttons' focus rings fit inside the 12 px padding. */
+   edge reaches it. The head itself is drawn in boardCard.css. */
 .kb .col-head:is([data-layout-animating], [data-column-text-held]) { overflow: clip; }
-.kb .col-head > * { flex-shrink: 0; }
-.kb .col-head h2 { margin: 0; font-size: var(--text-body); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.kb .col-head .n { color: var(--color-muted); font-size: var(--text-ui); }
-.kb .col-head .live { display: inline-flex; align-items: center; gap: 5px; color: var(--color-success); font-size: var(--text-label); font-weight: 600; }
-.kb .col-head .live::before { content: ""; flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.kb .col-head .needs { display: inline-flex; align-items: center; gap: 3px; color: var(--color-warning); font-size: var(--text-label); font-weight: 600; }
-/* The column's waits are a mark and a number at every width, as the phone's tab draws them: the
-   words «Needs you» belong to the header's forms, and the cards they count are named for assistive
-   tech alone. */
-.kb .col-head .needs::before { content: "⚠"; }
-.kb .col-head .needs::after { content: attr(data-count); }
-.kb .col-head .needs > .ct { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
-.kb .col-head :is([data-column-stopped], [data-column-no-reason]) { color: var(--color-muted); font-size: var(--text-label); }
-.kb .col-head > :is(.live, .needs) { flex-shrink: 1; min-width: 0; }
-.kb .col-head :is(.live, .needs) > .ct { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-@container col-head (max-width: 299.98px) {
-  /* Shortened, the counters keep their number, and the title is what gives way last. */
-  /* A container query reaches the head's descendants, never the head, so its 8 px gap stays. The
-     zero-width spacer would still take two of them; it shares one. */
-  .kb .col-head > .spacer { margin-left: -8px; }
-  .kb .col-head > :is(.live, .needs, [data-column-stopped], [data-column-no-reason]) { flex-shrink: 0; }
-  .kb .col-head > h2 { flex-shrink: 1; }
-  .kb .col-head .live > .ct { display: none; }
-  .kb .col-head .live::after { content: attr(data-count); }
-  .kb .col-head :is([data-column-stopped], [data-column-no-reason]) { font-size: 0; }
-  .kb .col-head [data-column-stopped]::before { content: "■"; }
-  .kb .col-head [data-column-no-reason]::before { content: "⏸"; }
-  .kb .col-head :is([data-column-stopped], [data-column-no-reason])::before { font-size: var(--text-label); }
-  .kb .col-head :is([data-column-stopped], [data-column-no-reason])::after { content: attr(data-count); font-size: var(--text-label); margin-left: 2px; }
-}
-.kb .col-head .spacer { flex: 1; }
 /* The bottom padding clears one receipt of two lines (56 px) and the stack's
-   16 px foot, so a list scrolled to its end shows its last card above it. */
-.kb .col-body { contain: size layout style; flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 4px 12px 84px; display: flex; flex-direction: column; gap: 12px; scrollbar-width: thin; overscroll-behavior-y: contain; }
+   16 px foot, so a list scrolled to its end shows its last card above it. The top one,
+   taken back by the margin, is the room a first card's ⋯ stands in. */
+.kb .col-body { contain: size layout style; flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 12px 1px 84px; margin-top: -12px; display: flex; flex-direction: column; gap: 10px; scrollbar-width: thin; overscroll-behavior-y: contain; }
 /* A card whose contents the browser skips (`content-visibility: auto`, below)
    has no content to stop a flex item shrinking, and this column always
    overflows, so each skipped card was squeezed to its padding: 26 px in place
@@ -391,13 +335,6 @@
 .kb .col-body > .card { flex-shrink: 0; }
 .kb .empty { border: 1px dashed var(--border-strong); border-radius: var(--radius-surface); padding: 20px 14px; text-align: center; color: var(--color-muted); font-size: var(--text-ui); }
 .kb .empty strong { display: block; color: var(--color-secondary); font-weight: 600; margin-bottom: 2px; }
-
-/* Its line sits halfway between the cards above and below: the column's gap
-   on both sides and no padding of its own on either. */
-/* The pixel above centres the label's ink between the cards, which its line
-   box alone leaves a pixel low in the system fonts of Linux. */
-.kb .divider { display: flex; align-items: center; gap: 10px; color: var(--color-muted); font-size: var(--text-label); font-weight: 600; padding: 0 2px; margin-top: 1px; }
-.kb .divider::before, .kb .divider::after { content: ""; flex: 1; height: 1px; background: var(--border-default); }
 
 .kb .tabs-nav { display: flex; gap: 4px; padding: 10px 12px; }
 .kb .tabs-nav button { flex: 1; height: 36px; border-radius: var(--radius-control); border: 1px solid var(--border-default); background: var(--surface-card); font-size: var(--text-ui); font-weight: 600; color: var(--color-secondary); }
@@ -414,17 +351,7 @@
 .kb .scroll-wrap > .tabs-nav:not(.jump) { padding: var(--kb-stack) var(--kb-edge); }
 .kb .tabs-nav.jump button { flex: 0 0 auto; padding: 0 12px; }
 
-/* ── Card ─────────────────────────────────────────────────────────────────── */
-.kb .card {
-  position: relative; display: flex; flex-direction: column; gap: 6px;
-  padding: var(--inset-card); border-radius: var(--radius-surface); background: var(--surface-card);
-  border: 1px solid var(--border-default); box-shadow: var(--shadow-1);
-  transition: border-color var(--motion-fast), box-shadow var(--motion-fast), opacity var(--motion-base), filter var(--motion-base);
-  touch-action: pan-y; outline-offset: 2px;
-  content-visibility: auto; contain-intrinsic-size: auto 132px;
-}
-.kb .card:hover { border-color: var(--border-strong); }
-.kb .card:focus-visible { outline: 2px solid var(--color-accent); }
+/* ── Card: its moves and marks. How it is drawn is boardCard.css ─────────────── */
 .kb .card.dragging { opacity: 0.35; }
 .kb .card.ghost { position: fixed; left: 0; top: 0; z-index: 60; pointer-events: none; width: var(--w); box-shadow: var(--shadow-2); content-visibility: visible; will-change: transform; }
 /* The whole card is the drag handle (cardDrag.ts). The pointer is captured on
@@ -452,7 +379,6 @@
 [data-card-drag] .pstrip.pulse .pmark::before { animation-play-state: paused !important; }
 .kb .card.flash { animation: kb-flash var(--motion-slow) var(--ease-standard) 2; }
 @keyframes kb-flash { 50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 35%, transparent); } }
-.kb .card.done { background: var(--surface-quiet); }
 /* A card whose task runs on another machine (docs/design/synced-task-card.md
    §5): a translucent pinstripe over whatever surface the card has, and an
    info-tinted border. The stripe never sets a background colour, so a done
@@ -462,65 +388,13 @@
   --remote-pattern: repeating-linear-gradient(135deg, var(--remote-stripe) 0 3px, transparent 3px 10px);
   background-image: var(--remote-pattern);
 }
-/* The card's own `background` shorthand resets the image, so the desktop card
-   says it again after it, with the specificity to win. */
-.kb .card.remote { border-color: var(--remote-edge); background-image: var(--remote-pattern); }
-.kb .card.remote:hover { border-color: color-mix(in srgb, var(--color-info) 60%, var(--border-default)); }
-.kb .card.done .title { color: var(--color-secondary); }
-.kb .card .label { position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 0 2px 2px 0; background: var(--label, transparent); }
 .kb .card .saving { position: absolute; left: 12px; right: 12px; top: 0; height: 2px; border-radius: 0 0 2px 2px; background: var(--color-accent); transform-origin: left; animation: kb-saving 900ms var(--ease-standard) infinite; display: none; }
 .kb .card[data-pending="1"] .saving { display: block; }
 @keyframes kb-saving { 0% { transform: scaleX(0.1); opacity: 0.4; } 60% { transform: scaleX(1); opacity: 1; } 100% { transform: scaleX(1); opacity: 0; } }
 
-.kb .card .head { display: flex; align-items: flex-start; gap: 6px; }
-.kb .card .title {
-  flex: 1; min-width: 0; margin: 0; font-size: var(--text-body); font-weight: 600; line-height: 18px;
-  text-align: left; color: var(--color-primary); border-radius: 4px; padding: 0 4px; margin-left: -4px;
-  display: flex; align-items: flex-start; min-height: var(--target);
-}
-.kb .card .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; word-break: break-word; }
-.kb .card .title.pending { color: var(--color-muted); font-weight: 500; font-style: italic; }
-.kb .card .tools { display: flex; gap: 2px; flex-shrink: 0; margin-top: -4px; margin-right: -6px; }
-/* A 220 px shelf (the narrow layout) cannot hold the task icon, a readable
-   title and the card's three controls on one line (#2194). Without a mouse the
-   controls take their own row under the title, at its right edge. With one,
-   the head keeps its single row and the title keeps all but the ⋯: the fold
-   chevron and × come up over the title's right end while the card is hovered
-   or holds focus, and are out of the way, unclickable, until then (the × was
-   already hidden at rest). The seat's lock is a mark with no action and stays
-   in the row. */
-.kb .board.narrow .card.shelf .head { flex-wrap: wrap; }
-.kb .board.narrow .card.shelf .tools { flex: 0 0 100%; justify-content: flex-end; margin-top: 0; }
-@media (hover: hover) and (pointer: fine) {
-  .kb .board.narrow .card.shelf .head { position: relative; flex-wrap: nowrap; }
-  .kb .board.narrow .card.shelf .tools { flex: none; justify-content: flex-start; margin-top: -4px; }
-  .kb .board.narrow .card.shelf .tools .icon-btn.fold,
-  .kb .board.narrow .card.shelf .tools .icon-btn.hide {
-    position: absolute; top: -4px; z-index: 1; right: 54px; opacity: 0; pointer-events: none;
-    background: var(--surface-card); box-shadow: 0 0 0 1px var(--border-default);
-  }
-  .kb .board.narrow .card.shelf .tools .icon-btn.hide { right: 24px; }
-  .kb .board.narrow .card.shelf:hover .tools .icon-btn.fold,
-  .kb .board.narrow .card.shelf:hover .tools .icon-btn.hide,
-  .kb .board.narrow .card.shelf:focus-within .tools .icon-btn.fold,
-  .kb .board.narrow .card.shelf:focus-within .tools .icon-btn.hide { opacity: 1; pointer-events: auto; }
-}
-/* The task's icon (#2102) leads the title in a fixed box; the title keeps
-   `flex: 1`, so the icon never takes its room. Both sit on the title's first
-   baseline: a zero-width letter gives the icon box a baseline, and its content
-   box is one title line, so the glyph is level with the first line however
-   many lines the title wraps to, and never moves the title. The padding and
-   the matching negative margin only enlarge the target. The glyph sits on the
-   card's content edge, its box reaching into the padding. */
-.kb .card .head > .title { align-self: baseline; }
-.kb .card .task-icon {
-  flex-shrink: 0; align-self: baseline; box-sizing: border-box; width: 24px; height: 28px; padding: 5px 0; margin: -5px -2px -5px -4px;
-  display: inline-flex; align-items: center; justify-content: center; border-radius: 6px;
-  font-size: var(--text-body); line-height: 18px;
-}
-.kb .card .task-icon::before { content: "\200b"; width: 0; overflow: hidden; }
-.kb .card button.task-icon:hover { background: var(--dc-hover, var(--surface-well)); }
-.kb .card button.task-icon:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+/* The head of the forms that stand on the board as cards: + Task. */
+.kb .card > .head { display: flex; align-items: center; gap: 6px; }
+.kb .card > .head .title { flex: 1; min-width: 0; margin: 0; font-size: var(--text-body); font-weight: 600; line-height: 18px; color: var(--color-primary); }
 /* The picker sizes itself to its grid (`taskIcon.css`). */
 .kb .popover.icon-popover { width: auto; max-height: none; }
 .kb .icon-btn {
@@ -529,30 +403,7 @@
 }
 .kb .icon-btn:hover { background: var(--dc-hover, var(--surface-well)); color: var(--color-primary); }
 .kb .icon-btn svg { width: 15px; height: 15px; }
-.kb .card .desc { margin: 0; color: var(--color-secondary); font-size: var(--text-ui); line-height: 17px; text-align: left; padding: 1px 4px; margin-left: -4px; display: flex; align-items: center; min-height: 24px; }
-.kb .card .pending-line { margin: -2px 0 0; font-size: var(--text-label); color: var(--color-muted); }
 
-/* The card's one status hue is its edge (#2072 §3.4): amber while it owes the
-   operator an answer. It takes the colour label's place for as long as that
-   lasts, and runs the card's full height. */
-.kb .card[data-attention] .label { top: 0; bottom: 0; border-radius: var(--radius-surface) 0 0 var(--radius-surface); }
-.kb .card[data-attention="needs"] .label { background: var(--color-warning); }
-/* What is happening now, at the card's foot: why it needs the operator (or
-   who cleared it), who is working, and how many conversations. */
-.kb .card .foot-meta { font-size: var(--text-label); color: var(--color-muted); white-space: nowrap; }
-.kb .card .foot-meta.working { display: inline-flex; align-items: center; gap: 5px; color: var(--color-success); font-weight: 600; }
-.kb .card .foot-meta.working::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.kb .card .foot-meta.needs { display: inline-flex; align-items: center; gap: 5px; color: var(--color-warning); font-weight: 600; }
-.kb .card .foot-meta.needs::before { content: ""; flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-warning) 22%, transparent); }
-.kb .card .foot-meta.needs { min-width: 0; max-width: 100%; }
-.kb .card .foot-meta.needs .clamp { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.kb .card .icon-btn.dismiss { margin-left: -4px; }
-.kb .card .icon-btn.dismiss:hover { color: var(--color-success); }
-
-.kb .card .foot { display: flex; align-items: center; gap: 8px; margin-top: 2px; flex-wrap: wrap; row-gap: var(--space-2); }
-/* A foot row is as tall as its text: «+ Agent» keeps its 28 px target by
-   reaching 6 px into the space above and below it, so the card's last line of
-   text sits as far from its bottom edge as the title does from its top. */
 .kb .pill {
   display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 9px; border-radius: 999px;
   font-size: var(--text-label); font-weight: 600; background: var(--st-soft); color: var(--st);
@@ -564,19 +415,11 @@
 .kb .pill[data-status="assigned"] { --st: var(--color-accent); --st-soft: var(--color-accent-soft); }
 .kb .pill[data-status="blocked"] { --st: var(--color-danger); --st-soft: var(--color-danger-soft); }
 .kb .pill[data-status="done"] { --st: var(--color-success); --st-soft: var(--color-success-soft); }
-.kb .card .age { color: var(--color-muted); font-size: var(--text-label); white-space: nowrap; }
-.kb .card .foot .spacer { flex: 1; }
-.kb .card .foot-acts { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
-.kb .card .add { display: inline-flex; align-items: center; gap: 4px; height: var(--target, 32px); margin-block: calc((16px - var(--target, 32px)) / 2); padding: 0 8px; border-radius: var(--radius-control); font-size: var(--text-label); font-weight: 600; color: var(--color-secondary); }
-.kb .card .add .plus { color: var(--color-accent); font-size: 14px; line-height: 1; }
-.kb .card .add:hover { background: var(--dc-hover, var(--surface-well)); color: var(--color-primary); }
-/* Where "+ Agent" would start work here, a passive chip says where it starts.
-   Solid, so it sits clear of the stripe; the label clamps to one line and, when
-   the age and the chip do not share a line, the chip drops to its own and ends it. */
+/* On a card whose work runs on another machine, a passive chip says where.
+   Solid, so it sits clear of the stripe; the label clamps to one line. */
 .host-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 20px; padding: 0 6px; margin-left: auto; border-radius: var(--radius-control); border: 1px solid var(--border-default); background: var(--surface-card); font-size: var(--text-label); font-weight: 600; color: var(--color-secondary); }
 .host-chip-icon { width: 12px; height: 12px; flex: none; color: var(--color-info); }
 .host-chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.kb .card .album svg { width: 14px; height: 14px; color: var(--color-muted); }
 /* The prototype review's button: always the word, after the state's mark. A
    soft accent fill while a round waits unopened, the accent word once it was
    opened, a check after the decision and a warning while it is undelivered. */
@@ -587,61 +430,11 @@
 .kb .card .proto[data-prototype-state="opened"] { color: var(--color-accent); }
 .kb .card .proto[data-prototype-state="decided"] svg { color: var(--color-success); }
 .kb .card .proto[data-prototype-state="unsent"] svg { color: var(--color-warning); }
-.kb .card .ask svg { width: 14px; height: 14px; color: var(--color-accent); }
-.kb .card .ask.on { background: var(--color-accent-soft); color: var(--color-accent); }
-.kb .card .album .album-new { display: inline-flex; align-items: center; gap: 4px; margin-left: 2px; color: var(--color-accent); white-space: nowrap; }
-.kb .card .album .album-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--color-accent); }
-.kb .card .undo { display: inline-flex; align-items: center; height: var(--target, 32px); padding: 0 6px; margin-left: -6px; border-radius: var(--radius-control); font-size: var(--text-label); font-weight: 600; color: var(--color-accent); }
-.kb .card .undo:hover { background: var(--dc-hover, var(--surface-well)); }
-/* A card no task holds: the chip is a line of its own between the conversation
-   above it and the counts that wrap below it, with the same 12 px on both sides.
-   The extra pixel below, and the one the foot gives back to the card's bottom
-   inset, hold that balance in the system fonts of Linux as well as the
-   designer's: the counts' smaller label sits lower in its line box. */
-.kb .card .foot:has(> .origin-chip) { margin-top: 0; margin-bottom: -1px; row-gap: calc(var(--space-3) + 1px); }
-.kb .card .origin-chip { height: 20px; padding: 0 8px; display: inline-flex; align-items: center; border-radius: 999px; border: 1px dashed var(--border-strong); font-size: var(--text-caption); font-weight: 600; color: var(--color-muted); }
 
-/* The project a card belongs to (#1820). Only the cross-project Overview
-   draws it: on a project's own board every card is that project's and the
-   chip would be noise on all of them. */
-.kb .card .project-chip {
-  align-self: flex-start; max-width: 100%; height: 18px; padding: 0 7px; margin-bottom: 2px;
-  display: inline-flex; align-items: center; border-radius: 999px;
-  border: 1px solid var(--border-default); background: var(--surface-well);
-  font-size: var(--text-caption); font-weight: 700; color: var(--color-secondary);
-}
-.kb .card .project-chip:hover { border-color: var(--color-accent); color: var(--color-accent); }
-.kb .card .project-chip .clamp { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-/* ── Members, references ──────────────────────────────────────────────────── */
-/* A conversation is a full-width row with a hairline above it (#2072, variant
-   B), not a framed tile: the mark, its name and its state word; then what it
-   is doing now and its age. */
-.kb .members { display: flex; flex-direction: column; gap: 0; margin-top: 2px; }
-.kb .tile {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; row-gap: 0;
-  width: calc(100% + 8px); margin: 0 -4px; padding: 6px 4px;
-  border: 0; border-top: 1px solid var(--border-default); border-radius: 0; background: transparent; text-align: left;
-  transition: background var(--motion-fast);
-}
-.kb .tile:hover { background: var(--dc-hover, var(--surface-well)); }
-.kb .tile:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
-/* A conversation open in the agent window: an accent edge, nothing that moves the row. */
-.kb .tile.open { box-shadow: inset 3px 0 0 var(--color-accent); }
-.kb .tile .row { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; font-size: var(--text-label); min-width: 0; }
-.kb .tile .role { font-weight: 600; color: var(--color-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.kb .tile .engine { flex-shrink: 0; }
+/* ── Launches that did not start ─────────────────────────────────────────────── */
 /* The attempt a stage tile names (#1865): a muted tabular suffix that keeps
    its place while the stage name truncates. The row's gap is taken back so
    «Critique · 2» spaces like one phrase. */
-.kb .tile .attempt { flex-shrink: 0; margin-left: -6px; white-space: pre; font-weight: 600; color: var(--color-muted); font-variant-numeric: tabular-nums; }
-.kb .tile .state { margin-left: auto; font-weight: 600; color: var(--color-muted); white-space: nowrap; }
-.kb .tile .state.working { display: inline-flex; align-items: center; gap: 5px; color: var(--color-success); }
-.kb .tile .state.working::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.kb .tile .state.needs { color: var(--color-warning); }
-.kb .tile .state.killed { color: var(--color-danger); }
-.kb .tile .latest { grid-column: 1; font-size: var(--text-label); color: var(--color-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.kb .tile .age { grid-column: 2; font-size: var(--text-caption); color: var(--color-muted); white-space: nowrap; text-align: right; }
 .kb .unstarted { display: flex; flex-direction: column; gap: 4px; }
 .kb .unstarted-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 4px 8px; border-radius: 6px; border: 1px dashed var(--color-border); font-size: var(--text-label); color: var(--color-muted); }
 .kb .unstarted-row .what { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -660,15 +453,8 @@
 .kb .unstarted-row.summary .fold svg { flex: 0 0 auto; width: 12px; height: 12px; }
 .kb .unstarted-row.summary .fold .what { white-space: normal; overflow-wrap: anywhere; }
 .kb .unstarted-list { display: flex; flex-direction: column; gap: 4px; }
-.kb .refs { display: flex; flex-wrap: wrap; gap: 4px 8px; }
-.kb .refs .ref { font-size: var(--text-label); color: var(--color-accent); font-weight: 600; text-align: left; border-radius: 4px; padding: 2px 4px; margin-left: -4px; }
-.kb .refs .ref.quiet { color: var(--color-muted); font-weight: 500; }
-.kb .refs .ref:hover { background: var(--dc-hover, var(--surface-well)); }
 
 /* ── Pipelines on the card: the lane rows are `PipelineBlock` (pipelineBlock.css) ── */
-.kb .done-pipelines { margin-top: 4px; }
-.kb .done-pipelines .completed-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-caption); font-weight: 600; color: var(--color-muted); }
-.kb .done-pipelines .completed-toggle svg { width: 12px; height: 12px; }
 
 /* ── Who runs a stage (#1743) ─────────────────────────────────────────────
    One unit — engine mark, model, effort ladder — at four densities. The unit
@@ -799,73 +585,27 @@
 .kb .menu .st[data-status="done"] { background: var(--color-success); }
 .kb .menu .kbd { margin-left: auto; font-size: var(--text-caption); color: var(--color-muted); border: 1px solid var(--border-default); border-radius: 4px; padding: 0 5px; line-height: 16px; }
 
-/* ── The compact menu: a card's, a column's and a conversation's ⋯ ─────────
-   The board's own tokens and row grammar; what it adds is the segmented row,
-   the icon cells with the line under them, the value on a closed row and the
-   back row of a page. */
-.kb .menu.cm { width: var(--cm-width); min-width: 0; max-width: calc(100vw - 16px); animation: none; }
+/* ── The compact menu: a conversation's ⋯ ─────────────────────────────────
+   The board's own tokens and row grammar; what it adds is the icon cells with
+   the line under them and the row that opens in place. */
+.kb .menu.cm { width: 300px; min-width: 0; max-width: calc(100vw - 16px); animation: none; }
 .kb .menu.cm .cm-probe { position: absolute; left: 0; right: 0; top: 0; height: 0; overflow: hidden; visibility: hidden; pointer-events: none; padding: 0 6px; }
 .kb .menu.cm .lbl { min-width: 0; flex: 1 1 auto; overflow-wrap: anywhere; }
 .kb .menu.cm [role^="menuitem"].cm-tall { align-items: flex-start; padding-top: 6px; padding-bottom: 6px; }
 .kb .menu.cm .why { white-space: normal; }
-.kb .menu.cm .cm-seg { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; padding: 2px; margin: 2px 4px 4px; border-radius: var(--radius-control); background: var(--surface-well); }
-.kb .menu.cm .cm-seg [role="menuitemradio"] { flex-direction: column; justify-content: center; gap: 3px; min-height: 40px; padding: 4px 2px; border-radius: calc(var(--radius-control) - 2px); font-size: var(--text-label); font-weight: 600; color: var(--color-secondary, var(--color-primary)); text-align: center; line-height: 1.15; }
-.kb .menu.cm .cm-seg.cm-seg-row [role="menuitemradio"] { flex-direction: row; gap: 5px; min-height: 28px; }
-.kb .menu.cm .cm-seg [role="menuitemradio"] svg { width: 13px; height: 13px; flex-shrink: 0; }
-.kb .menu.cm .cm-seg [role="menuitemradio"][aria-checked="true"] { background: var(--surface-raised); color: var(--color-primary); box-shadow: var(--shadow-1); }
-.kb .menu.cm .cm-seg [role="menuitemradio"]:hover, .kb .menu.cm .cm-seg [role="menuitemradio"]:focus-visible { background: var(--surface-raised); }
-.kb .menu.cm .cm-seg [role="menuitemradio"]:focus-visible { box-shadow: 0 0 0 2px var(--color-accent); }
-.kb .menu.cm .cm-seg .cm-cap, .kb .menu.cm .cm-quick .cm-cap { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* What the first and the last choice of a row do, under those two ends. */
-.kb .menu.cm .cm-ends { display: flex; justify-content: space-between; gap: 8px; margin: -1px 8px 5px; font-size: var(--text-caption); line-height: 1.3; color: var(--color-muted); }
+.kb .menu.cm .cm-quick .cm-cap { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kb .menu.cm .cm-quick { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; margin: 0 4px; }
 .kb .menu.cm .cm-quick [role="menuitem"] { position: relative; flex-direction: column; justify-content: center; gap: 4px; min-height: 48px; padding: 6px 2px 5px; font-size: var(--text-caption); font-weight: 600; color: var(--color-secondary, var(--color-primary)); text-align: center; line-height: 1.15; }
 .kb .menu.cm .cm-quick [role="menuitem"] svg { width: 16px; height: 16px; flex-shrink: 0; color: var(--color-primary); }
 .kb .menu.cm .cm-quick [role="menuitem"][aria-disabled="true"] svg { color: var(--color-muted); }
-/* The key that does the same from the card, in the cell's corner. */
-.kb .menu.cm .cm-key { position: absolute; top: 3px; right: 5px; font-size: var(--text-caption); font-weight: 400; line-height: 1; color: var(--color-muted); }
-/* A row's key is drawn the way a cell's is: the bare sign in the muted caption, no keycap. */
-.kb .menu.cm .lbl .kbd { margin-left: 4px; border: 0; padding: 0; vertical-align: 5px; font-size: var(--text-caption); font-weight: 400; line-height: 1; color: var(--color-muted); }
 .kb .menu.cm .cm-note { margin: 1px 8px 5px; font-size: var(--text-caption); line-height: 1.3; color: var(--color-muted); }
-.kb .menu.cm .cm-val { margin-left: auto; flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-label); color: var(--color-muted); }
-.kb .menu.cm .cm-val.cm-colour { display: inline-flex; align-items: center; gap: 6px; }
-.kb .menu.cm .cm-val + .cm-chev { margin-left: 0; }
 .kb .menu.cm .cm-chev { margin-left: auto; width: 14px; height: 14px; flex-shrink: 0; color: var(--color-muted); }
-.kb .menu.cm .cm-lane { width: 15px; height: 15px; flex-shrink: 0; color: var(--color-muted); }
-.kb .menu.cm .cm-tall .cm-lane, .kb .menu.cm .cm-tall .cm-chev { margin-top: 2px; }
-/* A setting's switch: the accent track when on, an outlined track with a muted knob when off, legible in both themes. */
-.kb .menu.cm .cm-switch { position: relative; flex-shrink: 0; width: 26px; height: 15px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--surface-well); transition: background-color var(--motion-base), border-color var(--motion-base); }
-.kb .menu.cm .cm-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 9px; height: 9px; border-radius: 50%; background: var(--color-muted); transition: transform var(--motion-base); }
-.kb .menu.cm [aria-checked="true"] .cm-switch { border-color: var(--color-accent); background: var(--color-accent); }
-.kb .menu.cm [aria-checked="true"] .cm-switch::after { background: var(--surface-card); transform: translateX(11px); }
-.kb .menu.cm .cm-tall .cm-switch { margin-top: 1px; }
-.kb .menu.cm .cm-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; background: var(--c, transparent); border: 1px solid var(--border-strong); }
-.kb .menu.cm .cm-dot[data-set="1"] { border-color: transparent; }
-/* A section's rows hang from its own row, under it, on one rule. */
+/* The rows behind «More» hang from its row, under it, on one rule. */
 .kb .menu.cm .cm-body { padding: 0 0 2px 10px; margin: 0 0 2px 16px; border-left: 1px solid var(--border-default); }
-.kb .menu.cm .cm-body .swatches { grid-template-columns: repeat(9, 22px); gap: 4px; padding: 4px 4px 4px; }
-.kb .menu.cm .cm-body .swatch { width: 22px; height: 22px; }
-.kb .menu.cm .cm-back { font-weight: 600; align-items: flex-start; min-height: 30px; padding-top: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--border-default); border-radius: var(--radius-control) var(--radius-control) 0 0; margin-bottom: 3px; }
-.kb .menu.cm .cm-back svg { width: 14px; height: 14px; flex-shrink: 0; margin-top: 2px; color: var(--color-muted); }
-.kb .menu.cm .cm-back .cm-title { min-width: 0; overflow-wrap: anywhere; line-height: 1.3; }
-/* A page is the densest state: its rows sit closer so a pipeline's seven actions keep their second lines inside 360 px. */
-.kb .menu.cm .cm-page [role^="menuitem"]:not(.cm-back) { min-height: 28px; }
-.kb .menu.cm .cm-page [role^="menuitem"].cm-tall { padding-top: 3px; padding-bottom: 3px; }
-.kb .menu.cm .cm-page [data-cm-section].cm-tall { padding-top: 2px; padding-bottom: 2px; }
-.kb .menu.cm .cm-page .sep { margin: 2px 4px; }
-.kb .menu.cm .cm-page .why { line-height: 1.25; }
-/* In the list of a card's pipelines the state follows the title on its line and goes to the next one whole: seven pipelines are one page. */
-.kb .menu.cm .cm-page [data-cm-section] .why { display: inline-block; }
 /* Under a pointer no state is taller than 360 px; under a finger the rows are 44 px and the window is the bound. */
 @media (pointer: fine) {
   .kb .menu.cm { max-height: min(360px, calc(100vh - 16px)); }
-  /* The rows of a section opened in place sit as close as a page's, and a swatch is a circle rather than a row's height:
-     the card that holds the orchestrator's conversation says why it cannot be hidden on two lines, and Appearance still opens inside the bound. */
-  .kb .menu.cm .cm-body [role^="menuitem"]:not(.swatch):not(.cm-tall) { min-height: 28px; }
-  .kb .menu.cm .cm-body .swatch { min-height: 0; }
-}
-@media (pointer: coarse) {
-  .kb .menu.cm .cm-key { display: none; }
+  .kb .menu.cm .cm-body [role^="menuitem"]:not(.cm-tall) { min-height: 28px; }
 }
 
 /* ── Receipts (bottom-centre of the board's pane) ─────────────────────────── */
@@ -910,17 +650,13 @@
 .kb .popover .row .show { height: 30px; padding: 0 10px; border-radius: var(--radius-control); border: 1px solid var(--border-default); font-size: var(--text-label); font-weight: 600; background: var(--surface-card); }
 .kb .popover .row .show:hover { border-color: var(--color-accent); color: var(--color-accent); }
 .kb .popover .note { padding: 8px; font-size: var(--text-label); color: var(--color-muted); }
-
-/* ── Fine pointer: the column tools appear on hover or focus ─────────────── */
 /* ── Coarse pointer: 44 px targets ────────────────────────────────────────── */
 @media (pointer: coarse) {
   .kb { --target: 44px; }
   .kb .bar[data-bar="overview"] .search input { height: 44px; }
   .kb .card .title { min-height: 44px; }
-  .kb .tabs-nav button, .kb .btn, .kb .pill, .kb .receipt .act, .kb .popover .row .show, .kb .refs .ref, .kb .unstarted-row .dismiss, .kb .unstarted-row .open, .kb .unstarted-row .fold { min-height: 44px; }
+  .kb .tabs-nav button, .kb .btn, .kb .pill, .kb .receipt .act, .kb .popover .row .show, .kb .unstarted-row .dismiss, .kb .unstarted-row .open, .kb .unstarted-row .fold { min-height: 44px; }
   .kb .pill { height: 36px; padding: 0 12px; }
-  .kb .tile, .kb .card .add { min-height: 44px; }
-  .kb .card button.task-icon { width: 36px; height: 44px; padding: 13px 0; margin: -13px -2px -13px -10px; }
   .kb .receipt .close { width: 44px; height: 44px; flex-shrink: 0; }
   .kb .menu [role="menuitem"], .kb .menu [role="menuitemradio"], .kb .menu [role="menuitemcheckbox"] { min-height: 44px; }
 }
@@ -947,10 +683,9 @@
    an invisible layer keeps its whole unpressed box: 2 % of each side plus the
    border, measured inside the 0.96 scale, with a pixel to spare. */
 @media (prefers-reduced-motion: no-preference) {
-  .kb .btn { transition: border-color var(--motion-fast), background var(--motion-fast), scale var(--motion-fast) ease-out; }
-  .kb .card .add { transition: background var(--motion-fast), scale var(--motion-fast) ease-out; }
-  .kb .btn:active:not(:disabled), .kb .card .add:active { scale: 0.96; position: relative; }
-  .kb .btn:active:not(:disabled)::after, .kb .card .add:active::after { content: ""; position: absolute; inset: calc(-2.5% - 2px); }
+  .kb :is(.btn, .bc-answer) { transition: border-color var(--motion-fast), background var(--motion-fast), scale var(--motion-fast) ease-out; }
+  .kb :is(.btn, .bc-answer):active:not(:disabled) { scale: 0.96; position: relative; }
+  .kb :is(.btn, .bc-answer):active:not(:disabled)::after { content: ""; position: absolute; inset: calc(-2.5% - 2px); }
   .kb .card .history, .kb .draft-added { interpolate-size: allow-keywords; }
   .kb .card .history::details-content, .kb .draft-added::details-content {
     height: 0; overflow: clip;
@@ -1355,18 +1090,13 @@
 }
 .kb .draft-opening-head { height: 50px; }
 .kb .draft-opening { padding-top: 12px; }
-/* A card that exists only to hold the draft is the draft: no title and no foot of its own. On a task's card
-   the draft is one more row of that card. */
-.kb .card[data-id^="draft:"]:has([data-draft-pane]) > :is(.head, .foot) { display: none; }
+/* A card that exists only to hold the draft is the draft: no title and no reading of its own. On a task's
+   card the draft is one more row of that card. */
+.kb .card[data-id^="draft:"]:has([data-draft-pane]) :is(.bc-kicker, .bc-face, .bc-technical, .bc-agents) { display: none; }
 /* The rows stand at the card's own rhythm: 8 px under the head, 12 px over the description, 8 px over the window. */
 .kb .card[data-id^="draft:"] .draft-card-rows { display: flex; flex-direction: column; gap: 8px; padding-bottom: 2px; }
 .kb .card[data-id^="draft:"] [data-draft-pane="opening"] { padding-bottom: 22px; }
 .kb .card:not([data-id^="draft:"]) [data-draft-pane="composer"] { border-top: 1px solid var(--border-default); padding-top: 8px; }
-/* A task with no agent at work has no status line; the launch gives it one («Working · 1»), above the
-   conversations. The opening keeps that line's room. */
-.kb .card:not([data-id^="draft:"]):not(:has(> .motion-line, > .card-state)) [data-draft-pane="opening"] { padding-top: 28px; }
-/* The card's first conversation brings the conversations block, which stands 2 px lower than a draft does. */
-.kb .card:not([data-id^="draft:"]):not(:has(> .members)) .agent-drafts:has([data-draft-pane="opening"]) { margin-top: 2px; }
 /* `+ Task`'s inline card at the top of Inbox. */
 .kb .card.new-task { content-visibility: visible; gap: 6px; }
 .kb .reader-slot { width: 100%; min-width: 0; }
@@ -1433,15 +1163,6 @@
    board then scrolls sideways inside itself, never the page. */
 .kb .board.reading { overflow-x: auto; }
 .kb .board.scroll .column.reading { --kb-column-width: 460px; }
-/* The other cards of a shelf widened for a reader or a draft keep the foot
-   they have at the shelf's own width: when the column narrows back (a launch
-   from that draft, docs/design/launch-render-polish.md §5) their counts and
-   buttons do not rewrap and push every card below them down. The shelf's
-   280 px beside the scroller, 220 px in the narrow grid, less the column's
-   and the card's insets. */
-.kb .board.scroll .column.reading .card.shelf:not(.has-reader) > .foot { max-width: calc(280px - 26px - 2 * (var(--inset-card) + 1px)); }
-.kb .board.narrow .column.reading .card.shelf:not(.has-reader) > .foot { max-width: calc(220px - 26px - 2 * (var(--inset-card) + 1px)); }
-
 /* Written as specific as the Assigned shelf's 280 px basis above, and after
    it, so an Assigned column that gave the wide share away keeps the agent's
    minimum too. */
@@ -1459,14 +1180,15 @@
 .kb .board:has(> .column.strip[data-status="blocked"]:is(.open, :focus-within, .drop-open)) { --kb-open-blocked: var(--kb-track-blocked); }
 .kb .board:has(> .column.strip[data-status="done"]:is(.open, :focus-within, .drop-open)) { --kb-open-done: var(--kb-track-done); }
 .kb .board.scroll .column.strip:not(.open, :focus-within, .drop-open) { --kb-column-width: var(--strip-w); }
-.kb .column.strip:not(.open, :focus-within, .drop-open) { overflow: hidden; }
-.kb .column.strip:not(.open, :focus-within, .drop-open) > .col-head { flex-direction: column; align-items: center; gap: 8px; padding: 12px 0 8px; }
-.kb .column.strip:not(.open, :focus-within, .drop-open) > .col-head > :not(h2, .n, [data-colmenu], [data-column-stopped], [data-column-no-reason]) { display: none; }
+/* Closed, the strip says the column's name on end and that it is empty. */
+.kb .column.strip:not(.open, :focus-within, .drop-open) { overflow: hidden; background: var(--surface-well); }
+.kb .column.strip:not(.open, :focus-within, .drop-open) > .col-head { flex-direction: column; align-items: center; gap: 10px; height: auto; margin: 0; padding: 14px 0; }
+.kb .column.strip:not(.open, :focus-within, .drop-open) > .col-head > :is(.n, .bc-share) { display: none; }
+.kb .column.strip:not(.open, :focus-within, .drop-open) > .col-head > :is(h2, .bc-empty-word) { writing-mode: vertical-rl; max-height: 240px; }
+.kb .column.strip:is(.open, :focus-within, .drop-open) > .col-head > .bc-empty-word { display: none; }
 /* The menu is not drawn on the strip, where the strip opening would move it
    from under the pointer; it stays in the tab order, and focus opens the strip. */
 .kb .column.strip:not(.open, :focus-within, .drop-open) > .col-head > [data-colmenu] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.kb .column.strip:not(.open, :focus-within, .drop-open) > .col-head > .n { order: -1; }
-.kb .column.strip:not(.open, :focus-within, .drop-open) > .col-head > h2 { writing-mode: vertical-rl; max-height: 240px; }
 .kb .column.strip:not(.open, :focus-within, .drop-open) > .col-body { display: none; }
 
 /* ── Link to a task ──────────────────────────────────────────────────────── */
@@ -1480,24 +1202,11 @@
 .kb .btn.danger:disabled { opacity: 0.6; }
 
 /* ── Task editing, colour and hide (K4b, prototype `renderEditor`, swatches) ─ */
-.kb .card .title:has(> .title-trigger) { padding: 0; margin-left: 0; }
-.kb .card .title-trigger {
-  flex: 1; min-width: 0; display: flex; align-items: flex-start; min-height: var(--target); text-align: left;
-  border-radius: 4px; padding: 0 4px; margin-left: -4px; cursor: text; font-weight: inherit; font-style: inherit; color: inherit;
-}
-.kb .card .title-trigger:hover { background: var(--dc-hover, var(--surface-well)); }
-.kb .card button.desc { cursor: text; border-radius: 4px; }
-.kb .card button.desc:hover { background: var(--dc-hover, var(--surface-well)); }
-.kb .card .desc.placeholder { color: var(--color-muted); font-style: italic; }
 /* #2187 §5.3: the card says once that its move to Done waits. */
 .kb .card .finish-wait { margin: 0; display: flex; align-items: flex-start; gap: 4px; font-size: var(--text-label); line-height: 16px; color: var(--color-muted); overflow-wrap: anywhere; }
 .kb .card .finish-wait-icon { width: 12px; height: 12px; flex: none; margin-top: 2px; }
 /* Agent context, folded away (#1834): the closed row costs one line, and the
    open text scrolls inside itself instead of stretching the card. */
-.kb .card .details { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.kb .card .details-toggle { display: inline-flex; align-items: center; gap: 4px; align-self: flex-start; font-size: var(--text-caption); font-weight: 600; color: var(--color-muted); }
-.kb .card .details-toggle:hover { color: var(--color-secondary); }
-.kb .card .details-toggle svg { width: 12px; height: 12px; }
 .kb .card .details-text {
   display: block; width: 100%; max-height: 220px; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; text-align: left;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: var(--text-caption); line-height: 16px;
@@ -1505,23 +1214,6 @@
 }
 .kb .card .details-text:hover { background: var(--dc-hover, var(--surface-sunken, var(--surface-well))); }
 .kb .card .edit.details-edit { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: var(--text-caption); line-height: 16px; max-height: 320px; overflow-y: auto; }
-.kb .icon-btn.lock { color: var(--color-muted); cursor: default; }
-/* A high or low task's mark, leading the foot line in the quiet inks the
-   card already uses. */
-.kb .card .prio-mark { flex-shrink: 0; display: inline-flex; align-items: center; margin-right: -2px; color: var(--color-muted); }
-.kb .card .prio-mark svg { width: 13px; height: 13px; }
-.kb .card .prio-mark[data-priority="high"] { color: var(--color-secondary); }
-.kb .icon-btn.lock:hover { background: none; }
-@media (hover: hover) and (pointer: fine) {
-  .kb .card .tools .icon-btn.hide { opacity: 0; transition: opacity var(--motion-fast); }
-  .kb .card:hover .tools .icon-btn.hide, .kb .card:focus-within .tools .icon-btn.hide { opacity: 1; }
-  /* A still board reads as a column of titles: the fold and ⋯
-     controls stay in place, quiet, and come up to full strength when the card
-     is hovered or holds focus. The seat lock is a status mark with no
-     action, so it keeps its full strength. */
-  .kb .card .tools .icon-btn:not(.hide):not(.lock) { opacity: 0.35; transition: opacity var(--motion-fast); }
-  .kb .card:hover .tools .icon-btn:not(.hide):not(.lock), .kb .card:focus-within .tools .icon-btn:not(.hide):not(.lock) { opacity: 1; }
-}
 .kb .card .editor { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
 .kb .card .edit { width: 100%; border: 1px solid var(--color-accent); border-radius: 6px; padding: 1px 4px; margin-left: -4px; background: var(--surface-card); color: var(--color-primary); resize: none; line-height: 18px; box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 22%, transparent); }
 .kb .card .edit:focus, .kb .card .edit:focus-visible { outline: none; }
@@ -1536,8 +1228,6 @@
 .kb .card .notice.info { background: var(--color-accent-soft); color: var(--color-accent); }
 .kb .card .notice button { font-size: var(--text-label); font-weight: 600; color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .kb .card .notice .msg { flex: 1 1 auto; min-width: 0; }
-.kb .divider button { color: var(--color-muted); font-size: var(--text-label); font-weight: 600; height: 22px; padding: 0 6px; border-radius: 6px; }
-.kb .divider button:hover { color: var(--color-accent); background: var(--surface-card); }
 .kb .swatches { display: grid; grid-template-columns: repeat(9, 24px); gap: 6px; padding: 4px 10px 8px; }
 .kb .swatch { width: 24px; height: 24px; border-radius: 50%; border: 2px solid transparent; background: var(--c, var(--surface-well)); position: relative; }
 .kb .menu .swatch { padding: 0; }
@@ -1550,11 +1240,9 @@
 .kb .popover .row .t .meta .working { color: var(--color-success); font-weight: 600; }
 .kb .popover .row .engine { flex-shrink: 0; margin: 0 6px; }
 @media (pointer: coarse) {
-  .kb .card .desc, .kb .divider button, .kb .card .edit-hint button, .kb .card .notice button, .kb .card .title-trigger { min-height: 44px; }
+  .kb .card .edit-hint button, .kb .card .notice button { min-height: 44px; }
   .kb .card .edit { min-height: 44px; }
   .kb .card .edit-hint button, .kb .card .notice button { min-width: 44px; padding: 0 12px; }
-  .kb .card .icon-btn.dismiss, .kb .card .undo { min-width: 44px; min-height: 44px; }
-  .kb .card .tools .icon-btn.hide { opacity: 1; }
   .kb .swatches { grid-template-columns: repeat(5, 44px); gap: 4px; }
   .kb .swatch { width: 44px; height: 44px; border-width: 10px; border-color: transparent; background-clip: padding-box; }
   .kb .swatch[data-none="1"] { border-color: transparent; box-shadow: inset 0 0 0 2px var(--border-strong); }
@@ -2057,12 +1745,8 @@
 /* Task motion stays visible when card contents fold. */
 .motion-line { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-height: 2lh; overflow: hidden; }
 .motion-line[data-motion-full] { display: block; -webkit-line-clamp: unset; max-height: none; overflow: visible; }
-.kb .card .motion-line { margin: 2px 0 6px; font-size: var(--text-label); line-height: 1.45; color: var(--color-muted); overflow-wrap: anywhere; }
-.kb .card .motion-line[data-motion="working"] { color: var(--color-success); }
-.kb .card .motion-line[data-motion="needs-you"] { color: var(--color-warning); }
 .motion-line a { text-decoration: underline; }
 .motion-line button { display: inline; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: inherit; }
-.kb .card .motion-age { color: var(--color-muted); white-space: nowrap; }
 
 .hold-editor { display: grid; gap: 8px; margin: 8px 0; font-size: var(--text-label); }
 .hold-editor label { display: grid; gap: 3px; min-width: 0; }
@@ -2121,11 +1805,11 @@
   [data-orchestrator-wires] [data-flow] .oa-flow { display: none; }
 }
 
-/* ── Calm task cards (docs/design/calm-task-cards-build.md §5–§6) ──────────
-   The closed card's one state line: a dot in its owner's tone, then one
+/* ── The phone card's state line (docs/design/calm-task-cards-build.md §5–§6) ──
+   One line: a dot in its owner's tone, then one
    sentence and its age, at most two lines, the dot level with the first.
    Amber is the operator's alone; the orchestrator's stop takes the accent.
-   Unscoped: the phone's card draws the same line. */
+   Unscoped: it stands outside .kb. */
 .card-state { display: flex; align-items: flex-start; gap: 7px; min-width: 0; font-size: var(--text-label); line-height: 16px; color: var(--color-secondary); }
 .card-state-dot { position: relative; flex: none; width: 8px; height: 8px; margin-top: 4px; border-radius: 50%; background: var(--color-muted); }
 .card-state-dot[data-owner="you"] { background: var(--color-warning); }
@@ -2133,10 +1817,6 @@
 .card-state-dot[data-owner="working"] { background: var(--color-success); }
 .card-state-dot[data-owner="waiting"] { background: transparent; box-shadow: inset 0 0 0 1.5px var(--color-muted); }
 .card-state-dot[data-owner="done"] { background: color-mix(in srgb, var(--color-success) 45%, transparent); }
-/* The dot is small; its target is not. */
-.card-state-dot[role="button"] { cursor: help; }
-.card-state-dot[role="button"]::after { content: ""; position: absolute; inset: -8px; }
-.card-state-dot[role="button"]:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 .card-state-words { min-width: 0; flex: 1; overflow-wrap: break-word; }
 /* A sentence of its own is at most two lines; the motion line keeps its own rules. */
 .card-state-words:not(.motion) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
@@ -2146,17 +1826,13 @@
 .card-state .card-state-words[data-check-lane] { display: block; overflow-wrap: anywhere; }
 .card-state-age { color: var(--color-muted); white-space: nowrap; }
 .card-state[data-card-state="you"] .card-state-words { color: var(--color-primary); font-weight: 600; }
-.card-state-toggle { display: flex; flex: 1; min-width: 0; text-align: left; color: inherit; border-radius: 4px; padding: 0 2px; margin: 0 -2px; }
-.card-state-toggle:hover .card-state-words { color: var(--color-primary); }
-.card-state-toggle:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
 .card-state .prio-mark { flex: none; margin-top: 1px; }
-.kb .card .card-state .motion-line { margin: 0; }
 /* The agent's estimate (docs/design/card-progress-estimate.md, variant 3): a 36 × 8 capsule between the dot
    and the words. Track, inside and fill use existing tokens. A task with a colour fills with it, eased 40% toward
    the text colour so every one of the eight clears 3:1 against the track's inside (3.6:1 at the lowest in the
    light theme, 5.5:1 in the dark). An estimate older than a day fills with stripes, so it differs by form as well
    as tone. While work on the task runs, the unfilled part carries a sweep that moves by transform alone (no
-   layout, no script). The bar takes no pointer: the dot's wider hit area lies under it. */
+   layout, no script). The bar takes no pointer. */
 .task-progress {
   --task-progress-track: color-mix(in srgb, var(--color-muted) 78%, var(--surface-card));
   --task-progress-ink: var(--color-secondary);
@@ -2185,22 +1861,10 @@
   from { transform: translateX(-100%); }
   to { transform: translateX(100%); }
 }
-/* A dot that has a bar beside it also answers a mouse over the bar and 4px past it. */
-.card-state-dot[role="button"][data-progress]::after { inset: -8px -46px -8px -8px; }
-.card-state-pop-estimate { display: block; color: var(--color-secondary); }
-/* Beside the state line the bubble fits the band between the title and the next row: two lines in 38px. */
-.card-state-pop[data-beside] { padding: 3px 8px; line-height: 15px; }
-/* Where two lines do not fit, both phrases on one line, status first. */
-.card-state-pop[data-beside="line"] { white-space: nowrap; }
-.card-state-pop[data-beside="line"] .card-state-pop-estimate { display: inline; }
-.card-state-pop[data-beside="line"] .card-state-pop-estimate::before { content: " · " / ""; }
 .card-state-pop {
   max-width: 260px; white-space: normal; border-radius: 8px; border: 1px solid var(--border-default); background: var(--surface-card);
   padding: 6px 10px; font-size: var(--text-label); line-height: 16px; color: var(--color-primary); box-shadow: var(--shadow-1);
 }
-.kb .card .card-answer-row { display: flex; }
-.kb .card .card-answer { height: 28px; padding: 0 12px; }
-.kb .card .card-chain { min-width: 0; }
 
 /* The task's summary (variant 3 «Панеллю»): a panel on the well surface, its writer and time in the head, a bold headline, the text and what is left. */
 .task-summary { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 8px 10px; border-radius: var(--radius-control); background: var(--surface-well); }
@@ -2214,8 +1878,6 @@
 .task-summary.phone .chronology-head { font-size: var(--text-body); line-height: 18px; font-weight: 600; color: var(--color-primary); }
 .task-summary.phone .task-summary-headline { font-size: var(--text-body); line-height: 18px; }
 .task-summary.phone .task-summary-text, .task-summary.phone .task-summary-left { font-size: var(--text-ui); line-height: 17px; }
-/* The description's label under a summary, pulled toward the description's own line box. */
-.kb .card .desc-head { margin-bottom: -6px; }
 
 /* The expanded card's timeline: time, a mark in the entry's tone, the words. */
 .chronology { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
@@ -2242,7 +1904,6 @@
 .chronology-detail p { margin: 2px 0 0; max-height: 96px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--color-secondary); font-family: var(--font-mono, ui-monospace, monospace); font-size: var(--text-caption); }
 .chronology-earlier button { font-size: var(--text-label); line-height: 16px; color: var(--color-muted); border-radius: 3px; }
 .chronology-earlier button:hover { color: var(--color-secondary); text-decoration: underline; text-underline-offset: 2px; }
-.kb .card .chronology-menu { width: 22px; height: 18px; margin: -1px 0; }
 /* Skip / Retry on a seat-handled stop: quiet links under the entry's text, on one row (the calm cards' chosen form). */
 .chronology-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; margin-top: 2px; }
 .chronology-link { all: unset; box-sizing: border-box; cursor: pointer; color: var(--color-accent); font-size: var(--text-label); line-height: 16px; min-height: 22px; display: inline-flex; align-items: center; border-radius: 4px; }
@@ -2289,44 +1950,20 @@
 .chronology.phone .chronology-detail:last-child:not([open]), .chronology.phone .chronology-acts:last-child { margin-bottom: -13px; }
 /* The state line pairs each engine mark with its compact token total. */
 .spend { position: relative; display: inline-flex; flex: none; align-items: center; gap: 8px; white-space: nowrap; font-size: var(--text-label); line-height: 16px; font-variant-numeric: tabular-nums; color: var(--color-secondary); border-radius: 4px; }
-.spend[role="button"] { cursor: help; }
-/* The marks are small; their target is not (as the state dot's). */
-.spend[role="button"]::after { content: ""; position: absolute; inset: -6px -4px; }
-.spend[role="button"]:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 .spend-p { display: inline-flex; align-items: center; gap: 3px; }
 /* At the end of the words while they leave room, otherwise on a row of its
    own under them, so the marks never clamp the state sentence. */
 .card-state:has(> .spend) { flex-wrap: wrap; row-gap: 2px; }
-.card-state:has(> .spend) > :is(.card-state-toggle, .card-state-words) { flex: 1 1 auto; max-width: calc(100% - 15px); }
+.card-state:has(> .spend) > .card-state-words { flex: 1 1 auto; max-width: calc(100% - 15px); }
 .card-state > .spend { margin-left: auto; padding-left: 4px; }
 /* Done cards sit on the quiet surface; Codex's cut-out follows it. */
-.kb .card.done .spend, [data-phone-card][class*="bg-quiet"] .spend { --engine-mark-cut: var(--surface-quiet); }
+[data-phone-card][class*="bg-quiet"] .spend { --engine-mark-cut: var(--surface-quiet); }
 
-/* The popover: the state dot's bubble, with a provider block per engine. */
-.spend-pop { width: max-content; max-width: min(320px, calc(100vw - 24px)); text-align: left; }
-:is(.spend-pop, .phone-spend) .pop-sub { overflow-wrap: anywhere; }
-:is(.spend-pop, .phone-spend) .model-id { display: inline-block; max-width: 100%; vertical-align: top; overflow-wrap: anywhere; }
-:is(.spend-pop, .phone-spend) .spend-unit { font-weight: 600; }
-.spend-pop .pop-title { display: block; font-weight: 600; margin-bottom: 4px; }
-/* The compact arrangement, chosen when the room under the seat is shorter than the bubble: the same rows, a provider block per column. */
-.spend-pop[data-spend-compact] [data-spend-pop] { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 14px; align-items: start; }
-.spend-pop[data-spend-compact] :is(.pop-title, .pop-note) { grid-column: 1 / -1; }
-.spend-pop[data-spend-compact] [data-spend-pop] > .pop-block { margin-top: 0; }
-/* Its rows sit on the line height alone: the band it is chosen for is short. */
-.spend-pop[data-spend-compact] .meter-note { margin-top: 0; }
-:is(.spend-pop, [data-phone-task-spend]) .pop-total { font-weight: 400; color: var(--color-muted); }
-.spend-pop .pop-row { display: flex; align-items: flex-start; gap: 5px; }
-.spend-pop .pop-block { display: block; }
-/* A provider's block (headline, account lines, note) stands apart from the next one. */
-.spend-pop .pop-row + .pop-row { margin-top: 4px; }
-.spend-pop :is(.pop-row, .pop-block) + .pop-block, .spend-pop .pop-block + .pop-row { margin-top: 8px; }
-.spend-pop .pop-row > [data-engine-mark] { margin-top: 2px; }
-.spend-pop .pop-main { min-width: 0; }
-.spend-pop .pop-main b { font-weight: 600; }
-.spend-pop .pop-sub { display: block; color: var(--color-secondary); }
-.spend-pop .pop-note { display: block; margin-top: 6px; padding-top: 5px; border-top: 1px solid var(--border-default); color: var(--color-muted); }
-.spend-pop .pop-warn { color: var(--color-warning); }
-.spend-pop .meter-note { margin: 2px 0 0 17px; }
+/* What the task's spend holds: a provider block per engine. */
+.phone-spend .pop-sub { overflow-wrap: anywhere; }
+.phone-spend .model-id { display: inline-block; max-width: 100%; vertical-align: top; overflow-wrap: anywhere; }
+.phone-spend .spend-unit { font-weight: 600; }
+[data-phone-task-spend] .pop-total { font-weight: 400; color: var(--color-muted); }
 
 /* The phone's task screen: the popover's lines as one section, the album row's form. */
 .phone-spend { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; background: var(--surface-card); box-shadow: var(--shadow-1); font-size: var(--text-ui); line-height: 17px; color: var(--color-primary); }
@@ -2339,10 +1976,6 @@
 .phone-spend .pop-note { color: var(--color-muted); font-size: var(--text-label); line-height: 16px; padding-top: 6px; border-top: 1px solid var(--border-default); }
 .phone-spend .pop-warn { color: var(--color-warning); }
 .phone-spend .meter-note { margin: 2px 0 0 18px; font-size: var(--text-label); line-height: 16px; }
-
-/* A closed card that has not started: its priority mark alone, at the line's end. */
-.card-state.prio-only { justify-content: flex-end; }
-.card-state.prio-only .motion-line { flex: 1; }
 /* The task's deadline and images (the old Tasks panel's two facts), quiet, under the state line. */
 .card-meta-line { display: flex; min-width: 0; padding-left: 15px; font-size: var(--text-label); line-height: 16px; color: var(--color-muted); }
 /* The opened phone task: its meta lines start at the motion line's edge. */

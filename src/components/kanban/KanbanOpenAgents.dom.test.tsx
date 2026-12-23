@@ -338,7 +338,7 @@ test("opening an agent never widens a column or scrolls the board: the cards kee
   scrolledTo.length = 0;
   /* The export agent's card sits in Inbox, a narrow shelf. */
   const exportCard = [...host.querySelectorAll<HTMLElement>(".card")].find((card) => card.getAttribute("data-id") === "task:t-export")!;
-  click(exportCard.querySelector(".tile"));
+  click(exportCard.querySelector("[data-member]"));
   await showing(host, "conversation_plain-1");
   expect(wide(host)).toEqual(["assigned"]);
   expect(host.querySelector<HTMLElement>("[data-board]")?.getAttribute("style")).toBe(tracks);
@@ -352,9 +352,9 @@ test("opening, closing and finishing update the list live; the corner × closes 
   const { host } = mount();
   await tick();
   expect(pill(host)).toBeNull();
-  /* Opened from the card's own tile. */
+  /* Opened from the card's own row. */
   const exportCard = [...host.querySelectorAll<HTMLElement>(".card")].find((card) => card.getAttribute("data-id") === "task:t-export")!;
-  click(exportCard.querySelector(".tile"));
+  click(exportCard.querySelector("[data-member]"));
   await showing(host, "conversation_plain-1");
   expect(segmentKeys(host)).toEqual(["conversation_plain-1"]);
   expect(host.querySelector("[data-open-agents-count]")?.textContent).toBe("1 agent open");

@@ -211,9 +211,10 @@ test("column width changes keep the mounted seat view", async () => {
     render(tasks, { seat });
     await new Promise((resolve) => setTimeout(resolve, 30));
     const mountedSeat = host.querySelector("[data-test-seat]");
+    flushSync(() => host.querySelector<HTMLElement>('[data-colmenu="inbox"]')!.click());
     const before = seatRenders;
     rendered.length = 0;
-    flushSync(() => host.querySelector<HTMLElement>('[data-col-width="inbox"]')!.click());
+    flushSync(() => host.querySelector<HTMLElement>('.gm [data-menu-row="widen"]')!.click());
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(host.querySelector('.column[data-status="inbox"]')?.getAttribute("data-wide")).toBe("1");
     expect(seatRenders).toBe(before);

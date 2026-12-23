@@ -596,7 +596,7 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
         {state?.subject.kind === "fault" ? null : <NeedBadge item={item} />}
       </span>
       {state ? (
-        <CardStateLine state={state} nowMs={nowMs} title={title} phone motion={motion} spend={spendTask ? <TaskSpendMarks taskId={spendTask} interactive={false} /> : undefined}
+        <CardStateLine state={state} nowMs={nowMs} title={title} motion={motion} spend={spendTask ? <TaskSpendMarks taskId={spendTask} /> : undefined}
           progress={item.kind === "task" && card.task?.progress ? { progress: card.task.progress, running: card.workingSinceMs !== null, color: card.color ? TASK_COLOR_HEX[card.color] : null } : undefined} />
       ) : motion}
       {item.kind === "task" && card.task && hasTaskMeta(card.task) ? <span className="card-meta-line"><TaskMeta task={card.task} nowMs={nowMs} /></span> : null}

@@ -1,5 +1,9 @@
 # Agent progress estimate on the task card
 
+> **On the desktop this card is replaced** by the stage chain
+> ([board-rewrite](board-rewrite/README.md)). The estimate is there a small
+> capsule beside the state; the thin bar below is the phone's.
+
 Design proposal for board task `4ebe8b81`. Source: Codex Cloud (GPT-6.1 Sol), result `19.diff`, collected 2026-10-23. Code references checked against `adce57649`. Scope: an operator decision and implementation slices.
 
 ## The problem, in the operator's words

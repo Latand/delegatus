@@ -157,7 +157,7 @@ function mount(tasks: BoardTask[]) {
 
 const cardEl = (host: HTMLElement, id: string) => host.querySelector<HTMLElement>(`.card[data-id="task:${id}"]`);
 const columnOf = (host: HTMLElement, id: string) => cardEl(host, id)?.closest<HTMLElement>(".column")?.dataset.status ?? null;
-const titleOf = (host: HTMLElement, id: string) => cardEl(host, id)?.querySelector(".title")?.textContent ?? null;
+const titleOf = (host: HTMLElement, id: string) => cardEl(host, id)?.querySelector(".title-trigger")?.textContent ?? null;
 const receipts = (host: HTMLElement) => [...host.querySelectorAll<HTMLElement>("[data-kanban-receipt]")].map((receipt) => ({
   text: receipt.querySelector(".msg")?.textContent,
   action: receipt.querySelector(".act")?.textContent ?? null,
@@ -198,7 +198,7 @@ test("a move: Ctrl+Z puts the card back and Ctrl+Shift+Z moves it again, each fe
   const view = mount([task("a", "inbox", "Write the release notes"), task("b", "inbox", "Repair old links")]);
   await shiftRight(view.host, "a");
   expect(columnOf(view.host, "a")).toBe("assigned");
-  expect(receipts(view.host)).toEqual([{ text: "Moved «Write the release notes» to Assigned", action: "Undo", error: false }]);
+  expect(receipts(view.host)).toEqual([{ text: "Moved «Write the release notes» to In progress", action: "Undo", error: false }]);
 
   const undo = ctrlZ(cardEl(view.host, "a"));
   expect(undo.defaultPrevented).toBe(true);
@@ -209,11 +209,11 @@ test("a move: Ctrl+Z puts the card back and Ctrl+Shift+Z moves it again, each fe
 
   ctrlShiftZ();
   expect(columnOf(view.host, "a")).toBe("assigned");
-  expect(receipts(view.host)).toEqual([{ text: "Moved «Write the release notes» to Assigned", action: "Undo", error: false }]);
+  expect(receipts(view.host)).toEqual([{ text: "Moved «Write the release notes» to In progress", action: "Undo", error: false }]);
   await tick();
   expect(bodies(view.store.patches)).toEqual([
     { status: "assigned", expectedProject: "fixture", expectedRevision: REV(1) },
-    { status: "inbox", expectedProject: "fixture", expectedRevision: REV(11) },
+    { status: "inbox", expectedProject: "fixture", expectedRevision: REV(11), restoreHold: null },
     { status: "assigned", expectedProject: "fixture", expectedRevision: REV(12) },
   ]);
 
@@ -230,7 +230,7 @@ test("a move: Ctrl+Z puts the card back and Ctrl+Shift+Z moves it again, each fe
 
 test("a text edit: Ctrl+Z restores the previous text, Ctrl+Shift+Z puts the edit back, with a receipt for each", async () => {
   const view = mount([task("a", "assigned", "Repair old links\nKeep the anchors stable")]);
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  press(cardEl(view.host, "a"), "F2");
   type(editor(view.host, "a")!, "Repair every old link");
   press(editor(view.host, "a"), "Enter");
   expect(receipts(view.host)).toEqual([{ text: "Edited «Repair every old link»", action: "Undo", error: false }]);
@@ -255,7 +255,8 @@ test("a text edit: Ctrl+Z restores the previous text, Ctrl+Shift+Z puts the edit
 
 test("a hide: Ctrl+Z brings the group back, Ctrl+Y hides it again", async () => {
   const view = mount([task("a", "done", "Merge the approved queue adapter"), task("b", "done", "Compact board stages")]);
-  click(cardEl(view.host, "a")?.querySelector("[data-hide]"));
+  click(cardEl(view.host, "a")?.querySelector("[data-menu]"));
+  click(view.host.querySelector('.gm [data-menu-row="hide"]'));
   expect(columnOf(view.host, "a")).toBeNull();
   expect(receipts(view.host)).toEqual([{ text: "Hidden «Merge the approved queue adapter»", action: "Undo", error: false }]);
   await tick();
@@ -281,7 +282,7 @@ test("a hide: Ctrl+Z brings the group back, Ctrl+Y hides it again", async () => 
 test("the receipt's Undo and Redo run the same step as the keys", async () => {
   const view = mount([task("a", "inbox", "Write the release notes")]);
   await shiftRight(view.host, "a");
-  click(receiptAction(view.host, "Moved «Write the release notes» to Assigned"));
+  click(receiptAction(view.host, "Moved «Write the release notes» to In progress"));
   expect(columnOf(view.host, "a")).toBe("inbox");
   await tick();
   click(receiptAction(view.host, "«Write the release notes» is back in Inbox"));
@@ -292,7 +293,7 @@ test("the receipt's Undo and Redo run the same step as the keys", async () => {
     ["inbox", REV(11)],
     ["assigned", REV(12)],
   ]);
-  expect(receipts(view.host)).toEqual([{ text: "Moved «Write the release notes» to Assigned", action: "Undo", error: false }]);
+  expect(receipts(view.host)).toEqual([{ text: "Moved «Write the release notes» to In progress", action: "Undo", error: false }]);
 });
 
 test("an undo of a task someone else changed meanwhile is refused: one write, nothing overwritten, and a receipt that says so", async () => {
@@ -316,7 +317,7 @@ test("an undo of a task someone else changed meanwhile is refused: one write, no
   expect(view.store.rows().find((row) => row.id === "a")).toMatchObject({ status: "assigned", text: "Write the release notes for 2.0" });
   /* The undo's own receipt is replaced by the refusal; b's move still counts down. */
   expect(receipts(view.host)).toEqual([
-    { text: "Moved «Repair old links» to Assigned", action: "Undo", error: false },
+    { text: "Moved «Repair old links» to In progress", action: "Undo", error: false },
     { text: "Someone else changed «Write the release notes» in the meantime, so nothing was undone", action: null, error: true },
   ]);
 
@@ -332,7 +333,7 @@ test("an undo of a task someone else changed meanwhile is refused: one write, no
 
 test("a text undo meeting an agent's newer text is refused and the card keeps their text", async () => {
   const view = mount([task("a", "assigned", "Repair old links\nKeep the anchors stable")]);
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  press(cardEl(view.host, "a"), "F2");
   type(editor(view.host, "a")!, "Repair every old link");
   press(editor(view.host, "a"), "Enter");
   await tick();
@@ -348,7 +349,7 @@ test("a text undo meeting an agent's newer text is refused and the card keeps th
 
 test("an older undo is refused once a later move of the board saved over an agent's text: no text PATCH, and their text stays", async () => {
   const view = mount([task("a", "assigned", "Repair old links\nKeep the anchors stable")]);
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  press(cardEl(view.host, "a"), "F2");
   type(editor(view.host, "a")!, "Repair every old link");
   press(editor(view.host, "a"), "Enter");
   await tick();
@@ -378,7 +379,7 @@ test("an older undo is refused once a later move of the board saved over an agen
 
 test("a chain made only of the board's own writes stays undoable to its start", async () => {
   const view = mount([task("a", "inbox", "Write the release notes")]);
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  press(cardEl(view.host, "a"), "F2");
   type(editor(view.host, "a")!, "Write the 2.0 release notes");
   press(editor(view.host, "a"), "Enter");
   await tick();
@@ -499,7 +500,7 @@ for (const via of ["Ctrl+Z", "the receipt's Undo"] as const) test(`a redo that s
   /* Then the redone move of a, in one fenced write. */
   const before = view.store.patches.length;
   if (via === "Ctrl+Z") expect(ctrlZ().defaultPrevented).toBe(true);
-  else click(receiptAction(view.host, "Moved «Write the release notes» to Assigned"));
+  else click(receiptAction(view.host, "Moved «Write the release notes» to In progress"));
   await tick();
   await tick();
   expect(view.store.patches.slice(before)).toEqual([{ id: "a", body: { status: "inbox", expectedProject: "fixture", expectedRevision: REV(14) } }]);
@@ -577,7 +578,7 @@ test("the keys do nothing in a text field, the composer, a dialog or an open men
   expect(view.store.patches).toHaveLength(1);
 
   /* The card's own inline editor. */
-  click(cardEl(view.host, "a")?.querySelector("[data-rename]"));
+  press(cardEl(view.host, "a"), "F2");
   expect(ctrlZ(editor(view.host, "a")).defaultPrevented).toBe(false);
   expect(ctrlShiftZ(editor(view.host, "a")).defaultPrevented).toBe(false);
   press(editor(view.host, "a"), "Escape");
@@ -594,16 +595,16 @@ test("the keys do nothing in a text field, the composer, a dialog or an open men
   expect(ctrlZ(inside).defaultPrevented).toBe(false);
   /* The card's ⋯ menu is open. */
   click(cardEl(view.host, "a")?.querySelector("[data-menu]"));
-  expect(view.host.querySelector(".menu")).toBeTruthy();
+  expect(view.host.querySelector(".gm")).toBeTruthy();
   expect(ctrlZ(cardEl(view.host, "a")).defaultPrevented).toBe(false);
   await tick();
   expect(view.store.patches).toHaveLength(1);
   expect(columnOf(view.host, "a")).toBe("assigned");
 
   /* Out of all of them, on the card itself, the same chord undoes. */
-  press(view.host.querySelector(".menu"), "Escape");
+  press(view.host.querySelector(".gm"), "Escape");
   dialog.remove();
-  expect(view.host.querySelector(".menu")).toBeNull();
+  expect(view.host.querySelector(".gm")).toBeNull();
   expect(ctrlZ(cardEl(view.host, "a")).defaultPrevented).toBe(true);
   await tick();
   expect(view.store.patches).toHaveLength(2);

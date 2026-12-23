@@ -9,7 +9,8 @@ import postcss from "postcss";
    waited for a repaint of the page. The stylesheet is read here, so dropping
    the promotion from any of them fails. The browser half, that the scroll
    really is compositor-driven, is the kanban browser driver's case. */
-const root = postcss.parse(readFileSync(join(import.meta.dir, "kanbanBoard.css"), "utf8"));
+const sheet = ["kanbanBoard.css", "boardCard.css"].map((name) => readFileSync(join(import.meta.dir, name), "utf8")).join("\n");
+const root = postcss.parse(sheet);
 
 const BOARD_SCROLLERS = [".kb .kb-page", ".kb .col-body", ".kb .board.scroll", ".kb .board.reading"];
 
@@ -40,7 +41,7 @@ test("the board frame is not sized against a size container", () => {
   const frame = declarationsFor(".kb .board-frame");
   expect(frame.get("height")).toBe("max(440px, 100%)");
   expect(declarationsFor(".kb .kb-page").get("container-type")).toBe("inline-size");
-  const css = readFileSync(join(import.meta.dir, "kanbanBoard.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const css = sheet.replace(/\/\*[\s\S]*?\*\//g, "");
   expect(css).not.toMatch(/\d(cqh|cqb)\b/);
   expect(css).not.toMatch(/container-type:\s*size\b/);
 });

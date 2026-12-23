@@ -9411,7 +9411,9 @@ browserTest("stage agent row: conversations, parked questions and earlier attemp
           await page.locator('[data-phone-task-lane="lane-decision"] [data-open-stages]').click();
         } else {
           await page.locator('.card[data-id="task:t-data"]').waitFor();
-          await page.locator('.card[data-id="task:t-data"] [data-open-stages="lane-decision"]').click();
+          await page.locator('.card[data-id="task:t-data"]').hover();
+          await page.locator('[data-menu="task:t-data"]').click();
+          await page.locator('[data-group-menu="card"] [data-menu-row="stages"]').click();
         }
         const stage = page.locator(width === 390 ? '[data-mobile2-pipeline="lane-decision"] .pb-stage[data-stage="design"]' : '[data-stages-sheet] .pane[data-stage="design"]');
         const open = stage.locator('[data-open-conversation="design"]');

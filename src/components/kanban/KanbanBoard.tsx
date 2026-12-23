@@ -1,7 +1,7 @@
 "use client";
 import { useMaterializedCreationIds } from "@/hooks/useFiles";
 
-import { History, ListPlus, Maximize2, MessageSquarePlus, Minimize2, Pin, Workflow } from "lucide-react";
+import { History, ListPlus, MessageSquarePlus, Workflow } from "lucide-react";
 import { Component, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 
@@ -13,14 +13,13 @@ import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import { isCurrentSeatConversation, type SeatRefs } from "@/lib/tasks/groupHide";
 import { suggestTaskIcon } from "@/lib/tasks/taskIconSuggest";
-import { TASK_PRIORITIES, type BoardTask, type TaskColor, type TaskPriority, type TaskStatus, type TaskHold } from "@/lib/tasks/types";
+import type { BoardTask, TaskColor, TaskHold, TaskPriority, TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 import { MAX_VISIBLE_PATHS } from "@/lib/view/types";
-import { latestAttempt, pipelineStateLabel, stageAsksOperator, stagePromptExtra } from "@/components/pipelines/pipelineModel";
+import { latestAttempt, stageAsksOperator, stagePromptExtra } from "@/components/pipelines/pipelineModel";
 import { conversationSourceFile, ConversationDrafts } from "@/components/pipelines/conversationDraftClient";
 import { conversationRefusalText, useConversationPreview } from "@/components/pipelines/useConversationDraft";
 import { openPrototypeReview } from "@/hooks/usePrototypeReview";
-import { clearedLine } from "@/components/attention/decision";
 import { finishesTaskOffer, toggleFinishesTask } from "@/components/pipelines/finishesTask";
 import type { BranchGroup } from "@/components/projectModel";
 import type { SchemeLayout } from "@/components/scheme/layout";
@@ -35,7 +34,7 @@ import { reachLineText, useServerReach } from "@/hooks/serverReach";
 import { useKanbanSeat } from "./kanbanSeatStore";
 import { resolveSeatFile, seatLivenessOf } from "@/components/orchestrator/seatState";
 import { useSeatSurface } from "@/components/orchestrator/useSeatSurface";
-import { useKanbanWide, type KanbanWideState } from "./kanbanWideStore";
+import { useKanbanWide } from "./kanbanWideStore";
 import { changeColumnWidth, COLUMN_LAYOUT_END } from "./columnLayoutAnimation";
 import { DWELL_CUE_MS, useColumnDwell } from "./useColumnDwell";
 import { cleanTitle } from "@/components/utils";
@@ -51,7 +50,6 @@ import type { CardEditField } from "./CardInlineText";
 import { KanbanCard, resurfaceText, statusLabel, TASK_COLOR_HEX } from "./KanbanCard";
 import { RemoteAgents, type RemoteAgentView } from "./RemoteAgents";
 import { remoteCardsFor, useRemoteFeed, type RemoteCard } from "./remoteFeed";
-import { MoreGlyph } from "./kanbanGlyphs";
 import { createKanbanModel, holdsOnlyDrafts, KANBAN_STATUSES, taskReasonFiltersOfCard, type KanbanCard as KanbanCardModel, type KanbanModel, type TaskReasonFilter } from "./kanbanModel";
 import { reuseKanbanModel } from "./reuseKanbanModel";
 import { useStableCallback } from "./useStableCallback";
@@ -69,8 +67,13 @@ import { allCards, cardAnchors, cardOnScreen, conversationOwners, cssEscape, kan
 import { closeReader, followPaths, openReader, ReaderMemory, type OpenReader } from "./readerMemory";
 import { ReaderPlacement, ReaderPortals, ReaderSlot, StopHostConfirm, type ReaderOwner, type ReaderStop, type ReaderView } from "./KanbanReaders";
 import { kanbanCardsOpenByDefault } from "./cardOpenDefault";
-import { formAnswerTarget, laneState, type CardState } from "./cardState";
-import { heldAnswer, laneAnswerItems, menuAnswers, type LaneAnswerItem } from "./laneAnswerMenu";
+import { cardFace } from "./cardFace";
+import { cardMenuGroups, columnMenuGroups, type MenuGroup, type MenuRow } from "./cardMenu";
+import { cardState, formAnswerTarget, laneState, type CardState } from "./cardState";
+import { ColumnHeader } from "./ColumnHeader";
+import { GroupMenu } from "./GroupMenu";
+import { useWholeLines } from "./wholeLines";
+import { heldAnswer, laneAnswerItems, type LaneAnswerItem } from "./laneAnswerMenu";
 import { isLaunchedConversation, LAUNCH_HOLD_MS, launchClockMs } from "../launchedConversations";
 import { cycleOpenAgent, isStageDraftAgent, openAgents, parseStageDraftAgent, stageDraftAgent, stageDraftAgentKey, stageDraftStateKey } from "./openAgents";
 import { AgentWindow, OPEN_AGENTS_SHORTCUT, OpenAgentsPill } from "./AgentWindow";
@@ -139,6 +142,10 @@ export interface KanbanBoardProps {
   project: string;
   /** Cross-project Overview (#1820); absent on a project's own board. */
   overview?: KanbanOverviewScope | null;
+  /** What an empty column says in place of its own copy, told whether another
+      column has work, as the phone board is told: the Overview's permanent
+      narrowing to live work (#1820). A search keeps its own copy. */
+  emptyCopy?: ((status: TaskStatus, elsewhere: boolean) => { title: string; body: string }) | null;
   groups: BranchGroup[];
   manual: FileEntry[];
   files: FileEntry[];
@@ -265,8 +272,6 @@ interface SheetTarget {
   pipelineId: string;
   selected: string | null;
   opener: HTMLElement | null;
-  /** Opened from a lane's «Graph»: the sheet starts with its graph shown. */
-  graph: boolean;
 }
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
@@ -287,6 +292,8 @@ export interface BarTrailExtra {
 }
 
 const VIEWER_OWNED = "[data-bar-group=\"where\"], [data-bar-group=\"trail\"], [data-bar-island-slot]";
+/** How many of a task's conversations its card opens at once. */
+const TALKS_AT_ONCE = 8;
 const NO_CREATED: ReadonlyArray<{ task: BoardTask; basis: readonly BoardTask[] }> = [];
 
 function browserStorage(): Pick<Storage, "getItem" | "setItem"> | null {
@@ -394,41 +401,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
   const assignments = props.assignmentPorts ?? browserAssignmentPorts;
   const boardId = `kb-board-${useId().replace(/:/g, "")}`;
   const rootRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const root = rootRef.current;
-    if (!root) return;
-    let held: HTMLElement | null = null;
-    let releaseTimer: ReturnType<typeof setTimeout> | undefined;
-    const clear = () => {
-      clearTimeout(releaseTimer);
-      held?.removeAttribute("data-note-pointer-full");
-      held = null;
-    };
-    const down = (event: PointerEvent) => {
-      if (event.button !== 0 || event.pointerType === "touch") return;
-      clear();
-      // A keyboard-expanded note must not shrink under a neighbouring press.
-      const focused = root.querySelector<HTMLElement>(".card:not(.folded):not(.has-reader):is(:focus-visible, :has(:focus-visible))");
-      const full = focused?.querySelector<HTMLElement>('[data-task-note="full"]');
-      if (full && getComputedStyle(full).display !== "none") {
-        held = focused!;
-        held.setAttribute("data-note-pointer-full", "");
-      }
-    };
-    // Keep the pointer target in place through mouseup and the ensuing click.
-    const up = () => { if (held) releaseTimer = setTimeout(clear, 0); };
-    root.addEventListener("pointerdown", down, true);
-    window.addEventListener("pointerup", up);
-    window.addEventListener("pointercancel", clear);
-    window.addEventListener("blur", clear);
-    return () => {
-      clear();
-      root.removeEventListener("pointerdown", down, true);
-      window.removeEventListener("pointerup", up);
-      window.removeEventListener("pointercancel", clear);
-      window.removeEventListener("blur", clear);
-    };
-  }, []);
   const [mode, setMode] = useState<KanbanLayoutMode>("wide");
   /* The header bar (#1801): one row that measures itself and gives up, in a fixed order, the
      fewest things at which it fits (`useBarFit`). */
@@ -517,6 +489,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
      operator widened. Tabs already show one column at full width, and the
      cross-project Overview keeps its fixed shares and reads no pin. */
   const widthControls = mode !== "tabs" && !props.overview;
+  const wideShelf = widthControls ? wideColumns.wide : null;
   const workInAssignedRef = useRef(wideColumns.workInAssigned);
   workInAssignedRef.current = wideColumns.workInAssigned;
   /* A wide shelf gives the space back when the operator goes back to work in
@@ -836,19 +809,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
   useLayoutEffect(() => {
     readersChanged(readerPaths ? readerPaths.split("\n") : []);
   }, [readerPaths, readersChanged]);
-  /* The cards mark the agents open from them; none of them hosts one. */
-  const readerKeysByCard = useMemo(() => {
-    const byCard = new Map<string, string[]>();
-    for (const reader of openReaders) {
-      const owner = owners.get(reader.key);
-      if (!owner) continue;
-      const keys = byCard.get(owner.cardId) ?? [];
-      keys.push(reader.key);
-      byCard.set(owner.cardId, keys);
-    }
-    return new Map([...byCard].map(([cardId, keys]) => [cardId, keys.join("\n")] as const));
-  }, [openReaders, owners]);
-
   /* A feed position a move between the window, a pane and the park reset
      comes back before paint. */
   useLayoutEffect(() => {
@@ -1369,7 +1329,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- shortTitle reads the card it is given
   }, [controller, flash, show, t]);
-  const openIconMenu = useCallback((card: KanbanCardModel, anchor: HTMLElement) => menu.setOpen({ anchor, value: { kind: "icon", cardId: card.id } }), [menu]);
 
   /* ── Group hide, one card or a column's worth (prototype `hideTask`/`hideMany`) ── */
   /* Showing a hidden group again: the inverse write, through the same queue. */
@@ -1493,12 +1452,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- helpers read refs and the cards they are given
   }, [controller, dismiss, show, step, t]);
-  /* The column's own bulk hides, as its menu and the idle divider offer them. */
+  /* What Assigned's own bulk hide takes, as its menu offers it. */
   const idleToHide = (column: KanbanModel["columns"][TaskStatus]) => column.shown.filter((card) => card.idle && !card.holdsSeat && card.task);
-  const hideIdle = (status: TaskStatus) => {
-    const idle = idleToHide(modelRef.current.columns[status]);
-    hideMany(idle, t("kanban.hiddenIdle", { count: idle.length }));
-  };
   useLayoutEffect(() => {
     const wanted = pendingCardFocus.current;
     if (!wanted) return;
@@ -1567,42 +1522,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       }
       return { label: t("dash.create"), items };
     }
-    if (open.value.kind === "column") {
-      const status = open.value.status;
-      const column = model.columns[status];
-      const items: KanbanMenuItem[] = [];
-      if (status === "assigned") {
-        const idle = idleToHide(column);
-        items.push({ type: "item", id: "hideIdle", label: t("kanban.hideIdle", { count: idle.length }), why: t("kanban.hideIdleWhy"), disabled: !idle.length, keepFocus: true, onSelect: () => hideMany(idle, t("kanban.hiddenIdle", { count: idle.length })) });
-      }
-      if (status === "done") {
-        const eligible = column.shown.filter((card) => card.task && !card.holdsSeat);
-        const finished = eligible.filter((card) => card.activity === 0);
-        const kept = eligible.length - finished.length;
-        items.push({
-          type: "item",
-          id: "hideFinished",
-          label: t("kanban.hideFinished", { count: finished.length }),
-          why: kept ? t("kanban.hideFinishedKeeps", { count: kept }) : t("kanban.hideFinishedWhy"),
-          disabled: !finished.length,
-          keepFocus: true,
-          onSelect: () => hideMany(finished, kept ? t("kanban.hiddenFinishedKept", { count: finished.length, kept }) : t("kanban.hiddenFinished", { count: finished.length })),
-        });
-      }
-      items.push({
-        type: "item",
-        id: "showHidden",
-        label: t("kanban.showHiddenTasks", { count: hiddenCount }),
-        disabled: hiddenCount === 0,
-        onSelect: () => {
-          /* The tray opens under the control that leads to it: ⋯ on a project, the pill on the Overview. */
-          const anchor = rootRef.current?.querySelector<HTMLElement>("[data-hidden-pill], [data-bar-more]");
-          if (anchor) queueMicrotask(() => menu.setOpen({ anchor, value: { kind: "tray" } }));
-        },
-      });
-      return { label: t("kanban.columnActions", { column: statusLabel(t, status) }), items };
-    }
-    if (open.value.kind === "tray" || open.value.kind === "link" || open.value.kind === "stop" || open.value.kind === "account" || open.value.kind === "links" || open.value.kind === "icon" || open.value.kind === "checks") return null;
+    if (open.value.kind === "card" || open.value.kind === "column" || open.value.kind === "tray" || open.value.kind === "link" || open.value.kind === "stop" || open.value.kind === "account" || open.value.kind === "links" || open.value.kind === "icon" || open.value.kind === "checks") return null;
     if (open.value.kind === "reader") return readerMenu(open.value.key, open.anchor, open.value.stop);
     if (open.value.kind === "pipeline" || open.value.kind === "stage") return pipelineMenu(open.value);
     const value = open.value;
@@ -1617,14 +1537,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
     if (value.kind === "status") {
       return { label: t("kanban.statusOf", { title }), items: [{ type: "head", label: t("kanban.moveTo") }, ...statusItems(card, true), ...common] };
     }
-    /* A flagged conversation or lane on no task: no task to move or rename, so its ⋯ holds only the flag's Dismiss or Undo. */
-    if (!card.task) {
-      const flag: KanbanMenuItem[] = card.reasons.length
-        ? [{ type: "item", id: "dismissFlag", label: t("cardState.dismissMenu"), why: t("needs.dismissHint"), onSelect: () => dismissCard(card) }]
-        : !card.needsYou && card.cleared.length ? [{ type: "item", id: "undoFlag", label: t("cardState.undoMenu"), why: clearedLine(t, card.cleared[0]!, modelNow), onSelect: () => undoDismissCard(card) }] : [];
-      return flag.length ? { label: t("kanban.cardActions", { title }), items: flag } : null;
-    }
-    const swatches: KanbanMenuItem = {
+    return { label: t("kanban.colour"), items: [{ type: "head", label: t("kanban.colour") }, {
       type: "swatches",
       id: "colour",
       label: t("kanban.colour"),
@@ -1632,132 +1545,134 @@ export function KanbanBoard(props: KanbanBoardProps) {
       names: (color) => t(`kanban.color.${color ?? "none"}`),
       hex: TASK_COLOR_HEX,
       onPick: (color) => setColor(card, color),
-    };
-    if (value.kind === "colour") return { label: t("kanban.colour"), items: [{ type: "head", label: t("kanban.colour") }, swatches] };
-    /* Only the Inbox sorts by it, so the hints say where the card goes there
-       and only an Inbox card carries them. */
-    const priorityItems: KanbanMenuItem[] = card.task ? [
-      { type: "sep" },
-      { type: "head", label: t("kanban.priority") },
-      ...TASK_PRIORITIES.map((priority): KanbanMenuItem => ({
-        type: "radio",
-        id: `priority:${priority}`,
-        label: t(`kanban.priority.${priority}`),
-        why: priority === "normal" || card.status !== "inbox" ? null : t(`kanban.priorityHint.${priority}`),
-        checked: card.priority === priority,
-        onSelect: () => setPriority(card, priority),
-      })),
-    ] : [];
-    /* One ⋯ per card: each lane's actions are a group here, headed by the
-       lane's title when the card holds more than one. */
-    const laneGroups = card.pipelines.flatMap((entry): KanbanMenuItem[] => {
-      const lane = pipelineMenu({ kind: "pipeline", cardId: card.id, pipelineId: entry.pipeline.id }, true);
-      if (!lane) return [];
-      const head = card.pipelines.length > 1 ? pipelineTitle(t, entry.pipeline) : t("kanban.pipelineAct.menu");
-      const group = `lane:${entry.pipeline.id}`;
-      return [{ type: "sep" }, { type: "head", label: head, group, note: pipelineStateLabel(t, entry.pipeline.state) }, ...lane.items.filter((entryItem) => entryItem.type !== "head").map((entryItem) => ({ ...entryItem, group }))];
+    }] };
+  };
+  /* The card's ⋯ and a column's (`cardMenu.ts`): short groups, the lane first. */
+  const groupedMenu = (): { kind: "card" | "column"; label: string; groups: MenuGroup[] } | null => {
+    const open = menu.open;
+    if (open?.value.kind === "column") {
+      const { status } = open.value;
+      const column = model.columns[status];
+      const idle = status === "assigned" ? idleToHide(column) : [];
+      const eligible = status === "done" ? column.shown.filter((card) => card.task && !card.holdsSeat) : [];
+      const finished = eligible.filter((card) => card.activity === 0);
+      const kept = eligible.length - finished.length;
+      const wide = (wideShelf ?? "assigned") === status;
+      const layout = (change: () => void) => () => changeColumnWidth(open.anchor, () => flushSync(change));
+      return {
+        kind: "column",
+        label: t("kanban.columnActions", { column: statusLabel(t, status) }),
+        groups: columnMenuGroups({
+          t,
+          width: widthControls ? { wide, pinned: status === "assigned" ? null : wideColumns.pinned === status, byDefault: wide && wideShelf === null } : null,
+          hide: status === "assigned" ? { kind: "idle", count: idle.length, kept: 0 } : status === "done" ? { kind: "finished", count: finished.length, kept } : null,
+          hidden: hiddenCount,
+          ports: {
+            widen: layout(() => wideColumns.widen(status)),
+            narrow: layout(wideColumns.narrow),
+            keepWide: layout(() => wideColumns.keepWide(status)),
+            hide: () => (status === "assigned"
+              ? hideMany(idle, t("kanban.hiddenIdle", { count: idle.length }))
+              : hideMany(finished, kept ? t("kanban.hiddenFinishedKept", { count: finished.length, kept }) : t("kanban.hiddenFinished", { count: finished.length }))),
+            showHidden: () => {
+              /* The tray opens under the control that leads to it: ⋯ on a project, the pill on the Overview. */
+              const anchor = rootRef.current?.querySelector<HTMLElement>("[data-hidden-pill], [data-bar-more]");
+              if (anchor) queueMicrotask(() => menu.setOpen({ anchor, value: { kind: "tray" } }));
+            },
+          },
+        }),
+      };
+    }
+    const card = open?.value.kind === "card" ? cardsById.get(open.value.cardId) : undefined;
+    if (!open || !card) return null;
+    const title = card.titlePending ? t("kanban.untitled") : card.title;
+    const lead = cardFace({ t, locale, nowMs: modelNow * 1000 }, card, cardState(card, modelNow)).lane?.summary.pipeline ?? null;
+    const groups = cardMenuGroups({
+      t,
+      card,
+      lead,
+      busy: lead ? acting.get(lead.id) ?? null : null,
+      extra: fromConversationRow(card),
+      ports: {
+        act: (pipeline, act) => startPipelineAction({ pipelineId: pipeline.id, title, ...act, pipeline }, { hold: heldAnswer(act) }),
+        openStages: (pipeline) => openSheet(card.id, pipeline),
+        rename: () => startEdit(card, "title"),
+        describe: () => startEdit(card, "description"),
+        colour: (color) => setColor(card, color),
+        icon: () => openIconMenu(card, open.anchor),
+        move: (status) => moveToColumn(card, status, { focus: true }),
+        hold: () => setHoldEditing({ cardId: card.id }),
+        priority: (priority) => setPriority(card, priority),
+        flag: (on) => (on ? undoDismissCard(card) : dismissCard(card)),
+        hide: () => hideCard(card),
+      },
     });
-    return {
-      label: t("kanban.cardActions", { title }),
-      items: [
-        { type: "head", label: t("kanban.moveTo") },
-        ...statusItems(card, false),
-        ...priorityItems,
-        ...fromConversationItem(card),
-        { type: "sep" },
-        { type: "head", label: t("kanban.colour") },
-        swatches,
-        { type: "sep" },
-        ...(card.task ? [iconItem(card)] : []),
-        { type: "item", id: "collapse", label: collapsed.has(card.id) ? t("kanban.expandCardShort") : t("kanban.collapseCardShort"), onSelect: () => toggleCollapsed(card.id) },
-        { type: "item", id: "rename", label: t("kanban.rename"), kbd: "Enter", keepFocus: true, onSelect: () => startEdit(card, "title") },
-        { type: "item", id: "describe", label: card.description ? t("kanban.editDescription") : t("kanban.addDescription"), kbd: "E", keepFocus: true, onSelect: () => startEdit(card, "description") },
-        ...(card.task ? [linksItem({ kind: "task", id: card.task.id })] : []),
-        /* The foot's ✓ and its Undo (§2.2): stop flagging what the card asks, or flag it again. */
-        ...(card.reasons.length ? [{ type: "item" as const, id: "dismissFlag", label: t("cardState.dismissMenu"), why: t("needs.dismissHint"), onSelect: () => dismissCard(card) }]
-          : !card.needsYou && card.cleared.length ? [{ type: "item" as const, id: "undoFlag", label: t("cardState.undoMenu"), why: clearedLine(t, card.cleared[0]!, modelNow), onSelect: () => undoDismissCard(card) }] : []),
-        ...laneGroups,
-        { type: "sep" },
-        card.holdsSeat
-          ? { type: "item", id: "hide", label: t("kanban.hideFromBoard"), why: t("kanban.seatProtected"), disabled: true, onSelect: () => {} }
-          : { type: "item", id: "hide", label: t("kanban.hideFromBoard"), kbd: "H", why: card.working ? t("kanban.hideWhyWorking", { count: card.working }) : t("kanban.hideWhy"), note: card.working ? t("kanban.hideNoteWorking", { count: card.working }) : t("kanban.hideNote"), keepFocus: true, onSelect: () => hideCard(card) },
-      ],
-    };
+    return groups.length ? { kind: "card", label: t("kanban.cardActions", { title }), groups } : null;
   };
   /* «Pipeline from conversation…» (variant 3): the row names the conversation
      and its branch as the server read them; a draft this conversation already
      made on the card opens instead of a second one. */
-  const fromConversationItem = (card: KanbanCardModel): KanbanMenuItem[] => {
+  const fromConversationRow = (card: KanbanCardModel): MenuRow[] => {
     const task = card.task;
     if (!task || card !== menuCard || !menuSource?.conversationId) return [];
     /* Choosing it hands focus back to ⋯, so a refusal or a lost answer that
        follows leaves the keyboard on the card that says it. */
-    const base = { type: "item" as const, id: "fromConversation", label: t("kanban.fromConversation.menu"), icon: <Workflow className="cm-lane" aria-hidden /> };
+    const base = { id: "fromConversation", label: t("kanban.fromConversation.menu"), icon: Workflow };
+    const lines = (...of: (string | null | undefined)[]) => of.filter((line): line is string => Boolean(line));
     const fileTitle = cleanTitle(menuSource.title ?? "", 90) || t("kanban.untitledConversation");
     const existing = card.pipelines.find((entry) => entry.pipeline.state === "draft" && entry.pipeline.conversationSource?.conversationId === menuSource.conversationId);
     if (existing) {
       /* The Builder's first message opens and takes focus. */
-      return [{ ...base, keepFocus: true, why: fileTitle, branch: existing.pipeline.conversationSource!.branch, onSelect: () => openConversationDraft(card.id, existing.pipeline) }];
+      return [{ ...base, keepFocus: true, lines: lines(fileTitle, existing.pipeline.conversationSource!.branch), onSelect: () => openConversationDraft(card.id, existing.pipeline) }];
     }
     const state = sourcePreview.state;
     /* A request on its way, or one that may have landed, keeps its own source:
        the row names it and never posts under a new key. */
     const attempt = conversationDrafts.attempt(task.id);
     /* The conversation's name on one line and its branch on the next, as frame 3a draws them. */
-    const pending = attempt ? { why: cleanTitle(attempt.source.title, 90) || fileTitle, branch: attempt.source.branch } : { why: fileTitle };
+    const pending = attempt ? lines(cleanTitle(attempt.source.title, 90) || fileTitle, attempt.source.branch) : [fileTitle];
     if (attempt?.phase === "creating" || attempt?.phase === "checking") {
-      return [{ ...base, ...pending, disabled: true, onSelect: () => {} }];
+      return [{ ...base, lines: pending, disabled: true }];
     }
     if (attempt?.phase === "unknown") {
       /* The resend opens the card the same way the first send did, so its
          preparing notice and any refusal are drawn where the operator looks. */
-      return [{ ...base, ...pending, warn: t("kanban.fromConversation.unknownRow"), onSelect: () => {
+      return [{ ...base, lines: [...pending, t("kanban.fromConversation.unknownRow")], onSelect: () => {
         setCardFolds((current) => withCardOpen(current, card.id, true));
         void conversationDrafts.retry(task.id);
       } }];
     }
-    if (!state || state.kind === "pending") return [{ ...base, why: t("kanban.fromConversation.checking", { title: fileTitle }), disabled: true, onSelect: () => {} }];
+    if (!state || state.kind === "pending") return [{ ...base, lines: [t("kanban.fromConversation.checking", { title: fileTitle })], disabled: true }];
     if (state.kind === "failed") {
       /* A reason that may pass: choosing the row reads the source again. */
       const transient = !state.refusal || state.refusal.retryable === true;
       const anchor = menu.open?.anchor;
-      return [{ ...base, keepFocus: true, why: fileTitle, warn: conversationRefusalText(t, state.refusal), disabled: !transient, onSelect: () => {
+      return [{ ...base, keepFocus: true, lines: lines(fileTitle, conversationRefusalText(t, state.refusal)), disabled: !transient, onSelect: () => {
         sourcePreview.reload();
         if (anchor) queueMicrotask(() => menu.setOpen({ anchor, value: { kind: "card", cardId: card.id } }));
       } }];
     }
     const source = state.source;
-    const named = { why: cleanTitle(source.title, 90) || fileTitle, branch: source.branch };
-    if (!source.canCreate) return [{ ...base, ...named, warn: conversationRefusalText(t, source.refusal ?? null), disabled: true, onSelect: () => {} }];
+    const named = lines(cleanTitle(source.title, 90) || fileTitle, source.branch);
+    if (!source.canCreate) return [{ ...base, lines: lines(...named, conversationRefusalText(t, source.refusal ?? null)), disabled: true }];
     return [{
       ...base,
-      ...named,
+      lines: named,
       onSelect: () => {
         setCardFolds((current) => withCardOpen(current, card.id, true));
         void conversationDrafts.create(task.id, source);
       },
     }];
   };
-  /* #2102: the icon picker opens from the card's own icon, where the eye goes. */
-  const iconItem = (card: KanbanCardModel): KanbanMenuItem => ({
-    type: "item",
-    id: "icon",
-    label: t("kanban.icon"),
-    kbd: "I",
-    keepFocus: true,
-    onSelect: () => {
-      const own = [...(rootRef.current?.querySelectorAll<HTMLElement>("[data-icon-menu]") ?? [])].find((element) => element.dataset.iconMenu === card.id);
-      const anchor = own ?? menu.open?.anchor;
-      if (anchor) queueMicrotask(() => menu.setOpen({ anchor, value: { kind: "icon", cardId: card.id } }));
-    },
-  });
+  /* #2102: the icon picker opens under the card's ⋯, over its own card. */
+  const openIconMenu = (card: KanbanCardModel, anchor: HTMLElement) => queueMicrotask(() => menu.setOpen({ anchor, value: { kind: "icon", cardId: card.id } }));
   /* #2059: the attach form opens where the menu was, over the same anchor. */
-  const linksItem = (target: WorkLinkTarget, label = t("workLinks.attach")): KanbanMenuItem => {
+  const linksItem = (target: WorkLinkTarget): KanbanMenuItem => {
     const anchor = menu.open?.anchor;
     return {
       type: "item",
       id: "links",
-      label,
+      label: t("workLinks.attach"),
       keepFocus: true,
       disabled: !anchor,
       onSelect: () => { if (anchor) queueMicrotask(() => menu.setOpen({ anchor, value: { kind: "links", target } })); },
@@ -1780,7 +1695,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
   const refusalWhy = (option: PipelineActionOption): string | null => (option.refusal ? t(`kanban.pipelineAct.refusal.${option.refusal}`) : null);
   const pipelineMenu = (
     value: { kind: "pipeline"; cardId: string; pipelineId: string } | { kind: "stage"; cardId: string; pipelineId: string; stageId: string; from: "sheet" | "panel" },
-    inCardMenu = false,
   ): { label: string; items: KanbanMenuItem[] } | null => {
     const card = cardsById.get(value.cardId) ?? cards.find((candidate) => candidate.pipelines.some((entry) => entry.pipeline.id === value.pipelineId));
     const summary = card?.pipelines.find((entry) => entry.pipeline.id === value.pipelineId);
@@ -1847,10 +1761,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
        owns the lane. A lane with none keeps Retry and Skip with their refusals. */
     const owner = laneState(pipeline).owner;
     const answers = laneAnswerItems(t, pipeline, owner, (stage) => names.get(stage.id) ?? stage.id);
-    /* On a task's card the seat-handled stop carries Skip and Retry as links on
-       its timeline entry; they are not repeated here. */
-    const inMenu = card.task ? menuAnswers(answers, owner) : answers;
-    const answerItems: KanbanMenuItem[] = answers.length ? inMenu.map((answer) => ({
+    const answerItems: KanbanMenuItem[] = answers.length ? answers.map((answer) => ({
       type: "item",
       id: `answer:${answer.action}`,
       label: answer.label,
@@ -1881,10 +1792,9 @@ export function KanbanBoard(props: KanbanBoardProps) {
       label: t("kanban.pipelineAct.menu"),
       items: [
         { type: "head", label: t("kanban.pipelineAct.menu") },
-        { type: "item", label: t("kanban.stages.expandTitle"), keepFocus: true, onSelect: () => openSheet(card.id, pipeline) },
+        { type: "item", id: "open-stages", label: t("kanban.stages.expandTitle"), keepFocus: true, onSelect: () => openSheet(card.id, pipeline) },
         { type: "item", id: "review-changes", label: t("laneReview.menu"), keepFocus: true, onSelect: () => openReview(pipeline, title) },
-        /* In the card's ⋯ the task's own Attach sits a few rows up, so the lane's names what it attaches to. */
-        linksItem({ kind: "pipeline", id: pipeline.id }, inCardMenu ? t("workLinks.attachPipeline") : undefined),
+        linksItem({ kind: "pipeline", id: pipeline.id }),
         checksItem(pipeline.id),
         item(pauseOrResume, t(`kanban.pipelineAct.label.${pauseOrResume.action}`, { title, stage: "" }), pauseOrResume.action === "pause" ? t("kanban.pipelineAct.pauseWhy") : null),
         ...answerItems,
@@ -1922,6 +1832,17 @@ export function KanbanBoard(props: KanbanBoardProps) {
           label: t("kanban.handoff"),
           why: t("kanban.handoffWhy"),
           onSelect: () => props.onHandoff?.(view.file, view.owner?.cardId ?? null),
+        }] : []),
+        ...(props.onAddAgent && card && task ? [{
+          type: "item" as const,
+          id: "addAgent",
+          label: t("boardMenu.addAgent"),
+          why: card.titlePending ? t("kanban.untitled") : card.title,
+          onSelect: () => {
+            /* The new agent's form stands in the task's card. */
+            setWindow(null, null);
+            props.onAddAgent?.({ id: card.id, task: card.task, title: card.title });
+          },
         }] : []),
         { type: "sep" },
         {
@@ -1995,20 +1916,21 @@ export function KanbanBoard(props: KanbanBoardProps) {
     });
   };
 
-  const openStatusMenu = useCallback((card: KanbanCardModel, anchor: HTMLElement) => menu.setOpen({ anchor, value: { kind: "status", cardId: card.id } }), [menu]);
-  const openCardMenu = useCallback((card: KanbanCardModel, anchor: HTMLElement) => menu.setOpen({ anchor, value: { kind: "card", cardId: card.id } }), [menu]);
+  const openStatusMenu = useStableCallback((card: KanbanCardModel, anchor: HTMLElement) => menu.setOpen({ anchor, value: { kind: "status", cardId: card.id } }));
+  const openCardMenu = useStableCallback((card: KanbanCardModel, anchor: HTMLElement) => menu.setOpen({ anchor, value: { kind: "card", cardId: card.id } }));
   const toggleCollapsed = useCallback((id: string) => {
     setCardFolds((current) => withCardOpen(current, id, !cardIsOpen(current, id)));
   }, []);
 
   /* ── Keyboard on a card ──────────────────────────────────────────────── */
-  const onCardKey = useCallback((card: KanbanCardModel, event: React.KeyboardEvent<HTMLElement>) => {
+  const onCardKey = useStableCallback((card: KanbanCardModel, event: React.KeyboardEvent<HTMLElement>) => {
     if (event.target !== event.currentTarget) return;
     const element = event.currentTarget;
     const key = event.key;
     if (key === "[" && card.task) { event.preventDefault(); shift(card, -1); }
     else if (key === "]" && card.task) { event.preventDefault(); shift(card, 1); }
-    else if (key === "Enter" && card.task) { event.preventDefault(); startEdit(card, "title"); }
+    else if (key === "Enter" || key === " ") { event.preventDefault(); toggleCollapsed(card.id); }
+    else if ((key === "F2" || key === "r" || key === "R") && card.task) { event.preventDefault(); startEdit(card, "title"); }
     else if ((key === "e" || key === "E") && card.task) { event.preventDefault(); startEdit(card, "description"); }
     else if ((key === "h" || key === "H") && card.task) { event.preventDefault(); hideCard(card); }
     else if ((key === "c" || key === "C") && card.task) {
@@ -2018,8 +1940,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
     }
     else if ((key === "i" || key === "I") && card.task) {
       event.preventDefault();
-      const icon = element.querySelector<HTMLElement>("[data-icon-menu]");
-      if (icon) openIconMenu(card, icon);
+      const more = element.querySelector<HTMLElement>("[data-menu]");
+      if (more) menu.setOpen({ anchor: more, value: { kind: "icon", cardId: card.id } });
     }
     else if ((key === "s" || key === "S") && card.task) {
       /* The column names the status, so its menu opens from the card's ⋯. */
@@ -2048,7 +1970,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
         (destination[Math.min(index, destination.length - 1)] ?? rootRef.current?.querySelector<HTMLElement>(`[data-colmenu="${status}"]`))?.focus();
       });
     }
-  }, [mode, openCardMenu, openStatusMenu, shift, startEdit, hideCard, menu]);
+  });
 
   /* ── Pointer drag to a column ────────────────────────────────────────── */
   /* The whole card is the handle (cardDrag.ts): a press anywhere but a text
@@ -2352,16 +2274,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
       if (windowAgentRef.current === key) setWindow(conversationIdentity(file));
     }
   }, [openDrafts, closing, cards, cardsById, draftsVersion, stageDrafts, filesByPath, filesByConversation, memory, setWindow]);
-  /* Each card's waiting stages open in the window, so their pills read as open. */
-  const draftsByCard = useMemo(() => {
-    const byCard = new Map<string, string[]>();
-    for (const { card, pipeline, stage } of shownDrafts) {
-      const lines = byCard.get(card.id) ?? [];
-      lines.push(`${pipeline.id}\t${stage.id}`);
-      byCard.set(card.id, lines);
-    }
-    return new Map([...byCard].map(([cardId, lines]) => [cardId, lines.join("\n")] as const));
-  }, [shownDrafts]);
   /* An agent draft opens its card when it appears (§2.3): it is a form the
      card stands in. The operator can close it again. */
   const formCards = useRef<ReadonlySet<string>>(EMPTY_SET);
@@ -2373,12 +2285,12 @@ export function KanbanBoard(props: KanbanBoardProps) {
   }, [cards]);
 
   /* ── The Stages sheet ─────────────────────────────────────────────────── */
-  const openSheet = useCallback((cardId: string, pipeline: Pipeline, stageId?: string, options: { graph?: boolean } = {}) => {
+  const openSheet = useCallback((cardId: string, pipeline: Pipeline, stageId?: string) => {
     const summary = cardsByIdRef.current.get(cardId)?.pipelines.find((entry) => entry.pipeline.id === pipeline.id);
     const selected = stageId ?? (summary ? currentStageId(summary.pipeline, summary.views) : null);
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setReview(null);
-    setSheet({ cardId, pipelineId: pipeline.id, selected, opener, graph: options.graph === true });
+    setSheet({ cardId, pipelineId: pipeline.id, selected, opener });
   }, []);
   const openReview = useCallback((pipeline: Pipeline, title: string) => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -2405,12 +2317,12 @@ export function KanbanBoard(props: KanbanBoardProps) {
   const closeSheet = useCallback(() => {
     setSheet((current) => {
       if (current) {
-        const { opener, cardId, pipelineId } = current;
-        /* Back to what opened the sheet, else the card's own Stages button. */
+        const { opener, cardId } = current;
+        /* Back to what opened the sheet, else the card's ⋯, which holds the way in. */
         queueMicrotask(() => {
           const root = rootRef.current;
           const card = root?.querySelector<HTMLElement>(`.card[data-id="${cssEscape(cardId)}"]`);
-          const button = card?.querySelector<HTMLElement>(`[data-open-stages="${cssEscape(pipelineId)}"]`);
+          const button = card?.querySelector<HTMLElement>("[data-menu]");
           /* An opener that went to the park with its reader is not on screen to take focus. */
           const back = opener?.isConnected && opener !== document.body && root?.contains(opener) && !opener.closest(".reader-park")
             ? opener
@@ -2433,20 +2345,11 @@ export function KanbanBoard(props: KanbanBoardProps) {
   const { acting, start: startPipelineAction } = usePipelineActions(pipelinePorts, show, t);
   /* K6: the account of a waiting stage's first turn, and of a conversation. */
   const accountChoice = useAccountChoices(pipelinePorts, show, t, useCallback((target: AccountTarget, anchor: HTMLElement) => menu.setOpen({ anchor, value: { kind: "account", target } }), [menu]));
-  const actingByCard = useMemo(() => {
-    const byCard = new Map<string, string>();
-    if (!acting.size) return byCard;
-    for (const card of cards) {
-      const lines = card.pipelines.flatMap((entry) => (acting.has(entry.pipeline.id) ? [`${entry.pipeline.id}\t${acting.get(entry.pipeline.id)}`] : []));
-      if (lines.length) byCard.set(card.id, lines.join("\n"));
-    }
-    return byCard;
-  }, [acting, cards]);
   const flowsById = useMemo(() => new Map(props.flows.map((flow) => [flow.id, flow] as const)), [props.flows]);
-  const openPipelineMenu = useCallback((cardId: string, pipeline: Pipeline, anchor: HTMLElement) => {
+  const openPipelineMenu = useStableCallback((cardId: string, pipeline: Pipeline, anchor: HTMLElement) => {
     menu.setOpen({ anchor, value: { kind: "pipeline", cardId, pipelineId: pipeline.id } });
-  }, [menu]);
-  /* Skip or Retry pressed as a link on the stop's entry: the menu row's request, with Skip held for its receipt. */
+  });
+  /* A lane answered in its stages view: the menu row's request, with Skip held for its receipt. */
   const answerLane = useCallback((cardId: string, pipeline: Pipeline, answer: Pick<LaneAnswerItem, "action" | "stageId" | "stageName" | "expectedAttempt">) => {
     /* Read through the ref: a handler that follows the card list would re-render every card on each catalog answer. */
     const card = cardsByIdRef.current.get(cardId);
@@ -2469,17 +2372,30 @@ export function KanbanBoard(props: KanbanBoardProps) {
   });
   /* «Answer» on a closed card (§4.3) goes where the answer is given: the
      decision form, the asking conversation, or the lane's menu. */
-  const answerCard = useCallback((card: KanbanCardModel, state: CardState, anchor: HTMLElement) => {
+  const answerCard = useStableCallback((card: KanbanCardModel, state: CardState, anchor: HTMLElement) => {
     const subject = state.subject;
     if (subject.kind === "form") openPrototypeReview(formAnswerTarget(subject, card.project));
     else if (subject.kind === "conversation") cardOpenMember(subject.need.file);
+    /* A question is answered on the card itself: it opens on the form. */
+    else if (subject.kind === "lane" && subject.lane.answer === "question") revealCard(card.id, "[data-lane-question-field]");
     else if (subject.kind === "lane") menu.setOpen({ anchor, value: { kind: "pipeline", cardId: card.id, pipelineId: subject.lane.pipeline.id } });
-  }, [menu, cardOpenMember]);
-  /* The timeline names the seat's answers the orchestrator's. */
+  });
+  /* A task's conversations, all in the window's list with the newest shown. A long history joins only by its latest. */
+  const cardOpenTalks = useStableCallback((card: KanbanCardModel) => {
+    const recent = [...card.members].sort((a, b) => b.file.mtime - a.file.mtime).slice(0, TALKS_AT_ONCE).map((member) => member.file);
+    if (!recent.length) {
+      const past = card.past.find((attempt) => attempt.conversation.path || attempt.conversation.conversationId);
+      if (past) openRecorded(past.conversation);
+      return;
+    }
+    memory.update((readers) => recent.reduce((open, file) => openReader(open, conversationIdentity(file), file.path), [...readers]));
+    cardOpenMember(recent[0]!);
+  });
+  /* The news names the seat's answers the orchestrator's. */
   const seatConversationIds = useMemo(() => [...(seatRefs?.conversationIds ?? []), ...(seatRefs?.previous?.conversationIds ?? [])], [seatRefs]);
-  const openWorkLinks = useCallback((target: WorkLinkTarget, anchor: HTMLElement) => {
+  const openWorkLinks = useStableCallback((target: WorkLinkTarget, anchor: HTMLElement) => {
     menu.setOpen({ anchor, value: { kind: "links", target } });
-  }, [menu]);
+  });
   /* Closing one agent closes nothing else. Closing the one in the window
      brings its neighbour into the same reader (the next, or the previous at
      the end), so the window never leaves the screen: in the same commit when
@@ -2851,12 +2767,13 @@ export function KanbanBoard(props: KanbanBoardProps) {
      the operator typed is advice about the search, the Overview's permanent
      filter is not (#696 — a filtered-out board and a fruitless search must not
      render the same screen). Null leaves the column its own empty copy. */
-  const emptyFiltered = searching
+  const drawsCards = (status: TaskStatus) => model.columns[status].shown.length > 0
+    || (status === "inbox" && model.unlinkedShown.length > 0);
+  const emptyFiltered = (status: TaskStatus) => searching
     ? { title: t("kanban.noMatch"), body: t("kanban.noMatchHint") }
-    : props.overview
-      ? { title: t("overview.noneWorking"), body: t("overview.noneWorkingHint") }
-      : null;
+    : props.emptyCopy?.(status, KANBAN_STATUSES.some((other) => other !== status && drawsCards(other))) ?? null;
   const openMenu = menuFor();
+  const openGroups = groupedMenu();
   const trayOpen = menu.open?.value.kind === "tray" ? menu.open : null;
   const linkOpen = menu.open?.value.kind === "link" ? menu.open : null;
   const stopOpen = menu.open?.value.kind === "stop" ? menu.open : null;
@@ -2901,7 +2818,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
     if (card.drafts.length && !collapsed.has(card.id)) agentStatuses.add(card.status);
   }
   if (composingTask) readingStatuses.add("inbox");
-  const wideShelf = widthControls ? wideColumns.wide : null;
   /* A column holding no cards at all folds to a strip beside the columns (never
      in tabs), unless it holds the wide share; a search never folds one. */
   const stripStatuses = new Set<TaskStatus>();
@@ -2943,9 +2859,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
     show(t("kanban.taskCreated", { title: task.text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled") }));
     revealCard(`task:${task.id}`, ".title-trigger");
   }, [show, t, revealCard]);
-  const addAgentRef = useRef(props.onAddAgent);
-  addAgentRef.current = props.onAddAgent;
-  const addAgentToCard = useCallback((card: KanbanCardModel) => addAgentRef.current?.({ id: card.id, task: card.task, title: card.title }), []);
   /* «Ask» holds the card where it was, so a folded seat opens above the viewport
      and its composer is out of sight. The receipt says the chip took and takes
      the operator to the composer when they want it. */
@@ -3052,7 +2965,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       mode={mode}
       activeTab={tab}
       filtering={filtering}
-      emptyFiltered={emptyFiltered}
+      emptyFiltered={emptyFiltered(status)}
       collapsed={collapsed}
       nowMs={modelNow * 1000}
       remoteAgents={remoteAgents}
@@ -3062,15 +2975,11 @@ export function KanbanBoard(props: KanbanBoardProps) {
       editing={editing}
       failedEdits={failedEdits}
       incomingEdits={incomingEdits}
-      onHideIdle={() => hideIdle(status)}
       reading={readingStatuses.has(status)}
       agent={agentStatuses.has(status)}
       strip={stripStatuses.has(status)}
       menuOpen={menu.open?.value.kind === "column" && menu.open.value.status === status}
-      widths={widthControls ? { state: wideColumns, wide: wideShelf } : null}
-      readerKeysByCard={readerKeysByCard}
-      draftsByCard={draftsByCard}
-      actingByCard={actingByCard}
+      wide={widthControls ? wideShelf : undefined}
       newTask={status === "inbox" && composingTask && !props.overview ? <KanbanTaskComposer project={project} onCreated={taskCreated} onCancel={closeNewTask} /> : null}
       heldLaunches={heldLaunches}
       onColumnMenu={(anchor) => menu.setOpen({ anchor, value: { kind: "column", status } })}
@@ -3080,6 +2989,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
         onKey: onCardKey,
         onPointerDown: onCardPointerDown,
         onOpenMember: cardOpenMember,
+        onOpenTalks: cardOpenTalks,
         onOpenStage: cardOpenStage,
         onFocusCard: cardFocus,
         onOpenConversations: cardOpenConversations,
@@ -3095,19 +3005,15 @@ export function KanbanBoard(props: KanbanBoardProps) {
         holdEditingId: holdEditing,
         onSaveHold: cardSaveHold,
         onCancelHold: cardCancelHold,
-        onIconMenu: openIconMenu,
         onOpenAttempt: cardOpenAttempt,
         onDismissLaunch: dismissLaunch,
         drafts: stageDrafts,
         conversationDrafts,
         pipelinePorts,
-        onOpenSheet: openSheet,
         onPipelineMenu: openPipelineMenu,
-        onLaneAnswer: answerLane,
         onWorkLinks: openWorkLinks,
         onAnswerCard: answerCard,
         seatConversationIds,
-        onAddAgent: props.onAddAgent ? addAgentToCard : undefined,
         onAsked: taskAsked,
         projectNames: props.overview?.names ?? null,
         onOpenProject: props.overview ? openProject : undefined,
@@ -3130,7 +3036,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
       selected={sheet.selected}
       onSelect={selectStage}
       nowMs={props.now * 1000}
-      initialGraph={sheet.graph}
       windowReader={shown}
       windowDraft={shownDraftStage(shown, sheet.pipelineId)}
       placement={placement}
@@ -3445,6 +3350,9 @@ export function KanbanBoard(props: KanbanBoardProps) {
       {openMenu && menu.open ? (
         <BoardMenu anchor={menu.open.anchor} label={openMenu.label} items={openMenu.items} onClose={menu.close} kind={menu.open.value.kind} />
       ) : null}
+      {openGroups && menu.open ? (
+        <GroupMenu key={openGroups.kind} anchor={menu.open.anchor} label={openGroups.label} groups={openGroups.groups} kind={openGroups.kind} onClose={menu.close} />
+      ) : null}
       {stopOpen && stopView ? <StopHostConfirm file={stopView.file} anchor={stopOpen.anchor} onClose={menu.close} /> : null}
       {linkOpen && linkView ? (
         <KanbanPopover
@@ -3509,7 +3417,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       {iconOpen && iconCard ? (
         <KanbanPopover
           anchor={iconOpen.anchor}
-          /* Opens under the icon, over its own card, never over the column beside it. */
+          /* Opens over its own card, never over the column beside it. */
           within={iconOpen.anchor.closest<HTMLElement>(".card")}
           label={t("kanban.iconChange", { title: shortTitle(iconCard) })}
           onClose={menu.close}
@@ -3543,20 +3451,16 @@ export function KanbanBoard(props: KanbanBoardProps) {
   );
 }
 
-type CardHandlers = Pick<
+type CardHandlers = Omit<
   React.ComponentProps<typeof KanbanCard>,
-  | "onToggleCollapsed" | "onCardMenu" | "onKey" | "onPointerDown" | "onOpenMember" | "onOpenStage" | "onFocusCard" | "onOpenConversations"
-  | "onStartEdit" | "onEditDraft" | "onCommitEdit" | "onCancelEdit" | "onRetryEdit" | "onDiscardEdit" | "onUseTheirs" | "onKeepMine" | "onHide" | "onIconMenu"
-  | "onOpenAttempt" | "onDismissLaunch"
-  | "drafts" | "conversationDrafts" | "pipelinePorts" | "onOpenSheet" | "onPipelineMenu" | "onLaneAnswer" | "onWorkLinks" | "onAnswerCard" | "seatConversationIds" | "onAddAgent" | "onAsked"
-  | "projectNames" | "onOpenProject" | "onSaveHold" | "onCancelHold"
+  "card" | "status" | "pending" | "collapsed" | "nowMs" | "remoteAgents" | "remote" | "editing" | "failedEdit" | "incomingEdit" | "holdEditing"
 > & { holdEditingId?: string | null };
 
-function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFiltered, collapsed, nowMs, remoteAgents, remoteAgentsByTask, remoteCards, pendingIds, editing, failedEdits, incomingEdits, onHideIdle, reading, agent, strip, menuOpen, widths, readerKeysByCard, draftsByCard, actingByCard, newTask, heldLaunches, onColumnMenu, cardProps }: {
+function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFiltered, collapsed, nowMs, remoteAgents, remoteAgentsByTask, remoteCards, pendingIds, editing, failedEdits, incomingEdits, reading, agent, strip, menuOpen, wide, newTask, heldLaunches, onColumnMenu, cardProps }: {
   status: TaskStatus;
-  /** Which column holds the wide share and the controls that move it (#1841);
-      null where every column is already full width. */
-  widths: { state: KanbanWideState; wide: TaskStatus | null } | null;
+  /** The shelf holding the wide share (#1841), null while Assigned has it;
+      undefined where every column is already full width. */
+  wide: TaskStatus | null | undefined;
   /** `+ Task`'s inline card, drawn first in Inbox. */
   newTask: ReactNode;
   /** Conversations of launches whose draft still stands for them. */
@@ -3564,7 +3468,6 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
   editing: ReadonlyMap<string, { field: EditField; draft: string }>;
   failedEdits: ReadonlyMap<string, { field: EditField; draft: string; message: string }>;
   incomingEdits: ReadonlyMap<string, { field: EditField; value: string }>;
-  onHideIdle: () => void;
   reading: boolean;
   /** Holds an open agent conversation, which keeps its minimum width. */
   agent: boolean;
@@ -3572,9 +3475,6 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
   strip: boolean;
   /** Its own column menu is open, which keeps an opened strip open. */
   menuOpen: boolean;
-  readerKeysByCard: ReadonlyMap<string, string>;
-  draftsByCard: ReadonlyMap<string, string>;
-  actingByCard: ReadonlyMap<string, string>;
   model: KanbanModel;
   mode: KanbanLayoutMode;
   activeTab: TaskStatus;
@@ -3593,42 +3493,22 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
   const { t } = useLocale();
   const { holdEditingId, ...cardHandlers } = cardProps;
   const column = model.columns[status];
-  const shown = column.shown;
-  const renderCard = (card: KanbanCardModel) => (
-    <KanbanCard
-      key={card.id}
-      card={card}
-      status={card.status}
-      pending={card.task ? pendingIds.pending(card.task.id) : false}
-      collapsed={collapsed.has(card.id)}
-      nowMs={nowMs}
-      remoteAgents={card.task ? remoteAgentsByTask.get(card.task.id) ?? NO_REMOTE_FOR_CARD : NO_REMOTE_FOR_CARD}
-      remote={card.task ? remoteCards.get(card.task.id) ?? null : null}
-      readerKeys={readerKeysByCard.get(card.id) ?? ""}
-      openDrafts={draftsByCard.get(card.id) ?? ""}
-      acting={actingByCard.get(card.id) ?? ""}
-      editing={editing.get(card.id) ?? null}
-      failedEdit={failedEdits.get(card.id) ?? null}
-      incomingEdit={incomingEdits.get(card.id) ?? null}
-      {...cardHandlers}
-      holdEditing={holdEditingId === card.id}
-    />
-  );
-  // The long-quiet stopped cards gather under the divider, in column order;
-  // a card that stopped after recent work stays among the live ones.
-  const parked = new Set(column.parked);
-  const active = shown.filter((card) => !parked.has(card.id));
-  const idle = shown.filter((card) => parked.has(card.id));
   const held = (card: KanbanCardModel) => !card.task && !card.drafts.length && card.members.length > 0
     && card.members.every((member) => heldLaunches.has(conversationIdentity(member.file)));
-  const unlinked = status === "inbox" ? model.unlinkedShown.filter((card) => !(holdsOnlyDrafts(card) && card.status === "assigned") && !held(card)) : [];
-  const drafting = status === "assigned" ? model.unlinkedShown.filter((card) => holdsOnlyDrafts(card) && card.status === "assigned") : [];
+  /* An agent's form comes first in Assigned; work on no task comes last in Inbox and says on its card what it is. */
+  const drafting = (card: KanbanCardModel) => holdsOnlyDrafts(card) && card.status === "assigned";
+  const shown = [
+    ...(status === "assigned" ? model.unlinkedShown.filter(drafting) : []),
+    ...column.shown,
+    ...(status === "inbox" ? model.unlinkedShown.filter((card) => !drafting(card) && !held(card)) : []),
+  ];
   const unboundRemote = status === "inbox" ? remoteAgents.filter((row) => !row.task) : [];
-  const empty = shown.length === 0 && unlinked.length === 0 && drafting.length === 0 && unboundRemote.length === 0 && !newTask;
+  const empty = shown.length === 0 && unboundRemote.length === 0 && !newTask;
   /* This column holds the wide share, or gave it to a widened shelf. */
-  const isWide = widths ? (widths.wide ? widths.wide === status : status === "assigned") : false;
-  const gaveShare = widths !== null && widths.wide !== null && status === "assigned";
-  const label = statusLabel(t, status);
+  const isWide = wide === undefined ? null : (wide ?? "assigned") === status;
+  const gaveShare = Boolean(wide) && status === "assigned";
+  const body = useRef<HTMLDivElement>(null);
+  useWholeLines(body, mode);
   /* A strip opens under a mouse that rests on it, never under one passing
      through, so the columns beside it stay where the pointer is headed. */
   const [stripOpen, setStripOpen] = useState(false);
@@ -3647,59 +3527,16 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
         stripTimer.current = setTimeout(() => { stripTimer.current = null; setStripOpen(true); }, DWELL_CUE_MS);
       } : undefined}
       onPointerLeave={strip ? closeStrip : undefined}
-      className={`column${mode === "tabs" && activeTab === status ? " active" : ""}${reading ? " reading" : ""}${agent ? " agent" : ""}${strip ? " strip" : ""}${strip && (stripOpen || menuOpen) ? " open" : ""}${widths?.wide && isWide ? " wide" : ""}${gaveShare ? " shelf" : ""}`}
-      data-wide={widths ? (isWide ? "1" : "0") : undefined}
+      className={`column${mode === "tabs" && activeTab === status ? " active" : ""}${reading ? " reading" : ""}${agent ? " agent" : ""}${strip ? " strip" : ""}${strip && (stripOpen || menuOpen) ? " open" : ""}${wide && isWide ? " wide" : ""}${gaveShare ? " shelf" : ""}`}
+      data-wide={isWide === null ? undefined : isWide ? "1" : "0"}
       data-status={status}
       id={`kb-col-${status}`}
       aria-labelledby={`kb-h-${status}`}
       role={mode === "tabs" ? "tabpanel" : "region"}
     >
-      <div className="col-head">
-        <h2 id={`kb-h-${status}`} title={label}>{label}</h2>
-        <span className="n num">{filtering ? t("kanban.columnCount", { shown: shown.length, total: column.cards.length }) : column.cards.length}</span>
-        {column.working ? <span className="live num" data-count={column.working} title={t("kanban.columnWorking", { count: column.working })}><span className="ct">{t("kanban.columnWorking", { count: column.working })}</span></span> : null}
-        {column.needsYou ? <span className="needs num" data-count={column.needsYou} title={t("kanban.columnNeeds", { count: column.needsYou })}><span className="ct">{t("kanban.columnNeeds", { count: column.needsYou })}</span></span> : null}
-        {status === "assigned" && column.stopped ? <span className="stopped num" data-count={column.stopped} data-column-stopped={column.stopped} title={t("kanban.columnStopped", { count: column.stopped })}>{t("kanban.columnStopped", { count: column.stopped })}</span> : null}
-        {status === "blocked" && column.noReason ? <span className="no-reason num" data-count={column.noReason} data-column-no-reason={column.noReason} title={t("kanban.columnNoReason", { count: column.noReason })}>{t("kanban.columnNoReason", { count: column.noReason })}</span> : null}
-        <span className="spacer" />
-        {widths && widths.wide === status ? (
-          <button
-            type="button"
-            className="icon-btn col-pin"
-            aria-pressed={widths.state.pinned === status}
-            aria-label={t(widths.state.pinned === status ? "kanban.columnUnpin" : "kanban.columnPin")}
-            title={t(widths.state.pinned === status ? "kanban.columnUnpin" : "kanban.columnPin")}
-            data-col-pin={status}
-            onClick={widths.state.togglePin}
-          >
-            <Pin aria-hidden />
-          </button>
-        ) : null}
-        {widths && !(status === "assigned" && widths.wide === null) ? (
-          <button
-            type="button"
-            className="icon-btn col-width"
-            aria-label={isWide ? t("kanban.columnNarrow") : t("kanban.columnWiden", { column: label })}
-            title={isWide ? t("kanban.columnNarrow") : t("kanban.columnWiden", { column: label })}
-            data-col-width={status}
-            data-col-width-action={isWide ? "narrow" : "widen"}
-            onClick={(event) => changeColumnWidth(event.currentTarget, () => flushSync(() => (isWide ? widths.state.narrow() : widths.state.widen(status))))}
-          >
-            {isWide ? <Minimize2 aria-hidden /> : <Maximize2 aria-hidden />}
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className="icon-btn"
-          aria-label={t("kanban.columnActions", { column: statusLabel(t, status) })}
-          aria-haspopup="menu"
-          data-colmenu={status}
-          onClick={(event) => onColumnMenu(event.currentTarget)}
-        >
-          <MoreGlyph />
-        </button>
-      </div>
-      <div className="col-body" data-status={status}>
+      <ColumnHeader status={status} label={statusLabel(t, status)} count={filtering ? t("kanban.columnCount", { shown: column.shown.length, total: column.cards.length }) : String(column.cards.length)}
+        cards={column.shown} empty={strip} nowMs={nowMs} onMenu={onColumnMenu} />
+      <div ref={body} className="col-body" data-status={status}>
         {newTask}
         {empty ? (
           <div className="empty">
@@ -3707,27 +3544,23 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
             <span>{emptyFiltered ? emptyFiltered.body : t(`kanban.empty.${status}.body`)}</span>
           </div>
         ) : null}
-        {drafting.map(renderCard)}
-        {active.map(renderCard)}
-        {idle.length ? (
-          <>
-            <div className="divider">
-              <span role="separator" aria-label={t("kanban.idleAria", { count: idle.length })}>{t("kanban.idleDivider", { count: idle.length })}</span>
-              {idle.some((card) => card.task && card.idle && !card.holdsSeat) ? (
-                <button type="button" data-hide-idle="" title={t("kanban.hideIdleWhy")} onClick={onHideIdle}>{t("kanban.hideIdleShort")}</button>
-              ) : null}
-            </div>
-            {idle.map(renderCard)}
-          </>
-        ) : null}
-        {unlinked.length ? (
-          <>
-            <div className="divider" role="separator" title={t("kanban.notOnTaskHint")}>
-              <span>{t("kanban.notOnTask", { count: unlinked.length })}</span>
-            </div>
-            {unlinked.map(renderCard)}
-          </>
-        ) : null}
+        {shown.map((card) => (
+          <KanbanCard
+            key={card.id}
+            card={card}
+            status={card.status}
+            pending={card.task ? pendingIds.pending(card.task.id) : false}
+            collapsed={collapsed.has(card.id)}
+            nowMs={nowMs}
+            remoteAgents={card.task ? remoteAgentsByTask.get(card.task.id) ?? NO_REMOTE_FOR_CARD : NO_REMOTE_FOR_CARD}
+            remote={card.task ? remoteCards.get(card.task.id) ?? null : null}
+            editing={editing.get(card.id) ?? null}
+            failedEdit={failedEdits.get(card.id) ?? null}
+            incomingEdit={incomingEdits.get(card.id) ?? null}
+            {...cardHandlers}
+            holdEditing={holdEditingId === card.id}
+          />
+        ))}
         {unboundRemote.length ? <div className="remote-unbound"><RemoteAgents rows={unboundRemote} nowMs={nowMs} /></div> : null}
       </div>
     </section>

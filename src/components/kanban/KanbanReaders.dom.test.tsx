@@ -130,7 +130,7 @@ function task(id: string, status: TaskStatus, text: string, files: readonly File
 const idlePorts: TaskMutationPorts = { patch: async () => ({ ok: false, status: 500, error: "unused" }), read: async () => null, changed: () => {} };
 const tick = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function mount(options: { tasks: BoardTask[]; files: FileEntry[]; assignments?: AssignmentPorts; focus?: string | null; readerStorage?: Pick<Storage, "getItem" | "setItem">; pipelines?: Pipeline[]; onSpawnRetry?: (file: FileEntry) => void; onCloseConversation?: (file: FileEntry) => void; overview?: boolean; onReaderClosed?: (file: FileEntry) => void }) {
+function mount(options: { tasks: BoardTask[]; files: FileEntry[]; assignments?: AssignmentPorts; focus?: string | null; readerStorage?: Pick<Storage, "getItem" | "setItem">; pipelines?: Pipeline[]; onSpawnRetry?: (file: FileEntry) => void; onCloseConversation?: (file: FileEntry) => void; overview?: boolean; onReaderClosed?: (file: FileEntry) => void; onAddAgent?: (band: { id: string; title: string }) => void }) {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
@@ -158,6 +158,7 @@ function mount(options: { tasks: BoardTask[]; files: FileEntry[]; assignments?: 
       focus={next.focus ?? options.focus ?? null}
       onOpenConversations={() => {}}
       onSpawnRetry={options.onSpawnRetry}
+      onAddAgent={options.onAddAgent}
       closedPaths={closedPaths}
       onCloseConversation={options.onCloseConversation ? (file) => {
         options.onCloseConversation!(file);
@@ -199,11 +200,11 @@ async function shownIn(host: HTMLElement, key?: string): Promise<HTMLElement> {
   throw new Error(`the agent window never showed ${key ?? "an agent"}`);
 }
 
-test("a tile opens its conversation in the agent window, in the prototype's anatomy; the card keeps its tile and this device remembers it", async () => {
+test("a conversation row opens its conversation in the agent window, in the prototype's anatomy; the card keeps its row and this device remembers it", async () => {
   const file = conversation(1);
   const tasks = [task("a", "assigned", "Repair old links", [file])];
   const first = mount({ tasks, files: [file] });
-  click(cardEl(first.host, "task:a")?.querySelector(".tile"));
+  click(cardEl(first.host, "task:a")?.querySelector("[data-member]"));
   const reader = await shownIn(first.host);
   expect(reader.closest(".card")).toBeNull();
   expect(reader.querySelector(".conv-head .ch-title")?.textContent).toBe("Conversation 1");
@@ -215,9 +216,8 @@ test("a tile opens its conversation in the agent window, in the prototype's anat
   /* The window's corner holds one close, and it closes the window. */
   expect(reader.querySelector("[data-reader-close]")?.getAttribute("aria-label")).toBe("Close the window (Esc) — the agents stay open");
   expect(reader.querySelector("[data-reader-fold], [data-reader-full-toggle]")).toBeNull();
-  /* The card is not touched: its tile stays, marked open. */
-  const tile = cardEl(first.host, "task:a")?.querySelector<HTMLElement>(".tile");
-  expect(tile?.hasAttribute("data-member-open")).toBe(true);
+  /* The card is not touched: its conversation row stays. */
+  expect(cardEl(first.host, "task:a")?.querySelector("[data-member]")?.getAttribute("data-member")).toBe(file.path);
   expect(cardEl(first.host, "task:a")?.querySelector("[data-kanban-reader], .reader-slot")).toBeNull();
   expect(remembered()).toEqual([{ key: "conversation_fixture_1", path: file.path, folded: false } as never]);
   first.unmount();
@@ -235,13 +235,13 @@ test("a tile opens its conversation in the agent window, in the prototype's anat
 test("the reader header names the launch model while the transcript has reported none, and the observed model once it has", async () => {
   const opening = conversation(1, { engine: "codex", fmt: "codex", root: "codex-sessions", model: null, launchModel: "gpt-6-luna" });
   const first = mount({ tasks: [task("a", "assigned", "Repair old links", [opening])], files: [opening] });
-  click(cardEl(first.host, "task:a")?.querySelector(".tile"));
+  click(cardEl(first.host, "task:a")?.querySelector("[data-member]"));
   const reader = await shownIn(first.host);
   expect(reader.querySelector(".ch-meta .ch-model span")?.textContent).toBe("gpt-6-luna");
   first.unmount();
   const none = conversation(2, { engine: "codex", fmt: "codex", root: "codex-sessions", model: null, launchModel: null });
   const second = mount({ tasks: [task("b", "assigned", "Repair old links", [none])], files: [none] });
-  click(cardEl(second.host, "task:b")?.querySelector(".tile"));
+  click(cardEl(second.host, "task:b")?.querySelector("[data-member]"));
   const bare = await shownIn(second.host);
   expect(bare.querySelector(".ch-meta .ch-model")).toBeNull();
   second.unmount();
@@ -252,7 +252,7 @@ test("a draft, its caret and its focus survive a switch to another agent and bac
   const other = conversation(2);
   const tasks = [task("a", "assigned", "Repair old links", [file]), task("b", "blocked", "Passkey sign-in", [other])];
   const view = mount({ tasks, files: [file, other] });
-  click(cardEl(view.host, "task:a")?.querySelector(".tile"));
+  click(cardEl(view.host, "task:a")?.querySelector("[data-member]"));
   const reader = await shownIn(view.host, "conversation_fixture_1");
   const field = composerIn(reader);
   expect(field).toBeTruthy();
@@ -266,7 +266,7 @@ test("a draft, its caret and its focus survive a switch to another agent and bac
   expect(document.activeElement).toBe(field);
 
   /* Another agent comes into the same window; the first waits in the park. */
-  click(cardEl(view.host, "task:b")?.querySelector(".tile"));
+  click(cardEl(view.host, "task:b")?.querySelector("[data-member]"));
   await shownIn(view.host, "conversation_fixture_2");
   expect(reader.isConnected).toBe(true);
   expect(reader.closest(".reader-park")).toBeTruthy();
@@ -286,7 +286,7 @@ test("a draft, its caret and its focus survive a switch to another agent and bac
 test("closing the window keeps every agent open; a row's × closes that one and its neighbour takes the same reader; Close all closes all", async () => {
   const files = [conversation(1), conversation(2), conversation(3)];
   const view = mount({ tasks: [task("a", "inbox", "Write the release notes", files)], files });
-  for (const file of files) click([...view.host.querySelectorAll<HTMLElement>(".tile")].find((tile) => tile.dataset.member === file.path));
+  for (const file of files) click([...view.host.querySelectorAll<HTMLElement>("[data-member]")].find((tile) => tile.dataset.member === file.path));
   await shownIn(view.host, "conversation_fixture_3");
   const rows = () => [...view.host.querySelectorAll("[data-agent-window] [data-open-agent]")].map((row) => row.getAttribute("data-open-agent"));
   expect(rows()).toEqual(["conversation_fixture_1", "conversation_fixture_2", "conversation_fixture_3"]);
@@ -328,7 +328,7 @@ test("closing the window keeps every agent open; a row's × closes that one and 
 test("‹ ›, Alt+J and Alt+K step round the open agents in the order they were opened; Escape closes the window and Alt+J brings it back", async () => {
   const files = [conversation(1), conversation(2), conversation(3)];
   const view = mount({ tasks: [task("a", "assigned", "Write the release notes", files)], files });
-  for (const file of files) click([...view.host.querySelectorAll<HTMLElement>(".tile")].find((tile) => tile.dataset.member === file.path));
+  for (const file of files) click([...view.host.querySelectorAll<HTMLElement>("[data-member]")].find((tile) => tile.dataset.member === file.path));
   await shownIn(view.host, "conversation_fixture_3");
   click(view.host.querySelector('[data-agent-window-step="next"]'));
   await shownIn(view.host, "conversation_fixture_1");
@@ -338,7 +338,7 @@ test("‹ ›, Alt+J and Alt+K step round the open agents in the order they were
   chord("KeyK");
   await shownIn(view.host, "conversation_fixture_2");
   /* Opening one that is already open shows it where it stands. */
-  click([...view.host.querySelectorAll<HTMLElement>(".tile")].find((tile) => tile.dataset.member === files[0]!.path));
+  click([...view.host.querySelectorAll<HTMLElement>("[data-member]")].find((tile) => tile.dataset.member === files[0]!.path));
   await shownIn(view.host, "conversation_fixture_1");
   expect([...view.host.querySelectorAll("[data-open-agent]")].map((row) => row.getAttribute("data-open-agent"))).toEqual(["conversation_fixture_1", "conversation_fixture_2", "conversation_fixture_3"]);
 
@@ -359,7 +359,7 @@ test("Unlink removes the assignment by its strongest handle and says nothing sto
     unlink: async (taskId, ref) => { calls.push({ taskId, ref }); return answer; },
   };
   const view = mount({ tasks: [task("a", "assigned", "Repair old links", [file])], files: [file], assignments: ports });
-  click(view.host.querySelector(".tile"));
+  click(view.host.querySelector("[data-member]"));
   await shownIn(view.host);
   const unlink = () => {
     click(readerIn(view.host)!.querySelector("[data-reader-menu]"));
@@ -392,7 +392,7 @@ test("Link to another task lists the project's other tasks and records the link 
     files: [file],
     assignments: ports,
   });
-  click(view.host.querySelector(".tile"));
+  click(view.host.querySelector("[data-member]"));
   await shownIn(view.host);
   click(readerIn(view.host)!.querySelector("[data-reader-menu]"));
   click([...view.host.querySelectorAll('.menu .cm-quick [role="menuitem"]')].find((node) => node.getAttribute("aria-label")?.startsWith("Link to another task")));
@@ -465,7 +465,7 @@ test("Return undoes only what its own request opened: an agent the operator open
   const view = mount({ tasks: [task("t", "assigned", "Three conversations", [mine, a, b])], files: [mine, a, b] });
 
   /* The operator opened this one; a handoff to it leaves it theirs. */
-  click([...view.host.querySelectorAll<HTMLElement>(".tile")].find((tile) => tile.dataset.member === mine.path));
+  click([...view.host.querySelectorAll<HTMLElement>("[data-member]")].find((tile) => tile.dataset.member === mine.path));
   flushSync(() => { focusHandoffBus.board()!.moveTo(openDestination(mine, "attention_mine")); });
   flushSync(() => focusHandoffBus.board()!.returnFromHandoff!("attention_mine"));
   expect(readerByKey(view.host, "conversation_fixture_11")).toBeTruthy();
@@ -530,7 +530,7 @@ test("seventy open agents all stay mounted and remembered; a refused write keeps
 
   const refusing = { getItem: () => null, setItem: () => { throw new Error("quota exceeded"); } };
   const second = mount({ tasks: [task("a", "assigned", "One conversation", [files[0]!])], files: [files[0]!], readerStorage: refusing });
-  click(second.host.querySelector(".tile"));
+  click(second.host.querySelector("[data-member]"));
   await shownIn(second.host);
   expect([...second.host.querySelectorAll("[data-kanban-receipt].error .msg")].map((node) => node.textContent))
     .toContain("This browser refused to store the open conversation, so it won't reopen after a reload. It stays open on this page.");
@@ -539,7 +539,7 @@ test("seventy open agents all stay mounted and remembered; a refused write keeps
 test("the reader header keeps its title: no PID or Stop host in it, and no fold or full-pane control in the window", async () => {
   const file = conversation(15, { proc: "running", pid: 4401, activity: "live" });
   const view = mount({ tasks: [task("a", "assigned", "Running", [file])], files: [file] });
-  click(view.host.querySelector(".tile"));
+  click(view.host.querySelector("[data-member]"));
   const reader = await shownIn(view.host);
   const head = reader.querySelector(".conv-head")!;
   expect(head.textContent).not.toContain("PID");
@@ -553,6 +553,17 @@ test("the reader header keeps its title: no PID or Stop host in it, and no fold 
   /* Without a host this surface can stop, the menu offers none; the rendered
      browser evidence opens the item on a live host. */
   expect(items.some((text) => text.startsWith("Stop host"))).toBe(false);
+});
+
+test("the window's ⋯ adds another agent to the conversation's task: the window closes and the task's card takes the draft", async () => {
+  const file = conversation(16);
+  const asked: Array<{ id: string; title: string }> = [];
+  const view = mount({ tasks: [task("a", "assigned", "Repair old links", [file])], files: [file], onAddAgent: ({ id, title }) => asked.push({ id, title }) });
+  click(view.host.querySelector("[data-member]"));
+  click((await shownIn(view.host)).querySelector("[data-reader-menu]"));
+  click([...view.host.querySelectorAll('.menu [role="menuitem"]')].find((item) => item.textContent?.includes("Another agent on this task")));
+  expect(asked).toEqual([{ id: "task:a", title: "Repair old links" }]);
+  await until(() => !readerIn(view.host));
 });
 
 test("a conversation the Viewer is asked to open while the kanban shows opens in the agent window", async () => {
@@ -635,7 +646,7 @@ test.each([false, true])("a task's reader offers Retry only for its current laun
 
 /* A reload reads the address back, so a conversation the operator opened from a
    tile must be in it while it is open (the same typed entry a catalog click writes). */
-test("a tile's conversation types the address with one history entry, and a second tile moves it", async () => {
+test("a conversation row's conversation types the address with one history entry, and a second row moves it", async () => {
   const first = conversation(1);
   const second = conversation(2);
   const tasks = [task("a", "assigned", "Repair old links", [first, second])];
@@ -645,33 +656,33 @@ test("a tile's conversation types the address with one history entry, and a seco
   const before = dom.history.length;
   expect(dom.location.hash).toBe("");
 
-  const tiles = [...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>(".tile")];
-  expect(tiles.length).toBe(2);
-  click(tiles[0]);
+  const rows = [...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>("[data-member]")];
+  expect(rows.length).toBe(2);
+  click(rows[0]);
   await shownIn(host);
   expect(dom.location.hash).toBe("#c=conversation_fixture_1");
   expect(dom.history.state).toMatchObject({ llvFocus: { v: 1, conversationId: "conversation_fixture_1", path: first.path, project: "fixture" } });
   expect(dom.history.length).toBe(before + 1);
 
   /* The same conversation again coalesces; a different one is its own entry. */
-  click(tiles[0]);
+  click(rows[0]);
   expect(dom.history.length).toBe(before + 1);
-  click(tiles[1]);
+  click(rows[1]);
   expect(dom.location.hash).toBe("#c=conversation_fixture_2");
   expect(dom.history.length).toBe(before + 2);
 });
 
 /* The Overview board has no page handler for a closed reader, so the board takes
-   back the entry its own tile open wrote: a reload after the close stays on the
+   back the entry its own open wrote: a reload after the close stays on the
    Overview, with no conversation to reopen. */
-test("a tile opened on the Overview types the conversation's own project and its close takes it out of the address", async () => {
+test("a conversation row opened on the Overview types the conversation's own project and its close takes it out of the address", async () => {
   const first = conversation(1);
   const tasks = [task("a", "assigned", "Repair old links", [first])];
   const { host } = mount({ tasks, files: [first], overview: true });
   dom.history.replaceState(null, "", "/");
   expect(dom.location.hash).toBe("");
 
-  click([...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>(".tile")][0]);
+  click([...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>("[data-member]")][0]);
   const reader = await shownIn(host);
   expect(dom.location.hash).toBe("#c=conversation_fixture_1");
   expect(dom.history.state).toMatchObject({ llvFocus: { v: 1, conversationId: "conversation_fixture_1", project: "fixture" } });
@@ -690,7 +701,7 @@ test("a project board hands its closed reader to the page and leaves the address
   const closed: string[] = [];
   const { host } = mount({ tasks: [task("a", "assigned", "Repair old links", [first])], files: [first], onReaderClosed: (file) => closed.push(file.path) });
   dom.history.replaceState(null, "", "/");
-  click([...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>(".tile")][0]);
+  click([...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>("[data-member]")][0]);
   const reader = await shownIn(host);
   click(reader.querySelector("[data-reader-close]"));
   await until(() => !readerIn(host));

@@ -9,7 +9,7 @@ import { NextRequest } from "next/server";
 import { agentRegistry } from "@/lib/agent/registry";
 import { SEAT_DECISIONS_COLLECTION } from "@/lib/prototypeReview/seatRounds";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
-import { pipelineRegistryHealthAsync } from "@/lib/pipelines/store";
+import { pipelineRegistryHealthAsync, pipelineStandingDigest } from "@/lib/pipelines/store";
 import { bridgeReportLogSignature } from "@/lib/bridge/store";
 import { stateDir, statePath } from "@/lib/configDir";
 import { isDiskFullError, noteStateCommit, noteStateDiskFull, stateWriteHealth, STATE_DISK_FULL_FLOOR_BYTES, type StateWriteHealth } from "@/lib/state/diskFull";
@@ -837,7 +837,10 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
   // This live health poll must work while writes and durable events are refused.
   // Return before presence, scans, migrations and projection-worker transport.
   if (url.searchParams.get("view") === "storage-health") {
-    return Response.json({ ...currentWriteHealth(), registryIssues: await withViewerOperation("files.health", pipelineRegistryHealthAsync) }, { headers: { "Cache-Control": "no-store" } });
+    const registryIssues = await withViewerOperation("files.health", pipelineRegistryHealthAsync);
+    /* A pipeline write publishes no files revision, so a live page learns here that a lane moved. Health answers without it when the rows cannot be read. */
+    const laneStanding = await withViewerOperation("files.lane-standing", pipelineStandingDigest).catch(() => null);
+    return Response.json({ ...currentWriteHealth(), registryIssues, ...(laneStanding ? { laneStanding } : {}) }, { headers: { "Cache-Control": "no-store" } });
   }
   const browser = request instanceof NextRequest ? request : new NextRequest(request.url, { headers: request.headers });
   const notices = skipBootstrap || keysOwnerGate(browser) ? undefined : await secretRequestNotices();

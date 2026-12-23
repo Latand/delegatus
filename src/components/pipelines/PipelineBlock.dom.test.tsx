@@ -228,6 +228,29 @@ test("a paused pipeline keeps its held stage neutral without requesting attentio
   }
 });
 
+test.each(["card", "task"] as const)("a paused lane's committing stage draws no live pill in the %s, and no CPU queue", (density) => {
+  for (const lang of ["en", "uk"] as const) {
+    setLocale(lang);
+    const committing = (over: Partial<Pipeline>) => {
+      const base = searchPipeline();
+      return searchPipeline({ cursor: { stageId: "verify", state: "committing", input: null, activatedBy: null },
+        runs: base.runs.map((run) => run.stageId === "verify" ? { ...run, attempts: [run.attempts[0]!, { ...run.attempts[1]!, state: "committing" }] } : run), ...over } as Partial<Pipeline>);
+    };
+    const pillOf = (pipeline: Pipeline) => {
+      const host = mount(<PipelineBlock summary={summarizePipeline(pipeline)} density={density} nowMs={NOW_MS} />);
+      return { host, pill: host.querySelector('.pb-pill[data-stage="verify"]')! };
+    };
+    const running = pillOf(committing({})).pill;
+    expect([...running.classList]).toEqual(expect.arrayContaining(["tone-active", "st-committing"]));
+    const { host, pill } = pillOf(committing({ state: "paused", pausedState: "running", stateDetail: cpuQueueDetail(2, 7 * 60_000) }));
+    expect(pill.classList.contains("tone-active")).toBe(false);
+    expect(pill.classList.contains("st-committing")).toBe(false);
+    expect(pill.getAttribute("title")).toContain(translate(lang, "pipelineState.paused"));
+    expect(pill.getAttribute("title")).not.toContain(translate(lang, "kanban.graphState.committing"));
+    expect(host.querySelector("[data-cpu-queue]")).toBeNull();
+  }
+});
+
 test("the column-balance reader finds every stage pill through its current name element (#2299)", () => {
   const host = mount(<PipelineBlock summary={summarizePipeline(searchPipeline())} density="card" nowMs={NOW_MS} />);
   const pills = [...host.querySelectorAll<HTMLElement>(".pb-pill[data-stage]")];

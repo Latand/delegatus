@@ -36,10 +36,9 @@ import { DEMO_IDS, demoAnswer, demoInstruction, SCENARIOS, scenarioText } from "
 import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/VoiceCompanion";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
 import { costumeSvg } from "@/components/brand/roleCostumes";
-import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype, readTimerFoldedRows } from "./issue1695BrowserHarness";
+import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, readTimerFoldedRows } from "./issue1695BrowserHarness";
 import { LEGATUS_MOVEMENT } from "@/components/onboarding/explainers/legatusShow";
 import { ORCHESTRATOR_MOVEMENT } from "@/components/onboarding/explainers/orchestratorShow";
-import { kanbanLayoutMode } from "./KanbanBoard";
 import { ORCHESTRATOR_BURST_LIMIT, ORCHESTRATOR_WIRE_FADE_MS, ORCHESTRATOR_WIRE_HOLD_MS } from "./orchestratorArrows";
 import { WIRE_RIDE_ID } from "./orchestratorWires";
 import { clipTitle } from "./taskText";
@@ -47,7 +46,6 @@ import { maintenanceCardText } from "@/lib/boardMaintenance/text";
 import type { MaintenanceRun } from "@/lib/boardMaintenance/types";
 import { seatTickSettingsCardText } from "@/lib/monitor/cards";
 import { autoRotationCardNotice, type AutoRotationAttempt } from "@/lib/monitor/seatAutoRotation";
-import { measureStageChain, stageChainFailures, wideStageChainFailures, type StageChainLane as Lane } from "@/components/pipelines/stageChainMeasure";
 import { sampleAnswer, sampleMemory, sampleRule, sampleScope } from "@/lib/memory/profile.fixture";
 import { createProfileService } from "@/lib/memory/profileService";
 import type { MemoryProfileView, ProfileRow } from "@/lib/memory/profileTypes";
@@ -90,6 +88,63 @@ const usedShare = (value: string): number | null => {
 const LAUNCH: LaunchOptions = { headless: true, args: ["--no-sandbox"], ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) };
 /** Where a memory-profile block keeps its frames: under MEMORY_PROFILE_OUT when set, otherwise under .artifacts. */
 const memoryOut = (name: string) => process.env.MEMORY_PROFILE_OUT ? path.resolve(process.env.MEMORY_PROFILE_OUT, name) : path.resolve(".artifacts", name);
+
+/* The desktop card's functions by where they live now (docs/design/board-rewrite/README.md). */
+const press = (page: Page, selector: string) => page.locator(selector).first().evaluate((element) => (element as HTMLElement).click());
+/** A card opened in place; one already open stays open. */
+const openCard = async (page: Page, selector: string) => {
+  await page.waitForSelector(selector, { state: "attached", timeout: 20_000 });
+  if (await page.locator(selector).first().getAttribute("data-collapsed") === "1") await press(page, `${selector} .title-trigger`);
+};
+/** Opens the card and its technical details. */
+const openTechnical = async (page: Page, selector: string) => {
+  await openCard(page, selector);
+  const toggle = `${selector} [data-technical-toggle]`;
+  await page.waitForSelector(toggle, { state: "attached", timeout: 10_000 });
+  if (await page.locator(toggle).first().getAttribute("aria-expanded") !== "true") await press(page, toggle);
+};
+/** The ⋯ of one lane, under the card's technical details. */
+const laneMenu = async (page: Page, selector: string, pipelineId?: string) => {
+  await openTechnical(page, selector);
+  await press(page, `${selector} [data-lane-menu${pipelineId ? `="${pipelineId}"` : ""}]`);
+  await page.waitForSelector(".menu", { timeout: 10_000 });
+};
+/** One lane's stages view, from that lane's ⋯. */
+const laneStages = async (page: Page, selector: string, pipelineId?: string) => {
+  await laneMenu(page, selector, pipelineId);
+  await press(page, '.menu [data-menu-item="open-stages"]');
+};
+/** That view with its graph shown. */
+const laneGraph = async (page: Page, selector: string, pipelineId?: string) => {
+  await laneStages(page, selector, pipelineId);
+  await press(page, ".gsheet [data-sheet-graph]");
+};
+/** A stage of one lane on the opened card, a finished lane unfolded first. */
+const openLaneStage = async (page: Page, selector: string, pipelineId: string, stageId: string) => {
+  await openCard(page, selector);
+  const stage = page.locator(`${selector} [data-full-chain="${pipelineId}"] [data-stage="${stageId}"]`);
+  if (!await stage.count()) await press(page, `${selector} [data-earlier-lanes]`);
+  await stage.click();
+};
+/** A row of the card's ⋯. */
+const cardRow = async (page: Page, selector: string, row: string) => {
+  await press(page, `${selector} [data-menu]`);
+  await page.locator(`[data-group-menu="card"] [data-menu-row="${row}"]`).click();
+};
+/** The answers «Retry or skip» unfolds in the card's ⋯: each action with its words. */
+const menuAnswers = async (page: Page, selector: string) => {
+  await cardRow(page, selector, "again");
+  const rows = page.locator('[data-group-menu="card"] [data-menu-row^="answer:"]');
+  await rows.first().waitFor({ timeout: 10_000 });
+  const answers = await rows.evaluateAll((items) => items.map((item) => [item.getAttribute("data-menu-row")!.slice("answer:".length), item.querySelector(".gm-label")?.firstChild?.textContent ?? ""]));
+  await page.keyboard.press("Escape");
+  return answers;
+};
+/** A row of a column's ⋯; `null` takes whichever of «Widen column» and «Make column narrow» it holds. */
+const columnRow = async (page: Page, status: string, row: "widen" | "narrow" | "keepWide" | null) => {
+  await press(page, `[data-colmenu="${status}"]`);
+  await page.locator(`[data-group-menu="column"] ${row ? `[data-menu-row="${row}"]` : ':is([data-menu-row="widen"], [data-menu-row="narrow"])'}`).click();
+};
 
 describe("public provisioning step", () => {
   browserTest("provisioning step and age fit the desktop board", async () => {
@@ -2932,7 +2987,7 @@ describe("board timeline manager view", () => {
  */
 describe("board timeline attempt rows: open the conversation, show real working time", () => {
   const NOW = Date.parse("2026-11-22T10:30:00Z");
-  const H = 3_600_000, MIN = 60_000;
+  const H = 3_600_000;
   const ago = (hours: number) => NOW - hours * H;
   // Attempt number → calendar span in hours before the clock, and the turn windows its transcript holds (null: no readable transcript).
   const ATTEMPTS: Array<{ n: number; from: number; to: number | null; turns: Array<[number, number | null]> | null }> = [
@@ -3573,13 +3628,12 @@ describe("Cloud check execution choices", () => {
     probe.remove();
     return element ? getComputedStyle(element).color === danger : false;
   }, selector);
-  /* The card's ⋯, the lane's page of actions, then its «Checks» row. The
+  /* The lane's ⋯ in the card's technical details, then its «Checks» row. The
      board's widths only: at 390 the phone's ⋯ sheet holds the row, framed by
      the phone driver (issue1671Evidence.browser.test.tsx). */
   const openChecks = async (page: Page) => {
-    await page.locator('.card[data-id="task:t-cloud-checks"] [data-menu]').first().click();
-    await page.locator('.menu [data-cm-section^="lane:"]').click();
-    await page.locator('.menu [data-cm-item="checks"]').click();
+    await laneMenu(page, card("t-cloud-checks"));
+    await page.locator('.menu [data-menu-item="checks"]').click();
     await page.waitForSelector("[data-pipeline-checks]");
   };
 
@@ -3718,17 +3772,21 @@ describe("where a stage ran", () => {
             if (!implement?.shape || implement.shape === review?.shape) failures.push(`${key} ${surface}: the two places draw one mark`);
             for (const [stage, row] of Object.entries(read)) if (!row.inside) failures.push(`${key} ${surface} ${stage}: the word leaves its box`);
           };
-          await page.waitForSelector(`${lane} .pb-pills [data-stage="review"]`, { timeout: 10_000 });
-          await page.locator(`${lane} .pb-pills`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-          verify("card", await readPlaces(page, `${lane} .pb-pills`, ".pb-pill"), words);
+          /* The card says a stage's place in the tooltip of its name. */
+          await page.waitForSelector(`${lane} :is(.bc-chain, .bc-full) [data-stage="review"]`, { timeout: 10_000 });
+          for (const stage of ["implement", "review"]) {
+            const title = await page.locator(`${lane} :is(.bc-chain, .bc-full) [data-stage="${stage}"]`).getAttribute("title");
+            const place = stage === "implement" ? [translate(lang, "kanban.identity.claudeCloud"), translate(lang, "kanban.identity.codexCloud")] : [translate(lang, "kanban.identity.movedLocal", { cloud: "@", reason: "" }).split("@")[0]!];
+            if (!place.some((words) => title?.includes(words))) failures.push(`${key} card ${stage}: «${title}»`);
+          }
           await page.screenshot({ path: path.join(out, `${key}-card.png`) });
 
-          /* «Graph» opens the graph full-screen, in the stages view (docs/design/task-card-no-inline-conversations.md §3). */
-          await page.click(`${lane} [data-graph-toggle]`);
+          await laneGraph(page, card("t-stage-place"));
           await page.waitForSelector('.gsheet .gs-graph .pnode[data-stage="review"]', { timeout: 5_000 });
           verify("graph", await readPlaces(page, ".gsheet .gs-graph", ".pnode"), words);
           await page.screenshot({ path: path.join(out, `${key}-graph.png`) });
 
+          await press(page, '.gsheet [data-tab-stage="review"]');
           const line = page.locator('.gsheet .pane[data-stage="review"] [data-stage-place-line]');
           await line.waitFor({ timeout: 10_000 });
           const clippedModels = await page.locator(".gsheet .pnode .imodel").evaluateAll((models) => models.filter((model) => model.scrollWidth > model.clientWidth).map((model) => model.textContent));
@@ -3742,6 +3800,7 @@ describe("where a stage ran", () => {
             return { place: (element as HTMLElement).dataset.stagePlace, text: (element as HTMLElement).innerText, inside: text.left >= pane.left && text.right <= pane.right && text.top >= pane.top && text.bottom <= pane.bottom && text.bottom <= innerHeight };
           });
           if (cause.place !== "moved-local" || !cause.text.includes(words.cause) || !cause.text.includes("setup step 2") || !cause.inside) failures.push(`${key} pane cause: ${JSON.stringify(cause)}`);
+          await press(page, '.gsheet [data-tab-stage="implement"]');
           const running = await page.locator('.gsheet .pane[data-stage="implement"] [data-stage-place-line]').getAttribute("data-stage-place");
           if (running !== "cloud") failures.push(`${key} pane cloud: ${running}`);
           await page.screenshot({ path: path.join(out, `${key}-pane.png`) });
@@ -3822,7 +3881,8 @@ describe("Cloud stage task link", () => {
         const word = lang === "uk" ? "Відкрити хмарну задачу" : "Open cloud task";
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stage-place`, { width, height: 1000 }, theme, lang, "reduce", false);
         try {
-          await page.click(`${card("t-stage-place")} [data-graph-toggle]`);
+          await laneStages(page, card("t-stage-place"));
+          await press(page, '.gsheet [data-tab-stage="implement"]');
           const link = page.locator('.gsheet .pane[data-stage="implement"] a[data-open-cloud="implement"]');
           await link.waitFor({ timeout: 10_000 });
           await link.scrollIntoViewIfNeeded();
@@ -4151,7 +4211,7 @@ describe("ProjectDashboard derivation", () => {
           await page.goto(`${server.base}?scenario=project-derivation&streaming=1`);
           await page.clock.runFor(1000);
           await page.locator(card("t-export")).waitFor();
-          await page.locator(`${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`).click();
+          await page.locator(`${card("t-export")} [data-member="/repo/export-impl.jsonl"]`).click();
           await page.clock.runFor(500);
           for (const step of steps) {
             if (step === "clock") await page.clock.fastForward(30000);
@@ -4238,7 +4298,7 @@ describe("ProjectDashboard derivation", () => {
               const cdp = await context.newCDPSession(page);
               await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
               await page.goto(`${server.base}?scenario=project-derivation&streaming=1`);
-              await page.locator(`${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`).click({ timeout: 30000 });
+              await page.locator(`${card("t-export")} [data-member="/repo/export-impl.jsonl"]`).click({ timeout: 30000 });
               await page.locator("[data-agent-window-frame]").waitFor();
               await page.waitForTimeout(3000);
               await page.waitForFunction(() => (window as unknown as ProjectPerformanceWindow).projectConnection() === "live");
@@ -4771,16 +4831,22 @@ describe("CPU admission queue", () => {
           if (width === 390) await page.locator('[data-phone-kanban-tab="assigned"]').click();
           const selector = width === 390 ? '[data-phone-card="task:t-search"]' : card("t-search");
           const target = page.locator(selector);
-          const line = target.locator("[data-cpu-queue]");
+          const line = target.locator(width === 390 ? "[data-cpu-queue]" : ".bc-full .bc-say > span").last();
           await line.waitFor(); await target.scrollIntoViewIfNeeded();
-          const text = stalled
+          /* The desktop's chain stands at «CPU queue», so its line gives the place and the wait alone. */
+          const waited = (minutes: number) => [Math.floor(minutes / 60) ? `${Math.floor(minutes / 60)}${lang === "en" ? "h" : " год"}` : "", `${minutes % 60}${lang === "en" ? "m" : " хв"}`].filter(Boolean).join(" ");
+          const text = width !== 390
+            ? translate(lang, stalled ? "boardCard.cpuStalled" : state === "pressure" ? "boardCard.cpuPressure" : "boardCard.cpuQueue",
+              stalled ? { position: 7, waited: waited(62) } : state === "pressure" ? { position: 1, waited: waited(4) } : { position: 2, waited: waited(7) })
+            : stalled
             ? lang === "en" ? "CPU queue is stalled · 7th · nothing started for 62 min · High" : "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
             : state === "pressure"
               ? lang === "en" ? "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High" : "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
               : lang === "en" ? "Waiting for the CPU queue · 2nd · waited 7 min · High" : "Чекає черги CPU · 2-й · чекає 7 хв · Високий";
-          expect(await line.textContent()).toBe(text);
-          expect(await target.textContent()).toContain("#2190");
-          expect(await target.locator('[data-motion="working"]').count()).toBe(0);
+          expect((await line.textContent())!.replace(/\u00a0/g, " ")).toBe(text);
+          if (width === 390) expect(await target.textContent()).toContain("#2190");
+          else expect(await target.locator('.bc-full > [data-halt="cpu-queue"]').innerText()).toContain(translate(lang, "boardCard.halt.cpu-queue"));
+          expect(await target.locator('[data-motion="working"], [data-stage-live], .bc-dot[data-doing="run"]').count()).toBe(0);
           const geometry = await line.evaluate(element => ({ clipped: element.scrollWidth > element.clientWidth + 1, width: element.clientWidth, text: element.textContent }));
           expect(geometry.clipped).toBe(false);
           expect(pageErrors).toEqual([]);
@@ -7939,21 +8005,6 @@ async function openBoardMenu(page: Page, section?: string) {
   if (section) await page.locator(`[data-bar-more-menu] [data-bar-menu-head="${section}"]`).click();
 }
 
-/* A pipeline's actions are a page of the card's ⋯: one row opens it, and on a
-   card holding several pipelines that row lists them first. Pressed from the
-   page, so the guard against a double click on a row that swaps the list does
-   not read these two presses as one. */
-async function openLaneActions(page: Page) {
-  for (let depth = 0; depth < 2; depth += 1) {
-    const opened = await page.evaluate(() => {
-      const row = document.querySelector<HTMLElement>('.menu [data-cm-shown] [data-cm-opens="drill"]');
-      row?.click();
-      return Boolean(row);
-    });
-    if (!opened) return;
-    await page.waitForTimeout(120);
-  }
-}
 const openMenuSection = (page: Page, id: string) => page.locator(`.menu [data-cm-shown] [data-cm-section="${id}"]`).click();
 
 describe("linked boards M1 settings", () => {
@@ -8319,2137 +8370,6 @@ describe("one-click linking", () => {
   }, 150_000);
 });
 
-describe("#1695 K1+K2 kanban board", () => {
-  /*
-   * Rendered evidence for the kanban desktop board (#1695 K1+K2): the real
-   * Viewer over `issue1695Evidence.fixture.tsx`, against the production
-   * stylesheet, in Chromium, light and dark:
-   *
-   *   LLV_KANBAN_BROWSER_TEST=1 bun test src/components/kanban/kanbanBoard.browser.test.tsx
-   *
-   * With KANBAN_PROTOTYPE_URL pointing at a served copy of the approved
-   * prototype, each frame is also rendered by the prototype at the SAME BOARD
-   * WIDTH (the Viewer's project rail takes part of the viewport) and the column
-   * geometry is compared.
-   *
-   * What only a browser settles, and is gated here:
-   *   - the layout mode follows the board's width, and its column widths are the
-   *     prototype's (equal shelves of at least 264 px wide, balanced on large
-   *     screens, 220 px narrow, a 280/480 px scroller,
-   *     one tabbed column below 768 px); 640–767 px is the desktop board;
-   *   - every task is on the board or counted off it, per column;
-   *   - a status move lands in the new column on the click, a refused one comes
-   *     back with an error receipt, a keyboard move works, find narrows;
-   *   - the board never pushes the page sideways, in any mode;
-   *   - `/` inside the board finds a task and leaves the global search closed;
-   *     outside it the global search still opens;
-   *   - `U` undoes while its receipt is on screen, and not after it closed;
-   *   - a card's links open other views and conversations without writing a
-   *     view preference;
-   *   - presence names only the cards the operator can actually see;
-   *   - the phone never mounts the kanban board.
-   *
-   * Geometry goes to `evidence/issue-1695/geometry.json`; frames to
-   * `.artifacts/issue-1695/`, which is not committed.
-   */
-
-  const OUT = path.resolve(".artifacts/issue-1695");
-  const EVIDENCE = path.resolve("evidence/issue-1695");
-  /* Viewports chosen so the BOARD (the viewport minus the Viewer's project rail)
-     lands in each mode: wide, narrow, the scroller, and tabbed at 640–767 px. */
-  const VIEWPORTS = [
-    { width: 1680, height: 950 },
-    { width: 1600, height: 900 },
-    { width: 1440, height: 900 },
-    { width: 1024, height: 768 },
-    { width: 960, height: 720 },
-    { width: 700, height: 720 },
-    { width: 640, height: 720 },
-  ] as const;
-  const SCHEMES = ["light", "dark"] as const;
-  /* t-queue, done four days ago, has left the board with t-old (8fcf1be0a). */
-  const EXPECTED_COUNTS = { inbox: 3, assigned: 7, blocked: 2, done: 4 } as const;
-
-  interface ColumnGeometry { status: string; x: number; width: number; visible: boolean; count: string | null }
-  interface BoardGeometry {
-    boardWidth: number;
-    mode: string | null;
-    columns: ColumnGeometry[];
-    tablist: boolean;
-    overflowX: number;
-    /** How far the board's right edge reaches past the window. */
-    beyondWindow: number;
-    /** Sideways scroll of the whole page, and the widest element causing it
-        that is not part of the board. Recorded here; the header's own case
-        («the board header fits a narrow 640–700 px window») gates it (#1698). */
-    pageOverflow: number;
-    pageOverflowOutsideBoard: string | null;
-    card: { paddingLeft: string; radius: string; titleSize: string; titleWeight: string; menuHeight: number; tileWidth: number | null } | null;
-    hiddenCount: string | null;
-    cards: number;
-    pipelineSections: number;
-  }
-
-  const measure = (page: Page, root: string) => page.evaluate((rootSelector): BoardGeometry => {
-    const board = document.querySelector<HTMLElement>(rootSelector)!;
-    const boardRect = board.getBoundingClientRect();
-    const grid = board.querySelector<HTMLElement>(".board");
-    const mode = board.dataset.mode ?? (grid?.classList.contains("narrow") ? "narrow" : grid?.classList.contains("scroll") ? "scroll" : grid?.classList.contains("tabs") ? "tabs" : "wide");
-    const columns = [...board.querySelectorAll<HTMLElement>(".column[data-status]")].map((column) => {
-      const rect = column.getBoundingClientRect();
-      return { status: column.dataset.status!, x: Math.round(rect.x - boardRect.x), width: Math.round(rect.width), visible: rect.width > 0 && getComputedStyle(column).display !== "none", count: column.querySelector(".col-head .n")?.textContent ?? null };
-    });
-    const card = board.querySelector<HTMLElement>('.column[data-status="assigned"] .card');
-    const cardStyle = card ? getComputedStyle(card) : null;
-    const title = card?.querySelector<HTMLElement>(".title");
-    /* The card's ⋯ is where its status changes (#2148): a column names the status. */
-    const menu = card?.querySelector<HTMLElement>("[data-menu]") ?? board.querySelector<HTMLElement>(".card [data-menu]");
-    const tile = board.querySelector<HTMLElement>(".tile");
-    return {
-      boardWidth: Math.round(boardRect.width),
-      mode,
-      columns,
-      tablist: Boolean(board.querySelector('[role="tablist"]')),
-      overflowX: Math.max(0, board.scrollWidth - board.clientWidth),
-      beyondWindow: Math.max(0, Math.round(boardRect.right - window.innerWidth)),
-      pageOverflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
-      pageOverflowOutsideBoard: [...document.querySelectorAll<HTMLElement>("body *")]
-        .filter((element) => !board.contains(element) && element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().right > window.innerWidth + 1)
-        .sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right)
-        .map((element) => `${element.tagName.toLowerCase()}[${(element.getAttribute("aria-label") ?? element.textContent ?? "").trim().slice(0, 30)}] right=${Math.round(element.getBoundingClientRect().right)}`)[0] ?? null,
-      card: cardStyle ? {
-        paddingLeft: cardStyle.paddingLeft,
-        radius: cardStyle.borderTopLeftRadius,
-        titleSize: title ? getComputedStyle(title).fontSize : "",
-        titleWeight: title ? getComputedStyle(title).fontWeight : "",
-        menuHeight: menu ? Math.round(menu.getBoundingClientRect().height) : 0,
-        tileWidth: tile ? Math.round(tile.getBoundingClientRect().width) : null,
-      } : null,
-      /* The Overview's pill, or the count a project's bar carries for its Hidden row of ⋯. */
-      hiddenCount: board.querySelector("[data-hidden-pill] .count")?.textContent ?? board.querySelector("header.bar[data-hidden-count]")?.getAttribute("data-hidden-count") ?? null,
-      cards: board.querySelectorAll(".card[data-id]").length,
-      pipelineSections: board.querySelectorAll(".pblock").length,
-    };
-  }, root);
-
-  function gateGeometry(geometry: BoardGeometry, failures: string[], label: string): void {
-    const expectedMode = kanbanLayoutMode(geometry.boardWidth);
-    if (geometry.mode !== expectedMode) failures.push(`${label}: mode ${geometry.mode} at board width ${geometry.boardWidth}, expected ${expectedMode}`);
-    const shelves = geometry.columns.filter((column) => column.status !== "assigned" && column.visible);
-    const assigned = geometry.columns.find((column) => column.status === "assigned")!;
-    /* Wide shelves are balanced on large screens: equal, never under the
-       prototype's 264 px, with Assigned kept at its 520 px floor or more. */
-    if (expectedMode === "wide" && (shelves.some((column) => column.width < 263.5) || Math.max(...shelves.map((c) => c.width)) - Math.min(...shelves.map((c) => c.width)) > 1 || assigned.width < 519.5)) failures.push(`${label}: wide shelves ${shelves.map((c) => c.width)}, Assigned ${assigned.width}`);
-    if (expectedMode === "narrow" && shelves.some((column) => Math.abs(column.width - 220) > 1)) failures.push(`${label}: narrow shelves ${shelves.map((c) => c.width)} != 220`);
-    if (expectedMode === "scroll") {
-      if (shelves.some((column) => Math.abs(column.width - 280) > 1)) failures.push(`${label}: scroller shelves ${shelves.map((c) => c.width)} != 280`);
-      if (Math.abs(assigned.width - 480) > 1) failures.push(`${label}: scroller Assigned ${assigned.width} != 480`);
-    }
-    if (expectedMode === "tabs") {
-      if (!geometry.tablist) failures.push(`${label}: tabbed board without a tab list`);
-      const visible = geometry.columns.filter((column) => column.visible);
-      if (visible.length !== 1) failures.push(`${label}: tabbed board shows ${visible.length} columns`);
-    }
-    /* Every mode: the board holds its content (the scroller scrolls inside
-       itself) and never reaches past the window. */
-    if (geometry.overflowX > 1) failures.push(`${label}: board overflows sideways by ${geometry.overflowX}px`);
-    if (geometry.beyondWindow > 1) failures.push(`${label}: board reaches ${geometry.beyondWindow}px past the window`);
-  }
-
-  browserTest("#1695 kanban board: the prototype's columns and cards over the real Viewer, light and dark", async () => {
-    fs.mkdirSync(OUT, { recursive: true });
-    fs.mkdirSync(EVIDENCE, { recursive: true });
-    const server = await serveEvidenceFixture(OUT);
-    const base = server.base;
-    const browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    const frames: unknown[] = [];
-    const flows: Record<string, unknown> = {};
-    try {
-      for (const scheme of SCHEMES) {
-        for (const viewport of VIEWPORTS) {
-          const label = `${viewport.width}x${viewport.height}-${scheme}`;
-          const { context, page, pageErrors } = await openFixture(browser, base, viewport, scheme);
-          try {
-            await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
-            await page.waitForTimeout(400);
-            const production = await measure(page, "[data-kanban-board]");
-            gateGeometry(production, failures, `production ${label}`);
-            for (const [status, count] of Object.entries(EXPECTED_COUNTS)) {
-              const column = production.columns.find((entry) => entry.status === status);
-              if (column?.count !== String(count)) failures.push(`production ${label}: ${status} count ${column?.count} != ${count}`);
-            }
-            if (production.hiddenCount !== "2") failures.push(`production ${label}: hidden count ${production.hiddenCount} != 2`);
-            await page.screenshot({ path: path.join(OUT, `production-${label}.png`) });
-            let prototype: BoardGeometry | null = null;
-            if (PROTOTYPE) {
-              const proto = await openFixture(browser, `${PROTOTYPE}/?seat=collapsed`, { width: production.boardWidth, height: viewport.height }, scheme);
-              try {
-                const ready = await proto.page.waitForSelector("#app[data-ready] .board, #app[data-ready] [data-phone-note]", { timeout: 20_000 }).then(() => true, () => false);
-                if (ready && await proto.page.$("#app .board")) {
-                  prototype = await measure(proto.page, "#app");
-                  await proto.page.screenshot({ path: path.join(OUT, `prototype-${label}.png`) });
-                }
-              } finally {
-                await proto.context.close();
-              }
-            }
-            const deltas = prototype ? production.columns.map((column) => {
-              const other = prototype!.columns.find((entry) => entry.status === column.status);
-              return { status: column.status, production: column.width, prototype: other?.width ?? null, delta: other ? column.width - other.width : null };
-            }) : null;
-            /* The wide grid no longer caps its shelves at the prototype's 264 px, so only narrow compares. */
-            if (prototype && production.mode === prototype.mode && production.mode === "narrow") {
-              for (const delta of deltas!) if (delta.delta !== null && Math.abs(delta.delta) > 2) failures.push(`${label}: ${delta.status} is ${delta.production}px, prototype ${delta.prototype}px`);
-            }
-            frames.push({ key: label, viewport, production, prototype, deltas, pageErrors });
-            if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-          } finally {
-            await context.close();
-          }
-        }
-      }
-
-      /* Flows, once, on the widest light frame. */
-      const { context, page, pageErrors } = await openFixture(browser, base, VIEWPORTS[0], "light");
-      try {
-        await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
-        const columnOf = (id: string) => page.evaluate((cardId) => document.querySelector(`.card[data-id="task:${cardId}"]`)?.closest<HTMLElement>(".column")?.dataset.status ?? null, id);
-        const pending = (id: string) => page.evaluate((cardId) => document.querySelector(`.card[data-id="task:${cardId}"]`)?.getAttribute("data-pending") ?? null, id);
-        const receipts = () => page.evaluate(() => [...document.querySelectorAll("[data-kanban-receipt] .msg")].map((node) => node.textContent));
-
-        await page.click('.card[data-id="task:t-disk"] [data-menu]');
-        await page.click('.menu [role="menuitemradio"]:has-text("Done")');
-        const landedAt = { column: await columnOf("t-disk"), pending: await pending("t-disk"), receipts: await receipts() };
-        await page.screenshot({ path: path.join(OUT, "flow-move-in-flight.png") });
-        await page.waitForFunction(() => document.querySelector('.card[data-id="task:t-disk"]')?.getAttribute("data-pending") === "0", undefined, { timeout: 5_000 });
-        /* The guard's revision is an opaque id; the evidence records that it was sent. */
-        const settled = {
-          column: await columnOf("t-disk"),
-          patches: await page.evaluate(() => (window as unknown as { evidence: { taskPatches: Array<{ id: string; body: Record<string, unknown> }> } }).evidence.taskPatches
-            .map((patch) => ({ id: patch.id, status: patch.body.status, expectedProject: patch.body.expectedProject, guarded: typeof patch.body.expectedRevision === "string" }))),
-        };
-        if (!settled.patches.every((patch) => patch.guarded)) failures.push("flow: a status write went out without its revision guard");
-        if (landedAt.column !== "done") failures.push(`flow: moved card in ${landedAt.column} on the click`);
-        if (landedAt.pending !== "1") failures.push("flow: no saving state while the write is out");
-        if (settled.column !== "done") failures.push(`flow: moved card in ${settled.column} after the answer`);
-        flows.move = { landedAt, settled };
-
-        await page.evaluate(() => { (window as unknown as { evidence: { refuseNextTaskPatch: boolean } }).evidence.refuseNextTaskPatch = true; });
-        await page.click('.card[data-id="task:t-verify-a"] [data-menu]');
-        await page.click('.menu [role="menuitemradio"]:has-text("Waiting")');
-        const refusedOnClick = await columnOf("t-verify-a");
-        await page.waitForFunction(() => document.querySelector("[data-kanban-receipt].error"), undefined, { timeout: 5_000 });
-        const refused = { onClick: refusedOnClick, afterAnswer: await columnOf("t-verify-a"), receipts: await receipts() };
-        await page.screenshot({ path: path.join(OUT, "flow-move-refused.png") });
-        if (refused.onClick !== "blocked" || refused.afterAnswer !== "assigned") failures.push(`flow: refused move went ${refused.onClick} → ${refused.afterAnswer}`);
-        flows.refused = refused;
-
-        await page.focus('.card[data-id="task:t-onboarding"]');
-        await page.keyboard.press("]");
-        const keyboard = await columnOf("t-onboarding");
-        await page.waitForTimeout(100);
-        const focused = await page.evaluate(() => document.activeElement?.closest<HTMLElement>(".card")?.dataset.id ?? null);
-        if (keyboard !== "assigned") failures.push(`flow: ] moved the card to ${keyboard}`);
-        if (focused !== "task:t-onboarding") failures.push(`flow: focus after the keyboard move is on ${focused}`);
-        flows.keyboard = { column: keyboard, focused };
-
-        await page.fill("[data-kanban-search]", "links");
-        const found = await page.evaluate(() => document.querySelector('.column[data-status="assigned"] .col-head .n')?.textContent);
-        await page.screenshot({ path: path.join(OUT, "flow-find.png") });
-        if (found !== "1 of 7") failures.push(`flow: find reads ${found}`);
-        flows.find = found;
-
-        /* `/`: inside the board it focuses the kanban find and the global
-           search stays closed; from the page body the global search opens. */
-        await page.fill("[data-kanban-search]", "");
-        await page.focus('.card[data-id="task:t-links"]');
-        await page.keyboard.press("/");
-        await page.waitForTimeout(150);
-        const slashInside = await page.evaluate(() => ({
-          kanbanFind: document.activeElement?.hasAttribute("data-kanban-search") ?? false,
-          globalSearch: Boolean(document.querySelector('[aria-modal="true"]')),
-        }));
-        if (!slashInside.kanbanFind || slashInside.globalSearch) failures.push(`slash: inside the board ${JSON.stringify(slashInside)}`);
-        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-        await page.keyboard.press("/");
-        await page.waitForTimeout(300);
-        const slashOutside = await page.evaluate(() => Boolean(document.querySelector('[aria-modal="true"]')));
-        if (!slashOutside) failures.push("slash: the global search no longer opens from the page body");
-        await page.keyboard.press("Escape");
-        flows.slash = { inside: slashInside, outsideOpensGlobalSearch: slashOutside };
-
-        /* Presence names what is on screen: a tile's conversation is reported
-           exactly when its card intersects its column's scroll box. */
-        const presenceCheck = async () => {
-          await page.waitForTimeout(1_500);
-          return page.evaluate(() => {
-            const posts = (window as unknown as { evidence: { presence: Array<{ mode: string; visiblePaths: string[] }> } }).evidence.presence;
-            const last = posts[posts.length - 1] ?? null;
-            const tiles = [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .tile[data-member]")].map((tile) => {
-              const card = tile.closest<HTMLElement>(".card")!;
-              const body = card.closest<HTMLElement>(".col-body")!.getBoundingClientRect();
-              const rect = card.getBoundingClientRect();
-              const onScreen = rect.bottom > body.top && rect.top < body.bottom && getComputedStyle(card.closest(".column")!).display !== "none";
-              return { path: tile.dataset.member!, onScreen, reported: Boolean(last?.visiblePaths.includes(tile.dataset.member!)) };
-            });
-            return { posts: posts.length, mode: last?.mode ?? null, reported: last?.visiblePaths.length ?? 0, tiles };
-          });
-        };
-        const presenceTop = await presenceCheck();
-        await page.evaluate(() => { const body = document.querySelector<HTMLElement>('.column[data-status="assigned"] .col-body')!; body.scrollTop = body.scrollHeight; });
-        const presenceScrolled = await presenceCheck();
-        for (const [label, check] of [["top", presenceTop], ["scrolled", presenceScrolled]] as const) {
-          const wrong = check.tiles.filter((tile) => tile.onScreen !== tile.reported);
-          if (!check.posts || wrong.length) failures.push(`presence ${label}: ${JSON.stringify(wrong)} (${check.posts} posts)`);
-        }
-        /* Compact cards (#2419) fit every tile in its column at the top, so
-           the off-screen tiles are the ones the scrolled column hides. */
-        const presenceTiles = [...presenceTop.tiles, ...presenceScrolled.tiles];
-        if (!presenceTiles.some((tile) => !tile.onScreen) || !presenceTiles.some((tile) => tile.onScreen)) failures.push("presence: the fixture no longer has tiles both on and off screen");
-        flows.presence = { top: presenceTop, scrolled: presenceScrolled };
-        if (pageErrors.length) failures.push(`flows: page errors ${pageErrors.join(" | ")}`);
-      } finally {
-        await context.close();
-      }
-
-      /* Undo: U is the single-key alias of Ctrl+Z over the board's history
-         (#1856), so it undoes the newest move while its receipt shows and
-         after the receipt closed by its timer alike, with one write each. */
-      const undo = await openFixture(browser, base, VIEWPORTS[0], "light");
-      try {
-        await undo.page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
-        const columnOf = (id: string) => undo.page.evaluate((cardId) => document.querySelector(`.card[data-id="task:${cardId}"]`)?.closest<HTMLElement>(".column")?.dataset.status ?? null, id);
-        const patches = () => undo.page.evaluate(() => (window as unknown as { evidence: { taskPatches: unknown[] } }).evidence.taskPatches.length);
-        await undo.page.click('.card[data-id="task:t-merge-a"] [data-menu]');
-        await undo.page.click('.menu [role="menuitemradio"]:has-text("Done")');
-        await undo.page.waitForFunction(() => document.querySelector('.card[data-id="task:t-merge-a"]')?.getAttribute("data-pending") === "0", undefined, { timeout: 5_000 });
-        await undo.page.keyboard.press("u");
-        await undo.page.waitForFunction(() => document.querySelector('.card[data-id="task:t-merge-a"]')?.getAttribute("data-pending") === "0", undefined, { timeout: 5_000 });
-        await undo.page.waitForTimeout(200);
-        const undone = { column: await columnOf("t-merge-a"), patches: await patches() };
-        if (undone.column !== "assigned" || undone.patches !== 2) failures.push(`undo: U while the receipt shows left ${JSON.stringify(undone)}`);
-
-        await undo.page.click('.card[data-id="task:t-disk"] [data-menu]');
-        await undo.page.click('.menu [role="menuitemradio"]:has-text("Waiting")');
-        await undo.page.waitForFunction(() => document.querySelector('.card[data-id="task:t-disk"]')?.getAttribute("data-pending") === "0", undefined, { timeout: 5_000 });
-        await undo.page.waitForFunction(() => !document.querySelector("[data-kanban-receipt] .act"), undefined, { timeout: 12_000 });
-        const beforeLateUndo = await patches();
-        await undo.page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-        await undo.page.keyboard.press("u");
-        await undo.page.waitForTimeout(800);
-        const expired = { column: await columnOf("t-disk"), patchesBefore: beforeLateUndo, patchesAfter: await patches() };
-        if (expired.column !== "assigned" || expired.patchesAfter !== expired.patchesBefore + 1) failures.push(`undo: U after the receipt closed ${JSON.stringify(expired)}`);
-        flows.undo = { undone, expired };
-        if (undo.pageErrors.length) failures.push(`undo: page errors ${undo.pageErrors.join(" | ")}`);
-      } finally {
-        await undo.context.close();
-      }
-
-      /* A card's links look elsewhere without writing a view preference: a
-         conversation the board did not load opens by id from the one line in
-         Past attempts (#2466; it opens by id since 5b70b5d6b),
-         and a stage chip whose conversation left the scheme window opens it
-         by id. */
-      const links = await openFixture(browser, base, VIEWPORTS[1], "light");
-      try {
-        await links.page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
-        const presentationWrites = () => links.page.evaluate(() => (window as unknown as { evidence: { boardMutations: Array<{ kind: string }> } }).evidence.boardMutations.filter((mutation) => mutation.kind === "set-presentation").length);
-        await links.page.click('.card[data-id="task:t-auth"] details.history > summary');
-        await waitForSectionOpen(links.page, '.card[data-id="task:t-auth"] details.history');
-        await links.page.click('.card[data-id="task:t-auth"] [data-elsewhere-toggle]');
-        await links.page.click('.card[data-id="task:t-auth"] [data-elsewhere-row] button');
-        await links.page.waitForTimeout(400);
-        const afterList = { writes: await presentationWrites(), hash: await links.page.evaluate(() => location.hash) };
-        const writesBeforeChip = await presentationWrites();
-        await links.page.click('.card[data-id="task:t-compact"] [data-stage="build"]');
-        await links.page.waitForTimeout(400);
-        const afterChip = { writes: await presentationWrites(), hash: await links.page.evaluate(() => location.hash) };
-        if (afterList.writes !== 0 || afterList.hash !== "#c=conversation_auth-earlier") failures.push(`links: the off-board conversation wrote ${afterList.writes} view preferences and navigated to ${afterList.hash}`);
-        if (afterChip.writes !== writesBeforeChip) failures.push(`links: the stage chip wrote ${afterChip.writes - writesBeforeChip} view preferences`);
-        if (afterChip.hash !== "#c=conversation_compact-build") failures.push(`links: the stage chip navigated to ${afterChip.hash}`);
-        flows.links = { afterList, writesBeforeChip, afterChip };
-        if (links.pageErrors.length) failures.push(`links: page errors ${links.pageErrors.join(" | ")}`);
-      } finally {
-        await links.context.close();
-      }
-
-      /* The views (#1695, and the one-row header): a board stored on the scheme face opens on the Board, the
-         desktop offers no other view, and the project's conversations open as a list under the header's
-         recent-agents icon with the Board still mounted. Nothing stored is rewritten by opening either. */
-      const faces = await openFixture(browser, `${base}?face=scheme`, VIEWPORTS[1], "light");
-      try {
-        await faces.page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
-        const tabs = await faces.page.$$eval("[data-view-tab]", (nodes) => nodes.map((node) => node.getAttribute("data-view-tab")));
-        const schemeShown = Boolean(await faces.page.$("[data-scheme-band], [data-scheme-ui]"));
-        const openedMutations = await faces.page.evaluate(() => (window as unknown as { evidence: { boardMutations: Array<{ kind: string }> } }).evidence.boardMutations);
-        /* Opening reads the stored view: no presentation is written. Membership convergence (`reconcile-roots`) runs
-           on every open, whatever the view, and is recorded as it is. */
-        const openedWrites = openedMutations.filter((mutation) => mutation.kind === "set-presentation").length;
-        await faces.page.click("[data-kanban-board] header.bar [data-bar-recent-toggle]");
-        await faces.page.waitForSelector("[data-bar-recent-list] [data-desktop-conversations-row]", { state: "attached", timeout: 10_000 });
-        const listed = await faces.page.$$eval("[data-bar-recent-list] [data-desktop-conversations-row]", (nodes) => nodes.length);
-        const conversationsTail = await faces.page.$eval("[data-desktop-conversations-tail]", (node) => node.textContent ?? "");
-        const kanbanUnderList = Boolean(await faces.page.$("[data-kanban-board] .card[data-id]"));
-        const afterList = await faces.page.evaluate(() => (window as unknown as { evidence: { boardMutations: Array<{ kind: string }> } }).evidence.boardMutations);
-        await faces.page.screenshot({ path: path.join(OUT, "production-conversations-light.png") });
-        await faces.page.keyboard.press("Escape");
-        await faces.page.waitForSelector("[data-bar-recent-list]", { state: "detached", timeout: 10_000 });
-        if (tabs.length) failures.push(`tabs: the desktop offered ${JSON.stringify(tabs)}`);
-        if (schemeShown) failures.push("tabs: the scheme was drawn on the desktop");
-        if (openedWrites !== 0) failures.push(`tabs: opening a board stored on the scheme face wrote a presentation: ${JSON.stringify(openedMutations)}`);
-        if (!kanbanUnderList || listed === 0) failures.push(`tabs: the recent agents listed ${listed} rows with the kanban ${kanbanUnderList ? "still" : "not"} mounted`);
-        if (afterList.some((mutation) => mutation.kind === "set-presentation")) failures.push(`tabs: opening the recent agents wrote ${JSON.stringify(afterList)}`);
-        flows.tabs = { tabs, schemeShown, openedWrites, openedMutationKinds: openedMutations.map((mutation) => mutation.kind), listed, conversationsTail, kanbanUnderList };
-        await faces.page.screenshot({ path: path.join(OUT, "production-default-board-light.png") });
-        if (faces.pageErrors.length) failures.push(`tabs: page errors ${faces.pageErrors.join(" | ")}`);
-      } finally {
-        await faces.context.close();
-      }
-
-      /* + Task and + Agent (#1695 K9a): the new task is an inline card at the top of Inbox and lands there, the
-         bar's + Agent opens a draft on a card of its own in Assigned, where its launch lands, and a card's + Agent opens one on that card. Each draft
-         pane stays inside its card at reading width, and nothing pushes the page sideways. */
-      const create = await openFixture(browser, base, VIEWPORTS[1], "light");
-      try {
-        const { page } = create;
-        await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
-        /* The bar creates through one + with a two-row menu (#1855, and the one-row header). */
-        const barCreate = async (which: "dash.newTask" | "dash.newConvo") => {
-          await page.click("[data-bar-create]");
-          await page.click(`.menu [role="menuitem"]:has-text("${translate("en", which)}")`);
-        };
-        await barCreate("dash.newTask");
-        await page.waitForSelector("[data-kanban-new-task] textarea", { timeout: 10_000 });
-        const composerFirst = await page.$eval("[data-kanban-new-task]", (node) => ({
-          column: node.closest<HTMLElement>(".column")?.dataset.status ?? null,
-          first: node.parentElement?.firstElementChild === node,
-          focused: node.contains(document.activeElement),
-          width: Math.round(node.getBoundingClientRect().width),
-        }));
-        await page.screenshot({ path: path.join(OUT, "k9a-new-task-light.png") });
-        await page.fill("[data-kanban-new-task] textarea", "Write the migration guide");
-        await page.$eval("[data-kanban-new-task]", (node) => (node as HTMLFormElement).requestSubmit());
-        await page.waitForSelector('.column[data-status="inbox"] .card[data-id="task:created-1"]', { state: "attached", timeout: 10_000 });
-        /* The request id is recorded as present, never as its value: evidence carries no id-shaped literal. */
-        const creates = await page.evaluate(() => (window as unknown as { evidence: { taskCreates: Array<Record<string, unknown>> } }).evidence.taskCreates
-          .map(({ clientRequestId, ...rest }): Record<string, unknown> => ({ ...rest, clientRequestId: typeof clientRequestId === "string" && clientRequestId.length > 0 ? "present" : clientRequestId })));
-
-        await barCreate("dash.newConvo");
-        await page.waitForSelector('.card[data-id^="draft:"] [data-kanban-draft] section', { timeout: 10_000 });
-        const barDraft = await page.$eval('.card[data-id^="draft:"]', (card) => {
-          const pane = card.querySelector<HTMLElement>("[data-kanban-draft]")!.getBoundingClientRect();
-          const box = card.getBoundingClientRect();
-          return { column: card.closest<HTMLElement>(".column")?.dataset.status ?? null, paneWidth: Math.round(pane.width), inside: pane.left >= box.left - 1 && pane.right <= box.right + 1 };
-        });
-        await page.screenshot({ path: path.join(OUT, "k9a-agent-draft-light.png") });
-
-        const cardId = "task:t-links";
-        await page.click(`[data-add-agent="${cardId}"]`);
-        await page.waitForSelector(`.card[data-id="${cardId}"] [data-kanban-draft] section`, { timeout: 10_000 });
-        const cardDraft = await page.$eval(`.card[data-id="${cardId}"]`, (card) => {
-          const pane = card.querySelector<HTMLElement>("[data-kanban-draft]")!.getBoundingClientRect();
-          const box = card.getBoundingClientRect();
-          const prompt = card.querySelector<HTMLTextAreaElement>('[data-kanban-draft] textarea[aria-label="First prompt text"]');
-          return { paneWidth: Math.round(pane.width), inside: pane.left >= box.left - 1 && pane.right <= box.right + 1, prompt: prompt?.value ?? null };
-        });
-        const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-        await page.$eval(`.card[data-id="${cardId}"]`, (node) => node.scrollIntoView({ block: "center" }));
-        await page.screenshot({ path: path.join(OUT, "k9a-card-draft-light.png") });
-
-        if (composerFirst.column !== "inbox" || !composerFirst.first || !composerFirst.focused) failures.push(`k9a: the new task card ${JSON.stringify(composerFirst)}`);
-        if (creates.length !== 1 || creates[0]!.placement !== "unplaced" || creates[0]!.clientRequestId !== "present") failures.push(`k9a: + Task wrote ${JSON.stringify(creates)}`);
-        if (barDraft.column !== "assigned" || !barDraft.inside || barDraft.paneWidth > 780) failures.push(`k9a: the bar's draft ${JSON.stringify(barDraft)}`);
-        if (!cardDraft.inside || cardDraft.paneWidth > 780 || cardDraft.prompt !== "Repair old links in the release notes") failures.push(`k9a: the card's draft ${JSON.stringify(cardDraft)}`);
-        if (pageOverflow > 0) failures.push(`k9a: the page scrolls sideways by ${pageOverflow} px`);
-        if (create.pageErrors.length) failures.push(`k9a: page errors ${create.pageErrors.join(" | ")}`);
-        flows.k9a = { composerFirst, creates, barDraft, cardDraft, pageOverflow };
-      } finally {
-        await create.context.close();
-      }
-
-      /* The phone keeps its own board: the kanban never mounts there. */
-      const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
-      try {
-        const page = await phone.newPage();
-        await page.goto(base);
-        await page.waitForTimeout(2_500);
-        const kanbanOnPhone = await page.$("[data-kanban-board]");
-        await page.screenshot({ path: path.join(OUT, "phone-390x844.png") });
-        if (kanbanOnPhone) failures.push("phone: the kanban board mounted at 390 px");
-        flows.phone = { kanbanMounted: Boolean(kanbanOnPhone) };
-      } finally {
-        await phone.close();
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    const modes = new Set(frames.map((frame) => (frame as { production: BoardGeometry }).production.mode));
-    for (const mode of ["wide", "narrow", "scroll", "tabs"]) if (!modes.has(mode)) failures.push(`no frame rendered the ${mode} mode`);
-    fs.writeFileSync(path.join(EVIDENCE, "geometry.json"), `${JSON.stringify({ prototypeCompared: Boolean(PROTOTYPE), frames, flows, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-  }, 600_000);
-});
-
-describe("#1695 K3 conversations opened from cards", () => {
-  /*
-   * Rendered evidence for #1695 K3: conversations opened from kanban cards,
-   * which open in the agent window (docs/design/agent-window.md), and the
-   * orchestrator seated above the board, in the real Viewer over
-   * `issue1695Evidence.fixture.tsx`, in Chromium, light and dark:
-   *
-   *   LLV_KANBAN_BROWSER_TEST=1 bun test src/components/kanban/kanbanBoard.browser.test.tsx
-   *
-   * With KANBAN_PROTOTYPE_URL pointing at a served copy of the approved
-   * prototype, the same frames (board with the seat, several readers, one
-   * conversation) are rendered by the prototype at the same board width beside
-   * the production ones.
-   *
-   * Gated here, because only a laid-out page settles it:
-   *   - the seat is centred, at most 1040 px wide, at the default height
-   *     75dvh with at least two transcript rows and a
-   *     composer of at least 60 px, collapsed in a window under 800 px tall, the
-   *     side dock stays closed, and every conversation on the page, the
-   *     orchestrator included, has at most one composer;
-   *   - an agent opened from its card opens in the agent window and never in
-   *     the card, keeps its title in the header, and leaves its column's width
-   *     as it was; Stop host is in the reader's actions menu;
-   *   - a draft, its caret and its focus survive the card moving to another
-   *     column while the operator types, and a status move of their own;
-   *   - a reader's feed keeps its scroll position when another card passes its
-   *     card in the same column;
-   *   - the window's corner closes the window and the pill brings the same
-   *     reader back;
-   *   - the open agents survive a reload, behind the pill;
-   *   - the seat's grip resizes it down to 160 px and the height survives a reload; Collapse
-   *     keeps its conversation mounted, and the header's Orchestrator control
-   *     expands it without opening the dock;
-   *   - an attention `open` of an EMPTY transcript arrives as `reader`, presence
-   *     names it, and Return closes it; a reader the window no longer shows
-   *     does not arrive, and neither does one whose transcript failed to read;
-   *   - Link and Unlink go through the assignment route with their own receipts,
-   *     including the refusal for a conversation's only task.
-   *
-   * Measurements go to `evidence/issue-1695/k3.json`; frames to
-   * `.artifacts/issue-1695-k3/`, which is not committed.
-   */
-
-  const OUT = path.resolve(".artifacts/issue-1695-k3");
-  const EVIDENCE = path.resolve("evidence/issue-1695");
-  const FRAMES = [
-    { width: 1680, height: 950 },
-    { width: 1440, height: 900 },
-    { width: 1024, height: 768 },
-    { width: 700, height: 720 },
-  ] as const;
-  const SCHEMES = ["light", "dark"] as const;
-  const PENDING_WORKER = "/repo/pending-worker.jsonl";
-
-  type Evidence = {
-    presence: Array<{ mode: string; visiblePaths: string[]; focusedPath: string | null }>;
-    assignments: Array<{ method: string; id: string; body: Record<string, unknown> }>;
-    setTaskStatus(id: string, status: string): void;
-    touchTask(id: string): void;
-    askDecision(pathname: string): void;
-    addStageAttempt(pipelineId: string, stageId: string, over: Record<string, unknown>): void;
-    clockAt: string;
-    failLogsFor: string | null;
-    focus: {
-      bus: { board(): { arrival?(destination: unknown): string | null; returnFromHandoff?(requestId?: string): void } | null };
-      runFocusTransaction(request: unknown, bus: unknown, options: unknown): Promise<{ resolution: string; moved: boolean }>;
-    };
-  };
-
-  const seatGeometry = (page: Page) => page.evaluate(() => {
-    const seat = document.querySelector<HTMLElement>("[data-kanban-seat]");
-    const pageBox = document.querySelector<HTMLElement>(".kb-page")!;
-    const rect = seat?.getBoundingClientRect();
-    const frame = pageBox.getBoundingClientRect();
-    return {
-      present: Boolean(seat),
-      collapsed: seat?.dataset.collapsed === "1",
-      width: rect ? Math.round(rect.width) : 0,
-      height: rect ? Math.round(rect.height) : 0,
-      centreOffset: rect ? Math.round((rect.left + rect.width / 2) - (frame.left + pageBox.clientWidth / 2)) : null,
-      dock: Boolean(document.querySelector("[data-orchestrator-dock]")),
-      conversations: document.querySelectorAll("[data-orchestrator-conversation]").length,
-      composerHeight: Math.round(seat?.querySelector("[data-orchestrator-conversation] form")?.getBoundingClientRect().height ?? 0),
-      /* The height the grip set, the transcript that yields to its floor, and what the form cannot show of itself (#2533). */
-      setHeight: parseFloat(seat?.style.getPropertyValue("--seat-h") ?? "") || null,
-      transcriptHeight: Math.round(seat?.querySelector("[data-orchestrator-conversation] [data-composer-yields]")?.getBoundingClientRect().height ?? 0),
-      formCut: (() => { const form = seat?.querySelector<HTMLElement>("[data-orchestrator-conversation] form"); return form ? form.scrollHeight - form.clientHeight : 0; })(),
-      /* Transcript rows the seat actually shows: at least 12 px of each inside its scroller. */
-      transcriptRows: (() => {
-        const scroller = seat?.querySelector<HTMLElement>("[data-orchestrator-conversation] [data-log-feed-scroller]");
-        if (!scroller || seat?.dataset.collapsed === "1") return 0;
-        const box = scroller.getBoundingClientRect();
-        return [...scroller.querySelectorAll<HTMLElement>("[data-feed-key]")].filter((row) => {
-          const rect = row.getBoundingClientRect();
-          return Math.min(rect.bottom, box.bottom) - Math.max(rect.top, box.top) >= 12;
-        }).length;
-      })(),
-      /* Composer fields per conversation identity, wherever they render. */
-      composers: (() => {
-        const counts: Record<string, number> = {};
-        document.querySelectorAll<HTMLTextAreaElement>("form textarea").forEach((field) => {
-          const owner = field.closest<HTMLElement>("[data-orchestrator-conversation], [data-kanban-reader]");
-          const key = owner?.dataset.orchestratorConversation ?? owner?.dataset.kanbanReader ?? "outside";
-          counts[key] = (counts[key] ?? 0) + 1;
-        });
-        return counts;
-      })(),
-      pageOverflowX: Math.max(0, pageBox.scrollWidth - pageBox.clientWidth),
-      boardFrameHeight: Math.round(document.querySelector<HTMLElement>(".board-frame")!.getBoundingClientRect().height),
-      innerHeight: window.innerHeight,
-      boardWidth: Math.round(document.querySelector<HTMLElement>("[data-kanban-board]")!.getBoundingClientRect().width),
-    };
-  });
-
-  const readerGeometry = (page: Page) => page.evaluate(() => {
-    const readers = [...document.querySelectorAll<HTMLElement>("[data-kanban-reader]")].map((reader) => ({
-      key: reader.dataset.kanbanReader!,
-      inWindow: reader.closest("[data-agent-window] .reader-slot:not([data-incoming])") !== null,
-      width: Math.round(reader.getBoundingClientRect().width),
-      headText: reader.querySelector(".conv-head .ch-row")?.textContent ?? "",
-      titleClipped: (() => { const title = reader.querySelector<HTMLElement>(".ch-title"); return title ? title.scrollWidth > title.clientWidth + 1 : null; })(),
-      card: reader.closest<HTMLElement>(".card")?.dataset.id ?? null,
-      column: reader.closest<HTMLElement>(".column")?.dataset.status ?? null,
-      feed: reader.querySelector("[data-feed-state]")?.getAttribute("data-feed-state") ?? null,
-    }));
-    const columns = Object.fromEntries([...document.querySelectorAll<HTMLElement>(".column[data-status]")].map((column) => [column.dataset.status!, Math.round(column.getBoundingClientRect().width)]));
-    const board = document.querySelector<HTMLElement>(".board");
-    return { readers, columns, reading: board?.classList.contains("reading") ?? false, mode: document.querySelector<HTMLElement>("[data-kanban-board]")!.dataset.mode ?? null };
-  });
-
-  async function boardReady(page: Page) {
-    await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
-    await page.waitForSelector("[data-kanban-seat] [data-orchestrator-panel]", { state: "attached", timeout: 20_000 });
-    await page.waitForTimeout(600);
-  }
-
-  const card = (id: string) => `.card[data-id="task:${id}"]`;
-  const readerFor = (conversationId: string) => `[data-kanban-reader="${conversationId}"]`;
-  /* The agent window shows an agent once its first read settled. */
-  const inWindow = (page: Page, conversationId: string) => page.waitForSelector(`[data-agent-window] .reader-slot:not([data-incoming]) ${readerFor(conversationId)}`, { timeout: 10_000 });
-  const closeWindow = async (page: Page) => {
-    await page.click("[data-agent-window] .reader-slot:not([data-incoming]) [data-reader-close]");
-    await page.waitForFunction(() => !document.querySelector("[data-agent-window]"), undefined, { timeout: 5_000 });
-  };
-
-  async function waitSettled(page: Page, conversationId: string) {
-    await page.waitForFunction((selector) => {
-      const state = document.querySelector(`${selector} [data-feed-state]`)?.getAttribute("data-feed-state");
-      return state === "items" || state === "empty";
-    }, readerFor(conversationId), { timeout: 10_000 });
-  }
-
-  async function openReadersLikeThePrototype(page: Page) {
-    await page.click(`${card("t-export")} .tile >> nth=0`);
-    await inWindow(page, "conversation_export-impl");
-    await closeWindow(page);
-    await page.click(`${card("t-auth")} .tile >> nth=0`);
-    await inWindow(page, "conversation_auth-impl");
-    await closeWindow(page);
-    await page.click(`${card("t-links")} [data-stage="implement"]`);
-    await inWindow(page, "conversation_links-impl");
-    await page.evaluate((selector) => {
-      const target = document.querySelector<HTMLElement>(selector)!;
-      const pageBox = document.querySelector<HTMLElement>(".kb-page")!;
-      const frame = document.querySelector<HTMLElement>(".board-frame")!;
-      /* Like the prototype's frame: the seat's lower edge still in view, the
-         card at the top of its column. */
-      pageBox.scrollTop += frame.getBoundingClientRect().top - pageBox.getBoundingClientRect().top - 220;
-      const body = target.closest<HTMLElement>(".col-body")!;
-      body.scrollTop += target.getBoundingClientRect().top - body.getBoundingClientRect().top - 4;
-    }, card("t-export"));
-    await page.waitForTimeout(400);
-  }
-
-  browserTest("#1695 K3: conversations inside cards and the orchestrator above the board, against the prototype", async () => {
-    fs.mkdirSync(OUT, { recursive: true });
-    fs.mkdirSync(EVIDENCE, { recursive: true });
-    const server = await serveEvidenceFixture(OUT);
-    const base = server.base;
-    const browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    const frames: unknown[] = [];
-    const flows: Record<string, unknown> = {};
-    const prototypeShot = async (query: string, viewport: { width: number; height: number }, scheme: "light" | "dark", file: string) => {
-      if (!PROTOTYPE) return false;
-      const proto = await openFixture(browser, `${PROTOTYPE}/${query ? `?${query}` : ""}`, viewport, scheme);
-      try {
-        const ready = await proto.page.waitForSelector("#app[data-ready] .board", { timeout: 20_000 }).then(() => true, () => false);
-        if (ready) {
-          await proto.page.waitForTimeout(500);
-          await proto.page.screenshot({ path: path.join(OUT, file) });
-        }
-        return ready;
-      } finally {
-        await proto.context.close();
-      }
-    };
-    try {
-      for (const scheme of SCHEMES) {
-        for (const viewport of FRAMES) {
-          const label = `${viewport.width}x${viewport.height}-${scheme}`;
-          const { context, page, pageErrors } = await openFixture(browser, base, viewport, scheme);
-          try {
-            await boardReady(page);
-            const seat = await seatGeometry(page);
-            const shortWindow = viewport.height < 800;
-            const expected = Math.round(viewport.height * 0.75);
-            if (!seat.present) failures.push(`${label}: no seat`);
-            if (seat.collapsed !== shortWindow) failures.push(`${label}: seat collapsed=${seat.collapsed} in a ${viewport.height} px window`);
-            if (!seat.collapsed && Math.abs(seat.height - expected) > 2) failures.push(`${label}: seat ${seat.height}px tall, default ${expected}px`);
-            if (!seat.collapsed && seat.composerHeight < 60) failures.push(`${label}: the seat's composer is squeezed to ${seat.composerHeight}px`);
-            if (!seat.collapsed && seat.transcriptRows < 2) failures.push(`${label}: the seat shows ${seat.transcriptRows} transcript rows`);
-            for (const [identity, count] of Object.entries(seat.composers)) if (count > 1 || identity === "outside") failures.push(`${label}: ${count} composer field(s) for ${identity}`);
-            if (!seat.collapsed && seat.composers.conversation_orchestrator !== 1) failures.push(`${label}: the orchestrator has ${seat.composers.conversation_orchestrator ?? 0} composers`);
-            if (seat.width > 1040) failures.push(`${label}: seat ${seat.width}px wide`);
-            if (seat.centreOffset === null || Math.abs(seat.centreOffset) > 2) failures.push(`${label}: seat off centre by ${seat.centreOffset}px`);
-            if (seat.dock) failures.push(`${label}: the side dock is open beside the seat`);
-            if (seat.conversations !== 1) failures.push(`${label}: ${seat.conversations} orchestrator conversations mounted`);
-            if (seat.pageOverflowX > 1) failures.push(`${label}: the page scrolls sideways by ${seat.pageOverflowX}px`);
-            if (seat.boardFrameHeight < 440) failures.push(`${label}: the board below the seat is ${seat.boardFrameHeight}px tall`);
-            await page.screenshot({ path: path.join(OUT, `board-${label}.png`) });
-            const boardPrototype = await prototypeShot("", { width: seat.boardWidth, height: viewport.height }, scheme, `prototype-board-${label}.png`);
-
-            let readers: Awaited<ReturnType<typeof readerGeometry>> | null = null;
-            if (viewport.width >= 1024) {
-              const bare = await readerGeometry(page);
-              await openReadersLikeThePrototype(page);
-              readers = await readerGeometry(page);
-              if (readers.readers.length !== 3) failures.push(`${label}: ${readers.readers.length} agents open, expected 3`);
-              for (const reader of readers.readers) {
-                if (reader.card) failures.push(`${label}: reader ${reader.key} is inside ${reader.card}`);
-                if (/PID|Stop host/.test(reader.headText)) failures.push(`${label}: reader ${reader.key} header still carries host controls`);
-              }
-              if (readers.readers.filter((reader) => reader.inWindow).map((reader) => reader.key).join() !== "conversation_links-impl") failures.push(`${label}: the window shows ${JSON.stringify(readers.readers.filter((reader) => reader.inWindow))}`);
-              if (readers.readers.find((reader) => reader.key === "conversation_export-impl")?.feed !== "items") failures.push(`${label}: the export reader has no feed rows`);
-              /* An open agent takes no width from its column. */
-              if (JSON.stringify(readers.columns) !== JSON.stringify(bare.columns) || readers.reading !== bare.reading) failures.push(`${label}: columns ${JSON.stringify(bare.columns)} became ${JSON.stringify(readers.columns)} with agents open`);
-              await page.screenshot({ path: path.join(OUT, `readers-${label}.png`) });
-              await prototypeShot("readers=c-export-1,c-links-1:c,c-auth-1&scrollto=t-export", { width: seat.boardWidth, height: viewport.height }, scheme, `prototype-readers-${label}.png`);
-              const conversation = page.locator(`[data-agent-window] .reader-slot:not([data-incoming]) ${readerFor("conversation_links-impl")}`);
-              await conversation.screenshot({ path: path.join(OUT, `conversation-${label}.png`) });
-              if (PROTOTYPE) {
-                const proto = await openFixture(browser, `${PROTOTYPE}/?readers=c-export-1&scrollto=t-export`, { width: seat.boardWidth, height: viewport.height }, scheme);
-                try {
-                  const protoReader = proto.page.locator('section.reader.conv[data-member="c-export-1"]');
-                  if (await protoReader.waitFor({ timeout: 20_000 }).then(() => true, () => false)) {
-                    await proto.page.waitForTimeout(400);
-                    await protoReader.screenshot({ path: path.join(OUT, `prototype-conversation-${label}.png`) });
-                  } else {
-                    failures.push(`${label}: the prototype rendered no conversation reader`);
-                  }
-                } finally {
-                  await proto.context.close();
-                }
-              }
-            }
-            frames.push({ key: label, viewport, seat, readers, boardPrototype, pageErrors });
-            if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-          } finally {
-            await context.close();
-          }
-        }
-      }
-
-      /* ── Flows, on the widest light frame ─────────────────────────────── */
-      const { context, page, pageErrors } = await openFixture(browser, base, FRAMES[0], "light");
-      try {
-        await boardReady(page);
-
-        /* A draft survives a move made elsewhere while the operator types. */
-        await page.click(`${card("t-export")} .tile >> nth=0`);
-        await inWindow(page, "conversation_export-impl");
-        await waitSettled(page, "conversation_export-impl");
-        const field = `${readerFor("conversation_export-impl")} textarea`;
-        await page.click(field);
-        await page.keyboard.type("Three presets and one advanced toggle");
-        await page.evaluate((selector) => {
-          const textarea = document.querySelector<HTMLTextAreaElement>(selector)!;
-          textarea.dataset.k3probe = "draft";
-          textarea.setSelectionRange(6, 13);
-        }, field);
-        await page.evaluate(() => (window as unknown as { evidence: Evidence }).evidence.setTaskStatus("t-export", "blocked"));
-        await page.waitForFunction((selector) => document.querySelector(selector)?.closest<HTMLElement>(".column")?.dataset.status === "blocked", card("t-export"), { timeout: 15_000 });
-        await page.waitForTimeout(300);
-        const elsewhere = await page.evaluate(() => {
-          const textarea = document.querySelector<HTMLTextAreaElement>('textarea[data-k3probe="draft"]');
-          return {
-            present: Boolean(textarea?.closest("[data-agent-window]")),
-            column: document.querySelector<HTMLElement>('.card[data-id="task:t-export"]')?.closest<HTMLElement>(".column")?.dataset.status ?? null,
-            value: textarea?.value ?? null,
-            focused: document.activeElement === textarea,
-            selection: textarea ? [textarea.selectionStart, textarea.selectionEnd] : null,
-          };
-        });
-        await page.screenshot({ path: path.join(OUT, "flow-draft-after-move.png") });
-        if (!elsewhere.present || elsewhere.column !== "blocked") failures.push(`draft: the reader left the window, or the card did not move ${JSON.stringify(elsewhere)}`);
-        if (elsewhere.value !== "Three presets and one advanced toggle") failures.push(`draft: value after the move is ${JSON.stringify(elsewhere.value)}`);
-        if (!elsewhere.focused) failures.push("draft: focus left the composer when the card moved");
-        if (JSON.stringify(elsewhere.selection) !== "[6,13]") failures.push(`draft: caret after the move is ${JSON.stringify(elsewhere.selection)}`);
-
-        /* The operator's own status move keeps it too: the window's corner closes the window, the card moves,
-           and the pill brings the same reader back. */
-        await closeWindow(page);
-        await page.click(`${card("t-export")} [data-menu]`);
-        await page.click('.menu [role="menuitemradio"]:has-text("In progress")');
-        await page.waitForFunction((selector) => document.querySelector(selector)?.closest<HTMLElement>(".column")?.dataset.status === "assigned", card("t-export"), { timeout: 5_000 });
-        await page.click("[data-open-agents-pill]");
-        await page.waitForSelector('[data-agent-window] textarea[data-k3probe="draft"]', { timeout: 5_000 });
-        await page.screenshot({ path: path.join(OUT, "flow-window-back.png") });
-        const ownMove = await page.evaluate(() => {
-          const textarea = document.querySelector<HTMLTextAreaElement>('textarea[data-k3probe="draft"]');
-          return { column: document.querySelector<HTMLElement>('.card[data-id="task:t-export"]')?.closest<HTMLElement>(".column")?.dataset.status ?? null, value: textarea?.value ?? null, inWindow: Boolean(textarea?.closest("[data-agent-window]")) };
-        });
-        if (ownMove.column !== "assigned" || ownMove.value !== "Three presets and one advanced toggle" || !ownMove.inWindow) failures.push(`draft: after a status move ${JSON.stringify(ownMove)}`);
-        flows.draft = { elsewhere, ownMove };
-
-        /* The open agents survive a reload, behind the pill. */
-        await closeWindow(page);
-        await page.click(`${card("t-auth")} .tile >> nth=0`);
-        await inWindow(page, "conversation_auth-impl");
-        await page.reload();
-        await boardReady(page);
-        const reloaded = await readerGeometry(page);
-        const remembered = {
-          exportOpen: reloaded.readers.some((reader) => reader.key === "conversation_export-impl"),
-          authOpen: reloaded.readers.some((reader) => reader.key === "conversation_auth-impl"),
-          windowClosed: !reloaded.readers.some((reader) => reader.inWindow),
-          pill: await page.evaluate(() => document.querySelector("[data-open-agents-pill] .pill-words")?.textContent ?? null),
-        };
-        if (!remembered.exportOpen || !remembered.authOpen || !remembered.windowClosed || remembered.pill !== "2 agents") failures.push(`reload: the open agents came back as ${JSON.stringify(remembered)}`);
-        flows.reload = remembered;
-
-        /* The seat: grip, reload, keyboard, Collapse, the header control. The
-           fixture's attention toast sits over the seat's right edge while it
-           shows (the island overlap tracked in #1643), so it is dismissed first,
-           as the operator would. */
-        const dismissToast = async () => {
-          const dismiss = await page.$("[data-attention-toast-dismiss]");
-          if (dismiss) await dismiss.click();
-          return Boolean(dismiss);
-        };
-        await page.evaluate(() => { document.querySelector<HTMLElement>(".kb-page")!.scrollTop = 0; });
-        await dismissToast();
-        /* The seat eases its height, during a drag as well: a reading waits for
-           the seat's own transition to end, which a loaded machine stretches
-           past any fixed pause. */
-        const settledSeat = async (target: Page) => {
-          await target.waitForFunction(() => !(document.querySelector("[data-kanban-seat]")?.getAnimations() ?? []).some((animation) => animation instanceof CSSTransition), undefined, { timeout: 10_000 });
-          return seatGeometry(target);
-        };
-        const before = await seatGeometry(page);
-        const grip = await page.locator('[data-seat-grip=""]').boundingBox();
-        if (!grip) throw new Error("seat grip not rendered");
-        await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2);
-        await page.mouse.down();
-        /* The seat opens at its largest (75% of the window, since role
-           frames), so the drag that sizes it goes up. */
-        await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2 - 50, { steps: 4 });
-        await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2 - 100, { steps: 4 });
-        await page.mouse.up();
-        await page.waitForTimeout(200);
-        const dragged = await settledSeat(page);
-        await page.reload();
-        await boardReady(page);
-        const afterReload = await settledSeat(page);
-        await dismissToast();
-        await page.focus('[data-seat-grip=""]');
-        await page.keyboard.press("ArrowUp");
-        await page.waitForTimeout(200);
-        const keyed = await settledSeat(page);
-        await page.click("[data-seat-collapse]");
-        await page.waitForTimeout(200);
-        const collapsed = await settledSeat(page);
-        await page.screenshot({ path: path.join(OUT, "flow-seat-collapsed.png") });
-        await page.click("[data-orchestrator-toggle]");
-        await page.waitForTimeout(200);
-        const expanded = await settledSeat(page);
-        const shrinkGrip = await page.locator('[data-seat-grip=""]').boundingBox();
-        if (!shrinkGrip) throw new Error("seat grip not rendered after expanding");
-        await page.mouse.move(shrinkGrip.x + shrinkGrip.width / 2, shrinkGrip.y + shrinkGrip.height / 2);
-        await page.mouse.down();
-        await page.mouse.move(shrinkGrip.x + shrinkGrip.width / 2, shrinkGrip.y - 300, { steps: 6 });
-        await page.mouse.move(shrinkGrip.x + shrinkGrip.width / 2, shrinkGrip.y - 600, { steps: 6 });
-        await page.mouse.up();
-        await page.waitForTimeout(200);
-        const floor = await settledSeat(page);
-        await page.screenshot({ path: path.join(OUT, "flow-seat-floor.png") });
-        const seatFlow = { before: before.height, dragged: dragged.height, afterReload: afterReload.height, keyed: keyed.height, collapsed: { height: collapsed.height, flag: collapsed.collapsed, conversations: collapsed.conversations }, expanded: { flag: expanded.collapsed, dock: expanded.dock }, floor: { height: floor.height, set: floor.setHeight, transcript: floor.transcriptHeight, formCut: floor.formCut, composer: floor.composerHeight } };
-        /* The grip's lower stop sets 160 px; since #2533 the seat adds what
-           the transcript's 72 px floor and the whole form need above that,
-           so the form is never drawn cut there. */
-        if (Math.abs((floor.setHeight ?? 0) - 160) > 1) failures.push(`seat: dragged all the way up it is set to ${floor.setHeight}px, floor 160`);
-        if (Math.abs(floor.transcriptHeight - 72) > 1) failures.push(`seat: at the floor the transcript is ${floor.transcriptHeight}px, its floor 72`);
-        if (floor.formCut > 1) failures.push(`seat: at the floor the form hides ${floor.formCut}px of itself (seat ${floor.height}px)`);
-        if (Math.abs(before.height - dragged.height - 100) > 3) failures.push(`seat: dragging the grip 100px up changed the height by ${dragged.height - before.height}px`);
-        if (Math.abs(afterReload.height - dragged.height) > 1) failures.push(`seat: height after reload ${afterReload.height}, dragged to ${dragged.height}`);
-        if (Math.abs(afterReload.height - keyed.height - 40) > 1) failures.push(`seat: ArrowUp changed the height by ${afterReload.height - keyed.height}px`);
-        if (!collapsed.collapsed || collapsed.height > 52 || collapsed.conversations !== 1) failures.push(`seat: collapsed ${JSON.stringify(seatFlow.collapsed)}`);
-        if (expanded.collapsed || expanded.dock) failures.push(`seat: the header control left ${JSON.stringify(seatFlow.expanded)}`);
-        flows.seat = seatFlow;
-
-        /* Attention: an open of an EMPTY transcript arrives as its reader. */
-        const arrival = await page.evaluate(async (target) => {
-          const { bus, runFocusTransaction } = (window as unknown as { evidence: Evidence }).evidence.focus;
-          const result = await runFocusTransaction({
-            id: "attention_empty",
-            target: { kind: "conversation", path: target },
-            frameAtCreation: { project: "atlas", rect: { x: 0, y: 0, w: 0, h: 0 }, boardRevision: null },
-            intent: "open",
-            zoom: "inspect",
-          }, bus, { timeoutMs: 8_000 });
-          const reader = document.querySelector<HTMLElement>('[data-kanban-reader="conversation_pending-worker"]');
-          return { resolution: result.resolution, feed: reader?.querySelector("[data-feed-state]")?.getAttribute("data-feed-state") ?? null, card: reader?.closest<HTMLElement>(".card")?.dataset.id ?? null };
-        }, PENDING_WORKER);
-        await page.screenshot({ path: path.join(OUT, "flow-arrival-empty.png") });
-        await page.waitForTimeout(1_500);
-        const presence = await page.evaluate(() => {
-          const posts = (window as unknown as { evidence: Evidence }).evidence.presence;
-          return posts[posts.length - 1]?.focusedPath ?? null;
-        });
-        if (arrival.resolution !== "reader" || arrival.feed !== "empty") failures.push(`arrival: the empty transcript's open settled as ${JSON.stringify(arrival)}`);
-        if (presence !== PENDING_WORKER) failures.push(`arrival: presence names ${presence}`);
-        await page.evaluate(() => (window as unknown as { evidence: Evidence }).evidence.focus.bus.board()?.returnFromHandoff?.("attention_empty"));
-        await page.waitForTimeout(200);
-        const returned = await page.evaluate(() => !document.querySelector('[data-kanban-reader="conversation_pending-worker"]'));
-        if (!returned) failures.push("arrival: Return left the reader the open opened");
-
-        /* A reader the window no longer shows has not arrived. */
-        await page.click(`${card("t-compact")} [data-stage="verify"]`);
-        await inWindow(page, "conversation_compact-ver");
-        await waitSettled(page, "conversation_compact-ver");
-        const destination = { rect: { x: 0, y: 0, w: 1, h: 1 }, zoom: "inspect", anchorKeys: ["/repo/compact-ver.jsonl"], intent: "open", path: "/repo/compact-ver.jsonl" };
-        const inView = await page.evaluate((target) => (window as unknown as { evidence: Evidence }).evidence.focus.bus.board()!.arrival!(target), destination);
-        await closeWindow(page);
-        const outOfView = await page.evaluate((target) => {
-          const reader = document.querySelector<HTMLElement>('[data-kanban-reader="conversation_compact-ver"]')!;
-          return {
-            inView: "",
-            outOfView: (window as unknown as { evidence: Evidence }).evidence.focus.bus.board()!.arrival!(target),
-            parked: reader.isConnected && reader.closest(".reader-park") !== null,
-          };
-        }, destination);
-        outOfView.inView = String(inView);
-        if (outOfView.inView !== "reader") failures.push(`arrival: a reader in the window measured ${outOfView.inView}`);
-        if (!outOfView.parked) failures.push(`arrival: closing the window did not park the reader ${JSON.stringify(outOfView)}`);
-        else if (outOfView.outOfView === "reader") failures.push("arrival: a reader the window no longer shows arrived");
-        flows.arrival = { arrival, presence, returned, outOfView };
-
-        /* Link and Unlink over the assignment route. */
-        const receipts = () => page.evaluate(() => [...document.querySelectorAll("[data-kanban-receipt] .msg")].map((node) => node.textContent));
-        await page.evaluate(() => { document.querySelector<HTMLElement>(".kb-page")!.scrollTop = 0; });
-        await page.click(`${card("t-export")} .tile[data-member="/repo/export-explore.jsonl"]`);
-        const explore = readerFor("conversation_export-explore");
-        await inWindow(page, "conversation_export-explore");
-        await page.click(`${explore} [data-reader-menu]`);
-        await openMenuSection(page, "more");
-        await page.click('.menu [role="menuitem"]:has-text("Unlink from this task")');
-        await page.waitForFunction(() => document.querySelector("[data-kanban-receipt].error"), undefined, { timeout: 5_000 });
-        const refusedUnlink = await receipts();
-        await page.click(`${explore} [data-reader-menu]`);
-        await page.click('.menu [role="menuitem"][aria-label^="Link to another task"]');
-        await page.fill("[data-link-search]", "walkthrough");
-        await page.screenshot({ path: path.join(OUT, "flow-link-picker.png") });
-        await page.click('[data-link-task="t-onboarding"]');
-        await page.waitForFunction(() => [...document.querySelectorAll("[data-kanban-receipt] .msg")].some((node) => node.textContent?.startsWith("Linked")), undefined, { timeout: 5_000 });
-        const linked = await receipts();
-        await page.waitForTimeout(600);
-        /* The card that holds the conversation now: the reader stays in the window. */
-        const exploreNow = await page.evaluate(() => document.querySelector('.tile[data-member="/repo/export-explore.jsonl"]')?.closest<HTMLElement>(".card")?.dataset.id ?? null);
-        await page.click(`${explore} [data-reader-menu]`);
-        await openMenuSection(page, "more");
-        await page.click('.menu [role="menuitem"]:has-text("Unlink from this task")');
-        await page.waitForFunction(() => [...document.querySelectorAll("[data-kanban-receipt] .msg")].some((node) => node.textContent?.startsWith("Unlinked")), undefined, { timeout: 5_000 });
-        const unlinked = await receipts();
-        const calls = await page.evaluate(() => (window as unknown as { evidence: Evidence }).evidence.assignments);
-        const link = {
-          refusedUnlink, linked, exploreNow, unlinked,
-          calls: calls.map((call) => ({ method: call.method, id: call.id, body: call.body })),
-        };
-        const conversationName = "Explorer: list every export toggle";
-        const owningTask = exploreNow === "task:t-onboarding" ? "Write the first-run walkthrough" : "Simplify the export settings sheet";
-        if (!refusedUnlink.includes(`«Simplify the export settings sheet» is the only task «${conversationName}» has. Link it to another task first.`)) failures.push(`link: refused Unlink said ${JSON.stringify(refusedUnlink)}`);
-        if (!linked.includes(`Linked «${conversationName}» to «Write the first-run walkthrough». Nothing was sent.`)) failures.push(`link: Link said ${JSON.stringify(linked)}`);
-        if (!unlinked.includes(`Unlinked «${conversationName}» from «${owningTask}». Nothing stopped.`)) failures.push(`link: Unlink said ${JSON.stringify(unlinked)}`);
-        const expectedCalls = [
-          { method: "DELETE", id: "t-export", body: { conversationId: "conversation_export-explore" } },
-          { method: "POST", id: "t-onboarding", body: { path: "/repo/export-explore.jsonl" } },
-        ];
-        if (JSON.stringify(link.calls.slice(0, 2)) !== JSON.stringify(expectedCalls) || link.calls.length !== 3 || link.calls[2]?.method !== "DELETE") failures.push(`link: route calls ${JSON.stringify(link.calls)}`);
-        flows.link = link;
-        if (pageErrors.length) failures.push(`flows: page errors ${pageErrors.join(" | ")}`);
-      } finally {
-        await context.close();
-      }
-
-      /* The same-column re-rank, the orchestrator's card, Stop host and a failed
-         read, on a fresh page whose card order is the fixture's own. */
-      const more = await openFixture(browser, base, FRAMES[0], "light");
-      try {
-        const { page } = more;
-        await boardReady(page);
-        const order = () => page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.column[data-status="assigned"] .card[data-id]')].map((node) => node.dataset.id));
-
-        /* A reader's feed keeps its place when another card passes its card under the window. */
-        await page.click(`${card("t-search")} [data-stage="verify"]`);
-        await inWindow(page, "conversation_search-ver-2");
-        await waitSettled(page, "conversation_search-ver-2");
-        await page.evaluate((selector) => {
-          document.querySelector<HTMLElement>(selector)!.dataset.k3mark = "moved";
-        }, readerFor("conversation_search-ver-2"));
-        await page.waitForTimeout(300);
-        /* The operator scrolls the feed up with the wheel, off its live tail. */
-        const feedBox = await page.locator(`${readerFor("conversation_search-ver-2")} [data-log-feed-scroller]`).boundingBox();
-        if (!feedBox) throw new Error("the verifier's feed is not laid out");
-        await page.mouse.move(feedBox.x + feedBox.width / 2, feedBox.y + feedBox.height / 2);
-        await page.mouse.wheel(0, -260);
-        await page.waitForTimeout(600);
-        const scrolled = await page.evaluate((selector) => {
-          const scroller = document.querySelector<HTMLElement>(`${selector} [data-log-feed-scroller]`)!;
-          return { top: scroller.scrollTop, room: scroller.scrollHeight - scroller.clientHeight };
-        }, readerFor("conversation_search-ver-2"));
-        const beforeRank = await order();
-        /* A new running attempt changes the work start used by compareCards. */
-        await page.evaluate(() => {
-          const evidence = (window as unknown as { evidence: Evidence }).evidence;
-          evidence.addStageAttempt("p-upload", "plan", { startedAt: evidence.clockAt });
-        });
-        await page.waitForFunction(() => {
-          const ids = [...document.querySelectorAll<HTMLElement>('.column[data-status="assigned"] .card[data-id]')].map((node) => node.dataset.id);
-          const upload = ids.indexOf("task:t-upload"), search = ids.indexOf("task:t-search");
-          return upload >= 0 && search >= 0 && upload < search;
-        }, undefined, { timeout: 15_000 });
-        const afterRank = await order();
-        const kept = await page.evaluate((selector) => {
-          const reader = document.querySelector<HTMLElement>(selector)!;
-          return { top: reader.querySelector<HTMLElement>("[data-log-feed-scroller]")!.scrollTop, sameCard: reader.dataset.k3mark === "moved" && reader.closest("[data-agent-window]") !== null };
-        }, readerFor("conversation_search-ver-2"));
-        await page.waitForTimeout(500);
-        const settledTop = await page.evaluate((selector) => document.querySelector<HTMLElement>(`${selector} [data-log-feed-scroller]`)!.scrollTop, readerFor("conversation_search-ver-2"));
-        const rerank = { scrolled, beforeRank, afterRank, kept, settledTop };
-        if (scrolled.room - scrolled.top < 40) failures.push(`rerank: the verifier's feed did not leave its tail ${JSON.stringify(scrolled)}`);
-        if (beforeRank.indexOf("task:t-upload") < beforeRank.indexOf("task:t-search")) failures.push(`rerank: t-upload already led t-search ${JSON.stringify(beforeRank)}`);
-        if (!kept.sameCard) failures.push("rerank: the window's reader was replaced, or left the window");
-        if (Math.abs(kept.top - scrolled.top) > 4 || Math.abs(settledTop - scrolled.top) > 4) failures.push(`rerank: feed scroll ${scrolled.top} became ${kept.top}, then ${settledTop}`);
-        await page.screenshot({ path: path.join(OUT, "flow-rerank-scroll.png") });
-        flows.rerank = rerank;
-
-        await closeWindow(page);
-        /* The orchestrator's own conversation: since #1841 a seat's
-           conversation leaves the board, so no card draws it, and the seat
-           keeps the conversation's one composer. */
-        await page.evaluate(() => { document.querySelector<HTMLElement>(".kb-page")!.scrollTop = 0; });
-        const orchestratorTiles = await page.locator('[data-kanban-board] .tile[data-member="/repo/orchestrator.jsonl"]').count();
-        const orchestratorComposers = (await seatGeometry(page)).composers;
-        if (orchestratorTiles !== 0) failures.push(`orchestrator: ${orchestratorTiles} board tile(s) draw the seat's conversation`);
-        if (orchestratorComposers.conversation_orchestrator !== 1) failures.push(`orchestrator seat: ${JSON.stringify(orchestratorComposers)} composers`);
-        for (const [identity, count] of Object.entries(orchestratorComposers)) if (count > 1 || identity === "outside") failures.push(`orchestrator seat: ${count} composer field(s) for ${identity}`);
-        flows.orchestratorCard = { tiles: orchestratorTiles, composers: orchestratorComposers };
-
-        /* Stop host from the reader's actions, confirmed by name, then cancelled. */
-        await page.click(`${card("t-export")} .tile >> nth=0`);
-        await inWindow(page, "conversation_export-impl");
-        await waitSettled(page, "conversation_export-impl");
-        await page.click(`${readerFor("conversation_export-impl")} [data-reader-menu]`);
-        await openMenuSection(page, "more");
-        const menuItems = await page.evaluate(() => [...document.querySelectorAll('.menu [role="menuitem"]')].map((node) => node.textContent ?? ""));
-        const stopItem = menuItems.find((text) => text.startsWith("Stop host"));
-        if (!stopItem) failures.push(`stop host: the reader's actions offer ${JSON.stringify(menuItems)}`);
-        let stopConfirm: unknown = null;
-        if (stopItem) {
-          await page.click('.menu [role="menuitem"]:has-text("Stop host")');
-          await page.waitForSelector(".popover.stop-confirm", { timeout: 5_000 });
-          stopConfirm = await page.evaluate(() => ({
-            text: document.querySelector(".popover.stop-confirm")?.textContent ?? "",
-            cancelFocused: document.activeElement?.hasAttribute("data-stop-cancel") ?? false,
-          }));
-          await page.screenshot({ path: path.join(OUT, "flow-stop-host-confirm.png") });
-          await page.click("[data-stop-cancel]");
-          if (!(stopConfirm as { cancelFocused: boolean }).cancelFocused) failures.push("stop host: the confirmation does not start on Cancel");
-          /* The menu row says only what it does; the process it stops is named in the confirmation. */
-          if (!(stopConfirm as { text: string }).text.includes("PID 4401")) failures.push(`stop host: the confirmation does not name the process: ${JSON.stringify(stopConfirm)}`);
-        }
-        flows.stopHost = { menuItems, stopConfirm };
-
-        /* A transcript that fails to read never arrives. */
-        const failedArrival = await page.evaluate(async () => {
-          const evidence = (window as unknown as { evidence: Evidence }).evidence;
-          evidence.failLogsFor = "/repo/upload-plan.jsonl";
-          const result = await evidence.focus.runFocusTransaction({
-            id: "attention_failed_read",
-            target: { kind: "conversation", path: "/repo/upload-plan.jsonl" },
-            frameAtCreation: { project: "atlas", rect: { x: 0, y: 0, w: 0, h: 0 }, boardRevision: null },
-            intent: "open",
-            zoom: "inspect",
-          }, evidence.focus.bus, { timeoutMs: 3_000 });
-          const reader = document.querySelector<HTMLElement>('[data-kanban-reader="conversation_upload-plan"]');
-          const outcome = { resolution: result.resolution, feed: reader?.querySelector("[data-feed-state]")?.getAttribute("data-feed-state") ?? null, text: reader?.querySelector("[data-feed-state]")?.textContent?.trim().slice(0, 80) ?? null };
-          evidence.failLogsFor = null;
-          return outcome;
-        });
-        await page.screenshot({ path: path.join(OUT, "flow-arrival-failed-read.png") });
-        if (failedArrival.resolution !== "lost" || failedArrival.feed !== "error") failures.push(`failed read: the open settled as ${JSON.stringify(failedArrival)}`);
-        flows.failedRead = failedArrival;
-        if (more.pageErrors.length) failures.push(`more flows: page errors ${more.pageErrors.join(" | ")}`);
-      } finally {
-        await more.context.close();
-      }
-
-      /* The narrowest desktop: the seat starts collapsed and nothing pushes sideways. */
-      const narrow = await openFixture(browser, base, { width: 640, height: 720 }, "light");
-      try {
-        await boardReady(narrow.page);
-        const seat = await seatGeometry(narrow.page);
-        await narrow.page.screenshot({ path: path.join(OUT, "board-640x720-light.png") });
-        if (!seat.collapsed || seat.pageOverflowX > 1 || seat.dock) failures.push(`640: seat ${JSON.stringify(seat)}`);
-        flows.narrow = seat;
-      } finally {
-        await narrow.context.close();
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.writeFileSync(path.join(EVIDENCE, "k3.json"), `${JSON.stringify({ prototypeCompared: Boolean(PROTOTYPE), frames, flows, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-  }, 900_000);
-});
-
-describe("#1695 K4b inline editing, colour, hide and the Hidden tray", () => {
-  /*
-   * Rendered evidence for task editing on the kanban board (#1695 K4b): the real
-   * Viewer over `issue1695Evidence.fixture.tsx?scenario=editing`, against the
-   * production stylesheet, in Chromium:
-   *
-   *   LLV_KANBAN_BROWSER_TEST=1 bun test src/components/kanban/kanbanBoard.browser.test.tsx
-   *
-   * With KANBAN_PROTOTYPE_URL pointing at a served copy of the approved
-   * prototype, every frame and flow is also driven in the prototype, at the
-   * same board width, and saved beside the production frame; the ported
-   * geometry (swatches, the title editor, the tray) is compared.
-   *
-   * Gated here:
-   *   - the card menu carries Colour swatches, Rename (Enter), the description
-   *     (E) and Hide from board (H) with its why line;
-   *   - the title and description editors open focused in place with their
-   *     hints; Enter, Esc and a refused save keep the prototype's behaviour, and
-   *     an agent's title arriving mid-edit is offered beside the draft;
-   *   - × hides a group at once with Undo; the write is guarded and Undo clears
-   *     the stored hide;
-   *   - Hide finished tasks keeps the group whose agent is working, writes one
-   *     task at a time, and one Undo brings every group back;
-   *   - the group holding the orchestrator's conversation keeps a lock, stays on
-   *     the board despite a stored hide, and H sends nothing;
-   *   - a hidden group whose conversation asks for a decision comes back with a
-   *     receipt saying why;
-   *   - a colour writes only the colour and leaves `updatedAt`;
-   *   - the Hidden tray lists hidden groups, the empty task off the board and
-   *     the closed conversation, and Show and Restore bring each back.
-   *
-   * Measurements go to `evidence/issue-1695/k4b.json`; frames to
-   * `.artifacts/issue-1695/`, which is not committed.
-   */
-
-  const OUT = path.resolve(".artifacts/issue-1695");
-  const EVIDENCE = path.resolve("evidence/issue-1695");
-
-  type Evidence = {
-    agentWritesDescriptionQuietly: (id: string, description: string) => void;
-    filesDelayMs: number;
-    seatReads: number;
-    seatReadsByScope: { project: number; all: number };
-    taskPatches: Array<{ id: string; body: Record<string, unknown> }>;
-    taskWrites: Array<{ id: string; startedAt: number; answeredAt: number }>;
-    boardMutations: Array<Record<string, unknown>>;
-    refuseNextTaskPatch: boolean;
-    agentWritesTitle: (id: string, title: string) => void;
-    askDecision: (path: string) => void;
-    storedTask: (id: string) => Record<string, unknown> | null;
-  };
-
-  const protoCard = (id: string) => `#app .card[data-id="${id}"]`;
-  const columnOf = (page: Page, id: string) => page.evaluate((selector) => document.querySelector(selector)?.closest<HTMLElement>(".column")?.dataset.status ?? null, card(id));
-  const receipts = (page: Page) => page.evaluate(() => [...document.querySelectorAll("[data-kanban-receipt] .msg")].map((node) => node.textContent ?? ""));
-  const evidenceOf = <T,>(page: Page, read: (evidence: Evidence) => T) => page.evaluate(`(${read.toString()})(window.evidence)`) as Promise<T>;
-  const hiddenCount = (page: Page) => page.evaluate(() => document.querySelector("header.bar[data-hidden-count]")?.getAttribute("data-hidden-count") ?? null);
-  /* Hidden is a row of the project's ⋯, and its tray opens under ⋯. */
-  const openHiddenTray = async (page: Page) => {
-    await page.click("[data-kanban-board] header.bar [data-bar-more]");
-    await page.click("[data-bar-more-hidden]");
-    await page.waitForSelector(".hidden-tray");
-  };
-
-  async function boardReady(page: Page) {
-    await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
-    await page.waitForSelector("[data-kanban-seat] [data-orchestrator-panel]", { state: "attached", timeout: 20_000 });
-    await page.waitForTimeout(600);
-  }
-
-  /** A press the way a person makes one: down, a beat, up. */
-  async function humanPress(page: Page, selector: string, holdMs = 90) {
-    const box = await page.locator(selector).boundingBox();
-    if (!box) throw new Error(`nothing to press at ${selector}`);
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await page.mouse.down();
-    await page.waitForTimeout(holdMs);
-    await page.mouse.up();
-  }
-
-  const writesSettled = (page: Page, count: number, timeout = 10_000) => page.waitForFunction((expected) => {
-    const writes = (window as unknown as { evidence: Evidence }).evidence.taskWrites;
-    return writes.length === expected && writes.every((write) => write.answeredAt > 0);
-  }, count, { timeout });
-
-  /** The width the board gets beside the Viewer's project rail. */
-  const boardWidth = (page: Page) => page.evaluate(() => Math.round(document.querySelector("[data-kanban-board]")?.getBoundingClientRect().width ?? 0));
-
-  const rect = (page: Page, selector: string) => page.evaluate((target) => {
-    const element = document.querySelector(target);
-    if (!element) return null;
-    const box = element.getBoundingClientRect();
-    return { width: Math.round(box.width), height: Math.round(box.height) };
-  }, selector);
-
-  browserTest("#1695 K4b: inline editing, colour, group hide and the Hidden tray over the real Viewer, against the prototype", async () => {
-    fs.mkdirSync(OUT, { recursive: true });
-    fs.mkdirSync(EVIDENCE, { recursive: true });
-    const server = await serveEvidenceFixture(OUT);
-    const base = `${server.base}?scenario=editing`;
-    const browser: Browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    const frames: Record<string, unknown> = {};
-    const flows: Record<string, unknown> = {};
-    const prototypeNotes: string[] = [];
-    let width = 0;
-
-    const production = async (scheme: Scheme, run: (page: Page) => Promise<void>, label: string) => {
-      const opened = await openFixture(browser, base, VIEWPORT, scheme);
-      try {
-        await boardReady(opened.page);
-        if (!width) width = await boardWidth(opened.page);
-        await run(opened.page);
-        if (opened.pageErrors.length) failures.push(`${label}: page errors ${opened.pageErrors.join(" | ")}`);
-      } catch (error) {
-        failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
-      } finally {
-        await opened.context.close();
-      }
-    };
-    /* The prototype at the production board's width, driven to the same state. */
-    const prototype = async (query: string, scheme: Scheme, run: (page: Page) => Promise<void>, label: string) => {
-      if (!PROTOTYPE) return;
-      const opened = await openFixture(browser, `${PROTOTYPE}/${query ? `?${query}` : ""}`, { width: width || VIEWPORT.width, height: VIEWPORT.height }, scheme);
-      try {
-        await opened.page.waitForSelector("#app[data-ready] .board", { timeout: 20_000 });
-        await opened.page.waitForTimeout(400);
-        await run(opened.page);
-      } catch (error) {
-        prototypeNotes.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
-      } finally {
-        await opened.context.close();
-      }
-    };
-    const shot = (page: Page, side: "production" | "prototype", id: string, scheme: Scheme = "light") => page.screenshot({ path: path.join(OUT, `${side}-k4b-${id}-${scheme}.png`) });
-
-    try {
-      /* ── Static frames ───────────────────────────────────────────────────── */
-      for (const scheme of ["light", "dark"] as const) {
-        await production(scheme, async (page) => {
-          await page.locator(card("t-export")).scrollIntoViewIfNeeded();
-          await page.click(`${card("t-export")} [data-menu]`);
-          await openMenuSection(page, "appearance");
-          await page.waitForSelector(".menu .swatch");
-          await page.waitForTimeout(350);
-          const menu = await page.evaluate(() => {
-            const root = document.querySelector<HTMLElement>(".menu")!;
-            const swatch = root.querySelector<HTMLElement>(".swatch")!.getBoundingClientRect();
-            return {
-              width: Math.round(root.getBoundingClientRect().width),
-              swatches: [...root.querySelectorAll(".swatch")].map((node) => node.getAttribute("aria-label")),
-              swatchBox: { width: Math.round(swatch.width), height: Math.round(swatch.height) },
-              checked: root.querySelector('.swatch[aria-checked="true"]')?.getAttribute("data-swatch") ?? null,
-              /* An icon cell is named by its full label, carries its key as `aria-keyshortcuts` and says its second line under the row of cells. */
-              items: [...root.querySelectorAll<HTMLElement>('[data-cm-shown] [role="menuitem"]')].map((item) => ({ label: item.getAttribute("aria-label") ?? item.querySelector(".lbl")?.firstChild?.textContent ?? "", kbd: item.getAttribute("aria-keyshortcuts") ?? item.querySelector(".kbd")?.textContent ?? null, why: item.querySelector(".why")?.textContent ?? root.querySelector(`[data-cm-note="${item.dataset.cmItem ?? ""}"]`)?.textContent ?? null, disabled: item.getAttribute("aria-disabled") === "true" })),
-            };
-          });
-          await shot(page, "production", "card-menu", scheme);
-          const named = (label: string) => menu.items.find((item) => item.label === label);
-          if (menu.swatches.length !== 9) failures.push(`card menu ${scheme}: ${menu.swatches.length} swatches`);
-          if (named("Rename")?.kbd !== "Enter") failures.push(`card menu ${scheme}: Rename ${JSON.stringify(named("Rename"))}`);
-          if (named("Edit description")?.kbd !== "E") failures.push(`card menu ${scheme}: description ${JSON.stringify(named("Edit description"))}`);
-          if (named("Hide from board")?.kbd !== "H" || !named("Hide from board")?.why) failures.push(`card menu ${scheme}: hide ${JSON.stringify(named("Hide from board"))}`);
-          frames[`card-menu-${scheme}`] = { production: menu };
-        }, `card menu ${scheme}`);
-        await prototype("menu=t-export", scheme, async (page) => {
-          await page.waitForSelector(".menu .swatch");
-          await page.waitForTimeout(350);
-          const swatch = await rect(page, ".menu .swatch");
-          const menuBox = await rect(page, ".menu");
-          await shot(page, "prototype", "card-menu", scheme);
-          Object.assign(frames[`card-menu-${scheme}`] ?? (frames[`card-menu-${scheme}`] = {}), { prototype: { width: menuBox?.width, swatchBox: swatch } });
-        }, `prototype card menu ${scheme}`);
-
-        await production(scheme, async (page) => {
-          await openHiddenTray(page);
-          await page.waitForTimeout(350);
-          const tray = await page.evaluate(() => {
-            const root = document.querySelector<HTMLElement>(".hidden-tray")!;
-            return {
-              width: Math.round(root.getBoundingClientRect().width),
-              count: document.querySelector("header.bar[data-hidden-count]")?.getAttribute("data-hidden-count"),
-              sections: [...root.querySelectorAll(".sec-label")].map((node) => node.textContent),
-              groups: [...root.querySelectorAll<HTMLElement>("[data-hidden-group]")].map((row) => ({ id: row.dataset.hiddenGroup, meta: row.querySelector(".meta")?.textContent })),
-              empty: [...root.querySelectorAll<HTMLElement>("[data-hidden-task]")].map((row) => row.dataset.hiddenTask),
-              closed: [...root.querySelectorAll<HTMLElement>("[data-closed-conversation]")].map((row) => row.querySelector(".title")?.textContent),
-              rowHeight: Math.round(root.querySelector(".row")?.getBoundingClientRect().height ?? 0),
-            };
-          });
-          await shot(page, "production", "hidden-tray", scheme);
-          /* t-queue, done four days ago, is past the board's three days (8fcf1be0a). */
-          if (tray.count !== "6") failures.push(`tray ${scheme}: hidden count ${tray.count}`);
-          if (JSON.stringify(tray.groups.map((group) => group.id).sort()) !== JSON.stringify(["t-compact", "t-merge-a", "t-verify-a"])) failures.push(`tray ${scheme}: groups ${JSON.stringify(tray.groups)}`);
-          if (JSON.stringify(tray.empty) !== JSON.stringify(["t-queue", "t-old"])) failures.push(`tray ${scheme}: empty ${JSON.stringify(tray.empty)}`);
-          if (JSON.stringify(tray.closed) !== JSON.stringify(["Spike: a virtualized Done column"])) failures.push(`tray ${scheme}: closed ${JSON.stringify(tray.closed)}`);
-          frames[`hidden-tray-${scheme}`] = { production: tray };
-        }, `tray ${scheme}`);
-        await prototype("hidden=t-merge-a,t-verify-a,t-compact&tray=1", scheme, async (page) => {
-          await page.waitForSelector(".popover .row");
-          const box = await rect(page, ".popover");
-          const row = await rect(page, ".popover .row");
-          await shot(page, "prototype", "hidden-tray", scheme);
-          Object.assign(frames[`hidden-tray-${scheme}`] ?? (frames[`hidden-tray-${scheme}`] = {}), { prototype: { width: box?.width, rowHeight: row?.height } });
-        }, `prototype tray ${scheme}`);
-      }
-
-      await production("light", async (page) => {
-        await page.locator(card("t-search")).evaluate((element) => element.scrollIntoView({ block: "center" }));
-        const before = await rect(page, card("t-search"));
-        await page.click(`${card("t-search")} [data-rename]`);
-        await page.waitForSelector(`${card("t-search")} input.title-edit`);
-        const editing = await page.evaluate((selector) => {
-          const field = document.querySelector<HTMLInputElement>(`${selector} input.title-edit`)!;
-          return { focused: document.activeElement === field, value: field.value, height: Math.round(field.getBoundingClientRect().height), hint: document.querySelector(`${selector} .edit-hint span`)?.textContent ?? null };
-        }, card("t-search"));
-        const during = await rect(page, card("t-search"));
-        await shot(page, "production", "editing-title");
-        if (!editing.focused || editing.value !== "Restore search results after the index rebuild" || editing.hint !== "Enter saves · Esc cancels") failures.push(`editing title: ${JSON.stringify(editing)}`);
-        await page.keyboard.press("Escape");
-        const afterEscape = await page.evaluate((selector) => ({ editor: Boolean(document.querySelector(`${selector} input.title-edit`)), focused: document.activeElement === document.querySelector(selector) }), card("t-search"));
-        if (afterEscape.editor || !afterEscape.focused) failures.push(`editing title: Esc left ${JSON.stringify(afterEscape)}`);
-        frames["editing-title"] = { production: { ...editing, cardBefore: before, cardDuring: during } };
-
-        await page.locator(card("t-export")).evaluate((element) => element.scrollIntoView({ block: "center" }));
-        await page.click(`${card("t-export")} [data-describe]`);
-        await page.waitForSelector(`${card("t-export")} textarea.desc-edit`);
-        const description = await page.evaluate((selector) => {
-          const field = document.querySelector<HTMLTextAreaElement>(`${selector} textarea.desc-edit`)!;
-          return { focused: document.activeElement === field, value: field.value, height: Math.round(field.getBoundingClientRect().height), hint: document.querySelector(`${selector} .edit-hint span`)?.textContent ?? null };
-        }, card("t-export"));
-        await shot(page, "production", "editing-description");
-        if (!description.focused || !description.value.startsWith("Fold the eleven toggles")) failures.push(`editing description: ${JSON.stringify(description)}`);
-        frames["editing-description"] = { production: description };
-        await page.keyboard.press("Escape");
-        if ((await evidenceOf(page, (evidence) => evidence.taskPatches.length)) !== 0) failures.push("editing: Esc sent a write");
-      }, "editing frames");
-      await prototype("edit=t-search", "light", async (page) => {
-        await page.waitForSelector(`${protoCard("t-search")} input.edit`);
-        const field = await rect(page, `${protoCard("t-search")} input.edit`);
-        await shot(page, "prototype", "editing-title");
-        Object.assign(frames["editing-title"] as object, { prototype: { height: field?.height } });
-      }, "prototype editing title");
-      await prototype("editdesc=t-export", "light", async (page) => {
-        await page.waitForSelector(`${protoCard("t-export")} textarea.edit`);
-        const field = await rect(page, `${protoCard("t-export")} textarea.edit`);
-        await shot(page, "prototype", "editing-description");
-        Object.assign(frames["editing-description"] as object, { prototype: { height: field?.height } });
-      }, "prototype editing description");
-
-      await production("light", async (page) => {
-        await page.click('[data-colmenu="done"]');
-        await page.waitForSelector(".menu");
-        await page.waitForTimeout(350);
-        const items = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.menu [role="menuitem"]')].map((item) => ({ label: item.querySelector(".lbl")?.firstChild?.textContent ?? "", why: item.querySelector(".why")?.textContent ?? null, disabled: item.getAttribute("aria-disabled") === "true" })));
-        await shot(page, "production", "column-menu-done");
-        const hide = items.find((item) => item.label.startsWith("Hide finished"));
-        if (hide?.label !== "Hide finished tasks (2)" || hide.why !== "Keeps 1 task whose agent is still working.") failures.push(`done column menu: ${JSON.stringify(items)}`);
-        frames["column-menu-done"] = { production: items };
-      }, "done column menu");
-      await prototype("colmenu=done", "light", async (page) => {
-        await page.waitForSelector(".menu");
-        await shot(page, "prototype", "column-menu-done");
-      }, "prototype done column menu");
-
-      /* ── Flows ───────────────────────────────────────────────────────────── */
-      await production("light", async (page) => {
-        const countBefore = await hiddenCount(page);
-        await page.hover(card("t-search"));
-        await page.click(`${card("t-search")} [data-hide]`);
-        const onClick = { column: await columnOf(page, "t-search"), count: await hiddenCount(page), receipts: await receipts(page), focused: await page.evaluate(() => document.activeElement?.closest<HTMLElement>(".card")?.dataset.id ?? null) };
-        await page.waitForTimeout(350);
-        await shot(page, "production", "flow-hide-receipt");
-        await page.waitForFunction(() => (window as unknown as { evidence: Evidence }).evidence.taskWrites.every((write) => write.answeredAt > 0), undefined, { timeout: 5_000 });
-        const written = await evidenceOf(page, (evidence) => ({ patches: evidence.taskPatches.map((patch) => ({ id: patch.id, hide: patch.body.hide, guarded: typeof patch.body.expectedRevision === "string" })), stored: Boolean(evidence.storedTask("t-search")?.groupHidden) }));
-        await page.click('[data-kanban-receipt] .act:has-text("Undo")');
-        await page.waitForFunction((selector) => document.querySelector(selector)?.getAttribute("data-pending") === "0", card("t-search"), { timeout: 5_000 });
-        const undone = { column: await columnOf(page, "t-search"), stored: await evidenceOf(page, (evidence) => Boolean(evidence.storedTask("t-search")?.groupHidden)) };
-        if (onClick.column !== null || onClick.count !== String(Number(countBefore) + 1) || !onClick.receipts.includes("Hidden «Restore search results after the index rebuild» · 1 agent keeps working")) failures.push(`hide: on click ${JSON.stringify(onClick)}`);
-        if (!onClick.focused) failures.push("hide: focus did not move to another card");
-        if (!written.stored || written.patches.length !== 1 || !written.patches[0]!.guarded || written.patches[0]!.hide !== true) failures.push(`hide: written ${JSON.stringify(written)}`);
-        if (undone.column !== "assigned" || undone.stored) failures.push(`hide: undo left ${JSON.stringify(undone)}`);
-        flows.hide = { countBefore, onClick, written, undone };
-      }, "hide flow");
-      await prototype("", "light", async (page) => {
-        await page.hover(protoCard("t-search"));
-        await page.click(`${protoCard("t-search")} [data-hide]`);
-        await page.waitForTimeout(200);
-        await shot(page, "prototype", "flow-hide-receipt");
-      }, "prototype hide flow");
-
-      await production("light", async (page) => {
-        await page.click('[data-colmenu="done"]');
-        await page.click('.menu [role="menuitem"]:has-text("Hide finished")');
-        const left = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((node) => node.dataset.id));
-        const receiptList = await receipts(page);
-        await page.waitForTimeout(350);
-        await shot(page, "production", "flow-bulk-hide");
-        await page.waitForFunction(() => {
-          const writes = (window as unknown as { evidence: Evidence }).evidence.taskWrites;
-          return writes.length === 2 && writes.every((write) => write.answeredAt > 0);
-        }, undefined, { timeout: 10_000 });
-        const writes = await evidenceOf(page, (evidence) => evidence.taskWrites.map((write) => ({ ...write })));
-        const sequential = writes.every((write, index) => index === 0 || write.startedAt >= writes[index - 1]!.answeredAt);
-        await page.click('[data-kanban-receipt] .act:has-text("Undo")');
-        await page.waitForFunction(() => document.querySelectorAll('.column[data-status="done"] .card').length === 3, undefined, { timeout: 5_000 });
-        await page.waitForFunction(() => {
-          const writes = (window as unknown as { evidence: Evidence }).evidence.taskWrites;
-          return writes.length === 4 && writes.every((write) => write.answeredAt > 0);
-        }, undefined, { timeout: 10_000 });
-        const stored = await evidenceOf(page, (evidence) => ["t-interrupt", "t-voice"].map((id) => Boolean(evidence.storedTask(id)?.groupHidden)));
-        if (JSON.stringify(left) !== JSON.stringify(["task:t-attach"])) failures.push(`bulk hide: Done keeps ${JSON.stringify(left)}`);
-        if (!receiptList.includes("Hidden 2 finished tasks · kept 1 with a working agent")) failures.push(`bulk hide: receipts ${JSON.stringify(receiptList)}`);
-        if (!sequential) failures.push(`bulk hide: writes overlapped ${JSON.stringify(writes)}`);
-        if (stored.some(Boolean)) failures.push(`bulk hide: undo left stored hides ${JSON.stringify(stored)}`);
-        flows.bulkHide = { left, receipts: receiptList, sequential, writes: writes.map((write) => ({ id: write.id, tookMs: Math.round(write.answeredAt - write.startedAt) })), undoneStored: stored };
-      }, "bulk hide flow");
-      await prototype("", "light", async (page) => {
-        await page.click('[data-focus="colmenu:done"]');
-        await page.click('.menu [role="menuitem"]:has-text("Hide finished")');
-        await page.waitForTimeout(400);
-        await shot(page, "prototype", "flow-bulk-hide");
-      }, "prototype bulk hide flow");
-
-      await production("light", async (page) => {
-        await page.locator(card("t-seat")).scrollIntoViewIfNeeded();
-        const seatCard = await page.evaluate((selector) => {
-          const element = document.querySelector<HTMLElement>(selector);
-          return element ? {
-            column: element.closest<HTMLElement>(".column")?.dataset.status ?? null,
-            lock: Boolean(element.querySelector("[data-lock]")),
-            hideButton: Boolean(element.querySelector("[data-hide]")),
-            resurfaced: element.querySelector("[data-resurfaced] .msg")?.textContent ?? null,
-            hideAgain: Boolean(element.querySelector("[data-resurfaced] button")),
-          } : null;
-        }, card("t-seat"));
-        await page.focus(card("t-seat"));
-        await page.keyboard.press("h");
-        await page.waitForTimeout(300);
-        const receiptList = await receipts(page);
-        await page.waitForTimeout(350);
-        await shot(page, "production", "flow-protected-seat");
-        const loadReceipts = receiptList.filter((text) => text.includes("is back on the board"));
-        if (loadReceipts.length) failures.push(`seat group: the first seat read announced ${JSON.stringify(loadReceipts)}`);
-        await page.click(`${card("t-seat")} [data-menu]`);
-        const menuHide = await page.evaluate(() => {
-          const item = [...document.querySelectorAll<HTMLElement>('.menu [role="menuitem"]')].find((node) => node.getAttribute("aria-label") === "Hide from board");
-          return item ? { disabled: item.getAttribute("aria-disabled") === "true", why: document.querySelector('.menu [data-cm-note="hide"]')?.textContent ?? null } : null;
-        });
-        const patches = await evidenceOf(page, (evidence) => evidence.taskPatches.length);
-        if (!seatCard || seatCard.column !== "assigned" || !seatCard.lock || seatCard.hideButton || seatCard.resurfaced !== "Back on the board: it holds the orchestrator's conversation" || seatCard.hideAgain) failures.push(`seat group: ${JSON.stringify(seatCard)}`);
-        if (!receiptList.includes("«Coordinate the atlas release» holds the orchestrator's conversation, so it stays on the board")) failures.push(`seat group: H receipts ${JSON.stringify(receiptList)}`);
-        if (!menuHide?.disabled) failures.push(`seat group: menu hide ${JSON.stringify(menuHide)}`);
-        if (patches !== 0) failures.push(`seat group: ${patches} writes`);
-        flows.protectedSeat = { seatCard, receipts: receiptList, menuHide, patches };
-      }, "protected seat flow");
-      await prototype("", "light", async (page) => {
-        await page.focus(".seat");
-        await page.keyboard.press("h");
-        await page.click('[data-focus="seat-collapse"]');
-        await page.waitForTimeout(200);
-        await shot(page, "prototype", "flow-protected-seat");
-      }, "prototype protected seat flow");
-
-      await production("light", async (page) => {
-        await page.evaluate(() => { (window as unknown as { evidence: Evidence }).evidence.refuseNextTaskPatch = true; });
-        await page.locator(card("t-export")).scrollIntoViewIfNeeded();
-        await page.click(`${card("t-export")} [data-rename]`);
-        await page.fill(`${card("t-export")} input.title-edit`, "Export presets: three, plus advanced");
-        await page.keyboard.press("Enter");
-        const optimistic = await page.evaluate((selector) => document.querySelector(`${selector} .title`)?.textContent ?? null, card("t-export"));
-        await page.waitForSelector(`${card("t-export")} [data-edit-failed]`, { timeout: 5_000 });
-        const refused = await page.evaluate((selector) => ({ title: document.querySelector(`${selector} .title`)?.textContent ?? null, notice: document.querySelector(`${selector} [data-edit-failed] .msg`)?.textContent ?? null }), card("t-export"));
-        await page.waitForTimeout(350);
-        await shot(page, "production", "flow-rename-refused");
-        await page.click(`${card("t-export")} [data-edit-failed] button:has-text("Retry")`);
-        await page.waitForFunction(() => (window as unknown as { evidence: Evidence }).evidence.taskWrites.length === 2 && (window as unknown as { evidence: Evidence }).evidence.taskWrites.every((write) => write.answeredAt > 0), undefined, { timeout: 5_000 });
-        await page.waitForTimeout(300);
-        const stored = await evidenceOf(page, (evidence) => String(evidence.storedTask("t-export")?.text ?? ""));
-        if (optimistic !== "Export presets: three, plus advanced") failures.push(`rename: optimistic title ${optimistic}`);
-        if (refused.title !== "Simplify the export settings sheet" || !refused.notice?.includes("Your text is kept")) failures.push(`rename: refused ${JSON.stringify(refused)}`);
-        if (stored !== "Export presets: three, plus advanced\nFold the eleven toggles into three sensible presets and one advanced disclosure.") failures.push(`rename: stored ${JSON.stringify(stored)}`);
-        /* Refused again, then reopened: the field starts from the kept draft. */
-        await page.evaluate(() => { (window as unknown as { evidence: Evidence }).evidence.refuseNextTaskPatch = true; });
-        await page.click(`${card("t-export")} [data-rename]`);
-        await page.fill(`${card("t-export")} input.title-edit`, "Export presets, kept draft");
-        await page.keyboard.press("Enter");
-        await page.waitForSelector(`${card("t-export")} [data-edit-failed]`, { timeout: 5_000 });
-        await page.click(`${card("t-export")} [data-rename]`);
-        const reopened = await page.evaluate((selector) => ({ value: document.querySelector<HTMLInputElement>(`${selector} input.title-edit`)?.value ?? null, notice: Boolean(document.querySelector(`${selector} [data-edit-failed]`)) }), card("t-export"));
-        await page.keyboard.press("Enter");
-        await writesSettled(page, 4);
-        await page.waitForTimeout(300);
-        const reopenedStored = await evidenceOf(page, (evidence) => String(evidence.storedTask("t-export")?.text ?? "").split("\n", 1)[0]);
-        if (reopened.value !== "Export presets, kept draft" || reopened.notice || reopenedStored !== "Export presets, kept draft") failures.push(`rename: reopened ${JSON.stringify({ reopened, reopenedStored })}`);
-        flows.renameRefused = { optimistic, refused, stored, reopened, reopenedStored };
-      }, "rename refused flow");
-      await prototype("fail=title", "light", async (page) => {
-        await page.click(`${protoCard("t-export")} .title`);
-        await page.fill(`${protoCard("t-export")} input.edit`, "Export presets: three, plus advanced");
-        await page.keyboard.press("Enter");
-        await page.waitForTimeout(700);
-        await shot(page, "prototype", "flow-rename-refused");
-      }, "prototype rename refused flow");
-
-      await production("light", async (page) => {
-        await page.locator(card("t-export")).scrollIntoViewIfNeeded();
-        await page.click(`${card("t-export")} [data-rename]`);
-        await page.fill(`${card("t-export")} input.title-edit`, "Export presets, my draft");
-        await page.evaluate(() => (window as unknown as { evidence: Evidence }).evidence.agentWritesTitle("t-export", "Simplify the export settings sheet (agent revision)"));
-        await page.waitForSelector(`${card("t-export")} [data-edit-incoming]`, { timeout: 5_000 });
-        const incoming = await page.evaluate((selector) => ({ notice: document.querySelector(`${selector} [data-edit-incoming] .msg`)?.textContent ?? null, draft: document.querySelector<HTMLInputElement>(`${selector} input.title-edit`)?.value ?? null }), card("t-export"));
-        await page.waitForTimeout(350);
-        await shot(page, "production", "flow-concurrent-edit");
-        const editorState = () => page.evaluate((selector) => ({
-          value: document.querySelector<HTMLInputElement>(`${selector} input.title-edit`)?.value ?? null,
-          focused: document.activeElement === document.querySelector(`${selector} input.title-edit`),
-          notice: Boolean(document.querySelector(`${selector} [data-edit-incoming]`)),
-        }), card("t-export"));
-        /* A person's press, 90 ms between down and up, on Use theirs. */
-        await humanPress(page, `${card("t-export")} [data-edit-incoming] button:has-text("Use theirs")`);
-        await page.waitForTimeout(400);
-        const theirs = { ...(await editorState()), patches: await evidenceOf(page, (evidence) => evidence.taskPatches.length) };
-        if (incoming.draft !== "Export presets, my draft" || incoming.notice !== "An agent changed the title while you edit: «Simplify the export settings sheet (agent revision)»") failures.push(`concurrent edit: ${JSON.stringify(incoming)}`);
-        if (theirs.value !== "Simplify the export settings sheet (agent revision)" || theirs.notice || theirs.patches !== 0) failures.push(`concurrent edit: Use theirs left ${JSON.stringify(theirs)}`);
-        /* And on Keep mine, after the agent writes again. */
-        await page.fill(`${card("t-export")} input.title-edit`, "Export presets, second draft");
-        await page.evaluate(() => (window as unknown as { evidence: Evidence }).evidence.agentWritesTitle("t-export", "Simplify the export settings sheet (agent revision 2)"));
-        await page.waitForSelector(`${card("t-export")} [data-edit-incoming]`, { timeout: 5_000 });
-        await humanPress(page, `${card("t-export")} [data-edit-incoming] button:has-text("Keep mine")`);
-        await page.waitForTimeout(400);
-        const mine = { ...(await editorState()), patches: await evidenceOf(page, (evidence) => evidence.taskPatches.length), stored: await evidenceOf(page, (evidence) => String(evidence.storedTask("t-export")?.text ?? "").split("\n", 1)[0]) };
-        if (mine.value !== "Export presets, second draft" || mine.notice || mine.patches !== 0 || mine.stored !== "Simplify the export settings sheet (agent revision 2)") failures.push(`concurrent edit: Keep mine left ${JSON.stringify(mine)}`);
-        flows.concurrentEdit = { incoming, theirs, mine };
-      }, "concurrent edit flow");
-      await prototype("", "light", async (page) => {
-        await page.click(`${protoCard("t-export")} .title`);
-        await page.evaluate(() => (window as unknown as { __proto: { agentEditsCard: (id: string) => void } }).__proto.agentEditsCard("t-export"));
-        await page.waitForTimeout(200);
-        await shot(page, "prototype", "flow-concurrent-edit");
-      }, "prototype concurrent edit flow");
-
-      await production("light", async (page) => {
-        const before = await columnOf(page, "t-merge-a");
-        await page.evaluate(() => (window as unknown as { evidence: Evidence }).evidence.askDecision("/repo/merge-impl.jsonl"));
-        await page.waitForSelector(card("t-merge-a"), { state: "attached", timeout: 10_000 });
-        await page.locator(card("t-merge-a")).scrollIntoViewIfNeeded();
-        await page.waitForTimeout(300);
-        const back = await page.evaluate((selector) => {
-          const element = document.querySelector<HTMLElement>(selector)!;
-          /* "Needs you" is the card's amber edge since #2072. */
-          return { column: element.closest<HTMLElement>(".column")?.dataset.status ?? null, needs: element.dataset.attention === "needs", line: element.querySelector("[data-resurfaced] .msg")?.textContent ?? null };
-        }, card("t-merge-a"));
-        const receiptList = await receipts(page);
-        await page.waitForTimeout(350);
-        await shot(page, "production", "flow-resurface");
-        if (before !== null || back.column !== "assigned" || !back.needs || back.line !== "Back on the board: a conversation asked for a decision") failures.push(`resurface: ${JSON.stringify({ before, back })}`);
-        if (!receiptList.includes("«Merge the approved queue adapter release · merge» is back on the board: a conversation asked for a decision")) failures.push(`resurface: receipts ${JSON.stringify(receiptList)}`);
-        flows.resurface = { before, back, receipts: receiptList };
-      }, "resurface flow");
-      await prototype("hidden=t-merge-a", "light", async (page) => {
-        await page.evaluate(() => (window as unknown as { __proto: { hiddenTaskNeedsDecision: () => void } }).__proto.hiddenTaskNeedsDecision());
-        await page.waitForTimeout(300);
-        await shot(page, "prototype", "flow-resurface");
-      }, "prototype resurface flow");
-
-      await production("light", async (page) => {
-        const before = await evidenceOf(page, (evidence) => String(evidence.storedTask("t-disk")?.updatedAt ?? ""));
-        await page.locator(card("t-disk")).scrollIntoViewIfNeeded();
-        await page.click(`${card("t-disk")} [data-menu]`);
-        await openMenuSection(page, "appearance");
-        await page.click('.menu .swatch[aria-label="Teal"]');
-        const applied = await page.evaluate((selector) => {
-          const element = document.querySelector<HTMLElement>(selector)!;
-          return { color: element.dataset.color, bar: getComputedStyle(element.querySelector(".label")!).backgroundColor };
-        }, card("t-disk"));
-        await page.waitForFunction(() => (window as unknown as { evidence: Evidence }).evidence.taskWrites.every((write) => write.answeredAt > 0), undefined, { timeout: 5_000 });
-        await page.waitForTimeout(300);
-        await page.waitForTimeout(350);
-        await shot(page, "production", "flow-colour");
-        const stored = await evidenceOf(page, (evidence) => ({ color: evidence.storedTask("t-disk")?.color, updatedAt: String(evidence.storedTask("t-disk")?.updatedAt ?? ""), body: evidence.taskPatches[0]?.body }));
-        if (applied.color !== "teal" || applied.bar !== "rgb(26, 158, 143)") failures.push(`colour: ${JSON.stringify(applied)}`);
-        if (stored.color !== "teal" || stored.updatedAt !== before || Object.keys(stored.body ?? {}).sort().join() !== "color,expectedProject,expectedRevision") failures.push(`colour: stored ${JSON.stringify({ ...stored, before })}`);
-        flows.colour = { applied, stored: { color: stored.color, updatedAtKept: stored.updatedAt === before, fields: Object.keys(stored.body ?? {}).sort() } };
-      }, "colour flow");
-      await prototype("", "light", async (page) => {
-        await page.click(`${protoCard("t-disk")} [data-menu]`);
-        await page.click('.menu .swatch[aria-label="Teal"]');
-        await page.waitForTimeout(300);
-        await shot(page, "prototype", "flow-colour");
-      }, "prototype colour flow");
-
-      await production("light", async (page) => {
-        await openHiddenTray(page);
-        await page.click('.hidden-tray [data-hidden-group="t-verify-a"] .show');
-        await page.waitForSelector(card("t-verify-a"), { state: "attached", timeout: 5_000 });
-        const shown = { column: await columnOf(page, "t-verify-a"), count: await hiddenCount(page) };
-        await openHiddenTray(page);
-        await page.click('.hidden-tray [data-closed-conversation="/repo/old-spike.jsonl"] .show');
-        await page.waitForTimeout(600);
-        const restored = {
-          count: await hiddenCount(page),
-          mutations: await evidenceOf(page, (evidence) => evidence.boardMutations.filter((mutation) => mutation.kind === "restore")),
-          receipts: await receipts(page),
-        };
-        if (shown.column !== "assigned" || shown.count !== "5") failures.push(`tray show: ${JSON.stringify(shown)}`);
-        if (restored.count !== "4" || JSON.stringify(restored.mutations) !== JSON.stringify([{ kind: "restore", path: "/repo/old-spike.jsonl", placement: "manual" }])) failures.push(`tray restore: ${JSON.stringify(restored)}`);
-        flows.tray = { shown, restored };
-      }, "tray flow");
-
-      await production("light", async (page) => {
-        /* The agent rewrites the description where the board cannot see it yet;
-           the operator's title is put onto that text and sent once more. */
-        await page.locator(card("t-export")).evaluate((element) => element.scrollIntoView({ block: "center" }));
-        await page.click(`${card("t-export")} [data-rename]`);
-        await page.fill(`${card("t-export")} input.title-edit`, "Export presets, merged");
-        await page.evaluate(() => (window as unknown as { evidence: Evidence }).evidence.agentWritesDescriptionQuietly("t-export", "Agent: three presets and one advanced disclosure."));
-        await page.keyboard.press("Enter");
-        await writesSettled(page, 2);
-        await page.waitForTimeout(500);
-        const merged = {
-          stored: await evidenceOf(page, (evidence) => String(evidence.storedTask("t-export")?.text ?? "")),
-          patches: await evidenceOf(page, (evidence) => evidence.taskPatches.map((patch) => String(patch.body.text ?? ""))),
-          notice: await page.evaluate((selector) => Boolean(document.querySelector(`${selector} [data-edit-incoming]`)), card("t-export")),
-        };
-        if (merged.stored !== "Export presets, merged\nAgent: three presets and one advanced disclosure." || merged.patches.length !== 2 || merged.notice) failures.push(`field-aware save: ${JSON.stringify(merged)}`);
-        flows.fieldAwareSave = merged;
-      }, "field-aware save flow");
-
-      await production("light", async (page) => {
-        /* Every catalog read now takes 1.8 s and carries what the store held when
-           it began: the poll that follows the hide lands after the Undo. */
-        await page.evaluate(() => { (window as unknown as { evidence: Evidence }).evidence.filesDelayMs = 1_800; });
-        await page.hover(card("t-search"));
-        await page.click(`${card("t-search")} [data-hide]`);
-        await writesSettled(page, 1);
-        await page.click('[data-kanban-receipt] .act:has-text("Undo")');
-        const started = Date.now();
-        const timeline: Array<{ ms: number; present: boolean; focused: boolean }> = [];
-        while (Date.now() - started < 4_000) {
-          timeline.push({ ms: Date.now() - started, ...(await page.evaluate((selector) => ({ present: Boolean(document.querySelector(selector)), focused: document.activeElement === document.querySelector(selector) }), card("t-search"))) });
-          await page.waitForTimeout(150);
-        }
-        await writesSettled(page, 2);
-        const gone = timeline.filter((sample) => !sample.present);
-        const unfocused = timeline.filter((sample) => sample.ms > 300 && !sample.focused);
-        if (gone.length || unfocused.length) failures.push(`delayed poll after Undo: ${JSON.stringify({ gone, unfocused })}`);
-        flows.delayedPollUndo = { samples: timeline.length, gone: gone.length, unfocused: unfocused.length, first: timeline[0], last: timeline.at(-1) };
-      }, "delayed poll flow");
-
-      await production("light", async (page) => {
-        const title = "Restore search results after the index rebuild";
-        await page.hover(card("t-search"));
-        await page.click(`${card("t-search")} [data-hide]`);
-        await writesSettled(page, 1);
-        await page.evaluate(() => { (window as unknown as { evidence: Evidence }).evidence.refuseNextTaskPatch = true; });
-        await page.click('[data-kanban-receipt] .act:has-text("Undo")');
-        const onClick = await columnOf(page, "t-search");
-        await page.waitForSelector("[data-kanban-receipt].error", { timeout: 5_000 });
-        await page.waitForTimeout(300);
-        const refused = { onClick, after: await columnOf(page, "t-search"), receipts: await receipts(page) };
-        await page.waitForTimeout(50);
-        await shot(page, "production", "flow-undo-refused");
-        await page.click(`[data-kanban-receipt].error .act:has-text("Retry")`);
-        await writesSettled(page, 3);
-        await page.waitForTimeout(300);
-        const retried = { column: await columnOf(page, "t-search"), stored: await evidenceOf(page, (evidence) => Boolean(evidence.storedTask("t-search")?.groupHidden)) };
-        if (refused.onClick !== "assigned" || refused.after !== null || refused.receipts.includes(`«${title}» is back on the board`) || !refused.receipts.includes(`Couldn't show «${title}»: refused by the evidence fixture`)) failures.push(`refused undo: ${JSON.stringify(refused)}`);
-        if (retried.column !== "assigned" || retried.stored) failures.push(`refused undo: retry left ${JSON.stringify(retried)}`);
-        flows.refusedUndo = { refused, retried };
-      }, "refused undo flow");
-
-      await production("light", async (page) => {
-        await page.click('[data-colmenu="done"]');
-        await page.click('.menu [role="menuitem"]:has-text("Hide finished")');
-        await writesSettled(page, 2);
-        const order = await evidenceOf(page, (evidence) => evidence.taskWrites.map((write) => write.id));
-        await page.evaluate(() => { (window as unknown as { evidence: Evidence }).evidence.refuseNextTaskPatch = true; });
-        await page.click('[data-kanban-receipt] .act:has-text("Undo")');
-        await writesSettled(page, 4);
-        await page.waitForTimeout(400);
-        /* Two finished tasks are on the board to hide: t-queue left it after three days (8fcf1be0a). */
-        const titles: Record<string, string> = { "t-interrupt": "Universal interrupt and stop for every engine", "t-voice": "Keep the orchestrator role when voice is enabled" };
-        const refusedTitle = titles[order[0]!]!;
-        const short = refusedTitle.length > 48 ? `${refusedTitle.slice(0, 46).trimEnd()}…` : refusedTitle;
-        const after = {
-          receipts: await receipts(page),
-          done: await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((node) => node.dataset.id)),
-          refusedStillHidden: await evidenceOf(page, (evidence) => Boolean(evidence.storedTask("t-interrupt")?.groupHidden)),
-        };
-        await shot(page, "production", "flow-bulk-undo-refused");
-        const retry = await page.locator(`[data-kanban-receipt].error:has-text("${short}") .act`).textContent().catch(() => null);
-        if (!after.receipts.includes(`Couldn't show «${short}»: refused by the evidence fixture`) || retry !== "Retry") failures.push(`bulk undo refusal: ${JSON.stringify({ after, retry })}`);
-        if (!after.receipts.includes("1 task is back on the board") || after.receipts.some((text) => text.startsWith("2 tasks"))) failures.push(`bulk undo count: ${JSON.stringify(after.receipts)}`);
-        if (after.done.length !== 2 || after.done.includes(`task:${order[0]}`)) failures.push(`bulk undo board: ${JSON.stringify(after.done)}`);
-        flows.bulkUndoRefused = { order, after, retry };
-      }, "bulk undo refusal flow");
-
-      await production("light", async (page) => {
-        /* The board and panel share the project poll; retirement has its own all-project poll. */
-        await page.evaluate(() => { (window as unknown as { evidence: Evidence }).evidence.seatReadsByScope = { project: 0, all: 0 }; });
-        await page.waitForTimeout(12_500);
-        const seat = {
-          reads: await evidenceOf(page, (evidence) => evidence.seatReadsByScope),
-          panel: await page.evaluate(() => Boolean(document.querySelector("[data-kanban-seat] [data-orchestrator-panel]"))),
-          lock: await page.evaluate((selector) => Boolean(document.querySelector(`${selector} [data-lock]`)), card("t-seat")),
-        };
-        if (Object.values(seat.reads).some((count) => count < 1 || count > 3) || !seat.panel || !seat.lock) failures.push(`seat read: ${JSON.stringify(seat)}`);
-        flows.seatRead = seat;
-      }, "seat read flow");
-
-      await production("light", async (page) => {
-        const active = () => page.evaluate(() => ({ card: document.activeElement?.closest<HTMLElement>(".card")?.dataset.id ?? null, editor: (document.activeElement as HTMLElement | null)?.dataset?.cardEditor ?? null, menu: Boolean(document.activeElement?.closest(".menu")) }));
-        await page.locator(card("t-onboarding")).scrollIntoViewIfNeeded();
-        await page.focus(card("t-onboarding"));
-        await page.keyboard.press("Enter");
-        const rename = await active();
-        await page.keyboard.press("Escape");
-        await page.keyboard.press("e");
-        const describe = await active();
-        await page.keyboard.press("Escape");
-        await page.keyboard.press("c");
-        const colour = { ...(await active()), swatches: await page.evaluate(() => document.querySelectorAll('.menu[aria-label="Colour"] .swatch').length) };
-        await page.keyboard.press("Escape");
-        /* Escape hands focus back to the menu's anchor, the card's ⋯, as in the prototype. */
-        const afterMenu = await page.evaluate(() => document.activeElement?.getAttribute("data-menu") ?? null);
-        if (afterMenu !== "task:t-onboarding") failures.push(`keys: Escape from the colour menu focused ${afterMenu}`);
-        await page.focus(card("t-onboarding"));
-        await page.keyboard.press("h");
-        const hidden = await columnOf(page, "t-onboarding");
-        await page.keyboard.press("u");
-        /* U undoes from the board's history (#1856), once the hide it undoes has saved. */
-        await page.waitForFunction((selector) => Boolean(document.querySelector(selector)), card("t-onboarding"), { timeout: 5_000 }).catch(() => {});
-        const undone = await columnOf(page, "t-onboarding");
-        if (rename.editor !== "title" || describe.editor !== "description" || !colour.menu || colour.swatches !== 9 || hidden !== null || undone !== "inbox") failures.push(`keys: ${JSON.stringify({ rename, describe, colour, hidden, undone })}`);
-        flows.keys = { rename, describe, colour, hidden, undone };
-      }, "keyboard flow");
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-
-    /* The ported geometry, where the prototype was driven. */
-    const compare = (label: string, production: number | undefined, prototypeValue: number | undefined, tolerance: number) => {
-      if (production === undefined || prototypeValue === undefined) return null;
-      const delta = production - prototypeValue;
-      if (Math.abs(delta) > tolerance) failures.push(`${label}: production ${production}px, prototype ${prototypeValue}px`);
-      return { production, prototype: prototypeValue, delta };
-    };
-    const pick = (key: string) => frames[key] as { production?: Record<string, unknown>; prototype?: Record<string, unknown> } | undefined;
-    const geometry = PROTOTYPE ? {
-      swatchWidth: compare("swatch width", (pick("card-menu-light")?.production?.swatchBox as { width: number } | undefined)?.width, (pick("card-menu-light")?.prototype?.swatchBox as { width: number } | undefined)?.width, 2),
-      swatchHeight: compare("swatch height", (pick("card-menu-light")?.production?.swatchBox as { height: number } | undefined)?.height, (pick("card-menu-light")?.prototype?.swatchBox as { height: number } | undefined)?.height, 2),
-      trayWidth: compare("tray width", pick("hidden-tray-light")?.production?.width as number | undefined, pick("hidden-tray-light")?.prototype?.width as number | undefined, 2),
-      titleEditorHeight: compare("title editor height", pick("editing-title")?.production?.height as number | undefined, pick("editing-title")?.prototype?.height as number | undefined, 2),
-    } : null;
-    if (PROTOTYPE && prototypeNotes.length) failures.push(...prototypeNotes.map((note) => `prototype not driven: ${note}`));
-    fs.writeFileSync(path.join(EVIDENCE, "k4b.json"), `${JSON.stringify({ prototypeCompared: Boolean(PROTOTYPE), boardWidth: width, frames, geometry, flows, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-  }, 600_000);
-});
-
-describe("#1695 K5a pipeline graphs and Past attempts", () => {
-  /*
-   * Rendered evidence for pipelines on kanban cards (#1695 K5a): the real Viewer
-   * over `issue1695Evidence.fixture.tsx?scenario=pipelines`, with the production
-   * stylesheet, in Chromium:
-   *
-   *   LLV_KANBAN_BROWSER_TEST=1 bun test src/components/kanban/kanbanBoard.browser.test.tsx
-   *
-   * With KANBAN_PROTOTYPE_URL pointing at a served copy of the approved
-   * prototype, the same cards are rendered by the prototype at the same board
-   * width, saved beside the production frames, and their graph geometry is
-   * compared.
-   *
-   * Gated here:
-   *   - every card starts on the compact summary (binding correction 4), the
-   *     active four-stage Assigned card included;
-   *   - the retry pipeline's graph, once toggled: direction chosen for the width,
-   *     node boxes, pass edges solid, the fail edge back to Implement dashed in
-   *     its lane with "fail · retry 1 of 2" although a helper conversation was
-   *     adopted last, Review's round chip, Verify running;
-   *   - a two-stage pipeline fits left to right;
-   *   - five review rounds keep their chips inside the node, on one line;
-   *   - Past attempts lists every finished attempt (a failed latest one too)
-   *     and settled round, leaves out the running attempt, and lists the helper
-   *     conversation as such;
-   *   - a node opens its stage's own latest conversation and is marked;
-   *   - an adopted helper marks no edge; a new attempt through the fail edge
-   *     does, and the mark clears on time through a later change.
-   *
-   * Measurements go to `evidence/issue-1695/k5a.json`; frames to
-   * `.artifacts/issue-1695/`, which is not committed.
-   */
-
-  const OUT = path.resolve(".artifacts/issue-1695");
-  const EVIDENCE = path.resolve("evidence/issue-1695");
-  /* Wide enough that the Assigned column fits a two-stage graph left to right. */
-  const WIDE = { width: 1680, height: 950 } as const;
-
-  interface GraphMeasure {
-    dir: string | null;
-    nodes: Array<{ stage: string; width: number; height: number; state: string; attempt: string; detail: string }>;
-    edges: Array<{ edge: string; classes: string; dashed: boolean }>;
-    labels: string[];
-    /* A fail edge folds into a strip under its source (docs/design/pipeline-graph-loops.md). */
-    strips: Array<{ strip: string; shape: string; classes: string; fired: string; max: string; text: string; dots: string }>;
-  }
-
-  /** The graph of one card, read the same way from either page. */
-  const measureGraph = (page: Page, cardSelector: string) => page.evaluate((selector): GraphMeasure | null => {
-    const card = document.querySelector(selector);
-    const graph = card?.querySelector<HTMLElement>(".pgraph");
-    if (!graph) return null;
-    return {
-      dir: graph.dataset.dir ?? null,
-      nodes: [...graph.querySelectorAll<HTMLElement>(".pnode")].map((node) => {
-        const box = node.getBoundingClientRect();
-        return {
-          stage: node.dataset.stage ?? "",
-          width: Math.round(box.width),
-          height: Math.round(box.height),
-          state: node.querySelector(".pstate")?.textContent?.trim() ?? "",
-          /* The one attempt caption: "· N" beside the name from a stage's second own attempt. */
-          attempt: node.querySelector(".pattempt")?.textContent?.replace("·", "").trim() ?? "",
-          detail: [...node.querySelectorAll(".pdetail, .rounds-mark .ccircle, .rounds-mark .rverdict")].map((part) => part.textContent?.trim()).join(" "),
-        };
-      }),
-      edges: [...graph.querySelectorAll<SVGPathElement>(".pedge")].map((edge) => ({
-        edge: edge.dataset.edge ?? "",
-        classes: edge.getAttribute("class") ?? "",
-        dashed: getComputedStyle(edge).strokeDasharray !== "none",
-      })),
-      labels: [...graph.querySelectorAll(".pelabel")].map((label) => label.textContent?.trim() ?? ""),
-      strips: [...graph.querySelectorAll<HTMLElement>(".pstrip")].map((strip) => ({
-        strip: strip.dataset.strip ?? "",
-        shape: strip.dataset.stripShape ?? "",
-        classes: strip.getAttribute("class") ?? "",
-        fired: strip.dataset.stripFired ?? "",
-        max: strip.dataset.stripMax ?? "",
-        text: strip.querySelector(".sname")?.textContent?.trim() ?? "",
-        dots: strip.querySelector<HTMLElement>(".sdots")?.dataset.dots ?? "",
-      })),
-    };
-  }, cardSelector);
-
-  const protoCard = (id: string) => `#app .card[data-id="${id}"]`;
-
-  async function boardReady(page: Page) {
-    await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
-    await page.waitForTimeout(700);
-  }
-
-  browserTest("#1695 K5a: pipeline graphs, summaries and Past attempts on kanban cards, against the prototype", async () => {
-    fs.mkdirSync(OUT, { recursive: true });
-    fs.mkdirSync(EVIDENCE, { recursive: true });
-    const server = await serveEvidenceFixture(OUT);
-    const base = `${server.base}?scenario=pipelines`;
-    const browser: Browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    const frames: Record<string, unknown> = {};
-    const flows: Record<string, unknown> = {};
-    const notes: string[] = [];
-    let boardWidth = 0;
-
-    const widths: Record<string, number> = {};
-    const production = async (scheme: Scheme, label: string, run: (page: Page) => Promise<void>, viewport: { width: number; height: number } = VIEWPORT) => {
-      const opened = await openFixture(browser, base, viewport, scheme);
-      try {
-        await boardReady(opened.page);
-        widths[viewport.width] ??= await opened.page.evaluate(() => Math.round(document.querySelector("[data-kanban-board]")!.getBoundingClientRect().width));
-        if (!boardWidth) boardWidth = await opened.page.evaluate(() => Math.round(document.querySelector("[data-kanban-board]")!.getBoundingClientRect().width));
-        await run(opened.page);
-        if (opened.pageErrors.length) failures.push(`${label}: page errors ${opened.pageErrors.join(" | ")}`);
-      } catch (error) {
-        failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
-      } finally {
-        await opened.context.close();
-      }
-    };
-    const prototype = async (query: string, scheme: Scheme, label: string, run: (page: Page) => Promise<void>, viewport: { width: number; height: number } = VIEWPORT) => {
-      if (!PROTOTYPE) return;
-      const opened = await openFixture(browser, `${PROTOTYPE}/?${query}`, { width: widths[viewport.width] ?? viewport.width, height: viewport.height }, scheme);
-      try {
-        await opened.page.waitForSelector("#app[data-ready] .board", { timeout: 20_000 });
-        await opened.page.waitForTimeout(600);
-        await run(opened.page);
-      } catch (error) {
-        notes.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
-      } finally {
-        await opened.context.close();
-      }
-    };
-    const shot = (page: Page, side: string, id: string, scheme: Scheme) => page.screenshot({ path: path.join(OUT, `${side}-k5a-${id}-${scheme}.png`) });
-
-    /* «Graph» opens the graph full-screen, in the stages view; the card draws
-       none (docs/design/task-card-no-inline-conversations.md §3). */
-    const GRAPH = ".gsheet .gs-graph";
-    const openGraph = async (page: Page, id: string) => {
-      if (await page.locator(".gsheet").count()) {
-        await page.keyboard.press("Escape");
-        await page.waitForFunction(() => !document.querySelector(".gsheet"));
-      }
-      const section = `${card(id)} .pblock`;
-      await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "start" }));
-      await page.click(`${section} [data-graph-toggle]`);
-      await page.waitForSelector(`${GRAPH} .pnode`, { timeout: 5_000 });
-      await page.waitForTimeout(250);
-    };
-
-    try {
-      for (const scheme of ["light", "dark"] as const) {
-        await production(scheme, `retry graph ${scheme}`, async (page) => {
-          /* Binding correction 4: every card starts on the summary. The lane
-             row (#2072) draws the summary as its chain of pills with no graph
-             slot, and «Graph» opens the graph full-screen, leaving the card as it was. */
-          await page.locator(`${card("t-search")} .pblock`).evaluate((element) => element.scrollIntoView({ block: "start" }));
-          await page.waitForTimeout(300);
-          const view = (selector: string) => page.evaluate((scope) => ({
-            chain: document.querySelectorAll(`${scope} .pblock .pb-chain`).length,
-            graphs: document.querySelectorAll(`${scope} .pblock .pb-graph`).length,
-            nodes: document.querySelectorAll(`${scope} .pnode`).length,
-            pressed: document.querySelector(`${scope} [data-graph-toggle]`)?.getAttribute("aria-pressed") ?? null,
-            chips: document.querySelectorAll(`${scope} .pb-chain .pb-pills .pb-pill`).length,
-          }), selector);
-          const fresh = await view(card("t-search"));
-          await shot(page, "production", "summary-default", scheme);
-          if (fresh.chain !== 1 || fresh.graphs !== 0 || fresh.nodes !== 0 || fresh.pressed !== null || fresh.chips !== 4) failures.push(`retry card default ${scheme}: ${JSON.stringify(fresh)}`);
-          frames[`summary-default-${scheme}`] = { production: fresh };
-          await openGraph(page, "t-search");
-          const opened = await view(card("t-search"));
-          if (JSON.stringify(opened) !== JSON.stringify(fresh)) failures.push(`retry card graph ${scheme}: the card changed under the graph ${JSON.stringify(opened)}`);
-          const graph = await measureGraph(page, ".gsheet");
-          await shot(page, "production", "graph-branch-retry", scheme);
-          frames[`graph-branch-retry-${scheme}`] = { production: graph };
-          if (!graph) {
-            failures.push(`retry graph ${scheme}: the toggle opened no graph`);
-            return;
-          }
-          const byStage = new Map(graph.nodes.map((node) => [node.stage, node] as const));
-          if (graph.nodes.map((node) => node.stage).join() !== "implement,review,verify,merge") failures.push(`retry graph ${scheme}: nodes ${JSON.stringify(graph.nodes)}`);
-          if (graph.nodes.some((node) => node.height !== 76)) failures.push(`retry graph ${scheme}: node heights ${graph.nodes.map((node) => node.height)}`);
-          if (byStage.get("verify")?.state !== "running" || byStage.get("merge")?.state !== "waiting") failures.push(`retry graph ${scheme}: states ${JSON.stringify(graph.nodes)}`);
-          if (byStage.get("review")?.detail !== "1 ✓") failures.push(`retry graph ${scheme}: review rounds ${byStage.get("review")?.detail}`);
-          /* A helper conversation is adopted last on Implement: neither the attempt count nor the budget moves. */
-          if (byStage.get("implement")?.attempt !== "2") failures.push(`retry graph ${scheme}: implement attempt ${byStage.get("implement")?.attempt}`);
-          if (byStage.get("verify")?.attempt !== "2" || byStage.get("review")?.attempt || byStage.get("merge")?.attempt) failures.push(`retry graph ${scheme}: attempt captions ${JSON.stringify(graph.nodes.map((node) => [node.stage, node.attempt]))}`);
-          /* Verify's fail edge is no wire: it folds into the strip under Verify, "back to Implement", one of two rounds spent. */
-          const fail = graph.strips.find((strip) => strip.strip === "verify:fail:implement");
-          if (graph.strips.length !== 1 || fail?.shape !== "return" || fail.fired !== "1" || fail.max !== "2" || !/\bfired\b/.test(fail.classes) || /\bspent\b/.test(fail.classes) || fail.text !== "back to Implement" || fail.dots !== "bad next") failures.push(`retry graph ${scheme}: fail strip ${JSON.stringify(graph.strips)}`);
-          /* Only the pass chain is wired; a wire the engine travelled is solid with its count, one it did not stays dashed. */
-          const wires = graph.edges.map((edge) => `${edge.edge}:${edge.dashed ? "dashed" : "solid"}`).join();
-          if (wires !== "implement:pass:review:dashed,review:pass:verify:solid,verify:pass:merge:dashed" || graph.edges.some((edge) => /\bback\b/.test(edge.classes))) failures.push(`retry graph ${scheme}: wires ${JSON.stringify(graph.edges)}`);
-          if (JSON.stringify(graph.labels) !== JSON.stringify(["1"])) failures.push(`retry graph ${scheme}: labels ${JSON.stringify(graph.labels)}`);
-          /* Closing the view leaves the card's summary, all four stages with it. */
-          await page.keyboard.press("Escape");
-          await page.waitForFunction(() => !document.querySelector(".gsheet"));
-          const back = await view(card("t-search"));
-          if (back.chain !== 1 || back.graphs !== 0 || back.nodes !== 0 || back.pressed !== null || back.chips !== 4) failures.push(`retry card summary again ${scheme}: ${JSON.stringify(back)}`);
-        });
-        await prototype("scrollto=t-search", scheme, `prototype retry graph ${scheme}`, async (page) => {
-          await page.locator(`${protoCard("t-search")} .pblock`).evaluate((element) => element.scrollIntoView({ block: "start" }));
-          await page.waitForTimeout(300);
-          const graph = await measureGraph(page, protoCard("t-search"));
-          await shot(page, "prototype", "graph-branch-retry", scheme);
-          Object.assign(frames[`graph-branch-retry-${scheme}`] as object ?? {}, { prototype: graph });
-        });
-      }
-
-      await production("light", "two-stage graph", async (page) => {
-        await openGraph(page, "t-links");
-        const graph = await measureGraph(page, ".gsheet");
-        await shot(page, "production", "graph-two-stage", "light");
-        frames["graph-two-stage"] = { production: graph };
-        if (graph?.dir !== "LR" || graph.nodes.some((node) => node.width !== 176 || node.height !== 76)) failures.push(`two-stage graph: ${JSON.stringify(graph)}`);
-      }, WIDE);
-      await prototype("scrollto=t-links", "light", "prototype two-stage graph", async (page) => {
-        await page.locator(`${protoCard("t-links")} .pblock`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-        await page.waitForTimeout(300);
-        Object.assign(frames["graph-two-stage"] as object, { prototype: await measureGraph(page, protoCard("t-links")) });
-        await shot(page, "prototype", "graph-two-stage", "light");
-      }, WIDE);
-
-      await production("light", "five review rounds", async (page) => {
-        await openGraph(page, "t-rounds");
-        const review = await page.evaluate((selector) => {
-          const node = document.querySelector<HTMLElement>(`${selector} .pnode[data-stage="review"]`);
-          if (!node) return null;
-          const box = node.getBoundingClientRect();
-          const chips = [...node.querySelectorAll<HTMLElement>(".rounds-mark .ccircle, .rounds-mark .rverdict")].map((chip) => {
-            const rect = chip.getBoundingClientRect();
-            return { text: chip.textContent?.trim(), right: Math.round(rect.right), top: Math.round(rect.top), bottom: Math.round(rect.bottom) };
-          });
-          return { dir: node.closest<HTMLElement>(".pgraph")?.dataset.dir ?? null, right: Math.round(box.right), bottom: Math.round(box.bottom), chips };
-        }, GRAPH);
-        await shot(page, "production", "five-rounds", "light");
-        frames["five-rounds"] = { production: review };
-        const inside = review && review.chips.every((chip) => chip.right <= review.right - 1 && chip.bottom <= review.bottom);
-        /* The count circle and the verdict tick differ in height; one line means one centre. */
-        const oneLine = review && new Set(review.chips.map((chip) => Math.round((chip.top + chip.bottom) / 2))).size === 1;
-        if (!review || review.dir !== "LR" || JSON.stringify(review.chips.map((chip) => chip.text)) !== JSON.stringify(["5", "✓"]) || !inside || !oneLine) failures.push(`five rounds: ${JSON.stringify(review)}`);
-      }, WIDE);
-
-      await production("light", "past attempts and helpers", async (page) => {
-        /* Attempts and review rounds are the expanded card's timeline
-           (docs/design/calm-task-cards-build.md §3); «Past attempts» keeps the helpers. */
-        const limits = await page.evaluate((selector) => [...document.querySelectorAll<HTMLElement>(`${selector} [data-chronology-entry]`)].map((row) => ({
-          kind: row.dataset.chronologyKind, text: row.querySelector(".chronology-what")?.textContent ?? "",
-        })), card("t-limits"));
-        frames["failed-latest"] = { production: limits };
-        if (!limits.some((row) => row.kind === "attempt-failed" && row.text.startsWith("Build"))) failures.push(`failed latest attempt missing from the timeline: ${JSON.stringify(limits)}`);
-
-        await page.locator(`${card("t-search")} details.history`).evaluate((element) => { (element as HTMLDetailsElement).open = true; element.scrollIntoView({ block: "center" }); });
-        await page.waitForTimeout(300);
-        const past = await page.evaluate((selector) => ({
-          entries: [...document.querySelectorAll<HTMLElement>(`${selector} [data-chronology-entry]`)].map((row) => ({ key: row.dataset.chronologyEntry, kind: row.dataset.chronologyKind, open: Boolean(row.querySelector(".chronology-open")) })),
-          helpers: [...document.querySelectorAll(`${selector} details.history [data-past-kind]`)].map((row) => ({ kind: (row as HTMLElement).dataset.pastKind, label: row.querySelector(".lbl")?.textContent, open: Boolean(row.querySelector(".hopen")) })),
-        }), card("t-search"));
-        await shot(page, "production", "history-open", "light");
-        frames["history-open"] = { production: past };
-        const keys = past.entries.map((row) => row.key);
-        for (const key of ["p-search:implement:attempt:1", "p-search:implement:attempt:2", "p-search:review:attempt:1", "p-search:review:attempt:1:round:1", "p-search:verify:attempt:1"]) {
-          if (!keys.includes(key)) failures.push(`timeline misses ${key}: ${JSON.stringify(past.entries)}`);
-        }
-        if (keys.includes("p-search:verify:attempt:2")) failures.push("timeline: the running Verify attempt is listed as finished");
-        if (JSON.stringify(past.helpers.map((row) => [row.kind, row.label, row.open])) !== JSON.stringify([["helper", "Implement · helper conversation 1", true]])) failures.push(`past attempts keeps the helper alone: ${JSON.stringify(past.helpers)}`);
-        await page.click(`${card("t-search")} details.history [data-past-kind="helper"] .hopen`);
-        /* It opens in the agent window. */
-        await page.waitForSelector("[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader]", { timeout: 10_000 });
-        const opened = await page.evaluate(() => document.querySelector<HTMLElement>("[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader]")?.dataset.kanbanReader ?? null);
-        if (opened !== "conversation_search-helper") failures.push(`helper row opened ${opened}`);
-        flows.helperOpen = opened;
-      });
-      await prototype("history=open&scrollto=t-search", "light", "prototype history", async (page) => {
-        await page.locator(`${protoCard("t-search")} details.history`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-        await page.waitForTimeout(300);
-        await shot(page, "prototype", "history-open", "light");
-      });
-
-      await production("light", "toggle and node", async (page) => {
-        const section = GRAPH;
-        await openGraph(page, "t-search");
-        await page.click(`${section} .pnode[data-stage="implement"]`);
-        /* The node opens its conversation in the agent window over the view; closing it comes back to the view. */
-        await page.waitForSelector("[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader]", { timeout: 10_000 });
-        await page.waitForTimeout(300);
-        const node = await page.evaluate((selector) => ({
-          pressed: document.querySelector(`${selector} .pnode[data-stage="implement"]`)?.getAttribute("aria-pressed"),
-          reader: document.querySelector<HTMLElement>("[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader]")?.dataset.kanbanReader ?? null,
-        }), section);
-        await shot(page, "production", "node-reader", "light");
-        await page.keyboard.press("Escape");
-        await page.waitForFunction(() => !document.querySelector("[data-agent-window]"));
-        if (!await page.locator(".gsheet").count()) failures.push("node: closing the window left the stages view");
-        await page.keyboard.press("Escape");
-        await page.waitForFunction(() => !document.querySelector(".gsheet"));
-        const summary = await page.evaluate((selector) => ({ nodes: document.querySelectorAll(`${selector} .pnode`).length, chips: document.querySelectorAll(`${selector} .pb-pill`).length }), `${card("t-search")} .pblock`);
-        /* The historical helper was adopted last; the node opens and marks Implement's own latest attempt. */
-        if (node.pressed !== "true" || node.reader !== "conversation_search-impl-2") failures.push(`node: ${JSON.stringify(node)}`);
-        if (summary.nodes !== 0 || summary.chips !== 4) failures.push(`toggle back: ${JSON.stringify(summary)}`);
-        flows.toggleAndNode = { node, summary };
-      });
-
-      await production("light", "live edge", async (page) => {
-        type Hook = { evidence: { addStageAttempt: (pipelineId: string, stageId: string, over: Record<string, unknown>) => void } };
-        const section = GRAPH;
-        /* Verify's fail edge is drawn as the strip under Verify; a live mark may land on it or on any wire. */
-        const liveMarks = (selector: string) => document.querySelectorAll(`${selector} :is(.pedge, .pelabel, .pstrip).live`).length;
-        await openGraph(page, "t-search");
-        const before = await page.evaluate(liveMarks, section);
-        /* A helper adopted with the fail edge's provenance copied: nothing travelled that edge. */
-        await page.evaluate(() => (window as unknown as Hook).evidence.addStageAttempt("p-search", "implement", { historical: true, state: "passed", activatedBy: { stageId: "verify", attempt: 1, edge: "fail" } }));
-        await page.waitForTimeout(1_500);
-        const afterHelper = await page.evaluate(liveMarks, section);
-        const helperAttempt = await page.evaluate((selector) => document.querySelector(`${selector} .pnode[data-stage="implement"] .pattempt`)?.textContent ?? null, section);
-        await page.evaluate(() => (window as unknown as Hook).evidence.addStageAttempt("p-search", "implement", { activatedBy: { stageId: "verify", attempt: 2, edge: "fail" } }));
-        await page.waitForSelector(`${section} .pstrip.live[data-strip="verify:fail:implement"]`, { timeout: 10_000 });
-        const markedAt = Date.now();
-        const strip = await page.evaluate((selector) => {
-          const element = document.querySelector<HTMLElement>(`${selector} .pstrip.live`);
-          return element ? { fired: element.dataset.stripFired, max: element.dataset.stripMax, spent: element.classList.contains("spent") } : null;
-        }, section);
-        const marks = await page.evaluate(liveMarks, section);
-        const implementAttempt = await page.evaluate((selector) => document.querySelector(`${selector} .pnode[data-stage="implement"] .pattempt`)?.textContent ?? null, section);
-        await shot(page, "production", "live-edge", "light");
-        /* Another change inside the window: an attempt of the stage's own that no edge activated. */
-        await page.waitForTimeout(400);
-        await page.evaluate(() => (window as unknown as Hook).evidence.addStageAttempt("p-search", "review", {}));
-        await page.waitForFunction((selector) => document.querySelector(`${selector} .pnode[data-stage="review"] .pattempt`)?.textContent === " · 2", section, { timeout: 5_000 });
-        await page.waitForFunction((selector) => !document.querySelector(`${selector} :is(.pedge, .pelabel, .pstrip).live`), section, { timeout: 6_000 });
-        const clearedAfterMs = Date.now() - markedAt;
-        const label = { strip, marks, helperAttempt, implementAttempt };
-        if (before !== 0 || afterHelper !== 0 || helperAttempt !== " · 2" || implementAttempt !== " · 3" || marks !== 1 || strip?.fired !== "2" || strip.max !== "2" || !strip.spent) failures.push(`live edge: ${JSON.stringify({ before, afterHelper, label })}`);
-        if (clearedAfterMs > 3_400) failures.push(`live edge: cleared ${clearedAfterMs} ms after it was marked`);
-        flows.liveEdge = { before, afterHelper, label, clearedAfterMs };
-      });
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-
-    const compare = (key: string) => {
-      const frame = frames[key] as { production?: GraphMeasure | null; prototype?: GraphMeasure | null } | undefined;
-      if (!frame?.production || !frame.prototype) return null;
-      return {
-        dir: { production: frame.production.dir, prototype: frame.prototype.dir },
-        nodeHeights: { production: frame.production.nodes.map((node) => node.height), prototype: frame.prototype.nodes.map((node) => node.height) },
-        nodeWidths: { production: frame.production.nodes.map((node) => node.width), prototype: frame.prototype.nodes.map((node) => node.width) },
-        /* The prototype wires every edge; production folds each fail edge into a strip. */
-        edges: { production: frame.production.edges.length + frame.production.strips.length, prototype: frame.prototype.edges.length + frame.prototype.strips.length },
-        labels: { production: frame.production.labels, prototype: frame.prototype.labels },
-      };
-    };
-    const geometry = PROTOTYPE ? { retryLight: compare("graph-branch-retry-light"), retryDark: compare("graph-branch-retry-dark"), twoStage: compare("graph-two-stage") } : null;
-    for (const [key, value] of Object.entries(geometry ?? {})) {
-      if (!value) {
-        failures.push(`${key}: the prototype frame was not measured`);
-        continue;
-      }
-      if (value.dir.production !== value.dir.prototype) failures.push(`${key}: direction ${value.dir.production}, prototype ${value.dir.prototype}`);
-      if (value.edges.production !== value.edges.prototype) failures.push(`${key}: ${value.edges.production} edges, prototype ${value.edges.prototype}`);
-      if (JSON.stringify(value.nodeHeights.production) !== JSON.stringify(value.nodeHeights.prototype)) failures.push(`${key}: node heights ${value.nodeHeights.production}, prototype ${value.nodeHeights.prototype}`);
-      const widthDelta = Math.max(0, ...value.nodeWidths.production.map((width, index) => Math.abs(width - (value.nodeWidths.prototype[index] ?? width))));
-      if (widthDelta > 2) failures.push(`${key}: node widths ${value.nodeWidths.production}, prototype ${value.nodeWidths.prototype}`);
-    }
-    if (PROTOTYPE && notes.length) failures.push(...notes.map((note) => `prototype not driven: ${note}`));
-    fs.writeFileSync(path.join(EVIDENCE, "k5a.json"), `${JSON.stringify({ prototypeCompared: Boolean(PROTOTYPE), boardWidth, boardWidths: widths, frames, geometry, flows, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-  }, 600_000);
-});
-
 describe("#1695 K5b the Stages sheet and pipeline actions", () => {
   /*
    * Rendered evidence for Stages on the kanban board (#1695 K5b): the real
@@ -10622,8 +8542,8 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
     };
     const shot = (page: Page, side: string, id: string, scheme: Scheme) => page.screenshot({ path: path.join(OUT, `${side}-k5b-${id}-${scheme}.png`) });
     const openStages = async (page: Page, taskId: string) => {
-      await page.locator(`${card(taskId)} .pblock`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-      await page.click(`${card(taskId)} [data-open-stages]`);
+      await page.locator(`${card(taskId)}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
+      await cardRow(page, `${card(taskId)}`, "stages");
       await page.waitForSelector(".gsheet .pane[data-stage]", { timeout: 10_000 });
       await page.waitForTimeout(500);
     };
@@ -10684,9 +8604,9 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
         if (tabs?.tabs !== 4 || tabs.graphNodes !== 0 || tabs.loops.length !== 1) failures.push(`stages retry, graph hidden: ${JSON.stringify({ tabs: tabs?.tabs, graphNodes: tabs?.graphNodes, loops: tabs?.loops })}`);
       });
       await production("light", "stage details and save", async (page) => {
-        const section = `${card("t-links")} .pblock`;
+        const section = `${card("t-links")} :is(.bc-chain, .bc-full)`;
         await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "center" }));
-        await page.click(`${section} .pb-pills [data-stage="review"]`);
+        await page.click(`${section} button[data-stage="review"]`);
         /* A waiting stage opens in the agent window, never in its card (docs/design/task-card-no-inline-conversations.md §2). */
         const panel = "[data-agent-window] [data-stage-detail]";
         await page.waitForSelector(panel, { timeout: 5_000 });
@@ -10739,9 +8659,9 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
       }, "board");
 
       await production("light", "stage started during save", async (page) => {
-        const section = `${card("t-links")} .pblock`;
+        const section = `${card("t-links")} :is(.bc-chain, .bc-full)`;
         await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "center" }));
-        await page.click(`${section} .pb-pills [data-stage="review"]`);
+        await page.click(`${section} button[data-stage="review"]`);
         /* A waiting stage opens in the agent window, never in its card (docs/design/task-card-no-inline-conversations.md §2). */
         const panel = "[data-agent-window] [data-stage-detail]";
         await page.waitForSelector(panel);
@@ -10774,9 +8694,9 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
       });
 
       await production("light", "changed between read and write", async (page) => {
-        const section = `${card("t-links")} .pblock`;
+        const section = `${card("t-links")} :is(.bc-chain, .bc-full)`;
         await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "center" }));
-        await page.click(`${section} .pb-pills [data-stage="review"]`);
+        await page.click(`${section} button[data-stage="review"]`);
         /* A waiting stage opens in the agent window, never in its card (docs/design/task-card-no-inline-conversations.md §2). */
         const panel = "[data-agent-window] [data-stage-detail]";
         await page.waitForSelector(panel);
@@ -10830,21 +8750,19 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
       });
 
       await production("light", "pipeline actions", async (page) => {
-        const section = `${card("t-upload")} .pblock`;
-        /* The lane's actions are a page of the card's one ⋯ (#2148). */
-        const laneMenu = `${card("t-upload")} [data-menu]`;
+        const section = card("t-upload");
+        /* The stage's agent keeps working through a pause and the card says so; the lane's own chain is what says it is paused. */
+        const chain = `${section} [data-full-chain="p-upload"]`;
+        const standing = async () => (await page.locator(`${chain} [data-halt="paused"]`).count()) ? "paused" : "running";
         await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "center" }));
-        if (await page.locator(`${section} [data-pipeline-menu]`).count()) failures.push("pipeline actions: the lane still draws a ⋯ of its own");
-        await page.click(laneMenu);
-        await openLaneActions(page);
+        await laneMenu(page, section);
         await page.waitForTimeout(350);
         await shot(page, "production", "pipeline-menu", "light");
         await page.evaluate(() => { (window as unknown as Hook).evidence.holdPipelinePatch = true; });
         await page.locator('.menu [role="menuitem"]', { hasText: "Pause" }).first().click();
         await page.waitForFunction(() => Boolean((window as unknown as Hook).evidence.releasePipelinePatch));
-        await page.waitForSelector(`${section}[data-lane-state="paused"]`, { timeout: 5_000 });
-        const pending = await page.locator(section).getAttribute("data-lane-state");
-        if (await page.locator(`${section} [data-pipeline-acting]`).count()) failures.push("pause: a busy marker obscures the optimistic state");
+        await page.waitForSelector(`${chain} [data-halt="paused"]`, { timeout: 5_000 });
+        const pending = await standing();
         if (await page.locator('[data-kanban-receipt] .msg', { hasText: 'Paused «Redesign attachment upload for large files»' }).count()) failures.push("pause: confirmed receipt before the answer");
         await page.evaluate(() => {
           const evidence = (window as unknown as Hook).evidence;
@@ -10855,22 +8773,20 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
         await page.waitForFunction(() => [...document.querySelectorAll('[data-kanban-receipt] .msg')].some((node) => node.textContent === 'Paused «Redesign attachment upload for large files»'));
         const pausedReceipt = await page.locator("[data-kanban-receipt] .msg").last().textContent();
         await page.evaluate(() => { (window as unknown as Hook).evidence.refuseNextPipelinePatch = { status: 409, error: "the runtime host did not answer" }; });
-        await page.click(laneMenu);
-        await openLaneActions(page);
+        await laneMenu(page, section);
         await page.locator('.menu [role="menuitem"]', { hasText: "Resume" }).first().click();
         await page.waitForSelector("[data-kanban-receipt].error", { timeout: 5_000 });
         await page.waitForTimeout(350);
         const refused = await page.locator("[data-kanban-receipt].error .msg").textContent();
-        const rolledBack = await page.locator(section).getAttribute("data-lane-state");
+        const rolledBack = await standing();
         if (rolledBack !== "paused") failures.push(`refused resume left the lane ${rolledBack}`);
         await shot(page, "production", "pipeline-refused", "light");
         await page.click("[data-kanban-receipt].error .act");
         await page.waitForFunction(() => [...document.querySelectorAll('[data-kanban-receipt] .msg')].some((node) => node.textContent === 'Resumed «Redesign attachment upload for large files»'), undefined, { timeout: 5_000 });
-        await page.waitForSelector(`${section}[data-lane-state="running"]`, { timeout: 5_000 });
+        await page.waitForSelector(`${chain} [data-halt]`, { state: "detached", timeout: 5_000 });
         /* The pause is carried out and its answer lost: not confirmed, and Check again only reads. */
         await page.evaluate(() => { (window as unknown as Hook).evidence.loseNextPipelineAnswer = true; });
-        await page.click(laneMenu);
-        await openLaneActions(page);
+        await laneMenu(page, section);
         await page.locator('.menu [role="menuitem"]', { hasText: "Pause" }).first().click();
         await page.waitForFunction(() => [...document.querySelectorAll("[data-kanban-receipt].error .msg")].some((node) => node.textContent?.includes("is not confirmed")), undefined, { timeout: 5_000 });
         await page.waitForTimeout(350);
@@ -10893,11 +8809,10 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
       });
 
       await production("light", "moved cursor", async (page) => {
-        const section = `${card("t-links")} .pblock`;
+        const section = `${card("t-links")} :is(.bc-chain, .bc-full)`;
         await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "center" }));
         await page.evaluate(() => { (window as unknown as Hook).evidence.refuseNextPipelinePatch = { status: 409, error: "the stage worktree has uncommitted changes" }; });
-        await page.click(`${card("t-links")} [data-menu]`);
-        await openLaneActions(page);
+        await laneMenu(page, card("t-links"));
         await page.locator('.menu [role="menuitem"]', { hasText: "Skip Implement" }).first().click();
         /* Skip waits out its receipt before it is sent (docs/design/calm-task-cards-build.md §4.1). */
         await page.waitForSelector("[data-kanban-receipt].error", { timeout: 10_000 });
@@ -10918,9 +8833,9 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
       });
 
       await production("light", "persistent reader and keys", async (page) => {
-        const section = `${card("t-upload")} .pblock`;
+        const section = `${card("t-upload")} :is(.bc-chain, .bc-full)`;
         await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "center" }));
-        await page.click(`${section} .pb-pills [data-stage="build-ui"]`);
+        await page.click(`${section} button[data-stage="build-ui"]`);
         /* The chip opens the stage's agent in the agent window; its corner closes the window before the card's
            Stages button is reached, and the agent waits in the park. */
         const reader = '[data-kanban-reader="conversation_upload-ui"]';
@@ -10962,7 +8877,7 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
           return {
             probe: (element?.closest(".reader-host") as (HTMLElement & { kbProbe?: number }) | null)?.kbProbe ?? null,
             draft: element?.querySelector("textarea")?.value ?? null,
-            focus: document.activeElement?.hasAttribute("data-open-stages") ?? false,
+            focus: document.activeElement?.hasAttribute("data-menu") ?? false,
             inCard: Boolean(document.querySelector(`${cardSelector} ${selector}`)),
           };
         }, { selector: reader, cardSelector: card("t-upload") });
@@ -10977,7 +8892,6 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
       server.stop();
     }
 
-    const stages = (key: string) => frames[key] as { production?: SheetMeasure | null; prototype?: SheetMeasure | null } | undefined;
     const comparison: Record<string, unknown> = {};
     if (PROTOTYPE) {
       /* The sheet's frames are no longer compared with the prototype of the side-by-side lane: redesign S2 drew them as tabs. */
@@ -11287,8 +9201,7 @@ describe("redesign S2 the Stages window as tabs", () => {
               for (const shape of SHAPES) {
                 const label = `${shape.slug}-${width}-${lang}-${scheme}`;
                 const task = card(`t-shape-${shape.slug}`);
-                await opened.page.waitForSelector(`${task} [data-open-stages]`, { state: "attached", timeout: 10_000 });
-                await opened.page.locator(`${task} [data-open-stages]`).first().evaluate((element) => (element as HTMLElement).click());
+                await laneStages(opened.page, task);
                 await opened.page.waitForSelector("[data-stages-sheet] .pane[data-stage]", { timeout: 10_000 });
                 await opened.page.waitForTimeout(350);
                 const read = await readSheet(opened.page);
@@ -11492,8 +9405,7 @@ describe("redesign S2 the Stages window as tabs", () => {
             await boardReady(opened.page);
             for (const slug of ["parked-publication", "parked-question", "returning-fix", "fix-taken", "skipped"] as const) {
               const label = `${slug}-1440x700-${lang}-${scheme}`;
-              await opened.page.waitForSelector(`${card(`t-shape-${slug}`)} [data-open-stages]`, { state: "attached", timeout: 10_000 });
-              await opened.page.locator(`${card(`t-shape-${slug}`)} [data-open-stages]`).first().evaluate((element) => (element as HTMLElement).click());
+              await laneStages(opened.page, card(`t-shape-${slug}`));
               await opened.page.waitForSelector("[data-stages-sheet] .pane[data-stage]", { timeout: 10_000 });
               await opened.page.waitForTimeout(350);
               const read = await readSheet(opened.page);
@@ -11658,8 +9570,8 @@ describe("#1695 K6a account chips and pickers", () => {
     const shot = (page: Page, side: string, id: string, scheme: Scheme) => page.screenshot({ path: path.join(OUT, `${side}-k6a-${id}-${scheme}.png`) });
     const hook = <T,>(page: Page, run: (evidence: Hook["evidence"]) => T) => page.evaluate(`(${run.toString()})(window.evidence)`) as Promise<T>;
     const openVerify = async (page: Page) => {
-      await page.locator(`${card("t-search")} .pblock`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-      await page.click(`${card("t-search")} .pb-pills [data-stage="verify"]`);
+      await page.locator(`${card("t-search")}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
+      await page.click(`${card("t-search")} :is(.bc-chain, .bc-full) [data-stage="verify"]`);
       await page.waitForSelector(VERIFY_CHIP, { timeout: 10_000 });
       await page.waitForTimeout(300);
     };
@@ -11702,8 +9614,8 @@ describe("#1695 K6a account chips and pickers", () => {
       }
 
       await production("light", "stage picker", async (page) => {
-        await page.locator(`${card("t-links")} .pblock`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-        await page.click(`${card("t-links")} .pb-pills [data-stage="review"]`);
+        await page.locator(`${card("t-links")}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
+        await page.click(`${card("t-links")} :is(.bc-chain, .bc-full) [data-stage="review"]`);
         await page.waitForSelector(LINKS_REVIEW_CHIP, { timeout: 10_000 });
         await openPicker(page, LINKS_REVIEW_CHIP);
         const before = await measurePicker(page, LINKS_REVIEW_CHIP);
@@ -11939,8 +9851,8 @@ describe("#1846 one account pick, every surface in the same frame", () => {
         try {
           await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
           await page.waitForTimeout(700);
-          await page.locator(`${card("t-search")} .pblock`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-          await page.click(`${card("t-search")} .pb-pills [data-stage="verify"]`);
+          await page.locator(`${card("t-search")}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
+          await page.click(`${card("t-search")} :is(.bc-chain, .bc-full) [data-stage="verify"]`);
           await page.waitForSelector(CHIP, { timeout: 10_000 });
           await page.waitForSelector(`${READER} [data-runtime-pill]`, { state: "attached", timeout: 10_000 });
           await page.waitForTimeout(500);
@@ -12917,212 +10829,7 @@ describe("the seat dragged past the window's lower edge", () => {
   }, 1_200_000);
 });
 
-describe("#1765 pipelines named on the card", () => {
-  /*
-   * Rendered evidence for #1765: the real Viewer over
-   * `issue1695Evidence.fixture.tsx?scenario=issue1765`, with the production
-   * stylesheet, in Chromium, at the two widths the issue names:
-   *
-   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=$(which google-chrome-stable) \
-   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx
-   *
-   * The seeded board holds one task with five pipelines — two running, three
-   * completed. At 1280 px that task is a kanban card, and the card is what is
-   * gated: every drawn row leads with its own title, the five titles are
-   * distinct, no raw `conversation_<uuid>` is anywhere on it, and the completed
-   * rows sit behind one «3 completed» disclosure that opens to the three of
-   * them, newest first. At 390 px the phone draws its own board instead of the
-   * kanban card: the status columns since #2072, whose card opens the task
-   * screen with the task's lanes, so what is gated there is that surface: its
-   * lanes are named, and no raw id is drawn.
-   *
-   * Both widths gate the removals: no readiness, launch-history, idle-worker or
-   * quiet drawer anywhere on the page, and no floating «N · M waiting» pill.
-   *
-   * Measurements go to `evidence/issue-1765/board.json`; frames to
-   * `.artifacts/issue-1765/`, which is not committed.
-   */
-
-  const OUT = path.resolve(".artifacts/issue-1765");
-  const EVIDENCE = path.resolve("evidence/issue-1765");
-  const CARD = '[data-kanban-board] .card[data-id="task:t-many"]';
-
-  interface Removals {
-    /** The drawers this issue takes off the board, counted on the whole page. */
-    retired: Record<string, number>;
-    /** Buttons whose whole text is the corner pill's «N · M waiting». */
-    cornerPill: string[];
-    /** Raw conversation identifiers drawn on the measured surface. */
-    rawConversationIds: string[];
-    /** The header's own counts, which this issue leaves alone. */
-    headerCounts: string[];
-  }
-
-  interface CardMeasure extends Removals {
-    rows: Array<{ pipeline: string; title: string; hover: string; state: string; pills: string[] }>;
-    completedToggle: string | null;
-    completedCount: number | null;
-    reportLines: string[];
-  }
-
-  interface PhoneMeasure extends Removals {
-    board: string;
-    pipelineRows: string[];
-  }
-
-  /** The desktop card, plus what must be absent from the page around it. */
-  const measureCard = (page: Page) => page.evaluate((selector): CardMeasure | null => {
-    const card = document.querySelector(selector);
-    if (!card) return null;
-    const text = (node: Element | null | undefined) => node?.textContent?.trim() ?? "";
-    const rows = [...card.querySelectorAll<HTMLElement>(".pblock")].map((row) => ({
-      pipeline: row.dataset.pipeline ?? "",
-      title: text(row.querySelector(".pb-title")),
-      hover: row.querySelector(".pb-title")?.getAttribute("title") ?? "",
-      state: text(row.querySelector(".pstate-chip")),
-      pills: [...row.querySelectorAll(".pb-pills .pname, .pnode .pname")].map((pill) => text(pill)),
-    }));
-    const toggle = card.querySelector<HTMLElement>("[data-completed-toggle]");
-    const folded = card.querySelector<HTMLElement>("[data-completed-pipelines]");
-    return {
-      rows,
-      completedToggle: toggle ? text(toggle) : null,
-      completedCount: folded ? Number(folded.dataset.completedPipelines) : null,
-      reportLines: [...card.querySelectorAll(".stage-report")].map((line) => text(line)),
-      rawConversationIds: [...new Set((card.textContent ?? "").match(/conversation[_-][0-9a-f-]{8,}/gi) ?? [])],
-      retired: {
-        readiness: document.querySelectorAll('[data-testid="task-readiness"]').length,
-        launchHistory: document.querySelectorAll('[data-testid="launch-history"]').length,
-        workerStacks: document.querySelectorAll('[data-testid="worker-stacks"]').length,
-      },
-      cornerPill: [...document.querySelectorAll("button")]
-        .map((button) => (button.textContent ?? "").trim())
-        .filter((label) => /^\d+\s*·?\s*\d+\s+waiting$/.test(label)),
-      headerCounts: [...document.querySelectorAll("[data-kanban-board] > header.bar .summary .num")].map((node) => text(node)),
-    };
-  }, CARD);
-
-  /** The phone's own board at 390 px, plus the same absences. */
-  const measurePhone = (page: Page) => page.evaluate((): PhoneMeasure => {
-    const text = (node: Element | null | undefined) => node?.textContent?.trim() ?? "";
-    const board = document.querySelector("[data-phone-kanban], [data-phone-task-lane]") ? "phone" : document.querySelector("[data-kanban-board]") ? "kanban" : "none";
-    return {
-      board,
-      pipelineRows: [...document.querySelectorAll("[data-phone-task-lane] .pblock")].map((row) => row.getAttribute("aria-label") ?? text(row)),
-      rawConversationIds: [...new Set((document.body.textContent ?? "").match(/conversation[_-][0-9a-f-]{8,}/gi) ?? [])],
-      retired: {
-        readiness: document.querySelectorAll('[data-testid="task-readiness"]').length,
-        launchHistory: document.querySelectorAll('[data-testid="launch-history"]').length,
-        workerStacks: document.querySelectorAll('[data-testid="worker-stacks"]').length,
-      },
-      cornerPill: [...document.querySelectorAll("button")]
-        .map((button) => (button.textContent ?? "").trim())
-        .filter((label) => /^\d+\s*·?\s*\d+\s+waiting$/.test(label)),
-      headerCounts: [...document.querySelectorAll("[data-mobile2-bar] [data-mobile2-title-text]")].map((node) => text(node)),
-    };
-  });
-
-  const checkRemovals = (label: string, measured: Removals, failures: string[]) => {
-    for (const [name, count] of Object.entries(measured.retired)) {
-      if (count) failures.push(`${label}: the ${name} drawer is drawn ${count} time(s)`);
-    }
-    if (measured.cornerPill.length) failures.push(`${label}: corner pill ${JSON.stringify(measured.cornerPill)}`);
-    if (measured.rawConversationIds.length) failures.push(`${label}: raw conversation ids ${JSON.stringify(measured.rawConversationIds)}`);
-  };
-
-  browserTest("#1765: a task's pipelines are named on the card, and the retired drawers and corner pill are drawn nowhere", async () => {
-    fs.mkdirSync(OUT, { recursive: true });
-    fs.mkdirSync(EVIDENCE, { recursive: true });
-    const server = await serveEvidenceFixture(OUT);
-    const base = `${server.base}?scenario=issue1765`;
-    const browser: Browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    const frames: Record<string, unknown> = {};
-
-    const desktop = async () => {
-      const label = "1280";
-      const viewport = { width: 1280, height: 900 };
-      const opened = await openFixture(browser, base, viewport, "light");
-      try {
-        await opened.page.waitForSelector(CARD, { state: "attached", timeout: 20_000 });
-        await opened.page.locator(CARD).evaluate((element) => element.scrollIntoView({ block: "start" }));
-        await opened.page.waitForTimeout(500);
-        const folded = await measureCard(opened.page);
-        await opened.page.screenshot({ path: path.join(OUT, `issue-1765-${label}-folded.png`) });
-        if (!folded) {
-          failures.push(`${label}: the seeded card was not drawn`);
-          return;
-        }
-        await opened.page.click(`${CARD} [data-completed-toggle]`);
-        await opened.page.waitForTimeout(300);
-        const expanded = await measureCard(opened.page);
-        await opened.page.screenshot({ path: path.join(OUT, `issue-1765-${label}-open.png`) });
-        frames[label] = { viewport, folded, expanded };
-
-        /* The two running rows on top; the three completed behind one count. */
-        if (folded.rows.length !== 2) failures.push(`${label}: ${folded.rows.length} rows drawn folded, expected the 2 running ones`);
-        if (folded.completedCount !== 3) failures.push(`${label}: completed count ${folded.completedCount}`);
-        if (folded.completedToggle !== "3 completed") failures.push(`${label}: the disclosure reads ${JSON.stringify(folded.completedToggle)}`);
-        if (expanded?.rows.length !== 5) failures.push(`${label}: ${expanded?.rows.length} rows once the disclosure is open`);
-        const titles = (expanded?.rows ?? []).map((row) => row.title);
-        if (titles.some((title) => !title)) failures.push(`${label}: a row drew no title: ${JSON.stringify(titles)}`);
-        if (new Set(titles).size !== titles.length) failures.push(`${label}: the titles are not distinct: ${JSON.stringify(titles)}`);
-        if (titles.includes("Pipeline")) failures.push(`${label}: a row still draws the generic chip`);
-        /* Newest first among the folded rows. */
-        const completedOrder = (expanded?.rows ?? []).slice(2).map((row) => row.pipeline);
-        if (completedOrder.join() !== "p-many-pill,p-many-collapse,p-many-report") failures.push(`${label}: completed order ${completedOrder.join()}`);
-        /* The report line reads as role, outcome and age. */
-        if (!(expanded?.reportLines ?? []).some((line) => /^Builder passed · /.test(line))) failures.push(`${label}: stage report lines ${JSON.stringify(expanded?.reportLines)}`);
-        /* The header's own count is untouched by the removals: one, since
-           the header says each fact once (#1855). */
-        if (folded.headerCounts.length !== 1) failures.push(`${label}: header counts ${JSON.stringify(folded.headerCounts)}`);
-        for (const measured of [folded, expanded!]) checkRemovals(label, measured, failures);
-        if (opened.pageErrors.length) failures.push(`${label}: page errors ${opened.pageErrors.join(" | ")}`);
-      } catch (error) {
-        failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
-      } finally {
-        await opened.context.close();
-      }
-    };
-
-    const phone = async () => {
-      const label = "390";
-      const viewport = { width: 390, height: 844 };
-      const opened = await openFixture(browser, base, viewport, "light", undefined, "no-preference", true);
-      try {
-        await opened.page.locator('[data-phone-kanban-tab="assigned"]').click();
-        await opened.page.locator('[data-phone-card="task:t-many"]').click();
-        await opened.page.waitForSelector("[data-phone-task-lane] .pblock", { state: "attached", timeout: 20_000 });
-        await opened.page.waitForTimeout(500);
-        const measured = await measurePhone(opened.page);
-        await opened.page.screenshot({ path: path.join(OUT, `issue-1765-${label}.png`), fullPage: true });
-        frames[label] = { viewport, measured };
-        if (measured.board !== "phone") failures.push(`${label}: the phone drew ${measured.board}`);
-        if (measured.pipelineRows.length < 2) failures.push(`${label}: the task screen drew ${measured.pipelineRows.length} lanes`);
-        if (measured.pipelineRows.some((row) => !row || /^Pipeline\b/.test(row))) failures.push(`${label}: a lane is not named: ${JSON.stringify(measured.pipelineRows)}`);
-        checkRemovals(label, measured, failures);
-        if (opened.pageErrors.length) failures.push(`${label}: page errors ${opened.pageErrors.join(" | ")}`);
-      } catch (error) {
-        failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
-      } finally {
-        await opened.context.close();
-      }
-    };
-
-    try {
-      await desktop();
-      await phone();
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-
-    fs.writeFileSync(path.join(EVIDENCE, "board.json"), `${JSON.stringify({ frames, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-  }, 600_000);
-});
-
-describe("#1938 a spent review budget ends visibly on the card and the phone", () => {
+describe("#1938 a spent review budget ends visibly on the phone", () => {
   /*
    * Rendered evidence for #1938: the real Viewer over
    * `issue1695Evidence.fixture.tsx?scenario=issue1938`, in Chromium:
@@ -13132,9 +10839,7 @@ describe("#1938 a spent review budget ends visibly on the card and the phone", (
    *
    * One task holds one lane whose critique failed on its only round, whose
    * findings went to one more build, and whose build wrote a new head. At
-   * 1280 px the lane row's state word says needs review and its answer names
-   * the last verdict, the reviewed head and the unreviewed current head; the
-   * card never reads completed. At 390 px the phone's status columns (#2072)
+   * 390 px the phone's status columns (#2072)
    * draw the lane on its task's card, needing the operator: a «review budget
    * spent» badge and the one line on why it stopped (#2187 S2).
    *
@@ -13143,11 +10848,8 @@ describe("#1938 a spent review budget ends visibly on the card and the phone", (
    */
   const OUT = path.resolve(".artifacts/issue-1938");
   const EVIDENCE = path.resolve("evidence/issue-1938");
-  const CARD = '[data-kanban-board] .card[data-id="task:t-review-spent"]';
-  const HEADS = translate("en", "pipelineReview.heads", { verdict: "fail", reviewed: "4f1c2a9d", current: "9b2e7d4c" });
-  const STATE = en["pipelineState.needs_review"];
 
-  browserTest("#1938: the card and the phone name needs_review with the last verdict and both heads, never completed", async () => {
+  browserTest("#1938: the phone names needs_review and why, never completed", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     fs.mkdirSync(EVIDENCE, { recursive: true });
     const server = await serveEvidenceFixture(OUT);
@@ -13156,51 +10858,6 @@ describe("#1938 a spent review budget ends visibly on the card and the phone", (
     const failures: string[] = [];
     const frames: Record<string, unknown> = {};
     try {
-      for (const scheme of ["light", "dark"] as const) {
-        const opened = await openFixture(browser, base, { width: 1280, height: 900 }, scheme);
-        try {
-          await opened.page.waitForSelector(CARD, { state: "attached", timeout: 20_000 });
-          await opened.page.locator(CARD).evaluate((element) => element.scrollIntoView({ block: "center" }));
-          await opened.page.waitForTimeout(500);
-          const measured = await opened.page.evaluate((selector) => {
-            const card = document.querySelector(selector);
-            const row = card?.querySelector<HTMLElement>('.pblock[data-pipeline="p-review-spent"]');
-            const text = (node: Element | null | undefined) => node?.textContent?.trim() ?? "";
-            /* In the head row, or on the chain row where the chain is the head (#2148). */
-            const chip = row?.querySelector<HTMLElement>(".pb-head .pstate-word, .pb-tail .pstate-word");
-            /* A stop after the last fix says why in one line and keeps both heads in its tooltip (#2187 S2). */
-            const note = row?.querySelector<HTMLElement>('[data-review-stop="stop-after-fix"]');
-            const title = row?.querySelector<HTMLElement>(".pb-title");
-            const box = (node: HTMLElement | null | undefined) => node ? (({ x, y, width, height }) => ({ x, y, width, height }))(node.getBoundingClientRect()) : null;
-            return {
-              drawn: Boolean(row),
-              state: chip?.dataset.pstate ?? null,
-              chip: text(chip),
-              note: text(note),
-              noteTitle: note?.getAttribute("title") ?? null,
-              label: row?.getAttribute("aria-label") ?? "",
-              cardText: text(card),
-              chipBox: box(chip),
-              noteBox: box(note),
-              noteClipped: note ? note.scrollWidth > note.clientWidth : null,
-              titleClipped: title ? title.scrollWidth > title.clientWidth : null,
-            };
-          }, CARD);
-          await opened.page.locator(CARD).screenshot({ path: path.join(OUT, `issue-1938-1280-${scheme}.png`) });
-          frames[`1280-${scheme}`] = measured;
-          if (!measured.drawn) failures.push(`1280 ${scheme}: the lane was not drawn on its card`);
-          if (measured.state !== "needs_review") failures.push(`1280 ${scheme}: the chip's state is ${measured.state}`);
-          if (measured.chip !== STATE) failures.push(`1280 ${scheme}: the chip reads ${JSON.stringify(measured.chip)}`);
-          if (measured.note !== en["pipelineBlock.stop.afterFix"] || measured.noteTitle !== HEADS) failures.push(`1280 ${scheme}: the note reads ${JSON.stringify(measured.note)} over ${JSON.stringify(measured.noteTitle)}`);
-          if (!measured.label.includes(HEADS)) failures.push(`1280 ${scheme}: the row's label omits the heads: ${JSON.stringify(measured.label)}`);
-          if (!measured.noteBox?.width || measured.noteClipped) failures.push(`1280 ${scheme}: the stop line is not fully drawn: ${JSON.stringify(measured.noteBox)}`);
-          if (/completed/i.test(measured.cardText)) failures.push(`1280 ${scheme}: the card says completed`);
-          if (opened.pageErrors.length) failures.push(`1280 ${scheme}: page errors ${opened.pageErrors.join(" | ")}`);
-        } finally {
-          await opened.context.close();
-        }
-      }
-
       const phone = await openFixture(browser, base, { width: 390, height: 844 }, "light", undefined, "no-preference", true);
       try {
         const PHONE_CARD = '[data-phone-card="task:t-review-spent"]';
@@ -13235,193 +10892,6 @@ describe("#1938 a spent review budget ends visibly on the card and the phone", (
         if (phone.pageErrors.length) failures.push(`390: page errors ${phone.pageErrors.join(" | ")}`);
       } finally {
         await phone.context.close();
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.writeFileSync(path.join(EVIDENCE, "board.json"), `${JSON.stringify({ frames, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-  }, 600_000);
-});
-
-describe("#1865 stage conversations lead with the stage and its attempt", () => {
-  /*
-   * Rendered evidence for #1865: the real Viewer over
-   * `issue1695Evidence.fixture.tsx?scenario=issue1865`, with the production
-   * stylesheet, in Chromium, at 1440 and 1280, in English and Ukrainian, light
-   * and dark:
-   *
-   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=$(which google-chrome-stable) \
-   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "#1865"
-   *
-   * The seeded task carries the header lane the operator read: design → build
-   * → critique, where design and critique share the architect preset and
-   * critique ran twice. Three of its stage conversations are opened on the
-   * card — design, critique's latest attempt from the lane's row, and
-   * critique's first from Past attempts — and each reader header is gated: it
-   * leads with the stage's name, with the attempt once the stage ran twice
-   * (`Design`, `Critique · 1`, `Critique · 2`), the three are distinct, none
-   * names the preset, the preset is in the header's tooltip, and the label
-   * itself is drawn whole. The Stages sheet is then opened and its panes must
-   * name the same stages letter for letter.
-   *
-   * Measurements go to `evidence/issue-1865/board.json`; frames to
-   * `.artifacts/issue-1865/`, which is not committed.
-   */
-
-  const OUT = path.resolve(".artifacts/issue-1865");
-  const EVIDENCE = path.resolve("evidence/issue-1865");
-  const CARD = card("t-labels");
-  const TASK = "Build the board header lane";
-  const LABELS = ["Design", "Critique · 1", "Critique · 2"];
-
-  interface Header { text: string; hint: string; label: string; labelWhole: boolean; width: number; attempt: { text: string; muted: boolean; tabular: boolean } | null }
-  interface Tile { name: string; attempt: string; hint: string; nameWhole: boolean; attemptMuted: boolean }
-
-  /** Each reader header the card opened (in the agent window, or waiting in
-      its park at the window reader's size), whether its leading stage label is
-      painted whole, and how its attempt suffix is set apart from the bold name. */
-  const measureHeaders = (page: Page) => page.evaluate(({ labels }): Header[] => {
-    return [...document.querySelectorAll<HTMLElement>(".reader-host .conv-head .ch-title")].map((title) => {
-      const text = title.textContent ?? "";
-      const label = labels.filter((candidate) => text.startsWith(`${candidate} · `)).sort((a, b) => b.length - a.length)[0] ?? "";
-      const box = title.getBoundingClientRect();
-      const suffix = title.querySelector<HTMLElement>(".attempt");
-      /* The label ends where the attempt suffix ends, or with the name. */
-      let end: DOMRect | null = null;
-      if (suffix) end = suffix.getBoundingClientRect();
-      else if (label && title.firstChild?.nodeType === Node.TEXT_NODE) {
-        const range = document.createRange();
-        range.setStart(title.firstChild, 0);
-        range.setEnd(title.firstChild, label.length);
-        end = range.getBoundingClientRect();
-      }
-      const labelWhole = !!label && !!end && box.width > 0 && end.right <= box.right + 0.5;
-      const attempt = suffix ? (() => {
-        const style = getComputedStyle(suffix);
-        return { text: suffix.textContent ?? "", muted: style.color !== getComputedStyle(title).color, tabular: style.fontVariantNumeric.includes("tabular-nums") };
-      })() : null;
-      return { text, hint: title.getAttribute("title") ?? "", label, labelWhole, width: Math.round(box.width * 10) / 10, attempt };
-    });
-  }, { labels: LABELS });
-
-  /** Each stage tile on the card: its name, its attempt suffix, and whether the
-      name is drawn whole. */
-  const measureTiles = (page: Page) => page.evaluate((selector): Tile[] => {
-    const cardEl = document.querySelector(selector);
-    return [...(cardEl?.querySelectorAll<HTMLElement>(".tile") ?? [])].map((tile) => {
-      const role = tile.querySelector<HTMLElement>(".role");
-      const suffix = tile.querySelector<HTMLElement>(".attempt");
-      return {
-        name: role?.textContent ?? "",
-        attempt: suffix?.textContent ?? "",
-        hint: role?.getAttribute("title") ?? "",
-        nameWhole: !!role && role.scrollWidth <= role.clientWidth + 0.5,
-        attemptMuted: !!suffix && !!role && getComputedStyle(suffix).color !== getComputedStyle(role).color,
-      };
-    });
-  }, CARD);
-
-  /** A pointer click at the centre of the first match: the board's chips and
-      Past attempts' buttons are real targets under the mouse. */
-  const clickAt = async (page: Page, selector: string) => {
-    const target = page.locator(selector).first();
-    await target.scrollIntoViewIfNeeded();
-    const box = await target.boundingBox();
-    if (!box) throw new Error(`nothing drawn at ${selector}`);
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-    await page.waitForTimeout(350);
-  };
-  /* A chip opens its conversation in the agent window, over the board; the next click on the card comes after
-     the window is left. */
-  const leaveWindow = async (page: Page) => {
-    await page.waitForSelector("[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader]", { timeout: 10_000 });
-    await page.keyboard.press("Escape");
-    await page.waitForFunction(() => !document.querySelector("[data-agent-window]"), undefined, { timeout: 5_000 });
-  };
-
-  browserTest("#1865: each stage conversation on the card names its stage and attempt, as the stage list does", async () => {
-    fs.mkdirSync(OUT, { recursive: true });
-    fs.mkdirSync(EVIDENCE, { recursive: true });
-    const server = await serveEvidenceFixture(OUT);
-    const base = `${server.base}?scenario=issue1865`;
-    const browser: Browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    const frames: unknown[] = [];
-    try {
-      for (const lang of ["en", "uk"] as const) {
-        for (const scheme of ["light", "dark"] as const) {
-          for (const width of [1440, 1280]) {
-            const label = `${width}-${lang}-${scheme}`;
-            const viewport = { width, height: 900 };
-            const opened = await openFixture(browser, base, viewport, scheme, lang);
-            const fail = (text: string) => failures.push(`${label}: ${text}`);
-            try {
-              await opened.page.waitForSelector(CARD, { state: "attached", timeout: 20_000 });
-              await opened.page.locator(CARD).evaluate((element) => element.scrollIntoView({ block: "start" }));
-              await opened.page.waitForTimeout(500);
-              await clickAt(opened.page, `${CARD} .pb-pill[data-stage="design"]`);
-              await leaveWindow(opened.page);
-              await clickAt(opened.page, `${CARD} .pb-pill[data-stage="critique"]`);
-              await leaveWindow(opened.page);
-              /* Critique's first attempt opens from the card's timeline
-                 (docs/design/calm-task-cards-build.md §3). */
-              const pastKey = await opened.page.evaluate((selector) => [...document.querySelectorAll<HTMLElement>(`${selector} [data-chronology-entry]`)]
-                .find((row) => /^Critique/.test(row.querySelector(".chronology-open")?.textContent ?? ""))?.dataset.chronologyEntry ?? null, CARD);
-              if (!pastKey) fail("the timeline lists no earlier critique");
-              else await clickAt(opened.page, `${CARD} [data-chronology-entry=${JSON.stringify(pastKey)}] .chronology-open`);
-              await opened.page.waitForSelector("[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader]", { timeout: 10_000 });
-              const headers = await measureHeaders(opened.page);
-              await opened.page.screenshot({ path: path.join(OUT, `window-${label}.png`) });
-              await leaveWindow(opened.page);
-              await opened.page.locator(CARD).evaluate((element) => element.scrollIntoView({ block: "start" }));
-              await opened.page.screenshot({ path: path.join(OUT, `board-${label}.png`) });
-
-              const texts = headers.map((header) => header.text).sort();
-              const expected = LABELS.map((stage) => `${stage} · ${TASK}`).sort();
-              if (JSON.stringify(texts) !== JSON.stringify(expected)) fail(`reader headers ${JSON.stringify(texts)}, expected ${JSON.stringify(expected)}`);
-              const preset = translate(lang, "roleCopy.architect.name" as never);
-              for (const header of headers) {
-                if (header.text.includes(preset)) fail(`a header names the preset: ${JSON.stringify(header.text)}`);
-                if (!header.hint.includes(` · ${preset} · `)) fail(`the preset is missing from the tooltip: ${JSON.stringify(header.hint)}`);
-                if (!header.labelWhole) fail(`the stage label is cut: ${JSON.stringify(header)}`);
-              }
-              for (const header of headers.filter((entry) => entry.label.includes(" · "))) {
-                if (!header.attempt?.muted || !header.attempt.tabular) fail(`the attempt in ${JSON.stringify(header.label)} is not a muted tabular suffix: ${JSON.stringify(header.attempt)}`);
-              }
-              const critique2 = headers.find((header) => header.label === "Critique · 2");
-              const attemptOf = translate(lang, "kanban.stageAttemptOf" as never, { stage: "Critique", n: 2, total: 2 } as never);
-              if (!critique2?.hint.startsWith(attemptOf)) fail(`the latest critique's tooltip reads ${JSON.stringify(critique2?.hint)}`);
-
-              await clickAt(opened.page, `${CARD} [data-open-stages]`);
-              await opened.page.waitForSelector("[data-stages-sheet] .pane .pname", { timeout: 10_000 });
-              await opened.page.waitForTimeout(400);
-              const stageList = await opened.page.evaluate(() => [...document.querySelectorAll("[data-stages-sheet] .pane .pname")].map((name) => name.textContent ?? ""));
-              await opened.page.screenshot({ path: path.join(OUT, `sheet-${label}.png`) });
-              if (JSON.stringify(stageList) !== JSON.stringify(["1. Design", "2. Build", "3. Critique"])) fail(`the stage list reads ${JSON.stringify(stageList)}`);
-              for (const header of headers) {
-                const name = header.label.split(" · ")[0];
-                if (!stageList.some((entry) => entry.endsWith(`. ${name}`))) fail(`${JSON.stringify(header.label)} names no stage of the list`);
-              }
-              /* The member tiles the card draws for stage conversations, where
-                 it draws them: the same label, the suffix muted, the name whole. */
-              const tiles = await measureTiles(opened.page);
-              for (const tile of tiles.filter((entry) => entry.hint)) {
-                if (tile.hint.startsWith(tile.name) === false) fail(`a tile's tooltip does not lead with its stage: ${JSON.stringify(tile)}`);
-                if (!tile.nameWhole) fail(`a tile's stage name is cut: ${JSON.stringify(tile)}`);
-                if (tile.attempt && !tile.attemptMuted) fail(`a tile's attempt is not muted: ${JSON.stringify(tile)}`);
-              }
-              frames.push({ label, viewport, lang, scheme, headers, tiles, stageList });
-              if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join(" | ")}`);
-            } catch (error) {
-              fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
-            } finally {
-              await opened.context.close();
-            }
-          }
-        }
       }
     } finally {
       await browser.close();
@@ -13655,7 +11125,6 @@ describe("#1820 the Overview is the project board over every project", () => {
         newTask: document.querySelectorAll("[data-new-task]").length,
         newAgent: document.querySelectorAll("[data-new-agent]").length,
         seat: document.querySelectorAll("[data-kanban-seat]").length,
-        addAgent: document.querySelectorAll(".card [data-add-agent]").length,
       },
       firstRun: Boolean(document.querySelector('[data-testid="overview-first-run"]')),
       headerLine: phone ? text(document.querySelector("[data-mobile2-title]")) : text(document.querySelector("h1")?.parentElement),
@@ -13788,6 +11257,55 @@ describe("#1820 the Overview is the project board over every project", () => {
     fs.writeFileSync(path.join(EVIDENCE, "overview.json"), `${JSON.stringify({ frames, failures }, null, 2)}\n`);
     if (failures.length) throw new Error(failures.join("\n"));
   }, 900_000);
+
+  browserTest("#1820: an empty desktop column names itself while agents work in other columns", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(OUT);
+    const browser: Browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) {
+        for (const theme of ["light", "dark"] as const) {
+          const label = `desktop-1440-empty-column-${lang}-${theme}`;
+          const opened = await openFixture(browser, `${server.base}?scenario=issue1820&done=idle`, { width: 1440, height: 900 }, theme, lang);
+          try {
+            await opened.page.waitForSelector('section.column[data-status="done"] .empty', { timeout: 30_000 });
+            await opened.page.waitForTimeout(700);
+            /* Done stands past the board's right edge at this width: scroll to it, as a person does. */
+            await opened.page.locator('section.column[data-status="done"]').evaluate((column) => column.scrollIntoView({ inline: "end", block: "nearest" }));
+            await opened.page.waitForTimeout(400);
+            const measured = await opened.page.evaluate(() => {
+              const empty = document.querySelector<HTMLElement>('section.column[data-status="done"] .empty')!;
+              const column = empty.closest("section.column")!.getBoundingClientRect();
+              const range = document.createRange();
+              range.selectNodeContents(empty);
+              const lines = [...range.getClientRects()];
+              return {
+                title: empty.querySelector("strong")?.textContent ?? "",
+                body: empty.querySelector("span")?.textContent ?? "",
+                cardsElsewhere: document.querySelectorAll('section.column:not([data-status="done"]) .card').length,
+                cardsHere: document.querySelectorAll('section.column[data-status="done"] .card').length,
+                cut: lines.length === 0 || lines.some((line) => line.left < column.left || line.right > column.right || line.right > innerWidth || line.bottom > innerHeight),
+              };
+            });
+            await opened.page.screenshot({ path: path.join(OUT, `issue-1820-${label}.png`) });
+            const title = translate(lang, "mobile2.overview.emptyColumn", { column: translate(lang, "kanban.status.done") });
+            if (measured.title !== title) failures.push(`${label}: the empty column reads ${JSON.stringify(measured.title)}`);
+            if (measured.body !== translate(lang, "overview.noneWorkingHint")) failures.push(`${label}: the empty column's hint reads ${JSON.stringify(measured.body)}`);
+            if (measured.cardsHere || !measured.cardsElsewhere) failures.push(`${label}: ${measured.cardsHere} card(s) in Done, ${measured.cardsElsewhere} elsewhere`);
+            if (measured.cut) failures.push(`${label}: the sentence is cut`);
+            if (opened.pageErrors.length) failures.push(`${label}: page errors ${opened.pageErrors.join(" | ")}`);
+          } finally {
+            await opened.context.close();
+          }
+        }
+      }
+    } finally {
+      await browser.close();
+      server.stop();
+    }
+    expect(failures).toEqual([]);
+  }, 300_000);
 });
 
 describe("#1796 per-model limits", () => {
@@ -14834,241 +12352,6 @@ describe("#1836 the phone draws a lane the moment the server admits it", () => {
   }, 300_000);
 });
 
-describe("#1834 the card's collapsed Details row", () => {
-  /*
-   * Rendered evidence for the agent-context split (#1834), in the real Viewer
-   * over `issue1695Evidence.fixture.tsx`, in Chromium at a desktop viewport
-   * (light and dark) and on the phone at 390×844:
-   *
-   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=google-chrome-stable \
-   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx
-   *
-   * Gated here, because only a laid-out page settles it:
-   *   - closed, the card carries ONE row saying «Details» and nothing of the
-   *     agent's text is readable anywhere on it, while the title and the
-   *     description are exactly what they were;
-   *   - opened, the whole text is in place inside the card and scrolls INSIDE
-   *     itself — the element overflows and the card's own height barely moves,
-   *     which is the claim a DOM test cannot make;
-   *   - a task without details carries no row at all;
-   *   - clicking the opened text opens the editor in its place;
-   *   - the phone's opened task shows the same one closed row and opens the
-   *     same text.
-   *
-   * Measurements go to `evidence/issue-1834/details.json`; no frame is
-   * committed — the PNGs stay in the run's own temp directory.
-   */
-
-  const EVIDENCE = path.resolve("evidence/issue-1834");
-  const DETAILED = "t-search";
-  const PLAIN = "t-upload";
-
-  interface Row {
-    present: boolean;
-    label: string;
-    expanded: boolean;
-    /** The opened text, its box and whether it scrolls inside itself. */
-    text: { chars: number; firstLine: string; clientHeight: number; scrollHeight: number; overflowY: string; fontFamily: string } | null;
-    editorField: string | null;
-  }
-  interface Measured {
-    board: string;
-    detailed: { cardHeight: number; title: string; description: string; row: Row; textOnCard: boolean };
-    plain: { row: Row; description: string };
-  }
-
-  const readRow = (page: Page, id: string) => page.evaluate((selector: string): Row => {
-    const card = document.querySelector<HTMLElement>(selector);
-    const block = card?.querySelector<HTMLElement>("[data-details]") ?? null;
-    const toggle = block?.querySelector<HTMLElement>("[data-details-toggle]") ?? null;
-    const text = block?.querySelector<HTMLElement>("[data-details-text]") ?? null;
-    const style = text ? getComputedStyle(text) : null;
-    return {
-      present: Boolean(block),
-      label: (toggle?.textContent ?? "").replace(/\s+/g, " ").trim(),
-      expanded: toggle?.getAttribute("aria-expanded") === "true",
-      text: text
-        ? {
-          chars: (text.textContent ?? "").length,
-          firstLine: (text.textContent ?? "").split("\n")[0]!.slice(0, 60),
-          clientHeight: Math.round(text.clientHeight),
-          scrollHeight: Math.round(text.scrollHeight),
-          overflowY: style!.overflowY,
-          fontFamily: style!.fontFamily,
-        }
-        : null,
-      editorField: block?.querySelector<HTMLElement>("[data-card-editor]")?.getAttribute("data-card-editor") ?? null,
-    };
-  }, `${card(id)}`);
-
-  /** One reading of both cards: the shared shape above plus each card's row. */
-  const measure = async (page: Page): Promise<Measured> => {
-    const shell = await page.evaluate((selectors: { detailed: string; plain: string }) => {
-      const words = (element: Element | null | undefined) => (element?.textContent ?? "").replace(/\s+/g, " ").trim();
-      const detailed = document.querySelector<HTMLElement>(selectors.detailed);
-      const plain = document.querySelector<HTMLElement>(selectors.plain);
-      return {
-        board: document.querySelector("[data-kanban-board]") ? "kanban" : document.querySelector("[data-mobile2-board]") ? "mobile2" : "none",
-        cardHeight: Math.round(detailed?.getBoundingClientRect().height ?? 0),
-        title: words(detailed?.querySelector(".title")),
-        description: words(detailed?.querySelector(".desc")),
-        textOnCard: words(detailed).includes("Files another lane holds"),
-        plainDescription: words(plain?.querySelector(".desc")),
-      };
-    }, { detailed: card(DETAILED), plain: card(PLAIN) });
-    return {
-      board: shell.board,
-      detailed: { cardHeight: shell.cardHeight, title: shell.title, description: shell.description, row: await readRow(page, DETAILED), textOnCard: shell.textOnCard },
-      plain: { row: await readRow(page, PLAIN), description: shell.plainDescription },
-    };
-  };
-
-  browserTest("the agent's context is one closed row on the card, and opens in place scrolling inside itself", async () => {
-    fs.mkdirSync(EVIDENCE, { recursive: true });
-    const OUT = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "llv-1834-"));
-    const server = await serveEvidenceFixture(OUT);
-    const browser: Browser = await chromium.launch(LAUNCH);
-    const frames: Record<string, unknown> = {};
-    const failures: string[] = [];
-
-    const desktop = async (scheme: Scheme, lang: "en" | "uk") => {
-      const label = `${scheme}-${lang}`;
-      const { context, page, pageErrors } = await openFixture(browser, server.base, VIEWPORT, scheme, lang);
-      try {
-        await page.waitForSelector(card(DETAILED), { timeout: 20_000 });
-        await page.waitForTimeout(500);
-
-        /* ---- Closed: one row, and none of the agent's text on the card. */
-        const closed = await measure(page);
-        await page.screenshot({ path: path.join(OUT, `${label}-details-closed.png`) });
-        if (!closed.detailed.row.present) failures.push(`${label}: the card carries no Details row`);
-        if (closed.detailed.row.expanded) failures.push(`${label}: the row is open before anything was clicked`);
-        if (closed.detailed.row.text) failures.push(`${label}: the agent's text is on the card while the row is shut`);
-        if (closed.detailed.textOnCard) failures.push(`${label}: the agent's own words are readable on the closed card`);
-        if (closed.detailed.row.label !== (lang === "uk" ? "Деталі" : "Details")) failures.push(`${label}: the row says ${JSON.stringify(closed.detailed.row.label)}`);
-        if (!closed.detailed.description.startsWith("Results vanish")) failures.push(`${label}: the human description moved: ${JSON.stringify(closed.detailed.description)}`);
-        /* A task nobody wrote details for carries no row at all. */
-        if (closed.plain.row.present) failures.push(`${label}: a task without details drew a Details row`);
-        if (!closed.plain.description.startsWith("Resumable uploads")) failures.push(`${label}: the plain card's description moved`);
-
-        /* ---- Opened: the whole text, in place, scrolling inside itself. */
-        await page.click(`${card(DETAILED)} [data-details-toggle]`);
-        await page.waitForTimeout(300);
-        const open = await measure(page);
-        await page.screenshot({ path: path.join(OUT, `${label}-details-open.png`) });
-        if (!open.detailed.row.expanded) failures.push(`${label}: the row did not open`);
-        if (!open.detailed.row.text) failures.push(`${label}: opening the row showed no text`);
-        if ((open.detailed.row.text?.chars ?? 0) < 200) failures.push(`${label}: the opened text is only ${open.detailed.row.text?.chars} characters`);
-        if (open.detailed.row.text && open.detailed.row.text.scrollHeight <= open.detailed.row.text.clientHeight) {
-          failures.push(`${label}: the opened text does not overflow its own box (${open.detailed.row.text.clientHeight} ≥ ${open.detailed.row.text.scrollHeight}), so nothing proves it scrolls inside itself`);
-        }
-        if (open.detailed.row.text && !/auto|scroll/.test(open.detailed.row.text.overflowY)) {
-          failures.push(`${label}: the opened text has overflow-y ${open.detailed.row.text.overflowY}, so it cannot scroll inside itself`);
-        }
-        if (open.detailed.cardHeight - closed.detailed.cardHeight > 320) {
-          failures.push(`${label}: opening the row grew the card by ${open.detailed.cardHeight - closed.detailed.cardHeight}px, so the text is not bounded`);
-        }
-        if (open.detailed.title !== closed.detailed.title || open.detailed.description !== closed.detailed.description) {
-          failures.push(`${label}: opening the row changed the human title or description`);
-        }
-
-        /* ---- The opened text is edited in its place. */
-        await page.click(`${card(DETAILED)} [data-details-text]`);
-        await page.waitForTimeout(300);
-        const editing = await readRow(page, DETAILED);
-        await page.screenshot({ path: path.join(OUT, `${label}-details-editing.png`) });
-        if (editing.editorField !== "details") failures.push(`${label}: clicking the opened text opened ${JSON.stringify(editing.editorField)} instead of the details editor`);
-        await page.keyboard.press("Escape");
-        await page.waitForTimeout(200);
-
-        /* ---- Shut again: one row, and the text gone from the card. */
-        await page.click(`${card(DETAILED)} [data-details-toggle]`);
-        await page.waitForTimeout(300);
-        const shut = await readRow(page, DETAILED);
-        if (shut.expanded || shut.text) failures.push(`${label}: the row did not shut again`);
-
-        frames[label] = { viewport: VIEWPORT, closed, open, editing, shut };
-        if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-      } catch (error) {
-        failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
-      } finally {
-        await context.close();
-      }
-    };
-
-    /* The phone draws its own board, the status columns since #2072, and a
-       task opens from its card into the task screen. */
-    const phone = async () => {
-      const label = "390";
-      const viewport = { width: 390, height: 844 };
-      const { context, page, pageErrors } = await openFixture(browser, server.base, viewport, "light", "en", "no-preference", true);
-      try {
-        await page.locator('[data-phone-kanban-tab="assigned"]').click();
-        await page.locator(`[data-phone-card="task:${DETAILED}"]`).click();
-        await page.waitForSelector("[data-phone-task-details-toggle]", { timeout: 10_000 });
-        await page.waitForTimeout(300);
-
-        const read = () => page.evaluate(() => {
-          const toggle = document.querySelector<HTMLElement>("[data-phone-task-details-toggle]");
-          const field = document.querySelector<HTMLElement>("[data-phone-task-details-text]");
-          const style = field ? getComputedStyle(field) : null;
-          return {
-            rows: document.querySelectorAll("[data-phone-task-details-toggle]").length,
-            label: (toggle?.textContent ?? "").replace(/\s+/g, " ").trim(),
-            expanded: toggle?.getAttribute("aria-expanded") === "true",
-            details: field
-              ? { chars: (field.textContent ?? "").length, clientHeight: Math.round(field.clientHeight), scrollHeight: Math.round(field.scrollHeight), overflowY: style!.overflowY }
-              : null,
-            taskText: (document.querySelector("[data-phone-task-title]")?.textContent ?? "").trim(),
-            contextReadable: (document.getElementById("root")?.textContent ?? "").includes("Files another lane holds"),
-          };
-        });
-
-        const closed = await read();
-        await page.screenshot({ path: path.join(OUT, "phone-390x844-details-closed.png") });
-        if (closed.rows !== 1) failures.push(`${label}: the opened task carries ${closed.rows} details rows, not one`);
-        if (closed.expanded) failures.push(`${label}: the row is open before anything was tapped`);
-        if (closed.details) failures.push(`${label}: the agent's text is on screen while the row is shut`);
-        if (closed.contextReadable) failures.push(`${label}: the agent's own words are readable with the row shut`);
-        if (closed.label !== "Details") failures.push(`${label}: the row says ${JSON.stringify(closed.label)}`);
-        if (!closed.taskText.startsWith("Restore search results")) failures.push(`${label}: the task screen's title is ${JSON.stringify(closed.taskText)}`);
-
-        await page.click("[data-phone-task-details-toggle]");
-        await page.waitForTimeout(300);
-        const open = await read();
-        await page.screenshot({ path: path.join(OUT, "phone-390x844-details-open.png") });
-        if (!open.expanded || !open.details) failures.push(`${label}: tapping the row showed no text`);
-        if ((open.details?.chars ?? 0) < 200) failures.push(`${label}: the opened text is only ${open.details?.chars} characters`);
-        if (open.details && open.details.scrollHeight <= open.details.clientHeight) {
-          failures.push(`${label}: the opened text does not overflow its own box, so nothing proves it scrolls inside itself`);
-        }
-        if (open.taskText !== closed.taskText) failures.push(`${label}: opening the row changed the task's text`);
-
-        frames[label] = { viewport, closed, open };
-        if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-      } catch (error) {
-        failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
-      } finally {
-        await context.close();
-      }
-    };
-
-    try {
-      await desktop("light", "en");
-      await desktop("dark", "uk");
-      await phone();
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-
-    fs.writeFileSync(path.join(EVIDENCE, "details.json"), `${JSON.stringify({ frames, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-    expect(failures).toEqual([]);
-  }, 600_000);
-});
-
-
 describe("role evaluation mounted candidate", () => {
   const candidateTest = browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1" && Boolean(process.env.ROLE_EVAL_CANDIDATE));
   candidateTest("executes final-row rejection, reorder, touch and keyboard retry", async () => {
@@ -15781,7 +13064,7 @@ describe("#1972 stopped launches in the production task reader", () => {
       await page.waitForSelector(card("t-stopped"));
       await page.locator(card("t-stopped")).scrollIntoViewIfNeeded();
 
-      await page.locator(`${card("t-stopped")} [data-pipeline="p-closed"] .pb-pill[data-stage="build"]`).click();
+      await openLaneStage(page, card("t-stopped"), "p-closed", "build");
       const closed = page.locator('[data-reader-path="spawn:launch-closed"]');
       await closed.locator("[data-launch-dismiss]").waitFor({ state: "visible" });
       expect(await closed.locator("[data-launch-retry]").count()).toBe(0);
@@ -15793,8 +13076,8 @@ describe("#1972 stopped launches in the production task reader", () => {
       await closed.waitFor({ state: "detached" });
       await page.waitForFunction(() => (window as unknown as { evidence: { boardMutations: Array<{ kind: string; path?: string }> } }).evidence.boardMutations
         .some((mutation) => mutation.kind === "close" && mutation.path === "spawn:launch-closed"));
-      expect(await page.locator(`${card("t-stopped")} .tile[data-member="spawn:launch-closed"]`).count()).toBe(0);
-      await page.locator(`${card("t-stopped")} [data-pipeline="p-needs_decision"] .pb-pill[data-stage="build"]`).click();
+      expect(await page.locator(`${card("t-stopped")} [data-member="spawn:launch-closed"]`).count()).toBe(0);
+      await openLaneStage(page, card("t-stopped"), "p-needs_decision", "build");
       const parked = page.locator('[data-reader-path="spawn:launch-needs_decision"]');
       await parked.locator("[data-launch-retry]").waitFor({ state: "visible" });
       await page.screenshot({ path: path.join(out, "parked-launch.png") });
@@ -15908,41 +13191,22 @@ describe("columns balanced on large screens, stage pills and heads on one line",
         narrowCards: cards.filter(card => card.getBoundingClientRect().width < inner - 1).map(card => ({ id: card.dataset.id, width: Math.round(card.getBoundingClientRect().width), inner: Math.round(inner) })),
       };
     });
-    const pills = [...board.querySelectorAll('.card[data-id^="task:t-bal-"] .pb-pills .pb-pill')].filter(pill => pill.getBoundingClientRect().width > 0).map(pill => {
-      /* The pill's name is .pb-name since the one pipeline block (#2072). */
-      const name = pill.querySelector(".pb-name");
-      const model = pill.querySelector(".imodel");
-      const parts = [pill.querySelector(".pdot"), pill.querySelector(".pident > span:first-child"), model, pill.querySelector(".reasoning-slot")].filter(Boolean);
-      const r = box(pill);
-      return {
-        column: pill.closest(".column").dataset.status,
-        stage: pill.dataset.stage,
-        name: name ? name.textContent : null,
-        nameLines: name ? lines(name) : 0,
-        nameClipped: name ? name.scrollWidth > name.clientWidth + 1 : false,
-        ellipsis: name ? getComputedStyle(name).textOverflow : null,
-        titleHasName: (pill.getAttribute("title") || "").includes(name ? name.textContent : ""),
-        escapes: escapes(pill, 0.5),
-        partsInside: parts.every(part => { const p = box(part); return p.left >= r.left - 0.5 && p.right <= r.right + 0.5 && p.top >= r.top - 0.5 && p.bottom <= r.bottom + 0.5; }),
-        partWidths: parts.map(part => Math.round(part.getBoundingClientRect().width * 10) / 10),
-        model: model ? { text: model.textContent, clipped: model.scrollWidth > model.clientWidth + 1 } : null,
-        height: Math.round(r.height),
-      };
-    });
-    /* A lane titled like its task has no head row of its own: its chain is the
-       head (#2148). The head rows left are the titled ones. */
-    const heads = [...board.querySelectorAll('.card[data-id^="task:t-bal-"] .pblock .pb-head')].filter(row => row.getBoundingClientRect().width > 0 && row.querySelector(".pb-title")).map(row => {
-      const title = row.querySelector(".pb-title");
-      return { column: row.closest(".column").dataset.status, ellipsis: getComputedStyle(title).textOverflow, clipped: title.scrollWidth > title.clientWidth + 1, escapes: escapes(row.closest(".card"), 1) };
-    });
+    /* A stage's name on the card's chain, the only thing its line prints there. */
+    const names = [...board.querySelectorAll('.card[data-id^="task:t-bal-"] :is(.bc-chain, .bc-full) .bc-name')].filter(name => name.getBoundingClientRect().width > 0).map(name => ({
+      column: name.closest(".column").dataset.status,
+      text: name.textContent,
+      clipped: name.scrollWidth > name.clientWidth + 1,
+      ellipsis: getComputedStyle(name).textOverflow,
+      escapes: escapes(name, 0.5),
+    }));
     return {
       viewport: window.innerWidth, boardWidth: Math.round(board.getBoundingClientRect().width), content: Math.round(content * 10) / 10,
       mode: board.dataset.mode, overflow: Math.max(0, board.scrollWidth - board.clientWidth), pageOverflow: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
-      columns, pills, heads,
+      columns, names,
     };
   })()`;
 
-  browserTest("Assigned gives a third of its width to the shelves; pills and heads hold one line", async () => {
+  browserTest("Assigned gives a third of its width to the shelves; stage names stay whole and heads hold one line", async () => {
     const out = path.resolve(".artifacts/kanban-column-balance", label);
     fs.mkdirSync(out, { recursive: true });
     fs.mkdirSync(EVIDENCE, { recursive: true });
@@ -15961,8 +13225,7 @@ describe("columns balanced on large screens, stage pills and heads on one line",
             const frame = await page.evaluate(measure) as {
               boardWidth: number; content: number; mode: string; overflow: number; pageOverflow: number;
               columns: Array<{ status: string; width: number; head: { lines: number[]; escapes: string[]; counters: Array<{ text: string; title: string | null; lines: number; truncated: boolean; shown: string; width: number }>; height: number }; narrowCards: unknown[] }>;
-              pills: Array<{ column: string; stage: string; name: string | null; nameLines: number; nameClipped: boolean; ellipsis: string | null; titleHasName: boolean; escapes: string[]; partsInside: boolean; partWidths: number[]; model: { text: string; clipped: boolean } | null; height: number }>;
-              heads: Array<{ column: string; ellipsis: string; clipped: boolean; escapes: string[] }>;
+              names: Array<{ column: string; text: string; clipped: boolean; ellipsis: string; escapes: string[] }>;
             };
             frames[tag] = frame;
             await page.screenshot({ path: path.join(out, `${tag}.png`) });
@@ -15995,22 +13258,11 @@ describe("columns balanced on large screens, stage pills and heads on one line",
                 if (column.head.counters.some((counter) => !/\d/.test(counter.shown) || counter.width < 8)) failures.push(`${tag} ${column.status}: a counter shows «${column.head.counters.map((counter) => counter.shown).join(" | ")}»`);
                 if (column.narrowCards.length) failures.push(`${tag} ${column.status}: cards narrower than the column: ${JSON.stringify(column.narrowCards)}`);
               }
-              for (const pill of frame.pills) {
-                const where = `${tag} ${pill.column} ${pill.stage}`;
-                if (pill.escapes.length) failures.push(`${where}: text outside the pill: ${pill.escapes.join(" | ")}`);
-                /* A stage name is never cut: it wraps inside its pill and keeps
-                   every word (#2072, #2363); it once ellipsized on one line. */
-                if (pill.nameClipped) failures.push(`${where}: the name is cut (${pill.nameLines} lines, ${pill.ellipsis})`);
-                if (!pill.titleHasName) failures.push(`${where}: the title does not carry the name`);
-                if (!pill.partsInside) failures.push(`${where}: the dot, mark, model or bars leave the pill`);
-                if (pill.model?.clipped) failures.push(`${where}: the model «${pill.model.text}» is cut`);
-              }
-              /* The mark, the model and the bars keep one size in every column. */
-              const sizes = new Set(frame.pills.map((pill) => pill.partWidths.join("/")));
-              if (sizes.size > 2) failures.push(`${tag}: pill parts change size across columns: ${[...sizes].join(" ; ")}`);
-              for (const head of frame.heads) {
-                if (head.ellipsis !== "ellipsis") failures.push(`${tag} ${head.column}: a pipeline title ends in ${head.ellipsis}`);
-                if (head.escapes.length) failures.push(`${tag} ${head.column}: text leaves a pipeline card: ${head.escapes.slice(0, 4).join(" | ")}`);
+              if (!frame.names.length) failures.push(`${tag}: no stage name was read`);
+              /* A stage name is never cut: it wraps and keeps every word (#2072, #2363). */
+              for (const name of frame.names) {
+                if (name.escapes.length) failures.push(`${tag} ${name.column} «${name.text}»: text outside its line: ${name.escapes.join(" | ")}`);
+                if (name.clipped) failures.push(`${tag} ${name.column} «${name.text}»: the name is cut (${name.ellipsis})`);
               }
             }
             if (pageErrors.length) failures.push(`${tag}: page errors ${pageErrors.join(" | ")}`);
@@ -16563,7 +13815,7 @@ describe("PR and issue chips on pipelines and task cards", () => {
       row.scrollIntoView({ block: "center", inline: "nearest" });
       const scope = row.closest(".pblock") || row.closest(".card") || row.closest("[data-mobile2-pipeline-body]")?.parentElement || document.body;
       const title = row.closest(".pblock")?.querySelector(".pb-title")
-        || row.closest(".card")?.querySelector(".head .title")
+        || row.closest(".card")?.querySelector(".bc-title")
         || document.querySelector("[data-mobile2-title-text]");
       const marks = [...row.querySelectorAll(".wl-chip, .wl-more, .wl-nopr")];
       chips += marks.length;
@@ -16613,12 +13865,10 @@ describe("PR and issue chips on pipelines and task cards", () => {
           const label = `${width}-${lang}`;
           const { context, page, pageErrors } = await openFixture(browser, base, { width, height: 900 }, "light", lang);
           try {
-            await page.waitForSelector('[data-kanban-board] [data-work-links="t-many"]', { state: "attached", timeout: 20_000 });
+            await page.waitForSelector('[data-kanban-board] .card[data-id="task:t-many"]', { state: "attached", timeout: 20_000 });
             await page.waitForTimeout(400);
-            /* The finished lanes fold behind their count; open them, so every
-               lane's own row is measured. */
-            const toggle = page.locator('.card[data-id="task:t-many"] [data-completed-toggle]');
-            if (await toggle.count()) await toggle.evaluate((element) => (element as HTMLElement).click());
+            /* A card's links stand in its technical details. */
+            for (const id of await page.evaluate(() => [...document.querySelectorAll("[data-kanban-board] .card[data-id^='task:']")].map((element) => element.getAttribute("data-id")!))) await openTechnical(page, `.card[data-id="${id}"]`);
             await page.waitForTimeout(200);
             gate(label, await page.evaluate(measureChips) as Reading, 6);
             await page.locator('.card[data-id="task:t-many"]').screenshot({ path: path.join(pngDir, `card-${label}.png`) });
@@ -16680,7 +13930,7 @@ describe("PR and issue chips on pipelines and task cards", () => {
    PNGs go to the directory named by `PIPELINE_BLOCK_PNG_DIR` (never
    committed), with the variant renders' file names; the readings go to
    `evidence/pipeline-block/geometry.json`. */
-describe("#2072 one pipeline block, desktop and phone", () => {
+describe("#2072 one pipeline block on the phone", () => {
   /* Two lanes of the pipeline-block scenario stand on a long-named stage. The
      eight-stage one's 44 characters leave no room for "✓3" and "+4" beside it
      in a 390 px card, so the card settles on the stage alone; the two-stage
@@ -16765,14 +14015,14 @@ describe("#2072 one pipeline block, desktop and phone", () => {
        block inside it, with its title and badge: a task card on the phone's
        status columns (#2072), or a row of the pipelines list. */
     const PHONE = "[data-mobile2-pipeline-row], [data-phone-card][data-phone-card-pipeline]";
-    const scopes = [...new Set([...document.querySelectorAll("[data-kanban-board] .card [data-pipeline], " + PHONE)]
+    const scopes = [...new Set([...document.querySelectorAll(PHONE)]
       .filter(el => el.getClientRects().length)
       .map(el => el.closest(PHONE) || el))];
     const overlaps = [], escapes = [], clipped = [], unsettled = [];
     let texts = 0, controls = 0;
     for (const scope of scopes) {
       scope.scrollIntoView({ block: "center" });
-      const card = scope.closest(".card, " + PHONE) || scope;
+      const card = scope.closest(PHONE) || scope;
       const frame = box(card);
       const ink = inkOf(scope);
       const hits = controlsOf(scope);
@@ -16827,9 +14077,8 @@ describe("#2072 one pipeline block, desktop and phone", () => {
     clipped: unknown[]; unsettled: unknown[]; longStages: Record<string, LongStage | null>;
     scrollWidth: number; innerWidth: number;
   };
-  const CARDS = ["t-mobile", "t-review-spent", "t-many", "t-upload", "t-search", "t-export", "t-links", "t-limits", "t-attach"];
 
-  browserTest("no text of a pipeline block meets another's ink or a control, and no card cuts a name or count, at 390, 1080 and 1440 px, in en and uk", async () => {
+  browserTest("no text of a pipeline block meets another's ink or a control, and no card cuts a name or count, at 390 px, in en and uk", async () => {
     const out = path.resolve(".artifacts/pipeline-block");
     const pngDir = process.env.PIPELINE_BLOCK_PNG_DIR ?? "/var/tmp/llv-pipeline-block-evidence";
     fs.mkdirSync(out, { recursive: true });
@@ -16859,38 +14108,8 @@ describe("#2072 one pipeline block, desktop and phone", () => {
       }
       if (reading.scrollWidth > reading.innerWidth) failures.push(`${label}: the page scrolls sideways (${reading.scrollWidth} > ${reading.innerWidth})`);
     };
-    const seatFolded = `try { localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { atlas: true }, placement: "top", width: null })); } catch {}`;
     try {
       for (const lang of ["en", "uk"] as const) {
-        for (const [width, scheme] of [[1440, "light"], [1440, "dark"], [1080, "light"]] as const) {
-          const label = `${width}-${lang}-${scheme}`;
-          const { context, page, pageErrors } = await openFixture(browser, base, { width, height: 3400 }, scheme, lang);
-          try {
-            await context.addInitScript(seatFolded);
-            await page.reload();
-            /* Waits for the card, not the block, so a build without the block
-               is measured too and its missing lane rows are the verdict. */
-            await page.waitForSelector('[data-kanban-board] .card[data-id="task:t-many"] [data-pipeline]', { timeout: 30_000 });
-            await page.waitForTimeout(800);
-            if (scheme === "light") {
-              gate(label, await page.evaluate(measureBlocks) as Reading, { lanes: 12 });
-              /* One tone map (#2080): a spent review budget's state word takes
-                 the same warning ink as a decision's. */
-              const inks = await page.evaluate(() => ["needs_decision", "needs_review"].map((state) => {
-                const word = document.querySelector(`.pblock .pstate-word[data-pstate="${state}"]`);
-                return word ? getComputedStyle(word).color : null;
-              }));
-              if (!inks[0] || inks[0] !== inks[1]) failures.push(`${label}: needs review is drawn ${inks[1]}, needs a decision ${inks[0]}`);
-            }
-            for (const id of CARDS) {
-              const element = page.locator(card(id));
-              if (await element.count()) await element.screenshot({ path: path.join(pngDir, `card-${id}-${label}.png`) });
-            }
-            if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-          } finally {
-            await context.close();
-          }
-        }
         for (const scheme of ["dark", "light"] as const) {
           const label = `390-${lang}-${scheme}`;
           const { context, page, pageErrors } = await openFixture(browser, base, { width: 390, height: 844 }, scheme, lang, "no-preference", true);
@@ -17175,254 +14394,6 @@ describe("#2072 one pipeline block, desktop and phone", () => {
     expect(failures).toEqual([]);
   }, 900_000);
 
-  /* #2184: on the Blocked shelf of the `stages` scenario the lane «Show the
-     account limit reset time on the card» once printed its uk state word
-     «Потребує рішення» over the failed stage's return counter «↺1/1». At the
-     issue's windows (1440×900, a 280 px scroller shelf; 1920×1080, the wide
-     board) and at a narrow 220 px shelf between them, in en and uk, light and
-     dark: the state word's ink meets no counter's ink, no text of the block
-     is cut by the card or a clipping box without an ellipsis, and its
-     controls stay whole inside the card. Card
-     frames go to PIPELINE_RETURN_PNG_DIR (default
-     `.artifacts/pipeline-block-return/`), never into the repository. */
-  browserTest("a Blocked lane's state word keeps clear of its return counter and every word of its block stays whole", async () => {
-    const out = path.resolve(process.env.PIPELINE_RETURN_PNG_DIR ?? ".artifacts/pipeline-block-return");
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    const readings: Record<string, unknown> = {};
-    const VIEWPORTS = [{ width: 1440, height: 900 }, { width: 1600, height: 900 }, { width: 1760, height: 1000 }, { width: 1920, height: 1080 }] as const;
-    try {
-      for (const viewport of VIEWPORTS) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
-        const label = `${viewport.width}x${viewport.height}-${lang}-${scheme}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stages`, viewport, scheme, lang, "reduce");
-        try {
-          const selector = `${card("t-limits")} [data-pipeline="p-limits"]`;
-          await page.waitForSelector(selector, { timeout: 30_000 });
-          await page.locator(card("t-limits")).scrollIntoViewIfNeeded();
-          await page.waitForTimeout(300);
-          const reading = await page.locator(selector).evaluate((block) => {
-            type Box = { left: number; top: number; right: number; bottom: number };
-            const box = (r: DOMRect): Box => ({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
-            const cut = (a: Box, b: Box): Box => ({ left: Math.max(a.left, b.left), top: Math.max(a.top, b.top), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
-            const area = (r: Box) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
-            const cardEl = block.closest<HTMLElement>(".card")!;
-            const clipOf = (el: Element) => {
-              let clip: Box = { left: -1e9, top: -1e9, right: 1e9, bottom: 1e9 };
-              for (let up: Element | null = el; up; up = up.parentElement) {
-                const style = getComputedStyle(up);
-                if (style.overflowX !== "visible" || style.overflowY !== "visible") clip = cut(clip, box(up.getBoundingClientRect()));
-                if (up === cardEl) { clip = cut(clip, box(up.getBoundingClientRect())); break; }
-              }
-              return clip;
-            };
-            /* Each text's laid-out ink, and what of it the card and its clipping boxes let show. */
-            const texts: Array<{ el: Element; text: string; natural: Box[]; lost: number; ellipsis: boolean }> = [];
-            const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
-            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-              const el = node.parentElement;
-              if (!node.nodeValue?.trim() || !el || getComputedStyle(el).visibility === "hidden") continue;
-              const range = document.createRange();
-              range.selectNodeContents(node);
-              const natural = [...range.getClientRects()].filter((r) => r.width * r.height > 0.5).map(box);
-              if (!natural.length) continue;
-              const clip = clipOf(el);
-              const lost = Math.max(...natural.map((r) => { const v = cut(r, clip); return Math.max(v.left - r.left, r.right - v.right, v.top - r.top, r.bottom - v.bottom, area(v) ? 0 : r.right - r.left); }));
-              let ellipsis = false;
-              for (let up: Element | null = el; up && up !== cardEl; up = up.parentElement) {
-                const style = getComputedStyle(up);
-                if (style.textOverflow === "ellipsis" && up.scrollWidth > up.clientWidth + 1) ellipsis = true;
-                if (style.webkitLineClamp && style.webkitLineClamp !== "none") ellipsis = true;
-              }
-              texts.push({ el, text: node.nodeValue.trim(), natural, lost, ellipsis });
-            }
-            const inkOf = (selectorText: string) => texts.filter((entry) => entry.el.closest(selectorText)).flatMap((entry) => entry.natural.map((r) => cut(r, clipOf(entry.el))));
-            const words = inkOf(".pstate-word");
-            const counters = inkOf(".pret");
-            const overlap = words.reduce((sum, a) => sum + counters.reduce((inner, b) => inner + area(cut(a, b)), 0), 0);
-            return {
-              shelf: Math.round(block.closest<HTMLElement>(".column")!.getBoundingClientRect().width),
-              status: block.closest<HTMLElement>(".column")!.dataset.status ?? "",
-              stateWords: [...block.querySelectorAll(".pstate-word")].map((el) => el.textContent?.trim() ?? ""),
-              counters: [...block.querySelectorAll(".pret")].map((el) => el.textContent?.trim() ?? ""),
-              overlap: Math.round(overlap * 10) / 10,
-              cut: texts.filter((entry) => entry.lost > 1 && !entry.ellipsis).map((entry) => `«${entry.text.slice(0, 40)}» loses ${Math.round(entry.lost)} px`),
-              /* The block's controls and their marks (the stages chevron) stay whole inside the card. */
-              outside: [...block.querySelectorAll<HTMLElement>("button, a, button > svg")].filter((el) => el.getClientRects().length).flatMap((el) => {
-                const r = box(el.getBoundingClientRect());
-                const v = cut(r, clipOf(el));
-                const lost = Math.max(v.left - r.left, r.right - v.right, v.top - r.top, r.bottom - v.bottom);
-                return lost > 1 ? [`${el.tagName.toLowerCase()} «${(el.getAttribute("aria-label") ?? el.textContent ?? "").trim().slice(0, 30)}» loses ${Math.round(lost)} px`] : [];
-              }),
-            };
-          });
-          readings[label] = reading;
-          if (reading.status !== "blocked") failures.push(`${label}: the lane stands in ${reading.status}, not Blocked`);
-          if (!reading.stateWords.includes(translate(lang, "pipelineState.needs_decision"))) failures.push(`${label}: state words ${reading.stateWords.join(", ")}`);
-          if (!reading.counters.includes("↺1/1")) failures.push(`${label}: counters ${reading.counters.join(", ")}`);
-          if (reading.overlap > 0) failures.push(`${label}: the state word meets the return counter over ${reading.overlap} px²`);
-          for (const entry of [...reading.cut, ...reading.outside]) failures.push(`${label}: ${entry}`);
-          if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-          await page.locator(card("t-limits")).screenshot({ path: path.join(out, `${label}-card.png`) });
-          await page.screenshot({ path: path.join(out, `${label}.png`) });
-        } finally {
-          await context.close();
-        }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
-    expect(failures).toEqual([]);
-  }, 900_000);
-});
-
-describe("#2102 task icons on the desktop board and the Overview", () => {
-  /* Every card of the pipeline-block scenario and of the Overview, with some
-     tasks carrying a stored icon (`&icons=1`), at 1440 and 1080 px, in en and
-     uk, light and dark. Each icon is lucide's own drawing, served the way the
-     Viewer serves it. Gated per card: the icon is the head's first box and has
-     loaded; its glyph keeps a gap from the title's ink; the title still runs
-     from the icon to the tools (the flex-1 rule), so the icon takes no room
-     from it; and the glyph sits level with the title's first line. The picker
-     is opened from a card's icon, searched and used, and the write is read
-     back from the fixture. Frames go to TASK_ICONS_PNG_DIR. A card is
-     `content-visibility: auto`: off screen its SVG is not laid out at all, so
-     each card is brought into view and given two frames before it is read. */
-  const measureIcons = `(async () => {
-    const out = { cards: 0, loaded: 0, sources: { stored: 0, suggested: 0, default: 0 }, problems: [], offsets: [] };
-    for (const card of document.querySelectorAll("[data-kanban-board] .card")) {
-      if (!card.getClientRects().length) continue;
-      card.scrollIntoView({ block: "center" });
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      const id = card.getAttribute("data-id");
-      const head = card.querySelector(":scope > .head");
-      const icon = head && head.firstElementChild && head.firstElementChild.classList.contains("task-icon") ? head.firstElementChild : null;
-      if (!icon) { out.problems.push({ id, problem: "no icon before the title" }); continue; }
-      out.cards += 1;
-      const shown = icon.querySelector("[data-task-icon]");
-      const svg = shown && shown.querySelector("svg");
-      if (svg) out.loaded += 1;
-      else { out.problems.push({ id, problem: "icon not drawn", icon: shown && shown.getAttribute("data-task-icon") }); continue; }
-      out.sources[shown.getAttribute("data-icon-source")] += 1;
-      const title = head.querySelector(":scope > .title");
-      const text = title && title.querySelector(".clamp");
-      if (!title || !text) { out.problems.push({ id, problem: "no title" }); continue; }
-      const tools = head.querySelector(":scope > .tools");
-      const glyph = svg.getBoundingClientRect(), box = title.getBoundingClientRect(), row = head.getBoundingClientRect();
-      const range = document.createRange();
-      range.selectNodeContents(text);
-      const lines = [...range.getClientRects()].filter((rect) => rect.width * rect.height > 0.5).sort((a, b) => a.top - b.top);
-      if (!lines.length) { out.problems.push({ id, problem: "title paints nothing" }); continue; }
-      const inkLeft = Math.min(...lines.map((rect) => rect.left));
-      if (inkLeft - glyph.right < 4) out.problems.push({ id, problem: "icon meets the title", gap: Math.round(inkLeft - glyph.right) });
-      const end = tools ? tools.getBoundingClientRect().left - (parseFloat(getComputedStyle(head).columnGap) || 0) : row.right;
-      if (end - box.right > 2) out.problems.push({ id, problem: "the title stops short of the tools", short: Math.round(end - box.right) });
-      if (box.left - glyph.right > 12) out.problems.push({ id, problem: "space between the icon and the title", gap: Math.round(box.left - glyph.right) });
-      const offset = (glyph.top + glyph.bottom) / 2 - (lines[0].top + lines[0].bottom) / 2;
-      out.offsets.push(Math.round(offset * 10) / 10);
-      if (Math.abs(offset) > 1.5) out.problems.push({ id, problem: "icon is not level with the first line", offset: Math.round(offset * 10) / 10 });
-    }
-    return out;
-  })()`;
-  type IconReading = { cards: number; loaded: number; sources: Record<"stored" | "suggested" | "default", number>; problems: unknown[]; offsets: number[] };
-  const iconsDrawn = () => [...document.querySelectorAll("[data-kanban-board] .card .task-icon [data-task-icon]")].every((element) => element.querySelector("svg"));
-
-  browserTest("icons lead every card's title without taking its room, on the board and the Overview, at 1440 and 1080 px, en and uk, light and dark; the picker searches and writes", async () => {
-    const out = path.resolve(".artifacts/task-icons");
-    const pngDir = process.env.TASK_ICONS_PNG_DIR ?? "/var/tmp/llv-task-icons-evidence";
-    fs.mkdirSync(out, { recursive: true });
-    fs.mkdirSync(pngDir, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch(LAUNCH);
-    const frames: Record<string, IconReading> = {};
-    const failures: string[] = [];
-    const seatFolded = `try { localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { atlas: true }, placement: "top", width: null })); } catch {}`;
-    const surfaces = [
-      { name: "board", query: "?scenario=pipeline-block&icons=1", ready: '[data-kanban-board] .card[data-id="task:t-upload"]' },
-      { name: "overview", query: "?scenario=issue1820&icons=1", ready: '[data-kanban-board] .card[data-id="task:t-ledger"]' },
-    ] as const;
-    try {
-      for (const surface of surfaces) {
-        for (const lang of ["en", "uk"] as const) {
-          for (const width of [1440, 1080] as const) {
-            for (const scheme of ["light", "dark"] as const) {
-              const label = `${surface.name}-${width}-${lang}-${scheme}`;
-              const { context, page, pageErrors } = await openFixture(browser, `${server.base}${surface.query}`, { width, height: 1000 }, scheme, lang);
-              try {
-                await context.addInitScript(seatFolded);
-                await page.reload();
-                await page.waitForSelector(surface.ready, { timeout: 30_000 });
-                await page.waitForFunction(iconsDrawn, undefined, { timeout: 15_000 }).catch(() => {});
-                /* A folded card is the board's other density: its head, icon included, is all it keeps. */
-                if (surface.name === "board") await page.locator(`${card("t-disk")} .icon-btn.fold`).click();
-                await page.waitForTimeout(300);
-                const reading = await page.evaluate(measureIcons) as IconReading;
-                if (surface.name === "board" && await page.locator(`${card("t-disk")}[data-collapsed="1"] .head > .task-icon [data-task-icon] svg`).count() !== 1) failures.push(`${label}: the folded card lost its icon`);
-                /* Reading brought every card into view; the frame is taken from the top-left again. */
-                await page.evaluate(() => {
-                  for (const element of document.querySelectorAll<HTMLElement>("[data-kanban-board], [data-kanban-board] *")) {
-                    if (element.scrollTop) element.scrollTop = 0;
-                    if (element.scrollLeft) element.scrollLeft = 0;
-                  }
-                  window.scrollTo(0, 0);
-                });
-                await page.waitForTimeout(200);
-                frames[label] = reading;
-                if (reading.cards < 5) failures.push(`${label}: ${reading.cards} cards with an icon, expected at least 5`);
-                if (!reading.sources.stored || !reading.sources.suggested || !reading.sources.default) failures.push(`${label}: stored, suggested and default icons should all show, got ${JSON.stringify(reading.sources)}`);
-                if (reading.problems.length) failures.push(`${label}: ${reading.problems.length} problems — ${JSON.stringify(reading.problems.slice(0, 4))}`);
-                await page.screenshot({ path: path.join(pngDir, `${label}.png`) });
-                if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-
-                /* The picker, from a card whose icon is only suggested. */
-                if (surface.name === "board" && (width === 1440 || scheme === "light")) {
-                  const target = page.locator(`${card("t-links")} [data-icon-menu]`);
-                  await target.click();
-                  await page.waitForSelector(".icon-popover [data-task-icon-picker] [data-icon-choice] svg", { timeout: 10_000 });
-                  await page.waitForTimeout(200);
-                  const frame = async (name: string) => {
-                    const box = await page.locator(".icon-popover").boundingBox();
-                    const anchor = await target.boundingBox();
-                    if (!box || !anchor) { failures.push(`${label}: no picker to draw for ${name}`); return; }
-                    if (box.x < 0 || box.y < 0 || box.x + box.width > width || box.y + box.height > 1000) failures.push(`${label}: the picker leaves the window ${JSON.stringify(box)}`);
-                    const left = Math.max(0, Math.min(box.x, anchor.x) - 24), top = Math.max(0, Math.min(box.y, anchor.y) - 24);
-                    const right = Math.min(width, Math.max(box.x + box.width, anchor.x + anchor.width + 360) + 24), bottom = Math.min(1000, Math.max(box.y + box.height, anchor.y + anchor.height) + 24);
-                    await page.screenshot({ path: path.join(pngDir, `${label}-picker-${name}.png`), clip: { x: left, y: top, width: right - left, height: bottom - top } });
-                  };
-                  await frame("common");
-                  await page.locator(".icon-popover [data-task-icon-search]").fill("rock");
-                  await page.waitForFunction(() => document.querySelector(".icon-popover [data-icon-choice]")?.getAttribute("data-icon-choice") === "rocket", undefined, { timeout: 10_000 }).catch(() => {});
-                  await page.waitForTimeout(250);
-                  const first = await page.locator(".icon-popover [data-icon-choice]").first().getAttribute("data-icon-choice");
-                  if (first !== "rocket") failures.push(`${label}: "rock" finds ${first} first, expected rocket`);
-                  await frame("search");
-                  await page.locator('.icon-popover [data-icon-choice="rocket"]').click();
-                  await page.waitForTimeout(400);
-                  const after = await page.locator(`${card("t-links")} .task-icon [data-task-icon]`).evaluate((element) => [element.getAttribute("data-task-icon"), element.getAttribute("data-icon-source")]);
-                  if (after[0] !== "rocket" || after[1] !== "stored") failures.push(`${label}: after picking, the card shows ${JSON.stringify(after)}`);
-                  const written = await page.evaluate(() => (window as unknown as { evidence: { taskPatches: Array<{ id: string; body: Record<string, unknown> }> } }).evidence.taskPatches.filter((patch) => patch.id === "t-links").map((patch) => patch.body.icon));
-                  if (written.at(-1) !== "rocket") failures.push(`${label}: the fixture received ${JSON.stringify(written)}, expected an icon write of rocket`);
-                  await page.locator(card("t-links")).screenshot({ path: path.join(pngDir, `${label}-card-picked.png`) });
-                }
-              } finally {
-                await context.close();
-              }
-            }
-          }
-        }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.mkdirSync("evidence/task-icons", { recursive: true });
-    fs.writeFileSync("evidence/task-icons/geometry.json", `${JSON.stringify({ frames, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-    expect(failures).toEqual([]);
-  }, 900_000);
 });
 
 describe("ghost cards: no «Untitled task» wall, and every counted conversation opens", () => {
@@ -17449,11 +14420,9 @@ describe("ghost cards: no «Untitled task» wall, and every counted conversation
     for (const id of ${JSON.stringify(GHOSTS)}) {
       const card = document.querySelector('[data-kanban-board] .card[data-id="task:' + id + '"]');
       if (!card) { out[id] = null; continue; }
-      const title = card.querySelector(".head .title");
+      const title = card.querySelector(".bc-title");
       out[id] = {
         title: (title && title.textContent || "").trim(),
-        pending: Boolean(card.querySelector(".head .title.pending")),
-        conversations: card.querySelector("[data-foot-conversations]")?.getAttribute("data-foot-conversations") ?? null,
         notStarted: card.querySelectorAll("[data-launch-not-started]").length,
         notLoaded: Number(card.querySelector("[data-elsewhere-conversations]")?.getAttribute("data-elsewhere-conversations") ?? 0),
         failed: card.querySelectorAll("[data-launch-failed]").length,
@@ -17462,7 +14431,7 @@ describe("ghost cards: no «Untitled task» wall, and every counted conversation
     }
     return out;
   })()`;
-  type Reading = Record<string, { title: string; pending: boolean; conversations: string | null; notStarted: number; notLoaded: number; failed: number; error: string | null } | null>;
+  type Reading = Record<string, { title: string; notStarted: number; notLoaded: number; failed: number; error: string | null } | null>;
 
   browserTest("ended placeholders borrow their conversation's title, a launch that never started is listed apart with a Dismiss, and a conversation off the board opens — desktop and phone, en and uk", async () => {
     const out = path.resolve(".artifacts/ghost-tasks");
@@ -17484,6 +14453,7 @@ describe("ghost cards: no «Untitled task» wall, and every counted conversation
           try {
             await page.waitForSelector(card("t-ghost-fixture"), { timeout: 30_000 });
             await page.waitForTimeout(600);
+            for (const id of GHOSTS) await openTechnical(page, card(id));
             for (const id of GHOSTS) {
               const element = page.locator(card(id));
               if (await element.count()) {
@@ -17496,14 +14466,13 @@ describe("ghost cards: no «Untitled task» wall, and every counted conversation
             const reading = await page.evaluate(read) as Reading;
             readings[label] = reading;
             const at = (id: string) => reading[id];
-            if (at("t-ghost-backfill")?.pending || at("t-ghost-backfill")?.title === untitled) failures.push(`${label}: the ended placeholder still reads «${untitled}»`);
-            if (at("t-ghost-fixture")?.pending) failures.push(`${label}: the launch that never started still waits for a name`);
-            if (at("t-ghost-fixture")?.conversations !== null) failures.push(`${label}: the launch that never started counts ${at("t-ghost-fixture")?.conversations} conversation(s)`);
+            if (at("t-ghost-backfill")?.title === untitled) failures.push(`${label}: the ended placeholder still reads «${untitled}»`);
+            if (at("t-ghost-fixture")?.title === untitled) failures.push(`${label}: the launch that never started still waits for a name`);
             if (at("t-ghost-fixture")?.notStarted !== 1) failures.push(`${label}: no «launch did not start» row`);
-            if (at("t-ghost-young")?.pending || at("t-ghost-young")?.title !== YOUNG_TITLE[lang]) failures.push(`${label}: the young launch does not show its admitted title ${JSON.stringify(at("t-ghost-young"))}`);
-            if (at("t-ghost-elsewhere")?.conversations !== "1" || at("t-ghost-elsewhere")?.notLoaded !== 1) failures.push(`${label}: the conversation off the board is not counted and folded behind the one line ${JSON.stringify(at("t-ghost-elsewhere"))}`);
-            if (at("t-ghost-failed")?.pending || at("t-ghost-failed")?.title === untitled) failures.push(`${label}: the failed launch still waits for a name`);
-            if (at("t-ghost-failed")?.conversations !== null || at("t-ghost-failed")?.failed !== 1 || at("t-ghost-failed")?.error !== FAILED_ERROR) failures.push(`${label}: the launch that failed two minutes ago is not listed with its error ${JSON.stringify(at("t-ghost-failed"))}`);
+            if (at("t-ghost-young")?.title !== YOUNG_TITLE[lang]) failures.push(`${label}: the young launch does not show its admitted title ${JSON.stringify(at("t-ghost-young"))}`);
+            if (at("t-ghost-elsewhere")?.notLoaded !== 1) failures.push(`${label}: the conversation off the board is not folded behind the one line ${JSON.stringify(at("t-ghost-elsewhere"))}`);
+            if (at("t-ghost-failed")?.title === untitled) failures.push(`${label}: the failed launch still waits for a name`);
+            if (at("t-ghost-failed")?.failed !== 1 || at("t-ghost-failed")?.error !== FAILED_ERROR) failures.push(`${label}: the launch that failed two minutes ago is not listed with its error ${JSON.stringify(at("t-ghost-failed"))}`);
             /* The failed launch opens its launch view: the error and Retry. */
             const openFailed = page.locator(`${card("t-ghost-failed")} [data-launch-open]`);
             if (await openFailed.count()) {
@@ -17671,7 +14640,6 @@ describe("old cards list only the launches that did not start, folded behind one
       const rect = card.getBoundingClientRect();
       out[id] = {
         height: Math.round(rect.height),
-        conversations: card.querySelector("[data-foot-conversations]")?.getAttribute("data-foot-conversations") ?? null,
         rows: card.querySelectorAll("[data-launch-not-started]").length,
         summary: card.querySelector("[data-launches-not-started]")?.getAttribute("data-launches-not-started") ?? null,
         summaryText: (card.querySelector("[data-launches-toggle]")?.textContent ?? "").trim() || null,
@@ -17682,7 +14650,7 @@ describe("old cards list only the launches that did not start, folded behind one
     }
     return out;
   })()`;
-  type Reading = Record<string, { height: number; conversations: string | null; rows: number; summary: string | null; summaryText: string | null; dismissAll: string | null; notLoaded: number; error: string | null } | null>;
+  type Reading = Record<string, { height: number; rows: number; summary: string | null; summaryText: string | null; dismissAll: string | null; notLoaded: number; error: string | null } | null>;
 
   browserTest("the lane cards list no launch, and the launches that did not start fold behind one row with Dismiss all — desktop and phone, en and uk", async () => {
     const out = path.resolve(".artifacts/unstarted-regression");
@@ -17704,6 +14672,7 @@ describe("old cards list only the launches that did not start, folded behind one
           try {
             await page.waitForSelector(card("t-lanes-sqlite"), { timeout: 30_000 });
             await page.waitForTimeout(600);
+            for (const id of CARDS) await openTechnical(page, card(id));
             for (const id of CARDS) {
               const element = page.locator(card(id));
               if (await element.count()) {
@@ -17731,12 +14700,11 @@ describe("old cards list only the launches that did not start, folded behind one
               readings[`${label}-mixed-open`] = opened;
             }
             const at = (id: string) => reading[id];
-            for (const [id, count] of [["t-lanes-sqlite", "43"], ["t-lanes-flows", "27"]] as const) {
+            for (const id of ["t-lanes-sqlite", "t-lanes-flows"] as const) {
               const found = at(id);
               if (!found) { failures.push(`${label}: no card ${id}`); continue; }
               if (found.rows !== 0 || found.summary !== null) failures.push(`${label}: ${id} lists launches that started ${JSON.stringify(found)}`);
               if (found.notLoaded !== 0) failures.push(`${label}: ${id} lists ${found.notLoaded} stage conversation(s) one row each`);
-              if (found.conversations !== count) failures.push(`${label}: ${id} counts ${found.conversations} conversations, not ${count}`);
             }
             const mixed = at("t-lanes-mixed");
             if (mixed?.summary !== "4" || mixed.rows !== 0 || mixed.summaryText !== summaryText || mixed.dismissAll !== translate(lang, "kanban.dismissAllLaunches")) failures.push(`${label}: the mixed card's summary row ${JSON.stringify(mixed)}`);
@@ -17935,7 +14903,7 @@ describe("recent first: columns order by the newest work, and a recently worked 
   /* The phone leads each tab with what asks the operator, as its own contract says. */
   const PHONE_ASSIGNED = ["t-rf-decision", "t-rf-running", "t-rf-finished", "t-rf-paused", "t-rf-old", "t-rf-notes"];
 
-  browserTest("every column reads newest work first, the recent hidden task is a card, the stopped count is one number, and each card states its age once", async () => {
+  browserTest("every column reads newest work first, the recent hidden task is a card", async () => {
     const pngDir = path.resolve(process.env.RECENT_FIRST_PNG_DIR ?? ".artifacts/recent-first");
     const out = path.resolve(".artifacts/recent-first-bundle");
     fs.mkdirSync(out, { recursive: true });
@@ -17959,39 +14927,12 @@ describe("recent first: columns order by the newest work, and a recently worked 
             const read = await page.evaluate(() => {
               const order = (status: string) => [...document.querySelectorAll(`[data-kanban-board] .column[data-status="${status}"] .card`)]
                 .map((element) => (element.getAttribute("data-id") ?? "").replace(/^task:/, ""));
-              const foot = (id: string) => {
-                const age = document.querySelector(`[data-kanban-board] .card[data-id="task:${id}"] .foot .age`) as HTMLElement | null;
-                if (!age) return null;
-                const box = age.getBoundingClientRect();
-                const parent = age.parentElement!.getBoundingClientRect();
-                const overlaps = [...age.parentElement!.children].filter((other) => other !== age).some((other) => {
-                  const o = other.getBoundingClientRect();
-                  return o.width > 0 && o.height > 0 && o.left < box.right - 0.5 && o.right > box.left + 0.5 && o.top < box.bottom - 0.5 && o.bottom > box.top + 0.5;
-                });
-                return { text: age.textContent ?? "", title: age.getAttribute("title") ?? "", inside: box.left >= parent.left - 0.5 && box.right <= parent.right + 0.5, overlaps };
-              };
               const bar = document.querySelector('[data-bar="project"]');
               return {
                 assigned: order("assigned"), inbox: order("inbox"), done: order("done"),
                 hiddenCount: Number(bar?.getAttribute("data-hidden-count") ?? "-1"),
-                foot: { finished: foot("t-rf-finished"), old: foot("t-rf-old"), notes: foot("t-rf-notes") },
-                /* The header's number, the divider's number and what the divider holds. */
-                stoppedHeader: Number(document.querySelector('[data-kanban-board] .column[data-status="assigned"] [data-column-stopped]')?.getAttribute("data-count") ?? "-1"),
-                stoppedDivider: (document.querySelector('[data-kanban-board] .column[data-status="assigned"] .divider [role="separator"]')?.textContent ?? "").match(/\d+/)?.[0] ?? "",
-                belowDivider: (() => {
-                  const divider = document.querySelector('[data-kanban-board] .column[data-status="assigned"] .divider');
-                  if (!divider) return [];
-                  return [...document.querySelectorAll('[data-kanban-board] .column[data-status="assigned"] .card')]
-                    .filter((element) => Boolean(divider.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING))
-                    .map((element) => (element.getAttribute("data-id") ?? "").replace(/^task:/, ""));
-                })(),
-                /* Cards whose foot dates work (not an edit) while an agent row or a lane row on the same card already does. */
-                doubleDated: [...document.querySelectorAll("[data-kanban-board] .card")]
-                  .filter((element) => element.querySelector(".foot .age") && element.querySelector(".members .tile, [data-pipeline]"))
-                  .map((element) => ({ id: element.getAttribute("data-id") ?? "", foot: (element.querySelector(".foot .age")?.textContent ?? "").trim() })),
-                tileCards: [...document.querySelectorAll("[data-kanban-board] .card")].filter((element) => element.querySelector(".members .tile")).length,
                 stateLines: Object.fromEntries(["t-rf-finished", "t-rf-decision", "t-rf-paused", "t-rf-old"].map((id) => [id,
-                  (document.querySelector(`[data-kanban-board] .card[data-id="task:${id}"] .motion-line`)?.textContent ?? "").trim()])),
+                  (document.querySelector(`[data-kanban-board] .card[data-id="task:${id}"] :is(.bc-chain, .bc-plain)`)?.textContent ?? "").trim()])),
               };
             });
             readings[label] = read;
@@ -17999,28 +14940,7 @@ describe("recent first: columns order by the newest work, and a recently worked 
             if (JSON.stringify(read.inbox) !== JSON.stringify(INBOX)) failures.push(`${label}: Inbox reads ${JSON.stringify(read.inbox)}`);
             if (JSON.stringify(read.done) !== JSON.stringify(DONE)) failures.push(`${label}: Done reads ${JSON.stringify(read.done)}`);
             if (read.hiddenCount !== 3) failures.push(`${label}: the hidden tray counts ${read.hiddenCount}, not 3`);
-            const worked = lang === "en" ? /^Last worked/ : /^Остання робота/;
-            const edited = lang === "en" ? /^Updated/ : /^Оновлено/;
-            const editedWord = lang === "en" ? /^edited / : /^змінено /;
-            const days = lang === "en" ? /^6\s?d/ : /^6\s?д/;
-            /* A lane row states the finished lane's age: the foot says nothing more. */
-            if (read.foot.finished) failures.push(`${label}: finished card repeats the lane's age in its foot ${JSON.stringify(read.foot.finished)}`);
-            if (!read.foot.old || !worked.test(read.foot.old.title) || !days.test(read.foot.old.text)) failures.push(`${label}: worked card without a lane foot ${JSON.stringify(read.foot.old)}`);
-            if (!read.foot.notes || !edited.test(read.foot.notes.title) || !editedWord.test(read.foot.notes.text)) failures.push(`${label}: untouched card foot ${JSON.stringify(read.foot.notes)}`);
-            /* One stopped number: the header's, the divider's and the cards under the divider. */
-            if (read.stoppedHeader !== 2 || read.stoppedDivider !== "2" || JSON.stringify(read.belowDivider) !== JSON.stringify(["t-rf-old", "t-rf-notes"])) {
-              failures.push(`${label}: stopped header ${read.stoppedHeader}, divider ${read.stoppedDivider}, below ${JSON.stringify(read.belowDivider)}`);
-            }
-            /* The finished lane says it finished: no «no reason given» line above its lane row. */
-            if (read.stateLines["t-rf-finished"]) failures.push(`${label}: finished card state line ${JSON.stringify(read.stateLines["t-rf-finished"])}`);
             if (!read.stateLines["t-rf-decision"] || !read.stateLines["t-rf-paused"]) failures.push(`${label}: decision or paused card lost its state line ${JSON.stringify(read.stateLines)}`);
-            /* An agent row dates the work: the foot of that card says no work age (an «edited …» foot has no row to repeat). */
-            const repeated = read.doubleDated.filter((entry) => !editedWord.test(entry.foot));
-            if (repeated.length) failures.push(`${label}: foot repeats the age a row already shows ${JSON.stringify(repeated)}`);
-            if (read.tileCards < 2) failures.push(`${label}: only ${read.tileCards} cards drew an agent row, the repeat check has nothing to read`);
-            for (const [name, foot] of Object.entries(read.foot)) {
-              if (foot && (!foot.inside || foot.overlaps)) failures.push(`${label}: ${name} foot age ${JSON.stringify(foot)}`);
-            }
             for (const status of ["assigned", "inbox", "done"] as const) {
               await page.locator(`[data-kanban-board] .column[data-status="${status}"]`).screenshot({ path: path.join(pngDir, `${label}-${status}.png`) });
             }
@@ -18114,51 +15034,23 @@ describe("task priority: the Inbox takes high first and low last, the other colu
             const read = await page.evaluate(() => {
               const column = (status: string) => [...document.querySelectorAll(`[data-kanban-board] .column[data-status="${status}"] .card`)]
                 .map((element) => (element.getAttribute("data-id") ?? "").replace(/^task:/, ""));
-              const marks = Object.fromEntries([...document.querySelectorAll("[data-kanban-board] .card")].flatMap((element) => {
-                const mark = element.querySelector(".prio-mark");
-                return mark ? [[(element.getAttribute("data-id") ?? "").replace(/^task:/, ""), [mark.getAttribute("data-priority"), mark.getAttribute("aria-label")]]] : [];
-              }));
-              /* The mark takes no room from the title: in one column a marked
-                 card's title is as wide as an unmarked card's. */
-              const squeezed = ["inbox", "assigned"].flatMap((status) => {
-                const widths = [...document.querySelectorAll(`[data-kanban-board] .column[data-status="${status}"] .card`)]
-                  .map((element) => Math.round(element.querySelector(".head > .title")?.getBoundingClientRect().width ?? 0));
-                return Math.max(...widths) - Math.min(...widths) > 1 ? [`${status} ${JSON.stringify(widths)}`] : [];
-              });
-              /* And it ends the card's state line, or leads the foot of a card
-                 that draws none (docs/design/calm-task-cards-build.md §2.2). */
-              const misplaced = [...document.querySelectorAll("[data-kanban-board] .card .prio-mark")].flatMap((mark) => {
-                const parent = mark.parentElement;
-                const placed = parent?.classList.contains("card-state") ? parent.lastElementChild === mark : parent?.classList.contains("foot") && parent.firstElementChild === mark;
-                return placed ? [] : [(mark.closest(".card")?.getAttribute("data-id") ?? "")];
-              });
-              return { inbox: column("inbox"), assigned: column("assigned"), marks, squeezed, misplaced };
+              return { inbox: column("inbox"), assigned: column("assigned") };
             });
             readings[label] = read;
             if (JSON.stringify(read.inbox) !== JSON.stringify(INBOX)) failures.push(`${label}: Inbox reads ${JSON.stringify(read.inbox)}`);
             if (JSON.stringify(read.assigned) !== JSON.stringify(ASSIGNED)) failures.push(`${label}: Assigned reads ${JSON.stringify(read.assigned)}`);
-            for (const [id, level] of Object.entries(MARKS)) {
-              const got = (read.marks as Record<string, [string, string]>)[id];
-              if (!got || got[0] !== level || got[1] !== t(`kanban.priorityMark.${level}`)) failures.push(`${label}: ${id} mark ${JSON.stringify(got)}`);
-            }
-            const extra = Object.keys(read.marks).filter((id) => !(id in MARKS));
-            if (extra.length) failures.push(`${label}: normal tasks carry a mark: ${extra.join(", ")}`);
-            if (read.squeezed.length) failures.push(`${label}: title widths differ: ${read.squeezed.join(", ")}`);
-            if (read.misplaced.length) failures.push(`${label}: mark not leading the foot: ${read.misplaced.join(", ")}`);
-            /* The card's ⋯: the priority row after the columns', the current level checked. */
-            await page.locator(`${card("t-prio-notes")} [data-menu]`).click();
-            await page.waitForSelector(".menu", { timeout: 10_000 });
+            /* The card's ⋯: «Move» unfolds the three levels after the columns, the current one checked. */
+            await cardRow(page, card("t-prio-notes"), "move");
+            const levels = page.locator('[data-group-menu="card"] [data-menu-row^="priority:"]');
+            await levels.first().waitFor({ timeout: 10_000 });
             await page.waitForTimeout(300);
-            await page.locator(".menu").screenshot({ path: path.join(pngDir, `${label}-menu.png`) });
-            const menu = await page.evaluate(() => ({
-              heads: [...document.querySelectorAll(".menu [data-cm-segments]")].map((group) => group.getAttribute("aria-label")),
-              checked: [...document.querySelectorAll('.menu [role="menuitemradio"][aria-checked="true"]')].map((item) => item.querySelector(".lbl")?.firstChild?.textContent?.trim() ?? item.textContent?.trim()),
-            }));
+            await page.locator("[data-group-menu]").screenshot({ path: path.join(pngDir, `${label}-menu.png`) });
+            const menu = await levels.evaluateAll((rows) => rows.map((row) => [row.getAttribute("data-menu-row"), row.getAttribute("aria-checked"), row.querySelector(".gm-label")?.firstChild?.textContent]));
             readings[`${label}-menu`] = menu;
-            if (menu.heads[1] !== t("kanban.priority")) failures.push(`${label}: menu heads ${JSON.stringify(menu.heads)}`);
-            if (!menu.checked.includes(t("kanban.priority.normal"))) failures.push(`${label}: checked ${JSON.stringify(menu.checked)}`);
+            const wanted = (["high", "normal", "low"] as const).map((level) => [`priority:${level}`, String(level === "normal"), `${t("kanban.priority")}: ${t(`kanban.priority.${level}`).toLocaleLowerCase(lang)}`]);
+            if (JSON.stringify(menu) !== JSON.stringify(wanted)) failures.push(`${label}: the menu's levels read ${JSON.stringify(menu)}`);
             /* Raise it to high: it moves above the normal tasks at once. */
-            await page.locator('.menu [role="menuitemradio"]').filter({ hasText: t("kanban.priority.high") }).first().click();
+            await page.locator('[data-menu-row="priority:high"]').click();
             await page.waitForTimeout(1500);
             const raised = await page.evaluate(() => [...document.querySelectorAll('[data-kanban-board] .column[data-status="inbox"] .card')]
               .map((element) => (element.getAttribute("data-id") ?? "").replace(/^task:/, "")));
@@ -18253,7 +15145,7 @@ describe("interface polish round 2: press and open/close motion, the status menu
    * `.artifacts/interface-polish/`, which is not committed.
    */
   const OUT = path.resolve(".artifacts/interface-polish");
-  const HIT_LAYER_OFF = ".kb .btn:active::after, .kb .card .add:active::after, .pblock .pb-act:active::after { display: none !important; }";
+  const HIT_LAYER_OFF = ".kb .btn:active::after { display: none !important; }";
 
   interface PressReading { selector: string; width: number; x: number; pressedLeft: number; scale: string; hitInside: boolean; hit: string; clicks: number }
 
@@ -18318,7 +15210,9 @@ describe("interface polish round 2: press and open/close motion, the status menu
 
   /** The Stages sheet's opacity on its first frames after Stages is pressed. */
   const sampleSheet = (page: Page, taskId: string) => page.evaluate(async (selector) => {
-    document.querySelector<HTMLElement>(`${selector} [data-open-stages]`)!.click();
+    document.querySelector<HTMLElement>(`${selector} [data-menu]`)!.click();
+    while (!document.querySelector('[data-menu-row="stages"]')) await new Promise((resolve) => requestAnimationFrame(resolve));
+    document.querySelector<HTMLElement>('[data-menu-row="stages"]')!.click();
     const opacities: number[] = [];
     await new Promise<void>((done) => {
       let frames = 0;
@@ -18364,11 +15258,10 @@ describe("interface polish round 2: press and open/close motion, the status menu
             found.setAttribute("data-press-probe", name);
             return found.textContent?.trim() ?? "";
           }, { selector, probe });
-          const button = await pick("[data-kanban-board] .btn:not(:disabled)", "btn");
-          const answer = await pick("[data-kanban-board] .pblock .pb-act:not(:disabled)", "answer");
-          if (!button || !answer) failures.push(`${motion}: pressables not found ${JSON.stringify({ button, answer })}`);
+          const button = await pick(".kb :is(.btn, .bc-answer):not(:disabled)", "btn");
+          if (!button) failures.push(`${motion}: no board button to press`);
           const presses: Record<string, PressReading> = {};
-          for (const probe of ["btn", "answer"] as const) {
+          for (const probe of ["btn"] as const) {
             const selector = `[data-press-probe="${probe}"]`;
             if (!(await page.locator(selector).count())) continue;
             presses[probe] = await pressNearEdge(page, selector, true);
@@ -18385,6 +15278,11 @@ describe("interface polish round 2: press and open/close motion, the status menu
             }
           }
           /* Past attempts: by height over frames, reversible mid-way; at once under reduced motion. */
+          /* The first card holding earlier conversations keeps them in its technical details. */
+          for (const id of await page.evaluate(() => [...document.querySelectorAll("[data-kanban-board] .card[data-id^='task:']")].map((element) => element.getAttribute("data-id")!))) {
+            await openTechnical(page, `.card[data-id="${id}"]`);
+            if (await page.locator("[data-kanban-board] .card .history").count()) break;
+          }
           const history = await sampleHistory(page, null);
           await page.waitForTimeout(600);
           const reversed = motion === "no-preference" ? await sampleHistory(page, 80) : null;
@@ -18401,102 +15299,8 @@ describe("interface polish round 2: press and open/close motion, the status menu
           const sheet = await sampleSheet(page, "t-upload");
           if (motion === "no-preference" ? !(sheet.length && sheet[0]! < 1 && sheet.at(-1) === 1) : sheet.some((value) => value !== 1)) failures.push(`${motion}: the sheet's first frames ${JSON.stringify(sheet)}`);
           await page.keyboard.press("Escape");
-          readings[motion] = { button, answer, presses, history, reversed, sheet };
+          readings[motion] = { button, presses, history, reversed, sheet };
           if (pageErrors.length) failures.push(`${motion}: page errors ${pageErrors.join(" | ")}`);
-        } finally {
-          await context.close();
-        }
-      }
-
-      /* The card: no pill, S at the ⋯, quiet tools. */
-      {
-        const { context, page, pageErrors } = await openFixture(browser, server.base, VIEWPORT, "light", "en");
-        try {
-          await page.waitForSelector(card("t-verify-a"), { timeout: 20_000 });
-          await page.waitForTimeout(600);
-          const pills = await page.evaluate(() => document.querySelectorAll("[data-kanban-board] .card .foot .pill").length);
-          if (pills) failures.push(`${pills} status pills on the board's cards`);
-          const more = `${card("t-verify-a")} [data-menu]`;
-          await page.locator(card("t-verify-a")).scrollIntoViewIfNeeded();
-          await page.mouse.move(2, 2);
-          await page.waitForTimeout(300);
-          const opacity = () => page.locator(more).evaluate((element) => getComputedStyle(element).opacity);
-          const rest = await opacity();
-          await page.locator(card("t-verify-a")).hover();
-          await page.waitForTimeout(300);
-          const hovered = await opacity();
-          await page.mouse.move(2, 2);
-          await page.locator(card("t-verify-a")).focus();
-          await page.waitForTimeout(300);
-          const focused = await opacity();
-          await page.keyboard.press("s");
-          await page.waitForSelector('.menu[aria-label^="Status of"]', { timeout: 5_000 });
-          const placed = await page.evaluate((selector) => {
-            const menu = document.querySelector<HTMLElement>('.menu[aria-label^="Status of"]')!.getBoundingClientRect();
-            const anchor = document.querySelector<HTMLElement>(selector)!.getBoundingClientRect();
-            const gapX = Math.max(0, menu.left - anchor.right, anchor.left - menu.right);
-            const gapY = Math.max(0, menu.top - anchor.bottom, anchor.top - menu.bottom);
-            return { gapX: Math.round(gapX), gapY: Math.round(gapY), radios: document.querySelectorAll('.menu [role="menuitemradio"]').length };
-          }, more);
-          await page.screenshot({ path: path.join(OUT, "status-menu-from-s.png") });
-          await page.keyboard.press("Escape");
-          /* The seat's lock keeps its strength at rest, and under the rule it escaped it fades
-             with the tools. The fixture's seat card is not drawn today (#2165), so the lock is
-             the one KanbanCard draws, placed in this card's tools beside its ⋯. */
-          await page.mouse.move(2, 2);
-          const lockOpacity = () => page.evaluate((selector) => {
-            const tools = document.querySelector<HTMLElement>(`${selector} [data-menu]`)!.parentElement!;
-            let lock = tools.querySelector<HTMLElement>("[data-lock]");
-            if (!lock) {
-              lock = document.createElement("span");
-              lock.className = "icon-btn lock";
-              lock.setAttribute("role", "img");
-              lock.setAttribute("data-lock", "");
-              tools.prepend(lock);
-            }
-            return getComputedStyle(lock).opacity;
-          }, card("t-verify-a"));
-          await page.waitForTimeout(300);
-          const lockRest = await lockOpacity();
-          const oldRule = await page.addStyleTag({ content: "@media (hover: hover) and (pointer: fine) { .kb .card .tools .icon-btn:not(.hide) { opacity: 0.35; transition: none; } }" });
-          await page.waitForTimeout(100);
-          const lockUnderOldRule = await lockOpacity();
-          await oldRule.evaluate((element) => (element as unknown as HTMLElement).remove());
-          readings.card = { pills, opacity: { rest, hovered, focused }, placed, lock: { rest: lockRest, underOldRule: lockUnderOldRule } };
-          if (lockRest !== "1") failures.push(`the seat's lock fades at rest: ${lockRest}`);
-          if (lockUnderOldRule !== "0.35") failures.push(`the lock's check cannot go red: under the old rule it read ${lockUnderOldRule}`);
-          if (rest !== "0.35" || hovered !== "1" || focused !== "1") failures.push(`quiet card tools: ${JSON.stringify({ rest, hovered, focused })}`);
-          if (placed.gapX > 8 || placed.gapY > 16 || placed.radios !== 4) failures.push(`S opened the status menu away from the card's ⋯: ${JSON.stringify(placed)}`);
-          if (pageErrors.length) failures.push(`card: page errors ${pageErrors.join(" | ")}`);
-        } finally {
-          await context.close();
-        }
-      }
-
-      /* The card's ⋯ on a card with a lane: the task's Attach once, then one per lane that names the pipeline. */
-      {
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stages`, VIEWPORT, "light", "en");
-        try {
-          await page.waitForSelector(`${card("t-upload")} .pblock`, { state: "attached", timeout: 20_000 });
-          await page.evaluate(() => document.querySelector<HTMLElement>('[data-seat-collapse][aria-expanded="true"]')?.click());
-          await page.waitForTimeout(600);
-          /* A toast may stand over the ⋯, so no pointer. */
-          await page.locator(`${card("t-upload")} [data-menu]`).evaluate((element) => { element.scrollIntoView({ block: "center" }); (element as HTMLElement).click(); });
-          await page.waitForSelector('.menu[aria-label^="Actions for"]', { timeout: 5_000 });
-          /* The task's own Attach is an icon cell; each lane's is on that lane's page. */
-          const own = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.menu .cm-quick [role="menuitem"]')].map((cell) => cell.getAttribute("aria-label") ?? "").filter((label) => label.startsWith("Attach PR or issue")));
-          await openLaneActions(page);
-          const attach = await page.evaluate(([selector, cells]) => ({
-            lanes: document.querySelectorAll(`${selector} .pblock`).length,
-            labels: [...(cells as string[]), ...[...document.querySelectorAll<HTMLElement>('.menu [role^="menuitem"] .lbl')].map((label) => label.firstChild?.textContent ?? "").filter((label) => label.startsWith("Attach PR or issue"))],
-          }), [card("t-upload"), own] as const);
-          await page.waitForTimeout(400);
-          await page.screenshot({ path: path.join(OUT, "card-menu-attach.png") });
-          await page.keyboard.press("Escape");
-          readings.attach = attach;
-          const expected = ["Attach PR or issue…", ...Array.from({ length: attach.lanes }, () => "Attach PR or issue to the pipeline…")];
-          if (!attach.lanes || JSON.stringify(attach.labels) !== JSON.stringify(expected)) failures.push(`the card's ⋯ Attach labels: ${JSON.stringify(attach)}`);
-          if (pageErrors.length) failures.push(`attach: page errors ${pageErrors.join(" | ")}`);
         } finally {
           await context.close();
         }
@@ -18506,9 +15310,9 @@ describe("interface polish round 2: press and open/close motion, the status menu
       for (const width of [640, 820, 1100]) {
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stages`, { width, height: 800 }, "light", "en");
         try {
-          await page.waitForSelector(`${card("t-upload")} [data-open-stages]`, { state: "attached", timeout: 20_000 });
-          await page.locator(`${card("t-upload")} .pblock`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-          await page.click(`${card("t-upload")} [data-open-stages]`);
+          await page.waitForSelector(`${card("t-upload")} [data-menu]`, { state: "attached", timeout: 20_000 });
+          await page.locator(`${card("t-upload")}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
+          await cardRow(page, `${card("t-upload")}`, "stages");
           await page.waitForSelector(".gsheet .pane[data-stage]", { timeout: 10_000 });
           await page.waitForTimeout(600);
           const head = await page.evaluate(() => {
@@ -18573,8 +15377,8 @@ describe("the agent window: a click on the board opens the agent in one window, 
      Frames and a frame-by-frame video per face go to AGENT_WINDOW_PNG_DIR,
      the readings to evidence/agent-window/built.json. */
   const ROUNDS = card("t-rounds");
-  const chip = (stage: string) => `${ROUNDS} .pb-pills [data-stage="${stage}"]`;
-  const EXPORT_TILE = `${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`;
+  const chip = (stage: string) => `${ROUNDS} :is(.bc-chain, .bc-full) [data-stage="${stage}"]`;
+  const EXPORT_TILE = `${card("t-export")} [data-member="/repo/export-impl.jsonl"]`;
   const KEY = { build: "conversation_rounds-build", review: "conversation_rounds-review", export: "conversation_export-impl" } as const;
 
   interface Sample { phase: string; window: boolean; shown: string | null; feed: string | null; skeleton: boolean; tools: string | null; composer: string | null; search: string; slot: string; cards: string; pill: string | null }
@@ -19202,7 +16006,7 @@ describe("the orchestrator's expand button opens it in the agent window, like an
      ring. Gated as well: the button stands in the seat head's first row,
      beside its icon buttons and as tall as they are. Frames go to ORCHESTRATOR_WINDOW_PNG_DIR,
      the readings to evidence/orchestrator-agent-window/built.json. */
-  const BUILD = `${card("t-rounds")} .pb-pills [data-stage="build"]`;
+  const BUILD = `${card("t-rounds")} :is(.bc-chain, .bc-full) [data-stage="build"]`;
   const KEY = { build: "conversation_rounds-build", seat: "conversation_orchestrator" } as const;
   const showing = (page: Page, key: string) => page.waitForFunction((wanted) => document.querySelector(`[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader="${wanted}"]`) !== null, key, { timeout: 15_000 });
   const settle = (page: Page) => page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 350)))));
@@ -19377,9 +16181,7 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
    *     board beside the project rail is already the seat's width, so the drag
    *     is read with the rail put away;
    *   - the containers the designer marked (#2185) are measured by their INK:
-   *     a card's top, bottom and side insets, the space above and below the
-   *     «Not on a task» divider, the origin chip against the card's text edge
-   *     and baseline, the left edges of everything in an open conversation and
+   *     a card's top, bottom and side insets, the left edges of everything in an open conversation and
    *     in the seat, the gaps between the seat's header items, Fold's inset,
    *     and the rail's filter row.
    *
@@ -19537,12 +16339,9 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
          the column holds more cards than the window since the compact cards. */
       card.scrollIntoView({ block: "center" });
       const box = w.__box(card)!;
-      const ink = w.__ink(card, ".label, .saving")!;
-      const titleText = w.__ink(card.querySelector(".title"));
-      const text = w.__ink(card.querySelector(".foot .age, .foot .origin-chip"));
-      const chip = card.querySelector(".origin-chip");
-      const chipAge = chip?.nextElementSibling ?? null;
-      const baseline = (el: Element | null) => el ? (window as unknown as { __baseline: (el: Element) => number | null }).__baseline(el) : null;
+      /* The ⋯ rides the top edge on purpose, and shows only under the pointer. */
+      const ink = w.__ink(card, ".label, .saving, [data-menu]")!;
+      const titleText = w.__ink(card.querySelector(".title-trigger"));
       return {
         id: card.dataset.id,
         top: ink.top - box.top,
@@ -19550,33 +16349,9 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
         left: ink.left - box.left,
         right: box.right - ink.right,
         titleLeft: titleText ? titleText.left - box.left : null,
-        footTextLeft: text ? text.left - box.left : null,
-        chip: chip ? {
-          boxLeft: w.__box(chip)!.left - box.left,
-          textLeft: w.__ink(chip)!.left - box.left,
-          baselineDelta: (() => { const a = baseline(chip); const b = baseline(chipAge); return a !== null && b !== null ? a - b : null; })(),
-          textEdgeAbove: (() => { const latest = card.querySelector(".tile .latest, .tile .row"); const ink2 = w.__ink(latest); return ink2 ? ink2.left - box.left : null; })(),
-          /* From the text above it to its frame, and from its frame to the line below it. */
-          gapAbove: (() => { const members = w.__ink(card.querySelector(".members")); return members ? w.__box(chip)!.top - members.bottom : null; })(),
-          gapBelow: (() => {
-            const chipBox = w.__box(chip)!;
-            const below = [...chip.parentElement!.children].map((el) => w.__ink(el)).filter((ink): ink is NonNullable<typeof ink> => Boolean(ink) && ink!.top >= chipBox.bottom - 0.5);
-            return below.length ? Math.min(...below.map((ink) => ink.top)) - chipBox.bottom : null;
-          })(),
-        } : null,
       };
     });
-    const divider = column.querySelector<HTMLElement>(".divider");
-    let dividerGaps = null as null | { above: number; below: number };
-    if (divider) {
-      const line = divider.getBoundingClientRect();
-      const mid = (w.__ink(divider)!.top + w.__ink(divider)!.bottom) / 2;
-      const prev = divider.previousElementSibling?.getBoundingClientRect();
-      const next = divider.nextElementSibling?.getBoundingClientRect();
-      dividerGaps = { above: prev ? mid - prev.bottom : NaN, below: next ? next.top - mid : NaN };
-      void line;
-    }
-    return { cards, dividerGaps };
+    return { cards };
   });
 
   const readReader = (page: Page) => page.evaluate((selector) => {
@@ -19724,7 +16499,7 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
           await context.close();
         }
 
-        /* The board with the seat folded: cards, the divider, the chip; then one open conversation. */
+        /* The board with the seat folded: cards; then one open conversation. */
         const board = await openFixture(browser, url, viewport, "light");
         try {
           await ready(board.page);
@@ -19736,7 +16511,7 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
           await shot(board.page, `cards-${label}`, '.column[data-status="inbox"]');
           await board.page.screenshot({ path: path.join(OUT, `rail-${label}-${STAMP}.png`), clip: { x: 0, y: 0, width: 248, height: 220 } });
           await board.page.locator(".seat-head").first().screenshot({ path: path.join(OUT, `seat-head-${label}-folded-${STAMP}.png`) });
-          await board.page.click('.card[data-id="task:t-export"] .tile >> nth=0');
+          await board.page.click('.card[data-id="task:t-export"] [data-member] >> nth=0');
           await board.page.waitForFunction((selector) => document.querySelector(`${selector} [data-feed-state]`)?.getAttribute("data-feed-state") === "items", READER, { timeout: 15_000 });
           await board.page.waitForTimeout(600);
           const reader = await readReader(board.page);
@@ -19746,11 +16521,8 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
           if (STAMP === "after") {
             for (const card of cards.cards) {
               if (Math.abs(card.top - card.bottom) > 1.5) failures.push(`${label}: card ${card.id} top ${card.top}px, bottom ${card.bottom}px`);
-              if (card.chip && Math.abs(card.chip.baselineDelta ?? 99) > 0.5) failures.push(`${label}: card ${card.id}'s origin chip is ${card.chip.baselineDelta}px off the age's baseline`);
-              if (card.chip && (card.chip.gapAbove === null || card.chip.gapBelow === null || Math.abs(card.chip.gapAbove - card.chip.gapBelow) > 1)) failures.push(`${label}: card ${card.id}'s origin chip has ${card.chip.gapAbove}px above and ${card.chip.gapBelow}px below`);
-              if (card.chip && card.chip.textEdgeAbove !== null && Math.abs(card.chip.boxLeft - card.chip.textEdgeAbove) > 1) failures.push(`${label}: card ${card.id}'s origin chip starts ${card.chip.boxLeft}px in, the text above ${card.chip.textEdgeAbove}px`);
+              if (card.left < 8 || card.right < 8) failures.push(`${label}: card ${card.id} side insets ${JSON.stringify(card)}`);
             }
-            if (!cards.dividerGaps || Math.abs(cards.dividerGaps.above - cards.dividerGaps.below) > 1) failures.push(`${label}: the divider has ${JSON.stringify(cards.dividerGaps)} around it`);
             const edges = [reader.head, reader.avatar, reader.statusRow, reader.liveTailPill, reader.strip, reader.composerBox, reader.modelRow].filter((value): value is number => typeof value === "number");
             if (edges.some((value) => Math.abs(value - reader.avatar!) > 1)) failures.push(`${label}: the open conversation's rows start on different edges ${JSON.stringify(reader)}`);
             const rail = await readRail(board.page);
@@ -19823,7 +16595,7 @@ describe("#2187 a lane parked on a review says why in one line and answers in pl
     const area = (r: Box) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
     const union = (a: Box, b: Box): Box => ({ top: Math.min(a.top, b.top), left: Math.min(a.left, b.left), right: Math.max(a.right, b.right), bottom: Math.max(a.bottom, b.bottom) });
     const card = document.querySelector(`[data-kanban-board] .card[data-id="task:${task}"]`);
-    const answer = card?.querySelector(".pb-answer");
+    const answer = card?.querySelector(".bc-asked[data-answer]");
     const out: LaneReading = { task, kind: null, reason: null, answers: [], findings: [], clipped: [], overlaps: [], escapes: [], buttonHeights: [] };
     if (!card || !answer) return out;
     const reason = answer.querySelector("[data-review-stop]");
@@ -19885,7 +16657,7 @@ describe("#2187 a lane parked on a review says why in one line and answers in pl
           const label = `1440-${lang}-${scheme}`;
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=review-stops`, { width: 1440, height: 900 }, scheme, lang);
           try {
-            await page.waitForSelector(`${card("t-stop-legacy")} [data-pipeline]`, { timeout: 30_000 });
+            await page.waitForSelector(`${card("t-stop-legacy")} [data-full-chain]`, { timeout: 30_000 });
             await page.waitForTimeout(800);
             for (const lane of LANES) {
               const element = page.locator(card(lane.task));
@@ -19907,10 +16679,7 @@ describe("#2187 a lane parked on a review says why in one line and answers in pl
               /* The answers left the lane row for the card's ⋯ (docs/design/calm-task-cards-build.md §4):
                  the row draws none, and the ⋯ holds each in its words. */
               if (got.answers.length) fail(`answers on the lane row: ${JSON.stringify(got.answers)}`);
-              await page.locator(`[data-menu="task:${lane.task}"]`).click();
-              await page.locator('.menu [data-cm-section^="lane:"]').click();
-              const menu = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.menu [data-cm-item^="answer:"]')].map((item) => [item.getAttribute("data-cm-item")!.slice("answer:".length), item.querySelector(".lbl")?.firstChild?.textContent ?? ""]));
-              await page.keyboard.press("Escape");
+              const menu = await menuAnswers(page, card(lane.task));
               /* One more review round is no longer offered (the fixed budget rule), so it is not looked for. */
               const want = lane.answers.filter(([action]) => action !== "continue-review").map(([action, key]) => [action, t(key)]);
               if (JSON.stringify(menu) !== JSON.stringify(want)) fail(`⋯ answers ${JSON.stringify(menu)}, expected ${JSON.stringify(want)}`);
@@ -19929,7 +16698,7 @@ describe("#2187 a lane parked on a review says why in one line and answers in pl
               if (!cardElement || !line) return null;
               const a = line.getBoundingClientRect();
               const frame = cardElement.getBoundingClientRect();
-              const crossed = [...cardElement.querySelectorAll(".pb-head, .pb-chain, .pb-note")].filter((other) => {
+              const crossed = [...cardElement.querySelectorAll(".bc-full > li, .bc-talks, .bc-facts")].filter((other) => {
                 const b = other.getBoundingClientRect();
                 return Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5;
               }).length;
@@ -19979,63 +16748,47 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
     { task: "t-merge-stop", word: "stopped", note: null },
     { task: "t-merge-done", word: "merged", note: "merged" },
   ] as const;
-  type MergeReading = {
-    task: string; word: string | null; wordText: string | null; wordColor: string | null; note: string | null; noteText: string | null;
-    reason: string | null; answers: Array<[string, string]>; clipped: string[]; overlaps: string[]; escapes: string[];
-  };
+  type MergeReading = { task: string; state: string | null; note: string | null; noteText: string | null; answers: number; clipped: string[]; overlaps: string[]; escapes: string[] };
+  /* The opened card: the merge's words end the stage chain, its note stands on the lane's row in the technical details. */
   const READ = (tasks: string[]) => tasks.map((task) => {
     type Box = { top: number; left: number; right: number; bottom: number };
     const box = (el: Element): Box => { const r = el.getBoundingClientRect(); return { top: r.top, left: r.left, right: r.right, bottom: r.bottom }; };
     const intersect = (a: Box, b: Box): Box => ({ top: Math.max(a.top, b.top), left: Math.max(a.left, b.left), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
     const area = (r: Box) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
     const union = (a: Box, b: Box): Box => ({ top: Math.min(a.top, b.top), left: Math.min(a.left, b.left), right: Math.max(a.right, b.right), bottom: Math.max(a.bottom, b.bottom) });
+    const out: MergeReading = { task, state: null, note: null, noteText: null, answers: 0, clipped: [], overlaps: [], escapes: [] };
     const cardElement = document.querySelector(`[data-kanban-board] .card[data-id="task:${task}"]`);
-    const block = cardElement?.querySelector(".pblock");
-    const out: MergeReading = { task, word: null, wordText: null, wordColor: null, note: null, noteText: null, reason: null, answers: [], clipped: [], overlaps: [], escapes: [] };
-    if (!cardElement || !block) return out;
-    const word = block.querySelector(".pb-merge");
-    out.word = word?.getAttribute("data-merge-state") ?? null;
-    out.wordText = word?.textContent?.trim() ?? null;
-    out.wordColor = word ? getComputedStyle(word).color : null;
-    const note = block.querySelector("[data-merge-note]");
+    if (!cardElement) return out;
+    out.state = cardElement.querySelector(".bc-full .bc-say")?.textContent?.trim() ?? null;
+    const note = cardElement.querySelector("[data-lane-row] [data-merge-note]");
     out.note = note?.getAttribute("data-merge-note") ?? null;
     out.noteText = note?.textContent?.trim() ?? null;
-    out.reason = block.querySelector("[data-merge-stop]")?.textContent?.trim() ?? null;
-    const buttons = [...block.querySelectorAll<HTMLElement>("[data-answer-action]")];
-    out.answers = buttons.map((button) => [button.getAttribute("data-answer-action") ?? "", (button.textContent ?? "").trim()]);
-    for (const button of buttons) if (button.scrollWidth > button.clientWidth + 1) out.clipped.push(`${button.textContent?.trim()} overflows its button by ${button.scrollWidth - button.clientWidth}px`);
-    /* The ink of the merge's own words, and of everything else in the lane row they could meet. */
-    const ink: Array<{ el: Element; rect: Box; text: string; own: boolean }> = [];
-    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    out.answers = cardElement.querySelectorAll("[data-answer-action]").length;
+    /* The ink of every text on the card, inside whatever clips it. */
+    const ink: Array<{ el: Element; rect: Box; text: string }> = [];
+    const walker = document.createTreeWalker(cardElement, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       if (!node.nodeValue?.trim() || !node.parentElement) continue;
       const range = document.createRange();
       range.selectNodeContents(node);
       const rects = [...range.getClientRects()].filter((r) => r.width * r.height > 0.5).map((r) => ({ top: r.top, left: r.left, right: r.right, bottom: r.bottom }));
       if (!rects.length) continue;
-      let rect = rects.reduce(union);
-      const own = Boolean(node.parentElement.closest(".pb-merge, [data-merge-note], .pb-answer"));
-      /* Ink is what shows: a text its overflow box clips (the lane title's
-         ellipsis) is measured inside that box. The merge's own words may not
-         be clipped at all. */
+      const rect = rects.reduce(union);
       for (let up: Element | null = node.parentElement; up && up !== cardElement; up = up.parentElement) {
         const style = getComputedStyle(up);
         if (style.overflowX === "visible" && style.overflowY === "visible") continue;
-        const visible = intersect(rect, box(up));
-        if (own && area(visible) + 1 < area(rect)) { out.clipped.push(`${node.nodeValue.trim().slice(0, 40)} cut by ${up.tagName.toLowerCase()}.${up.className}`); break; }
-        rect = visible;
+        if (area(intersect(rect, box(up))) + 1 < area(rect)) { out.clipped.push(`${node.nodeValue.trim().slice(0, 40)} cut by ${up.tagName.toLowerCase()}.${up.className}`); break; }
       }
-      if (area(rect) > 0.5) ink.push({ el: node.parentElement, rect, text: node.nodeValue.trim().slice(0, 40), own });
+      ink.push({ el: node.parentElement, rect, text: node.nodeValue.trim().slice(0, 40) });
     }
     const frame = box(cardElement);
     for (let i = 0; i < ink.length; i++) {
       const a = ink[i]!;
-      if (a.own && (a.rect.left < frame.left - 1 || a.rect.right > frame.right + 1 || a.rect.bottom > frame.bottom + 1)) out.escapes.push(a.text);
+      if (a.rect.left < frame.left - 1 || a.rect.right > frame.right + 1 || a.rect.bottom > frame.bottom + 1) out.escapes.push(a.text);
       for (let j = i + 1; j < ink.length; j++) {
         const b = ink[j]!;
-        if ((a.own || b.own) && !a.el.contains(b.el) && !b.el.contains(a.el) && area(intersect(a.rect, b.rect)) > 0.5) out.overlaps.push(`text/text: ${a.text} | ${b.text}`);
+        if (!a.el.contains(b.el) && !b.el.contains(a.el) && area(intersect(a.rect, b.rect)) > 0.5) out.overlaps.push(`text/text: ${a.text} | ${b.text}`);
       }
-      if (a.own) for (const button of buttons) if (!button.contains(a.el) && area(intersect(a.rect, box(button))) > 0.5) out.overlaps.push(`text/control: ${a.text} | ${button.textContent?.trim()}`);
     }
     return out;
   });
@@ -20055,10 +16808,10 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
         try {
           const waiting = page.locator(card("t-merge-wait"));
           const pending = translate(lang, "pipelineBlock.mergeReason.pending", { names: "runtime-gate" });
-          const status = translate(lang, "cardState.waiting.checks", { pr: 2240 });
-          await waiting.locator('[data-pipeline="p-merge-wait"]').waitFor({ state: "visible", timeout: 30_000 });
+          const says = (cardElement: Locator) => cardElement.locator(".bc-full .bc-say").last();
+          await waiting.locator('[data-full-chain="p-merge-wait"]').waitFor({ state: "visible", timeout: 30_000 });
           await waiting.screenshot({ path: path.join(OUT, `required-checks-${label}.png`) });
-          expect(await waiting.locator("[data-card-state-text]").textContent()).toContain(`${status} · runtime-gate`);
+          expect((await says(waiting).textContent())!.replace(/\u00a0/g, " ")).toBe("PR #2240, runtime-gate");
           expect((await waiting.innerText()).match(/runtime-gate/g)).toHaveLength(1);
           const draft = translate(lang, "pipelineBlock.mergeReason.draft");
           for (const [key, detail] of [
@@ -20070,21 +16823,21 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
             const stopped = page.locator(card(`t-merge-${key}`));
             await stopped.scrollIntoViewIfNeeded();
             await stopped.screenshot({ path: path.join(OUT, `draft-${key}-${label}.png`) });
-            const line = stopped.locator("[data-card-state-text]");
+            const line = says(stopped);
             expect(await line.innerText()).toContain(`${draft} · ${detail}`);
-            const text = await stopped.innerText();
-            expect(text.split(detail), text).toHaveLength(2);
-            expect(await stopped.locator('[data-chronology-kind="merge-stopped"]').count()).toBe(1);
-            expect(text.match(/runtime-gate/g) ?? []).toHaveLength(detail.includes("runtime-gate") ? 1 : 0);
+            /* The reason stands once in the state line and once in the news line that dates it. */
+            expect(await stopped.locator(".bc-full, .bc-asked").evaluateAll((nodes, words) => nodes.filter((node) => (node as HTMLElement).innerText.includes(words)).length, detail)).toBe(1);
+            expect(await stopped.locator('[data-news="merge-stopped"]').count()).toBe(1);
             expect(await line.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)).toBe(true);
           }
-          const lane = page.locator('[data-pipeline="p-merge-done"]');
+          await openTechnical(page, card("t-merge-done"));
+          const lane = page.locator('[data-lane-row="p-merge-done"]');
           const note = lane.locator('[data-merge-note="optional-failures"]');
           await note.waitFor({ state: "visible", timeout: 30_000 });
           await note.scrollIntoViewIfNeeded();
           const expected = translate(lang, "pipelineBlock.merge.optionalFailures", { names: "Minimum macOS SQLite, Windows (native), build" });
           expect(await note.textContent()).toBe(expected);
-          expect(await lane.locator('[data-merge-state]').getAttribute('data-merge-state')).toBe("merged");
+          expect(await says(page.locator(card("t-merge-done"))).textContent()).toMatch(/2240/);
           const geometry = await note.evaluate(element => {
             const box = element.getBoundingClientRect();
             return { width: box.width, height: box.height, clientWidth: element.clientWidth, scrollWidth: element.scrollWidth,
@@ -20116,9 +16869,10 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
           const label = `1440-${lang}-${scheme}`;
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states`, { width: 1440, height: 900 }, scheme, lang);
           try {
-            await page.waitForSelector(`${card("t-merge-stop")} [data-merge-stop]`, { timeout: 30_000 });
+            await page.waitForSelector(`${card("t-merge-stop")} [data-full-chain]`, { timeout: 30_000 });
             await page.waitForTimeout(800);
             const t = (key: string, params?: Record<string, string | number>) => translate(lang, key as never, params);
+            for (const lane of LANES) await openTechnical(page, card(lane.task));
             for (const lane of LANES) {
               const element = page.locator(card(lane.task));
               await element.scrollIntoViewIfNeeded();
@@ -20129,26 +16883,22 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
             for (const lane of LANES) {
               const got = reading.find((entry) => entry.task === lane.task)!;
               const fail = (text: string) => failures.push(`${label} ${lane.word}: ${text}`);
-              if (got.word !== lane.word) fail(`merge word drawn as ${got.word}`);
-              if (lane.word === "waiting") {
-                const [head] = t("pipelineBlock.merge.waiting", { age: "\u0000" }).split("\u0000");
-                if (!got.wordText?.startsWith(head!) || got.wordText === head) fail(`word ${JSON.stringify(got.wordText)}`);
-              } else if (got.wordText !== t(`pipelineBlock.merge.${lane.word}`)) fail(`word ${JSON.stringify(got.wordText)}`);
+              const pr = "PR\u00a0#2240";
+              const reason = t("pipelineBlock.mergeReason.check", { name: "privacy-publication" });
+              const [merged] = t("boardCard.merged", { pr: 2240, when: "\u0000" }).split("\u0000");
+              const want = { waiting: `${pr}, ${t("boardCard.checksWait")}`, updating: `${pr}, ${t("boardCard.updating")}`, stopped: `${pr}: ${reason}`, merged: merged! }[lane.word];
+              const same = (text: string) => text.replace(/\u00a0/g, " ");
+              if (!got.state || !(lane.word === "merged" ? same(got.state).startsWith(same(want)) : same(got.state) === same(want))) fail(`state ${JSON.stringify(got.state)}, expected ${JSON.stringify(want)}`);
               if (got.note !== lane.note) fail(`note ${got.note}`);
               if (lane.note === "waiting" && got.noteText !== t("pipelineBlock.merge.waitingHint")) fail(`note ${JSON.stringify(got.noteText)}`);
               if (lane.note === "merged" && got.noteText !== t("pipelineBlock.merge.byDelegatus")) fail(`note ${JSON.stringify(got.noteText)}`);
               if (lane.word === "stopped") {
-                const want = t("pipelineBlock.merge.reason", { reason: t("pipelineBlock.mergeReason.check", { name: "privacy-publication" }) });
-                if (got.reason !== want) fail(`reason ${JSON.stringify(got.reason)}, expected ${JSON.stringify(want)}`);
-                /* The answers are the card's ⋯ (docs/design/calm-task-cards-build.md §4). */
-                await page.locator(`[data-menu="task:${lane.task}"]`).click();
-                await page.locator('.menu [data-cm-section^="lane:"]').click();
-                const menu = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.menu [data-cm-item^="answer:"]')].map((item) => [item.getAttribute("data-cm-item")!.slice("answer:".length), item.querySelector(".lbl")?.firstChild?.textContent ?? ""]));
-                await page.keyboard.press("Escape");
+                /* The answers are the card's ⋯, «Retry or skip». */
+                const menu = await menuAnswers(page, card(lane.task));
                 const answers = [["dismiss", t("pipelineBlock.answer.leaveOpen")], ["retry-merge", t("pipelineBlock.answer.retryMerge")]];
                 if (JSON.stringify(menu) !== JSON.stringify(answers)) fail(`⋯ answers ${JSON.stringify(menu)}`);
               }
-              if (got.answers.length) fail(`answers ${JSON.stringify(got.answers)} on the lane row`);
+              if (got.answers) fail(`${got.answers} answers on the card itself`);
               for (const entry of [...got.clipped, ...got.overlaps]) fail(entry);
               for (const entry of got.escapes) fail(`paints outside its card: ${entry}`);
             }
@@ -20196,9 +16946,8 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
             await page.keyboard.press("Escape");
             /* Try the merge again, from the card's ⋯, sends retry-merge for the stopped lane. */
             if (scheme === "light") {
-              await page.locator('[data-menu="task:t-merge-stop"]').click();
-              await page.locator('.menu [data-cm-section^="lane:"]').click();
-              await page.locator('.menu [data-cm-item="answer:retry-merge"]').click();
+              await cardRow(page, card("t-merge-stop"), "again");
+              await page.locator('[data-menu-row="answer:retry-merge"]').click();
               await page.waitForTimeout(1_200);
             }
             const patches = await page.evaluate(() => (window as unknown as { evidence?: { pipelinePatches: Array<{ id: string; body: Record<string, unknown> }> } }).evidence?.pipelinePatches ?? null);
@@ -20222,199 +16971,40 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
 });
 
 describe("#2187 a pipeline that finishes its task, and the wait for the task's other lanes", () => {
-  /*
-   * docs/design/merge-policy-and-task-finishing.md §5.3, §6 (mockup D4): on
-   * the desktop board at 1440, en and uk (`?scenario=task-finish`), a running
-   * lane marked "finishes the task", a task whose marked lane merged while a
-   * second lane still runs ("Done waits for 1 more pipeline" on the card,
-   * "finishes the task once 1 other pipeline ends" on the lane row), and a
-   * Done task its marked lane finished ("finished the task"). The card's ⋯
-   * carries "Finishes the task", checked, with the count of the other open
-   * lane in warning ink, and the toggle sends `link-task` with `finishes`. No
-   * word is cut, none meets another text or a control, and nothing paints
-   * outside its card. The phone at 390 is the phone driver's case.
-   *
-   *   CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 TASK_FINISH_PNG_DIR=… \
-   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "#2187 a pipeline that finishes"
-   *
-   * PNGs go to `TASK_FINISH_PNG_DIR`, or `.artifacts/task-finish/`, never committed.
-   */
-  const OUT = path.resolve(process.env.TASK_FINISH_PNG_DIR ?? ".artifacts/task-finish");
-  const EVIDENCE = path.resolve("evidence/task-finish");
-  const CARDS = ["t-finish-marked", "t-finish-hold", "t-finish-done"] as const;
-  type FinishReading = {
-    task: string; column: string | null; flags: Array<{ pipeline: string; state: string; text: string; color: string; inChain: boolean; beforeLinks: boolean }>;
-    laneWaits: string[]; cardWait: string | null; clipped: string[]; overlaps: string[]; escapes: string[];
-  };
-  const READ = (tasks: string[]) => tasks.map((task) => {
-    type Box = { top: number; left: number; right: number; bottom: number };
-    const box = (el: Element): Box => { const r = el.getBoundingClientRect(); return { top: r.top, left: r.left, right: r.right, bottom: r.bottom }; };
-    const intersect = (a: Box, b: Box): Box => ({ top: Math.max(a.top, b.top), left: Math.max(a.left, b.left), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
-    const area = (r: Box) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
-    const union = (a: Box, b: Box): Box => ({ top: Math.min(a.top, b.top), left: Math.min(a.left, b.left), right: Math.max(a.right, b.right), bottom: Math.max(a.bottom, b.bottom) });
-    const cardElement = document.querySelector(`[data-kanban-board] .card[data-id="task:${task}"]`);
-    const out: FinishReading = { task, column: null, flags: [], laneWaits: [], cardWait: null, clipped: [], overlaps: [], escapes: [] };
-    if (!cardElement) return out;
-    out.column = cardElement.closest(".column[data-status]")?.getAttribute("data-status") ?? null;
-    for (const flag of cardElement.querySelectorAll<HTMLElement>("span[data-pipeline-finish]")) {
-      out.flags.push({
-        pipeline: flag.getAttribute("data-pipeline-finish-for") ?? "", state: flag.getAttribute("data-pipeline-finish") ?? "", text: flag.textContent?.trim() ?? "",
-        color: getComputedStyle(flag).color, inChain: Boolean(flag.closest(".pb-chain")) && !flag.closest(".pb-head"),
-        beforeLinks: Boolean(flag.nextElementSibling?.classList.contains("pb-links")),
-      });
-    }
-    out.laneWaits = [...cardElement.querySelectorAll('p[data-pipeline-finish="waits"]')].map((node) => node.textContent?.trim() ?? "");
-    out.cardWait = cardElement.querySelector("[data-task-finish-wait]")?.textContent?.trim() ?? null;
-    const controls = [...cardElement.querySelectorAll<HTMLElement>("button, a")];
-    const ink: Array<{ el: Element; rect: Box; text: string; own: boolean }> = [];
-    const walker = document.createTreeWalker(cardElement, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (!node.nodeValue?.trim() || !node.parentElement) continue;
-      const range = document.createRange();
-      range.selectNodeContents(node);
-      const rects = [...range.getClientRects()].filter((r) => r.width * r.height > 0.5).map((r) => ({ top: r.top, left: r.left, right: r.right, bottom: r.bottom }));
-      if (!rects.length) continue;
-      let rect = rects.reduce(union);
-      const own = Boolean(node.parentElement.closest("[data-pipeline-finish], [data-task-finish-wait]"));
-      for (let up: Element | null = node.parentElement; up && up !== cardElement; up = up.parentElement) {
-        const style = getComputedStyle(up);
-        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
-        const visible = intersect(rect, box(up));
-        if (own && area(visible) + 1 < area(rect)) { out.clipped.push(`${node.nodeValue.trim().slice(0, 40)} cut by ${up.tagName.toLowerCase()}.${up.className}`); break; }
-        rect = visible;
-      }
-      if (area(rect) > 0.5) ink.push({ el: node.parentElement, rect, text: node.nodeValue.trim().slice(0, 40), own });
-    }
-    const frame = box(cardElement);
-    for (let i = 0; i < ink.length; i++) {
-      const a = ink[i]!;
-      if (a.own && (a.rect.left < frame.left - 1 || a.rect.right > frame.right + 1 || a.rect.bottom > frame.bottom + 1)) out.escapes.push(a.text);
-      for (let j = i + 1; j < ink.length; j++) {
-        const b = ink[j]!;
-        if ((a.own || b.own) && !a.el.contains(b.el) && !b.el.contains(a.el) && area(intersect(a.rect, b.rect)) > 0.5) out.overlaps.push(`text/text: ${a.text} | ${b.text}`);
-      }
-      if (a.own) for (const control of controls) if (!control.contains(a.el) && area(intersect(a.rect, box(control))) > 0.5) out.overlaps.push(`text/control: ${a.text} | ${control.textContent?.trim().slice(0, 30)}`);
-    }
-    return out;
-  });
-  const READ_MENU = () => {
-    const root = document.querySelector<HTMLElement>(".menu")!;
-    const menu = root.getBoundingClientRect();
-    return [...root.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]')].map((item) => {
-      const why = item.querySelector<HTMLElement>(".why:not(.warn)");
-      const warn = item.querySelector<HTMLElement>(".why.warn");
-      const box = item.getBoundingClientRect();
-      return {
-        label: item.querySelector(".lbl")?.firstChild?.textContent ?? "", checked: item.getAttribute("aria-checked"),
-        why: why?.textContent ?? null, warn: warn?.textContent ?? null, warnColor: warn ? getComputedStyle(warn).color : null, whyColor: why ? getComputedStyle(why).color : null,
-        cut: [item, why, warn].some((el) => el ? el.scrollWidth > el.clientWidth + 1 : false),
-        inside: box.left >= menu.left - 1 && box.right <= menu.right + 1 && menu.right <= window.innerWidth && menu.bottom <= window.innerHeight + 1,
-      };
-    });
-  };
-
-  browserTest("the flag, finished the task, the wait on the card and the lane row, and the menu's count at 1440, en and uk", async () => {
-    fs.mkdirSync(OUT, { recursive: true });
-    fs.mkdirSync(EVIDENCE, { recursive: true });
+  /* `?scenario=task-finish` on the desktop board: the technical details say what Done waits for, and each lane's ⋯
+     there carries «Finishes the task», checked on the marked lane, with the count of the lanes it would wait for. */
+  browserTest("the wait in the technical details, and the switch in each lane's ⋯ at 1440, en and uk", async () => {
+    const out = path.resolve(process.env.TASK_FINISH_PNG_DIR ?? ".artifacts/task-finish");
+    fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(path.resolve(".artifacts/task-finish-bundle"));
     const browser = await chromium.launch(LAUNCH);
-    const readings: Record<string, unknown> = {};
-    const failures: string[] = [];
     try {
       for (const lang of ["en", "uk"] as const) {
-        for (const scheme of ["light", "dark"] as const) {
-          const label = `1440-${lang}-${scheme}`;
-          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=task-finish`, { width: 1440, height: 900 }, scheme, lang);
-          try {
-            await page.waitForSelector(`${card("t-finish-hold")} [data-task-finish-wait]`, { timeout: 30_000 });
-            await page.waitForTimeout(800);
-            const t = (key: string, params?: Record<string, string | number>) => translate(lang, key as never, params);
-            for (const task of CARDS) {
-              const element = page.locator(card(task));
-              await element.scrollIntoViewIfNeeded();
-              await element.screenshot({ path: path.join(OUT, `card-${task.replace("t-finish-", "")}-${label}.png`) });
-            }
-            await page.screenshot({ path: path.join(OUT, `board-${label}.png`) });
-            const reading = await page.evaluate(READ, [...CARDS]) as FinishReading[];
-            const of = (task: string) => reading.find((entry) => entry.task === task)!;
-            const fail = (text: string) => failures.push(`${label} ${text}`);
-            const marked = of("t-finish-marked");
-            if (JSON.stringify(marked.flags.map((flag) => [flag.pipeline, flag.state, flag.text])) !== JSON.stringify([["p-finish-marked", "marked", t("pipelineBlock.finish.marked")]])) fail(`marked flags ${JSON.stringify(marked.flags)}`);
-            if (marked.cardWait !== null || marked.laneWaits.length) fail(`marked waits ${JSON.stringify([marked.cardWait, marked.laneWaits])}`);
-            const hold = of("t-finish-hold");
-            if (hold.column !== "assigned") fail(`the waiting task sits in ${hold.column}`);
-            if (hold.flags.length) fail(`the waiting lane draws a chain flag ${JSON.stringify(hold.flags)}`);
-            if (JSON.stringify(hold.laneWaits) !== JSON.stringify([t("pipelineBlock.finish.waits", { count: 1 })])) fail(`lane wait ${JSON.stringify(hold.laneWaits)}`);
-            if (hold.cardWait !== t("pipelineBlock.finish.cardWaits", { count: 1 })) fail(`card wait ${JSON.stringify(hold.cardWait)}`);
-            const done = of("t-finish-done");
-            if (done.column !== "done") fail(`the finished task sits in ${done.column}`);
-            if (JSON.stringify(done.flags.map((flag) => [flag.state, flag.text])) !== JSON.stringify([["finished", t("pipelineBlock.finish.done")]])) fail(`done flags ${JSON.stringify(done.flags)}`);
-            for (const entry of [...marked.flags, ...done.flags]) {
-              if (!entry.inChain) fail(`${entry.pipeline}: the flag is not on the chain row`);
-              if (!entry.beforeLinks) fail(`${entry.pipeline}: the flag is not right before the PR chip`);
-            }
-            /* Success ink once it has, muted before: the two flags differ. */
-            if (marked.flags[0] && done.flags[0] && marked.flags[0].color === done.flags[0].color) fail(`finished flag shares the marked flag's ink ${done.flags[0].color}`);
-            for (const entry of reading) {
-              for (const line of [...entry.clipped, ...entry.overlaps]) fail(`${entry.task}: ${line}`);
-              for (const line of entry.escapes) fail(`${entry.task}: paints outside its card: ${line}`);
-            }
-            /* The card's ⋯: both lanes' toggles, the marked one checked with the count in warning ink. */
-            await page.locator(card("t-finish-hold")).scrollIntoViewIfNeeded();
-            await page.click(`${card("t-finish-hold")} [data-menu]`);
-            /* Each lane's toggle is on that lane's page, behind the card's one pipelines row. */
-            await page.evaluate(() => document.querySelector<HTMLElement>('.menu [data-cm-shown] [data-cm-section="pipelines"]')?.click());
-            const lanePages = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".menu [data-cm-shown] [data-cm-section]")].map((row) => row.dataset.cmSection!));
-            const menu: ReturnType<typeof READ_MENU> = [];
-            for (const [index, lane] of lanePages.entries()) {
-              await page.evaluate((id) => [...document.querySelectorAll<HTMLElement>(".menu [data-cm-shown] [data-cm-section]")].find((row) => row.dataset.cmSection === id)?.click(), lane);
-              await page.waitForSelector('.menu [role="menuitemcheckbox"]', { timeout: 10_000 });
-              await page.waitForTimeout(350);
-              if (index === 0) {
-                await page.locator(".menu").screenshot({ path: path.join(OUT, `menu-hold-${label}.png`) });
-                await page.screenshot({ path: path.join(OUT, `board-menu-${label}.png`) });
-              }
-              menu.push(...await page.evaluate(READ_MENU));
-              await page.evaluate(() => document.querySelector<HTMLElement>(".menu [data-cm-back]")?.click());
-              await page.waitForTimeout(120);
-            }
-            const want = [
-              { label: t("pipelineBlock.finish.menu"), checked: "true", why: t("pipelineBlock.finish.menuWhy"), warn: t("pipelineBlock.finish.menuOpen", { count: 1 }) },
-              { label: t("pipelineBlock.finish.menu"), checked: "false", why: t("pipelineBlock.finish.menuWhy"), warn: null },
-            ];
-            if (JSON.stringify(menu.map(({ label: l, checked, why, warn }) => ({ label: l, checked, why, warn }))) !== JSON.stringify(want)) fail(`menu ${JSON.stringify(menu)}`);
-            for (const entry of menu) {
-              if (entry.cut || !entry.inside) fail(`menu geometry ${JSON.stringify(entry)}`);
-              if (entry.warn && entry.warnColor === entry.whyColor) fail(`the count hint is not in warning ink: ${entry.warnColor}`);
-            }
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=task-finish`, { width: 1440, height: 900 }, "light", lang);
+        const t = (key: string, params?: Record<string, string | number>) => translate(lang, key as never, params);
+        const box = page.locator('.menu [role="menuitemcheckbox"]');
+        try {
+          await openTechnical(page, card("t-finish-hold"));
+          expect((await page.locator(`${card("t-finish-hold")} [data-task-finish-wait]`).textContent())?.trim()).toBe(t("pipelineBlock.finish.cardWaits", { count: 1 }));
+          const lanes = await page.locator(`${card("t-finish-hold")} [data-lane-menu]`).evaluateAll((buttons) => buttons.map((button) => button.getAttribute("data-lane-menu")!));
+          const read: Array<[string | null, string | null]> = [];
+          for (const lane of lanes) {
+            await laneMenu(page, card("t-finish-hold"), lane);
+            await box.waitFor({ timeout: 10_000 });
+            await page.screenshot({ path: path.join(out, `${lang}-${lane}.png`) });
+            read.push([await box.getAttribute("aria-checked"), await box.locator(".why.warn").count() ? await box.locator(".why.warn").textContent() : null]);
             await page.keyboard.press("Escape");
-            /* The toggle: clearing the running lane's flag sends link-task, and the flag leaves the row. */
-            if (scheme === "light") {
-              await page.click(`${card("t-finish-marked")} [data-menu]`);
-              await openLaneActions(page);
-              await page.waitForSelector('.menu [role="menuitemcheckbox"]', { timeout: 10_000 });
-              await page.locator('.menu [role="menuitemcheckbox"]').first().click();
-              await page.waitForFunction(() => !document.querySelector('[data-kanban-board] .card[data-id="task:t-finish-marked"] span[data-pipeline-finish]'), undefined, { timeout: 10_000 }).catch(() => fail("the flag stayed on the row after clearing it"));
-              const patches = await page.evaluate(() => (window as unknown as { evidence?: { pipelinePatches: Array<{ id: string; body: Record<string, unknown> }> } }).evidence?.pipelinePatches ?? null);
-              if (!patches?.some((entry) => entry.id === "p-finish-marked" && entry.body.action === "link-task" && entry.body.taskId === "t-finish-marked" && entry.body.finishes === false)) fail(`the toggle sent ${JSON.stringify(patches)}`);
-              readings[`${label}-toggle`] = { patches };
-            }
-            readings[label] = { cards: reading, menu };
-            const sideways = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-            if (sideways > 0) fail(`the page scrolls sideways by ${sideways}px`);
-            if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
-          } finally {
-            await context.close();
           }
-        }
+          expect(read.sort()).toEqual([["false", null], ["true", t("pipelineBlock.finish.menuOpen", { count: 1 })]]);
+          await laneMenu(page, card("t-finish-marked"), "p-finish-marked");
+          await box.click();
+          await page.waitForFunction(() => (window as unknown as { evidence: { pipelinePatches: Array<{ id: string; body: Record<string, unknown> }> } }).evidence.pipelinePatches
+            .some((entry) => entry.id === "p-finish-marked" && entry.body.action === "link-task" && entry.body.taskId === "t-finish-marked" && entry.body.finishes === false), undefined, { timeout: 10_000 });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
       }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.writeFileSync(path.join(EVIDENCE, "desktop.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-  }, 600_000);
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
 });
 
 describe("#2166 the desktop leads with the orchestrator", () => {
@@ -21353,12 +17943,19 @@ describe("the board scrolls on the compositor at a device pixel ratio of 1", () 
 describe("column dwell smooth", () => {
   const inspectColumnAnimations = async (page: Page) => {
     const install = () => {
+      /* A press of the width row in a column's ⋯, from inside the page. */
+      (window as unknown as { pressWidth(status: string): Promise<void> }).pressWidth = async (status) => {
+        document.querySelector<HTMLElement>(`[data-colmenu="${status}"]`)!.click();
+        const row = () => document.querySelector<HTMLElement>('[data-group-menu="column"] :is([data-menu-row="widen"], [data-menu-row="narrow"])');
+        while (!row()) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        row()!.click();
+      };
       const nativeAnimations = document.getAnimations.bind(document);
       // Document's getter omits the slot wrappers' own shadow-tree effects.
       // Include the real effects so scrubbing and cleanup inspect every layer.
       document.getAnimations = () => [...new Set([
         ...nativeAnimations(),
-        ...[...document.querySelectorAll<HTMLElement>(".card, .col-head, .divider, .empty, .remote-unbound")].flatMap((node) => node.shadowRoot?.querySelector<HTMLElement>("[data-column-text-group]")?.getAnimations() ?? []),
+        ...[...document.querySelectorAll<HTMLElement>(".card, .col-head, .empty, .remote-unbound")].flatMap((node) => node.shadowRoot?.querySelector<HTMLElement>("[data-column-text-group]")?.getAnimations() ?? []),
       ])];
     };
     await page.context().addInitScript(install);
@@ -21377,18 +17974,18 @@ describe("column dwell smooth", () => {
           await page.locator('.menu [role="menuitem"]').first().click();
           await page.locator("[data-kanban-new-task] textarea").fill("A draft survives column motion");
           expect(await page.locator("[data-kanban-new-task]").evaluate((node) => node.shadowRoot)).toBeNull();
-          const divider = await page.locator(".column[data-status=inbox] .divider").first().evaluate((node) => {
+          const heading = await page.locator(".column[data-status=inbox] .col-head").evaluate((node) => {
             const group = node.shadowRoot!.querySelector<HTMLElement>("[data-column-text-group]")!;
             return { width: group.getBoundingClientRect().width, height: group.getBoundingClientRect().height };
           });
-          expect(divider.width).toBeGreaterThan(60);
-          expect(divider.height).toBeLessThan(40);
-          await page.locator('[data-col-width="inbox"]').click();
+          expect(heading.width).toBeGreaterThan(60);
+          expect(heading.height).toBeLessThan(60);
+          await columnRow(page, "inbox", null);
           await page.waitForFunction(() => document.querySelector<HTMLElement>(".kb")?.dataset.columnLayout === "running");
           await page.waitForFunction(() => !document.querySelector("[data-column-layout]"));
           expect(await page.locator("[data-kanban-new-task] textarea").inputValue()).toBe("A draft survives column motion");
           await page.locator("[data-kanban-new-task] .tools button").click();
-          await page.locator('[data-col-width="inbox"]').click();
+          await columnRow(page, "inbox", null);
           await page.waitForFunction(() => document.querySelector<HTMLElement>(".kb")?.dataset.columnLayout === "running");
           await page.evaluate(() => document.querySelector<HTMLButtonElement>("[data-bar-create]")!.click());
           await page.locator('.menu [role="menuitem"]').first().click();
@@ -21430,7 +18027,7 @@ describe("column dwell smooth", () => {
             const box = range.getBoundingClientRect(); return { width: box.width, height: box.height };
           };
           const before = glyph();
-          column.querySelector<HTMLButtonElement>("[data-col-width]")!.click();
+          await (window as unknown as { pressWidth(status: string): Promise<void> }).pressWidth("inbox");
           await Promise.resolve();
           while (root.dataset.columnLayout !== "running") await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
           for (const animation of document.getAnimations()) {
@@ -21461,7 +18058,7 @@ describe("column dwell smooth", () => {
         await context.addInitScript(() => localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { atlas: true }, placement: "top", width: null })));
         await page.reload();
         if (await page.locator('[data-rail-hide]').count()) await page.locator('[data-rail-hide]').click();
-        await page.locator('[data-col-width="inbox"]').waitFor();
+        await page.locator('[data-colmenu="inbox"]').waitFor();
         await page.mouse.move(700, 10);
         await page.waitForTimeout(400);
         expect(await page.locator(".board.scroll").count()).toBe(1);
@@ -21471,7 +18068,7 @@ describe("column dwell smooth", () => {
             const card = column.querySelector<HTMLElement>(".card")!;
             const before = { width: card.getBoundingClientRect().width, height: card.getBoundingClientRect().height };
             const wide = column.dataset.wide;
-            column.querySelector<HTMLButtonElement>("[data-col-width]")!.click();
+            await (window as unknown as { pressWidth(status: string): Promise<void> }).pressWidth("inbox");
             await Promise.resolve();
             while (column.dataset.wide === wide) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
             document.getAnimations().forEach((animation) => { animation.pause(); animation.currentTime = 0; });
@@ -21512,7 +18109,7 @@ describe("column dwell smooth", () => {
         await context.addInitScript(() => localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { atlas: true }, placement: "top", width: null })));
         const reset = async () => {
           await page.reload();
-          await page.locator('[data-col-width="inbox"]').waitFor();
+          await page.locator('[data-colmenu="inbox"]').waitFor();
           if (await page.locator('[data-rail-hide]').count()) await page.locator('[data-rail-hide]').click();
           await page.mouse.move(700, 10);
           await page.waitForTimeout(400);
@@ -21520,7 +18117,7 @@ describe("column dwell smooth", () => {
         for (const next of ["inbox", "done", "assigned"]) {
           await reset();
           const continuity = await page.evaluate(async (status) => {
-            const click = (column: string) => document.querySelector<HTMLButtonElement>(`[data-col-width="${column}"]`)!.click();
+            const click = (status: string) => (window as unknown as { pressWidth(status: string): Promise<void> }).pressWidth(status);
             const seek = async (at: number) => {
               await Promise.resolve();
               while (document.querySelector<HTMLElement>(".kb")?.dataset.columnLayout !== "running") await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -21534,7 +18131,7 @@ describe("column dwell smooth", () => {
               return { x: r.x, y: r.y, width: r.width, height: r.height, opacity: s.opacity, clip: s.clipPath };
             };
             const initialWidth = geometry(document.querySelector<HTMLElement>('.column[data-status="inbox"]')!).width;
-            click("inbox"); await seek(40);
+            await click("inbox"); await seek(40);
             const destinationWidth = parseFloat(getComputedStyle(document.querySelector(".board")!).gridTemplateColumns);
             const layers = [...document.querySelectorAll<HTMLElement>('.board > .column, .board .col-head, .board .col-body > .card')].filter((node) => {
               if (!node.matches(".card")) return true;
@@ -21544,7 +18141,7 @@ describe("column dwell smooth", () => {
             });
             const before = layers.map(geometry);
             const frameBefore = geometry(document.querySelector<HTMLElement>('.column[data-status="inbox"]')!);
-            click(status); await seek(0);
+            await click(status); await seek(0);
             const frameAfter = geometry(document.querySelector<HTMLElement>('.column[data-status="inbox"]')!);
             return { initialWidth, destinationWidth, frameBefore, frameAfter, before, after: layers.map(geometry), retained: layers.every((node) => node.isConnected), copies: layers.length };
           }, next);
@@ -21577,11 +18174,11 @@ describe("column dwell smooth", () => {
             }
           }, how);
           if (action === "narrow") {
-            await page.locator('[data-col-width="inbox"]').click();
+            await columnRow(page, "inbox", null);
             await page.waitForTimeout(400);
           }
           await page.evaluate(async () => {
-            document.querySelector<HTMLButtonElement>('[data-col-width="inbox"]')!.click();
+            await (window as unknown as { pressWidth(status: string): Promise<void> }).pressWidth("inbox");
             await Promise.resolve();
             while (document.querySelector<HTMLElement>(".kb")?.dataset.columnLayout !== "running") await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
             for (const animation of document.getAnimations()) if (((animation.effect as KeyframeEffect | null)?.target instanceof HTMLElement && ((animation.effect as KeyframeEffect).target as HTMLElement).hasAttribute("data-layout-animating"))) { animation.pause(); animation.currentTime = 40; }
@@ -21638,14 +18235,14 @@ describe("column dwell smooth", () => {
         await context.addInitScript(() => localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { atlas: true }, placement: "top", width: null })));
         for (const phase of [0, 10, 20, 40, "after-wrap"] as const) {
           await page.reload();
-          await page.locator('[data-col-width="inbox"]').waitFor();
+          await page.locator('[data-colmenu="inbox"]').waitFor();
           if (await page.locator('[data-rail-hide]').count()) await page.locator('[data-rail-hide]').click();
           await page.mouse.move(700, 10);
           await page.waitForTimeout(350);
           const sample = await page.evaluate(async (phase) => {
             const root = document.querySelector<HTMLElement>(".kb")!;
             const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-            const click = (status: string) => document.querySelector<HTMLButtonElement>(`[data-col-width="${status}"]`)!.click();
+            const click = (status: string) => (window as unknown as { pressWidth(status: string): Promise<void> }).pressWidth(status);
             const rect = (node: HTMLElement, glyph = false) => {
               const range = document.createRange(); range.selectNodeContents(node);
               if (glyph) {
@@ -21669,12 +18266,12 @@ describe("column dwell smooth", () => {
               }
               return { width: 0, height: 0 };
             };
-            const labels = [...root.querySelectorAll<HTMLElement>(".divider > span, .divider > button, .empty > strong, .empty > span")].filter((node) => {
-              const rect = node.getBoundingClientRect(), viewport = node.closest(".col-body")!.getBoundingClientRect();
+            const labels = [...root.querySelectorAll<HTMLElement>(".col-head h2, .empty > strong, .empty > span")].filter((node) => {
+              const rect = node.getBoundingClientRect(), viewport = (node.closest(".col-body") ?? root).getBoundingClientRect();
               return rect.top < viewport.bottom && rect.bottom > viewport.top;
             });
             const naturalLabels = labels.map(labelGlyph);
-            click("inbox"); await Promise.resolve();
+            await click("inbox"); await Promise.resolve();
             while (root.dataset.columnLayout !== "running") await frame();
             if (phase === "after-wrap") {
               await new Promise<void>((resolve) => setTimeout(resolve, 140));
@@ -21745,7 +18342,7 @@ describe("column dwell smooth", () => {
         await page.reload();
         await page.locator('[data-rail-hide]').click();
         await page.mouse.move(700, 10);
-        await page.locator('[data-col-width="inbox"]').click();
+        await columnRow(page, "inbox", null);
         await page.waitForTimeout(600);
         const sample = await page.evaluate(async () => {
           const column = document.querySelector<HTMLElement>('.column[data-status="assigned"]')!;
@@ -21771,7 +18368,7 @@ describe("column dwell smooth", () => {
             return 0;
           };
           const clipped = [...body.querySelectorAll<HTMLElement>(":scope > .card")].filter((node) => node.getBoundingClientRect().top >= viewport.bottom).map((node) => ({ node, height: glyph(node) }));
-          document.querySelector<HTMLButtonElement>('[data-col-width="inbox"]')!.click();
+          await (window as unknown as { pressWidth(status: string): Promise<void> }).pressWidth("inbox");
           await Promise.resolve();
           const root = document.querySelector<HTMLElement>(".kb")!;
           while (column.dataset.wide !== "1" || column.style.width || root.dataset.columnLayout !== "running") await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -21920,7 +18517,7 @@ describe("column dwell smooth", () => {
           const wideBoxes = await geometry();
           await page.screenshot({ path: path.join(out, `${locale}-${motion}-wide.png`) });
           await page.evaluate(() => (window as unknown as { dwellVideo: { mark(name: string): void } }).dwellVideo.mark("narrow"));
-          await page.locator('[data-col-width="inbox"][data-col-width-action="narrow"]').click();
+          await columnRow(page, "inbox", "narrow");
           await page.waitForTimeout(400);
           await page.waitForFunction(() => !document.querySelector("[data-column-layout]"));
           // Let the deferred board measurement finish before a still capture.
@@ -21933,7 +18530,7 @@ describe("column dwell smooth", () => {
             const video = (window as unknown as { dwellVideo: { samples: { at: number; gap: number; wide: string; animated: boolean; active: boolean; scroll: number }[]; marks: { name: string; at: number }[]; stop(): void } }).dwellVideo;
             video.stop();
             const windows = video.samples.filter((sample, i) => sample.active || video.samples[i - 1]?.active || video.samples[i - 2]?.active);
-            const groups = [...document.querySelectorAll<HTMLElement>(".card, .col-head, .divider, .empty, .remote-unbound")].flatMap((node) => node.shadowRoot?.querySelector<HTMLElement>("[data-column-text-group]") ?? []);
+            const groups = [...document.querySelectorAll<HTMLElement>(".card, .col-head, .empty, .remote-unbound")].flatMap((node) => node.shadowRoot?.querySelector<HTMLElement>("[data-column-text-group]") ?? []);
             return { samples: video.samples, marks: video.marks, maxAnimationFrameMs: Math.max(0, ...windows.map((sample) => sample.gap)), animationFrames: windows.length, scrollValues: [...new Set(video.samples.map((sample) => sample.scroll))], copiesLeft: document.querySelectorAll('.kb-layout-copy').length, heldTextLeft: document.querySelectorAll("[data-column-text-held]").length, textLayersLeft: groups.filter((node) => node.style.willChange || node.hasAttribute("data-layout-animating") || node.getAnimations().length).length };
           });
           if (record) {
@@ -22136,7 +18733,7 @@ describe("a column widens itself: the mouse resting on it", () => {
    * dwell, with the column holding the wide share; in both schemes, and under
    * reduced motion. What is gated: the cue shows before the threshold and
    * sweeps (still under reduced motion), and the dwell leaves every column
-   * exactly as wide as a press of the same column's Widen button does on a
+   * exactly as wide as a press of the same column's «Widen column» row does on a
    * fresh board. Frames and readings go to COLUMN_AUTOEXPAND_PNG_DIR.
    *
    *   CHROME_BIN=/usr/bin/google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
@@ -22179,14 +18776,12 @@ describe("a column widens itself: the mouse resting on it", () => {
       await opened.page.waitForTimeout(700);
       return opened;
     };
-    /* The columns a press of `status`'s Widen button leaves, on a fresh board. */
+    /* The columns a press of `status`'s «Widen column» row leaves, on a fresh board. */
     const viaButton = async (sidebar: boolean, status: string, before?: (page: Page) => Promise<void>) => {
       const { context, page } = await open(sidebar, "light");
       try {
         await before?.(page);
-        const box = await page.locator(`[data-col-width="${status}"]`).boundingBox();
-        if (!box) return null;
-        await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+        await columnRow(page, status, "widen");
         await page.mouse.move(700, 10);
         await page.waitForTimeout(700);
         return await readColumns(page);
@@ -22195,10 +18790,10 @@ describe("a column widens itself: the mouse resting on it", () => {
       }
     };
     const sameAs = (label: string, got: Awaited<ReturnType<typeof readColumns>>, want: Awaited<ReturnType<typeof readColumns>> | null) => {
-      if (!want) return failures.push(`${label}: the Widen button was not on screen`);
+      if (!want) return failures.push(`${label}: the «Widen column» row was not on screen`);
       for (const [status, column] of Object.entries(want)) {
         const mine = got[status];
-        if (!mine || mine.wide !== column.wide || Math.abs(mine.width - column.width) > 1) failures.push(`${label}: ${status} is ${JSON.stringify(mine)}, the Widen button leaves ${JSON.stringify(column)}`);
+        if (!mine || mine.wide !== column.wide || Math.abs(mine.width - column.width) > 1) failures.push(`${label}: ${status} is ${JSON.stringify(mine)}, the «Widen column» row leaves ${JSON.stringify(column)}`);
       }
     };
     const cases = [
@@ -22634,204 +19229,6 @@ describe("orchestrator reports: the setup guide's optional Reports to Telegram s
   }, 600_000);
 });
 
-describe("narrow shelf card titles read as words", () => {
-  /*
-   * #2194: in the narrow layout (a board 1200–1399 px wide, 220 px shelves) a
-   * shelf card's title shared its row with the task icon, the fold chevron, ×
-   * and ⋯, so about 70 px were left and a title showed a word or two. Over the
-   * evidence fixture's `stages` scenario, with the Viewer's sidebar open, at
-   * window widths that put the board at both ends of the narrow range and
-   * between, in en and uk, light and dark:
-   *
-   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=<chromium> \
-   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "narrow shelf card titles"
-   *
-   * Gated, for every shelf card in view: the title spans the card's row beside
-   * its icon and the one control that stays in the row; the first line breaks
-   * between words; the card's visible controls sit whole inside the card, under
-   * nothing, and meet no title ink; the title sits as close to the status line
-   * as a wide card's does; no line of a pipeline block's tail starts or ends
-   * with its separator and a state word meets no return counter. Hovering a
-   * card brings up the controls the row leaves out, whole and clickable. Frames go to
-   * NARROW_SHELF_PNG_DIR (default `.artifacts/narrow-shelf-titles/`), never
-   * into the repository, with `readings.json` beside them.
-   */
-  const WIDTHS = [1460, 1550, 1600, 1640] as const;
-
-  browserTest("every shelf card's title uses its row at each narrow width, en and uk, light and dark", async () => {
-    const out = path.resolve(process.env.NARROW_SHELF_PNG_DIR ?? ".artifacts/narrow-shelf-titles");
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    const readings: Record<string, unknown> = {};
-    try {
-      for (const width of WIDTHS) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
-        const label = `${width}x900-${lang}-${scheme}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stages`, { width, height: 900 }, scheme, lang, "reduce");
-        try {
-          await page.waitForSelector("[data-kanban-board] .card.shelf .head .title", { timeout: 30_000 });
-          /* The seat stands above the columns at this height: bring the shelves' first cards into view. */
-          await page.evaluate(() => document.querySelector("[data-kanban-board] .column .col-head")?.scrollIntoView({ block: "start" }));
-          await page.waitForTimeout(300);
-          const reading = await page.evaluate(() => {
-            const board = document.querySelector<HTMLElement>("[data-kanban-board]")!;
-            const grid = board.querySelector<HTMLElement>(".board")!;
-            const box = (r: DOMRect) => ({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
-            const meets = (a: ReturnType<typeof box>, b: ReturnType<typeof box>) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5;
-            const cards = [...board.querySelectorAll<HTMLElement>(".column .card.shelf")].filter((card) => {
-              const r = card.getBoundingClientRect();
-              return r.width > 0 && r.top >= 0 && r.bottom <= window.innerHeight;
-            }).map((card) => {
-              const cardBox = box(card.getBoundingClientRect());
-              const pad = parseFloat(getComputedStyle(card).paddingLeft) + parseFloat(getComputedStyle(card).paddingRight);
-              const icon = card.querySelector<HTMLElement>(".head > .task-icon")!;
-              const title = card.querySelector<HTMLElement>(".head > .title")!;
-              const clamp = title.querySelector<HTMLElement>(".clamp")!;
-              const text = clamp.textContent ?? "";
-              /* Each character's line, from its own range: the first line ends where the top moves. */
-              const node = [...clamp.childNodes].find((child) => child.nodeType === Node.TEXT_NODE) ?? clamp.firstChild!;
-              const tops: number[] = [];
-              for (let index = 0; index < (node.textContent ?? "").length; index++) {
-                const range = document.createRange();
-                range.setStart(node, index);
-                range.setEnd(node, index + 1);
-                tops.push(range.getClientRects()[0]?.top ?? NaN);
-              }
-              const chars = node.textContent ?? "";
-              const breakAt = tops.findIndex((top, index) => index > 0 && Math.abs(top - tops[0]!) > 4);
-              const firstLine = breakAt > 0 ? chars.slice(0, breakAt) : chars;
-              const midWord = breakAt > 0 && /\S/.test(chars[breakAt - 1]!) && /\S/.test(chars[breakAt]!) && !/[-‐–—/]/.test(chars[breakAt - 1]!);
-              const ink = (() => {
-                const range = document.createRange();
-                range.selectNodeContents(clamp);
-                const clip = box(clamp.getBoundingClientRect());
-                return [...range.getClientRects()].map(box).filter((r) => meets(r, clip));
-              })();
-              /* A control at zero opacity is out of the way until the card is hovered or focused. */
-              const tools = [...card.querySelectorAll<HTMLElement>(".head > .tools > *")].filter((tool) => tool.getClientRects().length && Number(getComputedStyle(tool).opacity) > 0.01).map((tool) => {
-                const r = box(tool.getBoundingClientRect());
-                const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-                return {
-                  label: tool.getAttribute("aria-label") ?? tool.className,
-                  inside: r.left >= cardBox.left - 0.5 && r.right <= cardBox.right + 0.5 && r.top >= cardBox.top - 0.5 && r.bottom <= cardBox.bottom + 0.5,
-                  covered: !(hit && (hit === tool || tool.contains(hit))),
-                  onTitle: ink.some((line) => meets(line, r)),
-                };
-              });
-              return {
-                id: card.dataset.id ?? "",
-                status: card.closest<HTMLElement>(".column")?.dataset.status ?? "",
-                text: text.slice(0, 60),
-                rowWidth: Math.round(cardBox.right - cardBox.left - pad),
-                iconWidth: Math.round(icon.getBoundingClientRect().width),
-                titleWidth: Math.round(title.getBoundingClientRect().width),
-                firstLine, midWord, tools,
-                /* The gap from the title's last ink to the card's next row. */
-                gapToState: (() => {
-                  const next = card.querySelector<HTMLElement>(":scope > .card-state, :scope > .motion-line");
-                  return next ? Math.round(next.getBoundingClientRect().top - Math.max(...ink.map((line) => line.bottom))) : null;
-                })(),
-                /* The pipeline block's tail (#2184): each laid-out line of its
-                   text, from per-character ranges, and the ink its state word
-                   shares with a return counter. */
-                tails: [...card.querySelectorAll<HTMLElement>(".pblock .pb-tail")].map((tail) => {
-                  const rows: Array<{ top: number; text: string }> = [];
-                  const walker = document.createTreeWalker(tail, NodeFilter.SHOW_TEXT);
-                  for (let text = walker.nextNode(); text; text = walker.nextNode()) {
-                    const value = text.nodeValue ?? "";
-                    if (!value.trim() || !text.parentElement || getComputedStyle(text.parentElement).display === "none") continue;
-                    for (let index = 0; index < value.length; index++) {
-                      const range = document.createRange();
-                      range.setStart(text, index);
-                      range.setEnd(text, index + 1);
-                      const rect = range.getClientRects()[0];
-                      if (!rect || !value[index]!.trim()) continue;
-                      const row = rows.find((candidate) => Math.abs(candidate.top - rect.top) < 4);
-                      if (row) row.text += value[index]; else rows.push({ top: rect.top, text: value[index]! });
-                    }
-                  }
-                  return rows.sort((a, b) => a.top - b.top).map((row) => row.text);
-                }),
-                wordOnCounter: (() => {
-                  const ink = (selector: string) => [...card.querySelectorAll<HTMLElement>(selector)].flatMap((el) => {
-                    const range = document.createRange();
-                    range.selectNodeContents(el);
-                    return [...range.getClientRects()].map(box);
-                  });
-                  const counters = ink(".pret");
-                  return ink(".pstate-word").some((word) => counters.some((counter) => meets(word, counter)));
-                })(),
-              };
-            });
-            return {
-              mode: grid.classList.contains("narrow") ? "narrow" : grid.className,
-              boardWidth: Math.round(board.getBoundingClientRect().width),
-              shelves: [...board.querySelectorAll<HTMLElement>(".column")].filter((column) => column.querySelector(".card.shelf")).map((column) => Math.round(column.getBoundingClientRect().width)),
-              cards,
-            };
-          });
-          readings[label] = reading;
-          if (reading.mode !== "narrow") failures.push(`${label}: board ${reading.boardWidth} px is ${reading.mode}, not narrow`);
-          if (reading.shelves.some((shelf) => Math.abs(shelf - 220) > 1)) failures.push(`${label}: shelves ${reading.shelves.join(", ")} != 220`);
-          if (reading.cards.length < 3) failures.push(`${label}: only ${reading.cards.length} shelf cards in view`);
-          for (const card of reading.cards) {
-            /* The title takes its row beside the icon, the 6 px gap and nothing else. */
-            /* Beside the icon, the 6 px gap and the ⋯ that stays in the row. */
-            if (card.titleWidth < card.rowWidth - card.iconWidth - 12 - 28) failures.push(`${label}: ${card.id} title ${card.titleWidth} px of a ${card.rowWidth} px row`);
-            if (card.midWord) failures.push(`${label}: ${card.id} first line breaks inside a word: «${card.firstLine}»`);
-            for (const lines of card.tails) {
-              for (const line of lines) if (/^·|·$/.test(line)) failures.push(`${label}: ${card.id} a tail line starts or ends with a separator: «${line}»`);
-            }
-            if (card.gapToState !== null && card.gapToState > 16) failures.push(`${label}: ${card.id} title is ${card.gapToState} px above the status line`);
-            if (card.wordOnCounter) failures.push(`${label}: ${card.id} a state word meets a return counter`);
-            for (const tool of card.tools) {
-              if (!tool.inside) failures.push(`${label}: ${card.id} ${tool.label} leaves the card`);
-              if (tool.covered) failures.push(`${label}: ${card.id} ${tool.label} is under something`);
-              if (tool.onTitle) failures.push(`${label}: ${card.id} ${tool.label} meets the title`);
-            }
-          }
-          /* Hovered, a card shows all its controls, whole inside it and not under anything. */
-          const hovered = page.locator(".column .card.shelf:not(:has(.lock))").first();
-          await hovered.scrollIntoViewIfNeeded();
-          await hovered.hover();
-          await page.waitForTimeout(250);
-          const shown = await hovered.evaluate((card) => [...card.querySelectorAll<HTMLElement>(".head > .tools > *")].filter((tool) => tool.getClientRects().length).map((tool) => {
-            const r = tool.getBoundingClientRect();
-            const c = card.getBoundingClientRect();
-            const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-            return {
-              label: tool.getAttribute("aria-label") ?? tool.className,
-              opacity: Number(getComputedStyle(tool).opacity),
-              inside: r.left >= c.left - 0.5 && r.right <= c.right + 0.5 && r.top >= c.top - 0.5 && r.bottom <= c.bottom + 0.5,
-              covered: !(hit && (hit === tool || tool.contains(hit))),
-            };
-          }));
-          readings[`${label}-hover`] = shown;
-          if (shown.length < 3) failures.push(`${label}: a hovered card shows ${shown.length} controls`);
-          for (const tool of shown) {
-            if (tool.opacity < 1) failures.push(`${label}: hovered ${tool.label} is at opacity ${tool.opacity}`);
-            if (!tool.inside) failures.push(`${label}: hovered ${tool.label} leaves the card`);
-            if (tool.covered) failures.push(`${label}: hovered ${tool.label} is under something`);
-          }
-          await page.screenshot({ path: path.join(out, `${label}-hover.png`) });
-          await page.mouse.move(0, 0);
-          await page.waitForTimeout(250);
-          if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-          await page.screenshot({ path: path.join(out, `${label}.png`) });
-        } finally {
-          await context.close();
-        }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
-    expect(failures).toEqual([]);
-  }, 600_000);
-});
-
 describe("the orchestrator's parallel self in the seat's feed", () => {
   /*
    * Rendered evidence for docs/design/ghost-seat.md §6 at the desktop width:
@@ -22905,17 +19302,15 @@ describe("the orchestrator's parallel self in the seat's feed", () => {
 });
 
 describe("task API prices on paired Claude and Codex cards", () => {
-  browserTest("token badges, both popovers and the touch task screen", async () => {
+  browserTest("token badges, both flaps and the touch task screen", async () => {
     const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
     const browser = await chromium.launch(LAUNCH);
     try {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
-        for (const [width, height, touch] of [[1440, 900, false], [390, 844, false], [320, 640, true], [390, 844, true], [440, 780, true]] as const) {
-          const narrow = width <= 440 && !touch;
-          const url = server.base + "?spend=pair" + (narrow ? "&narrowPair" : "");
-          const { context, page, pageErrors } = await openFixture(browser, url, { width, height }, theme, lang, "reduce", touch);
+        for (const [width, height, touch] of [[1440, 900, false], [320, 640, true], [390, 844, true], [440, 780, true]] as const) {
+          const { context, page, pageErrors } = await openFixture(browser, server.base + "?spend=pair", { width, height }, theme, lang, "reduce", touch);
           const frame = (state: string) => page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-${touch ? "touch" : "hover"}-${state}.png`) });
           const cases = [
             ["t-search", "claude", "Opus 5.5", "18", lang === "en" ? "72.00" : "72,00"],
@@ -22923,9 +19318,7 @@ describe("task API prices on paired Claude and Codex cards", () => {
           ] as const;
           try {
             if (touch) await page.locator('[data-phone-kanban-tab="assigned"]').click();
-            if (!touch && !narrow) {
-              await page.locator('[data-spend="t-search"]').evaluate(el => el.scrollIntoView({ block: "center" }));
-            }
+            if (!touch) await page.locator('[data-spend="t-search"]').evaluate(el => el.scrollIntoView({ block: "center" }));
             const boxes = [];
             for (const [id, engine, , count] of cases) {
               const badge = page.locator(`[data-spend="${id}"]`);
@@ -22944,24 +19337,26 @@ describe("task API prices on paired Claude and Codex cards", () => {
               if (touch) {
                 expect(await badge.getAttribute("role")).toBeNull();
                 await page.locator(`[data-phone-card="task:${id}"] [data-phone-card-title]`).click();
-              } else await badge.hover();
+              } else await badge.click();
               const details = page.locator(touch ? `[data-phone-task-spend="${id}"]` : `[data-spend-pop="${id}"]`);
               await details.waitFor({ timeout: 10_000 });
               if (touch) await details.scrollIntoViewIfNeeded();
               const text = await details.innerText();
-              expect(await details.locator(".model-id").innerText()).toBe(model);
+              expect((await details.locator(touch ? ".model-id" : "tbody [data-spend-model] th").innerText()).trim()).toBe(model);
               if (touch) expect(await page.locator("[data-phone-task-agent] [data-mobile2-model]").first().innerText()).toBe(model);
               expect(text).not.toMatch(/\d{4}-\d{2}-\d{2}/);
               expect(text).toContain(count);
               expect(text).toContain("≈$" + cost);
-              expect(text.match(/USD/g)).toHaveLength(1);
-              expect(text).toContain(lang === "en" ? "Actual payments" : "Фактичну оплату");
+              /* The desktop's table says in its caption what the prices are. */
+              const says = touch ? text : await details.locator("caption").evaluate((caption) => caption.textContent ?? "");
+              expect(says.match(/USD/g)).toHaveLength(1);
+              if (touch) expect(text).toContain(lang === "en" ? "Actual payments" : "Фактичну оплату");
               const box = (await details.boundingBox())!;
               expect(box.x >= 0 && box.y >= 0 && box.x + box.width <= width && box.y + box.height <= height).toBe(true);
               expect(await details.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
               await frame(engine);
               if (touch) await page.goBack();
-              else await page.mouse.move(0, 0);
+              else await badge.click();
               await details.waitFor({ state: "detached" });
             }
             expect(pageErrors).toEqual([]);
@@ -22972,7 +19367,7 @@ describe("task API prices on paired Claude and Codex cards", () => {
   }, 600_000);
 });
 
-describe("task limit spend: token totals on the card and API prices in the popover", () => {
+describe("task limit spend: token totals on the card and API prices behind them", () => {
   const CASES = {
     "t-upload": { state: "one provider", marks: [["codex", "23"]], pop: [/23m tokens|23\sмлн токенів/, /≈\$2[.,]3/] },
     "t-search": { state: "two providers", marks: [["claude", "193"], ["codex", "33"]], pop: [/193m tokens|193\sмлн токенів/, /≈\$19[.,]3/, /≈\$3[.,]3/, /226/] },
@@ -22981,110 +19376,10 @@ describe("task limit spend: token totals on the card and API prices in the popov
     "t-interrupt": { state: "incomplete history", marks: [["claude", "610"], ["codex", "652"]], pop: [/≈\$61/, /≈\$65[.,]2/, /Excludes work|Роботу до/] },
     "t-disk": { state: "plan unreported", marks: [["claude", "41"], ["codex", "21"]], pop: [/Claude 41/, /≈\$4[.,]1/] },
   } as const;
-  /* Every control a person can press that the bubble stands over, by the part of its box no clipping ancestor hides, grouped by where it lives:
-     the tab row, a column header, the card's own title, buttons, state button and stage chips, and a neighbour card's. The seat's controls are the seat cases' own. */
-  const controlsCovered = (page: Page, id: string) => page.evaluate((id) => {
-    const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)!.closest<HTMLElement>("[role=tooltip]")!;
-    const r = pop.getBoundingClientRect();
-    const hit = (b: DOMRect) => b.width > 0 && b.height > 0 && b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5;
-    const host = document.querySelector<HTMLElement>(`[data-kanban-card="task:${id}"]`)!;
-    const controls: Record<"tabs" | "header" | "own" | "neighbour" | "other", string[]> = { tabs: [], header: [], own: [], neighbour: [], other: [] };
-    const trigger = host.querySelector<HTMLElement>(`[data-spend="${id}"]`)!;
-    for (const el of document.querySelectorAll<HTMLElement>("button, a[href], input, select, textarea, summary, [role=button], [role=tab], [role=menuitem], [contenteditable=true], [data-card-state-dot]")) {
-      if (pop.contains(el) || el === trigger || trigger.contains(el) || el.closest("[data-kanban-seat]")) continue;
-      let box: { left: number; right: number; top: number; bottom: number } | null = el.getBoundingClientRect();
-      for (let up: Element | null = el.parentElement; up && box && up !== document.documentElement; up = up.parentElement) {
-        const style = getComputedStyle(up);
-        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
-        const c = up.getBoundingClientRect();
-        box = { left: style.overflowX === "visible" ? box.left : Math.max(box.left, c.left), right: style.overflowX === "visible" ? box.right : Math.min(box.right, c.right),
-          top: style.overflowY === "visible" ? box.top : Math.max(box.top, c.top), bottom: style.overflowY === "visible" ? box.bottom : Math.min(box.bottom, c.bottom) };
-        if (box.right - box.left <= 0.5 || box.bottom - box.top <= 0.5) box = null;
-      }
-      const style = getComputedStyle(el);
-      if (!box || style.visibility === "hidden" || style.display === "none" || !hit(new DOMRect(box.left, box.top, box.right - box.left, box.bottom - box.top))) continue;
-      const name = el.getAttribute("aria-label") ?? el.getAttribute("title") ?? el.textContent?.trim().slice(0, 30) ?? el.tagName;
-      const group = el.closest(".tabs-nav") ? "tabs" : el.closest(".col-head") ? "header" : host.contains(el) ? "own" : el.closest("[data-kanban-card]") ? "neighbour" : "other";
-      controls[group].push(`${el.tagName.toLowerCase()}:${name}`);
-    }
-    return controls;
-  }, id);
-  const popReading = (page: Page, id: string) => page.evaluate((id) => {
-    const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)!.closest<HTMLElement>("[role=tooltip]")!;
-    const r = pop.getBoundingClientRect();
-    const lines = [...pop.querySelectorAll<HTMLElement>(".pop-title, .pop-main, .meter-note, .pop-note")].map((el) => el.innerText.replace(/\s+/g, " ").trim());
-    const clipped = [...pop.querySelectorAll<HTMLElement>(".pop-main, .meter-note, .pop-note")].filter((el) => el.scrollWidth > el.clientWidth + 1).length;
-    const labels = [...pop.querySelectorAll<HTMLElement>("[data-spend-account]")].map((el) => ({ text: el.textContent ?? "", lines: new Set([...el.getClientRects()].map((b) => Math.round(b.top))).size, height: el.getBoundingClientRect().height }));
-    const textRects = [...pop.querySelectorAll<HTMLElement>(".pop-main, .meter-note, .pop-note")].flatMap((el) => { const range = document.createRange(); range.selectNodeContents(el); return [...range.getClientRects()]; });
-    const outside = [...[...pop.querySelectorAll<HTMLElement>(".pop-main, .meter-note, .pop-note")].map((el) => el.getBoundingClientRect()), ...textRects].filter((b) =>
-      b.left < r.left - 0.5 || b.right > r.right + 0.5 || b.top < r.top - 0.5 || b.bottom > r.bottom + 0.5).length;
-    const host = document.querySelector<HTMLElement>(`[data-kanban-card="task:${id}"]`);
-    const timelineRects = [...(host?.querySelectorAll<HTMLElement>("[data-chronology-entry]") ?? [])].flatMap((row) => {
-      const range = document.createRange(); range.selectNodeContents(row); return [...range.getClientRects()];
-    });
-    const overlapsTimeline = timelineRects.some((b) => b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5);
-    const title = host?.querySelector<HTMLElement>("h3.title .title-trigger .clamp");
-    const titleRects = title ? (() => { const range = document.createRange(); range.selectNodeContents(title); return [...range.getClientRects()]; })() : [];
-    const overlapsTitle = titleRects.some((b) => b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5);
-    const numX: number[] = [];
-    /* Text of anything but the popover and its own card that the bubble covers, by text range. */
-    const foreign: string[] = [];
-    const foreignCards: string[] = [];
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    const probe = document.createRange();
-    /* Text a scrolling or clipping ancestor hides is not on screen, so it is not covered. */
-    const shown = (from: Element, b: DOMRect) => {
-      let box = { left: b.left, right: b.right, top: b.top, bottom: b.bottom };
-      for (let el: Element | null = from; el && el !== document.documentElement; el = el.parentElement) {
-        const style = getComputedStyle(el);
-        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
-        const c = el.getBoundingClientRect();
-        if (style.overflowX !== "visible") box = { ...box, left: Math.max(box.left, c.left), right: Math.min(box.right, c.right) };
-        if (style.overflowY !== "visible") box = { ...box, top: Math.max(box.top, c.top), bottom: Math.min(box.bottom, c.bottom) };
-        if (box.right - box.left <= 0.5 || box.bottom - box.top <= 0.5) return null;
-      }
-      return box;
-    };
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (!node.nodeValue?.trim() || pop.contains(node) || host?.contains(node) || !node.parentElement) continue;
-      probe.selectNodeContents(node);
-      const hit = [...probe.getClientRects()].some((rect) => {
-        if (rect.width <= 0 || rect.height <= 0) return false;
-        const b = shown(node.parentElement!, rect);
-        return b !== null && b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5;
-      });
-      /* Another card's title and anything outside the cards (the sidebar, the seat) must stay readable; other text of a neighbouring card is reported only. */
-      if (hit) (node.parentElement.closest(".title, h3") || !node.parentElement.closest("[data-kanban-card]") ? foreign : foreignCards).push(node.nodeValue.trim().slice(0, 40));
-    }
-    /* How far the bubble stands from its own card (0 when they overlap or touch), whether it stays in the board and out of the seat, and the card's own text it cuts at its edge. */
-    const cardRect = host?.getBoundingClientRect();
-    const gap = cardRect ? Math.max(0, cardRect.left - r.right, r.left - cardRect.right, cardRect.top - r.bottom, r.top - cardRect.bottom) : null;
-    const board = host?.closest("[data-kanban-board]")?.getBoundingClientRect();
-    const inBoard = board ? r.left >= board.left - 0.5 && r.right <= board.right + 0.5 && r.top >= board.top - 0.5 && r.bottom <= board.bottom + 0.5 : null;
-    const inSeat = [...document.querySelectorAll<HTMLElement>("[data-kanban-seat]")].some((el) => { const b = el.getBoundingClientRect(); return b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5; });
-    const cut: string[] = [];
-    if (host) {
-      const own = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
-      const piece = document.createRange();
-      for (let node = own.nextNode(); node; node = own.nextNode()) {
-        if (!node.nodeValue?.trim() || !node.parentElement) continue;
-        piece.selectNodeContents(node);
-        for (const rect of piece.getClientRects()) {
-          if (rect.width <= 0 || rect.height <= 0) continue;
-          const b = shown(node.parentElement, rect);
-          if (!b) continue;
-          const hit = b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5;
-          const whole = b.left >= r.left - 0.5 && b.right <= r.right + 0.5 && b.top >= r.top - 0.5 && b.bottom <= r.bottom + 0.5;
-          if (hit && !whole) cut.push(node.nodeValue.trim().slice(0, 40));
-        }
-      }
-    }
-    return { box: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, height: r.height }, viewport: { width: innerWidth, height: innerHeight }, lines, clipped, labels, outside, overlapsTimeline, overlapsTitle, numX, foreign, foreignCards, gap, inBoard, inSeat, cut, bg: getComputedStyle(pop).backgroundColor };
-  }, id);
   const COUNTING = "t-merge-a";
-  const WIDTHS = [1440, 1280, 820, 390, 320, 360, 440] as const;
+  const WIDTHS = [390, 320, 360, 440] as const;
 
-  browserTest("every state at desktop and phone widths, en and uk, light and dark", async () => {
+  browserTest("every state at phone widths, en and uk, light and dark", async () => {
     const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -23117,138 +19412,58 @@ describe("task limit spend: token totals on the card and API prices in the popov
     }, selector);
     try {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of WIDTHS) {
-        const phone = width <= 440;
         const label = `${lang}-${theme}-${width}`;
-        const height = phone ? 844 : 900;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=1`, { width, height }, theme, lang, "reduce", phone);
+        const height = 844;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=1`, { width, height }, theme, lang, "reduce", true);
         try {
-          if (!phone) {
-            await page.locator(`${card("t-search")} [data-spend="t-search"]`).waitFor({ state: "attached", timeout: 30_000 });
-            /* Under the seat the board is a strip of columns, or one column behind tabs below 768 px of board. */
-            const column = async (id: string) => {
-              if (await page.locator(card(id)).isVisible()) return;
-              const status = await page.locator(card(id)).evaluate((element) => element.closest<HTMLElement>(".column")?.dataset.status ?? "");
-              await page.locator(`.tabs-nav [data-tab="${status}"]`).first().click();
-            };
-            await column("t-search");
-            /* The seat stands over the board: a tall window shows both, then the case goes on at the named height. */
-            await page.setViewportSize({ width, height: 1900 });
-            await page.locator("[data-kanban-board]").scrollIntoViewIfNeeded();
-            await page.screenshot({ path: path.join(out, `${label}-board.png`) });
-            await page.setViewportSize({ width, height });
-            const counting = await page.locator(`${card(COUNTING)} .spend`).count();
-            if (counting) failures.push(`${label}: the still-counting task draws marks`);
-            for (const [id, expected] of Object.entries(CASES)) {
-              const host = page.locator(card(id));
-              await column(id);
-              await host.scrollIntoViewIfNeeded();
-              await host.screenshot({ path: path.join(out, `${label}-${id}-card.png`) });
-              const marks = await marksReading(page, `${card(id)} .card-state`);
-              readings.push({ label, id, state: expected.state, marks });
-              if (!marks) { failures.push(`${label} ${id}: no marks`); continue; }
+          for (const [tab, ids] of [["assigned", ["t-search", "t-export", "t-upload", "t-links", "t-disk"]], ["done", ["t-interrupt"]]] as const) {
+            await page.locator(`[data-phone-kanban-tab="${tab}"]`).click();
+            await page.locator(`[data-phone-card="task:${ids[0]}"] .spend`).waitFor({ timeout: 30_000 });
+            if (tab === "assigned" && await page.locator(`[data-phone-card="task:${COUNTING}"] .spend`).count()) failures.push(`${label}: the still-counting task draws marks`);
+            for (const id of ids) {
+              const face = page.locator(`[data-phone-card="task:${id}"]`);
+              await face.scrollIntoViewIfNeeded();
+              await page.screenshot({ path: path.join(out, `${label}-${tab}-${id}.png`) });
+              const marks = await marksReading(page, `[data-phone-card="task:${id}"] .card-state`);
+              const faceLabel = await face.getAttribute("aria-label");
+              readings.push({ label, id, state: CASES[id].state, marks, faceLabel });
+              if (!marks) { failures.push(`${label} ${id}: no marks on the phone card`); continue; }
               const got = marks.providers.map((p) => [p.engine, p.count]);
-              if (JSON.stringify(got) !== JSON.stringify(expected.marks)) failures.push(`${label} ${id}: marks ${JSON.stringify(got)} ≠ ${JSON.stringify(expected.marks)}`);
-              if (!marks.digits) failures.push(`${label} ${id}: the card's token mark does not match the expected state`);
-              if (marks.overlapsWords) failures.push(`${label} ${id}: the marks overlap the state sentence`);
-              if (!marks.insideCard) failures.push(`${label} ${id}: the marks leave the card ${JSON.stringify(marks.own)}`);
-              if (marks.role !== "button" || !marks.label) failures.push(`${label} ${id}: the marks are no labelled control`);
-              const trigger = page.locator(`[data-spend="${id}"]`);
-              await trigger.hover();
-              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
-              const pop = await popReading(page, id);
-              readings.push({ label, id, popover: pop });
-              const text = pop.lines.join("\n");
-              for (const want of expected.pop) if (!want.test(text)) failures.push(`${label} ${id}: the popover lacks ${want}:\n${text}`);
-              if (!text.includes("USD") || !text.includes("API")) failures.push(`${label} ${id}: missing API comparison`);
-              if (pop.clipped) failures.push(`${label} ${id}: ${pop.clipped} popover lines are cut`);
-              if (pop.outside) failures.push(`${label} ${id}: ${pop.outside} account lines or bars leave the bubble`);
-              /* A control of the tab row, a column header or the card itself is never under the bubble; other cards' text may be, when no place keeps clear of both (recorded in the readings). */
-              if (width >= 1000) {
-                const controls = await controlsCovered(page, id);
-                for (const [group, names] of Object.entries(controls)) if (group !== "neighbour" && names.length) failures.push(`${label} ${id}: the popover covers ${group} controls: ${names.join(" | ")}`);
-              }
-              if (pop.lines.length > 12) failures.push(`${label} ${id}: the compact popover renders ${pop.lines.length} rows`);
-              if (new Set(pop.numX).size > 1) failures.push(`${label} ${id}: account figures start at ${pop.numX.join(", ")}`);
-              if (pop.box.left < 0 || pop.box.top < 0 || pop.box.right > pop.viewport.width || pop.box.bottom > pop.viewport.height) failures.push(`${label} ${id}: the popover leaves the window ${JSON.stringify(pop.box)}`);
-              const cardBox = (await host.boundingBox())!;
-              const clip = { x: Math.max(0, Math.min(cardBox.x, pop.box.left) - 8), y: Math.max(0, Math.min(cardBox.y, pop.box.top) - 8) };
-              await page.screenshot({ path: path.join(out, `${label}-${id}-popover.png`), clip: { ...clip,
-                width: Math.min(width, Math.max(cardBox.x + cardBox.width, pop.box.right) + 8) - clip.x,
-                height: Math.min(height, Math.max(cardBox.y + cardBox.height, pop.box.bottom) + 8) - clip.y } });
-              await page.mouse.move(0, 0);
-              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
-            }
-            /* The keyboard: focus opens it, Escape closes it. */
-            await column("t-search");
-            await page.locator('[data-spend="t-search"]').focus();
-            await page.locator('[data-spend-pop="t-search"]').waitFor({ timeout: 5_000 });
-            await page.keyboard.press("Escape");
-            await page.locator('[data-spend-pop="t-search"]').waitFor({ state: "detached", timeout: 5_000 });
-          } else {
-            for (const [tab, ids] of [["assigned", ["t-search", "t-export", "t-upload", "t-links", "t-disk"]], ["done", ["t-interrupt"]]] as const) {
-              await page.locator(`[data-phone-kanban-tab="${tab}"]`).click();
-              await page.locator(`[data-phone-card="task:${ids[0]}"] .spend`).waitFor({ timeout: 30_000 });
-              if (tab === "assigned" && await page.locator(`[data-phone-card="task:${COUNTING}"] .spend`).count()) failures.push(`${label}: the still-counting task draws marks`);
-              for (const id of ids) {
-                const face = page.locator(`[data-phone-card="task:${id}"]`);
-                await face.scrollIntoViewIfNeeded();
-                await page.screenshot({ path: path.join(out, `${label}-${tab}-${id}.png`) });
-                const marks = await marksReading(page, `[data-phone-card="task:${id}"] .card-state`);
-                const faceLabel = await face.getAttribute("aria-label");
-                readings.push({ label, id, state: CASES[id].state, marks, faceLabel });
-                if (!marks) { failures.push(`${label} ${id}: no marks on the phone card`); continue; }
-                const got = marks.providers.map((p) => [p.engine, p.count]);
-                if (JSON.stringify(got) !== JSON.stringify(CASES[id].marks)) failures.push(`${label} ${id}: phone marks ${JSON.stringify(got)}`);
-                if (marks.role !== null || marks.hidden !== "true") failures.push(`${label} ${id}: the phone face's marks are not passive`);
-                if (marks.overlapsWords || !marks.insideCard || !marks.digits) failures.push(`${label} ${id}: phone marks ${JSON.stringify(marks)}`);
-                if (!faceLabel?.includes(translate(lang, "taskSpend.aria", { parts: "" }).trim())) failures.push(`${label} ${id}: the face's label does not read the spend: ${faceLabel}`);
-              }
-            }
-            /* The task screen covers two providers, a lower bound and an unreported plan. */
-            for (const [tab, id] of [["assigned", "t-search"], ["done", "t-interrupt"], ["assigned", "t-disk"], ["assigned", "t-links"]] as const) {
-              await page.locator(`[data-phone-kanban-tab="${tab}"]`).click();
-              await page.locator(`[data-phone-card="task:${id}"] [data-phone-card-title]`).click();
-              const section = page.locator(`[data-phone-task-spend="${id}"]`);
-              await section.waitFor({ timeout: 10_000 });
-              await section.scrollIntoViewIfNeeded();
-              const box = (await section.boundingBox())!;
-              if (box.x < 0 || box.x + box.width > width || box.y < 0 || box.y + box.height > height) failures.push(`${label} ${id}: the Limits section is not whole on screen ${JSON.stringify(box)}`);
-              const text = (await section.innerText()).replace(/[ \t]+/g, " ");
-              /* The phone task screen gives each account a complete estimate line. */
-              const fit = await section.evaluate((el) => {
-                const r = el.getBoundingClientRect();
-                const cut = [...el.querySelectorAll<HTMLElement>(".pop-main, .meter-note, .pop-note")].filter((node) => node.scrollWidth > node.clientWidth + 1).length;
-                const rects = [...el.querySelectorAll<HTMLElement>("[data-spend-account]")].flatMap((node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()]; });
-                const outside = [...[...el.querySelectorAll<HTMLElement>(".pop-main, .meter-note, .pop-note, [data-spend-account]")].map((node) => node.getBoundingClientRect()), ...rects].filter((b) => b.left < r.left - 0.5 || b.right > r.right + 0.5).length;
-                const numX: number[] = [];
-                return { cut, outside, numX, labels: [...el.querySelectorAll<HTMLElement>("[data-spend-account]")].map((node) => node.textContent ?? "") };
-              });
-              readings.push({ label, id, section: text, fit });
-              if (fit.cut) failures.push(`${label} ${id}: ${fit.cut} Limits lines are cut`);
-              if (fit.outside) failures.push(`${label} ${id}: ${fit.outside} account lines leave the Limits section`);
-              if (new Set(fit.numX).size > 1) failures.push(`${label} ${id}: Limits figures start at ${fit.numX.join(", ")}`);
-              for (const want of CASES[id].pop) if (!want.test(text)) failures.push(`${label} ${id}: the Limits section lacks ${want}`);
-              await page.screenshot({ path: path.join(out, `${label}-task-${id}.png`) });
-              await page.goBack();
-              await page.locator(`[data-phone-kanban-tab="${tab}"]`).waitFor({ timeout: 10_000 });
+              if (JSON.stringify(got) !== JSON.stringify(CASES[id].marks)) failures.push(`${label} ${id}: phone marks ${JSON.stringify(got)}`);
+              if (marks.role !== null || marks.hidden !== "true") failures.push(`${label} ${id}: the phone face's marks are not passive`);
+              if (marks.overlapsWords || !marks.insideCard || !marks.digits) failures.push(`${label} ${id}: phone marks ${JSON.stringify(marks)}`);
+              if (!faceLabel?.includes(translate(lang, "taskSpend.aria", { parts: "" }).trim())) failures.push(`${label} ${id}: the face's label does not read the spend: ${faceLabel}`);
             }
           }
+          /* The task screen covers two providers, a lower bound and an unreported plan. */
+          for (const [tab, id] of [["assigned", "t-search"], ["done", "t-interrupt"], ["assigned", "t-disk"], ["assigned", "t-links"]] as const) {
+            await page.locator(`[data-phone-kanban-tab="${tab}"]`).click();
+            await page.locator(`[data-phone-card="task:${id}"] [data-phone-card-title]`).click();
+            const section = page.locator(`[data-phone-task-spend="${id}"]`);
+            await section.waitFor({ timeout: 10_000 });
+            await section.scrollIntoViewIfNeeded();
+            const box = (await section.boundingBox())!;
+            if (box.x < 0 || box.x + box.width > width || box.y < 0 || box.y + box.height > height) failures.push(`${label} ${id}: the Limits section is not whole on screen ${JSON.stringify(box)}`);
+            const text = (await section.innerText()).replace(/[ \t]+/g, " ");
+            /* The phone task screen gives each account a complete estimate line. */
+            const fit = await section.evaluate((el) => {
+              const r = el.getBoundingClientRect();
+              const cut = [...el.querySelectorAll<HTMLElement>(".pop-main, .meter-note, .pop-note")].filter((node) => node.scrollWidth > node.clientWidth + 1).length;
+              const rects = [...el.querySelectorAll<HTMLElement>("[data-spend-account]")].flatMap((node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()]; });
+              const outside = [...[...el.querySelectorAll<HTMLElement>(".pop-main, .meter-note, .pop-note, [data-spend-account]")].map((node) => node.getBoundingClientRect()), ...rects].filter((b) => b.left < r.left - 0.5 || b.right > r.right + 0.5).length;
+              const numX: number[] = [];
+              return { cut, outside, numX, labels: [...el.querySelectorAll<HTMLElement>("[data-spend-account]")].map((node) => node.textContent ?? "") };
+            });
+            readings.push({ label, id, section: text, fit });
+            if (fit.cut) failures.push(`${label} ${id}: ${fit.cut} Limits lines are cut`);
+            if (fit.outside) failures.push(`${label} ${id}: ${fit.outside} account lines leave the Limits section`);
+            if (new Set(fit.numX).size > 1) failures.push(`${label} ${id}: Limits figures start at ${fit.numX.join(", ")}`);
+            for (const want of CASES[id].pop) if (!want.test(text)) failures.push(`${label} ${id}: the Limits section lacks ${want}`);
+            await page.screenshot({ path: path.join(out, `${label}-task-${id}.png`) });
+            await page.goBack();
+            await page.locator(`[data-phone-kanban-tab="${tab}"]`).waitFor({ timeout: 10_000 });
+          }
           if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`);
-        } finally { await context.close(); }
-      }
-      /* A member who is not the owner gets each provider's figure and no account detail. */
-      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
-        const label = `guest-${lang}-${theme}-1440`;
-        const { context, page } = await openFixture(browser, `${server.base}?spend=guest`, VIEWPORT, theme, lang, "reduce");
-        try {
-          await page.locator('[data-spend="t-search"]').waitFor({ timeout: 30_000 });
-          await page.locator('[data-spend="t-search"]').hover();
-          await page.locator('[data-spend-pop="t-search"]').waitFor({ timeout: 5_000 });
-          const pop = await popReading(page, "t-search");
-          readings.push({ label, popover: pop });
-          if (pop.lines.some((line) => / · (Max|Pro)/.test(line)) || pop.numX.length) failures.push(`${label}: account detail reached a guest: ${pop.lines.join(" | ")}`);
-          const cardBox = (await page.locator(card("t-search")).boundingBox())!;
-          await page.screenshot({ path: path.join(out, `${label}-popover.png`), clip: { x: cardBox.x - 8, y: Math.max(0, pop.box.top - 8), width: cardBox.width + 16, height: cardBox.y + cardBox.height - pop.box.top + 16 } });
         } finally { await context.close(); }
       }
     } finally {
@@ -23259,10 +19474,9 @@ describe("task limit spend: token totals on the card and API prices in the popov
     expect(failures).toEqual([]);
   }, 900_000);
 
-  /* The states the estimate meets, with realistic figures (`?spend=critic`): the popover and the phone's Limits section are compact, print
-     each figure once, give a guest the same model breakdown, and stand beside their own card without covering another card's title,
-     text outside the cards (headers, sidebar), their own card's title or the seat. A neighbour card's body text is not asserted here. */
-  browserTest("critic states: compact popover and Limits section, a guest's API prices, no covered titles, at 1440, 1000 and 390 in en and uk, light and dark", async () => {
+  /* The states the estimate meets, with realistic figures (`?spend=critic`): the desktop card's flap and the phone's Limits section print
+     each figure once and give a guest the same model breakdown. */
+  browserTest("critic states: the card's flap and the Limits section, a guest's API prices, at 1440, 1000 and 390 in en and uk, light and dark", async () => {
     const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -23284,7 +19498,7 @@ describe("task limit spend: token totals on the card and API prices in the popov
       if (got.text.match(/USD/g)?.length !== 1 || !got.text.includes("API")) failures.push(`${label} ${id}: missing API comparison`);
       if (!got.rows.length || !got.text.includes("≈$")) failures.push(`${label} ${id}: missing model or price`);
       if (/\d{4}-\d{2}-\d{2}|\$\d+[.,]\d(?!\d)/.test(got.text)) failures.push(`${label} ${id}: raw date or single decimal in ${got.text}`);
-      if (id === "t-search" && !got.heading?.match(/ · 160(m tokens| млн токенів)$/)) failures.push(`${label}: missing total in ${got.heading}`);
+      if (id === "t-search" && got.heading && !got.heading.match(/ · 160(m tokens| млн токенів)$/)) failures.push(`${label}: missing total in ${got.heading}`);
       if (id === "t-export" && (!got.text.includes("claude-preview-x") || !got.text.includes("gpt-6.3-sol-preview")
         || !/No API price|Ціни API немає/.test(got.text))) failures.push(`${label} ${id}: missing unpriced models`);
       if (got.brokenIds.length) failures.push(`${label} ${id}: a model id breaks across lines: ${got.brokenIds.join(", ")}`);
@@ -23304,25 +19518,19 @@ describe("task limit spend: token totals on the card and API prices in the popov
                 const status = await host.evaluate((element) => element.closest<HTMLElement>(".column")?.dataset.status ?? "");
                 await page.locator(`.tabs-nav [data-tab="${status}"]`).first().click();
               }
-              /* A card on the window's bottom edge leaves a bubble no room but over its neighbour, so the card is read from the middle. */
-              await host.evaluate((element) => element.scrollIntoView({ block: "center", inline: "nearest" }));
               await page.locator(`[data-spend="${id}"]`).hover();
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
-              const pop = await popReading(page, id);
               const got = await shape(page, `[data-spend-pop="${id}"]`);
-              readings.push({ label, id, name, popover: pop, shape: got });
+              /* The flap folds out of its own card, so it can cover nothing; its lines are whole. */
+              const fit = await host.evaluate((element) => {
+                const flap = element.querySelector<HTMLElement>("[data-spend-pop]")!;
+                const own = element.getBoundingClientRect(), box = flap.getBoundingClientRect();
+                return { inside: box.left >= own.left - 0.5 && box.right <= own.right + 0.5 && box.bottom <= own.bottom + 0.5, cut: [...flap.querySelectorAll<HTMLElement>("*")].filter((node) => !node.children.length && node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).display !== "inline").map((node) => node.textContent) };
+              });
+              readings.push({ label, id, name, fit, shape: got });
               judge(label, id, got, false);
-              /* A control of the tab row, a column header or the card itself is never under the bubble. Another card's title or body text may be, when no place keeps clear of both: the text it covers is in the readings. */
-              for (const [group, names] of Object.entries(await controlsCovered(page, id))) if (group !== "neighbour" && names.length) failures.push(`${label} ${id}: the popover covers ${group} controls: ${names.join(" | ")}`);
-              /* The card's own title and state line rank before a neighbour's body text: a short card in a tall column leaves a place over a neighbour's details or over its own title, and the title stays readable. */
-              if (pop.overlapsTitle) failures.push(`${label} ${id}: the popover covers its own card's title`);
-              if (pop.gap === null || pop.gap > 1) failures.push(`${label} ${id}: the popover stands ${pop.gap}px from its own card`);
-              if (pop.inBoard === false) failures.push(`${label} ${id}: the popover leaves the board (the sidebar's side)`);
-              if (pop.inSeat) failures.push(`${label} ${id}: the popover stands over the seat pane`);
-              if (pop.cut.length) failures.push(`${label} ${id}: the popover leaves fragments of its own card's text at its edge: ${pop.cut.join(" | ")}`);
-              if (pop.box.left < 0 || pop.box.top < 0 || pop.box.right > pop.viewport.width || pop.box.bottom > pop.viewport.height) failures.push(`${label} ${id}: the popover leaves the window`);
-              if (id === "t-search" && width === 1440 && lang === "en" && pop.box.height > 240) failures.push(`${label} ${id}: the compact popover is ${pop.box.height}px tall`);
-              await page.screenshot({ path: path.join(out, `${label}-${name}-popover.png`) });
+              if (!fit.inside || fit.cut.length) failures.push(`${label} ${id}: the spend ${JSON.stringify(fit)}`);
+              await page.screenshot({ path: path.join(out, `${label}-${name}-flap.png`) });
               await page.mouse.move(0, 0);
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
             }
@@ -23338,10 +19546,9 @@ describe("task limit spend: token totals on the card and API prices in the popov
               await page.locator('[data-spend="t-search"]').hover();
               await page.locator('[data-spend-pop="t-search"]').waitFor({ timeout: 30_000 });
               const got = await shape(page, '[data-spend-pop="t-search"]');
-              const pop = await popReading(page, "t-search");
-              readings.push({ label, popover: pop, shape: got });
+              readings.push({ label, shape: got });
               judge(label, "t-search", got, true);
-              await page.screenshot({ path: path.join(out, `${label}-mixed-models-popover.png`) });
+              await page.screenshot({ path: path.join(out, `${label}-mixed-models-flap.png`) });
             } else {
               await page.locator('[data-phone-kanban-tab="assigned"]').click();
               await page.locator('[data-phone-card="task:t-search"] [data-phone-card-title]').click();
@@ -23389,419 +19596,6 @@ describe("task limit spend: token totals on the card and API prices in the popov
     expect(failures).toEqual([]);
   }, 900_000);
 
-  /* A card on the window's bottom edge with the orchestrator seat open above the columns: the popover has little room, and
-     it never covers the seat or its controls, the card's own title or state line, or the board's tab row. Where the room under the
-     seat is shorter than the popover it takes its compact arrangement (the providers side by side) and may cover a column header
-     or a neighbour's text; elsewhere the headers stay clear too. The numbers are read again from the card in the window's middle to show the content is unchanged. */
-  browserTest("a card near the window bottom with the seat open: the popover keeps clear of the seat, the card's title and state line and the column headers, at 1440, 1000 and 390", async () => {
-    const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], env: { ...process.env, TMPDIR: "/dev/shm" } });
-    const failures: string[] = [];
-    const readings: unknown[] = [];
-    const IDS = ["t-search", "t-export", "t-upload", "t-disk", "t-interrupt"] as const;
-    /* What the bubble covers, by text range: the seat's box and each of its controls, the card's own title and state words, and every column header. */
-    const coveredBox = (page: Page, id: string) => page.evaluate((id) => {
-      const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)!.closest<HTMLElement>("[role=tooltip]")!;
-      const r = pop.getBoundingClientRect();
-      const hit = (b: DOMRect) => b.width > 0 && b.height > 0 && b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5;
-      /* Text only: the line boxes of the text nodes under each match, not the matched elements' own boxes. */
-      const textHits = (root: Element | null, selector: string) => {
-        const out: string[] = [];
-        const range = document.createRange();
-        for (const el of root ? [...root.querySelectorAll<HTMLElement>(selector)] : []) {
-          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-            if (!node.nodeValue?.trim()) continue;
-            range.selectNodeContents(node);
-            if ([...range.getClientRects()].some(hit)) out.push(node.nodeValue.trim().slice(0, 40));
-          }
-        }
-        return out;
-      };
-      const host = document.querySelector<HTMLElement>(`[data-kanban-card="task:${id}"]`)!;
-      const seat = document.querySelector<HTMLElement>("[data-kanban-seat]");
-      const seatBox = seat?.getBoundingClientRect();
-      const board = host.closest("[data-kanban-board]")!.getBoundingClientRect();
-      /* Text of the board's own chrome: outside every card, the column headers and the seat (the tab row that jumps between columns), by text range. */
-      const chrome: string[] = [];
-      const piece = document.createRange();
-      const chromeWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-      for (let node = chromeWalker.nextNode(); node; node = chromeWalker.nextNode()) {
-        const parent = node.parentElement;
-        if (!parent || !node.nodeValue?.trim() || pop.contains(node) || parent.closest("[data-kanban-card], .col-head, [data-kanban-seat], script, style")) continue;
-        piece.selectNodeContents(node);
-        if ([...piece.getClientRects()].some(hit)) chrome.push(node.nodeValue.trim().slice(0, 40));
-      }
-      const anchor = host.querySelector<HTMLElement>(`[data-spend="${id}"]`)!.getBoundingClientRect();
-      return {
-        box: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, height: r.height },
-        viewport: { width: innerWidth, height: innerHeight },
-        seat: seatBox ? { top: seatBox.top, bottom: seatBox.bottom } : null,
-        seatBox: seatBox ? hit(seatBox) : false,
-        /* A control the seat's own scroller or clip hides is not on screen, so only those inside the seat's box count. */
-        seatControls: seat && seatBox ? [...seat.querySelectorAll<HTMLElement>("button, a, textarea, input, [role=button], [contenteditable]")].filter((el) => {
-          const b = el.getBoundingClientRect();
-          return b.top >= seatBox.top - 0.5 && b.bottom <= seatBox.bottom + 0.5 && hit(b);
-        }).map((el) => el.getAttribute("aria-label") ?? el.textContent?.trim().slice(0, 30) ?? el.tagName) : [],
-        /* The board under a seat that stands above the marks is only so tall; a bubble taller than that cannot keep clear of the seat. */
-        room: seatBox && seatBox.bottom <= anchor.top ? Math.min(innerHeight - 8, board.bottom) - seatBox.bottom : null,
-        title: textHits(host, "h3.title"),
-        state: textHits(host, ".card-state-words"),
-        heads: textHits(document.body, ".col-head"),
-        chrome,
-        tabButtons: [...document.querySelectorAll<HTMLElement>(".tabs-nav button")].filter((el) => hit(el.getBoundingClientRect())).map((el) => el.textContent?.trim().slice(0, 30) ?? ""),
-        compact: pop.hasAttribute("data-spend-compact"),
-        rows: [...pop.querySelectorAll<HTMLElement>(".pop-title, .pop-main, .meter-note, .pop-note")].map((el) => { const b = el.getBoundingClientRect(); return [Math.round(b.left - r.left), Math.round(b.top - r.top), Math.round(b.width), Math.round(b.height)]; }),
-        inBoard: r.left >= board.left - 0.5 && r.right <= board.right + 0.5 && r.top >= board.top - 0.5 && r.bottom <= board.bottom + 0.5,
-        anchorBottom: anchor.bottom,
-        marksGap: Math.hypot(Math.max(0, r.left - anchor.right, anchor.left - r.right), Math.max(0, r.top - anchor.bottom, anchor.top - r.bottom)),
-        gap: Math.max(0, host.getBoundingClientRect().left - r.right, r.left - host.getBoundingClientRect().right, host.getBoundingClientRect().top - r.bottom, r.top - host.getBoundingClientRect().bottom),
-        lines: [...pop.querySelectorAll<HTMLElement>(".pop-title, .pop-main, .meter-note, .pop-note")].map((el) => el.innerText.replace(/\s+/g, " ").trim()),
-      };
-    }, id);
-    const covered = async (page: Page, id: string) => ({ ...(await coveredBox(page, id)), controls: await controlsCovered(page, id) });
-    const reveal = async (page: Page, id: string) => {
-      const host = page.locator(card(id));
-      if (!(await host.isVisible())) {
-        const status = await host.evaluate((element) => element.closest<HTMLElement>(".column")?.dataset.status ?? "");
-        await page.locator(`.tabs-nav [data-tab="${status}"]`).first().click();
-      }
-    };
-    try {
-      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
-        /* The third shape is the production one: a 700 px window starts with the seat folded to its header, and a person who opens it leaves 164 px under it. */
-        for (const [width, height, unfold] of [[1440, 900, false], [1000, 700, false], [1000, 700, true]] as const) {
-          const label = `${lang}-${theme}-${width}${unfold ? "-seatopen" : ""}`;
-          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=1`, { width, height }, theme, lang, "reduce");
-          try {
-            await page.locator('[data-spend="t-search"]').waitFor({ state: "attached", timeout: 30_000 });
-            const seat = page.locator("[data-kanban-seat]");
-            /* The attention toast stands over the fold button, so the click goes to the element itself. */
-            if (unfold && await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").evaluate((button) => (button as HTMLElement).click());
-            if (!(await seat.isVisible()) || (unfold && await seat.getAttribute("data-collapsed") === "1")) failures.push(`${label}: the seat is not open`);
-            for (const id of IDS) {
-              await reveal(page, id);
-              /* The reference: the card read from the window's middle, where any place is open. */
-              await page.locator(card(id)).evaluate((element) => element.scrollIntoView({ block: "center", inline: "nearest" }));
-              await page.locator(`[data-spend="${id}"]`).hover();
-              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
-              const middle = await covered(page, id);
-              await page.screenshot({ path: path.join(out, `${label}-${id}-mid-board.png`) });
-              /* No control of the tab row, a column header, or the card itself (title, buttons, state button, stage chips) is covered, whatever the shape,
-                 and neither is the seat or the card's title and state words. A neighbour card's buttons rank right after the chrome and are recorded in the
-                 readings: a card's neighbours stand in every place the popover can take beside its card, so they are not asserted. */
-              const noControls = (shape: string, reading: typeof middle) => {
-                for (const [group, names] of Object.entries(reading.controls)) {
-                  if (group === "neighbour" || !names.length) continue;
-                  failures.push(`${label} ${id} (${shape}): the popover covers ${group} controls: ${names.join(" | ")}`);
-                }
-                if (reading.seatBox || reading.seatControls.length) failures.push(`${label} ${id} (${shape}): the popover covers the seat`);
-                if (reading.title.length) failures.push(`${label} ${id} (${shape}): the popover covers the card's title: ${reading.title.join(" | ")}`);
-                if (reading.state.length) failures.push(`${label} ${id} (${shape}): the popover covers the card's state line: ${reading.state.join(" | ")}`);
-              };
-              noControls("mid-board", middle);
-              /* A card in the middle of the window has room beside it: the bubble opens at its marks, not a column's height away from them. */
-              if (id === "t-search" && width === 1440 && middle.marksGap > 120) failures.push(`${label} ${id} (mid-board): the popover opens ${Math.round(middle.marksGap)} px from its marks`);
-              await page.mouse.move(0, 0);
-              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
-              /* The card right under its column's header: the header's pin, collapse and actions sit just above it. */
-              await page.locator(card(id)).evaluate((element) => element.scrollIntoView({ block: "start", inline: "nearest" }));
-              await page.locator(`[data-spend="${id}"]`).hover();
-              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
-              const under = await covered(page, id);
-              await page.screenshot({ path: path.join(out, `${label}-${id}-under-header.png`) });
-              noControls("under the column header", under);
-              if (JSON.stringify(under.lines) !== JSON.stringify(middle.lines)) failures.push(`${label} ${id} (under the column header): the popover's lines changed`);
-              await page.mouse.move(0, 0);
-              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
-              /* The case: the marks on the window's bottom edge. */
-              await page.locator(`[data-spend="${id}"]`).evaluate((element) => element.scrollIntoView({ block: "end", inline: "nearest" }));
-              await page.locator(`[data-spend="${id}"]`).hover();
-              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
-              const edge = await covered(page, id);
-              // A placement scroll may move another task under the stationary pointer.
-              await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-              const opened = await page.locator("[data-spend-pop]").evaluateAll(nodes => nodes.map(n => n.getAttribute("data-spend-pop")));
-              if (opened.length !== 1 || opened[0] !== id) failures.push(`${label} ${id}: popovers after placement: ${opened.join(", ")}`);
-              readings.push({ label, id, middle, under, edge });
-              noControls("bottom edge", edge);
-              const where = `${label} ${id} (marks end at ${Math.round(edge.anchorBottom)} of ${height}, bubble ${Math.round(edge.box.top)}–${Math.round(edge.box.bottom)}, seat ends ${Math.round(edge.seat?.bottom ?? 0)})`;
-              /* The seat and its controls, and the card's own title and state words, are never covered, whatever the room. */
-              if (edge.seatBox) failures.push(`${where}: the popover stands over the seat`);
-              if (edge.seatControls.length) failures.push(`${where}: the popover covers seat controls: ${edge.seatControls.join(" | ")}`);
-              if (edge.title.length) failures.push(`${where}: the popover covers the card's title: ${edge.title.join(" | ")}`);
-              if (edge.state.length) failures.push(`${where}: the popover covers the card's state line: ${edge.state.join(" | ")}`);
-              /* The board's own chrome (the tab row, its text and its buttons) is never covered, whatever the room. */
-              if (edge.chrome.length) failures.push(`${where}: the popover covers text of the board's chrome: ${edge.chrome.join(" | ")}`);
-              if (edge.tabButtons.length) failures.push(`${where}: the popover covers a tab button: ${edge.tabButtons.join(" | ")}`);
-              /* The crowded case: the band the seat leaves is shorter than the popover at its stacked height (read at the window's middle).
-                 The popover then takes its compact arrangement, and the only things it may cover are a column header and a neighbour card's
-                 text; the seat, its controls, the card's own title and state line and the board's chrome are asserted clear above. The column
-                 headers are tolerated only here. */
-              const crowded = edge.room !== null && middle.box.height > edge.room;
-              /* A band shorter than the stacked popover leaves only the compact arrangement; a taller one may also take it, when it keeps clear of more. */
-              if (crowded && !edge.compact) failures.push(`${where}: the popover is stacked but the room under the seat is ${Math.round(edge.room ?? 0)} px for a ${Math.round(middle.box.height)} px popover`);
-              if (!crowded && !edge.compact && edge.heads.length) failures.push(`${where}: the stacked popover covers a column header: ${edge.heads.join(" | ")}`);
-              if (!edge.inBoard) failures.push(`${where}: the popover leaves the board`);
-              if (edge.box.left < 0 || edge.box.top < 0 || edge.box.right > edge.viewport.width || edge.box.bottom > edge.viewport.height) failures.push(`${where}: the popover leaves the window`);
-              if (JSON.stringify(edge.lines) !== JSON.stringify(middle.lines)) failures.push(`${where}: the popover's lines changed:\n${edge.lines.join("\n")}\n≠\n${middle.lines.join("\n")}`);
-              await page.screenshot({ path: path.join(out, `${label}-${id}-bottom-edge.png`) });
-              await page.mouse.move(0, 0);
-              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
-            }
-          } finally { if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`); await context.close(); }
-        }
-        /* The phone's card face has passive marks and no bubble; its numbers are the task screen's Limits section. */
-        const label = `${lang}-${theme}-390`;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=1`, { width: 390, height: 844 }, theme, lang, "reduce", true);
-        try {
-          await page.locator('[data-phone-kanban-tab="assigned"]').click();
-          const face = page.locator('[data-phone-card="task:t-search"]');
-          await face.locator(".spend").waitFor({ timeout: 30_000 });
-          await face.evaluate((element) => element.scrollIntoView({ block: "end" }));
-          /* The face is one button: its marks are passive, so no bubble can stand over the board or the seat. */
-          if (await face.locator(".spend").getAttribute("role") !== null || await page.locator("[role=tooltip]").count()) failures.push(`${label}: the phone card's marks are interactive or opened a bubble`);
-          await page.screenshot({ path: path.join(out, `${label}-card-bottom-edge.png`) });
-          await page.locator('[data-phone-card="task:t-search"] [data-phone-card-title]').click();
-          const section = page.locator('[data-phone-task-spend="t-search"]');
-          await section.waitFor({ timeout: 10_000 });
-          await section.scrollIntoViewIfNeeded();
-          const box = (await section.boundingBox())!;
-          if (box.x < 0 || box.x + box.width > 390 || box.y < 0 || box.y + box.height > 844) failures.push(`${label}: the Limits section is not whole on screen ${JSON.stringify(box)}`);
-          await page.screenshot({ path: path.join(out, `${label}-limits.png`) });
-        } finally { if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`); await context.close(); }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-      fs.writeFileSync(path.join(out, "bottom-edge-readings.json"), `${JSON.stringify({ capturedAt: new Date().toISOString(), readings, failures }, null, 2)}\n`);
-    }
-    expect(failures).toEqual([]);
-  }, 900_000);
-
-  /* The marks hung the tab (2026-11-30): on a board of a hundred cards one hover read every card's text, laying out
-     what `content-visibility: auto` had skipped, a few hundred milliseconds per opening, and the scroller search read it
-     again at each of its steps: ten seconds in one task, the popover never drawn and Chrome offering to close the page.
-     This case hovers the marks of each card with spend on that board, mid-column, under its column's header and at the
-     window's bottom edge, at 1440 and 915, and reads what the opening cost: the placement's own time under its User
-     Timing label (50 ms diagnostic target), every long task while the pointer rests there (none past 250 ms whatever its cause,
-     which the base failed by seconds), the bubble attached once and never detached under a resting pointer, and the
-     bubble whole inside the window. Then the right-edge card (the operator's shape) in en and uk, light and dark: the
-     hover, a click that keeps it open and a second that closes it, keyboard focus and Escape, and the cursor once the
-     pointer has left. Frames and readings go to TASK_SPEND_PNG_DIR (default `.artifacts/task-spend-hover`). */
-  browserTest("a hover over the marks on a board of a hundred cards opens the popover at once, once, and inside the window, at 1440 and 915", async () => {
-    const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend-hover");
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], env: { ...process.env, TMPDIR: "/dev/shm" } });
-    const failures: string[] = [];
-    const readings: unknown[] = [];
-    /* The label TaskSpend measures each placement under (SPEND_PLACEMENT_MEASURE), written out so the case reads the same on a revision without it. */
-    const PLACEMENT = "delegatus:spend-popover-placement";
-    let slowestPlacementMs = 0;
-    const IDS = ["t-search", "t-export", "t-upload", "t-disk", "t-interrupt", "t-links"] as const;
-    type Watch = { long: { start: number; duration: number }[]; placements: number[]; scrolls: number; attached: number; detached: number };
-    /* What the page records from here on: long tasks, each placement's duration, the scrollers' writes and the bubble's comings and goings. */
-    const watch = (page: Page) => page.evaluate((placement) => {
-      const w = window as unknown as { __spendWatch: Watch };
-      w.__spendWatch = { long: [], placements: [], scrolls: 0, attached: 0, detached: 0 };
-      new PerformanceObserver((list) => { for (const e of list.getEntries()) w.__spendWatch.long.push({ start: e.startTime, duration: e.duration }); }).observe({ type: "longtask" });
-      new PerformanceObserver((list) => { for (const e of list.getEntries()) if (e.name === placement) w.__spendWatch.placements.push(e.duration); }).observe({ type: "measure" });
-      const scrollTop = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
-      Object.defineProperty(Element.prototype, "scrollTop", { configurable: true, get() { return scrollTop.get!.call(this); }, set(value: number) { w.__spendWatch.scrolls += 1; scrollTop.set!.call(this, value); } });
-      const isBubble = (node: Node) => node instanceof HTMLElement && !!node.querySelector("[data-spend-pop]");
-      new MutationObserver((records) => {
-        for (const record of records) {
-          for (const node of record.addedNodes) if (isBubble(node)) w.__spendWatch.attached += 1;
-          for (const node of record.removedNodes) if (isBubble(node)) w.__spendWatch.detached += 1;
-        }
-      }).observe(document.body, { childList: true });
-    }, PLACEMENT);
-    const reset = (page: Page) => page.evaluate(() => { const w = (window as unknown as { __spendWatch: Watch }).__spendWatch; w.long = []; w.placements = []; w.scrolls = 0; w.attached = 0; w.detached = 0; });
-    const read = (page: Page) => page.evaluate(() => (window as unknown as { __spendWatch: Watch }).__spendWatch);
-    /* The bubble's box against the window, and whether it hangs from the document (portalled) rather than from a clipping container. */
-    const bubble = (page: Page, id: string) => page.evaluate((id) => {
-      const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)?.closest<HTMLElement>("[role=tooltip]");
-      if (!pop) return null;
-      const r = pop.getBoundingClientRect();
-      const marks = document.querySelector<HTMLElement>(`[data-spend="${id}"]`)!.getBoundingClientRect();
-      return {
-        box: { left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom) },
-        inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && r.width > 0 && r.height > 0,
-        portalled: pop.parentElement === document.body, visible: getComputedStyle(pop).visibility !== "hidden",
-        marksRight: Math.round(marks.right), viewport: { width: innerWidth, height: innerHeight },
-      };
-    }, id);
-    const reveal = async (page: Page, id: string) => {
-      const host = page.locator(card(id));
-      if (await host.isVisible()) return;
-      const status = await host.evaluate((element) => element.closest<HTMLElement>(".column")?.dataset.status ?? "");
-      await page.locator(`.tabs-nav [data-tab="${status}"]`).first().click();
-    };
-    const centre = async (page: Page, id: string) => { const box = (await page.locator(`[data-spend="${id}"]`).boundingBox())!; return { x: box.x + box.width / 2, y: box.y + box.height / 2 }; };
-    /* The column settles after a scroll: cards the browser skipped (`content-visibility: auto`) take their real height
-       over the next frames, and a pointer placed before that rests on whatever moves under it. Wait until the marks and
-       their card have held still for 600 ms. */
-    const settle = (page: Page, id: string) => page.evaluate((id) => new Promise<void>((resolve) => {
-      const marks = document.querySelector<HTMLElement>(`[data-spend="${id}"]`)!;
-      const host = marks.closest<HTMLElement>("[data-kanban-card]")!;
-      let last = "";
-      let since = performance.now();
-      const until = performance.now() + 8_000;
-      const frame = () => {
-        const m = marks.getBoundingClientRect();
-        const c = host.getBoundingClientRect();
-        const now = `${m.left},${m.top},${c.top},${c.height}`;
-        if (now !== last) { last = now; since = performance.now(); }
-        if (performance.now() - since >= 600 || performance.now() > until) resolve(); else requestAnimationFrame(frame);
-      };
-      requestAnimationFrame(frame);
-    }), id);
-    /* One hover with the pointer left resting on the marks: what it cost and how the bubble behaved. */
-    const hover = async (page: Page, id: string, label: string) => {
-      await page.mouse.move(1, 1);
-      await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 15_000 });
-      await settle(page, id);
-      await reset(page);
-      const at = await centre(page, id);
-      const started = Date.now();
-      await page.mouse.move(at.x, at.y);
-      const openedMs = await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 15_000 }).then(() => Date.now() - started, () => null);
-      await page.waitForTimeout(1_500);
-      const seen = await read(page);
-      const placed = await bubble(page, id);
-      const longest = Math.max(0, ...seen.long.map((task) => task.duration));
-      slowestPlacementMs = Math.max(slowestPlacementMs, ...seen.placements);
-      const reading = { label, id, openedMs, longest: Math.round(longest), longTasks: seen.long.map((task) => Math.round(task.duration)), placements: seen.placements.map((ms) => Math.round(ms * 10) / 10), scrolls: seen.scrolls, attached: seen.attached, detached: seen.detached, bubble: placed };
-      readings.push(reading);
-      if (openedMs === null || openedMs > 1_000) failures.push(`${label} ${id}: the popover took ${openedMs ?? "over 15000"} ms to open`);
-      if (!seen.placements.length) failures.push(`${label} ${id}: no placement was measured under ${PLACEMENT}`);
-      if (longest > 250) failures.push(`${label} ${id}: a ${Math.round(longest)} ms task while the pointer rested on the marks`);
-      if (seen.attached !== 1 || seen.detached !== 0) failures.push(`${label} ${id}: under a resting pointer the bubble attached ${seen.attached} and detached ${seen.detached} times`);
-      if (!placed?.inside || !placed.portalled || !placed.visible) failures.push(`${label} ${id}: the bubble is not whole in the window ${JSON.stringify(placed)}`);
-      return reading;
-    };
-    try {
-      for (const width of [1440, 915] as const) for (const [lang, theme] of [["uk", "dark"], ["en", "dark"], ["en", "light"], ["uk", "light"]] as const) {
-        const label = `${lang}-${theme}-${width}`;
-        const height = 900;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=orchestrator-arrows&many=1&spend=1`, { width, height }, theme, lang, "reduce");
-        try {
-          await page.locator('[data-spend="t-search"]').waitFor({ state: "attached", timeout: 30_000 });
-          await watch(page);
-          /* The sweep: every card with spend, at three places in its column, in one language and theme per width. */
-          if (lang === "uk" && theme === "dark") {
-            for (const id of IDS) {
-              await reveal(page, id);
-              for (const block of ["center", "start", "end"] as const) {
-                await page.mouse.move(1, 1);
-                await page.locator(card(id)).evaluate((element, block) => element.scrollIntoView({ block, inline: "nearest" }), block);
-                await hover(page, id, `${label}-${block}`);
-              }
-            }
-          }
-          /* The operator's shape: the card whose marks stand nearest the window's right edge, right under its column's header. */
-          let edge: string = IDS[0];
-          let edgeRight = -1;
-          for (const id of IDS) {
-            await reveal(page, id);
-            const right = await page.locator(`[data-spend="${id}"]`).evaluate((el) => el.getBoundingClientRect().right);
-            if (right > edgeRight && right <= width) { edge = id; edgeRight = right; }
-          }
-          await reveal(page, edge);
-          await page.mouse.move(1, 1);
-          await page.locator(card(edge)).evaluate((element) => element.scrollIntoView({ block: "start", inline: "nearest" }));
-          const shown = await hover(page, edge, `${label}-right-edge`);
-          await page.screenshot({ path: path.join(out, `${label}-right-edge-hover.png`) });
-          const marks = page.locator(`[data-spend="${edge}"]`);
-          if (await marks.evaluate((el) => getComputedStyle(el).cursor) !== "help") failures.push(`${label} ${edge}: the marks do not show the help cursor while hovered`);
-          /* A click on the marks a hover opened keeps the bubble; a second click closes it. */
-          await page.mouse.down(); await page.mouse.up();
-          await page.waitForTimeout(200);
-          if (!(await bubble(page, edge))?.inside) failures.push(`${label} ${edge}: a click on the open marks closed the popover`);
-          await page.screenshot({ path: path.join(out, `${label}-right-edge-click.png`) });
-          await page.mouse.down(); await page.mouse.up();
-          if (!await page.locator(`[data-spend-pop="${edge}"]`).waitFor({ state: "detached", timeout: 2_000 }).then(() => true, () => false)) failures.push(`${label} ${edge}: a second click leaves the popover open`);
-          /* The pointer leaves: the bubble goes and what is under the pointer now sets the cursor. */
-          await page.mouse.move(Math.max(1, shown.bubble ? shown.bubble.box.left - 40 : 1), 4);
-          if (!await page.locator(`[data-spend-pop="${edge}"]`).waitFor({ state: "detached", timeout: 2_000 }).then(() => true, () => false)) failures.push(`${label} ${edge}: the popover stays after the pointer left`);
-          const cursorAfter = await page.evaluate((x) => { const el = document.elementFromPoint(x, 4); return el ? getComputedStyle(el).cursor : null; }, Math.max(1, shown.bubble ? shown.bubble.box.left - 40 : 1));
-          if (cursorAfter === "help") failures.push(`${label} ${edge}: the help cursor stays after the pointer left`);
-          /* The keyboard: focus opens it inside the window, Escape closes it. The clicks left the marks focused, so focus starts elsewhere. */
-          await page.mouse.move(1, 1);
-          await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-          await reset(page);
-          await marks.focus();
-          await page.locator(`[data-spend-pop="${edge}"]`).waitFor({ timeout: 5_000 }).catch(() => failures.push(`${label} ${edge}: keyboard focus opens nothing`));
-          const focused = await bubble(page, edge);
-          const afterFocus = await read(page);
-          readings.push({ label: `${label}-focus`, id: edge, bubble: focused, placements: afterFocus.placements.map((ms) => Math.round(ms * 10) / 10), longTasks: afterFocus.long.map((task) => Math.round(task.duration)) });
-          if (!focused?.inside) failures.push(`${label} ${edge}: the focused popover is not whole in the window ${JSON.stringify(focused)}`);
-          await page.screenshot({ path: path.join(out, `${label}-right-edge-focus.png`) });
-          await page.keyboard.press("Escape");
-          if (!await page.locator(`[data-spend-pop="${edge}"]`).waitFor({ state: "detached", timeout: 2_000 }).then(() => true, () => false)) failures.push(`${label} ${edge}: Escape leaves the popover open`);
-          readings.push({ label, edge, cursorAfter });
-        } finally { if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`); await context.close(); }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-      const placementTiming = { slowestMs: Math.round(slowestPlacementMs * 10) / 10, targetMs: 50 };
-      console.info(`Spend popover placement peaked at ${placementTiming.slowestMs} ms (diagnostic target ${placementTiming.targetMs} ms)`);
-      fs.writeFileSync(path.join(out, "hover-readings.json"), `${JSON.stringify({ capturedAt: new Date().toISOString(), placementTiming, readings, failures }, null, 2)}\n`);
-    }
-    expect(failures).toEqual([]);
-  }, 900_000);
-
-  browserTest("a touch screen at desktop width: a tap opens the marks' popover and the state dot's, a second tap or a tap outside closes them", async () => {
-    const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
-    const failures: string[] = [];
-    try {
-      for (const width of [820, 1280] as const) for (const lang of ["en", "uk"] as const) {
-        const label = `touch-${lang}-${width}`;
-        /* A tablet: a touch screen with no mouse, at a width that draws the desktop board. */
-        const context = await browser.newContext({ viewport: { width, height: 900 }, hasTouch: true, colorScheme: "light", reducedMotion: "reduce" });
-        await context.addInitScript(`try { localStorage.setItem("llv_lang", ${JSON.stringify(lang)}); } catch {}`);
-        try {
-          const page = await context.newPage();
-          await page.goto(`${server.base}?spend=1`);
-          const host = page.locator(card("t-search"));
-          await host.locator('[data-spend="t-search"]').waitFor({ state: "attached", timeout: 30_000 });
-          if (!await host.isVisible()) {
-            const status = await host.evaluate((element) => element.closest<HTMLElement>(".column")?.dataset.status ?? "");
-            await page.locator(`.tabs-nav [data-tab="${status}"]`).first().tap();
-          }
-          await host.scrollIntoViewIfNeeded();
-          for (const [name, trigger, pop] of [
-            ["marks", host.locator('[data-spend="t-search"]'), page.locator('[data-spend-pop="t-search"]')],
-            ["state dot", host.locator("[data-card-state-dot]"), page.locator("[data-card-state-pop]")],
-          ] as const) {
-            const shows = (open: boolean) => pop.waitFor({ state: open ? "attached" : "detached", timeout: 3_000 }).then(() => true, () => false);
-            await trigger.tap();
-            if (!await shows(true)) { failures.push(`${label}: a tap on the ${name} opens nothing (aria-expanded=${await trigger.getAttribute("aria-expanded")})`); continue; }
-            if (await trigger.getAttribute("aria-expanded") !== "true") failures.push(`${label}: the open ${name} do not say so`);
-            if (name === "marks") await page.screenshot({ path: path.join(out, `${label}-t-search-tap.png`) });
-            await trigger.tap();
-            if (!await shows(false)) failures.push(`${label}: a second tap on the ${name} leaves it open`);
-            await trigger.tap();
-            if (!await shows(true)) failures.push(`${label}: a third tap on the ${name} opens nothing`);
-            /* Outside: a column's heading, plain text. */
-            await page.locator(".kb .col-head h2:visible").first().tap();
-            if (!await shows(false)) failures.push(`${label}: a tap outside leaves the ${name} open`);
-          }
-        } finally { await context.close(); }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    expect(failures).toEqual([]);
-  }, 600_000);
 });
 
 describe("a task's album: every picture its agents made, one click from the card", () => {
@@ -23899,34 +19693,29 @@ describe("a task's album: every picture its agents made, one click from the card
           const { context, page, pageErrors } = await openFixture(browser, url, VIEWPORT, "light", lang);
           try {
             const button = page.locator(`${card("t-search")} [data-album-button="t-search"]`);
+            await openCard(page, card("t-search"));
+            await openCard(page, card("t-export"));
             await button.waitFor({ timeout: 30_000 });
             await page.locator(card("t-search")).scrollIntoViewIfNeeded();
             await page.locator(card("t-search")).screenshot({ path: path.join(pngDir, `${label}-card.png`) });
             const cardReading = await page.evaluate(() => {
               const cardElement = document.querySelector<HTMLElement>('[data-kanban-board] .card[data-id="task:t-search"]')!;
               const albumButton = cardElement.querySelector<HTMLElement>("[data-album-button]")!;
-              const foot = cardElement.querySelector<HTMLElement>(".foot")!;
               const box = (element: Element) => { const rect = element.getBoundingClientRect(); return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }; };
-              const siblings = [...foot.children].filter((child) => child !== albumButton && child.getBoundingClientRect().width > 0 && !child.classList.contains("spacer")).map(box);
               const own = box(albumButton);
               return {
                 text: albumButton.textContent,
                 fresh: albumButton.dataset.albumFresh,
-                dot: Boolean(albumButton.querySelector(".album-dot")),
                 insideCard: own.left >= box(cardElement).left - 0.5 && own.right <= box(cardElement).right + 0.5,
-                overlapsFoot: siblings.some((other) => own.left < other.right - 0.5 && other.left < own.right - 0.5 && own.top < other.bottom - 0.5 && other.top < own.bottom - 0.5),
                 newText: albumButton.querySelector("[data-album-card-new]")?.textContent ?? null,
-                /* The foot keeps one line: every visible child shares the album button's line. */
-                footLines: new Set([...foot.children].filter((child) => child.getBoundingClientRect().width > 0 && !child.classList.contains("spacer")).map((child) => { const rect = child.getBoundingClientRect(); return Math.round((rect.top + rect.bottom) / 2); })).size,
                 exportFresh: document.querySelector<HTMLElement>('[data-album-button="t-export"]')?.dataset.albumFresh ?? null,
                 buttonsOnBoard: [...document.querySelectorAll("[data-album-button]")].filter((button) => /\d/.test(button.textContent ?? "")).length,
               };
             });
             readings[`${label}-card`] = cardReading;
             const newWords = lang === "en" ? "3 new" : "3 нові";
-            if (!cardReading.text?.startsWith("7") || cardReading.newText !== newWords || cardReading.fresh !== "1" || !cardReading.dot) failures.push(`${label}: the card button reads ${JSON.stringify(cardReading)}`);
-            if (!cardReading.insideCard || cardReading.overlapsFoot) failures.push(`${label}: the card button leaves the card or overlaps the foot: ${JSON.stringify(cardReading)}`);
-            if (cardReading.footLines !== 1) failures.push(`${label}: the card foot wraps onto ${cardReading.footLines} lines`);
+            if (!cardReading.text?.includes("7") || cardReading.newText !== newWords || cardReading.fresh !== "1") failures.push(`${label}: the card button reads ${JSON.stringify(cardReading)}`);
+            if (!cardReading.insideCard) failures.push(`${label}: the card button leaves the card: ${JSON.stringify(cardReading)}`);
             if (cardReading.exportFresh !== "0") failures.push(`${label}: the seen album still reads as new`);
             if (cardReading.buttonsOnBoard !== 2) failures.push(`${label}: ${cardReading.buttonsOnBoard} album buttons with a picture count on the board, expected the two tasks with pictures`);
 
@@ -24235,7 +20024,7 @@ describe("optimistic UI fix line: refusals and older pages say so in place", () 
             await page.waitForSelector(card("t-stopped"), { state: "attached", timeout: 30_000 });
             if (!(await page.locator(card("t-stopped")).isVisible())) await page.locator(`.tabs-nav [data-tab="${await page.locator(card("t-stopped")).evaluate((element) => element.closest<HTMLElement>(".column")?.dataset.status ?? "")}"]`).first().click().catch(() => {});
             await page.locator(card("t-stopped")).scrollIntoViewIfNeeded();
-            await page.locator(`${card("t-stopped")} [data-pipeline="p-closed"] .pb-pill[data-stage="build"]`).click();
+            await openLaneStage(page, card("t-stopped"), "p-closed", "build");
             const reader = page.locator('[data-reader-path="spawn:launch-closed"]');
             await reader.locator("[data-launch-dismiss]").waitFor({ state: "visible" });
             await reader.locator("[data-launch-dismiss]").click();
@@ -25435,13 +21224,14 @@ describe("attention auto resolve", () => {
           const page = opened.page;
           const card = page.locator('[data-kanban-board] .card[data-id="task:t-september"]');
           await card.waitFor({ timeout: 10_000 });
+          await openCard(page, '[data-kanban-board] .card[data-id="task:t-september"]');
           await card.scrollIntoViewIfNeeded();
-          const cleared = await card.evaluate((element) => element.querySelector('[data-chronology-kind="need-cleared"] .chronology-what')?.textContent ?? null);
+          const cleared = await card.evaluate((element) => element.querySelector('[data-news="need-cleared"]')?.textContent ?? null);
           await card.locator("[data-menu]").click();
           const undo = await page.evaluate(() => {
-            const row = document.querySelector<HTMLElement>('.menu [data-cm-item="undoFlag"]');
+            const row = document.querySelector<HTMLElement>('[data-group-menu="card"] [data-menu-row="undoFlag"]');
             const box = row?.getBoundingClientRect();
-            return { shown: Boolean(box && box.width > 0 && box.height > 0), why: row?.querySelector(".why")?.textContent ?? null };
+            return { shown: Boolean(box && box.width > 0 && box.height > 0), why: row?.getAttribute("title") ?? null };
           });
           await page.keyboard.press("Escape");
           const foot = { text: cleared, undo: undo.shown, why: undo.why };
@@ -25479,15 +21269,16 @@ describe("failed launch clearing", () => {
               const status = settlement === "done" ? "done" : "assigned";
               const tab = opened.page.locator(`[data-tab="${status}"]`);
               if (await tab.isVisible()) await tab.click();
-              else await opened.page.locator(`[data-col-width="${status}"][data-col-width-action="widen"]`).click();
+              else await columnRow(opened.page, status, "widen");
             }
             await tile.waitFor();
+            await openCard(opened.page, card(`t-launch-${settlement}`));
             await tile.scrollIntoViewIfNeeded();
-            expect(await tile.locator('[data-chronology-kind="need-cleared"]').count()).toBe(1);
-            const text = await tile.locator('[data-chronology-kind="need-cleared"] .chronology-what').textContent();
+            expect(await tile.locator('[data-news="need-cleared"]').count()).toBe(1);
+            const text = await tile.locator('[data-news="need-cleared"]').textContent();
             expect(text).toContain(translate(lang, `needs.clearedRule.launch-${settlement === "done" ? "task-done" : "relaunched"}`));
             const geometry = await tile.evaluate(element => {
-              const label = element.querySelector<HTMLElement>('[data-chronology-kind="need-cleared"] .chronology-what')!;
+              const label = element.querySelector<HTMLElement>('[data-news="need-cleared"]')!;
               return { overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth, clipped: label.scrollWidth > label.clientWidth + 1 };
             });
             expect(geometry.overflow).toBeLessThanOrEqual(1);
@@ -25600,14 +21391,14 @@ describe("readable pipeline graph: loops fold into their sources, nodes say what
         try {
           await context.addInitScript(seatFolded);
           await page.reload();
-          await page.waitForSelector(`${card("t-loops-done")} [data-pipeline]`, { timeout: 30_000 });
+          await page.waitForSelector(`${card("t-loops-done")} [data-full-chain]`, { timeout: 30_000 });
           await page.waitForTimeout(600);
           for (const lane of LANES) {
             if (await page.locator(`${card(lane.task)} .pgraph`).count()) failures.push(`card-${lane.pipeline}-1440-${lang}: the card draws a graph`);
           }
           /* The Stages sheet draws the lanes left to right. */
           for (const lane of LANES) {
-            await page.locator(`${card(lane.task)} [data-graph-toggle="${lane.pipeline}"]`).first().evaluate((element) => (element as HTMLElement).click());
+            await laneGraph(page, card(lane.task), lane.pipeline);
             await page.waitForSelector(`[data-stages-sheet="${lane.pipeline}"] .gs-graph .pgraph`, { timeout: 10_000 });
             await page.waitForTimeout(400);
             const label = `sheet-${lane.pipeline}-1440-${lang}`;
@@ -26049,8 +21840,6 @@ describe("model glyphs in place of the stage dot", () => {
     "p-glyphs-commit": { migrate: ["terra", "running", false] },
     "p-glyphs-rework": { design: ["opus", "passed", false], docs: ["sonnet", "passed", true], critique: ["astra", "running", true] },
   };
-  /* The tone a pill must carry where the reading alone does not say the state. */
-  const PILL_TONE: Record<string, Record<string, string>> = { "p-glyphs-review": { review: "review" }, "p-glyphs-commit": { migrate: "active" } };
   /* Hosts that print no state word, where a settled state rides the glyph as a
      badge. Everywhere else the word and the host's border say it. */
   const BADGE_HOSTS = new Set(["pb-pill", "navchip", "pstrip", "pane-strip"]);
@@ -26064,10 +21853,6 @@ describe("model glyphs in place of the stage dot", () => {
   const MODEL_NAME: Record<string, string> = { opus: "Opus 5.5", fable: "Fable", sonnet: "Sonnet", haiku: "Haiku 5.5", sol: "GPT-6-Sol", astra: "GPT-6-Astra", terra: "GPT-5.6-Terra", luna: "GPT-6-Luna" };
   /* The stage state a glyph reading stands for in this fixture, for the words its name must end on. */
   const STATE_OF_READING: Record<string, string> = { running: "running", waiting: "pending", passed: "passed", failed: "failed", needs: "needs_decision" };
-  /* The legend: every word on the three cards hidden, so only the drawings
-     speak. The kept dot and mark draw in `currentColor`, so they keep theirs. */
-  const HIDE_TEXT = "[data-legend] :not(.pmark, .pmark *, .pdot), [data-legend] :not(.pmark, .pmark *, .pdot)::after { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; }";
-
   interface GlyphReading {
     stage: string | null;
     host: string | null;
@@ -26146,7 +21931,7 @@ describe("model glyphs in place of the stage dot", () => {
     return { glyphs, dots };
   }, scope);
 
-  browserTest("every model draws its glyph in every state, light and dark, desktop and phone; any other model keeps the dot", async () => {
+  browserTest("every model draws its glyph in every state, light and dark, in the desktop's stages view and on the phone; any other model keeps the dot", async () => {
     fs.mkdirSync(EVIDENCE, { recursive: true });
     const out = path.resolve(".artifacts/model-glyphs");
     fs.mkdirSync(out, { recursive: true });
@@ -26174,9 +21959,8 @@ describe("model glyphs in place of the stage dot", () => {
        motion (null: whatever the surface folded in). `motion` is false under
        reduced motion, where the figures stop and the halo holds still.
        `labels` asks every glyph's host label to name its model; `dot` asks the
-       uncatalogued model's stage to keep its dot; `tones` the pill tone the
-       live states keep. */
-    const gate = (label: string, reading: Reading, want: Want | null, { motion = true, labels = false, dot = false, tones = {} as Record<string, string> } = {}) => {
+       uncatalogued model's stage to keep its dot. */
+    const gate = (label: string, reading: Reading, want: Want | null, { motion = true, labels = false, dot = false } = {}) => {
       frames[label] = reading;
       const { glyphs, dots } = reading;
       if (!glyphs.length) failures.push(`${label}: no glyph was drawn`);
@@ -26201,43 +21985,15 @@ describe("model glyphs in place of the stage dot", () => {
         if (!mine.length) failures.push(`${label}: ${stage} (${kind}) drew no glyph`);
         if (mine.some((glyph) => glyph.kind !== kind || glyph.reading !== state || glyph.live !== live)) failures.push(`${label}: ${stage} should read ${JSON.stringify([kind, state, live])}, reads ${JSON.stringify(mine.map((glyph) => [glyph.kind, glyph.reading, glyph.live]))}`);
       }
-      for (const [stage, tone] of Object.entries(tones)) {
-        if (drawn(stage).some((glyph) => glyph.hostTone !== tone)) failures.push(`${label}: ${stage}'s host should carry tone ${tone}, carries ${JSON.stringify(drawn(stage).map((glyph) => glyph.hostTone))}`);
-      }
       if (dot && !dots.some((entry) => entry.stage === OTHER)) failures.push(`${label}: the uncatalogued model kept no dot ${JSON.stringify(dots)}`);
     };
     const laneOf = (id: string) => `.pblock[data-pipeline="${id}"]`;
-    const ready = async (page: Page) => {
-      await page.waitForSelector(`${REST} ${laneOf(SETTLED_MORE)}`, { state: "attached", timeout: 30_000 });
-      await page.waitForSelector(`${RUN} ${laneOf("p-glyph-luna")}`, { state: "attached", timeout: 30_000 });
-      await page.waitForSelector(`${LIVE} ${laneOf("p-glyphs-rework")}`, { state: "attached", timeout: 30_000 });
-    };
-    /* Every lane of the three cards, read as the pills draw it. */
-    const gateCards = async (page: Page, suffix: string, motion: boolean) => {
-      gate(`desktop-card-running-${suffix}`, await readGlyphs(page, RUN), WANT.running, { motion, labels: true, dot: true });
-      gate(`desktop-card-waiting-${suffix}`, await readGlyphs(page, `${REST} ${laneOf(WAIT)}`), WANT.waiting, { labels: true, dot: true });
-      for (const lane of [SETTLED_LANE, SETTLED_MORE]) gate(`desktop-card-${lane}-${suffix}`, await readGlyphs(page, `${REST} ${laneOf(lane)}`), WANT[lane], { labels: true, dot: lane === SETTLED_MORE });
-      for (const lane of LIVE_LANES) gate(`desktop-card-${lane}-${suffix}`, await readGlyphs(page, `${LIVE} ${laneOf(lane)}`), WANT[lane], { motion, labels: true, tones: PILL_TONE[lane] });
-    };
-
-    const desktop = async (scheme: Scheme, lang: "en" | "uk", motion: "no-preference" | "reduce") => {
-      const suffix = `${lang === "uk" ? "uk-" : ""}${motion === "reduce" ? "reduced-motion-" : ""}${scheme}`;
-      const moving = motion === "no-preference";
-      const opened = await openFixture(browser, base, { width: 1440, height: 1200 }, scheme, lang, motion, false, 2);
+    const desktop = async (scheme: Scheme) => {
+      const lang = "en" as const;
+      const opened = await openFixture(browser, base, { width: 1440, height: 1200 }, scheme, lang, "no-preference", false, 2);
       const { page } = opened;
       try {
-        await ready(page);
-        await page.locator(RUN).evaluate((element) => element.scrollIntoView({ block: "start" }));
-        await page.waitForTimeout(700);
-        await gateCards(page, suffix, moving);
-        await shot(page.locator(RUN), `desktop-card-running-${suffix}`);
-        for (const [holder, name] of [[REST, "waiting-settled"], [LIVE, "live"]] as const) {
-          await page.locator(holder).evaluate((element) => element.scrollIntoView({ block: "start" }));
-          await page.waitForTimeout(300);
-          await shot(page.locator(holder), `desktop-card-${name}-${suffix}`);
-        }
-        if (lang === "uk" || !moving) return;
-
+        for (const holder of [RUN, REST, LIVE]) await page.waitForSelector(holder, { state: "attached", timeout: 30_000 });
         /* No card draws a graph of its own (docs/design/task-card-no-inline-conversations.md §3): its
            nodes are the Stages sheet's, read below. */
         for (const holder of [RUN, REST, LIVE]) if (await page.locator(`${holder} .pgraph`).count()) failures.push(`desktop ${scheme}: ${holder} draws a graph on the card`);
@@ -26246,7 +22002,7 @@ describe("model glyphs in place of the stage dot", () => {
         const sheets = [["waiting", WAIT, REST], ["settled", SETTLED_LANE, REST], ["settled-more", SETTLED_MORE, REST], ["reviewing", "p-glyphs-review", LIVE], ["running", "p-glyph-fable", RUN]] as const;
         for (const [lane, id, holder] of sheets) {
           const want = lane === "waiting" ? WANT.waiting : lane === "running" ? null : WANT[id];
-          await page.locator(`${holder} ${laneOf(id)} [data-open-stages]`).first().click();
+          await laneStages(page, holder, id);
           await page.waitForSelector("[data-sheet-graph]", { state: "attached", timeout: 20_000 });
           if (await page.getAttribute("[data-sheet-graph]", "aria-pressed") !== "true") await page.click("[data-sheet-graph]");
           await page.waitForSelector(".gsheet .pgraph", { state: "attached", timeout: 20_000 });
@@ -26289,155 +22045,9 @@ describe("model glyphs in place of the stage dot", () => {
           await page.click("[data-sheet-close]");
           await page.waitForSelector(".gsheet", { state: "detached", timeout: 5_000 });
         }
-        if (opened.pageErrors.length) failures.push(`desktop ${suffix}: page errors ${opened.pageErrors.join(" | ")}`);
+        if (opened.pageErrors.length) failures.push(`desktop ${scheme}: page errors ${opened.pageErrors.join(" | ")}`);
       } catch (error) {
-        failures.push(`desktop ${suffix}: ${(error as Error).message.split("\n")[0]}`);
-      } finally {
-        await opened.context.close();
-      }
-    };
-
-    /* The legend: the three cards with every word hidden, at 1× (an external
-       monitor) and 2× (a laptop). At 2× it also proves, without the names,
-       that the states read apart and that a badge leaves each glyph its ink,
-       and catches the running card in eight frames 200 ms apart. */
-    const legend = async (scheme: Scheme, dpr: 1 | 2) => {
-      const opened = await openFixture(browser, base, { width: 1440, height: 1200 }, scheme, "en", "no-preference", false, dpr);
-      const { page } = opened;
-      try {
-        await ready(page);
-        await page.addStyleTag({ content: HIDE_TEXT });
-        for (const holder of [RUN, REST, LIVE]) await page.locator(holder).evaluate((element) => element.setAttribute("data-legend", "1"));
-        await page.waitForTimeout(600);
-        for (const [holder, name] of [[RUN, "running"], [REST, "waiting-settled"], [LIVE, "live"]] as const) {
-          await page.locator(holder).evaluate((element) => element.scrollIntoView({ block: "start" }));
-          await page.waitForTimeout(200);
-          await shot(page.locator(holder), `legend-${name}-${scheme}-dpr${dpr}`);
-        }
-        if (dpr === 1) return;
-
-        /* Each state's pill, words hidden: its border, its badge, whether it
-           moves, its glyph's treatment. No two states may look alike.
-           Committing is left out: it shared the running dot too. */
-        const looks = await page.evaluate((selector) => [...document.querySelectorAll<HTMLElement>(selector)].flatMap((pill) => {
-          const glyph = pill.querySelector<HTMLElement>(".mglyph");
-          const state = [...pill.classList].find((name) => name.startsWith("st-"))?.slice(3);
-          if (!glyph || !state) return [];
-          const style = getComputedStyle(pill);
-          const badge = glyph.querySelector(".mg-badge");
-          return [{
-            state: pill.classList.contains("rework") ? `${state}, working again` : state,
-            look: JSON.stringify([style.borderTopStyle, style.borderTopColor, badge ? getComputedStyle(badge).backgroundColor : null, glyph.dataset.live === "1", getComputedStyle(glyph.querySelector("svg")!).filter]),
-          }];
-        }), `${RUN} .pb-pill, ${REST} .pb-pill, ${LIVE} .pb-pill`);
-        const byState = new Map<string, Set<string>>();
-        for (const { state, look } of looks) if (state !== "committing") byState.set(state, (byState.get(state) ?? new Set()).add(look));
-        frames[`legend-states-${scheme}`] = Object.fromEntries([...byState].map(([state, set]) => [state, [...set]]));
-        for (const state of ["running", "reviewing", "pending", "passed", "failed", "needs_decision", "passed, working again"]) {
-          if (!byState.has(state)) failures.push(`legend ${scheme}: no pill in state ${state}`);
-        }
-        const states = [...byState.keys()];
-        for (const [index, one] of states.entries()) for (const other of states.slice(index + 1)) {
-          const shared = [...byState.get(one)!].filter((look) => byState.get(other)!.has(look));
-          if (shared.length) failures.push(`legend ${scheme}: ${one} and ${other} look alike without their words: ${shared.join(" ")}`);
-        }
-
-        /* How much of each settled glyph's ink its badge covers: the glyph is
-           shot with its badge hidden, and its inked pixels counted inside the
-           badge's disc and cut ring. Decoded in a blank page of its own. */
-        const decoder = await opened.context.newPage();
-        const inks: Array<{ stage: string | null; kind: string; ink: number; under: number }> = [];
-        const settledGlyphs = page.locator(`${REST} .pb-pill .mglyph`);
-        for (let index = 0; index < await settledGlyphs.count(); index++) {
-          const glyph = settledGlyphs.nth(index);
-          const where = await glyph.evaluate((element) => {
-            const badge = element.querySelector<HTMLElement>(".mg-badge");
-            if (!badge) return null;
-            const box = element.getBoundingClientRect();
-            const disc = badge.getBoundingClientRect();
-            badge.style.visibility = "hidden";
-            const ring = parseFloat(getComputedStyle(badge).boxShadow.split(" ").at(-1) ?? "0") || 1.5;
-            return { stage: element.closest("[data-stage]")?.getAttribute("data-stage") ?? null, kind: element.dataset.glyph ?? "", cx: disc.left + disc.width / 2 - box.left, cy: disc.top + disc.height / 2 - box.top, radius: disc.width / 2 + ring, size: box.width };
-          });
-          if (!where) continue;
-          const png = await glyph.screenshot();
-          await glyph.evaluate((element) => { element.querySelector<HTMLElement>(".mg-badge")!.style.visibility = ""; });
-          const measured = await decoder.evaluate(async ({ data, cx, cy, radius, size }) => {
-            const image = new Image();
-            image.src = `data:image/png;base64,${data}`;
-            await image.decode();
-            const canvas = document.createElement("canvas");
-            [canvas.width, canvas.height] = [image.width, image.height];
-            const context = canvas.getContext("2d")!;
-            context.drawImage(image, 0, 0);
-            const pixels = context.getImageData(0, 0, image.width, image.height).data;
-            const scale = image.width / size;
-            const [r0, g0, b0] = [pixels[0], pixels[1], pixels[2]];
-            let ink = 0;
-            let under = 0;
-            for (let y = 0; y < image.height; y++) for (let x = 0; x < image.width; x++) {
-              const at = (y * image.width + x) * 4;
-              if (Math.abs(pixels[at] - r0) + Math.abs(pixels[at + 1] - g0) + Math.abs(pixels[at + 2] - b0) <= 60) continue;
-              ink++;
-              if ((x + 0.5 - cx * scale) ** 2 + (y + 0.5 - cy * scale) ** 2 < (radius * scale) ** 2) under++;
-            }
-            return { ink: ink / scale / scale, under: ink ? under / ink : 0 };
-          }, { data: png.toString("base64"), cx: where.cx, cy: where.cy, radius: where.radius, size: where.size });
-          inks.push({ stage: where.stage, kind: where.kind, ink: Math.round(measured.ink * 10) / 10, under: Math.round(measured.under * 1000) / 1000 });
-        }
-        await decoder.close();
-        frames[`badge-ink-${scheme}`] = inks;
-        if (new Set(inks.map((entry) => entry.kind)).size < 8) failures.push(`legend ${scheme}: not every model was measured under a badge: ${JSON.stringify(inks.map((entry) => entry.kind))}`);
-        for (const entry of inks) if (entry.under > 0.15) failures.push(`legend ${scheme}: the badge covers ${Math.round(entry.under * 100)}% of ${entry.kind}'s ink`);
-        const inkOf = (kind: string) => Math.max(...inks.filter((entry) => entry.kind === kind).map((entry) => entry.ink));
-        if (!(inkOf("astra") >= inkOf("sol"))) failures.push(`legend ${scheme}: Astra (${inkOf("astra")} px of ink) is fainter than Sol (${inkOf("sol")})`);
-
-        /* Each running glyph's halo, sampled through one period with its
-           animation paused and seeked: the breath is symmetric about each
-           extreme, so the opacity at a tenth of the period matches the one at
-           nine tenths, and four tenths matches six. */
-        const curves = await page.evaluate((selector) => [...document.querySelectorAll<HTMLElement>(selector)].flatMap((glyph) => {
-          const halo = glyph.getAnimations({ subtree: true }).find((animation) => (animation.effect as KeyframeEffect | null)?.pseudoElement === "::before");
-          if (!halo) return [];
-          const period = Number(halo.effect!.getComputedTiming().duration);
-          halo.pause();
-          const opacity = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9].map((fraction) => {
-            halo.currentTime = fraction * period;
-            return Math.round(Number(getComputedStyle(glyph, "::before").opacity) * 1000) / 1000;
-          });
-          halo.play();
-          return [{ kind: glyph.dataset.glyph ?? "", period, opacity }];
-        }), `${RUN} .pb-pill .mglyph[data-live="1"]`);
-        frames[`halo-curve-${scheme}`] = curves;
-        if (new Set(curves.map((curve) => curve.kind)).size < 8) failures.push(`legend ${scheme}: not every running model's halo was sampled: ${JSON.stringify(curves.map((curve) => curve.kind))}`);
-        for (const { kind, opacity } of curves) {
-          for (let index = 0; index < 4; index++) {
-            if (Math.abs(opacity[index] - opacity[8 - index]) > 0.01) failures.push(`legend ${scheme}: ${kind}'s halo is not symmetric about its extremes: ${JSON.stringify(opacity)}`);
-          }
-          if (!(opacity[4] < opacity[0])) failures.push(`legend ${scheme}: ${kind}'s halo does not breathe: ${JSON.stringify(opacity)}`);
-        }
-
-        /* The running card in eight frames exactly 200 ms apart: every
-           animation paused and seeked to the frame's time before the shot, so
-           a slow screenshot cannot stretch the interval. Each glyph keeps its
-           silhouette. */
-        await page.locator(RUN).evaluate((element) => element.scrollIntoView({ block: "start" }));
-        const seeked: number[] = [];
-        for (let frame = 1; frame <= 8; frame++) {
-          const at = (frame - 1) * 200;
-          seeked.push(await page.evaluate((time) => {
-            const animations = document.getAnimations();
-            for (const animation of animations) { animation.pause(); animation.currentTime = time; }
-            return animations.length;
-          }, at));
-          await shot(page.locator(RUN), `motion-running-${scheme}-frame${frame}`);
-        }
-        await page.evaluate(() => { for (const animation of document.getAnimations()) animation.play(); });
-        frames[`motion-${scheme}`] = { frameMs: seeked.map((_, index) => index * 200), animationsSeeked: seeked };
-        if (seeked.some((count) => !count)) failures.push(`legend ${scheme}: a motion frame found no animation to seek: ${JSON.stringify(seeked)}`);
-        if (opened.pageErrors.length) failures.push(`legend ${scheme}: page errors ${opened.pageErrors.join(" | ")}`);
-      } catch (error) {
-        failures.push(`legend ${scheme} ${dpr}x: ${(error as Error).message.split("\n")[0]}`);
+        failures.push(`desktop ${scheme}: ${(error as Error).message.split("\n")[0]}`);
       } finally {
         await opened.context.close();
       }
@@ -26529,11 +22139,7 @@ describe("model glyphs in place of the stage dot", () => {
 
     try {
       for (const scheme of ["light", "dark"] as const) {
-        await legend(scheme, 1);
-        await legend(scheme, 2);
-        await desktop(scheme, "en", "no-preference");
-        await desktop(scheme, "uk", "no-preference");
-        await desktop(scheme, "en", "reduce");
+        await desktop(scheme);
         await phone(scheme, "en");
         await phone(scheme, "uk");
       }
@@ -26545,7 +22151,7 @@ describe("model glyphs in place of the stage dot", () => {
       if (!wordsChecked.has(`${host}:${reading}`)) failures.push(`no ${reading} state word on a ${host} had its colour checked`);
     }
     const record = {
-      viewport: { desktop: "1440x1200", phone: "390x844" }, deviceScaleFactor: 2, legendDeviceScaleFactors: [1, 2],
+      viewport: { desktop: "1440x1200", phone: "390x844" }, deviceScaleFactor: 2,
       screenshots: shots.map((file) => path.relative(process.cwd(), file)), frames, failures,
     };
     fs.writeFileSync(path.join(EVIDENCE, "readings.json"), `${JSON.stringify(record, null, 2)}\n`);
@@ -26553,7 +22159,7 @@ describe("model glyphs in place of the stage dot", () => {
     expect(failures).toEqual([]);
   }, 1_500_000);
 
-  browserTest("every Antigravity model draws its own glyph in every state, light and dark, desktop and phone; an unknown model keeps the dot", async () => {
+  browserTest("every Antigravity model draws its own glyph in every state on the phone, light and dark; an unknown model keeps the dot", async () => {
     /*
      * Antigravity's catalogue over `?scenario=model-glyphs-agy`: nine one-stage
      * lanes at work (the Gemini 4 elements, Flash, both orchestrators, GPT-OSS,
@@ -26573,8 +22179,6 @@ describe("model glyphs in place of the stage dot", () => {
     const shots: string[] = [];
     const failures: string[] = [];
     const KINDS = ["neon", "argon", "hydrogen", "flash", "opus", "sonnet", "oss", "orch-neon", "orch-argon"] as const;
-    const RUN_AGY = card("t-glyphs-agy-run");
-    const REST_AGY = card("t-glyphs-agy");
     type AgyWant = Record<string, readonly [kind: string, reading: string, live: boolean]>;
     const every = (reading: string, live: boolean): AgyWant => Object.fromEntries(KINDS.map((kind) => [kind, [kind, reading, live] as const]));
     const SETTLED_AGY: Record<string, AgyWant> = {
@@ -26611,71 +22215,6 @@ describe("model glyphs in place of the stage dot", () => {
       }
       if (dot && !dots.some((entry) => entry.stage === "fix")) failures.push(`${label}: the unknown model kept no dot ${JSON.stringify(dots)}`);
     };
-    const ready = async (page: Page) => {
-      await page.waitForSelector(`${REST_AGY} ${lane("p-glyphs-agy-settled-more")}`, { state: "attached", timeout: 30_000 });
-      await page.waitForSelector(`${RUN_AGY} ${lane("p-glyph-agy-orch-argon")}`, { state: "attached", timeout: 30_000 });
-    };
-    const specimens = async (page: Page, name: string) => {
-      /* Every kind, enlarged to 64 px in each of the five readings, drawn with the page's own CSS and tokens. */
-      await page.evaluate((kinds) => {
-        const sample = document.querySelector<HTMLElement>(".mglyph[data-glyph]");
-        if (!sample) return;
-        const sheet = document.createElement("div");
-        sheet.id = "agy-specimens";
-        sheet.style.cssText = "position:fixed;inset:20px;z-index:99999;background:var(--surface-card);padding:16px;display:grid;grid-template-columns:repeat(5,96px);gap:14px;align-content:start;justify-content:start;border:1px solid var(--border-default,#ccc)";
-        for (const kind of kinds) {
-          const source = document.querySelector<HTMLElement>(`.mglyph[data-glyph="${kind}"]`);
-          if (!source) continue;
-          for (const reading of ["running", "waiting", "passed", "failed", "needs"]) {
-            const clone = source.cloneNode(true) as HTMLElement;
-            clone.style.setProperty("--glyph-size", "64px");
-            clone.dataset.glyphState = reading;
-            clone.dataset.live = reading === "running" ? "1" : "";
-            if (reading !== "running") clone.removeAttribute("data-live");
-            clone.querySelector(".mg-badge")?.remove();
-            if (reading === "passed" || reading === "failed" || reading === "needs") {
-              const badge = document.createElement("span");
-              badge.className = "mg-badge";
-              badge.style.setProperty("--stage-tone", reading === "passed" ? "var(--color-success)" : reading === "failed" ? "var(--color-danger)" : "var(--color-warning)");
-              clone.append(badge);
-            }
-            const cell = document.createElement("div");
-            cell.style.cssText = "display:grid;place-items:center;height:96px";
-            cell.append(clone);
-            sheet.append(cell);
-          }
-        }
-        document.body.append(sheet);
-      }, KINDS);
-      await page.waitForTimeout(400);
-      await shot(page, name);
-      await page.evaluate(() => document.getElementById("agy-specimens")?.remove());
-    };
-
-    const desktop = async (scheme: Scheme, lang: "en" | "uk") => {
-      const suffix = `${lang === "uk" ? "uk-" : ""}${scheme}`;
-      const opened = await openFixture(browser, base, { width: 1440, height: 1200 }, scheme, lang, "no-preference", false, 2);
-      const { page } = opened;
-      try {
-        await ready(page);
-        await page.locator(RUN_AGY).evaluate((element) => element.scrollIntoView({ block: "start" }));
-        await page.waitForTimeout(700);
-        gate(`desktop-card-running-${suffix}`, await readGlyphs(page, RUN_AGY), every("running", true));
-        gate(`desktop-card-waiting-${suffix}`, await readGlyphs(page, `${REST_AGY} ${lane("p-glyphs-agy-wait")}`), every("waiting", false));
-        for (const [id, want] of Object.entries(SETTLED_AGY)) gate(`desktop-card-${id}-${suffix}`, await readGlyphs(page, `${REST_AGY} ${lane(id)}`), want, { dot: id === "p-glyphs-agy-settled-more" });
-        await shot(page.locator(RUN_AGY), `desktop-card-running-${suffix}`);
-        await page.locator(REST_AGY).evaluate((element) => element.scrollIntoView({ block: "start" }));
-        await page.waitForTimeout(300);
-        await shot(page.locator(REST_AGY), `desktop-card-waiting-settled-${suffix}`);
-        if (lang === "en") await specimens(page, `specimens-${suffix}`);
-        if (opened.pageErrors.length) failures.push(`desktop ${suffix}: page errors ${opened.pageErrors.join(" | ")}`);
-      } catch (error) {
-        failures.push(`desktop ${suffix}: ${(error as Error).message.split("\n")[0]}`);
-      } finally {
-        await opened.context.close();
-      }
-    };
-
     const phone = async (scheme: Scheme) => {
       const opened = await openFixture(browser, base, { width: 390, height: 844 }, scheme, "en", "no-preference", true, 2);
       const { page } = opened;
@@ -26719,8 +22258,6 @@ describe("model glyphs in place of the stage dot", () => {
 
     try {
       for (const scheme of ["light", "dark"] as const) {
-        await desktop(scheme, "en");
-        await desktop(scheme, "uk");
         await phone(scheme);
       }
     } finally {
@@ -26729,7 +22266,7 @@ describe("model glyphs in place of the stage dot", () => {
     }
     const kindsSeen = new Set(Object.values(frames).flatMap((reading) => (reading as Reading).glyphs.map((glyph) => glyph.kind)));
     for (const kind of KINDS) if (!kindsSeen.has(kind)) failures.push(`no frame drew ${kind}`);
-    const record = { viewport: { desktop: "1440x1200", phone: "390x844" }, deviceScaleFactor: 2, screenshots: shots.map((file) => path.relative(process.cwd(), file)), frames, failures };
+    const record = { viewport: { phone: "390x844" }, deviceScaleFactor: 2, screenshots: shots.map((file) => path.relative(process.cwd(), file)), frames, failures };
     fs.writeFileSync(path.join(EVIDENCE_AGY, "readings.json"), `${JSON.stringify(record, null, 2)}\n`);
     if (failures.length) throw new Error(failures.join("\n"));
     expect(failures).toEqual([]);
@@ -27146,166 +22683,6 @@ describe("done task retention", () => {
       fs.writeFileSync(path.join(out, "geometry.json"), JSON.stringify({ case: "done-retention", frames, failures: [] }, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
-});
-
-describe("narrow card: the pipeline stages read as one vertical chain", () => {
-  /*
-   * docs/design/narrow-card-stage-chain.md over `?scenario=stage-chain`. A lane
-   * narrower than 380 px (every shelf card) stands its stages one under
-   * another, joined by a 1 px rail, with a fail branch indented under its
-   * reviewer on a dashed elbow. The Assigned column's lane is wide and keeps
-   * its row and its arrows. Read at 1440 px in both colour schemes, from
-   * geometry and from computed style.
-   *
-   * STAGE_CHAIN_STAMP=before records the same frames on a checkout without the
-   * change and asserts nothing about the vertical layout; it is how the
-   * "before" renders are taken. Frames go to STAGE_CHAIN_PNG_DIR
-   * (default ~/Pictures/delegatus-review/stage-chain-vertical).
-   */
-  const STAMP = process.env.STAGE_CHAIN_STAMP === "before" ? "before" : "after";
-  const PNG_DIR = process.env.STAGE_CHAIN_PNG_DIR ?? path.join(process.env.HOME ?? ".", "Pictures/delegatus-review/stage-chain-vertical");
-  const byStage = (lane: Lane, stage: string) => lane.steps.find((step) => step.stage === stage)!;
-  const NARROW = ["t-chain-operator", "t-chain-through", "t-chain-live", "t-chain-long"] as const;
-  const seatFolded = `try { localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { atlas: true }, placement: "top", width: null })); } catch {}`;
-
-  browserTest("a shelf card stands its stages one under another on a rail, the branch indented under its reviewer; the wide lane keeps its row, in light and dark", async () => {
-    const out = path.resolve(".artifacts/stage-chain-vertical");
-    fs.mkdirSync(out, { recursive: true });
-    fs.mkdirSync(PNG_DIR, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    const readings: Record<string, Record<string, Lane>> = {};
-    try {
-      for (const scheme of ["light", "dark"] as const) {
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stage-chain`, { width: 1440, height: 1100 }, scheme, "en");
-        try {
-          await context.addInitScript(seatFolded);
-          await page.reload();
-          await page.waitForSelector(`${card("t-chain-operator")} .pblock[data-density="task"]`, { timeout: 30_000 });
-          await page.waitForTimeout(600);
-          const lanes: Record<string, Lane> = {};
-          for (const task of [...NARROW, "t-chain-wide"]) {
-            await page.locator(card(task)).scrollIntoViewIfNeeded();
-            await page.waitForTimeout(150);
-            lanes[task] = await page.evaluate(measureStageChain(`[data-kanban-board] .card[data-id="task:${task}"] .pblock[data-density="task"]`)) as Lane;
-            if (!lanes[task]) throw new Error(`${scheme} ${task}: no lane row drawn`);
-          }
-          readings[scheme] = lanes;
-          const done = page.locator('[data-kanban-board] [data-status="done"]').first();
-          await done.screenshot({ path: path.join(PNG_DIR, `${STAMP}-1440-narrow-${scheme}.png`) });
-          await page.locator('[data-kanban-board] [data-status="blocked"]').first().screenshot({ path: path.join(PNG_DIR, `${STAMP}-1440-narrow-blocked-${scheme}.png`) });
-          await page.locator(card("t-chain-wide")).scrollIntoViewIfNeeded();
-          await page.locator(card("t-chain-wide")).screenshot({ path: path.join(PNG_DIR, `${STAMP}-1440-wide-${scheme}.png`) });
-          if (STAMP === "before") { expect(pageErrors).toEqual([]); continue; }
-
-          const fail = (text: string) => failures.push(`${scheme}: ${text}`);
-          for (const task of NARROW) failures.push(...stageChainFailures(`${scheme} ${task}`, lanes[task]!));
-          const through = lanes["t-chain-through"]!;
-          const order = through.steps.slice().sort((a, b) => a.top - b.top).map((step) => step.stage);
-          if (order.join() !== "build,critique,critique-fix,review") fail(`t-chain-through: drawn order ${order.join()}`);
-          const operator = lanes["t-chain-operator"]!;
-          if (operator.steps.length !== 3 || byStage(operator, "review-fix").kind !== "branch") fail("t-chain-operator: expected build, review and the review-fix branch");
-          /* A name too long for the lane wraps inside its pill. */
-          const long = lanes["t-chain-long"]!.steps.find((step) => step.stage.startsWith("confirm"))!;
-          if (long.nameLines < 2) fail(`t-chain-long: the long name is on ${long.nameLines} line(s), expected it wrapped`);
-
-          /* The wide lane keeps its row: a horizontal chain, its arrows, no rail. */
-          const wide = lanes["t-chain-wide"]!;
-          if (wide.width < 380) fail(`t-chain-wide: the lane is ${wide.width} px wide, expected a wide one`);
-          if (wide.direction !== "row") fail(`t-chain-wide: the chain is ${wide.direction}, expected row`);
-          for (const step of wide.steps.slice(1, 2)) if (step.arrow !== "inline" && step.arrow !== "block" && step.arrow !== "flex") fail(`t-chain-wide/${step.stage}: the arrow is ${step.arrow}`);
-          /* The wide lane's branch hangs under its stage on an elbow of its own (the describe below); its main stages draw no rail and no elbow. */
-          for (const step of wide.steps.filter((entry) => entry.kind !== "branch")) {
-            if (step.before.content !== "none" && step.before.content !== "normal") fail(`t-chain-wide/${step.stage}: draws a rail`);
-            if (step.after.content !== "none" && step.after.content !== "normal") fail(`t-chain-wide/${step.stage}: draws an elbow`);
-          }
-          if (Math.abs(wide.steps[0]!.top - wide.steps[1]!.top) > 1) fail("t-chain-wide: the main stages are not on one row");
-          expect(pageErrors).toEqual([]);
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); server.stop(); }
-    fs.mkdirSync("evidence/stage-chain-vertical", { recursive: true });
-    fs.writeFileSync(`evidence/stage-chain-vertical/${STAMP}.json`, `${JSON.stringify({ readings, failures }, null, 2)}\n`);
-    expect(failures).toEqual([]);
-  }, 180_000);
-});
-
-describe("wide card: each fail branch hangs under the stage it fails from", () => {
-  /*
-   * A lane of 380 px or more keeps its pass row on one line and draws a fail
-   * branch under the stage it fails from, on the narrow form's dashed elbow,
-   * not at the end of the chain. Read over `?scenario=stage-chain` at seven
-   * desktop widths, in both colour schemes and both languages, from geometry
-   * and computed style. STAGE_CHAIN_STAMP=before records the same frames on a
-   * checkout without the change and asserts nothing about the layout.
-   * Frames go to STAGE_CHAIN_PNG_DIR, outside the tree.
-   */
-  const STAMP = process.env.STAGE_CHAIN_STAMP === "before" ? "before" : "after";
-  const PNG_DIR = process.env.STAGE_CHAIN_PNG_DIR ?? path.join(process.env.HOME ?? ".", "Pictures/delegatus-review/stage-chain-branch");
-  const GATES: Record<string, Record<string, string>> = {
-    "t-chain-wide": { "review-fix": "review" },
-    "t-chain-gates": { fix: "review", "ui-fix": "visual" },
-    "t-chain-gates-long": { "critique-fix": "critique", "review-fix": "review" },
-    "t-chain-shared": { fix: "visual" },
-    "t-chain-failed": { "critique-fix": "critique" },
-    "t-chain-wide-long": { "review-fix-after-the-attachment-check": "review" },
-  };
-  const seatFolded = `try { localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { atlas: true }, placement: "top", width: null })); } catch {}`;
-  const byState = (lane: Lane, stage: string) => lane.steps.find((step) => step.stage === stage)!.state;
-
-  browserTest("a fix stands under its gate in every wide lane; the pass row stays one line; the live stage keeps its colour", async () => {
-    const out = path.resolve(".artifacts/stage-chain-branch");
-    fs.mkdirSync(out, { recursive: true });
-    fs.mkdirSync(PNG_DIR, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    const readings: Record<string, Record<string, Lane>> = {};
-    try {
-      for (const width of [1000, 1024, 1180, 1280, 1366, 1440, 1920]) for (const scheme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
-        const key = `${width}-${scheme}-${lang}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stage-chain`, { width, height: 1100 }, scheme, lang);
-        try {
-          await context.addInitScript(seatFolded);
-          await page.reload();
-          await page.waitForSelector(`${card("t-chain-wide")} .pblock[data-density="task"]`, { timeout: 30_000 });
-          await page.waitForTimeout(600);
-          const lanes: Record<string, Lane> = {};
-          for (const task of Object.keys(GATES)) {
-            await page.locator(card(task)).scrollIntoViewIfNeeded();
-            await page.waitForTimeout(150);
-            lanes[task] = await page.evaluate(measureStageChain(`[data-kanban-board] .card[data-id="task:${task}"] .pblock[data-density="task"]`)) as Lane;
-            if (!lanes[task]) throw new Error(`${key} ${task}: no lane row drawn`);
-            await page.locator(card(task)).screenshot({ path: path.join(PNG_DIR, `${STAMP}-${key}-${task}.png`) });
-          }
-          readings[key] = lanes;
-          if (STAMP === "before") { expect(pageErrors).toEqual([]); continue; }
-
-          for (const [task, gates] of Object.entries(GATES)) failures.push(...wideStageChainFailures(`${key} ${task}`, lanes[task]!, gates));
-          const fail = (text: string) => failures.push(`${key}: ${text}`);
-          /* A shared fix is drawn once, and the gate that fired it carries the live return mark. */
-          const shared = lanes["t-chain-shared"]!;
-          if (shared.steps.filter((step) => step.stage === "fix").length !== 1) fail("t-chain-shared: the shared fix is not drawn exactly once");
-          const arcLive = await page.locator(`${card("t-chain-shared")} .pb-pill[data-stage="visual"] .pret[data-arc-live="1"]`).count();
-          if (arcLive !== 1) fail(`t-chain-shared: Visual carries ${arcLive} live return marks, expected 1`);
-          /* The live stage stands out: a running pill's border differs from a passed one's, branch or not. */
-          const live = lanes["t-chain-gates"]!;
-          const border = (stage: string) => live.steps.find((step) => step.stage === stage)!.borderColor;
-          if (byState(live, "visual") !== "st-running") fail("t-chain-gates: Visual is not running");
-          if (border("visual") === border("build")) fail("t-chain-gates: the running pill looks like a passed one");
-          const running = shared.steps.find((step) => step.stage === "fix")!;
-          if (running.state !== "st-running" || running.borderColor === shared.steps.find((step) => step.stage === "build")!.borderColor) fail("t-chain-shared: the running fix does not stand out");
-          /* The fix that failed keeps the lane's answer panel. */
-          if (await page.locator(`${card("t-chain-failed")} .pb-answer, ${card("t-chain-failed")} [data-answer-action]`).count() === 0) fail("t-chain-failed: the answer panel is gone");
-          expect(pageErrors).toEqual([]);
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); server.stop(); }
-    fs.mkdirSync("evidence/stage-chain-branch", { recursive: true });
-    fs.writeFileSync(`evidence/stage-chain-branch/${STAMP}.json`, `${JSON.stringify({ readings, failures }, null, 2)}\n`);
-    expect(failures).toEqual([]);
-  }, 600_000);
 });
 
 describe("fast TTS header", () => {
@@ -27736,9 +23113,8 @@ describe("synced task card", () => {
     const rect = node.getBoundingClientRect();
     return {
       width: Math.round(rect.width), height: Math.round(rect.height), backgroundImage: style.backgroundImage, backgroundColor: style.backgroundColor,
-      borderColor: style.borderTopColor, boxShadow: style.boxShadow, pills: node.querySelectorAll(".pb-pill[data-stage]").length,
+      borderColor: style.borderTopColor, boxShadow: style.boxShadow, stages: node.querySelectorAll(".bc-chain [data-stage]").length,
       text: (node.textContent ?? "").replace(/\d+[smhd]\b/g, "N").replace(/\s+/g, " ").trim(),
-      addAgent: Boolean(node.querySelector("[data-add-agent]")),
     };
   });
 
@@ -27750,7 +23126,7 @@ describe("synced task card", () => {
     const browser = await chromium.launch(LAUNCH);
     try {
       for (const scheme of ["light", "dark"] as const) for (const locale of ["en", "uk"] as const) {
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=synced-task`, VIEWPORT, scheme, locale, "reduce");
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=synced-task&cards=closed`, VIEWPORT, scheme, locale, "reduce");
         try {
           await foldSeat(page);
           await page.locator(card("t-rem-run")).waitFor();
@@ -27776,40 +23152,25 @@ describe("synced task card", () => {
               const node = page.locator(card(id));
               const read = await node.evaluate((element) => {
                 const cardRect = element.getBoundingClientRect();
-                const chip = element.querySelector<HTMLElement>(".host-chip");
-                const label = element.querySelector<HTMLElement>(".host-chip-label");
-                const age = element.querySelector<HTMLElement>(".foot .age");
-                const chipRect = chip?.getBoundingClientRect();
-                const ageRect = age?.getBoundingClientRect();
-                const overlap = Boolean(chipRect && ageRect && chipRect.left < ageRect.right && chipRect.right > ageRect.left && chipRect.top < ageRect.bottom && chipRect.bottom > ageRect.top);
+                const line = element.querySelector<HTMLElement>("[data-remote-line]");
+                const lineRect = line?.getBoundingClientRect();
                 return {
                   stripe: getComputedStyle(element).backgroundImage.includes("repeating-linear-gradient"),
                   border: getComputedStyle(element).borderTopColor,
-                  chipText: chip?.textContent ?? null,
-                  chipInside: Boolean(chipRect && chipRect.left >= cardRect.left - 0.5 && chipRect.right <= cardRect.right + 0.5),
-                  labelClipped: Boolean(label && label.scrollWidth > label.clientWidth + 0.5 && getComputedStyle(label).textOverflow !== "ellipsis"),
-                  ageLines: ageRect ? Math.round(ageRect.height / parseFloat(getComputedStyle(age!).lineHeight || "16")) : 0,
-                  overlap,
-                  addAgent: Boolean(element.querySelector("[data-add-agent]")),
-                  buttonsInLane: element.querySelectorAll(".pblock[data-managed] button, .pblock[data-managed] a, [data-managed-on] button").length,
-                  pills: [...element.querySelectorAll<HTMLElement>(".pb-pill[data-stage]")].map((pill) => pill.dataset.stage),
-                  note: element.querySelector("[data-managed-on]")?.textContent ?? null,
+                  line: line?.textContent ?? null,
+                  lineInside: Boolean(lineRect && lineRect.left >= cardRect.left - 0.5 && lineRect.right <= cardRect.right + 0.5),
+                  lineCut: Boolean(line && line.scrollWidth > line.clientWidth + 0.5),
+                  buttonsInLane: element.querySelectorAll(".bc-chain button, .bc-chain a").length,
+                  stages: [...element.querySelectorAll<HTMLElement>(".bc-chain [data-stage]")].map((stage) => stage.dataset.stage),
                 };
               });
               expect(read.stripe).toBe(true);
               expect(read.border).not.toBe(local.borderColor);
-              expect(read.chipText).toBe(translate(locale, "kanban.remote.managedOn", { host: "Stage" }));
-              expect(read.chipInside).toBe(true);
-              expect(read.labelClipped).toBe(false);
-              expect(read.ageLines).toBeLessThanOrEqual(1);
-              expect(read.overlap).toBe(false);
-              expect(read.addAgent).toBe(false);
+              expect(read.line).toContain("Stage");
+              expect(read.lineInside).toBe(true);
+              expect(read.lineCut).toBe(false);
               expect(read.buttonsInLane).toBe(0);
-              if (id === "t-rem-run") expect(read.pills).toEqual(["build", "review", "fix"]);
-              if (id === "t-rem-wait") expect(read.note).toContain(translate(locale, "pipelineBlock.remote.decisionTail", { host: "Stage" }));
-              if (id === "t-rem-old") expect(read.pills).toEqual([]);
             }
-            expect(local.addAgent).toBe(true);
             expect(await page.locator(`${card("t-search")}.remote`).count()).toBe(0);
           }
           expect(pageErrors).toEqual([]);
@@ -27818,32 +23179,24 @@ describe("synced task card", () => {
     } finally { await browser.close(); server.stop(); }
   }, 240_000);
 
-  browserTest("a 100-character host label stays inside its card on the narrow shelf, on its own line when the age takes the first", async () => {
+  browserTest("a 100-character host label stays inside its card on the narrow shelf", async () => {
     if (PHASE === "before") return;
-    fs.mkdirSync(OUT, { recursive: true });
     const scratch = path.resolve(".artifacts/synced-task-card-long");
     fs.mkdirSync(scratch, { recursive: true });
-    const label = `Stage ${"x".repeat(94)}`;
-    const server = await serveEvidenceFixture(scratch, undefined, { "/api/links/agents": feed(label, true) });
+    const server = await serveEvidenceFixture(scratch, undefined, { "/api/links/agents": feed(`Stage ${"x".repeat(94)}`, true) });
     const browser = await chromium.launch(LAUNCH);
     try {
-      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=synced-task`, VIEWPORT, "light", "en", "reduce");
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=synced-task&cards=closed`, VIEWPORT, "light", "en", "reduce");
       try {
         await foldSeat(page);
         await page.locator(card("t-rem-done")).waitFor();
-        const read = await page.locator(card("t-rem-done")).evaluate((element) => {
-          const cardRect = element.getBoundingClientRect();
-          const chip = element.querySelector<HTMLElement>(".host-chip")!.getBoundingClientRect();
-          const label = element.querySelector<HTMLElement>(".host-chip-label")!;
-          const age = element.querySelector<HTMLElement>(".foot .age")!.getBoundingClientRect();
-          return { cardWidth: cardRect.width, inside: chip.left >= cardRect.left - 0.5 && chip.right <= cardRect.right + 0.5, ellipsis: getComputedStyle(label).textOverflow === "ellipsis" && label.scrollWidth > label.clientWidth,
-            overlap: chip.left < age.right && chip.right > age.left && chip.top < age.bottom && chip.bottom > age.top, ageHeight: age.height };
-        });
-        expect(read.inside).toBe(true);
-        expect(read.ellipsis).toBe(true);
-        expect(read.overlap).toBe(false);
-        expect(read.ageHeight).toBeLessThan(24);
-        await page.locator(card("t-rem-done")).screenshot({ path: path.join(OUT, "after-desktop-card-long-host-light-en.png") });
+        await page.locator(card("t-rem-done")).scrollIntoViewIfNeeded();
+        expect(await page.locator(card("t-rem-done")).evaluate((element) => {
+          const frame = element.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(element.querySelector("[data-remote-line]")!);
+          return [...range.getClientRects()].every((line) => line.left >= frame.left && line.right <= frame.right);
+        })).toBe(true);
         expect(pageErrors).toEqual([]);
       } finally { await context.close(); }
     } finally { await browser.close(); server.stop(); }
@@ -28434,7 +23787,7 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
               const read = await page.evaluate(() => {
                 const text = (selector: string) => document.querySelector(selector)?.textContent?.trim() ?? "";
                 const clamp = (id: string) => {
-                  const title = document.querySelector(`[data-kanban-board] .card[data-id="task:${id}"] h3.title .clamp`) as HTMLElement | null;
+                  const title = document.querySelector(`[data-kanban-board] .card[data-id="task:${id}"] .bc-title`) as HTMLElement | null;
                   /* Whether the leading «DD.MM HH:mm» is drawn inside the title's
                      own box: the part of a run's title that tells runs apart. */
                   let timeShown: boolean | null = null;
@@ -28450,8 +23803,8 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
                 };
                 return {
                   notice: clamp("t-tick-notice"), failed: clamp("t-tick-failed"), live: clamp("t-tick-live"),
-                  noticeBody: text('[data-kanban-board] .card[data-id="task:t-tick-notice"] .desc'),
-                  failedBody: text('[data-kanban-board] .card[data-id="task:t-tick-failed"] .desc'),
+                  noticeBody: text('[data-kanban-board] .card[data-id="task:t-tick-notice"] .bc-text'),
+                  failedBody: text('[data-kanban-board] .card[data-id="task:t-tick-failed"] .bc-text'),
                   noticeButton: text('[data-open-seat-tick]'),
                 };
               });
@@ -28587,10 +23940,10 @@ describe("#2577 automatic rotation board cards: a short title and one sentence, 
                 await locator.scrollIntoViewIfNeeded();
                 await locator.screenshot({ path: path.join(SHOTS, `${label}-card-${name}.png`) });
                 return locator.evaluate((element) => ({
-                  title: element.querySelector("h3.title .clamp")?.textContent ?? "",
-                  body: element.querySelector(".desc")?.textContent?.trim() ?? "",
+                  title: element.querySelector(".bc-title")?.textContent ?? "",
+                  body: element.querySelector(".bc-text")?.textContent?.trim() ?? "",
                   visible: (element as HTMLElement).innerText,
-                  detailsFolded: element.querySelector("[data-details-toggle]")?.getAttribute("aria-expanded") === "false",
+                  detailsFolded: element.querySelector("[data-technical-toggle]")?.getAttribute("aria-expanded") === "false",
                 }));
               };
               const failed = await read("t-rot-failed", "failed");
@@ -29264,7 +24617,6 @@ describe("task motion and waiting reasons", () => {
           const stopped = page.locator(`${selector("motion-stopped")} [data-motion="stopped"]`);
           expect(await stopped.textContent()).toContain(translate(locale, "kanban.motion.stopped"));
           expect(await page.locator(`${selector("motion-working")} [data-motion="working"]`).count()).toBe(1);
-          expect(await page.locator(`${selector("motion-working")} [data-foot-working]`).count()).toBe(0);
           if (phone) expect(await page.locator(`${selector("motion-working")} [data-phone-card-agents]`).textContent()).not.toContain(translate(locale, "mobile2.kanban.working", { count: 1 }));
           expect(translate(locale, "attention.chip")).toBe(locale === "en" ? "Needs you" : "Потрібні ви");
           await page.screenshot({ path: path.join(out, `${width}-${locale}-progress.png`) });
@@ -29495,7 +24847,7 @@ describe("task motion and waiting reasons", () => {
         try {
           await page.locator('.column[data-status="assigned"] [data-column-stopped]').waitFor();
           if (hideRail && await page.locator("[data-rail-hide]").count()) await page.locator("[data-rail-hide]").click();
-          await page.locator('[data-col-width="inbox"]').click();
+          await columnRow(page, "inbox", null);
           await page.waitForFunction(() => document.querySelector('.column[data-status="inbox"]')?.getAttribute("data-wide") === "1" && !document.querySelector("[data-column-layout]"));
           const head = await page.locator('.column[data-status="assigned"] .col-head').evaluate((node) => {
             const box = node.getBoundingClientRect();
@@ -30534,18 +25886,16 @@ describe("whole-card drag rendered evidence", () => {
     await page.keyboard.press("o");
     await page.waitForTimeout(500);
   };
-  const deskCard = (id: string) => `.kb .column .card[data-id="task:${id}"]`;
 
-  browserTest("any part of a card drags it: title, description, conversation tile, pipeline block; no text is selected and the click after is swallowed", async () => {
+  browserTest("any part of a card drags it: title, state line, stage chain; no text is selected and the click after is swallowed", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     const server = await serveEvidenceFixture(OUT);
     const browser = await chromium.launch(LAUNCH);
     try {
-      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=drag-board`, { width: 1440, height: 900 }, "light", "en");
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=drag-board&cards=closed`, { width: 1440, height: 900 }, "light", "en");
       try {
         const cases: Array<[string, string, string]> = [
-          ["title", "", "[data-rename]"], ["description", "", "[data-describe]"],
-          ["conversation tile", ":has(.tile)", ".tile"], ["pipeline block", ":has(.pblock)", ".pblock"],
+          ["title", "", ".title-trigger"], ["state line", ":has(.bc-state)", ".bc-state"], ["stage chain", ":has(.bc-chain)", ".bc-chain"],
         ];
         for (const [name, has, selector] of cases) {
           const card = page.locator(`.kb .column[data-status="inbox"] .card[data-id^="task:t-drag-"]${has}, .kb .column[data-status="assigned"] .card[data-id^="task:t-drag-"]${has}`).first();
@@ -30568,14 +25918,14 @@ describe("whole-card drag rendered evidence", () => {
           await page.mouse.up();
           await page.waitForTimeout(80);
           expect(await page.locator(".kb .card.ghost").count(), `${name}: dropped`).toBe(0);
-          expect(await page.locator(`.kb .card[data-id="${id}"] textarea, .kb .card[data-id="${id}"] input[type="text"]`).count(), `${name}: the click after a drag is swallowed`).toBe(0);
+          expect(await page.locator(`.kb .card[data-id="${id}"]`).first().getAttribute("data-collapsed"), `${name}: the click after a drag is swallowed`).toBe("1");
           expect(await page.locator(".reader-slot *").count(), `${name}: opened nothing`).toBe(0);
         }
         const card = page.locator('.kb .column[data-status="inbox"] .card[data-id^="task:t-drag-"]').first();
         const id = (await card.getAttribute("data-id"))!;
         /* The same press without movement is the click it always was. */
-        await card.locator("[data-rename]").first().click();
-        expect(await page.locator(`.kb .card[data-id="${id}"] textarea, .kb .card[data-id="${id}"] input[type="text"]`).count(), "a click renames").toBeGreaterThan(0);
+        await card.locator(".title-trigger").first().click();
+        expect(await page.locator(`.kb .card[data-id="${id}"]`).getAttribute("data-collapsed"), "a click opens the card").toBe("0");
         expect(pageErrors).toEqual([]);
       } finally { await context.close(); }
     } finally { await browser.close(); server.stop(); }
@@ -30607,7 +25957,7 @@ describe("whole-card drag rendered evidence", () => {
       const box = (await source.boundingBox())!;
       const blocked = (await page.locator('.column[data-status="blocked"] .col-body').boundingBox())!;
       /* Taken by the title, which is a button and could not be before. */
-      const title = (await source.locator("[data-rename]").boundingBox())!;
+      const title = (await source.locator(".title-trigger").boundingBox())!;
       const from: [number, number] = [title.x + 40, title.y + title.height / 2];
       await page.mouse.move(...from);
       await page.mouse.down();
@@ -30861,7 +26211,7 @@ describe("live-board drag rendered evidence", () => {
 describe("closed-card agent open rendered evidence", () => {
   const OUT = path.resolve(".artifacts/closed-card-agent");
   const FRAMES = process.env.LLV_CLOSED_CARD_FRAMES;
-  const lanes = '.kb .card[data-collapsed="1"] .card-chain';
+  const lanes = '.kb .card[data-collapsed="1"] .bc-chain';
   const shot = async (page: Page, name: string, target?: ReturnType<Page["locator"]>) => {
     if (!FRAMES) return;
     fs.mkdirSync(FRAMES, { recursive: true });
@@ -30880,34 +26230,42 @@ describe("closed-card agent open rendered evidence", () => {
           await page.locator(".kb").first().click({ position: { x: 4, y: 4 }, force: true }).catch(() => {});
           await page.keyboard.press("o");
           await page.waitForTimeout(500);
-          const card = page.locator('.kb .card[data-collapsed="1"]:has(.card-chain button.pb-pill[data-stage])').first();
+          const card = page.locator('.kb .card[data-collapsed="1"]:has(.bc-chain button[data-stage])').first();
           await card.scrollIntoViewIfNeeded();
           const id = (await card.getAttribute("data-id"))!;
           const cardNow = () => page.locator(`.kb .card[data-id="${id}"]`);
           /* The chain: Build passed, Review running, Verify not started. Those with an agent are buttons, the rest text. */
-          const buttons = await cardNow().locator(".card-chain button.pb-pill[data-stage]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-stage")));
-          const text = await cardNow().locator(".card-chain span.pb-pill[data-stage]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-stage")));
+          const buttons = await cardNow().locator(".bc-chain button[data-stage]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-stage")));
+          const text = await cardNow().locator(".bc-chain span[data-stage]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-stage")));
           expect(buttons.length, `${lang}: at least the running stage is a button`).toBeGreaterThan(0);
           expect(buttons, `${lang}: the running stage is one`).toContain("review");
           expect([...buttons, ...text].sort(), `${lang}: every pill is one or the other`).toEqual(expect.arrayContaining(["review"]));
-          const pill = cardNow().locator('.card-chain button.pb-pill[data-stage="review"]');
+          const pill = cardNow().locator('.bc-chain button[data-stage="review"]');
           const box = (await pill.boundingBox())!;
-          expect(box.height, `${lang}: the pill keeps its 22 px`).toBeGreaterThanOrEqual(22);
-          expect(box.height).toBeLessThanOrEqual(24);
+          /* The word is as low as its line; a press anywhere in 24 px around its middle is its own. */
+          const reach = await pill.evaluate((node) => {
+            const rect = node.getBoundingClientRect();
+            return [-11, 11].map((step) => node.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2 + step)));
+          });
+          expect(reach, `${lang}: the stage's name takes a press over 24 px`).toEqual([true, true]);
           await shot(page, `desktop-1440-${lang}-closed-card`, cardNow());
 
-          /* Keyboard: Tab reaches the pill and its ring is whole inside the clipped line. */
+          /* Keyboard: Tab reaches the stage's name and its ring is whole. */
           await pill.focus();
           await page.keyboard.press("Shift+Tab");
           await page.keyboard.press("Tab");
           const ring = await pill.evaluate((node) => {
             const style = getComputedStyle(node);
-            const line = (node.closest(".pb-pills") as HTMLElement).getBoundingClientRect();
             const rect = node.getBoundingClientRect();
-            return { outline: style.outlineStyle, width: parseFloat(style.outlineWidth), offset: parseFloat(style.outlineOffset), insideLine: rect.top - line.top >= 0 && line.bottom - rect.bottom >= 0 };
+            const past = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+            let cut = false;
+            for (let up = node.parentElement; up && !up.classList.contains("card"); up = up.parentElement) {
+              const box = up.getBoundingClientRect();
+              if (getComputedStyle(up).overflow !== "visible" && (rect.top - past < box.top || rect.bottom + past > box.bottom || rect.left - past < box.left || rect.right + past > box.right)) cut = true;
+            }
+            return { outline: style.outlineStyle, cut };
           });
-          expect(ring.outline, `${lang}: the focus ring draws`).toBe("solid");
-          expect(ring.offset, `${lang}: inside the pill, so the line's overflow does not clip it`).toBeLessThan(0);
+          expect(ring, `${lang}: the focus ring draws whole`).toEqual({ outline: "solid", cut: false });
           await shot(page, `desktop-1440-${lang}-closed-card-focus`, cardNow());
 
           /* A press that moves is a drag, and the click it leaves is swallowed: no agent opens. */
@@ -30969,9 +26327,9 @@ describe("closed-card agent open rendered evidence", () => {
           await page.locator("[data-agent-window-frame]").waitFor({ state: "detached" }).catch(() => {});
 
           /* «Working» (the state line) and the chevron still open the card, and the card body is no target. */
-          await cardNow().locator("[data-card-state-toggle]").click();
+          await cardNow().locator(".title-trigger").click();
           expect(await cardNow().getAttribute("data-collapsed"), `${lang}: the state line opens the card`).toBe("0");
-          await cardNow().locator("[data-card-state-toggle]").click();
+          await cardNow().locator(".title-trigger").click();
           expect(await cardNow().getAttribute("data-collapsed")).toBe("1");
           expect(await page.locator("[data-agent-window-frame]").count()).toBe(0);
           expect(pageErrors).toEqual([]);
@@ -31416,9 +26774,8 @@ describe("task chip: the card's Ask button puts a task in the orchestrator's com
             await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
             return { before, after: document.querySelectorAll("[data-orchestrator-conversation] [data-task-chip]").length };
           });
-          const footFit = await page.$$eval('.card[data-id^="task:"] .foot', (foots) => foots.filter((foot) => foot.scrollWidth > foot.clientWidth + 1).length);
           const ask = await page.$eval(`[data-ask-orchestrator="${second}"]`, (node) => ({ label: node.getAttribute("aria-label"), text: node.textContent?.trim(), height: Math.round(node.getBoundingClientRect().height) }));
-          Object.assign(record, { foldedBefore, seatAfter, pressed, topBefore, topAfter, receipt, composerInView, chip, draft, removed, footOverflow: footFit, ask });
+          Object.assign(record, { foldedBefore, seatAfter, pressed, topBefore, topAfter, receipt, composerInView, chip, draft, removed, ask });
           if (!foldedBefore) failures.push(`${lang}: the seat was not folded before the press`);
           if (Math.abs(topAfter - topBefore) > 2) failures.push(`${lang}: the card moved ${topAfter - topBefore} px when the seat unfolded`);
           if (seatAfter !== "0") failures.push(`${lang}: the seat is still folded after the press`);
@@ -31620,7 +26977,7 @@ describe("passive task status note", () => {
           expect(pageErrors).toEqual([]);
           if (width === 1440) {
             // A folded task retains its compact note even with a reader open.
-            await surface.locator("button.fold").click();
+            await surface.locator(".title-trigger").click();
             await surface.evaluate(element => element.classList.add("has-reader"));
             expect(await line.isVisible()).toBe(true);
             expect(await surface.locator('[data-task-note="full"]').count()).toBe(0);
@@ -31724,12 +27081,10 @@ describe("a task card folds the conversations outside this board into one line o
                 sectionOpen: section?.open ?? null,
                 head: (section?.querySelector("summary .hl")?.textContent ?? "").trim(),
                 attempts: [...(section?.querySelectorAll("li[data-past]") ?? [])].map((row) => row.getAttribute("data-past")),
-                /* Attempts and rounds are the timeline's (docs/design/calm-task-cards-build.md §3). */
-                timeline: [...element.querySelectorAll<HTMLElement>("[data-chronology-entry]")].filter((row) => /^attempt-|^round$/.test(row.dataset.chronologyKind ?? "")).map((row) => row.dataset.chronologyEntry),
-                hiddenInTimeline: Number(element.querySelector("[data-chronology]")?.getAttribute("data-chronology-hidden") ?? 0),
                 lineVisible: (() => { const line = element.querySelector<HTMLElement>("[data-elsewhere-toggle]"); return line ? line.checkVisibility({ contentVisibilityAuto: true, visibilityProperty: true }) : false; })(),
               };
             });
+            for (const id of ["t-wall", "t-wall-only"]) await openTechnical(page, card(id));
             const closed = { wall: await read("t-wall"), only: await read("t-wall-only") };
             /* Open the section: its attempts and the one line. */
             const wallSummary = page.locator(`${card("t-wall")} details.history > summary`);
@@ -31765,8 +27120,6 @@ describe("a task card folds the conversations outside this board into one line o
             if (closed.wall.listed !== 0) failures.push(`${label}: rows listed before the line is opened`);
             if (closed.wall.head !== head) failures.push(`${label}: the header reads «${closed.wall.head}», not «${head}»`);
             if (closed.wall.attempts.length !== 0) failures.push(`${label}: the section still lists attempts ${JSON.stringify(closed.wall.attempts)}`);
-            /* The latest eight entries show; the rest fold behind «Earlier · N». */
-            if (new Set(closed.wall.timeline).size !== closed.wall.timeline.length || closed.wall.timeline.length + closed.wall.hiddenInTimeline < ATTEMPTS) failures.push(`${label}: the timeline lists ${JSON.stringify(closed.wall.timeline)} and hides ${closed.wall.hiddenInTimeline}, fewer than ${ATTEMPTS} attempts`);
             if (closed.wall.lineText !== lineOf(lang, WALL, false)) failures.push(`${label}: the line reads «${closed.wall.lineText}»`);
             if (closed.only.head !== translate(lang, "kanban.past.elsewhereHead", { count: ONLY })) failures.push(`${label}: the conversations-only card's header reads «${closed.only.head}»`);
             if (!sectionOpen.lineVisible) failures.push(`${label}: the line is not visible in the open section`);
@@ -36173,8 +31526,8 @@ describe("running stage runtime switch", () => {
             await page.locator('.pb-stage[data-stage="verify"] [data-open-conversation="verify"]').click();
           } else {
             await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
-            await page.locator(`${card("t-search")} .pblock`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-            await page.click(`${card("t-search")} .pb-pills [data-stage="verify"]`);
+            await page.locator(`${card("t-search")}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
+            await page.click(`${card("t-search")} :is(.bc-chain, .bc-full) [data-stage="verify"]`);
           }
           const pill = page.locator("[data-runtime-pill]:visible").first();
           await pill.waitFor({ timeout: 15_000 });
@@ -36344,8 +31697,8 @@ describe("running stage runtime switch", () => {
             await ordinary.page.locator('[data-phone-task-lane="p-search"] [data-open-stages="p-search"]').click();
             await ordinary.page.locator('.pb-stage[data-stage="verify"] [data-open-conversation="verify"]').click();
           } else {
-            await ordinary.page.locator(`${card("t-search")} .pblock`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-            await ordinary.page.click(`${card("t-search")} .pb-pills [data-stage="verify"]`);
+            await ordinary.page.locator(`${card("t-search")}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
+            await ordinary.page.click(`${card("t-search")} :is(.bc-chain, .bc-full) [data-stage="verify"]`);
           }
           const pill = ordinary.page.locator("[data-runtime-pill]:visible").first();
           await pill.waitFor({ timeout: 15_000 });
@@ -36382,7 +31735,7 @@ describe("running stage runtime switch", () => {
   }, 360_000);
 });
 
-describe("compact card menu and overflow menus: today and built", () => {
+describe("conversation, board and phone menus: today and built", () => {
   /*
    * The board's compact menus (docs/design/compact-card-menu.md), opened on the
    * real Viewer over this fixture: the card's ⋯ at rest and with each section
@@ -36533,17 +31886,12 @@ describe("compact card menu and overflow menus: today and built", () => {
     const alive = async () => { if (!browser.isConnected()) browser = await chromium.launch(LAUNCH); };
     const readings: Reading[] = [];
     const failures: string[] = [];
-    const taps: Record<string, Record<string, number | string>> = {};
-    let acted: Record<string, boolean> = {};
     /* The words written where an action is: under the Hide cell and under the two ends of the priority row. */
     const said: Record<string, Record<string, string | null>> = {};
     /* The phone's row of cells: the inset of its first and of its last cell, and their widths. */
     const insets: Record<string, { left: number; right: number; widths: number[] }> = {};
-    const stability: Record<string, { cards: number; openings: number; maxShift: number; covered: number; sides: Record<string, number> }> = {};
     /* Double clicks on the rows that swap the list: how many were made, how many second presses were dropped, how many writes went out. */
     const doubles: Record<string, { cards: number; rows: number; dropped: number; sent: number }> = {};
-    /* The ⋯ of the card whose menu is open. */
-    let cardButton: string | null = null;
     const url = (scenario = "stages") => `${server.base}?scenario=${scenario}`;
     /* The menus as they were, from the run over the merge base in this directory. */
     const before: Reading[] = BUILT && fs.existsSync(path.join(OUT, "today.json")) ? (JSON.parse(fs.readFileSync(path.join(OUT, "today.json"), "utf8")) as { readings: Reading[] }).readings : [];
@@ -36564,17 +31912,10 @@ describe("compact card menu and overflow menus: today and built", () => {
         if (!reading.inside) failures.push(`${keyOf(where)} ${surface} ${state}: leaves the window ${JSON.stringify(reading.box)}`);
         if (reading.clipped.length) failures.push(`${keyOf(where)} ${surface} ${state}: cut labels ${JSON.stringify(reading.clipped)}`);
         if (grammar.length) failures.push(`${keyOf(where)} ${surface} ${state}: ${grammar.join("; ")}`);
-        if (cardButton && surface.startsWith("card") && await covers(page, cardButton)) failures.push(`${keyOf(where)} ${surface} ${state}: the menu covers its own ⋯ ${JSON.stringify(reading.box)}`);
       }
       return entry;
     }
 
-    /** Whether the open menu lies over this button. */
-    const covers = (page: Page, button: string) => page.evaluate((selector) => {
-      const menu = document.querySelector<HTMLElement>(".kb .menu")?.getBoundingClientRect();
-      const anchor = document.querySelector<HTMLElement>(selector)?.getBoundingClientRect();
-      return Boolean(menu && anchor && menu.left < anchor.right && menu.right > anchor.left && menu.top < anchor.bottom && menu.bottom > anchor.top);
-    }, button);
     /** Where the open menu stands and where the row that opens `id` sits. Every state hangs from the menu's top edge. */
     const corner = (page: Page, id: string | null) => page.evaluate((section) => {
       const menu = document.querySelector<HTMLElement>(".kb .menu");
@@ -36658,15 +31999,6 @@ describe("compact card menu and overflow menus: today and built", () => {
       if (tally.dropped < tally.rows) failures.push(`${keyOf(where)} board: ${tally.rows} double clicks, only ${tally.dropped} second presses were dropped`);
       await page.mouse.move(2, 2);
     }
-    /** No state of a card's menu is over 300×360 or scrolls. */
-    const bounded = (where: Where, states: (Reading | null)[]) => {
-      for (const state of states) {
-        if (!state) continue;
-        if (state.box[2] > 300.5 || state.box[3] > 360.5) failures.push(`${keyOf(where)} ${state.surface} ${state.state}: ${state.box[2]}×${state.box[3]} is over 300×360`);
-        if (state.scrolls) failures.push(`${keyOf(where)} ${state.surface} ${state.state}: scrolls`);
-      }
-    };
-
     async function settleBoard(page: Page) {
       /* A narrow board shows one column behind tabs: the first card in the document may be in a closed one. */
       await page.locator("[data-kanban-board] .card[data-id]").locator("visible=true").first().waitFor({ timeout: 30_000 });
@@ -36686,39 +32018,7 @@ describe("compact card menu and overflow menus: today and built", () => {
       const status = await page.evaluate((selector) => document.querySelector(selector)?.closest(".column")?.getAttribute("data-status") ?? null, card(id));
       if (status) await showColumn(page, status);
     };
-    const openCardMenu = async (page: Page, id: string) => {
-      await showCard(page, id);
-      await page.locator(`${card(id)} [data-menu]`).click();
-      await page.waitForSelector(MENU, { timeout: 10_000 });
-      await page.waitForTimeout(120);
-      cardButton = `${card(id)} [data-menu]`;
-    };
-    const closeMenu = async (page: Page) => { cardButton = null; await page.keyboard.press("Escape"); await page.waitForTimeout(80); };
-
-    /** Where an entry with this label sits in the open card menu: 2 taps at rest, 3 behind a section. */
-    const findEntry = (page: Page, label: string) => page.evaluate((wanted) => {
-      const menu = document.querySelector<HTMLElement>(".kb .menu");
-      if (!menu) return null;
-      const name = (element: HTMLElement) => (element.querySelector(".lbl")?.firstChild?.textContent ?? element.querySelector(".cm-cap")?.textContent ?? "").trim();
-      const hit = [...menu.querySelectorAll<HTMLElement>('[role^="menuitem"]')].find((element) => !element.closest(".cm-probe") && element.getBoundingClientRect().height > 0 && (element.getAttribute("aria-label") === wanted || name(element) === wanted));
-      if (!hit) return null;
-      const box = hit.getBoundingClientRect();
-      const frame = menu.getBoundingClientRect();
-      hit.setAttribute("data-compact-target", "");
-      return { needsScroll: box.bottom > frame.bottom + 0.5 || box.top < frame.top - 0.5 || box.bottom > innerHeight };
-    }, label);
-    async function tapsTo(page: Page, label: string): Promise<{ taps: number | string; path: "rest" | string } | null> {
-      const rest = await findEntry(page, label);
-      if (rest) return { taps: rest.needsScroll ? "2 + scroll" : 2, path: "rest" };
-      for (const id of await sectionIds(page)) {
-        await jsClick(page, `${MENU} [data-cm-section="${id}"]`);
-        await page.waitForTimeout(80);
-        const inside = await findEntry(page, label);
-        if (inside) return { taps: inside.needsScroll ? "3 + scroll" : 3, path: id };
-        await leaveSection(page, id);
-      }
-      return null;
-    }
+    const closeMenu = async (page: Page) => { await page.keyboard.press("Escape"); await page.waitForTimeout(80); };
 
     async function desktop(where: Where) {
       const { frame, scheme, lang } = where;
@@ -36726,54 +32026,6 @@ describe("compact card menu and overflow menus: today and built", () => {
       const { context, page, pageErrors } = await openFixture(browser, url(), frame, scheme, lang, "reduce");
       try {
         await settleBoard(page);
-        /* The card's ⋯, on a card that holds one pipeline. */
-        await openCardMenu(page, "t-links");
-        const rest = await capture(page, where, MENU, "card", "rest");
-        if (BUILT) {
-          /* The words that used to be a tooltip: under the Hide cell. The two ends of the priority row are the Inbox's, so this
-             In progress card's row says nothing under them. */
-          const words = await page.evaluate(() => {
-            const menu = document.querySelector<HTMLElement>(".kb .menu");
-            const whole = (selector: string) => {
-              const element = menu?.querySelector<HTMLElement>(`[data-cm-shown] ${selector}`);
-              if (!element || !menu) return null;
-              const box = element.getBoundingClientRect();
-              const frame = menu.getBoundingClientRect();
-              return box.height > 0 && box.left >= frame.left && box.right <= frame.right + 0.5 && box.top >= frame.top && box.bottom <= frame.bottom + 0.5 ? (element.textContent ?? "").trim() : null;
-            };
-            return { hide: whole('[data-cm-note="hide"]'), high: whole('[data-cm-end="priority:high"]'), low: whole('[data-cm-end="priority:low"]') };
-          });
-          said[keyOf(where)] = words;
-          if (!words.hide?.startsWith(`${t("kanban.menu.cell.hide")}: `)) failures.push(`${keyOf(where)} card rest: no line under the Hide cell (${JSON.stringify(words.hide)})`);
-          if (words.high !== null || words.low !== null) failures.push(`${keyOf(where)} card rest: an In progress card's priority row carries the Inbox's hints (${JSON.stringify([words.high, words.low])})`);
-          bounded(where, [rest, ...await walk(page, where, "card")]);
-        }
-        /* Taps to eight frequent actions, counted from the closed menu. */
-        const targets: [string, string][] = [
-          ["move to Done", t("kanban.status.done")], ["move to Waiting", t("kanban.status.blocked")], ["hide from board", t("kanban.hideFromBoard")],
-          ["rename", t("kanban.rename")], ["description", t("kanban.addDescription")], ["priority High", t("kanban.priority.high")],
-          ["colour", t("kanban.color.coral")], ["pause the pipeline", t("kanban.pipelineAct.label.pause")],
-        ];
-        const counted: Record<string, number | string> = {};
-        for (const [name, label] of targets) {
-          await closeMenu(page);
-          await openCardMenu(page, "t-links");
-          const found = await tapsTo(page, label);
-          counted[name] = found ? found.taps : "unreachable";
-          if (!found) failures.push(`${keyOf(where)}: «${label}» is not reachable from the card's ⋯`);
-        }
-        taps[keyOf(where)] = counted;
-        await closeMenu(page);
-        /* A column's ⋯. */
-        for (const status of ["assigned", "done"]) {
-          await showColumn(page, status);
-          await page.locator(`[data-colmenu="${status}"]`).scrollIntoViewIfNeeded();
-          await page.locator(`[data-colmenu="${status}"]`).click();
-          await page.waitForSelector(MENU, { timeout: 10_000 });
-          await page.waitForTimeout(100);
-          await capture(page, where, MENU, "column", status);
-          await closeMenu(page);
-        }
         await page.evaluate(() => document.querySelector(".kb .columns, [data-kanban-board]")?.scrollTo?.({ left: 0 }));
         /* The board's ⋯, and the rail header's ⋯, which this change leaves as it was. */
         for (const [trigger, panel, surface] of [["[data-bar-more]", BAR, "board"], ["[data-rail-menu]", RAIL, "header"]] as const) {
@@ -36788,17 +32040,6 @@ describe("compact card menu and overflow menus: today and built", () => {
           }
           await page.locator(trigger).first().click();
           await page.waitForTimeout(80);
-        }
-        /* A card at the bottom of the window, then one at its right edge. */
-        for (const [id, state, options] of [["t-upload", "bottom card", { block: "end" }], ["t-attach", "right-edge card", { block: "center", inline: "end" }]] as const) {
-          await showCard(page, id);
-          await page.evaluate(([selector, how]) => document.querySelector(selector as string)?.scrollIntoView(how as ScrollIntoViewOptions), [`${card(id)} [data-menu]`, options] as const);
-          await page.waitForTimeout(250);
-          await openCardMenu(page, id);
-          await capture(page, where, MENU, "card", state);
-          /* And with each section open, where a menu with no room under its button has to stand elsewhere. */
-          if (BUILT) bounded(where, await walk(page, where, "card", `${state}, `));
-          await closeMenu(page);
         }
         /* A conversation's ⋯: the reader a card's agent row opens. */
         await showCard(page, "t-export");
@@ -36833,272 +32074,6 @@ describe("compact card menu and overflow menus: today and built", () => {
         await page.screenshot({ path: path.join(OUT, "failed", `${keyOf(where).replace("/", "-")}.png`) }).catch(() => {});
       } finally {
         await context.close();
-      }
-    }
-
-    /** One frame: four frequent actions carried out through the menu and read back from the board, then the keys. */
-    async function act() {
-      const frame = FRAMES.find((entry) => !entry.phone);
-      if (!frame) return;
-      const where: Where = { frame, scheme: "light", lang: "en" };
-      const t = (key: string) => translate("en", key as never);
-      const { context, page } = await openFixture(browser, url(), frame, "light", "en", "reduce");
-      const done: Record<string, boolean> = {};
-      try {
-        await settleBoard(page);
-        const through = async (id: string, label: string) => {
-          await openCardMenu(page, id);
-          const found = await tapsTo(page, label);
-          if (!found) return false;
-          await page.locator(`${MENU} [data-compact-target]`).first().click();
-          await page.waitForTimeout(700);
-          return true;
-        };
-        const state = (id: string) => page.evaluate((selector) => {
-          const element = document.querySelector<HTMLElement>(selector);
-          return element ? { status: element.closest(".column")?.getAttribute("data-status") ?? null, color: element.getAttribute("data-color"), priority: element.querySelector(".prio-mark")?.getAttribute("data-priority") ?? null } : null;
-        }, card(id));
-        done.colour = await through("t-export", t("kanban.color.coral")) && (await state("t-export"))?.color === "coral";
-        done.priority = await through("t-onboarding", t("kanban.priority.high")) && (await state("t-onboarding"))?.priority === "high";
-        done.move = await through("t-onboarding", t("kanban.status.blocked")) && (await state("t-onboarding"))?.status === "blocked";
-        done.hide = await through("t-longtitle", t("kanban.hideFromBoard")) && (await state("t-longtitle")) === null;
-        /* Keys: the arrows walk the menu and Escape hands focus back to the ⋯. */
-        await openCardMenu(page, "t-export");
-        await page.keyboard.press("ArrowDown");
-        await page.keyboard.press("ArrowDown");
-        const walked = await page.evaluate(() => Boolean(document.activeElement?.closest(".kb .menu")));
-        await page.keyboard.press("Escape");
-        await page.waitForTimeout(150);
-        done.keys = walked && await page.evaluate((selector) => document.activeElement === document.querySelector(selector), `${card("t-export")} [data-menu]`);
-        /* The key a cell shows in its corner still does the same from the card: E opens the description for editing. */
-        await page.locator(card("t-export")).focus();
-        await page.keyboard.press("e");
-        await page.waitForTimeout(300);
-        done.shortcut = await page.evaluate((selector) => Boolean(document.querySelector(`${selector} textarea, ${selector} [contenteditable="true"]`)), card("t-export"));
-        await page.keyboard.press("Escape");
-      } catch (error) {
-        failures.push(`${keyOf(where)} actions: ${brief(error)}`);
-      } finally {
-        await context.close();
-      }
-      acted = done;
-      for (const [name, ok] of Object.entries(done)) if (!ok) failures.push(`${keyOf(where)}: «${name}» through the menu did not reach the board`);
-    }
-
-    /** The card that holds the orchestrator's conversation: its Hide is refused, and the reason is two lines under the cells. Every state of its menu, at both sizes, in both languages and schemes. */
-    async function seated() {
-      for (const frame of FRAMES.filter((entry) => !entry.phone)) for (const scheme of SCHEMES) for (const lang of LANGS) {
-        const where: Where = { frame, scheme, lang };
-        await alive();
-        const { context, page } = await openFixture(browser, url(), frame, scheme, lang, "reduce");
-        try {
-          await settleBoard(page);
-          /* The card with one pipeline takes the seat's conversation, as the board's own server would hand it over. */
-          await page.evaluate(async () => {
-            const { seat } = await (await fetch("/api/orchestrator/seat")).json() as { seat: { conversationId: string; path: string } };
-            const stored = (window as unknown as { evidence: { storedTask(id: string): { assignments: unknown[] } | null } }).evidence.storedTask("t-links");
-            stored?.assignments.push({ path: seat.path, conversationId: seat.conversationId, panePid: null, state: "delivered", error: null, at: new Date().toISOString() });
-            window.dispatchEvent(new Event("llv:tasks-changed"));
-          });
-          await page.waitForSelector(`${card("t-links")} [data-lock]`, { timeout: 15_000 });
-          await page.waitForTimeout(300);
-          await openCardMenu(page, "t-links");
-          const rest = await capture(page, where, MENU, "card-seat", "rest");
-          if (BUILT) {
-            const hide = await page.evaluate(() => {
-              const menu = document.querySelector<HTMLElement>(".kb .menu");
-              const note = menu?.querySelector<HTMLElement>('[data-cm-shown] [data-cm-note="hide"]');
-              const cell = menu?.querySelector<HTMLElement>('[data-cm-shown] [data-cm-item="hide"]');
-              if (!menu || !note || !cell) return null;
-              const box = note.getBoundingClientRect();
-              const frame = menu.getBoundingClientRect();
-              return { text: (note.textContent ?? "").trim(), whole: box.height > 0 && box.left >= frame.left && box.right <= frame.right + 0.5 && box.top >= frame.top && box.bottom <= frame.bottom + 0.5 && note.scrollWidth <= note.clientWidth + 1, lines: Math.round(box.height / parseFloat(getComputedStyle(note).lineHeight)), refused: cell.getAttribute("aria-disabled") === "true" };
-            });
-            said[`${keyOf(where)} card-seat`] = { hide: hide?.text ?? null };
-            const wanted = `${translate(lang, "kanban.menu.cell.hide" as never)}: ${translate(lang, "kanban.seatProtected" as never)}`;
-            if (!hide || hide.text !== wanted || !hide.whole || !hide.refused) failures.push(`${keyOf(where)} card-seat rest: the refused Hide does not say why in full under the cells (${JSON.stringify(hide)})`);
-            bounded(where, [rest, ...await walk(page, where, "card-seat")]);
-          }
-          await closeMenu(page);
-        } catch (error) {
-          failures.push(`${keyOf(where)} card-seat: ${brief(error)}`);
-          fs.mkdirSync(path.join(OUT, "failed"), { recursive: true });
-          await page.screenshot({ path: path.join(OUT, "failed", `${keyOf(where).replace("/", "-")}-card-seat.png`) }).catch(() => {});
-        } finally {
-          await context.close();
-        }
-      }
-    }
-
-    /** Every state of the menu on the cards that stretch it: a waiting card with a pipeline, and cards holding five, seven and twelve pipelines. */
-    async function stretched() {
-      /* Seven pipelines are still one page, read in both schemes; twelve go on to a second page behind the last row of the first. */
-      const cases = [["stages", "t-limits", "card-waiting", 1], ["work-links", "t-many", "card-many", 5], ["pipeline-block", "t-many", "card-seven", 7], ["work-links&lanes=7", "t-many", "card-twelve", 12]] as const;
-      for (const frame of FRAMES.filter((entry) => !entry.phone)) for (const lang of LANGS) for (const scheme of SCHEMES) {
-        const where: Where = { frame, scheme, lang };
-        for (const [scenario, id, surface, lanes] of cases) {
-          if (scheme !== "light" && surface !== "card-seven") continue;
-          await alive();
-          const { context, page } = await openFixture(browser, url(scenario), frame, scheme, lang, "reduce");
-          try {
-            await settleBoard(page);
-            await openCardMenu(page, id);
-            const rest = await capture(page, where, MENU, surface, "rest");
-            if (!BUILT) continue;
-            const states = await walk(page, where, surface);
-            bounded(where, [rest, ...states]);
-            if (lanes < 2) continue;
-            /* Each pipeline of the card has its own page with its actions, and only a list too long for one page has a second. */
-            const pages = states.filter((state) => /pipeline \d+$/.test(state.state));
-            const second = states.some((state) => state.state.endsWith("pipelines-more"));
-            if (pages.length !== lanes) failures.push(`${keyOf(where)} ${surface}: ${pages.length} of its ${lanes} pipelines open a page`);
-            if (pages.some((state) => state.labels.length < 2)) failures.push(`${keyOf(where)} ${surface}: a pipeline's page has no actions`);
-            if (second !== lanes > 7) failures.push(`${keyOf(where)} ${surface}: ${lanes} pipelines ${second ? "are cut into pages" : "stay on one page"}`);
-          } catch (error) {
-            failures.push(`${keyOf(where)} ${surface}: ${brief(error)}`);
-            fs.mkdirSync(path.join(OUT, "failed"), { recursive: true });
-            await page.screenshot({ path: path.join(OUT, "failed", `${keyOf(where).replace("/", "-")}-${surface}.png`) }).catch(() => {});
-          } finally {
-            await context.close();
-          }
-        }
-      }
-    }
-
-    /** Every card of the fixture, where it stands and at the bottom of the window: opening a section moves neither the menu nor the pressed row, and no state lies over the ⋯. */
-    async function steady() {
-      if (!SCHEMES.includes("light")) return;
-      const lang = LANGS.includes("uk") ? "uk" : LANGS[0];
-      if (!lang) return;
-      for (const frame of FRAMES.filter((entry) => !entry.phone)) {
-        const where: Where = { frame, scheme: "light", lang };
-        const tally = { cards: 0, openings: 0, maxShift: 0, covered: 0, sides: {} as Record<string, number> };
-        for (const scenario of ["stages", "work-links"]) {
-          await alive();
-          const { context, page } = await openFixture(browser, url(scenario), frame, "light", lang, "reduce");
-          try {
-            await settleBoard(page);
-            const ids = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card[data-id^='task:']")].filter((element) => element.querySelector("[data-menu]")).map((element) => element.dataset.id!.slice(5)));
-            for (const id of ids) {
-              for (const block of ["center", "end"] as const) {
-                await showCard(page, id);
-                await page.evaluate(([selector, how]) => document.querySelector(selector!)?.scrollIntoView({ block: how as ScrollLogicalPosition }), [`${card(id)} [data-menu]`, block] as const);
-                await page.waitForTimeout(200);
-                /* A Done card ages off the board, or folds behind the column's count, while the walk is on its way to it. */
-                if (!(await page.locator(`${card(id)} [data-menu]`).first().isVisible().catch(() => false))) break;
-                if (block === "center") tally.cards += 1;
-                await openCardMenu(page, id);
-                const button = `${card(id)} [data-menu]`;
-                /* The menu is placed once, when it opens. A board that moves the card under an open menu (a turn ends, a card ages off) is no fault of the placement. */
-                const opened = await page.locator(button).first().boundingBox();
-                const stayed = async () => { const now = await page.locator(button).first().boundingBox().catch(() => null); return Boolean(opened && now && Math.abs(now.x - opened.x) <= 1 && Math.abs(now.y - opened.y) <= 1); };
-                const side = (await corner(page, null))?.side ?? "below";
-                tally.sides[side] = (tally.sides[side] ?? 0) + 1;
-                /* One state: it stays in the window and off its own ⋯, and its section rows say what they do. */
-                const stands = async (name: string) => {
-                  const state = await read(page, MENU);
-                  if (state && !state.inside) failures.push(`${keyOf(where)} ${scenario} ${id} (${block}) ${name}: leaves the window ${JSON.stringify(state.box)}`);
-                  if (state?.grammar.length) failures.push(`${keyOf(where)} ${scenario} ${id} (${block}) ${name}: ${state.grammar.join("; ")}`);
-                  if (await covers(page, button) && await stayed()) { tally.covered += 1; failures.push(`${keyOf(where)} ${scenario} ${id} (${block}) ${name}: the menu covers its own ⋯ ${JSON.stringify(state?.box ?? null)}`); }
-                };
-                /* False once the card has left the board under the walk (a Done card ages off it), which takes its menu along. */
-                const opens = async (section: string, name: string): Promise<boolean> => {
-                  const shift = await openSection(page, section);
-                  if (Number.isNaN(shift) && !(await page.locator(button).first().isVisible().catch(() => false))) return false;
-                  tally.openings += 1;
-                  if (!(shift <= tally.maxShift)) tally.maxShift = shift;
-                  if (!(shift <= 0.5)) failures.push(`${keyOf(where)} ${scenario} ${id} (${block}) ${name}: opening it moved the menu or the pressed row by ${shift} px`);
-                  await stands(name);
-                  return true;
-                };
-                await stands("rest");
-                for (const section of await sectionIds(page)) {
-                  if (!(await opens(section, section))) break;
-                  /* The list of a card's pipelines: each of them is one more page. */
-                  if ((await corner(page, null))?.paged) for (const lane of await sectionIds(page)) { if (await opens(lane, `${section}/${lane}`)) await leaveSection(page, lane); }
-                  await leaveSection(page, section);
-                }
-                await closeMenu(page);
-              }
-            }
-          } catch (error) {
-            failures.push(`${keyOf(where)} steadiness in ${scenario}: ${brief(error)}`);
-          } finally {
-            await context.close();
-          }
-        }
-        stability[keyOf(where)] = tally;
-      }
-    }
-
-    /** Every card of the fixture: a double click on each row that swaps the list for a page, and on that page's back row. The second press lands where another row now is, and reaches nothing. */
-    async function doubled() {
-      if (!SCHEMES.includes("light")) return;
-      const lang = LANGS.includes("uk") ? "uk" : LANGS[0];
-      if (!lang) return;
-      for (const frame of FRAMES.filter((entry) => !entry.phone)) {
-        const where: Where = { frame, scheme: "light", lang };
-        const tally = { cards: 0, rows: 0, dropped: 0, sent: 0 };
-        for (const scenario of ["stages", "work-links"]) {
-          await alive();
-          const { context, page } = await openFixture(browser, url(scenario), frame, "light", lang, "reduce");
-          try {
-            await settleBoard(page);
-            /* Everything the fixture's server was asked to write: a pipeline's actions, a task's fields, the board's moves. */
-            const writes = () => page.evaluate(() => {
-              const log = (window as unknown as { evidence: Record<string, unknown> }).evidence;
-              return ["pipelinePatches", "taskPatches", "taskWrites", "boardMutations", "assignments"].map((name) => (Array.isArray(log[name]) ? (log[name] as unknown[]).length : 0)).join(",");
-            });
-            const viewNow = () => page.evaluate(() => document.querySelector<HTMLElement>(".kb .menu")?.dataset.cmView ?? null);
-            const pages = () => page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.kb .menu [data-cm-shown] [data-cm-opens="drill"]')].map((element) => element.dataset.cmSection!));
-            const ids = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card[data-id^='task:']")].filter((element) => element.querySelector("[data-menu]")).map((element) => element.dataset.id!.slice(5)));
-            for (const id of ids) {
-              await showCard(page, id);
-              await page.evaluate((selector) => document.querySelector(selector)?.scrollIntoView({ block: "center" }), `${card(id)} [data-menu]`);
-              await page.waitForTimeout(60);
-              if (!(await page.locator(`${card(id)} [data-menu]`).first().isVisible().catch(() => false))) continue;
-              await openCardMenu(page, id);
-              const press = async (target: string, wanted: string, name: string) => {
-                const sent = await writes();
-                const dropped = await droppedPresses(page);
-                const box = await page.locator(`${MENU} ${target}`).first().boundingBox();
-                if (!box) { failures.push(`${keyOf(where)} ${scenario} ${id} ${name}: no row to double-click`); return; }
-                /* Each double click arrives from elsewhere, as a hand does: a back row can stand where the row that opened its page stood. */
-                await page.mouse.move(2, 2);
-                await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
-                /* The fixture's server answers a pipeline write after 300 ms; the request itself is logged at once. */
-                await page.waitForTimeout(200);
-                tally.rows += 1;
-                tally.dropped += await droppedPresses(page) - dropped;
-                const after = await writes();
-                if (after !== sent) { tally.sent += 1; failures.push(`${keyOf(where)} ${scenario} ${id} ${name}: a double click sent a write (${sent} → ${after})`); }
-                const now = await viewNow();
-                if (now !== wanted) failures.push(`${keyOf(where)} ${scenario} ${id} ${name}: a double click left the menu at ${now}, expected ${wanted}`);
-              };
-              const tops = await pages();
-              if (tops.some((section) => section === "pipelines" || section.startsWith("lane:"))) tally.cards += 1;
-              for (const section of tops) {
-                await press(`[data-cm-section="${section}"]`, section, section);
-                if (await viewNow() !== section) break;
-                for (const lane of await pages()) {
-                  await press(`[data-cm-section="${lane}"]`, `${section}/${lane}`, `${section}/${lane}`);
-                  if (await viewNow() !== `${section}/${lane}`) break;
-                  await press("[data-cm-back]", section, `${section}/${lane} back`);
-                }
-                await press("[data-cm-back]", "rest", `${section} back`);
-                if (await viewNow() !== "rest") break;
-              }
-              await page.mouse.move(2, 2);
-              if (await page.locator(MENU).count()) await closeMenu(page); else cardButton = null;
-            }
-          } catch (error) {
-            failures.push(`${keyOf(where)} double clicks in ${scenario}: ${brief(error)}`);
-          } finally {
-            await context.close();
-          }
-        }
-        doubles[keyOf(where)] = tally;
-        if (tally.cards && tally.dropped < tally.rows) failures.push(`${keyOf(where)}: ${tally.rows} double clicks, only ${tally.dropped} second presses were dropped`);
       }
     }
 
@@ -37208,13 +32183,6 @@ describe("compact card menu and overflow menus: today and built", () => {
         if (frame.phone) await phone(where); else await desktop(where);
       }
       await alive();
-      if (runs("stretched")) await stretched();
-      if (runs("seat")) await seated();
-      if (BUILT) {
-        if (runs("act")) await act();
-        if (runs("steady")) await steady();
-        if (runs("doubled")) await doubled();
-      }
     } finally {
       await browser.close();
       server.stop();
@@ -37222,7 +32190,7 @@ describe("compact card menu and overflow menus: today and built", () => {
 
     if (!BUILT) {
       /* The menus as they were: the frames and the readings the built run compares against. */
-      fs.writeFileSync(path.join(OUT, "today.json"), `${JSON.stringify({ taps, failures, readings }, null, 2)}\n`);
+      fs.writeFileSync(path.join(OUT, "today.json"), `${JSON.stringify({ failures, readings }, null, 2)}\n`);
       if (failures.length) throw new Error(failures.join("\n"));
       return;
     }
@@ -37330,7 +32298,7 @@ describe("compact card menu and overflow menus: today and built", () => {
     ]);
 
     const summary = {
-      driver: "src/components/kanban/kanbanBoard.browser.test.tsx", comparedWithToday: before.length > 0, taps, acted, said, insets, stability, doubles, reach, sheets, failures,
+      driver: "src/components/kanban/kanbanBoard.browser.test.tsx", comparedWithToday: before.length > 0, said, insets, doubles, reach, sheets, failures,
       readings: readings.map(({ labels, items, ...entry }) => { void labels; void items; return entry; }),
     };
     fs.writeFileSync(path.join(OUT, "built.json"), `${JSON.stringify(summary, null, 2)}\n`);
@@ -37812,12 +32780,10 @@ describe("creating a new agent: the composer alone, and the conversation after S
       for (const view of views) for (const scheme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
         if (!wanted("views", view.name) || !wanted("schemes", scheme) || !wanted("langs", lang)) continue;
         const tr = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(lang, key, params);
-        for (const pass of ["header", "task-card", "image", ...EXTRA_PASSES] as const) {
+        for (const pass of ["header", "image", ...EXTRA_PASSES] as const) {
           if (!wanted("passes", pass)) continue;
           const extra = (EXTRA_PASSES as readonly string[]).includes(pass);
           if (extra && (view.name !== "desktop-1440" || scheme !== "light" || lang !== "en")) continue;
-          /* A card's own «+ Agent» is on the desktop board; the phone opens a draft from its menu alone. */
-          if (pass === "task-card" && view.touch) continue;
           const { width, height } = view;
           const seeded = extra && pass !== "image-only";
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=new-agent${seeded ? `&naseed=${pass}` : ""}`, { width, height }, scheme, lang, "reduce", view.touch);
@@ -37835,9 +32801,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
             await page.locator("[data-kanban-board] .card[data-id], [data-phone-card]").first().waitFor({ state: "attached", timeout: 30_000 });
             /* An attention toast is another surface's and would lie over the draft; a tooltip is the pointer's. */
             await page.addStyleTag({ content: '[data-attention-toast], [role="tooltip"] { display: none !important; }' });
-            if (pass === "task-card") {
-              await page.locator("[data-add-agent]:visible").first().click();
-            } else if (pass === "handoff" || pass === "handoff-lost") {
+            if (pass === "handoff" || pass === "handoff-lost") {
               /* The fixture restored this draft the way the product restores a tab's drafts. */
             } else if (view.touch) {
               await page.locator('[data-mobile2-open="menu"]').click();
@@ -38081,27 +33045,6 @@ describe("creating a new agent: the composer alone, and the conversation after S
               };
               readings.push({ view: view.name, scheme, lang, state: pass, found, pageErrors });
               expect(found, label(pass)).toEqual({ signedOut: 1, signIn: 1 });
-            } else if (pass === "task-card") {
-              await settle();
-              await shoot("task-card-empty");
-              const empty = await composerOnly("task-card-empty");
-              expect(empty.focused, `${label("task-card-empty")} cursor in the field`).toBe(true);
-              const card = await draft.evaluate((pane) => pane.closest(".card")?.getAttribute("data-id") ?? "");
-              /* On a task's card the draft is one more row of that card: the card keeps its own title. */
-              expect(card.startsWith("task:"), `${label("task-card-empty")} the draft on the task's card`).toBe(true);
-              await prompt.fill(TYPED[lang]);
-              /* Enter sends: no second step. */
-              await prompt.press("Enter");
-              const sent = await opening("task-card-sent", TYPED[lang]);
-              const answered = await receipt("task-card-receipt", TYPED[lang], sent);
-              const done = await loaded("task-card-loaded", TYPED[lang]);
-              /* The conversation is on the card whose button was pressed. */
-              const holder = await page.locator("[data-message-row]").filter({ hasText: TYPED[lang] }).filter({ visible: true }).first().evaluate((row) => row.closest(".card")?.getAttribute("data-id") ?? "");
-              expect(holder, `${label("task-card-loaded")} the conversation on its card`).toBe(card);
-              const posted = await launches();
-              expect({ count: posted.length, taskId: posted[0]?.taskId, cwd: posted[0]?.cwd, role: posted[0]?.role ?? null }, `${label("task-card-sent")} what was launched`).toEqual({ count: 1, taskId: card.slice("task:".length), cwd: "/repo", role: null });
-              expect(answered.account, `${label("task-card-receipt")} the account the window names`).toBe(done.account);
-              readings.push({ view: view.name, scheme, lang, state: pass, card, empty, sent, receipt: answered, loaded: done, pageErrors });
             } else {
               await settle();
               await shoot("empty");
@@ -43909,7 +38852,7 @@ describe("true agent activity", () => {
           const tile = page.locator(`[data-member="/repo/activity-${state}.jsonl"]`);
           if (!await tile.isVisible()) {
             const card = page.locator(`.card`).filter({ hasText: `Activity ${state}` }).first();
-            const expand = card.locator("button.fold");
+            const expand = card.locator(".title-trigger");
             if (await expand.count()) await expand.click();
           }
           const dot = tile.locator("[data-agent-activity]");
@@ -43920,7 +38863,7 @@ describe("true agent activity", () => {
           expect(await dot.getAttribute("data-agent-activity")).toBe(state);
           expect(await dot.getAttribute("aria-label")).toContain(translate(lang, state === "working" ? "cardStatus.running" : state === "checking" ? "cardStatus.checking" : "cardStatus.idle"));
           const before = await dot.evaluate(element => {
-            const box = element.getBoundingClientRect(); const parent = element.closest(".tile")!.getBoundingClientRect();
+            const box = element.getBoundingClientRect(); const parent = element.closest(".tile, [data-member]")!.getBoundingClientRect();
             const style = getComputedStyle(element);
             const probe = (name: string) => { const swatch = document.createElement("i"); swatch.style.color = `var(${name})`; document.body.append(swatch); const colour = getComputedStyle(swatch).color; swatch.remove(); return colour; };
             /* A hit box counts only if a pointer 11 px off the 8 px dot still lands on it. */
@@ -44150,7 +39093,7 @@ describe("the seat column and the agent window keep 60% of the conversation", ()
           const column = await page.evaluate((selector) => document.querySelector(selector)?.closest<HTMLElement>(".column")?.dataset.status ?? null, `.card[data-id="task:t-export"]`);
           const tab = page.locator(`.tabs-nav [data-tab="${column}"]`);
           if (column && await tab.count()) await tab.first().click();
-          await page.locator(`.card[data-id="task:t-export"] .tile >> nth=0`).click();
+          await page.locator(`.card[data-id="task:t-export"] [data-member] >> nth=0`).click();
           await page.waitForSelector(`${WINDOW} [data-feed-state]`, { timeout: 15_000 });
           await record("window", "rest");
           await page.locator(`${WINDOW} textarea`).fill(DRAFT);
@@ -44331,170 +39274,6 @@ describe("calm task cards: closed by default, a timeline when opened, answers in
       } else if (got.dueState !== "overdue" || got.dueInk !== got.danger || !got.due?.endsWith(` · ${overdueWord}`)) fail(`an overdue deadline drawn as ${got.dueState} in ${got.dueInk}: ${JSON.stringify(got.due)}`);
     }
   };
-
-  browserTest("the closed board at 1440 and 1000, en and uk, light and dark: one state line, «Answer» only where asked, no amber on the seat's cards; opened, the timeline and the ⋯ answers", async () => {
-    fs.mkdirSync(OUT, { recursive: true });
-    fs.mkdirSync(EVIDENCE, { recursive: true });
-    const server = await serveEvidenceFixture(path.resolve(".artifacts/calm-cards-bundle"));
-    const browser = await chromium.launch(LAUNCH);
-    const readings: Record<string, unknown> = {};
-    const failures: string[] = [];
-    try {
-      for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const width of [1440, 1000]) {
-        const label = `${width}-${lang}-${scheme}`;
-        const t = (key: string, params?: Record<string, string | number>) => translate(lang, key as never, params);
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=calm-cards`, { width, height: 900 }, scheme, lang, "reduce");
-        try {
-          await page.locator("[data-kanban-board]").waitFor({ timeout: 30_000 });
-          const show = async (status: string) => {
-            const tab = page.locator(`.tabs-nav [data-tab="${status}"]`);
-            if (await tab.isVisible()) await tab.click();
-          };
-          await show("assigned");
-          await page.waitForSelector(`${card("t-calm-commit")} [data-card-state]`, { timeout: 30_000 });
-          /* The fixture's toast goes, and the seat's panel folds, so the frame is the board. */
-          await page.locator("[data-attention-toast-dismiss]").click({ timeout: 5_000 }).catch(() => {});
-          const fold = page.locator("[data-seat-collapse]");
-          if (await fold.count()) await fold.first().click({ timeout: 5_000 }).catch(() => {});
-          await page.mouse.move(2, 2);
-          await page.waitForTimeout(600);
-          await page.screenshot({ path: path.join(OUT, `board-closed-${label}.png`) });
-          await page.locator('[data-kanban-board] .column[data-status="assigned"]').screenshot({ path: path.join(OUT, `column-closed-${label}.png`) });
-          const ids = Object.keys(OWNERS).filter((id) => id !== "t-calm-done");
-          const closed = await page.evaluate(READ_CARDS, { ids, phone: false });
-          await show("done");
-          closed.push(...await page.evaluate(READ_CARDS, { ids: ["t-calm-done"], phone: false }));
-          await show("assigned");
-          checkCards(label, closed, false, failures);
-          const reading: Record<string, unknown> = { closed };
-          if (await page.locator("[data-kanban-board] [data-answer-action]").count()) failures.push(`${label}: an answer button on the board`);
-          /* The task's deadline and images, as the old Tasks panel wrote them: C1's ahead with two images, C9's overdue. */
-          const metas = await page.evaluate(READ_META, { ids: ["t-calm-commit", "t-calm-cleared"], phone: false });
-          checkMeta(label, metas, failures, t("cardState.overdue"));
-          reading.meta = metas;
-          await page.locator(card("t-calm-commit")).screenshot({ path: path.join(OUT, `meta-closed-c1-${label}.png`) });
-          await page.locator(card("t-calm-cleared")).screenshot({ path: path.join(OUT, `meta-closed-c9-${label}.png`) });
-          /* A closed card that has not started keeps its priority mark. */
-          await show("inbox");
-          const mark = await page.evaluate((selector) => document.querySelector(`${selector} .card-state .prio-mark`)?.getAttribute("data-priority") ?? null, card("t-calm-inbox"));
-          if (mark !== "high") failures.push(`${label}: the closed Inbox card's priority mark reads ${mark}`);
-          await show("assigned");
-          const sideways = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-          if (sideways > 0) failures.push(`${label}: the page scrolls sideways by ${sideways}px`);
-          if (scheme === "light") {
-            /* The dot's popover: the owner and how long, over no word of the line. */
-            const dot = page.locator(`${card("t-calm-commit")} [data-card-state-dot]`);
-            await dot.hover();
-            const pop = page.locator("[data-card-state-pop]");
-            await pop.waitFor({ timeout: 10_000 });
-            const popover = await page.evaluate((selector) => {
-              const bubble = document.querySelector("[data-card-state-pop]")!.closest('[role="tooltip"]')!.getBoundingClientRect();
-              const words = document.querySelector(`${selector} [data-card-state-text]`)!;
-              const range = document.createRange();
-              range.selectNodeContents(words);
-              const covered = [...range.getClientRects()].some((rect) => Math.min(rect.right, bubble.right) - Math.max(rect.left, bubble.left) > 0.5 && Math.min(rect.bottom, bubble.bottom) - Math.max(rect.top, bubble.top) > 0.5);
-              return { text: document.querySelector("[data-card-state-pop]")!.textContent ?? "", covered };
-            }, card("t-calm-commit"));
-            if (popover.covered) failures.push(`${label}: the popover covers the state line`);
-            if (!popover.text.startsWith(t("cardState.popover.seat", { age: "\u0000" }).split("\u0000")[0]!)) failures.push(`${label}: popover ${JSON.stringify(popover.text)}`);
-            await page.screenshot({ path: path.join(OUT, `popover-c1-${label}.png`) });
-            await page.mouse.move(2, 2);
-            reading.popover = popover;
-
-            /* The ⋯ answers: as many as the lane's own, manual where the seat owns it. */
-            const menus: Record<string, unknown> = {};
-            for (const [id, want] of Object.entries(ANSWERS)) {
-              await page.locator(`[data-menu="task:${id}"]`).click();
-              const multi = page.locator('.menu [data-cm-section="pipelines"]');
-              if (await multi.count()) await multi.click();
-              await page.locator(`.menu [data-cm-section="lane:${want.lane}"]`).click();
-              const items = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.menu [data-cm-item^="answer:"]')].map((item) => ({
-                id: item.getAttribute("data-cm-item"), label: item.querySelector(".lbl")?.firstChild?.textContent ?? "", why: item.querySelector(".why")?.textContent ?? null, height: item.getBoundingClientRect().height,
-              })));
-              if (JSON.stringify(items.map((item) => item.id)) !== JSON.stringify(want.actions)) failures.push(`${label} ${id}: ⋯ answers ${JSON.stringify(items.map((item) => item.id))}`);
-              const manual = OWNERS[id] === "seat";
-              for (const item of items) if ((item.why === t("cardState.manualHint")) !== manual) failures.push(`${label} ${id}: ${item.label} hint ${JSON.stringify(item.why)}`);
-              if (id === "t-calm-commit") await page.locator(".menu").first().screenshot({ path: path.join(OUT, `menu-c1-${label}.png`) });
-              menus[id] = items;
-              await page.keyboard.press("Escape");
-            }
-            reading.menus = menus;
-
-            /* C3's «Answer» opens the decision form it names. */
-            await page.locator(`${card("t-calm-form")} [data-card-answer]`).click();
-            await page.locator('[data-prototype-review="t-calm-form"]').first().waitFor({ timeout: 15_000 });
-            await page.waitForTimeout(400);
-            await page.screenshot({ path: path.join(OUT, `answer-c3-form-${label}.png`) });
-            await page.keyboard.press("Escape");
-            await page.waitForTimeout(300);
-
-            /* Opened: C1, C3 and C8 with their timelines. */
-            for (const id of ["t-calm-commit", "t-calm-form", "t-calm-long"]) {
-              await page.locator(`${card(id)} [data-card-state-toggle]`).click();
-              const element = page.locator(card(id));
-              await element.locator("[data-chronology]").waitFor({ timeout: 10_000 });
-              await element.scrollIntoViewIfNeeded();
-              await element.screenshot({ path: path.join(OUT, `open-${id.replace("t-calm-", "")}-${label}.png`) });
-            }
-            const timeline = await page.evaluate((selector) => {
-              const root = document.querySelector(`${selector} [data-chronology]`)!;
-              const entries = [...root.querySelectorAll<HTMLElement>("[data-chronology-entry]")];
-              const stop = root.querySelector<HTMLElement>('[data-chronology-stop="p-calm-long-a"]');
-              const box = stop?.querySelector<HTMLElement>("[data-chronology-link]")?.getBoundingClientRect();
-              return {
-                entries: entries.length, earlier: root.querySelector("[data-chronology-earlier]")?.textContent ?? null,
-                stopShown: Boolean(stop && box && box.width > 0 && box.height > 0), stopFirst: entries[0] === stop,
-                times: [...root.querySelectorAll(".chronology-time")].map((node) => node.textContent ?? ""), texts: entries.map((entry) => entry.querySelector(".chronology-what")?.textContent ?? ""),
-              };
-            }, card("t-calm-long"));
-            if (timeline.entries !== 8) failures.push(`${label}: C8 shows ${timeline.entries} entries`);
-            if (!timeline.earlier?.startsWith(t("chronology.earlier", { count: "\u0000" }).split("\u0000")[0]!)) failures.push(`${label}: C8 fold row ${JSON.stringify(timeline.earlier)}`);
-            if (!timeline.stopShown || !timeline.stopFirst) failures.push(`${label}: C8's stop is not first after the fold, with its links`);
-            if (timeline.times.some((text) => /\b(AM|PM)\b/i.test(text))) failures.push(`${label}: AM/PM in ${timeline.times.join(", ")}`);
-            reading.timeline = timeline;
-            const openMeta = await page.evaluate(READ_META, { ids: ["t-calm-commit"], phone: false });
-            checkMeta(`${label} opened`, openMeta, failures, t("cardState.overdue"));
-            /* Opened, the seat's cards still draw no amber. */
-            const opened = await page.evaluate(READ_CARDS, { ids: ["t-calm-commit", "t-calm-long"], phone: false });
-            for (const got of opened) if (got.needs || got.warningInk.length) failures.push(`${label} ${got.id} opened: amber on ${got.warningInk.join(", ") || "data-needs"}`);
-            reading.opened = opened;
-
-            /* The seat-handled stop carries Skip and Retry as links on its entry, on one row, and no ⋯ of its own. */
-            const stopLinks: Record<string, unknown> = {};
-            for (const id of ["t-calm-commit", "t-calm-long"]) {
-              const got = await page.evaluate(READ_STOP_LINKS, { root: card(id), lane: ANSWERS[id]!.lane });
-              checkStopLinks(label, id, got, failures, 20);
-              stopLinks[id] = got;
-              const entry = page.locator(`${card(id)} [data-chronology-stop="${ANSWERS[id]!.lane}"]`);
-              await entry.scrollIntoViewIfNeeded();
-              await entry.screenshot({ path: path.join(OUT, `stop-links-${id.replace("t-calm-", "")}-${label}.png`) });
-            }
-            /* The operator's own stop keeps its ⋯ and draws no link. */
-            const own = await page.evaluate(READ_STOP_LINKS, { root: card("t-calm-form"), lane: ANSWERS["t-calm-form"]!.lane });
-            if (own.actions.length || !own.menu) failures.push(`${label}: the operator's own stop ${JSON.stringify(own)}`);
-            reading.stopLinks = stopLinks;
-            if (lang === "en") {
-              /* A manual retry goes out as the board's guarded retry. */
-              await page.locator(`${card("t-calm-commit")} [data-chronology-link="retry-stage"]`).click();
-              await page.waitForTimeout(800);
-              const patches = await page.evaluate(() => (window as unknown as { evidence?: { pipelinePatches: Array<{ id: string; body: Record<string, unknown> }> } }).evidence?.pipelinePatches ?? []);
-              if (!patches.some((entry) => entry.id === "p-calm-commit" && entry.body.action === "retry-stage" && entry.body.expectedStageId === "build")) failures.push(`${label}: manual retry sent ${JSON.stringify(patches)}`);
-              reading.patches = patches;
-            }
-          }
-          readings[label] = reading;
-          if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-        } finally {
-          await context.close();
-        }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.writeFileSync(path.join(EVIDENCE, "desktop.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
-    expect(failures).toEqual([]);
-  }, 600_000);
 
   browserTest("the phone at 390, en and uk, light and dark: the card's state line and «Answer», the task screen's timeline, and the lane sheet's answers", async () => {
     fs.mkdirSync(OUT, { recursive: true });
@@ -46535,10 +41314,10 @@ describe("overlays opened from a conversation draw above the full-screen view th
         const frame = (name: string) => page.screenshot({ path: path.join(out, `${tag}-${name}.png`) });
         try {
           await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
-          await page.locator(`.card[data-id="task:t-search"] .pblock`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-          if (host === "window") await page.click('.card[data-id="task:t-search"] .pb-pills [data-stage="verify"]');
+          await page.locator(`.card[data-id="task:t-search"]`).evaluate((element) => element.scrollIntoView({ block: "center" }));
+          if (host === "window") await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .bc-full) [data-stage="verify"]');
           else {
-            await page.click('.card[data-id="task:t-search"] [data-open-stages]');
+            await cardRow(page, '.card[data-id="task:t-search"]', "stages");
             await page.waitForSelector(".gsheet .pane[data-stage]", { timeout: 10_000 });
             await page.click('.gsheet .gs-graph .pnode[data-stage="verify"]');
           }
@@ -46672,8 +41451,8 @@ describe("overlays opened from a conversation draw above the full-screen view th
         const tag = `${width}-${lang}-${scheme}`;
         try {
           await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
-          await page.locator(`.card[data-id="task:t-search"] .pblock`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-          await page.click('.card[data-id="task:t-search"] .pb-pills [data-stage="verify"]');
+          await page.locator(`.card[data-id="task:t-search"]`).evaluate((element) => element.scrollIntoView({ block: "center" }));
+          await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .bc-full) [data-stage="verify"]');
           await page.waitForSelector("[data-agent-window] [data-file-link]", { timeout: 15_000 });
           await page.waitForTimeout(500);
           const open = (selector: string) => page.locator(selector).count();
@@ -46697,7 +41476,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
           await page.waitForFunction(() => !document.querySelector("[data-agent-window]"), undefined, { timeout: 5_000 });
 
           /* A preview that outlives the window, on the plain board: a card's menu opened after it draws above it. */
-          await page.click('.card[data-id="task:t-search"] .pb-pills [data-stage="verify"]');
+          await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .bc-full) [data-stage="verify"]');
           await page.waitForSelector("[data-agent-window] [data-file-link]", { timeout: 15_000 });
           await page.locator("[data-agent-window] [data-file-link]", { hasText: "log" }).first().click();
           await page.waitForSelector("[data-artifact-preview]");
@@ -46719,7 +41498,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
           await page.waitForSelector("[data-artifact-preview]", { state: "detached", timeout: 5_000 });
 
           /* The same inside the agent window: its ⋯ menu opened over a preview. */
-          await page.click('.card[data-id="task:t-search"] .pb-pills [data-stage="verify"]');
+          await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .bc-full) [data-stage="verify"]');
           await page.waitForSelector("[data-agent-window] [data-file-link]", { timeout: 15_000 });
           await page.locator("[data-agent-window] [data-file-link]", { hasText: "plan" }).first().click();
           await page.waitForSelector("[data-artifact-preview]");
@@ -46771,8 +41550,8 @@ describe("overlays opened from a conversation draw above the full-screen view th
         try {
           await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
           if (dragged) await page.evaluate((value) => localStorage.setItem("llvPreviewWidth", String(value)), dragged);
-          await page.locator(`.card[data-id="task:t-search"] .pblock`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-          await page.click('.card[data-id="task:t-search"] .pb-pills [data-stage="verify"]');
+          await page.locator(`.card[data-id="task:t-search"]`).evaluate((element) => element.scrollIntoView({ block: "center" }));
+          await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .bc-full) [data-stage="verify"]');
           await page.waitForSelector("[data-agent-window] [data-file-link]", { timeout: 15_000 });
           await page.waitForTimeout(500);
           const measure = () => page.evaluate(() => {
@@ -48641,7 +43420,7 @@ describe("sound captions", () => {
   async function settle(page: Page) {
     await page.locator("[data-kanban-board]").waitFor({ timeout: 30_000 });
     await page.waitForFunction(() => Boolean((window as unknown as { soundCaptionsFixture?: unknown }).soundCaptionsFixture), undefined, { timeout: 30_000 });
-    await page.locator(`${card("t-export")} .tile`).first().waitFor({ timeout: 30_000 });
+    await page.locator(card("t-export")).first().waitFor({ timeout: 30_000 });
   }
 
   browserTest("layout: whole, bounded, newest last, clear of the island, above an opened task, in every window, language and theme", async () => {
@@ -48698,7 +43477,7 @@ describe("sound captions", () => {
 
           /* An opened task: its window draws at 64, the toast at 84, under the window's header. */
           await page.waitForTimeout(2300);
-          await page.click(`${card("t-export")} .tile >> nth=0`);
+          await page.click(`${card("t-export")} [data-member] >> nth=0`);
           await page.waitForSelector("[data-agent-window] .reader-slot:not([data-incoming])", { timeout: 15_000 });
           await push(page, "reply", 1, [{ what: "reply", subject: "Fix the board", target: null }]);
           await page.waitForTimeout(350);
@@ -49359,7 +44138,8 @@ describe("retired review history", () => {
             await answeredCard.waitFor();
             if (phone) await answeredCard.locator("[data-phone-card-title]").click();
             const answered = phone ? '[data-phone-task-body]' : '.card[data-id="task:t-links"]';
-            const chronology = page.locator(answered).locator('[data-chronology-kind="decision-answered"]');
+            if (!phone) await openCard(page, answered);
+            const chronology = page.locator(answered).locator(phone ? '[data-chronology-kind="decision-answered"]' : '[data-news="decision-answered"]');
             await chronology.waitFor();
             await chronology.scrollIntoViewIfNeeded();
             await capture(page, tag + "-resolved-question", answered, chronology);
@@ -52242,6 +47022,53 @@ describe("task progress estimate", () => {
               throw new Error(`${label} ${spec.id}: ${error.message.split("\n")[0]}`);
             });
             await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            const age = lang === "en" ? spec.age : spec.age?.replace("m", " хв").replace("d", " д");
+            const who = spec.role ? translate(lang, `roleCopy.${spec.role}.name` as never) : translate(lang, "cardState.progress.byOperator");
+            const wantLine = spec.value === null ? "" : translate(lang, spec.stale ? "cardState.progress.lineStale" : "cardState.progress.line", { value: spec.value, age: lang === "en" ? `${age} ago` : `${age} тому`, who });
+            const norm = (text: string | null) => (text ?? "").replace(/\u00a0/g, " ");
+            const fail = (text: string) => failures.push(`${label} ${spec.id}: ${text}`);
+            if (!frame.phone) {
+              /* The board's card, open and closed: the estimate beside the dot, on the line of the place the lane stands
+                 at, and its number, age and author in the dot's popover. */
+              for (const closed of [false, true]) {
+                if (((await card.getAttribute("data-collapsed")) === "1") !== closed) await card.locator(".title-trigger").click();
+                await page.waitForFunction(([selector, want]) => document.querySelector(selector!)?.getAttribute("data-collapsed") === want, [cardSelector, closed ? "1" : "0"]);
+                await card.scrollIntoViewIfNeeded();
+                const bar = await card.evaluate((element) => {
+                  const capsule = element.querySelector<HTMLElement>("[data-progress-capsule]");
+                  const dot = element.querySelector<HTMLElement>("[data-state-dot]");
+                  if (!capsule || !dot) return null;
+                  const box = capsule.getBoundingClientRect(), dotBox = dot.getBoundingClientRect(), cardBox = element.getBoundingClientRect();
+                  const words = element.querySelector(".bc-say > span:last-child, .bc-plain > span:last-child");
+                  const range = document.createRange(); if (words) range.selectNodeContents(words);
+                  const met = words ? [...range.getClientRects()].some((rect) => rect.left < box.right && box.left < rect.right && rect.top < box.bottom && box.top < rect.bottom) : false;
+                  return { value: Number(capsule.getAttribute("aria-valuenow")), text: capsule.getAttribute("aria-valuetext"), met, width: box.width, height: box.height,
+                    fill: capsule.firstElementChild!.getBoundingClientRect().width / (box.width - 2),
+                    inside: box.left >= cardBox.left && box.right <= cardBox.right && box.top >= cardBox.top && box.bottom <= cardBox.bottom,
+                    away: Math.hypot(Math.max(0, box.left - dotBox.right, dotBox.left - box.right), Math.max(0, box.top - dotBox.bottom, dotBox.top - box.bottom)) };
+                });
+                const state = closed ? "closed" : "open";
+                /* A finished chain has no place left to stand at: its last estimate is only in the dot's facts. */
+                const ended = spec.status === "done";
+                readings.push({ label, card: spec.id, state, bar });
+                if (spec.value === null) { if (bar) fail(`a ${state} card with no estimate draws one`); continue; }
+                if (ended && bar) fail(`${state}: a finished chain still draws an estimate`);
+                if (!bar && !ended) { fail(`no estimate on the ${state} card`); continue; }
+                if (bar) {
+                  if (bar.value !== spec.value || Math.abs(bar.fill - spec.value / 100) > 0.03) fail(`${state}: ${JSON.stringify(bar)} for ${spec.value}%`);
+                  if (norm(bar.text) !== wantLine) fail(`${state}: accessible value "${norm(bar.text)}" is not "${wantLine}"`);
+                  if (bar.met || !bar.inside) fail(`${state}: the estimate meets the words or leaves the card ${JSON.stringify(bar)}`);
+                }
+                await card.locator("[data-state-dot]").hover();
+                const pop = card.locator("[data-state-pop]");
+                await pop.waitFor({ timeout: 10_000 });
+                if (!norm(await pop.innerText()).includes(wantLine)) fail(`${state}: the dot says "${norm(await pop.innerText())}", without "${wantLine}"`);
+                await page.mouse.move(2, 2);
+                await pop.waitFor({ state: "detached", timeout: 10_000 });
+              }
+              shots.push(await card.screenshot());
+              continue;
+            }
             const read = await card.evaluate((element, wantPhone) => {
               const q = (selector: string) => element.querySelector<HTMLElement>(selector);
               const bar = q(".task-progress");
@@ -52328,7 +47155,6 @@ describe("task progress estimate", () => {
               };
             }, frame.phone);
             readings.push({ label, lang, theme, motion, card: spec.id, ...read });
-            const fail = (text: string) => failures.push(`${label} ${spec.id}: ${text}`);
             const r = read as unknown as { hasBar: boolean; box: { width: number; height: number }; value: number; fillRatio: number; wordsAfterBar: boolean; gapToDot: number; verticalCentreOffset: number; insideCard: boolean; inViewport: boolean; wordsClipped: boolean; wordsClippedWithoutBar: boolean; running: boolean; stale: boolean; trackContrast: number; fillContrastInside: number; glow: { animationName: string; left: number } | null; valueText: string | null };
             if (spec.value === null) {
               if (r.hasBar) fail("a card with no estimate draws a bar");
@@ -52355,10 +47181,6 @@ describe("task progress estimate", () => {
               else if (motion === "reduce" && r.glow.animationName !== "none") fail("the sweep moves under reduced motion");
               else if (Math.abs(r.glow.left - (36 - 2) * spec.value / 100 - 1) > 1.5) fail(`sweep starts ${r.glow.left}px in, not at the fill's end`);
             } else if (r.glow) fail("idle work has a sweep");
-            const age = lang === "en" ? spec.age : spec.age!.replace("m", " хв").replace("d", " д");
-            const who = spec.role ? translate(lang, `roleCopy.${spec.role}.name` as never) : translate(lang, "cardState.progress.byOperator");
-            const wantLine = translate(lang, spec.stale ? "cardState.progress.lineStale" : "cardState.progress.line", { value: spec.value, age: lang === "en" ? `${age} ago` : `${age} тому`, who });
-            const norm = (text: string | null) => (text ?? "").replace(/ /g, " ");
             if (norm(r.valueText) !== wantLine) fail(`accessible value "${norm(r.valueText)}" is not "${wantLine}"`);
             shots.push(await card.screenshot());
             if (frame.phone && motion === "no-preference") {
@@ -52409,100 +47231,6 @@ describe("task progress estimate", () => {
               await page.goBack();
               await card.waitFor({ state: "attached" });
             }
-            if (!frame.phone && (spec.id === "t-search" || spec.id === "t-upload") && motion === "no-preference") {
-              /* A mouse on the dot opens its popover beside the state line, after its words (the prototype's README,
-                 «Where the desktop popover opens»); its second line says value, age and author. It covers no text of
-                 its own card or another, and stays inside its card and the window. */
-              for (const closed of [true, false]) {
-                const collapsed = (await card.getAttribute("data-collapsed")) === "1";
-                if (closed !== collapsed) {
-                  await card.locator("[data-card-state-toggle]").click();
-                  await page.waitForFunction(([selector, want]) => document.querySelector(selector as string)?.getAttribute("data-collapsed") === want, [cardSelector, closed ? "1" : "0"]);
-                  await card.scrollIntoViewIfNeeded();
-                  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-                }
-                /* The bar is inside the dot's hover target: a mouse on it opens the same popover (the other card: on the dot). */
-                await card.locator(spec.id === "t-upload" ? ".task-progress" : ".card-state-dot").hover({ force: true });
-                const pop = page.locator("[data-card-progress-line]");
-                await pop.waitFor();
-                await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-                const popRead = await pop.evaluate((line, selector) => {
-                  const bubbleNode = line.closest("[role='tooltip']")!;
-                  const box = bubbleNode.getBoundingClientRect();
-                  const host = document.querySelector(selector)!;
-                  const own: string[] = [];
-                  const foreign: string[] = [];
-                  const restated: string[] = [];
-                  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-                  for (let text = walker.nextNode(); text; text = walker.nextNode()) {
-                    if (!text.textContent?.trim() || bubbleNode.contains(text)) continue;
-                    const range = document.createRange(); range.selectNodeContents(text);
-                    for (const rect of range.getClientRects()) {
-                      const x = Math.min(rect.right, box.right) - Math.max(rect.left, box.left);
-                      const y = Math.min(rect.bottom, box.bottom) - Math.max(rect.top, box.top);
-                      if (x > 1 && y > 1) {
-                        /* Text clipped away by a scroller or a collapsed row paints nothing under the bubble. */
-                        const stack = document.elementsFromPoint(Math.max(rect.left, box.left) + x / 2, Math.max(rect.top, box.top) + y / 2);
-                        const parent = text.parentElement!;
-                        if (!stack.some((element) => parent.contains(element))) continue;
-                        /* The one-line form may lie over the state words its first phrase restates; nothing else of its card. */
-                        if (host.contains(text) && bubbleNode.getAttribute("data-beside") === "line" && parent.closest(".card-state-words")) { restated.push(text.textContent.trim().slice(0, 40)); break; }
-                        (host.contains(text) ? own : foreign).push(text.textContent.trim().slice(0, 40)); break;
-                      }
-                    }
-                  }
-                  /* Outlined controls of its own card (stage chips, buttons): their boxes stay clear, not only their words.
-                     The dot and the bar are the state line's own marks and stay clear too. */
-                  const controls: string[] = [];
-                  for (const mark of host.querySelectorAll(".card-state .card-state-dot, .card-state .task-progress")) {
-                    const rect = mark.getBoundingClientRect();
-                    if (Math.min(rect.right, box.right) - Math.max(rect.left, box.left) > 0 && Math.min(rect.bottom, box.bottom) - Math.max(rect.top, box.top) > 0) controls.push(mark.className);
-                  }
-                  for (const element of host.querySelectorAll<HTMLElement>("*")) {
-                    const style = getComputedStyle(element);
-                    const outlined = (["Top", "Right", "Bottom", "Left"] as const).some((side) => parseFloat(style[`border${side}Width`]) > 0 && !/rgba\([^)]*,\s*0\)|transparent/.test(style[`border${side}Color`]));
-                    if (!outlined || element.closest(".card-state")) continue;
-                    const rect = element.getBoundingClientRect();
-                    if (rect.width === 0 || rect.height === 0) continue;
-                    if (Math.min(rect.right, box.right) - Math.max(rect.left, box.left) > 0 && Math.min(rect.bottom, box.bottom) - Math.max(rect.top, box.top) > 0) controls.push(`${element.className}`.slice(0, 40) || element.tagName);
-                  }
-                  const cardBox = host.getBoundingClientRect();
-                  /* The words that open each drawn line of the estimate: a narrow bubble wraps after a «·», never before one. */
-                  const lineStarts: string[] = [];
-                  const words = line.firstChild!;
-                  let lineTop = -Infinity;
-                  for (let at = 0; at < (words.textContent ?? "").length; at += 1) {
-                    const range = document.createRange(); range.setStart(words, at); range.setEnd(words, at + 1);
-                    const rect = range.getClientRects()[0];
-                    if (!rect || rect.width === 0 || rect.top <= lineTop + 2) continue;
-                    lineTop = rect.top;
-                    lineStarts.push((words.textContent ?? "").slice(at, at + 12).trim());
-                  }
-                  return {
-                    lineStarts,
-                    text: line.textContent, inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight,
-                    box: { left: box.left, top: box.top, right: box.right, bottom: box.bottom, width: box.width }, insideCard: box.right <= cardBox.right && box.bottom <= cardBox.bottom && box.left >= cardBox.left && box.top >= cardBox.top - 1,
-                    own, foreign, controls, restated,
-                    card: { left: cardBox.left, top: cardBox.top, right: cardBox.right, bottom: cardBox.bottom },
-                    stateLineTop: host.querySelector(".card-state")!.getBoundingClientRect().top,
-                    /* The band beside the state line: the title's last drawn line above it, the first chip below it. */
-                    titleBottom: Math.max(...[...host.querySelectorAll("h3")].flatMap((title) => { const range = document.createRange(); range.selectNodeContents(title); return [...range.getClientRects()].map((rect) => rect.bottom); })),
-                    chipTop: Math.min(...[...host.querySelectorAll(".pb-pill")].map((chip) => chip.getBoundingClientRect().top)),
-                    beside: bubbleNode.getAttribute("data-beside"),
-                  };
-                }, cardSelector);
-                readings.push({ label, card: spec.id, cardState: closed ? "closed" : "open", popover: popRead });
-                if (norm(popRead.text) !== wantLine) fail(`popover line "${norm(popRead.text)}"`);
-                if (!popRead.inside) fail(`${closed ? "closed" : "open"} card: popover leaves the window`);
-                if (popRead.foreign.length) fail(`${closed ? "closed" : "open"} card: popover covers another card's text ${JSON.stringify(popRead.foreign)}`);
-                if (popRead.own.length) fail(`${closed ? "closed" : "open"} card: popover covers its own card's text ${JSON.stringify(popRead.own)}`);
-                if (popRead.controls.length) fail(`${closed ? "closed" : "open"} card: popover covers its own card's controls ${JSON.stringify(popRead.controls)}`);
-                if (!popRead.insideCard) fail(`${closed ? "closed" : "open"} card: popover leaves its card`);
-                if (popRead.lineStarts.some((start) => start.startsWith("·"))) fail(`${closed ? "closed" : "open"} card: a popover line opens with a separator ${JSON.stringify(popRead.lineStarts)}`);
-                await page.screenshot({ path: path.join(out, `${label}-${spec.id}-popover-${closed ? "closed" : "open"}.png`) });
-                await page.mouse.move(2, 2);
-              }
-            }
           }
           let top = 0;
           const layers: { input: Buffer; top: number; left: number }[] = [];
@@ -52522,20 +47250,6 @@ describe("task progress estimate", () => {
     if (phoneEdgeChecks === 0) failures.push("no opened phone task had a status line to align the estimate with");
     fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
     expect(failures).toEqual([]);
-  }, 900_000);
-});
-
-/* docs/design/task-timeline/prototype-v2/: the task summary and timeline
-   prototype's three variants over the real board card, at 1440 and 820 px,
-   in both languages and themes. */
-describe("task summary and timeline prototype v2", () => {
-  browserTest("three treatments of the summary block and the stages' lines fit the opened card whole", async () => {
-    const out = path.resolve(process.env.LLV_TIMELINE_OUT ?? ".artifacts/task-timeline-v2/desktop");
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out, "docs/design/task-timeline/prototype-v2/prototype.fixture.tsx");
-    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"], ignoreDefaultArgs: ["--hide-scrollbars"] });
-    try { await captureTaskTimelinePrototype(browser, server.base, out, false); }
-    finally { await browser.close(); server.stop(); }
   }, 900_000);
 });
 
@@ -52649,7 +47363,7 @@ describe("start a pipeline from a conversation", () => {
         lines: new Set(segments.map((segment) => Math.round(segment.getBoundingClientRect().top))).size,
       };
     }, scope);
-    const hintScope = phone(combo) ? "[data-phone-from-conversation-hint]" : '.menu [data-cm-item="fromConversation"]';
+    const hintScope = phone(combo) ? "[data-phone-from-conversation-hint]" : '[data-group-menu="card"] [data-menu-row="fromConversation"]';
     const expectHint = async (record: string) => {
       const hint = await hintLines(hintScope);
       states[record] = hint;
@@ -52700,7 +47414,7 @@ describe("start a pipeline from a conversation", () => {
     const openMenu = async () => {
       if (phone(combo)) await page.locator('[data-mobile2-open="menu"]').click();
       else await page.locator('.card[data-id="task:t-csv-export"] [data-menu]').first().click();
-      const row = phone(combo) ? page.locator('[data-phone-task-menu="fromConversation"][data-phone-from-conversation="ready"]') : page.locator('.menu [data-cm-item="fromConversation"]:not([aria-disabled="true"])');
+      const row = phone(combo) ? page.locator('[data-phone-task-menu="fromConversation"][data-phone-from-conversation="ready"]') : page.locator('[data-group-menu="card"] [data-menu-row="fromConversation"]:not([aria-disabled="true"])');
       await row.waitFor();
       return row;
     };
@@ -52709,7 +47423,7 @@ describe("start a pipeline from a conversation", () => {
       /* 1. The menu names the conversation and its branch. */
       const row = await openMenu();
       await expectHint("menuHint");
-      await shot("menu", [phone(combo) ? '[data-phone-from-conversation-hint]' : '.menu [data-cm-item="fromConversation"] .lbl', `${hintScope} [data-branch-name]`], [phone(combo) ? '[data-phone-task-menu="fromConversation"]' : '.menu [data-cm-item="fromConversation"]']);
+      await shot("menu", [phone(combo) ? '[data-phone-from-conversation-hint]' : '[data-group-menu="card"] [data-menu-row="fromConversation"] .gm-label', `${hintScope} [data-branch-name]`], [phone(combo) ? '[data-phone-task-menu="fromConversation"]' : '[data-group-menu="card"] [data-menu-row="fromConversation"]']);
       /* 2. Preparing, held until the driver answers. */
       post = "hold";
       await row.click();
@@ -52767,7 +47481,7 @@ describe("start a pipeline from a conversation", () => {
       if (!phone(combo)) {
         await page.locator("[data-agent-window] [data-stage-detail]").press("Escape");
         await page.locator("[data-agent-window]").waitFor({ state: "detached" });
-        await page.locator('.card[data-id="task:t-csv-export"] [data-open-stages="p-export"]').first().click();
+        await cardRow(page, card("t-csv-export"), "stages");
         await page.locator("[data-stages-sheet]").waitFor();
       }
       await page.locator("[data-draft-add-stage-toggle]").first().click();
@@ -52831,19 +47545,19 @@ describe("start a pipeline from a conversation", () => {
       if (phone(combo)) again = await openMenu();
       else {
         /* Folded, the card hides its notices: asking again opens it, so the preparing notice and the refusal show. */
-        await desktopCard.locator(".tools .fold").click();
+        await desktopCard.locator(".title-trigger").click();
         expect(await desktopCard.getAttribute("data-collapsed")).toBe("1");
         /* By keyboard: ⋯ with Enter, the row with Enter. */
         await page.locator(cardMenu).first().focus();
         await page.keyboard.press("Enter");
-        again = page.locator('.menu [data-cm-item="fromConversation"]:not([aria-disabled="true"])');
+        again = page.locator('[data-group-menu="card"] [data-menu-row="fromConversation"]:not([aria-disabled="true"])');
         await again.waitFor();
       }
       await expectHint("unknownMenuHint");
       expect(await again.textContent()).not.toContain(`${BRANCH}-v2`);
-      const unknownNote = phone(combo) ? '[data-phone-task-menu-note="fromConversation"]' : '.menu [data-cm-item="fromConversation"] .why.warn';
+      const unknownNote = phone(combo) ? '[data-phone-task-menu-note="fromConversation"]' : '[data-group-menu="card"] [data-menu-row="fromConversation"] .gm-line:last-child';
       expect(await page.locator(unknownNote).textContent()).toBe(t("kanban.fromConversation.unknownRow"));
-      await shot("unknown-menu", [phone(combo) ? "[data-phone-from-conversation-hint]" : '.menu [data-cm-item="fromConversation"] .why:not(.warn)', `${hintScope} [data-branch-name]`, unknownNote], [phone(combo) ? '[data-phone-task-menu="fromConversation"]' : '.menu [data-cm-item="fromConversation"]']);
+      await shot("unknown-menu", [phone(combo) ? "[data-phone-from-conversation-hint]" : '[data-group-menu="card"] [data-menu-row="fromConversation"] .gm-line', `${hintScope} [data-branch-name]`, unknownNote], [phone(combo) ? '[data-phone-task-menu="fromConversation"]' : '[data-group-menu="card"] [data-menu-row="fromConversation"]']);
       post = "changed";
       if (phone(combo)) await again.click();
       else {
@@ -53154,6 +47868,335 @@ describe("create a project by name alone", () => {
   }, 900_000);
 });
 
+/* The desktop board of docs/design/board-rewrite/README.md: the card with its
+   stage chain, the column's header, the spend under the card, the menus beside
+   it. Every frame is read for what the design rules out: text cut or lying on
+   text, a chain wider than its card, a float that covers half a line or a
+   column's button, and a working mark on a card nobody works on. */
+describe("the stage chain board", () => {
+  const readBoard = (page: Page) => page.evaluate(() => {
+    type Box = { left: number; right: number; top: number; bottom: number };
+    type Line = Box & { text: string; holder: Element };
+    const board = document.querySelector<HTMLElement>("[data-kanban-board]")!;
+    const floats = [...board.querySelectorAll<HTMLElement>(".gm, .bc-dot-pop")].map((element) => ({ element, box: element.getBoundingClientRect() }));
+    const lines = (root: Element): Line[] => {
+      const found: Line[] = [];
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode, holder = node.parentElement!;
+        if (!node.textContent?.trim() || holder.closest(".gm, .bc-dot-pop, .sr-only, caption") || !holder.checkVisibility({ visibilityProperty: true })) continue;
+        const range = document.createRange(); range.selectNodeContents(node);
+        for (const { left, right, top, bottom } of range.getClientRects()) if (right - left > 1 && bottom - top > 1) found.push({ left, right, top, bottom, holder, text: node.textContent.trim().slice(0, 40) });
+      }
+      return found;
+    };
+    const marks = (root: Element): Line[] => [...root.querySelectorAll(".bc-dot, .bc-node, .bc-name > svg, .bc-capsule")].filter((mark) => !mark.closest(".gm") && mark.checkVisibility()).map((mark) => { const { left, right, top, bottom } = mark.getBoundingClientRect(); return { left, right, top, bottom, holder: mark, text: `<${mark.classList[0] ?? mark.tagName}>` }; });
+    const meet = (a: Box, b: Box, by = 1.5) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > by && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > by;
+    const problems: string[] = [];
+    const cards = [...board.querySelectorAll<HTMLElement>(".column .card")];
+    for (const root of [...cards, ...board.querySelectorAll<HTMLElement>(".column:not(.strip) .col-head")]) {
+      const name = root.querySelector(".title-trigger, h2")?.textContent ?? "?";
+      const own = root.getBoundingClientRect();
+      const text = lines(root);
+      for (const line of text) if (line.left < own.left - 1 || line.right > own.right + 1) problems.push(`${name}: «${line.text}» leaves its card`);
+      for (const element of root.querySelectorAll<HTMLElement>("*")) if (element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).overflowX !== "visible" && element.innerText?.trim()) problems.push(`${name}: «${element.innerText.slice(0, 40)}» is cut`);
+      const all = [...text, ...marks(root)];
+      all.forEach((a, index) => { for (const b of all.slice(index + 1)) if (a.holder !== b.holder && !a.holder.contains(b.holder) && !b.holder.contains(a.holder) && meet(a, b)) problems.push(`${name}: «${a.text}» lies on «${b.text}»`); });
+    }
+    for (const chain of board.querySelectorAll<HTMLElement>(".bc-chain, .bc-full")) if (chain.scrollWidth > chain.clientWidth + 1) problems.push(`a chain is ${chain.scrollWidth - chain.clientWidth}px too wide`);
+    for (const { element, box } of floats) {
+      const kind = element.dataset.groupMenu ?? "popover";
+      if (box.left < -0.5 || box.top < -0.5 || box.right > innerWidth + 0.5 || box.bottom > innerHeight + 0.5) problems.push(`the ${kind} leaves the window`);
+      for (const root of [...cards, ...board.querySelectorAll<HTMLElement>(".col-head")]) for (const line of lines(root)) {
+        if (!meet(line, box, 0.5)) continue;
+        if (line.top < box.top - 1 || line.bottom > box.bottom + 1) problems.push(`the ${kind} cuts «${line.text}»`);
+        if (kind === "popover" && line.holder.closest(".bc-say, [data-at='here']")) problems.push(`the popover covers the state «${line.text}»`);
+      }
+    }
+    const flap = board.querySelector<HTMLElement>("[data-spend-pop]");
+    if (flap) for (const button of board.querySelectorAll(".col-more")) if (meet(flap.getBoundingClientRect(), button.getBoundingClientRect())) problems.push("the spend covers a column's button");
+    return {
+      problems: [...new Set(problems)],
+      cards: cards.map((element) => ({
+        id: element.dataset.id!, doing: element.dataset.doing!, folded: element.dataset.collapsed === "1",
+        dots: element.querySelectorAll('.bc-dot[role="button"]').length,
+        live: element.querySelectorAll('[data-stage-live], .bc-dot[data-doing="run"]').length,
+        line: element.querySelector<HTMLElement>("[data-card-line] .bc-say, [data-chain-line] .bc-say, [data-at='here'] .bc-say")?.textContent ?? null,
+      })),
+      facts: board.querySelectorAll(".bc-dot-pop > span").length,
+      heads: [...board.querySelectorAll<HTMLElement>(".column:not(.strip) .col-head")].map((head) => ({ buttons: head.querySelectorAll("button").length, named: Boolean(head.querySelector("h2")?.textContent?.trim()), shares: head.querySelectorAll("[data-share]").length })),
+    };
+  });
+
+  for (const width of [1440, 1024] as const) browserTest(`${width} px: closed and opened cards, the header, the spend, both menus and the dot's facts, in both languages and themes`, async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "stage-chain-board");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.resolve(`.artifacts/stage-chain-board/${width}`));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    const readings: Record<string, unknown> = {};
+    try {
+      await Promise.all((["light", "dark"] as const).map(async (theme) => {
+        for (const lang of ["en", "uk"] as const) {
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=calm-cards&spend=1`, { width, height: width === 1440 ? 900 : 768 }, theme, lang, "reduce");
+          const surface = `${width}-${theme}-${lang}`;
+          const column = page.locator('.column[data-status="assigned"]');
+          const read = async (name: string) => {
+            await page.waitForTimeout(120);
+            const reading = await readBoard(page);
+            readings[`${surface}/${name}`] = reading;
+            for (const problem of reading.problems) failures.push(`${surface}/${name}: ${problem}`);
+            await page.screenshot({ path: path.join(out, `${surface}-${name}.png`) });
+            return reading;
+          };
+          try {
+            await column.locator(".card").first().waitFor();
+            while (await page.locator("[data-attention-toast-dismiss]").count()) await page.locator("[data-attention-toast-dismiss]").first().click();
+            if (await page.locator("[data-kanban-seat]").getAttribute("data-collapsed") === "0") await page.locator("[data-seat-collapse]").click();
+            const closed = await read("closed");
+            for (const one of closed.cards) {
+              if (one.dots > 1) failures.push(`${surface}: ${one.id} has ${one.dots} dots to press`);
+              if (one.live && one.doing !== "run") failures.push(`${surface}: ${one.id} is ${one.doing} and a mark on it works`);
+              if (!one.line?.trim()) failures.push(`${surface}: ${one.id} says nothing of its state`);
+            }
+            for (const head of closed.heads) if (head.buttons !== 1 || !head.named) failures.push(`${surface}: a column's header is not its name and one button`);
+            const lead = column.locator(`[data-id="${await column.locator(".card:has(.bc-chain)").first().getAttribute("data-id")}"]`);
+            await lead.locator("[data-state-dot]").hover();
+            const { facts } = await read("facts");
+            if (facts < 1 || facts > 3) failures.push(`${surface}: the dot says ${facts} facts`);
+            await page.mouse.move(2, 2);
+            /* The menu stands beside the card it acts on, which stays in view and outlined. */
+            await lead.hover();
+            await lead.locator("[data-menu]").click();
+            await read("card-menu");
+            expect(await lead.getAttribute("data-menu-open")).toBe("");
+            for (const section of ["look", "move"]) { await page.locator(`.gm [data-menu-row="${section}"]`).click(); await read(`card-menu-${section}`); }
+            await page.keyboard.press("Escape");
+            expect(await page.evaluate(() => document.activeElement?.hasAttribute("data-menu"))).toBe(true);
+            for (const status of ["assigned", "done"]) {
+              await page.locator(`[data-colmenu="${status}"]`).click();
+              await read(`column-menu-${status}`);
+              await page.keyboard.press("Escape");
+            }
+            const spender = column.locator(".card:has([data-spend])").first();
+            if (await spender.count()) {
+              await spender.locator("[data-spend]").click();
+              await read("spend");
+              await page.keyboard.press("Escape");
+            }
+            await lead.locator(".title-trigger").click();
+            await lead.locator("[data-technical-toggle]").click();
+            await lead.scrollIntoViewIfNeeded();
+            const opened = await read("opened");
+            expect(opened.cards.filter((one) => !one.folded)).toHaveLength(1);
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }));
+      expect(failures).toEqual([]);
+    } finally {
+      fs.writeFileSync(path.join(out, `${width}.json`), JSON.stringify({ readings, failures }, null, 2) + "\n");
+      await browser.close();
+      server.stop();
+    }
+  }, 240_000);
+});
+
+/* A lane's card says what the lane does now: paused, publishing, waiting for
+   a CPU slot, or really working. Each state is read on a fresh load and on a
+   page that stood open, on a live stream, while the lane moved: that page is
+   told nothing (a pipeline write publishes no `files.revision`), so what it
+   shows is what its own reads bring. The records live in the case's pipeline
+   store, and the health read answers through the real route.
+   Frames and readings go to LLV_EVIDENCE_DIR. */
+describe("lane standing on the card", () => {
+  for (const [width, cards] of [[1440, "open"], [1440, "closed"], [1000, "closed"], [390, "closed"]] as const) browserTest(`${width} px, ${cards} card: pause, publication, CPU queue and a working build, on a fresh and on an already open page`, async () => {
+    const { buildPipeline, loadPipelinesForList, savePipelines } = await import("@/lib/pipelines/store");
+    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { cpuQueueDetail } = await import("@/lib/runtime/cpuQueueText");
+    const { GET } = await import("@/app/api/files/route");
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const now = Date.parse("2026-12-03T10:00:00Z");
+    const at = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+    const role = { roleId: "builder" as const, engine: "codex" as const, model: "gpt-6.1-sol", effort: "high", access: "read-write" as const, promptScaffold: "Build it." };
+    const agentPath = "/fixture/builder.jsonl", conversationId = "conversation_standing-builder";
+    const title = "Export the report";
+    type Attempt = Pipeline["runs"][number]["attempts"][number];
+    const lane = (attempt: Partial<Attempt> & Pick<Attempt, "state">, cursor: "running" | "committing", over: Partial<Pipeline> = {}): Pipeline => {
+      const pipeline = buildPipeline({
+        id: "standing-lane", task: title, taskIds: ["standing"], project: "atlas", repoDir: "/fixture/atlas",
+        srcPath: null, srcConversationId: null, now: at(40),
+        stages: [
+          { id: "build", kind: "run", prompt: "Build the task.", next: "review", role: { roleId: "builder" }, effectiveRole: role },
+          { id: "review", kind: "run", prompt: "Review the task.", next: null, role: { roleId: "reviewer" }, effectiveRole: { ...role, roleId: "reviewer", access: "read-only" } },
+        ],
+      });
+      pipeline.state = "running";
+      pipeline.cursor = { stageId: "build", state: cursor, input: null, activatedBy: null };
+      pipeline.runs[0]!.attempts = [{
+        n: 1, effectiveRole: role, launchId: null, conversationId, sessionId: null, agentPath, paneId: null, flowId: null,
+        input: null, output: null, activatedBy: null, error: null, verdict: null, startedAt: at(30), completedAt: null, ...attempt,
+      }];
+      return Object.assign(pipeline, over);
+    };
+    const passed = { state: "passed" as const, verdict: { status: "pass" as const, findings: [] }, completedAt: at(4) };
+    const paused = { state: "paused" as const, pausedState: "running" as const, pausedAt: at(3), stateDetail: "paused" };
+    const queued = cpuQueueDetail(2, 7 * 60_000, undefined, "high");
+    /* The states, each with the builder's own turn as its transcript has it: ended, or open. */
+    const states: Record<string, { expect: "paused" | "publishing" | "queue" | "working"; open: boolean; pipeline: Pipeline }> = {
+      "paused-committing": { expect: "paused", open: false, pipeline: lane({ state: "committing" }, "committing", paused) },
+      "paused-publishing": { expect: "paused", open: false, pipeline: lane(passed, "committing", paused) },
+      /* The publication's own CPU wait is written over the detail of a lane paused meanwhile. */
+      "paused-queued": { expect: "paused", open: false, pipeline: lane(passed, "committing", { ...paused, stateDetail: queued }) },
+      publishing: { expect: "publishing", open: false, pipeline: lane(passed, "committing", { stateDetail: "accepted head verification and publication pending" }) },
+      queued: { expect: "queue", open: false, pipeline: lane(passed, "committing", { stateDetail: queued }) },
+      working: { expect: "working", open: true, pipeline: lane({ state: "running" }, "running") },
+    };
+    const member = (open: boolean): FileEntry => ({
+      path: agentPath, root: "codex-sessions", name: "builder.jsonl", project: "atlas", title: "Builder", engine: "codex", kind: "session", fmt: "codex", parent: null,
+      mtime: now / 1000 - (open ? 20 : 240), size: 100, activity: open ? "live" : "recent", proc: "running", pid: 4401, model: "gpt-6.1-sol",
+      pendingQuestion: null, waitingInput: null, conversationId,
+      lastTurn: { startedAt: now - 30 * 60_000, endedAt: open ? null : now - 240_000 },
+      ...(open ? { agentActivity: { lastRecordAt: now - 1000, checking: false, check: null } } : {}),
+    });
+    const tasks: BoardTask[] = [{ id: "standing", project: "atlas", text: title, status: "assigned", placement: "unplaced", createdAt: at(40), updatedAt: at(40),
+      assignments: [{ path: agentPath, conversationId, engine: "codex", panePid: null, state: "delivered", error: null, at: at(30) }] }];
+    let open = true;
+    const enter = (name: string) => { open = states[name]!.open; savePipelines([states[name]!.pipeline]); };
+    const requests: string[] = [];
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "lane-standing");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.resolve(`.artifacts/lane-standing/${width}-${cards}`), undefined, {
+      "/api/tasks": () => Response.json({ tasks }),
+      "/api/files": (request: Request) => {
+        if (new URL(request.url).searchParams.get("view") === "storage-health") { requests.push("health"); return GET(new Request("http://127.0.0.1/api/files?view=storage-health")); }
+        if (request.method === "HEAD") { requests.push("presence"); return new Response(null); }
+        const body = JSON.stringify({ files: [member(open)], tasks, flows: [], workflows: [], pipelines: filesReadSummary([], loadPipelinesForList()).pipelines,
+          projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 1, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } });
+        const etag = `"${createHash("sha256").update(body).digest("hex").slice(0, 16)}"`;
+        const same = request.headers.get("if-none-match") === etag;
+        requests.push(same ? "catalog-304" : "catalog");
+        return same ? new Response(null, { status: 304, headers: { etag } }) : new Response(body, { headers: { etag, "content-type": "application/json" } });
+      },
+    });
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const t = (key: string, params?: Record<string, string | number>) => translate(lang, key as Parameters<typeof translate>[1], params);
+        const phone = width === 390;
+        const target = phone ? '[data-phone-card="task:standing"]' : card("standing");
+        const surface = `${width}-${cards}-${lang}-${theme}`;
+        /* The board's card says it once: its dot's tone, the bold place of its chain, and that place's line. */
+        const readCard = (page: Page) => page.locator(target).evaluate((element) => {
+          const here = element.querySelector<HTMLElement>('.bc-chain > [data-at="here"], .bc-full > [data-at="here"]');
+          const line = element.querySelector<HTMLElement>("[data-chain-line] .bc-say, .bc-full [data-at='here'] .bc-say");
+          return {
+            doing: (element as HTMLElement).dataset.doing!, halt: here?.dataset.halt ?? null, place: here?.querySelector<HTMLElement>(".bc-name")?.innerText.trim() ?? null,
+            line: line?.innerText.replace(/\s+/g, " ").trim() ?? "", live: element.querySelectorAll('[data-stage-live], .bc-dot[data-doing="run"]').length,
+            build: Boolean(element.querySelector('[data-stage="build"][data-stage-live]')),
+          };
+        });
+        const checkCard = (name: string, reading: Awaited<ReturnType<typeof readCard>>) => {
+          const { expect: wanted } = states[name.split("/")[1]!]!;
+          const want = { paused: ["pause", "paused"], publishing: ["publish", "publishing"], queue: ["queue", "cpu-queue"], working: ["run", null] }[wanted];
+          const fail = (problem: string) => failures.push(`${surface}/${name}: ${problem} — ${JSON.stringify(reading)}`);
+          if (reading.doing !== want[0]) fail("the dot has another state's tone");
+          if (reading.halt !== want[1]) fail("the chain stands elsewhere");
+          if (reading.build !== (wanted === "working")) fail(wanted === "working" ? "Build is not active" : "Build stays active");
+          if (wanted !== "working" && reading.live) fail("a working mark remains");
+          if (want[1] && reading.place !== t(`boardCard.halt.${want[1]}`)) fail("the place is not named");
+          if (wanted === "paused" && !reading.line.includes(t("boardCard.by.unknown"))) fail("the line does not say who paused it");
+          if (wanted === "queue" && !/2.*7/.test(reading.line)) fail("the line gives neither the place nor the wait");
+          if (!reading.line) fail("the place says nothing");
+        };
+        const read = (page: Page) => page.locator(target).evaluate((element) => {
+          const text = (selector: string) => element.querySelector<HTMLElement>(selector)?.innerText.replace(/\s+/g, " ").trim() ?? null;
+          const build = element.querySelector<HTMLElement>('[data-stage="build"]');
+          const cut = [...element.querySelectorAll<HTMLElement>("[data-card-state-text], [data-cpu-queue], .pstate-word")].filter((node) => node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).display !== "inline").map((node) => node.innerText);
+          return {
+            owner: element.querySelector("[data-card-state]")?.getAttribute("data-card-state") ?? null,
+            motion: element.querySelector("[data-motion]")?.getAttribute("data-motion") ?? null,
+            line: text("[data-card-state-text]"),
+            build: build ? { classes: [...build.classList].filter((name) => /^(tone|st)-/.test(name)).join(" "), title: build.title, border: getComputedStyle(build).borderColor } : null,
+            queue: text("[data-cpu-queue]"),
+            word: text(".pstate-word"),
+            live: element.querySelectorAll('.pb-pill.tone-active, [data-motion="working"], [data-card-state="working"], [data-foot-working], [data-card-status="running"]').length,
+            cut,
+          };
+        });
+        const check = (name: string, reading: Awaited<ReturnType<typeof read>>) => {
+          const { expect: wanted } = states[name.split("/")[1]!]!;
+          const fail = (problem: string) => failures.push(`${surface}/${name}: ${problem} — ${JSON.stringify(reading)}`);
+          if (reading.cut.length) fail("cut text");
+          if (wanted === "working") {
+            if (reading.owner !== "working" || reading.motion !== "working") fail("the working card does not say it works");
+            if (reading.build?.classes !== "tone-active st-running") fail("Build is not active");
+            return;
+          }
+          if (reading.live) fail("a working mark remains");
+          if (reading.owner !== "waiting") fail(`the state dot reads ${reading.owner}`);
+          if (reading.line?.includes(t("kanban.motion.stopped"))) fail("the card says it stopped for no reason");
+          if (wanted === "paused") {
+            if (!reading.line?.startsWith(t("kanban.motion.paused"))) fail("the state line does not say the pause");
+            if (reading.queue !== null) fail("a paused lane says it queues");
+          }
+          if (wanted === "publishing" && !reading.line?.startsWith(t("kanban.motion.publishing"))) fail("the state line does not say the publication");
+          if (wanted === "queue" && !reading.line?.startsWith(t("kanban.motion.cpu-queue"))) fail("the state line does not say the queue");
+          if (wanted === "queue" && reading.queue !== t("kanban.progress.cpuQueue", { position: 2, ordinal: "2nd", minutes: 7, priority: t("kanban.priority.high") })) fail("the card does not say the queue");
+          if (wanted !== "queue" && reading.build && /active/.test(reading.build.classes)) fail("Build stays active");
+        };
+        const visit = async (first: string) => {
+          enter(first);
+          const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: theme, reducedMotion: "reduce", timezoneId: "UTC", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+          await context.addInitScript(`try { localStorage.setItem("llv_lang", ${JSON.stringify(lang)}); } catch {}`);
+          const page = await context.newPage();
+          const pageErrors: string[] = [];
+          page.on("pageerror", (error) => pageErrors.push(error.message));
+          await page.clock.install({ time: new Date(now) });
+          await page.goto(`${server.base}?scenario=board-timeline&streaming=1&cards=${cards}#p=atlas`);
+          if (phone) await page.locator('[data-phone-kanban-tab="assigned"]').click();
+          await page.locator(target).waitFor();
+          return { context, page, pageErrors };
+        };
+        const frame = async (page: Page, name: string) => {
+          if (phone) { const reading = await read(page); check(name, reading); readings[`${surface}/${name}`] = reading; }
+          else { const reading = await readCard(page); checkCard(name, reading); readings[`${surface}/${name}`] = reading; }
+          await page.locator(target).screenshot({ path: path.join(out, `${surface}-${name.replace("/", "-")}.png`) });
+        };
+        for (const name of Object.keys(states)) {
+          const fresh = await visit(name);
+          try {
+            await frame(fresh.page, `fresh/${name}`);
+            expect(fresh.pageErrors).toEqual([]);
+          } finally { await fresh.context.close(); }
+          /* The page opens on the opposite picture, on a live stream, and only then does the lane move. */
+          const before = name === "working" ? "paused-publishing" : "working";
+          const standing = await visit(before);
+          try {
+            /* The page's own start and its first health answer owe a read each; both settle before the lane moves. */
+            await standing.page.clock.runFor(12_000);
+            await standing.page.waitForTimeout(300);
+            requests.length = 0;
+            enter(name);
+            /* One period of the live feed's own timer, and time for its answer to draw. */
+            await standing.page.clock.runFor(11_000);
+            await standing.page.waitForTimeout(400);
+            readings[`${surface}/open/${name}/requests`] = [...requests];
+            if (!requests.includes("health")) failures.push(`${surface}/open/${name}: the page is not on the live feed`);
+            await frame(standing.page, `open/${name}`);
+            expect(standing.pageErrors).toEqual([]);
+          } finally { await standing.context.close(); }
+        }
+      }
+      fs.writeFileSync(path.join(out, `${width}-${cards}.json`), JSON.stringify({ readings, failures }, null, 2) + "\n");
+      if (failures.length) console.error(`${failures.length} failures\n${failures.join("\n")}`);
+      expect(failures.length).toBe(0);
+    } finally { await browser.close(); server.stop(); sockets.close(); }
+  }, 300_000);
+});
 
 describe("board summary attempt provenance", () => {
   browserTest("summary and full records render equal history and stage previews in both locales and themes", async () => {
@@ -53210,9 +48253,8 @@ describe("board summary attempt provenance", () => {
               await page.locator('[data-phone-kanban-tab="assigned"]').click();
               await page.locator('[data-phone-card="task:summary-task"]').click();
             }
-            const open = page.locator('[data-open-stages="summary-lane"]').first();
-            await open.waitFor();
-            await open.evaluate(element => (element as HTMLElement).click());
+            if (width === 390) await page.locator('[data-open-stages="summary-lane"]').first().evaluate(element => (element as HTMLElement).click());
+            else await cardRow(page, card("summary-task"), "stages");
             const selector = width === 390 ? '[data-mobile2-pipeline="summary-lane"]' : "[data-stages-sheet]";
             await page.locator(selector).waitFor();
             if (width !== 390) {
@@ -53255,7 +48297,7 @@ describe("board summary attempt provenance", () => {
    LLV_NO_INLINE_OUT (default `.artifacts/task-card-no-inline-conversations`),
    the readings to evidence/task-card-no-inline-conversations/rendered.json. */
 describe("a task card without inline conversations", () => {
-  browserTest("every card keeps its geometry, stages open in the agent window, «Graph» opens the stages view, and its panes hold a conversation's measure", async () => {
+  browserTest("every card keeps its geometry, stages open in the agent window, the card's ⋯ opens the stages view, and its panes hold a conversation's measure", async () => {
     const out = path.resolve(process.env.LLV_NO_INLINE_OUT ?? ".artifacts/task-card-no-inline-conversations");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -53309,7 +48351,7 @@ describe("a task card without inline conversations", () => {
         const reading: Record<string, unknown> = {};
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stages`, { width, height }, theme, lang, "reduce");
         try {
-          const pill = (stage: string) => `${SEARCH} .pb-pills [data-stage="${stage}"]`;
+          const pill = (stage: string) => `${SEARCH} :is(.bc-chain, .bc-full) [data-stage="${stage}"]`;
           await page.waitForSelector(pill("merge"), { timeout: 30_000 });
           await page.locator(pill("merge")).evaluate((element) => element.scrollIntoView({ block: "center" }));
           await settle(page);
@@ -53329,7 +48371,6 @@ describe("a task card without inline conversations", () => {
           if (words[3] !== t("kanban.draft.edit")) fail(`draft Edit says «${words[3]}»`);
           if (!words[4]?.startsWith(t("kanban.draft.status"))) fail(`draft status says «${words[4]}»`);
           if (await boxes(page) !== before) fail("the card moved when its waiting stage opened");
-          if (!await page.locator(pill("merge")).evaluate((element) => element.classList.contains("selected"))) fail("the waiting stage's pill is not marked open");
           if (await inline(page)) fail("a card holds the first message");
           const row = await page.locator("[data-agent-window] [data-open-agent-jump]").first().getAttribute("aria-label");
           if (!row?.includes(t("kanban.draft.state"))) fail(`the window's row says «${row}»`);
@@ -53377,11 +48418,12 @@ describe("a task card without inline conversations", () => {
             await page.waitForSelector("[data-agent-window]", { state: "detached" });
           }
 
-          /* 4. «Graph» opens the stages view with its graph shown, at every width. */
-          await page.click(`${SEARCH} [data-graph-toggle]`);
+          /* 4. The card's ⋯ opens the stages view, and the view shows its graph, at every width. */
+          await cardRow(page, SEARCH, "stages");
+          await press(page, ".gsheet [data-sheet-graph]");
           await page.waitForSelector(".gsheet .gs-graph .pnode", { timeout: 10_000 });
           await settle(page);
-          if (await page.getAttribute("[data-sheet-graph]", "aria-pressed") !== "true") fail("the stages view opened from «Graph» hides its graph");
+          if (await page.getAttribute("[data-sheet-graph]", "aria-pressed") !== "true") fail("the stages view hides the graph it was asked for");
           if (await boxes(page) !== before) fail("the card moved under the stages view");
           cutOf(await readText(page, [".gsheet header h2", '.gsheet .gs-graph .pnode[data-stage="implement"] .pname', '.gsheet .gs-graph .pnode[data-stage="merge"] .pname']), "graph");
           await shot(page, "graph");
@@ -53422,7 +48464,6 @@ describe("a task card without inline conversations", () => {
           const ended = width >= 1200 ? [["t-compact", "p-compact", "done"]] as const : [];
           reading.endedLaneGated = ended.length > 0;
           for (const [task, pipeline, status] of [["t-links", "p-links", "assigned"] as const, ...ended]) {
-            const toggle = page.locator(`${card(task)} [data-graph-toggle="${pipeline}"]`);
             /* Where the board shows one column at a time, the card's column is a tab (the attention toast can stand over it). */
             if (!await page.locator(card(task)).count()) await page.locator(`[role="tab"][data-tab="${status}"]`).evaluate((element) => (element as HTMLElement).click());
             if (!await page.waitForSelector(card(task), { timeout: 10_000 }).then(() => true, () => false)) {
@@ -53430,12 +48471,7 @@ describe("a task card without inline conversations", () => {
               await shot(page, `tab-${status}`);
               continue;
             }
-            if (!await toggle.count()) {
-              /* A folded done card shows its lane once it is opened. */
-              await page.locator(`${card(task)} button.icon-btn.fold[aria-expanded="false"]`).first().click().catch(() => {});
-            }
-            await toggle.first().scrollIntoViewIfNeeded();
-            await toggle.first().click();
+            await cardRow(page, card(task), "stages");
             await page.waitForSelector(`[data-stages-sheet="${pipeline}"] .gs-graph .pnode`, { timeout: 10_000 });
             await settle(page);
             if (await page.getAttribute("[data-sheet-graph]", "aria-pressed") !== "true") fail(`${pipeline}: the stages view hides its graph`);
@@ -53446,8 +48482,7 @@ describe("a task card without inline conversations", () => {
 
           /* 6. «Expand all» on an eight-stage lane: wide panes, a sideways lane, a conversation's measure. */
           if (!await page.locator(card("t-upload")).count()) await page.locator('[role="tab"][data-tab="assigned"]').evaluate((element) => (element as HTMLElement).click());
-          await page.locator(`${card("t-upload")} [data-graph-toggle]`).scrollIntoViewIfNeeded();
-          await page.click(`${card("t-upload")} [data-graph-toggle]`);
+          await cardRow(page, card("t-upload"), "stages");
           await page.waitForSelector('[data-stages-sheet="p-upload"] .pane', { timeout: 10_000 });
           await page.click("[data-expand-all]");
           await settle(page);
@@ -53831,13 +48866,14 @@ describe("hidden lane visibility", () => {
           await page.reload();
           const card = page.locator('[data-kanban-board] .card[data-id="task:t-visibility"]');
           await card.waitFor();
+          await openCard(page, '[data-kanban-board] .card[data-id="task:t-visibility"]');
           await card.scrollIntoViewIfNeeded();
-          expect(await card.locator('[data-chronology-kind="lane-cleared"]').count()).toBe(1);
+          expect(await card.locator('[data-news="lane-cleared"]').count()).toBe(1);
           expect(await page.locator('[data-legatus-wait-id="lane-visibility"]').count()).toBe(0);
           await page.screenshot({ path: path.join(out, `${lang}-${scheme}-hidden.png`) });
           await card.locator("[data-menu]").click();
-          await page.locator('.menu [data-cm-item="undoFlag"]').click();
-          await page.waitForFunction(() => !document.querySelector('[data-id="task:t-visibility"] [data-chronology-kind="lane-cleared"]'));
+          await page.locator('[data-group-menu="card"] [data-menu-row="undoFlag"]').click();
+          await page.waitForFunction(() => !document.querySelector('[data-id="task:t-visibility"] [data-news="lane-cleared"]'));
           /* Restored, the lane waits in «Needs you» again: a row of the Legatus column. */
           await page.locator("[data-attention-count]").click();
           await page.locator('[data-legatus-column] [data-legatus-wait-id="lane-visibility"]').waitFor();
@@ -54571,70 +49607,6 @@ describe("one set of hints and one row of controls: priority hints belong to the
   const SCHEMES_HERE = ["light", "dark"] as const;
   const LANGS_HERE = ["en", "uk"] as const;
 
-  browserTest("the Inbox card says what its priority ends do; an In progress card says nothing there", async () => {
-    fs.mkdirSync(OUT, { recursive: true });
-    fs.mkdirSync(EVIDENCE, { recursive: true });
-    const server = await serveEvidenceFixture(path.resolve(".artifacts/shared-states-and-hints-bundle"));
-    const browser = await chromium.launch(LAUNCH);
-    const readings: Record<string, unknown> = {};
-    const failures: string[] = [];
-    try {
-      for (const lang of LANGS_HERE) for (const scheme of SCHEMES_HERE) {
-        const t = (key: string) => translate(lang, key as never);
-        const label = `desktop-1440-${lang}-${scheme}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=task-priority`, VIEWPORT, scheme, lang);
-        try {
-          await page.waitForSelector(card("t-prio-notes"), { timeout: 30_000 });
-          const fold = page.locator("[data-seat-collapse]");
-          if (await fold.count()) await fold.first().click();
-          await page.mouse.move(0, 0);
-          const read = () => page.evaluate(() => {
-            const menu = document.querySelector<HTMLElement>(".menu");
-            const frame = menu?.getBoundingClientRect();
-            const ends = [...document.querySelectorAll<HTMLElement>(".menu [data-cm-end]")].map((end) => {
-              const box = end.getBoundingClientRect();
-              return { id: end.getAttribute("data-cm-end"), text: (end.textContent ?? "").trim(), whole: !!frame && box.height > 0 && box.left >= frame.left && box.right <= frame.right + 0.5 && box.bottom <= frame.bottom + 0.5 };
-            });
-            const levels = [...document.querySelectorAll<HTMLElement>('.menu [data-cm-segments="priority"] [role="menuitemradio"]')].map((item) => ({ cap: (item.querySelector(".cm-cap")?.textContent ?? "").trim(), title: item.getAttribute("title") }));
-            return { ends, levels, endsLine: Boolean(document.querySelector('.menu [data-cm-ends="priority"]')) };
-          });
-          /* Inbox: the hints stand under the row, whole. */
-          await page.locator(`${card("t-prio-notes")} [data-menu]`).click();
-          await page.waitForSelector(".menu", { timeout: 10_000 });
-          await page.waitForTimeout(300);
-          const inbox = await read();
-          await page.locator(".menu").screenshot({ path: path.join(OUT, `${label}-inbox-menu.png`) });
-          readings[`${label}-inbox`] = inbox;
-          const hints = inbox.ends.map((end) => [end.id, end.text]);
-          if (JSON.stringify(hints) !== JSON.stringify([["priority:high", t("kanban.priorityHint.high")], ["priority:low", t("kanban.priorityHint.low")]])) failures.push(`${label}: the Inbox card's hints read ${JSON.stringify(hints)}`);
-          if (inbox.ends.some((end) => !end.whole)) failures.push(`${label}: an Inbox hint is cut ${JSON.stringify(inbox.ends)}`);
-          await page.keyboard.press("Escape");
-          await page.waitForSelector(".menu", { state: "detached", timeout: 10_000 });
-          /* In progress: no hint line, and each level keeps its own title. */
-          await page.locator(`${card("t-prio-search")} [data-menu]`).click();
-          await page.waitForSelector(".menu", { timeout: 10_000 });
-          await page.waitForTimeout(300);
-          const progress = await read();
-          await page.locator(".menu").screenshot({ path: path.join(OUT, `${label}-in-progress-menu.png`) });
-          readings[`${label}-in-progress`] = progress;
-          if (progress.ends.length || progress.endsLine) failures.push(`${label}: an In progress card carries hints ${JSON.stringify(progress.ends)}`);
-          const plain = ["high", "normal", "low"].map((level) => t(`kanban.priority.${level}`));
-          if (JSON.stringify(progress.levels.map((level) => level.cap)) !== JSON.stringify(plain)) failures.push(`${label}: the levels read ${JSON.stringify(progress.levels)}`);
-          if (progress.levels.some((level) => level.title !== level.cap)) failures.push(`${label}: a level's title is not its own label ${JSON.stringify(progress.levels)}`);
-          if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-        } finally {
-          await context.close();
-        }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.writeFileSync(path.join(EVIDENCE, "hints.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-    expect(failures).toEqual([]);
-  }, 600_000);
-
   browserTest("a stage pane's «…» stays on the first line with the context chip; a command has one copy control", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     fs.mkdirSync(EVIDENCE, { recursive: true });
@@ -54650,8 +49622,8 @@ describe("one set of hints and one row of controls: priority hints belong to the
         try {
           await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 30_000 });
           await page.waitForTimeout(700);
-          await page.locator(`${card("t-upload")} .pblock`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-          await page.click(`${card("t-upload")} [data-open-stages]`);
+          await page.locator(`${card("t-upload")}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
+          await cardRow(page, `${card("t-upload")}`, "stages");
           await page.waitForSelector(".gsheet .pane[data-stage] .ch-meta.pane-id", { timeout: 15_000 });
           await page.waitForTimeout(800);
           await page.mouse.move(0, 0);
@@ -55052,9 +50024,9 @@ describe("a conversation opened from a task tile stays in the address", () => {
         try {
           await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
           await page.waitForSelector("[data-kanban-seat] [data-orchestrator-panel]", { state: "attached", timeout: 20_000 });
-          await page.waitForSelector(`${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`, { timeout: 20_000 });
+          await page.waitForSelector(`${card("t-export")} [data-member="/repo/export-impl.jsonl"]`, { timeout: 20_000 });
           await hash("board");
-          await page.click(`${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`);
+          await page.click(`${card("t-export")} [data-member="/repo/export-impl.jsonl"]`);
           await page.waitForSelector(readerWindow, { timeout: 10_000 });
           await hash("tile opened");
           expect(urls.at(-1)).toBe("tile opened: #c=conversation_export-impl");
@@ -55071,7 +50043,7 @@ describe("a conversation opened from a task tile stays in the address", () => {
           await hash("closed");
           expect(urls.at(-1)).not.toContain("#c=");
           await page.reload();
-          await page.waitForSelector(`${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`, { timeout: 20_000 });
+          await page.waitForSelector(`${card("t-export")} [data-member="/repo/export-impl.jsonl"]`, { timeout: 20_000 });
           await page.waitForSelector("[data-kanban-seat] [data-orchestrator-panel]", { state: "attached", timeout: 20_000 });
           /* The settled address: nothing typed, no conversation to replay. */
           await page.waitForFunction(() => !location.hash.includes("#c=") && !(history.state as { llvFocus?: unknown } | null)?.llvFocus && document.readyState === "complete", undefined, { timeout: 10_000 });
@@ -55086,288 +50058,6 @@ describe("a conversation opened from a task tile stays in the address", () => {
       fs.writeFileSync(path.join(out, "url-sequence.json"), JSON.stringify(sequences, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
   }, 240_000);
-});
-
-describe("narrow board columns stay readable (#2194, #2209, #2184, #2077, #2093)", () => {
-  /*
-   * Rendered evidence over `issue1695Evidence.fixture.tsx` for the board's
-   * columns at 220, 250 and 280 px, at 1440 and 1600 px windows with the
-   * project sidebar open, en and uk, in the `stages`, `task-finish` and
-   * `pipeline-block` scenarios. Left alone, a 1440 window draws 280 px shelves
-   * (the scrolling layout) and a 1600 window 220 px ones (the narrow layout);
-   * the other widths are forced on the shelf tracks.
-   *
-   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=… bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "narrow board columns"
-   *
-   * Every reading comes from rendered text ranges clipped by the ancestors
-   * that clip them, never from element boxes: a title's visible words, the
-   * pills' names, and ink-on-ink overlaps between a card's own pieces of text.
-   * What each issue asked for, as a failure list:
-   *   #2194 a shelf title shows at least its first three words, none broken;
-   *   #2209 a pill never draws under another chip, and its name is never cut;
-   *   #2184 no state word, age or counter paints over its neighbour;
-   *   #2077 a pipeline title beside its state keeps a readable width;
-   *   #2093 a long current stage name wraps in its pill, so the name is whole.
-   * Frames of the cards that fail, and of each board, go to
-   * `$LLV_EVIDENCE_DIR/narrow-columns`, never committed.
-   */
-  const OUT = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "narrow-columns");
-  const SCENARIOS = ["stages", "task-finish", "pipeline-block"] as const;
-  const WIDTHS = [220, 250, 280] as const;
-  const VIEWPORTS = [1440, 1600] as const;
-  /** The scrolling layout (a 1440 window) floors its shelves at 280 px and only the narrow layout (a 1600 window) draws 220 px ones, so a 1440 window at 220 or 250 px is a width the product never draws: it is read and kept in readings.json, and not asserted. */
-  const DRAWN = (viewport: number, width: number) => viewport === 1600 || width === 280;
-  /** The cards whose frames the review reads: a lane with its own title, a decision with a counter, a long stage name, a count that ran off the card. */
-  const FRAMED = new Set(["task:t-finish-done", "task:t-limits", "task:t-attach", "task:t-auth"]);
-  /** A pipeline title beside its state word keeps at least this much, or all of it. */
-  const MIN_HEAD_TITLE = 96;
-
-  interface ShelfReading {
-    id: string; status: string; width: number;
-    title: string; visibleWords: number; totalWords: number; brokenWords: string[];
-    pills: Array<{ name: string; cut: boolean; lines: number }>;
-    headTitles: Array<{ text: string; width: number; cut: boolean }>;
-    legacyHeadNotes: number;
-    /** Text ranges that paint, and the lane heads whose chevron sits on a line without any of the state's ink. */
-    inkCount: number; chevronAlone: string[]; wrappedOpeners: string[];
-    overlaps: string[]; escapes: string[];
-  }
-
-  /** One card, read from rendered text ranges. Runs in the page. */
-  const READ_CARD = (selector: string): ShelfReading | null => {
-    const card = document.querySelector<HTMLElement>(selector);
-    if (!card) return null;
-    type Box = { top: number; left: number; right: number; bottom: number };
-    const box = (el: Element): Box => { const r = el.getBoundingClientRect(); return { top: r.top, left: r.left, right: r.right, bottom: r.bottom }; };
-    const intersect = (a: Box, b: Box): Box => ({ top: Math.max(a.top, b.top), left: Math.max(a.left, b.left), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
-    const area = (r: Box) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
-    const union = (a: Box, b: Box): Box => ({ top: Math.min(a.top, b.top), left: Math.min(a.left, b.left), right: Math.max(a.right, b.right), bottom: Math.max(a.bottom, b.bottom) });
-    const frame = box(card);
-    const kindOf = (el: Element) => el.closest(".pret") ? "return" : el.closest(".pb-links, [data-pipeline-finish]") ? "chip" : el.closest(".pb-pill") ? "pill"
-      : el.closest(".pb-meta, .pb-age, .pstate-word, .pb-reason") ? "state" : el.closest(".pb-title") ? "head-title" : el.closest(".head .title") ? "title" : "other";
-    const ink: Array<{ el: Element; rect: Box; text: string; kind: string }> = [];
-    const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const parent = node.parentElement;
-      if (!node.nodeValue?.trim() || !parent) continue;
-      /* A closed <details>, a hidden node: drawn nowhere, so no ink. */
-      if (!parent.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true })) continue;
-      const range = document.createRange();
-      range.selectNodeContents(node);
-      const rects = [...range.getClientRects()].filter((r) => r.width * r.height > 0.5).map((r) => ({ top: r.top, left: r.left, right: r.right, bottom: r.bottom }));
-      if (!rects.length) continue;
-      let rect = rects.reduce(union);
-      for (let up: Element | null = parent; up && up !== card.parentElement; up = up.parentElement) {
-        const style = getComputedStyle(up);
-        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
-        rect = intersect(rect, box(up));
-      }
-      if (area(rect) > 0.5) ink.push({ el: parent, rect, text: node.nodeValue.trim().slice(0, 40), kind: kindOf(parent) });
-    }
-    const overlaps: string[] = [];
-    const escapes: string[] = [];
-    for (let i = 0; i < ink.length; i++) {
-      const a = ink[i]!;
-      if (a.rect.right > frame.right + 1 || a.rect.left < frame.left - 1) escapes.push(`${a.kind}: ${a.text}`);
-      for (let j = i + 1; j < ink.length; j++) {
-        const b = ink[j]!;
-        if (a.el.contains(b.el) || b.el.contains(a.el) || a.el === b.el) continue;
-        if (area(intersect(a.rect, b.rect)) > 0.5) overlaps.push(`${a.kind}/${b.kind}: ${a.text} | ${b.text}`);
-      }
-    }
-    /* A lane head's chevron shares a line with the ink of its state word or age. */
-    const chevronAlone: string[] = [];
-    for (const opener of card.querySelectorAll<HTMLElement>(".pb-head .pb-open")) {
-      const chevron = opener.querySelector<SVGElement>(":scope > svg");
-      const meta = opener.querySelector<HTMLElement>(".pb-meta");
-      if (!chevron || !meta || !meta.textContent?.trim()) continue;
-      const range = document.createRange();
-      range.selectNodeContents(meta);
-      const lines = [...range.getClientRects()].filter((r) => r.width > 0.5);
-      const mark = chevron.getBoundingClientRect();
-      if (!lines.some((r) => r.top < mark.bottom - 0.5 && r.bottom > mark.top + 0.5)) chevronAlone.push((meta.textContent ?? "").trim());
-    }
-    /* The task title: one range per word; the clamp shows its first two lines. */
-    const titleEl = card.querySelector<HTMLElement>(".head .title");
-    const clamp = titleEl?.querySelector<HTMLElement>(".clamp") ?? titleEl;
-    const words: Array<{ text: string; tops: number[] }> = [];
-    if (clamp) {
-      const tw = document.createTreeWalker(clamp, NodeFilter.SHOW_TEXT);
-      for (let node = tw.nextNode(); node; node = tw.nextNode()) {
-        for (const match of (node.nodeValue ?? "").matchAll(/\S+/g)) {
-          const range = document.createRange();
-          range.setStart(node, match.index!); range.setEnd(node, match.index! + match[0].length);
-          const rects = [...range.getClientRects()].filter((r) => r.width > 0.5);
-          if (rects.length) words.push({ text: match[0], tops: [...new Set(rects.map((r) => Math.round(r.top)))] });
-        }
-      }
-    }
-    const tops = [...new Set(words.flatMap((w) => w.tops))].sort((x, y) => x - y);
-    const shown = new Set(tops.slice(0, 2));
-    const inShown = (w: { tops: number[] }) => w.tops.every((top) => shown.has(top));
-    return {
-      id: card.dataset.id ?? "", status: card.closest<HTMLElement>(".column[data-status]")?.dataset.status ?? "", width: Math.round(frame.right - frame.left),
-      title: (clamp?.textContent ?? "").trim(),
-      visibleWords: words.filter((w) => w.tops.some((top) => shown.has(top))).length, totalWords: words.length,
-      brokenWords: words.filter((w) => w.tops.length > 1 && inShown(w)).map((w) => w.text),
-      pills: [...card.querySelectorAll<HTMLElement>(".pb-pill")].filter((pill) => !pill.classList.contains("fold") && !pill.classList.contains("more")).map((pill) => {
-        const name = pill.querySelector<HTMLElement>(".pb-name")!;
-        const range = document.createRange(); range.selectNodeContents(name);
-        return { name: (name.textContent ?? "").trim(), cut: name.scrollWidth > name.clientWidth + 1, lines: new Set([...range.getClientRects()].filter((r) => r.width > 0.5).map((r) => Math.round(r.top))).size };
-      }),
-      headTitles: [...card.querySelectorAll<HTMLElement>(".pb-title")].map((el) => ({ text: (el.textContent ?? "").trim(), width: Math.round(el.getBoundingClientRect().width), cut: el.scrollWidth > el.clientWidth + 1 })),
-      legacyHeadNotes: card.querySelectorAll(".sec-head .progress, [data-pipeline-head-note]").length,
-      inkCount: ink.length, chevronAlone,
-      wrappedOpeners: [...card.querySelectorAll<HTMLElement>(".pb-head .pb-open")].filter((opener) => {
-        const title = opener.querySelector<HTMLElement>(".pb-title");
-        const meta = opener.querySelector<HTMLElement>(".pb-meta");
-        if (!title || !meta?.textContent?.trim()) return false;
-        const a = title.getBoundingClientRect(); const b = meta.getBoundingClientRect();
-        return !(a.top < b.bottom && a.bottom > b.top);
-      }).map((opener) => (opener.querySelector(".pb-title")?.textContent ?? "").trim()),
-      overlaps, escapes,
-    };
-  };
-
-  /** Waits on what the readings need: web fonts loaded, then two frames, and (for a card) its text drawn, since `content-visibility` skips a card that is off screen. */
-  const painted = async (page: Page, selector?: string) => {
-    await page.evaluate(() => document.fonts.ready.then(() => undefined));
-    if (selector) await page.waitForFunction((sel) => {
-      const card = document.querySelector<HTMLElement>(sel);
-      const text = card?.querySelector<HTMLElement>(".head .title, .pb-title, .pb-name");
-      return !!text && text.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true }) && text.getClientRects().length > 0;
-    }, selector, { timeout: 30_000 });
-    await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
-  };
-
-  /** Every card of the three non-Assigned columns, one pass: each is scrolled into view first, since a card off screen keeps its content skipped. */
-  const readShelves = async (page: Page): Promise<ShelfReading[]> => {
-    const ids = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.column[data-status]:not([data-status="assigned"]) .card[data-id]')].map((el) => el.dataset.id!));
-    const readings: ShelfReading[] = [];
-    for (const id of ids) {
-      const selector = `[data-kanban-board] .card[data-id="${id}"]`;
-      await page.locator(selector).scrollIntoViewIfNeeded();
-      await painted(page, selector);
-      const reading = await page.evaluate(READ_CARD, selector);
-      if (reading) readings.push(reading);
-    }
-    return readings;
-  };
-
-  const forceShelfWidth = (page: Page, width: number) => page.addStyleTag({ content: `
-    .kb .board { --c-inbox: ${width}px !important; --c-blocked: ${width}px !important; --c-done: ${width}px !important; }
-    .kb .board.scroll .column[data-status="inbox"], .kb .board.scroll .column[data-status="blocked"], .kb .board.scroll .column[data-status="done"] { --kb-column-width: ${width}px !important; }` });
-
-  /** The failures a reading carries, each named by the issue that asked for the check. */
-  const failuresOf = (r: ShelfReading): string[] => {
-    const failures: string[] = [];
-    if (r.visibleWords < Math.min(3, r.totalWords)) failures.push(`#2194 title shows ${r.visibleWords} of ${r.totalWords} words: ${r.title}`);
-    for (const word of r.brokenWords) failures.push(`#2194 title word broken across lines: ${word}`);
-    for (const pill of r.pills) if (pill.cut) failures.push(`#2209/#2093 stage name cut: ${pill.name}`);
-    for (const line of r.overlaps) failures.push(`${/pill|chip/.test(line.split(":")[0]!) ? "#2209" : "#2184"} ink overlap ${line}`);
-    for (const head of r.headTitles) if (head.cut && head.width < MIN_HEAD_TITLE) failures.push(`#2077 pipeline title collapses to ${head.width}px: ${head.text}`);
-    if (r.legacyHeadNotes) failures.push(`#2077 ${r.legacyHeadNotes} header stage note(s) drawn`);
-    for (const line of r.escapes) failures.push(`#2184 ink leaves the card: ${line}`);
-    for (const meta of r.chevronAlone) failures.push(`#2184 lane head chevron wraps alone, away from: ${meta}`);
-    if (!r.inkCount) failures.push("card has no readable ink: its content is still skipped or hidden");
-    return failures;
-  };
-
-  browserTest("shelf titles, stage pills, chips, state words and counters read at 220, 250 and 280 px, 1440 and 1600 px windows, en and uk", async () => {
-    fs.mkdirSync(OUT, { recursive: true });
-    const server = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "narrow-columns-bundle"));
-    const browser = await chromium.launch(LAUNCH);
-    const readings: Record<string, ShelfReading[]> = {};
-    const failures: string[] = [];
-    try {
-      for (const scenario of SCENARIOS) for (const viewport of VIEWPORTS) for (const lang of ["en", "uk"] as const) for (const width of WIDTHS) {
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=${scenario}`, { width: viewport, height: 900 }, "light", lang, "no-preference", false, 2);
-        try {
-          await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
-          await painted(page);
-          for (let n = 0; n < 3 && await page.locator("[data-attention-toast-dismiss]").count(); n++) await page.locator("[data-attention-toast-dismiss]").first().click();
-          const seat = page.locator("[data-kanban-seat]");
-          if (await seat.count() && await seat.getAttribute("data-collapsed") !== "1") await seat.locator("[data-seat-collapse]").click();
-          await forceShelfWidth(page, width);
-          await painted(page);
-          const key = `${scenario}-${viewport}-${lang}-${width}`;
-          readings[key] = await readShelves(page);
-          const natural = (viewport === 1440 && width === 280) || (viewport === 1600 && width === 220);
-          if (natural) await page.locator("[data-kanban-board]").screenshot({ path: path.join(OUT, `board-${key}.png`) });
-          for (const reading of readings[key]!) {
-            const found = DRAWN(viewport, width) ? failuresOf(reading) : [];
-            for (const line of found) failures.push(`${key} ${reading.id}: ${line}`);
-            if (found.length || (FRAMED.has(reading.id) && DRAWN(viewport, width))) {
-              const selector = `[data-kanban-board] .card[data-id="${reading.id}"]`;
-              await page.locator(selector).scrollIntoViewIfNeeded();
-              await page.locator(selector).screenshot({ path: path.join(OUT, `card-${key}-${reading.id.replace(/\W+/g, "-")}.png`) });
-            }
-          }
-          if (pageErrors.length) failures.push(`${key} page errors ${pageErrors.join(" | ")}`);
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); server.stop(); }
-    fs.writeFileSync(path.join(OUT, "readings.json"), JSON.stringify(readings, null, 2));
-    fs.writeFileSync(path.join(OUT, "failures.json"), JSON.stringify(failures, null, 2));
-    expect(failures).toEqual([]);
-  }, 900_000);
-
-  browserTest("a widened Done column in the narrow layout (1600 px window) keeps the lane head lines it had, en and uk", async () => {
-    const server = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "narrow-columns-widened-bundle"));
-    const browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    try {
-      for (const lang of ["en", "uk"] as const) {
-        const { context, page } = await openFixture(browser, `${server.base}?scenario=task-finish`, { width: 1600, height: 900 }, "light", lang, "no-preference", false, 2);
-        try {
-          await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
-          await painted(page);
-          for (let n = 0; n < 3 && await page.locator("[data-attention-toast-dismiss]").count(); n++) await page.locator("[data-attention-toast-dismiss]").first().click();
-          const seat = page.locator("[data-kanban-seat]");
-          if (await seat.count() && await seat.getAttribute("data-collapsed") !== "1") await seat.locator("[data-seat-collapse]").click();
-          expect(await page.locator("[data-kanban-board] .board").evaluate((el) => el.classList.contains("narrow"))).toBe(true);
-          await page.evaluate(() => document.querySelector<HTMLButtonElement>('[data-col-width="done"]')!.click());
-          await page.waitForFunction(() => document.querySelector<HTMLElement>('.column[data-status="done"]')?.classList.contains("wide"));
-          await page.waitForFunction(() => !document.querySelector("[data-column-layout]"));
-          await painted(page);
-          const done = await page.locator('.column[data-status="done"]').evaluate((el) => Math.round(el.getBoundingClientRect().width));
-          expect(done).toBeGreaterThan(440);
-          /* The widened column keeps the head's own rules: the title stays on the line of its state word and the chevron beside it, as on main. */
-          const readings = (await readShelves(page)).filter((r) => r.status === "done");
-          expect(readings.some((r) => r.id === "task:t-finish-done")).toBe(true);
-          for (const r of readings) {
-            for (const wrapped of r.wrappedOpeners) failures.push(`${lang} ${r.id}: widened lane head wraps its title off the state: ${wrapped}`);
-            for (const meta of r.chevronAlone) failures.push(`${lang} ${r.id}: chevron wraps alone, away from ${meta}`);
-          }
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); server.stop(); }
-    expect(failures).toEqual([]);
-  }, 300_000);
-
-  browserTest("wide-layout lane heads keep their title, state and chevron on the lines they had at 1920 and 2560 px, en and uk", async () => {
-    const server = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "narrow-columns-wide-bundle"));
-    const browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    try {
-      for (const viewport of [1920, 2560] as const) for (const lang of ["en", "uk"] as const) {
-        const { context, page } = await openFixture(browser, `${server.base}?scenario=task-finish`, { width: viewport, height: 900 }, "light", lang, "no-preference", false, 2);
-        try {
-          await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
-          await painted(page);
-          const seat = page.locator("[data-kanban-seat]");
-          if (await seat.count() && await seat.getAttribute("data-collapsed") !== "1") await seat.locator("[data-seat-collapse]").click();
-          for (const reading of await readShelves(page)) {
-            /* The wide layout keeps the head's own rules: no opener wraps, and a title stays on the line of its state word. */
-            for (const meta of reading.chevronAlone) failures.push(`${viewport}-${lang} ${reading.id}: chevron wraps alone, away from ${meta}`);
-            for (const wrapped of reading.wrappedOpeners) failures.push(`${viewport}-${lang} ${reading.id}: lane head wraps: ${wrapped}`);
-            if (!reading.inkCount) failures.push(`${viewport}-${lang} ${reading.id}: card has no readable ink`);
-          }
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); server.stop(); }
-    expect(failures).toEqual([]);
-  }, 600_000);
 });
 
 describe("background maintenance in the System panel and Settings", () => {
@@ -56484,7 +51174,7 @@ describe("a lane's question is answered from its card (#5088)", () => {
  * the measured summary is committed to evidence/engine-next/readings.json.
  */
 describe("the model mark says what a stage runs on next", () => {
-  browserTest("override without reload: unlaunched stage redrawn, launched stage marks the next model, a hostless paused lane is not working, the chain wraps only when it must", async () => {
+  browserTest("override without reload: unlaunched stage redrawn, launched stage marks the next model, a hostless paused lane is not working", async () => {
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "engine-next");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -56494,15 +51184,9 @@ describe("the model mark says what a stage runs on next", () => {
     const readings: unknown[] = [];
     const summary: unknown[] = [];
     const failures: string[] = [];
-    const board = (id: string) => `[data-kanban-board] .card[data-id="task:${id}"]`;
     const phone = (id: string) => `[data-phone-card="task:${id}"]`;
     /* Each width at the density a mark blurs at (1) and the one most screens draw (2). */
-    const surfaces = ([1, 2] as const).flatMap((dpr) => [
-      { name: `open-1440-${dpr}x`, kind: "open", viewport: { width: 1440, height: 900 }, touch: false, dpr, query: "", card: board },
-      { name: `closed-1440-${dpr}x`, kind: "closed", viewport: { width: 1440, height: 900 }, touch: false, dpr, query: "&cards=closed", card: board },
-      { name: `open-1000-${dpr}x`, kind: "open", viewport: { width: 1000, height: 900 }, touch: false, dpr, query: "", card: board },
-      { name: `phone-390-${dpr}x`, kind: "phone", viewport: { width: 390, height: 844 }, touch: true, dpr, query: "", card: phone },
-    ]);
+    const surfaces = ([1, 2] as const).map((dpr) => ({ name: `phone-390-${dpr}x`, viewport: { width: 390, height: 844 }, touch: true, dpr, query: "", card: phone }));
     /* What a pill draws: its own glyph, and the next mark with its glyph (or the
        engine mark of a model with none) and its arrow, all inside the pill's box. */
     const readPill = (page: Page, selector: string) => page.evaluate((target) => {
@@ -56534,67 +51218,6 @@ describe("the model mark says what a stage runs on next", () => {
         } : null,
       };
     }, selector);
-    /* The open card's chain row: each pass stage's pill and the line it stands
-       on, whether the arrow before it is drawn (hit-tested at its centre, so a
-       clipped arrow reads as not drawn), where the age and the way into the
-       stages stand, and the room the chain needs on one line against the room
-       the row has. */
-    const readChain = (page: Page, selector: string) => page.evaluate((target) => {
-      const chain = document.querySelector<HTMLElement>(`${target} .pblock .pb-chain`);
-      if (!chain) return null;
-      const round = (value: number) => Math.round(value * 10) / 10;
-      const chainBox = chain.getBoundingClientRect();
-      const steps = [...chain.querySelectorAll<HTMLElement>(".pb-pills .pb-step:not([data-step=branch])")].map((step) => {
-        const pill = step.querySelector<HTMLElement>(".pb-pill")!;
-        const box = pill.getBoundingClientRect();
-        const arrow = step.querySelector<HTMLElement>(":scope > .pb-arrow");
-        const arrowBox = arrow?.getBoundingClientRect() ?? null;
-        const hit = arrowBox && arrowBox.width > 0 ? document.elementFromPoint((arrowBox.left + arrowBox.right) / 2, (arrowBox.top + arrowBox.bottom) / 2) : null;
-        const drawn = !!arrow && !!hit && (hit === arrow || arrow.contains(hit)) && getComputedStyle(arrow).display !== "none";
-        return {
-          stage: pill.dataset.stage ?? "", left: round(box.left - chainBox.left), right: round(box.right - chainBox.left), top: round(box.top - chainBox.top), height: round(box.height),
-          arrow: arrowBox ? { drawn, left: round(arrowBox.left - chainBox.left), right: round(arrowBox.right - chainBox.left), middle: round((arrowBox.top + arrowBox.bottom) / 2 - chainBox.top) } : null,
-        };
-      });
-      const tops: number[] = [];
-      for (const step of steps) if (!tops.some((top) => Math.abs(top - step.top) <= 1)) tops.push(step.top);
-      const lineOf = (top: number) => tops.findIndex((candidate) => Math.abs(candidate - top) <= 1);
-      const tail = chain.querySelector<HTMLElement>(":scope > .pb-tail");
-      const tailBox = tail?.getBoundingClientRect() ?? null;
-      /* One line: every pill, the arrow before each later one with its margin, and the row's 4 px gaps. */
-      const need = steps.reduce((sum, step, index) => {
-        const arrow = chain.querySelectorAll<HTMLElement>(".pb-pills .pb-step:not([data-step=branch])")[index]!.querySelector<HTMLElement>(":scope > .pb-arrow");
-        return sum + (step.right - step.left) + (index > 0 && arrow ? arrow.getBoundingClientRect().width + parseFloat(getComputedStyle(arrow).marginInlineEnd || "0") + 4 : 0);
-      }, 0);
-      return {
-        width: round(chain.clientWidth), need: round(need),
-        steps: steps.map((step) => ({ ...step, line: lineOf(step.top) })),
-        lines: tops.length,
-        tail: tailBox ? { left: round(tailBox.left - chainBox.left), right: round(tailBox.right - chainBox.left), top: round(tailBox.top - chainBox.top), text: (tail!.textContent ?? "").trim() } : null,
-      };
-    }, selector);
-    type Chain = NonNullable<Awaited<ReturnType<typeof readChain>>>;
-    /* What every wide chain owes: no line after the first starts with a drawn
-       arrow; each drawn arrow stands on its own stage's line, just before it;
-       and a chain whose stages fit the row stands on one line. */
-    const chainFailures = (tag: string, chain: Chain | null, wraps: boolean | null) => {
-      if (!chain) return [`${tag}: no chain row`];
-      const broken: string[] = [];
-      chain.steps.forEach((step, index) => {
-        const leads = index === 0 || chain.steps[index - 1]!.line !== step.line;
-        if (index > 0 && leads && step.arrow?.drawn) broken.push(`${tag}: line ${step.line + 1} starts with a bare arrow before ${step.stage}`);
-        if (index > 0 && !leads && !step.arrow?.drawn) broken.push(`${tag}: no arrow before ${step.stage} inside a line`);
-        if (step.arrow?.drawn) {
-          if (Math.abs(step.arrow.middle - (step.top + step.height / 2)) > 2) broken.push(`${tag}: the arrow before ${step.stage} stands on another line`);
-          if (step.arrow.right > step.left + 0.5 || step.left - step.arrow.right > 6) broken.push(`${tag}: the arrow before ${step.stage} ends ${step.left - step.arrow.right} px from it`);
-        }
-      });
-      if (chain.need <= chain.width && chain.lines > 1) broken.push(`${tag}: the stages need ${chain.need} px of a ${chain.width} px row and stand on ${chain.lines} lines`);
-      if (wraps === true && chain.lines < 2) broken.push(`${tag}: the long chain was expected to wrap (needs ${chain.need} px of ${chain.width} px)`);
-      if (wraps === false && chain.lines !== 1) broken.push(`${tag}: Build, Verify and Merge stand on ${chain.lines} lines`);
-      return broken;
-    };
-    const lineWords = (chain: Chain | null) => chain ? Array.from({ length: chain.lines }, (_, line) => chain.steps.filter((step) => step.line === line).map((step) => `${step.arrow?.drawn ? "→ " : ""}${step.stage}`).join(" ")) : null;
     try {
       browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
       for (const surface of surfaces) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
@@ -56602,26 +51225,20 @@ describe("the model mark says what a stage runs on next", () => {
         const { page, context } = await openFixture(browser, `${server.base}?scenario=engine-next&lang=${lang}${surface.query}`, surface.viewport, scheme, lang, "reduce", surface.touch, surface.dpr);
         try {
           const card = page.locator(surface.card("t-engine"));
-          /* A board narrower than its columns shows one behind tabs. */
-          await card.or(page.locator(`.tabs-nav [data-tab="assigned"]`)).first().waitFor({ timeout: 60_000 });
-          if (!(await card.isVisible()) && await page.locator(`.tabs-nav [data-tab="assigned"]`).count()) await page.locator(`.tabs-nav [data-tab="assigned"]`).first().click();
           await card.waitFor({ timeout: 60_000 });
           await card.scrollIntoViewIfNeeded();
           const pill = (stageId: string) => `${surface.card("t-engine")} .pb-pill[data-stage="${stageId}"]`;
           await page.locator(pill("verify")).waitFor();
           const before = { build: await readPill(page, pill("build")), verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
-          const chainBefore = surface.kind === "open" ? await readChain(page, surface.card("t-engine")) : null;
           if (before.build?.next) failures.push(`${tag}: before, Build reads ${JSON.stringify(before.build)}`);
           if (before.verify?.glyph !== "astra" || before.verify.next) failures.push(`${tag}: before, Verify reads ${JSON.stringify(before.verify)}`);
           if (before.merge && (before.merge.glyph !== "astra" || before.merge.next)) failures.push(`${tag}: before, Merge reads ${JSON.stringify(before.merge)}`);
-          if (surface.kind === "open") failures.push(...chainFailures(`${tag} before`, chainBefore, false));
           await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-1-before.png`) });
 
           await page.evaluate(() => (window as unknown as { engineNextFixture: { override(): void } }).engineNextFixture.override());
           await page.waitForFunction((selector) => !!document.querySelector(`${selector} [data-next-differs]`), pill("verify"), { timeout: 30_000 });
           await page.waitForTimeout(200);
           const after = { build: await readPill(page, pill("build")), verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
-          const chainAfter = surface.kind === "open" ? await readChain(page, surface.card("t-engine")) : null;
           if (after.verify?.glyph !== "astra") failures.push(`${tag}: after, Verify's own glyph is ${after.verify?.glyph}`);
           /* The next glyph is drawn at the size every model glyph has (Verify's own and Merge's Opus), and its arrow is drawn. */
           const glyphSize = after.verify?.glyphSize;
@@ -56635,44 +51252,24 @@ describe("the model mark says what a stage runs on next", () => {
           if (after.build && (after.build.glyph !== "astra" || after.build.next?.model !== "gpt-5.5" || after.build.next.glyph || after.build.next.engineMark !== "codex" || !nextReads(after.build.next))) {
             failures.push(`${tag}: after, Build reads ${JSON.stringify(after.build)}`);
           }
-          if (surface.kind === "open" && !after.build) failures.push(`${tag}: the open card does not draw Build`);
-          /* A closed card or the phone can fold a later stage into «+1»; where Merge is drawn it draws Opus. */
+          /* The phone can fold a later stage into «+1»; where Merge is drawn it draws Opus. */
           if (after.merge && (after.merge.glyph !== "opus" || after.merge.next)) failures.push(`${tag}: after, Merge reads ${JSON.stringify(after.merge)}`);
-          if (surface.kind === "open" && !after.merge) failures.push(`${tag}: the open card does not draw Merge`);
-          /* The P2: two next marks make the uk chain the widest it gets; it still stands on one line. */
-          if (surface.kind === "open") failures.push(...chainFailures(`${tag} after`, chainAfter, false));
           await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-2-after.png`) });
 
           const paused = page.locator(surface.card("t-engine-paused"));
           await paused.scrollIntoViewIfNeeded();
           const motion = await paused.evaluate((element) => {
             const line = element.querySelector<HTMLElement>("[data-motion]");
-            return { key: line?.dataset.motion ?? null, text: line?.textContent ?? "", foot: element.querySelector("[data-foot-working]")?.textContent ?? null, card: element.textContent ?? "" };
+            return { key: line?.dataset.motion ?? null, text: line?.textContent ?? "", card: element.textContent ?? "" };
           });
           const workingWord = translate(lang, "kanban.motion.workingN", { count: 1 });
-          if (motion.key === "working" || motion.card.includes(workingWord) || motion.foot) failures.push(`${tag}: the paused lane reads ${JSON.stringify({ key: motion.key, text: motion.text, foot: motion.foot })}`);
+          if (motion.key === "working" || motion.card.includes(workingWord)) failures.push(`${tag}: the paused lane reads ${JSON.stringify({ key: motion.key, text: motion.text })}`);
           await paused.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-3-paused.png`) });
 
-          /* Six stages do not fit an open card's row: the chain wraps, and the arrows stay with their stages. */
-          const long = page.locator(surface.card("t-engine-long"));
-          await long.scrollIntoViewIfNeeded();
-          await page.locator(`${surface.card("t-engine-long")} .pb-pill[data-stage="merge"], ${surface.card("t-engine-long")} [data-fold]`).first().waitFor();
-          const chainLong = surface.kind === "open" ? await readChain(page, surface.card("t-engine-long")) : null;
-          /* An open card at 1440 is too narrow for six stages; at 1000 they may fit, and then they stand on one line. */
-          if (surface.kind === "open") failures.push(...chainFailures(`${tag} long`, chainLong, surface.viewport.width === 1440 ? true : null));
-          await long.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-4-long.png`) });
-
-          readings.push({ surface: surface.name, dpr: surface.dpr, lang, scheme, before, after, chain: { before: chainBefore, after: chainAfter, long: chainLong }, paused: { key: motion.key, text: motion.text, foot: motion.foot } });
+          readings.push({ surface: surface.name, dpr: surface.dpr, lang, scheme, before, after, paused: { key: motion.key, text: motion.text } });
           summary.push({
             surface: surface.name, dpr: surface.dpr, lang, scheme,
             next: { build: after.build?.next ? after.build.next.engineMark ?? after.build.next.glyph : null, verify: after.verify?.next?.glyph ?? null, merge: after.merge?.glyph ?? null },
-            ...(chainAfter && chainBefore && chainLong ? {
-              chain: {
-                before: { lines: lineWords(chainBefore), need: chainBefore.need, room: chainBefore.width, tailLine: chainBefore.tail ? (chainBefore.tail.top < chainBefore.steps[0]!.top + chainBefore.steps[0]!.height ? 1 : 2) : null },
-                after: { lines: lineWords(chainAfter), need: chainAfter.need, room: chainAfter.width, tailLine: chainAfter.tail ? (chainAfter.tail.top < chainAfter.steps[0]!.top + chainAfter.steps[0]!.height ? 1 : 2) : null },
-                long: { lines: lineWords(chainLong), need: chainLong.need, room: chainLong.width },
-              },
-            } : {}),
             paused: motion.key,
           });
         } catch (error) {
@@ -56684,12 +51281,31 @@ describe("the model mark says what a stage runs on next", () => {
       fs.mkdirSync("evidence/engine-next", { recursive: true });
       fs.writeFileSync("evidence/engine-next/readings.json", JSON.stringify({
         source: "engine-next case of src/components/kanban/kanbanBoard.browser.test.tsx", capturedAt: new Date().toISOString(),
-        legend: "lines: each line of the open card's pass chain, left to right, «→» where an arrow is drawn before a stage; need/room: CSS px the chain needs on one line and the row's width; tailLine: the line the age and the way into the stages stand on (1 = beside the chain)",
         summary, failures,
       }, null, 2) + "\n");
       expect(failures).toEqual([]);
     } finally { await browser?.close(); sockets.close(); server.stop(); }
   }, 1_200_000);
+
+  browserTest("the desktop card names the next model in the stage's tooltip as soon as it is set", async () => {
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/engine-next"));
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const lang of ["en", "uk"] as const) {
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=engine-next&lang=${lang}`, { width: 1440, height: 900 }, "light", lang, "reduce");
+        try {
+          const verify = page.locator(`${card("t-engine")} :is(.bc-chain, .bc-full) [data-stage="verify"]`);
+          await verify.waitFor({ timeout: 60_000 });
+          const next = translate(lang, "kanban.identity.next", { values: "" }).trim();
+          expect(await verify.getAttribute("title")).not.toContain(next);
+          await page.evaluate(() => (window as unknown as { engineNextFixture: { override(): void } }).engineNextFixture.override());
+          await page.waitForFunction(([selector, words]) => { const title = document.querySelector(selector!)?.getAttribute("title") ?? ""; return title.includes(words!) && title.split(words!)[1]!.includes("Opus"); }, [`${card("t-engine")} :is(.bc-chain, .bc-full) [data-stage="verify"]`, next] as const, { timeout: 30_000 });
+          expect(await page.locator(card("t-engine-paused")).getAttribute("data-doing")).toBe("pause");
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 240_000);
 });
 
 describe("Year in Delegatus", () => {

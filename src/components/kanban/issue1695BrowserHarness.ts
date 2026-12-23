@@ -429,7 +429,8 @@ export async function captureAcceptedCreation(browser: Browser, out: string, pho
           });
           const created = await page.evaluate(() => (window as unknown as { createAcceptedEvidence(): Promise<{ id?: string; accepted?: boolean; error?: string }> }).createAcceptedEvidence());
           expect(created.error).toBeUndefined(); expect(created.id).toBeTruthy();
-          const visibleId = `[data-creation="${created.id}"], [data-pipeline="${created.id}"]`;
+          const lane = phone ? `[data-pipeline="${created.id}"]` : `:is([data-chain="${created.id}"], [data-full-chain="${created.id}"])`;
+          const visibleId = `[data-creation="${created.id}"], ${lane}`;
           await page.locator(visibleId).first().waitFor({ state: "attached" });
           const selector = `[data-creation="${created.id}"]`;
           const frames: unknown[] = [];
@@ -587,7 +588,7 @@ export async function captureAcceptedCreation(browser: Browser, out: string, pho
             const action = phone ? page.locator('[data-mobile2-sheet="card"]').locator(`${selector} button`) : page.locator(`${selector} button`);
             if (phone) await action.tap(); else await action.click();
             if (phone) await page.locator('[data-mobile2-sheet="card"]').waitFor({ state: "detached" });
-            await page.locator(`[data-pipeline="${created.id}"]`).first().waitFor();
+            await page.locator(lane).first().waitFor();
             await page.locator(selector).waitFor({ state: "detached" });
             await page.screenshot({ path: path.join(out, `${width}-${locale}-${theme}-${outcome}-stored.png`) });
             frames.push({ state: "stored" });
@@ -599,7 +600,7 @@ export async function captureAcceptedCreation(browser: Browser, out: string, pho
             await page.locator(`${selector}[data-creation-state="refused"]`).first().waitFor();
             await capture("refused-reloaded");
           } else {
-            await page.locator(`[data-pipeline="${created.id}"]`).first().waitFor();
+            await page.locator(lane).first().waitFor();
             expect(await page.locator(selector).count()).toBe(0);
             await page.screenshot({ path: path.join(out, `${width}-${locale}-${theme}-${outcome}-stored-reloaded.png`) });
             frames.push({ state: "stored-reloaded" });
@@ -628,7 +629,7 @@ export async function captureAcceptedCreation(browser: Browser, out: string, pho
             }
             await page.locator('[data-creation-notice="revoked"]').waitFor();
             expect(await page.locator(selector).count()).toBe(0);
-            expect(await page.locator(`[data-pipeline="${created.id}"]`).count()).toBe(0);
+            expect(await page.locator(lane).count()).toBe(0);
             await page.screenshot({ path: path.join(out, `${width}-${locale}-${theme}-${outcome}-revoked.png`) });
             frames.push({ state: "revoked" });
             readMode = "normal";
@@ -769,7 +770,7 @@ export async function captureProvisioningStepGeometry(browser: Browser, out: str
         await page.clock.install({ time: new Date(now) });
         await page.goto(`${server.base}?scenario=board-timeline#p=atlas`);
         if (phone) await page.locator('[data-phone-kanban-tab="assigned"]').click();
-        const selector = `[data-pipeline-reason="${id}"]`;
+        const selector = phone ? `[data-pipeline-reason="${id}"]` : `[data-full-chain="${id}"] .bc-say > span`;
         const reason = page.locator(selector).first();
         const refresh = async () => {
           await page.evaluate(() => {
@@ -805,8 +806,10 @@ export async function captureProvisioningStepGeometry(browser: Browser, out: str
         }
         update("running");
         await refresh();
-        await reason.waitFor({ state: "hidden" });
-        await page.locator(`[data-pipeline="${id}"][data-lane-state="running"]`).first().waitFor();
+        /* The phone's reason goes; the desktop chain's line says what the lane does next. */
+        if (phone) await reason.waitFor({ state: "hidden" });
+        else await page.waitForFunction(({ selector, said }) => !document.querySelector(selector)?.textContent?.startsWith(said), { selector, said: phaseTexts[2]! });
+        await page.locator(phone ? `[data-pipeline="${id}"][data-lane-state="running"]` : `[data-kanban-card="task:${task.id}"]:not([data-doing="wait"])`).first().waitFor();
         const name = `${width}-${lang}-${theme}-running`;
         await page.screenshot({ path: path.join(out, name + ".png") });
         frames.push({ name, cleared: true });
@@ -4970,19 +4973,41 @@ export async function captureTaskSummaryFrames(browser: Browser, base: string, o
       };
       const reading: Record<string, unknown> = { lang, theme, width, phone };
 
+      if (!phone) {
+        /* The board's card says it once, whole, right under its title: no box, no author, the older note hidden. */
+        for (const [id, shown] of [["t-csv", data.tasks.find((task) => task.id === "t-csv")!.summary!], ["t-long", data.tasks.find((task) => task.id === "t-long")!.summary!], ["t-plain", null]] as const) {
+          await openTask(id);
+          const card = page.locator(scopeOf(id));
+          await card.evaluate((node) => node.scrollIntoView({ block: "start", inline: "nearest" }));
+          const panel = card.locator("[data-task-summary]");
+          expect(await panel.count()).toBe(shown ? 1 : 0);
+          if (!shown) continue;
+          expect(await panel.locator("[data-task-summary-headline]").innerText()).toBe(shown.headline);
+          expect(await panel.locator("[data-task-summary-text]").innerText()).toBe(shown.text);
+          if (shown.left) expect(await panel.locator("[data-task-summary-left]").innerText()).toBe(`${word("taskSummary.left")} ${shown.left}`);
+          expect(await card.locator('[data-news="note"]').count()).toBe(id === "t-long" ? 1 : 0);
+          expect(await panel.locator("[data-task-summary-headline]").evaluate((node) => node.getBoundingClientRect().bottom <= innerHeight)).toBe(true);
+          const cuts = await wholeEach(page, scopeOf(id), "[data-task-summary] :is(h4, p)");
+          expect(cuts).toEqual([]);
+          await page.screenshot({ path: path.join(out, `${name}-${id}.png`) });
+          reading[id] = { headline: shown.headline.length, text: shown.text.length, cuts };
+        }
+        expect(errors).toEqual([]);
+        readings.push(reading);
+        continue;
+      }
+
       /* «t-csv»: the stage's summary with what is left, the older note hidden. */
       await openTask("t-csv");
       const csv = scopeOf("t-csv");
       const panel = page.locator(`${csv} [data-task-summary]`);
       await panel.waitFor();
-      if (!phone) await page.locator(csv).evaluate((node) => node.scrollIntoView({ block: "start", inline: "nearest" }));
       expect(await panel.locator("[data-task-summary-by]").innerText()).toMatch(new RegExp(`^${word("taskSummary.by", { who: "Deploy", time: "" }).replace(/[·\s]+$/, "")} · \\d{2}:\\d{2}$`));
       expect(await panel.locator("[data-task-summary-headline]").innerText()).toBe(data.tasks[0]!.summary!.headline);
       expect(await panel.locator("[data-task-summary-left]").innerText()).toStartWith(word("taskSummary.left"));
       expect(await page.locator(`${csv} [data-task-note]`).count()).toBe(0);
       /* On the phone the panel is the first group under the title. */
-      if (phone) expect(await page.locator("[data-phone-task-groups] > :first-child").getAttribute("data-task-summary")).toBe("");
-      else expect(await page.locator(`${csv} [data-describe-head]`).innerText()).toBe(word("mobile2.task.description"));
+      expect(await page.locator("[data-phone-task-groups] > :first-child").getAttribute("data-task-summary")).toBe("");
       /* Its headline's first line ends on the first screen, before anything scrolls. */
       const firstLine = await panel.locator("[data-task-summary-headline]").evaluate((node) => {
         const range = document.createRange(); range.selectNodeContents(node);
@@ -5133,7 +5158,6 @@ export async function captureTaskSummaryFrames(browser: Browser, base: string, o
       const long = scopeOf("t-long");
       const longPanel = page.locator(`${long} [data-task-summary]`);
       await longPanel.waitFor();
-      if (!phone) await page.locator(long).evaluate((node) => node.scrollIntoView({ block: "start", inline: "nearest" }));
       expect(await longPanel.locator("[data-task-summary-by]").innerText()).toStartWith(word("taskSummary.by", { who: word("taskSummary.who.seat"), time: "" }).replace(/[·\s]+$/, ""));
       expect(await longPanel.locator("[data-task-summary-text]").innerText()).toBe(data.texts.longText);
       expect(await page.locator(`${long} [data-task-note]`).count()).toBeGreaterThan(0);
@@ -5356,7 +5380,7 @@ function readMotionGlyphs() {
     const r = (value: number) => Math.round(value * 10) / 10;
     return {
       key: task && stage ? `${task}:${stage}` : null, kind: glyph.dataset.glyph ?? null, reading: glyph.dataset.glyphState ?? null, tier: glyph.dataset.tier ?? null,
-      place: sheet ? "sheet" : glyph.closest(".pnode") ? "node" : glyph.closest(".pb-pill") ? "pill" : "other",
+      place: sheet ? "sheet" : glyph.closest(".pnode") ? "node" : glyph.closest(".pb-pill, .bc-name") ? "pill" : "other",
       halo: Number(getComputedStyle(glyph, "::before").opacity), filter: getComputedStyle(glyph.firstElementChild!).filter,
       box: { x: r(box.x), y: r(box.y), w: r(box.width), h: r(box.height) },
       animations,
@@ -5457,7 +5481,7 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
   const url = (theme: "light" | "dark", lang: "en" | "uk", extra = "") => `${base}?device=${phone ? "phone" : "desktop"}&lang=${lang}&theme=${theme}${extra}`;
   const ready = async (page: Page) => {
     await page.locator(".mglyph").first().waitFor({ timeout: 30_000 });
-    if (!phone) await page.locator('[data-kanban-card="task:t-rework"] .pb-pills .mglyph').first().waitFor({ timeout: 30_000 });
+    if (!phone) await page.locator('[data-kanban-card="task:t-rework"] .bc-full .mglyph').first().waitFor({ timeout: 30_000 });
     await page.evaluate(() => document.fonts.ready);
     await page.waitForTimeout(400);
   };
@@ -5490,7 +5514,8 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
       const figure = running.filter((animation) => animation.name !== "mg-halo");
       if (figure.length) moving += 1;
       const label = `${glyph.key}@${glyph.place}`;
-      if (glyph.box.w !== 14 || glyph.box.h !== 14) fail(name, `${label} box is ${glyph.box.w}×${glyph.box.h}`);
+      const size = !phone && glyph.place === "pill" ? 13 : 14;
+      if (glyph.box.w !== size || glyph.box.h !== size) fail(name, `${label} box is ${glyph.box.w}×${glyph.box.h}`);
       if (motion === "reduce") {
         if (running.length) fail(name, `${label} runs ${running.map((animation) => animation.name).join(",")} under reduced motion`);
         if (expected.active !== glyph.halo > 0) fail(name, `${label} halo ${glyph.halo} under reduced motion, working ${expected.active}`);

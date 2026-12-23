@@ -11,6 +11,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { defaultStageFailEdge, failEdgeExhaustion, passedBudgetFix } from "./failEdgeBudget";
 import { projectStoreSignature } from "@/lib/projects/persistence";
 import { mergePublicationRecovery, publicationInterrupted, PUBLICATION_RETRY_DELAYS_MS, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
+import { laneStandingRow } from "./laneStanding";
 import { deepFreeze } from "@/lib/deepFreeze";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { controllerPipelineKeys, controllerReferences, inheritControllerGuards } from "./controllerScope";
@@ -29,7 +30,7 @@ import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
 import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevision, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -989,6 +990,22 @@ export async function loadPipelinesForListAsync(): Promise<readonly Pipeline[]> 
     Object.freeze(rows);
   }
   return loadPipelinesForList();
+}
+
+/** One digest of every lane's standing, for an open page to compare. It reads
+    committed rows only and opens nothing that is not imported yet, so it
+    answers while writes are refused; one collection revision is digested once. */
+let standingWitness: { revision: string; digest: string } | undefined;
+export async function pipelineStandingDigest(): Promise<string | null> {
+  const filename = stateDatabaseFile();
+  const collection = readStateCollectionRevision(filename, "pipelines");
+  if (collection === null) return null;
+  const revision = `${evidenceFileIdentity(filename)}:${collection}`;
+  if (standingWitness?.revision !== revision) {
+    const rows = (await loadPipelinesForListAsync()).map(laneStandingRow);
+    standingWitness = { revision, digest: crypto.createHash("sha256").update(JSON.stringify(rows)).digest("hex").slice(0, 16) };
+  }
+  return standingWitness.digest;
 }
 
 /** How long a pipeline mutation waits for the registry lease before it refuses

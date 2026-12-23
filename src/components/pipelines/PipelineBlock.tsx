@@ -5,7 +5,7 @@ import { Flag, Link2, Settings } from "lucide-react";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
 import { useLocale, type TFunction } from "@/lib/i18n";
-import { parseCpuQueueDetail } from "@/lib/runtime/cpuQueueText";
+import { laneCpuWait, stageHeld } from "@/lib/pipelines/laneStanding";
 import { pipelineCompletedUnreviewed } from "@/lib/pipelines/failEdgeBudget";
 import { pipelineTaskFinishState } from "@/lib/pipelines/taskFinish";
 import type { Pipeline, PipelineStage, PipelineStageReportEntry, StageFinding } from "@/lib/pipelines/types";
@@ -101,8 +101,6 @@ export function PipelineCreationBlock({ creation, controls = true }: { creation:
  * not on the pill. A fail edge rides the failing pill as "↺ 1/2".
  */
 
-const LIVE = new Set<StageChipState>(["running", "reviewing", "committing"]);
-
 /** How many findings the answer lists before counting the rest. */
 const ANSWER_FINDINGS = 1;
 
@@ -141,7 +139,10 @@ function StagePill({ pipeline, chip, name, suffix, interactive, selected, onOpen
   onCard?: "button" | "face";
 }) {
   const { t } = useLocale();
-  const state = graphStateWord(t, chip.state);
+  /* A paused lane holds its stage: no live tone, and the lane's word in place of the stage's. */
+  const held = stageHeld(pipeline, chip.state);
+  const shown: StageChipState = held ? "pending" : chip.state;
+  const state = held ? pipelineStateLabel(t, pipeline.state) : graphStateWord(t, chip.state);
   const attempt = latestAttempt(pipeline, chip.stage.id);
   const conversation = Boolean(attempt?.agentPath || attempt?.conversationId);
   const openable = interactive && Boolean(onOpen) && (conversation || (!onCard && stageDraftable(pipeline, chip.stage.id)));
@@ -154,14 +155,14 @@ function StagePill({ pipeline, chip, name, suffix, interactive, selected, onOpen
     suffix?.title,
   ].filter(Boolean).join(". ");
   const hover = [[name, state, rework, who].filter(Boolean).join(" · "), suffix?.title].filter(Boolean).join(" · ");
-  const className = `pb-pill tone-${STAGE_TONE[chip.state]} st-${chip.state}${attempt ? "" : " waiting"}${chip.branch ? " side" : ""}${chip.rework ? " rework" : ""}${selected ? " selected" : ""}`;
+  const className = `pb-pill tone-${STAGE_TONE[shown]} st-${shown}${attempt ? "" : " waiting"}${chip.branch ? " side" : ""}${chip.rework ? " rework" : ""}${selected ? " selected" : ""}`;
   /* The wide row hangs a branch under its gate and drops the word "branch" (the elbow says it), so the word is its own span. */
   const label = chip.branch ? t("kanban.branch", { stage: name }) : name;
   const branchWord = chip.branch ? t("kanban.branch", { stage: "" }).trim() : "";
   const identity = chip.stage.effectiveRole ? stageIdentity(pipeline, chip.stage) : null;
   const body = (
     <>
-      <StageGlyph state={chip.state} model={identity} live={chip.rework} motion={chip.motion} fallback="mark" />
+      <StageGlyph state={shown} model={identity} live={chip.rework} motion={chip.motion} fallback="mark" />
       <span className="pb-name">
         {branchWord && label.startsWith(branchWord) ? <><span className="pb-branch-word">{branchWord}</span>{label.slice(branchWord.length)}</> : label}
       </span>
@@ -445,7 +446,7 @@ export function AnswerReport({ pipeline, answers, names, nameOf, reason = true, 
 /** A completed lane whose last fix no reviewer saw says so, muted, on a line
     of its own under the chain (#1938 kept, #2187 §3.5): in the head the words
     cut the lane's title. */
-function UnreviewedNote({ pipeline }: { pipeline: Pipeline }) {
+export function UnreviewedNote({ pipeline }: { pipeline: Pipeline }) {
   const { t } = useLocale();
   // Retained legacy follow-up receipts survive as unknown store fields.
   // Current lanes create no such tasks.
@@ -549,7 +550,8 @@ function MergeStatusNote({ pipeline }: { pipeline: Pipeline }) {
   return null;
 }
 
-function MergeNote({ pipeline, checksInHeader }: { pipeline: Pipeline; checksInHeader?: boolean }) {
+/** What the lane's merge waits for, how it landed and the optional checks that failed, each on a line of its own. */
+export function MergeNote({ pipeline, checksInHeader }: { pipeline: Pipeline; checksInHeader?: boolean }) {
   const { t } = useLocale();
   const names = pipeline.merge?.optionalFailedChecks ?? [];
   return <>
@@ -689,7 +691,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
   const title = pipelineTitle(t, pipeline);
   const providerReason = currentProviderWait(pipeline)?.condition.kind === "transient" ? pipelineReason(t, pipeline, nameOf, nowMs) : null;
   const progress = providerReason ?? pipelineProgress(t, summary, nameOf);
-  const cpuWaiting = !!parseCpuQueueDetail(pipeline.stateDetail);
+  const cpuWaiting = !!laneCpuWait(pipeline);
   const answers = props.managedOn ? null : pipelineAnswers(pipeline, nameOf);
   const root = {
     "data-pipeline": pipeline.id,
@@ -985,7 +987,7 @@ function ScreenBlock(props: PipelineBlockProps & {
   /* A paused lane holds its stage (§3.13): the stage draws no live tone and no
      pulse, its mark is hollow and it says the lane's word, "paused". It keeps
      its place, its expansion and its conversation; Resume is the bar's ⋯. */
-  const held = (chip: KanbanStageChip): boolean => pipeline.state === "paused" && LIVE.has(chip.state);
+  const held = (chip: KanbanStageChip): boolean => stageHeld(pipeline, chip.state);
 
   /* What the current stage last did: its own report for its latest attempt,
      else the attempt as it stands, "Builder running · 6m". */
@@ -1149,7 +1151,7 @@ function ScreenBlock(props: PipelineBlockProps & {
   const hasFlag = finishFlagShown(pipeline, props.taskId);
   const provisioning = pipeline.state === "provisioning" || pipeline.provisioningStep?.status === "parked"
     ? pipelineReason(t, pipeline, nameOf, nowMs) : null;
-  const cpuWaiting = !!parseCpuQueueDetail(pipeline.stateDetail);
+  const cpuWaiting = !!laneCpuWait(pipeline);
   return (
     <section className="pblock" aria-label={t("kanban.pipelineAria", { title: pipelineTitle(t, pipeline), progress: pipelineProgress(t, summary, nameOf) })} {...props.root}>
       {props.embedded ? null : <h2 className="pb-heading" ref={props.headingRef} data-pipeline-heading={pipeline.id}>{pipelineTitle(t, pipeline)}</h2>}

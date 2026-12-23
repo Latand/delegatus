@@ -1,0 +1,342 @@
+/* The board's card, column header and menus: "Stage chain"
+   (docs/design/board-rewrite/README.md). The `.bc-` parts name no board, so
+   the phone's card draws the same ones; what only the desktop has stands
+   under `.kb`. Every colour, size, radius and shadow is a token. */
+
+[data-doing] { --tone: var(--color-muted); }
+[data-doing="run"] { --tone: var(--color-success); }
+[data-doing="ask"] { --tone: var(--color-warning); }
+[data-doing="publish"] { --tone: var(--color-info); }
+[data-doing="fail"] { --tone: var(--color-danger); }
+[data-doing="fix"] { --tone: var(--color-accent); }
+
+/* ── Marks ────────────────────────────────────────────────────────────────── */
+.bc-dot { position: relative; flex: none; display: block; width: 8px; height: 8px; border-radius: 50%; background: var(--tone); }
+/* The dot is small; its target is not. */
+.bc-dot[role="button"] { cursor: help; }
+.bc-dot[role="button"]::after { content: ""; position: absolute; inset: -8px; }
+.bc-dot:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+/* A ring where nothing works and nobody is asked. */
+.bc-dot:is([data-doing="idle"], [data-doing="queue"], [data-doing="pause"], [data-doing="wait"]) { background: transparent; box-shadow: inset 0 0 0 2px var(--tone); }
+@media (prefers-reduced-motion: no-preference) {
+  /* The ring grows by `transform` alone, on a box of its own: a compositor runs it, where a growing shadow repaints every frame. */
+  .bc-dot[data-doing="run"]::before { content: ""; position: absolute; inset: -4px; border-radius: 50%; background: color-mix(in srgb, var(--tone) 24%, transparent); transform: scale(0.5); animation: bc-breathe 2s ease-in-out infinite; }
+  @keyframes bc-breathe { 50% { transform: scale(1); } }
+}
+[data-card-drag] .bc-dot::before, .kb [data-layout-animating="content"] .bc-dot::before, .kb [data-column-text-held] .bc-dot::before { animation-play-state: paused; }
+/* Three short facts, placed by `statePopover.ts` over the card's own empty space. */
+.bc-dot-pop {
+  position: absolute; z-index: 8; left: -8px; top: 16px; display: flex; flex-direction: column; justify-content: center; width: max-content; max-width: 100cqi; padding: 3px 10px;
+  border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--surface-raised); box-shadow: var(--shadow-2);
+  font-size: var(--text-label); font-weight: 400; line-height: 16px; color: var(--color-secondary); white-space: nowrap; cursor: default;
+}
+.bc-dot-pop[data-row] { flex-direction: row; align-items: center; justify-content: flex-start; gap: 12px; padding-block: 2px; }
+.bc-dot-pop > :first-child { color: var(--color-primary); font-weight: 600; }
+
+.bc-capsule { flex: none; display: block; width: 28px; height: 6px; padding: 1px; border-radius: 3px; background: color-mix(in srgb, var(--color-muted) 34%, transparent); }
+.bc-capsule > span { display: block; height: 100%; border-radius: 2px; background: var(--color-secondary); }
+
+.bc-node { flex: none; display: block; width: 8px; height: 8px; }
+.bc-node[data-node="ahead"] { border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--border-strong); }
+svg.bc-node { width: 12px; height: 12px; margin: -2px; fill: none; stroke: var(--color-secondary); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.bc-node[data-node="failed"] { stroke: var(--color-danger); }
+.bc-node[data-node="skipped"] { stroke: var(--color-muted); }
+
+/* ── The face: title, tokens, state ───────────────────────────────────────── */
+.bc-face { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px; row-gap: 10px; min-width: 0; }
+.bc-face > :is(.bc-title, .editor) { grid-area: 1 / 1; min-width: 0; }
+.bc-title { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: var(--text-body); font-weight: 600; line-height: 18px; color: var(--color-primary); overflow-wrap: anywhere; text-wrap: pretty; }
+.bc-title > svg { flex: none; margin-top: 2px; }
+.bc-title > button { flex: 1; min-width: 0; text-align: left; font: inherit; color: inherit; border-radius: 4px; }
+.bc-title > button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.bc-title.pending { color: var(--color-muted); font-weight: 500; font-style: italic; }
+.bc-state { grid-area: 2 / 1 / auto / -1; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.bc-state:empty { display: none; }
+.bc-hint, .bc-others { margin: 0; font-size: var(--text-label); line-height: 16px; color: var(--color-muted); }
+.bc-kicker { align-self: flex-start; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: -6px; font-size: var(--text-label); line-height: 16px; color: var(--color-muted); }
+button.bc-kicker:is(:hover, :focus-visible) { color: var(--color-primary); text-decoration: underline; text-underline-offset: 2px; }
+
+.bc-tokens { grid-area: 1 / 2; display: inline-flex; flex: none; align-items: center; align-self: start; gap: 10px; font-size: var(--text-label); line-height: 18px; color: var(--color-muted); font-variant-numeric: tabular-nums; white-space: nowrap; border-radius: 4px; }
+.bc-tokens:is(:hover, [aria-expanded="true"]) { color: var(--color-primary); }
+.bc-tokens:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.bc-tokens > span { display: inline-flex; align-items: center; gap: 4px; }
+@container board-card (max-width: 419.98px) {
+  .bc-face > :is(.bc-title, .editor) { grid-column: 1 / -1; }
+  .bc-tokens { justify-self: end; }
+  .bc-tokens[data-place="chain"] { grid-area: 2 / 1 / auto / -1; z-index: 1; }
+  .bc-tokens[data-place="foot"] { grid-area: 3 / 1 / auto / -1; }
+  .card:not(.folded) .bc-tokens { grid-row: 2; }
+}
+
+/* A state with no chain, or one the chain does not tell. */
+.bc-plain { display: flex; align-items: flex-start; gap: 7px; margin: 0; font-size: var(--text-ui); line-height: 16px; color: var(--color-secondary); }
+.bc-marks { display: flex; flex: none; align-items: center; gap: 7px; height: 16px; }
+.bc-plain > .bc-dot { margin-top: 4px; }
+.bc-plain > :is(.bc-say, span:last-child) { flex: 1; min-width: 0; }
+.bc-say { min-width: 0; font-size: var(--text-ui); line-height: 16px; color: var(--color-secondary); overflow-wrap: anywhere; text-wrap: pretty; }
+[data-doing="ask"] > .bc-face .bc-say, [data-doing="ask"] .bc-asked .bc-say { color: var(--color-primary); }
+button.bc-answer {
+  display: inline-flex; flex: none; align-items: center; justify-content: center; height: 28px; padding: 0 14px; border-radius: var(--radius-control);
+  background: var(--color-brand); color: var(--color-on-brand); font-size: var(--text-ui); font-weight: 600; white-space: nowrap;
+}
+.bc-answer:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+
+/* ── The chain ────────────────────────────────────────────────────────────── */
+.bc-chain, .bc-full { list-style: none; margin: 0; padding: 0; min-width: 0; }
+.bc-chain .mglyph, .bc-full .mglyph { --glyph-size: 13px; }
+.bc-name { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; font-size: var(--text-label); line-height: 18px; text-align: left; color: var(--color-muted); border-radius: 4px; }
+/* The word stays as low as its line; the target around it is 24 px. */
+button.bc-name { position: relative; }
+button.bc-name::after { content: ""; position: absolute; inset: -3px 0; }
+button.bc-name:hover { color: var(--color-primary); text-decoration: underline; text-underline-offset: 2px; }
+button.bc-name:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.bc-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+[data-at="here"] > .bc-head > .bc-name { font-size: var(--text-ui); font-weight: 600; color: var(--color-primary); }
+
+/* Standing, on a narrow card and on the phone: what is behind is a count, what is ahead a list. */
+.bc-chain { display: flex; flex-direction: column; gap: 6px; }
+.bc-chain > li { position: relative; display: grid; grid-template-columns: 8px minmax(0, 1fr); column-gap: 10px; align-items: start; }
+.bc-chain > .bc-long { display: none; }
+.bc-chain > li > .bc-dot, .bc-chain > li > .bc-node { margin-top: 5px; }
+.bc-chain > li > svg.bc-node { margin-top: 3px; }
+.bc-line { padding-top: 5px; }
+.bc-chain > .bc-under { margin-top: -5px; }
+.bc-chain[data-ended] > .bc-under { margin-top: 0; }
+.bc-chain > .bc-under > :is(.bc-say, .bc-answer) { grid-column: 2; }
+.bc-chain > .bc-under > .bc-say { line-height: 17px; text-wrap: balance; }
+.bc-chain > .bc-under > .bc-dot { margin-top: 4px; }
+.bc-chain > .bc-under > .bc-answer { justify-self: start; margin-top: 10px; }
+.bc-chain > li::before { content: ""; position: absolute; left: 3px; top: 16px; bottom: -8px; width: 2px; border-radius: 1px; background: var(--border-strong); }
+.bc-chain > .bc-under::before { top: -2px; }
+.bc-chain:not([data-more]) > :is([data-at="here"], .bc-under)::before { display: none; }
+.bc-chain > [data-at="ahead"]::before { display: none; }
+
+/* Lying down: one line for the stages, the room given to the place the lane
+   stands at, whose words may run on under the stages ahead. */
+@utility bc-lying {
+  --bc-gap: 14px;
+  display: grid; grid-template-columns: var(--bc-tracks); gap: 0;
+  & > .bc-tall { display: none; }
+  & > li, & > .bc-long { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; padding-right: var(--bc-gap); }
+  & > li::before { display: none; }
+  & > li[data-last] { padding-right: 0; }
+  & .bc-name { white-space: nowrap; }
+  & .bc-line { position: relative; display: flex; align-items: center; align-self: stretch; gap: 3px; height: 14px; margin-right: calc(-1 * var(--bc-gap)); padding: 0; }
+  & .bc-line::after { content: ""; flex: 1; height: 2px; border-radius: 1px; background: var(--border-strong); }
+  & .bc-line > .bc-node { margin: 0 0 0 1px; }
+  & .bc-line > svg.bc-node { margin: -2px -2px -2px -1px; }
+  & > [data-at="past"] .bc-line::after { background: var(--color-muted); }
+  & > [data-last] .bc-line { margin-right: 0; }
+  & > [data-last] .bc-line::after { display: none; }
+  & > .bc-under { flex-direction: row; grid-column: var(--bc-from) / -1; gap: 12px; margin-top: 0; padding-right: 0; }
+  & > .bc-under > .bc-say { flex: 1; line-height: 16px; text-wrap: pretty; }
+  & > .bc-under > .bc-dot { margin-right: -5px; }
+  & > .bc-under > .bc-answer { margin-top: 2px; }
+}
+/* The width each chain needs is a bucket the markup names (`chainRoom`). */
+@container board-card (min-width: 420px) { .bc-chain[data-room="420"] { @apply bc-lying; } }
+@container board-card (min-width: 500px) { .bc-chain[data-room="500"] { @apply bc-lying; } }
+@container board-card (min-width: 580px) { .bc-chain[data-room="580"] { @apply bc-lying; } }
+@container board-card (min-width: 680px) { .bc-chain[data-room="680"] { @apply bc-lying; } }
+@container board-card (min-width: 800px) { .bc-chain[data-room="800"] { @apply bc-lying; } }
+
+/* ── Opened ───────────────────────────────────────────────────────────────── */
+.bc-open { display: flex; flex-direction: column; gap: 14px; min-width: 0; cursor: default; }
+.bc-open > :empty { display: none; }
+.bc-summary { display: flex; flex-direction: column; gap: 4px; max-width: 66ch; font-size: var(--text-body); line-height: 18px; color: var(--color-secondary); overflow-wrap: anywhere; }
+.bc-summary > * { margin: 0; }
+.bc-summary h4 { font-size: var(--text-title); font-weight: 600; line-height: 20px; color: var(--color-primary); text-wrap: pretty; }
+.bc-summary b { font-weight: 600; color: var(--color-primary); }
+.bc-text { display: block; max-width: 66ch; margin: 0; text-align: left; font-size: var(--text-body); line-height: 18px; color: var(--color-secondary); white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 4px; }
+button.bc-text { cursor: text; }
+button.bc-text:hover { color: var(--color-primary); }
+.bc-link { align-self: flex-start; text-align: left; font-size: var(--text-ui); line-height: 18px; color: var(--color-secondary); border-radius: 4px; overflow-wrap: anywhere; }
+.bc-link:hover { color: var(--color-primary); text-decoration: underline; text-underline-offset: 2px; }
+.bc-open :is(button, a):focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.bc-asked { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; font-size: var(--text-ui); line-height: 18px; color: var(--color-secondary); }
+/* What a stopped lane said: its reason, then its findings. */
+.bc-asked:empty { display: none; }
+.bc-open :is(.stage-report, .review-heads, .pb-unreviewed) { margin: 0; font-size: var(--text-ui); line-height: 18px; color: var(--color-secondary); overflow-wrap: anywhere; }
+.bc-open .pb-unreviewed { color: var(--color-muted); }
+.bc-open .graph-edit { margin: 0; color: var(--color-muted); overflow-wrap: anywhere; }
+.bc-open .stage-findings { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.bc-open .stage-findings li { display: flex; align-items: baseline; gap: 8px; min-width: 0; color: var(--color-primary); }
+.bc-open .stage-findings .sev { flex: none; font-size: var(--text-label); font-weight: 600; color: var(--color-muted); }
+.bc-open .stage-findings li:is([data-severity="P0"], [data-severity="P1"]) .sev { color: var(--color-danger); }
+.bc-open .stage-findings .text { min-width: 0; overflow-wrap: anywhere; }
+.bc-open .stage-findings .more { color: var(--color-muted); }
+.bc-asked > * { max-width: 100%; margin: 0; }
+.bc-asked > form, .bc-asked > [data-lane-question] { align-self: stretch; }
+
+/* The agents' part (`TaskAgents`): kept apart, so another drawing can take its place. */
+.bc-agents { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding-top: 10px; border-top: 1px solid var(--border-default); }
+.bc-lane-title { margin: 0; font-size: var(--text-ui); font-weight: 600; line-height: 18px; color: var(--color-primary); overflow-wrap: anywhere; }
+.bc-full { display: grid; grid-template-columns: 8px fit-content(34%) minmax(0, 1fr) auto; column-gap: 10px; }
+.bc-full > li { position: relative; display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: start; padding: 4px 0; font-size: var(--text-ui); line-height: 18px; }
+.bc-full > li > :is(.bc-dot, .bc-node) { margin-top: 5px; }
+.bc-full > li > svg.bc-node { margin-top: 3px; }
+.bc-full > li:not(:last-child)::before { content: ""; position: absolute; left: 3px; top: 20px; bottom: -7px; width: 2px; border-radius: 1px; background: var(--border-strong); }
+.bc-full .bc-name { font-size: var(--text-ui); }
+.bc-full > [data-at="past"] > .bc-name { color: var(--color-secondary); }
+.bc-full > [data-at="here"] > .bc-name { font-weight: 600; color: var(--color-primary); }
+.bc-full .bc-say { display: flex; align-items: flex-start; gap: 8px; line-height: 18px; color: var(--color-primary); }
+.bc-full .bc-say > .bc-capsule { margin-top: 6px; }
+.bc-full .bc-end { grid-column: 2 / -1; }
+.bc-result { min-width: 0; color: var(--color-secondary); overflow-wrap: anywhere; }
+.bc-took { font-size: var(--text-label); color: var(--color-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+@container board-card (max-width: 419.98px) {
+  .bc-full { grid-template-columns: 8px minmax(0, 1fr) auto; }
+  .bc-full > li > :is(.bc-result, .bc-say) { grid-area: 2 / 2 / auto / -1; }
+  .bc-full > li > .bc-end { grid-row: 1; }
+  .bc-full .bc-took { grid-area: 1 / 3; }
+}
+.bc-loose { list-style: none; display: flex; flex-direction: column; margin: 0; padding: 0; }
+.bc-loose button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; text-align: left; font-size: var(--text-ui); line-height: 18px; color: var(--color-secondary); border-radius: 4px; }
+.bc-loose button:hover { color: var(--color-primary); }
+.bc-loose .bc-talk { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bc-loose time { flex: none; font-size: var(--text-label); color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.bc-talks { display: inline-flex; align-items: center; align-self: flex-end; gap: 2px; min-height: 28px; margin-block: -4px; font-size: var(--text-ui); font-weight: 600; color: var(--color-secondary); border-radius: 4px; }
+.bc-talks:hover { color: var(--color-primary); }
+.bc-talks svg { width: 15px; height: 15px; }
+
+.bc-facts { display: grid; grid-template-columns: 94px minmax(0, 1fr); gap: 10px 0; margin: 0; padding-top: 12px; border-top: 1px solid var(--border-default); font-size: var(--text-ui); line-height: 18px; color: var(--color-primary); }
+.bc-facts dt { padding-right: 10px; color: var(--color-muted); }
+.bc-facts dd { display: flex; flex-direction: column; gap: 4px; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.bc-facts dd > p { margin: 0; }
+.bc-facts time { margin-right: 8px; color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.bc-facts .task-steps-line { font-size: var(--text-ui); line-height: 18px; color: var(--color-primary); }
+.bc-album { text-align: left; color: inherit; border-radius: 4px; }
+.bc-album:hover { color: var(--color-primary); text-decoration: underline; text-underline-offset: 2px; }
+.bc-fresh { display: block; font-size: var(--text-label); font-weight: 600; color: var(--color-accent); }
+.bc-facts dd.bc-shots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; max-width: 420px; }
+.bc-shot { display: block; aspect-ratio: 16 / 10; overflow: hidden; border-radius: 6px; background: var(--surface-well); box-shadow: 0 0 0 1px var(--border-default); }
+.bc-shot img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.bc-shot:hover { box-shadow: 0 0 0 1px var(--color-accent); }
+@container board-card (max-width: 419.98px) {
+  .bc-facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .bc-facts dd:not(:last-child) { margin-bottom: 8px; }
+}
+
+.bc-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; padding-top: 6px; border-top: 1px solid var(--border-default); }
+.bc-ask { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; font-size: var(--text-ui); font-weight: 600; color: var(--color-accent); border-radius: 4px; }
+.bc-ask svg { width: 15px; height: 15px; }
+.bc-ask[aria-pressed="true"] { margin: 0 -8px; padding: 0 8px; border-radius: var(--radius-control); background: var(--color-accent-soft); }
+.bc-ask:disabled { opacity: 0.5; cursor: not-allowed; }
+.bc-fold { display: inline-flex; align-items: center; align-self: flex-start; gap: 4px; font-size: var(--text-label); line-height: 18px; color: var(--color-muted); border-radius: 4px; }
+.bc-fold:hover { color: var(--color-primary); }
+.bc-fold svg { width: 13px; height: 13px; transition: rotate var(--motion-fast); }
+.bc-fold[aria-expanded="true"] svg { rotate: 180deg; }
+.bc-agents > .bc-fold[aria-expanded="true"] svg { rotate: 90deg; }
+.bc-technical { margin-top: -8px; }
+.bc-technical-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding-top: 6px; }
+.bc-technical-body > p { margin: 0; font-size: var(--text-label); line-height: 16px; color: var(--color-secondary); overflow-wrap: anywhere; }
+.bc-technical-body :is(.bc-text, .bc-link) { font-size: var(--text-label); line-height: 16px; }
+.bc-links-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.bc-links-row > .bc-link { align-self: center; }
+.bc-lane-row { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--text-label); line-height: 16px; color: var(--color-secondary); }
+.bc-lane-row > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.bc-lane-row .wl-row { margin-top: 4px; }
+
+/* ── The spend flap: the card's own lower edge, folded out ────────────────── */
+.bc-flap { margin: 2px -12px -12px; padding: 8px 12px 10px; border-top: 1px dashed var(--border-strong); border-radius: 0 0 var(--radius-surface) var(--radius-surface); background: var(--surface-raised); cursor: default; }
+.bc-flap table { width: 100%; border-collapse: collapse; font-size: var(--text-ui); line-height: 22px; font-variant-numeric: tabular-nums; }
+.bc-flap :is(th, td) { padding: 0; font-weight: 400; text-align: right; white-space: nowrap; color: var(--color-primary); }
+.bc-flap :is(th, td):first-child { text-align: left; }
+.bc-flap :is(th, td):nth-child(2) { width: 92px; }
+.bc-flap :is(th, td):nth-child(3) { width: 112px; }
+.bc-flap thead th { font-size: var(--text-label); line-height: 18px; color: var(--color-muted); }
+.bc-flap tbody th { color: var(--color-secondary); }
+.bc-flap tbody th > :is(svg, .mglyph, [data-engine-mark]) { display: inline-flex; vertical-align: -2px; margin-right: 7px; }
+.bc-flap td[data-missing] { color: var(--color-warning); }
+.bc-flap tbody tr:last-child :is(th, td) { padding-bottom: 4px; }
+.bc-flap tfoot :is(th, td) { padding-top: 4px; border-top: 1px solid var(--border-default); font-weight: 600; }
+.bc-flap tfoot span { margin-left: 8px; font-weight: 400; color: var(--color-muted); }
+.bc-flap p { margin: 4px 0 0; font-size: var(--text-label); line-height: 16px; color: var(--color-muted); }
+@container board-card (max-width: 419.98px) {
+  .bc-flap :is(th, td):nth-child(n) { width: auto; padding-left: 8px; }
+  .bc-flap :is(th, td):first-child { padding-left: 0; white-space: normal; }
+  .bc-flap thead th { white-space: normal; line-height: 14px; vertical-align: bottom; }
+  .bc-flap tbody th { line-height: 16px; }
+  .bc-flap tfoot span { display: block; margin-left: 0; line-height: 16px; }
+}
+
+/* ── The desktop card's frame and its ⋯ ───────────────────────────────────── */
+.kb .card {
+  container: board-card / inline-size;
+  position: relative; display: flex; flex-direction: column; gap: 10px;
+  padding: 12px; border-radius: var(--radius-surface); background: var(--surface-card);
+  border: 1px solid var(--border-default); box-shadow: var(--shadow-1); outline-offset: -1px; touch-action: pan-y;
+  transition: border-color var(--motion-fast), box-shadow var(--motion-fast), opacity var(--motion-base), filter var(--motion-base);
+  content-visibility: auto; contain-intrinsic-size: auto 104px;
+  /* The ⋯ stands 11 px over the edge, past which a skipped card's paint would stop. */
+  overflow-clip-margin: 14px;
+}
+.kb .card:is(:hover, [data-spending]) { border-color: var(--border-strong); }
+.kb .card:focus-visible { outline: 2px solid var(--color-accent); }
+.kb .card.done { background: var(--surface-quiet); }
+/* A task on another machine keeps its stripe: the ground above resets the image. */
+.kb .card.remote { border-color: var(--remote-edge); background-image: var(--remote-pattern); }
+.kb .card.remote:hover { border-color: color-mix(in srgb, var(--color-info) 60%, var(--border-default)); }
+.kb .card.done .bc-title { color: var(--color-secondary); }
+.kb .card.done .bc-tokens { --engine-mark-cut: var(--surface-quiet); }
+/* The operator's own colour for the task, and nothing else's. */
+.kb .card .label { position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 0 2px 2px 0; background: var(--label); }
+
+/* At rest a card shows no control of its own but Answer. The ⋯ comes over the
+   top edge with the pointer or the focus, so it moves nothing and hides no word. */
+button.bc-more {
+  position: absolute; z-index: 3; top: -11px; right: 10px; display: grid; place-items: center; width: 30px; height: 22px; border-radius: var(--radius-control);
+  background: var(--surface-raised); box-shadow: 0 0 0 1px var(--border-strong), var(--shadow-1); color: var(--color-secondary); opacity: 0; pointer-events: none;
+}
+.bc-more svg { width: 15px; height: 15px; }
+.bc-more:hover { color: var(--color-primary); }
+.bc-more:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.kb .card:is(:hover, :focus-within, :focus-visible, :not(.folded), [data-menu-open]) > .bc-more { opacity: 1; pointer-events: auto; }
+.kb .card[data-menu-open] > .bc-more { background: var(--color-accent-soft); box-shadow: 0 0 0 2px var(--color-accent); color: var(--color-accent); }
+.kb .card[data-menu-open] { outline: 2px solid var(--color-accent); outline-offset: -1px; }
+@media (hover: none) { .kb .card > .bc-more { opacity: 1; pointer-events: auto; } }
+
+/* ── The column's header, body and strip ──────────────────────────────────── */
+.kb .col-head { position: relative; z-index: 2; display: flex; flex: none; align-items: center; gap: 8px; height: 36px; margin-bottom: 10px; padding-left: 2px; white-space: nowrap; }
+.kb .col-head h2 { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--text-body); font-weight: 600; }
+.kb .col-head .n { flex: none; font-size: var(--text-ui); color: var(--color-muted); }
+.kb .col-more { display: grid; flex: none; place-items: center; width: 24px; height: 24px; margin-left: auto; border-radius: var(--radius-control); color: var(--color-muted); }
+.kb .col-more svg { width: 15px; height: 15px; }
+.kb .col-more:is(:hover, [aria-expanded="true"]) { background: var(--surface-card); color: var(--color-primary); }
+.kb .col-more:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
+.bc-share { display: flex; gap: 2px; height: 2px; border-radius: 1px; background: var(--border-default); }
+.bc-share:has(> span) { background: none; }
+.bc-share > span { border-radius: 1px; background: var(--color-success); }
+.bc-share > [data-share="ask"] { background: var(--color-warning); }
+.bc-share > [data-share="wait"] { background: var(--color-muted); }
+.bc-share > [data-share="fail"] { background: var(--color-danger); }
+.bc-share > [data-share="pause"] { background: var(--border-strong); }
+.kb .col-head > .bc-share { position: absolute; left: 0; right: 0; bottom: 0; }
+/* Two pixels are too few to point at. */
+.bc-share::after { content: ""; position: absolute; left: 0; right: 0; bottom: -6px; height: 14px; }
+.bc-empty-word { font-size: var(--text-label); color: var(--color-muted); }
+
+/* ── The grouped menu ─────────────────────────────────────────────────────── */
+.gm { position: fixed; z-index: 70; display: flex; flex-direction: column; max-height: calc(100dvh - 16px); overflow-y: auto; padding: 6px; border: 1px solid var(--border-strong); border-radius: var(--radius-surface); background: var(--surface-raised); box-shadow: var(--shadow-2); }
+.gm-group + .gm-group { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border-default); }
+.gm-title { padding: 2px 10px 4px; font-size: var(--text-label); line-height: 16px; color: var(--color-muted); overflow-wrap: anywhere; }
+button.gm-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 0 10px; border-radius: var(--radius-control); text-align: left; font-size: var(--text-body); line-height: 18px; color: var(--color-primary); }
+.gm-row > svg { flex: none; width: 15px; height: 15px; color: var(--color-secondary); }
+.gm-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.gm-line { display: block; font-size: var(--text-label); line-height: 16px; color: var(--color-muted); }
+button.gm-row:has(.gm-line) { padding-block: 6px; }
+.gm-row > .gm-fold { width: 14px; height: 14px; color: var(--color-muted); }
+.gm-row[aria-expanded="true"] > .gm-fold { rotate: 180deg; }
+.gm-row > .gm-check { color: var(--color-accent); }
+.gm-row:is(:hover, :focus-visible) { background: var(--surface-well); }
+.gm-row:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+.gm-row[aria-disabled="true"], .gm-row[aria-disabled="true"] > svg { color: var(--color-muted); cursor: not-allowed; }
+.gm-row[aria-disabled="true"]:hover { background: none; }
+.gm-row[data-tone="danger"]:not([aria-disabled="true"]), .gm-row[data-tone="danger"]:not([aria-disabled="true"]) > svg { color: var(--color-danger); }
+.gm-inside { margin-left: 17px; padding-left: 8px; border-left: 1px solid var(--border-strong); }
+.gm-inside button.gm-row { min-height: 28px; font-size: var(--text-ui); }
+.gm-swatches { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 10px; }
+button.gm-swatch { width: 18px; height: 18px; border-radius: 50%; background: var(--c); }
+.gm-swatch[data-none] { background: linear-gradient(-45deg, transparent 46%, var(--border-strong) 46% 54%, transparent 54%); box-shadow: inset 0 0 0 1.5px var(--border-strong); }
+.gm-swatch[aria-checked="true"], .gm-swatch:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+@media (pointer: coarse) { .gm .gm-row { min-height: 44px; } .gm-swatch { width: 32px; height: 32px; } .kb .col-more { width: 36px; height: 36px; } }

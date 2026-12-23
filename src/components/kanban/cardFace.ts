@@ -1,0 +1,284 @@
+import { browserZone, clockText, intlLocale } from "@/components/activity/format";
+import { humanizeDuration } from "@/components/turnDuration";
+import { laneMergeWord, mergeReasonText, pendingCheckNames, pipelineReason } from "@/components/pipelines/pipelineBlockModel";
+import { laneQuestion } from "@/components/pipelines/laneQuestion";
+import { attemptStateLabel, stageNames } from "@/components/pipelines/pipelineModel";
+import type { Locale, TFunction } from "@/lib/i18n";
+import { laneCpuWait, laneWait } from "@/lib/pipelines/laneStanding";
+import type { LaneStopKind } from "@/lib/pipelines/laneStop";
+import { latestAttempt } from "@/lib/pipelines/stageChip";
+import type { Pipeline } from "@/lib/pipelines/types";
+import { formatDue, isOverdue } from "@/lib/tasks/helpers";
+
+import { cardStatePopover, cardStateText, clearedWho, laneState, laneStopWhy, type CardState, type LaneState } from "./cardState";
+import type { KanbanCard } from "./kanbanModel";
+import { laneChain, type ChainPlace } from "./laneChain";
+import type { KanbanPipeline } from "./pipelineSummary";
+import { motionLabel } from "./motionWords";
+import { progressLine } from "./TaskProgressBar";
+
+/*
+ * What a board card says about its state (docs/design/board-rewrite/README.md):
+ * the tone of its dot, the one line beside it and the dot's three short facts.
+ * `cardState` decides who has the card; this only puts it into words, for the
+ * desktop card and the phone's alike. Pure, so a test reads it without React.
+ */
+
+/** What the card is doing now, which is the tone of its dot and its share of the column's bar. */
+export type CardDoing = "ask" | "run" | "publish" | "queue" | "pause" | "fail" | "fix" | "wait" | "idle" | "done";
+
+export interface FaceWords {
+  t: TFunction;
+  locale: Locale;
+  nowMs: number;
+  /** The pull request the lane delivers to, where the board knows one. */
+  prOf?: (pipelineId: string) => number | null;
+}
+
+/** One lane on the card: its places, and what its current place says. */
+export interface LaneFace {
+  summary: KanbanPipeline;
+  doing: CardDoing;
+  places: ChainPlace[];
+  /** Adds to the bold name of the place the lane stands at, never repeats it. */
+  line: string;
+}
+
+export interface CardFace {
+  doing: CardDoing;
+  /** The lane the chain draws, or null for a card with none. */
+  lane: LaneFace | null;
+  /** The card's own state line, drawn above the chain; null where the chain's current place says it all. */
+  line: string | null;
+  /** At most three short facts for the dot's popover, the state first. */
+  facts: string[];
+}
+
+const NBSP = "\u00a0";
+const DAY_MS = 86_400_000;
+
+/** «14 хв», «3 год 5 хв», «4 дн»: how long, in the unit that matters and never splitting from its number. */
+export function spanText({ t, locale }: Pick<FaceWords, "t" | "locale">, ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  if (seconds < 60) return t("boardCard.underMinute");
+  if (ms >= 2 * DAY_MS) return t("boardCard.days", { count: Math.floor(ms / DAY_MS) }).replace(/ /g, NBSP);
+  return humanizeDuration(Math.floor(seconds / 60) * 60, locale).replace(/ /g, NBSP);
+}
+
+/** «today», «yesterday», else the day and the month. */
+export function dayText({ t, locale, nowMs }: FaceWords, atMs: number): string {
+  const day = (ms: number) => new Date(ms).toDateString();
+  if (day(atMs) === day(nowMs)) return t("boardCard.today");
+  if (day(atMs) === day(nowMs - DAY_MS)) return t("boardCard.yesterday");
+  return new Intl.DateTimeFormat(intlLocale(locale), { day: "numeric", month: "short" }).format(atMs).replace(/ /g, NBSP);
+}
+
+/** A stop that is a failure, not a question somebody is answering. */
+const FAILURES: ReadonlySet<LaneStopKind> = new Set(["review", "commit", "publish", "auth", "transport", "provisioning", "merge", "other"]);
+
+function laneDoing(lane: LaneState): CardDoing {
+  const { pipeline, owner, stop } = lane;
+  if (owner === "you") return "ask";
+  if (pipeline.state === "paused") return "pause";
+  if (owner === "seat") return stop && FAILURES.has(stop.kind) ? "fail" : "fix";
+  if (owner === "done") return "done";
+  const wait = laneWait(pipeline);
+  if (wait) return wait.reason === "cpu-queue" ? "queue" : "publish";
+  const merge = laneMergeWord(pipeline);
+  if (merge === "waiting" || merge === "updating" || merge === "merging") return "publish";
+  if (owner === "working") return laneCpuWait(pipeline) ? "queue" : "run";
+  if (lane.retryAtMs !== null) return "queue";
+  if (stop && !lane.cleared) return FAILURES.has(stop.kind) ? "fail" : "fix";
+  return pipeline.state === "draft" ? "idle" : "wait";
+}
+
+/** The first line of a stage's question, short enough for a card's two or three lines. */
+export function questionLine(text: string, limit = 150): string {
+  const line = (text.split(/\r?\n/).map((part) => part.replace(/^[#>*\-\s]+/, "").replace(/[*_`]+/g, "").trim()).find(Boolean)) ?? "";
+  if (line.length <= limit) return line;
+  const cut = line.slice(0, limit);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(" "), limit - 30)).trimEnd()}…`;
+}
+
+function pausedBy({ t }: FaceWords, pipeline: Pipeline): string {
+  const actor = pipeline.pause?.actor;
+  if (actor?.kind === "operator" || (!actor && pipeline.stateDetail?.trim() === "paused by operator")) return t("boardCard.by.operator");
+  if (!actor) return t("boardCard.by.unknown");
+  return t(actor.designatedSeat || actor.role === "orchestrator" ? "boardCard.by.seat" : "boardCard.by.agent");
+}
+
+/** What the lane's current place says beside its name. */
+function laneLine(words: FaceWords, lane: LaneState): string {
+  const { t, locale, nowMs } = words;
+  const { pipeline, stop } = lane;
+  const since = (ms: number | null) => (ms === null ? null : spanText(words, nowMs - ms));
+  const pr = pipeline.merge?.prNumber ?? words.prOf?.(pipeline.id) ?? null;
+  if (pipeline.state === "paused") {
+    const age = since(lane.sinceMs);
+    const until = pipeline.pause?.resumeCondition;
+    return [
+      age ? t("boardCard.pausedFor", { who: pausedBy(words, pipeline), age }) : pausedBy(words, pipeline),
+      until?.kind === "date" ? t("boardCard.pausedUntil", { date: dayText(words, Date.parse(until.at)) }) : null,
+    ].filter(Boolean).join(", ");
+  }
+  if (lane.owner === "you") {
+    const asked = lane.answer === "question" ? laneQuestion(pipeline) : null;
+    if (asked) return t("boardCard.question", { question: questionLine(asked.text) });
+    return stop ? t("cardState.you.lane", { why: laneStopWhy(t, pipeline, stop, stop.kind !== "merge") }) : t("cardState.you.plain");
+  }
+  if (lane.owner === "seat") return stop ? t("cardState.seat.lane", { why: laneStopWhy(t, pipeline, stop, stop.kind !== "merge") }) : t("cardState.seat.plain");
+  if (lane.owner === "done") {
+    const when = lane.sinceMs === null ? null : dayText(words, lane.sinceMs);
+    if (pipeline.state === "closed") return when ? t("boardCard.closed", { when }) : t("boardCard.closedPlain");
+    if (laneMergeWord(pipeline) === "merged") return pr ? t("boardCard.merged", { pr, when: when ?? "" }).trim() : t("cardState.done.mergedNoPr");
+    return when ? t("boardCard.finished", { when }) : t("cardState.done.plain");
+  }
+  const cpu = laneCpuWait(pipeline);
+  if (cpu) {
+    const waited = spanText(words, cpu.minutes * 60_000);
+    return t(cpu.stalled ? "boardCard.cpuStalled" : cpu.heldBy === "pressure" ? "boardCard.cpuPressure" : "boardCard.cpuQueue", { position: cpu.position, waited });
+  }
+  if (laneWait(pipeline)) {
+    const age = since(lane.sinceMs);
+    if (!age) return pr ? `PR${NBSP}#${pr}` : "";
+    return pr ? t("boardCard.publishingPr", { age, pr }) : t("boardCard.publishing", { age });
+  }
+  const merge = laneMergeWord(pipeline);
+  if (merge === "waiting") {
+    const names = pendingCheckNames(pipeline.merge);
+    return [pr ? `PR${NBSP}#${pr}` : null, names || t("boardCard.checksWait")].filter(Boolean).join(", ");
+  }
+  if (merge === "updating" || merge === "merging") return [pr ? `PR${NBSP}#${pr}` : null, t(`boardCard.${merge}`)].filter(Boolean).join(", ");
+  if (lane.retryAtMs !== null) return t("boardCard.retryAt", { time: clockText(lane.retryAtMs, locale, browserZone()) });
+  if (lane.cleared) return t("cardState.waiting.cleared", { who: clearedWho(t, lane.cleared) });
+  if (stop) return stop.kind === "merge" ? [pr ? `PR${NBSP}#${pr}` : null, mergeReasonText(t, pipeline.merge?.reason ?? null)].filter(Boolean).join(": ") : laneStopWhy(t, pipeline, stop, true);
+  if (lane.answer === "delivery") return t("cardState.waiting.answerPlain");
+  if (pipeline.state === "draft") return t("boardCard.laneReady");
+  const names = stageNames(t, pipeline);
+  if (pipeline.state === "provisioning") return pipelineReason(t, pipeline, (stage) => names.get(stage.id) ?? stage.id, nowMs) ?? t("boardCard.preparing");
+  const attempt = pipeline.cursor ? latestAttempt(pipeline, pipeline.cursor.stageId) : null;
+  const started = Date.parse(attempt?.startedAt ?? "");
+  if (!attempt || attempt.state === "pending" || attempt.state === "spawning" || !Number.isFinite(started)) return attemptStateLabel(t, "spawning");
+  const age = spanText(words, nowMs - started);
+  return attempt.n > 1 ? t("boardCard.workingAttempt", { age, n: attempt.n }) : t("boardCard.working", { age });
+}
+
+export function laneFace(words: FaceWords, summary: KanbanPipeline, state = laneState(summary.pipeline)): LaneFace {
+  return { summary, doing: laneDoing(state), places: laneChain(summary), line: laneLine(words, state) };
+}
+
+/** The bold name of a place that is no stage. */
+export function haltName(t: TFunction, place: Pick<ChainPlace, "halt">): string {
+  return place.halt ? t(`boardCard.halt.${place.halt}`) : "";
+}
+
+type FaceInput = Pick<KanbanCard, "pipelines" | "motion" | "task" | "working" | "workingSinceMs" | "origin" | "holdTarget" | "priority">;
+
+/** Which lane the chain draws: the one the state is about, else the one still under way, else the newest that ended. */
+function leadLane(card: FaceInput, state: CardState | null): LaneState | null {
+  const lanes = state?.lanes ?? card.pipelines.map((summary) => laneState(summary.pipeline));
+  if (state?.subject.kind === "lane") return state.subject.lane;
+  const subject = state?.subject;
+  const asked = subject?.kind === "form" ? lanes.find((lane) => lane.route?.form?.reviewId === subject.reviewId) : undefined;
+  const byOwner = (owner: LaneState["owner"]) => lanes.find((lane) => lane.owner === owner);
+  const waits = card.motion.reason === "publishing" || card.motion.reason === "cpu-queue"
+    ? lanes.find((lane) => laneWait(lane.pipeline)?.reason === card.motion.reason) : undefined;
+  const ended = lanes.filter((lane) => lane.owner === "done").sort((a, b) => (b.sinceMs ?? 0) - (a.sinceMs ?? 0))[0];
+  return asked ?? waits ?? byOwner("you") ?? byOwner("seat") ?? byOwner("working") ?? byOwner("waiting") ?? ended ?? null;
+}
+
+/** Whether the lane's own words are the card's: nothing outside the lane decides the state. */
+function laneSpeaks(card: FaceInput, state: CardState | null, lane: LaneState): boolean {
+  if (!state) return lane.owner !== "done";
+  if (state.subject.kind === "lane") return true;
+  if (state.subject.kind !== "motion") return false;
+  const { key, reason } = card.motion;
+  if (typeof reason === "object" && reason !== null) return false;
+  if (key === "working") return lane.owner === "working";
+  if (reason === "publishing" || reason === "cpu-queue") return laneWait(lane.pipeline)?.reason === reason;
+  if (reason === "paused") return lane.pipeline.state === "paused";
+  return key === "done" && lane.owner === "done";
+}
+
+function motionDoing(card: FaceInput): CardDoing {
+  const { key, reason } = card.motion;
+  if (key === "needs-you") return "ask";
+  if (key === "working") return "run";
+  if (key === "done") return "done";
+  if (key === "not-started") return "idle";
+  return reason === "publishing" ? "publish" : reason === "cpu-queue" ? "queue" : reason === "paused" ? "pause" : "wait";
+}
+
+function motionWords(words: FaceWords, card: FaceInput): string {
+  const { t, locale, nowMs } = words;
+  const { key, since } = card.motion;
+  if (key === "not-started") return t("boardCard.notStarted");
+  if (key === "done") return t("cardState.done.plain");
+  if (key === "working") {
+    const who = t("boardCard.agentsWorking", { count: Math.max(1, card.working) });
+    return card.workingSinceMs ? `${who}, ${spanText(words, nowMs - card.workingSinceMs)}` : who;
+  }
+  const target = card.holdTarget?.title;
+  const label = motionLabel(t, locale, card.motion, card.working, target);
+  const age = since && Number.isFinite(Date.parse(since)) ? spanText(words, nowMs - Date.parse(since)) : null;
+  /* A hold whose words carry no note says what it waits for beside them. */
+  const hold = typeof card.motion.reason === "object" ? card.motion.reason : null;
+  const note = hold && !["operator", "external", "postponed", "unstated"].includes(hold.kind) ? hold.note : null;
+  return [label, note, card.motion.due ? t("kanban.motion.due") : null, age].filter(Boolean).join(", ");
+}
+
+/** The words of an overdue date, for the end of the state line; never a colour. */
+export function overdueText(words: FaceWords, task: FaceInput["task"]): string | null {
+  if (!task?.dueAt || task.status === "done" || !isOverdue(task.dueAt, words.nowMs)) return null;
+  return words.t("boardCard.overdue", { date: dayText(words, Date.parse(task.dueAt)) });
+}
+
+/** The state in its owner's tone, for a card whose state is not its lane's. */
+function ownDoing(card: FaceInput, state: CardState | null): CardDoing {
+  if (!state) return "idle";
+  if (state.subject.kind === "motion") return motionDoing(card);
+  if (state.owner === "you") return "ask";
+  if (state.subject.kind === "fault") return "fail";
+  return state.owner === "seat" ? "fix" : state.owner === "working" ? "run" : state.owner === "done" ? "done" : "wait";
+}
+
+/** The lane the card's state is about, when the lane's words are the card's own. */
+function speaker(card: FaceInput, state: CardState | null): { lead: LaneState | null; speaks: boolean } {
+  const lead = leadLane(card, state);
+  return { lead, speaks: Boolean(lead && lead.pipeline.stages.length && laneSpeaks(card, state, lead)) };
+}
+
+/** The tone alone, for the column's bar: the same answer the card's dot gives. */
+export function cardDoing(card: FaceInput, state: CardState | null): CardDoing {
+  const { lead, speaks } = speaker(card, state);
+  return speaks ? laneDoing(lead!) : ownDoing(card, state);
+}
+
+export function cardFace(words: FaceWords, card: FaceInput, state: CardState | null): CardFace {
+  const { t, locale, nowMs } = words;
+  const { lead, speaks } = speaker(card, state);
+  const summary = lead ? card.pipelines.find((entry) => entry.pipeline.id === lead.pipeline.id) ?? null : null;
+  const lane = lead && summary ? laneFace(words, summary, lead) : null;
+  const own = (): string => (state ? cardStateText(t, state, (ms) => clockText(ms, locale, browserZone())) : null) ?? motionWords(words, card);
+  const doing = speaks ? lane!.doing : ownDoing(card, state);
+  const overdue = overdueText(words, card.task);
+  const line = [speaks ? lane!.line : own(), overdue].filter(Boolean).join(", ");
+  if (speaks) lane!.line = line;
+  /* The card's line names the question; its lane would only repeat that one waits. */
+  else if (lane?.doing === "ask" && doing === "ask") lane.line = "";
+
+  /* The dot's popover: how long, how far, and what comes next. */
+  const age = state && state.sinceMs !== null ? spanText(words, nowMs - state.sinceMs) : null;
+  const ahead = lane && lane.doing !== "done" ? lane.places.filter((place) => place.at === "ahead" && place.chip) : [];
+  const names = summary ? stageNames(t, summary.pipeline) : null;
+  const nextStages = ahead.slice(0, 2).map((place) => names?.get(place.chip!.stage.id) ?? place.key).join(", ");
+  const due = card.task?.dueAt && card.task.dueTz ? formatDue(card.task.dueAt, card.task.dueTz, locale) : null;
+  const facts = [
+    state && age ? cardStatePopover(t, state, age) : line,
+    card.task?.progress ? progressLine(t, card.task.progress, nowMs) : null,
+    nextStages ? t("boardCard.ahead", { stages: ahead.length > 2 ? `${nextStages} +${ahead.length - 2}` : nextStages }) : null,
+    card.priority !== "normal" ? t(`kanban.priorityMark.${card.priority}`) : null,
+    due ? t("boardCard.due", { date: due }) : null,
+  ].filter((fact): fact is string => Boolean(fact)).slice(0, 3);
+  return { doing, lane, line: speaks ? null : line, facts };
+}

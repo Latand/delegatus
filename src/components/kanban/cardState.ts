@@ -11,6 +11,7 @@ import type { TFunction } from "@/lib/i18n";
 import type { PrototypeReviewTarget } from "@/hooks/usePrototypeReview";
 import { laneStopKind, type LaneStop } from "@/lib/pipelines/laneStop";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
+import { laneWait } from "@/lib/pipelines/laneStanding";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import type { FileEntry } from "@/lib/types";
@@ -83,6 +84,8 @@ export function laneState(pipeline: Pipeline): LaneState {
       if (currentProviderWait(pipeline)) return { ...base, owner: "waiting", retryAtMs: currentProviderWait(pipeline)!.retryCancelled ? null : automaticRetryAt(pipeline), sinceMs: moved };
       /* An accepted answer whose stage has not launched yet: nothing works on it. */
       if (laneAnswerDelivery(pipeline)?.state === "waiting") return { ...base, owner: "waiting", answer: "delivery", sinceMs: parseMs(pipeline.decisionAnswers?.at(-1)?.at) ?? moved };
+      /* The agent finished: the lane publishes its result or queues for a CPU slot. */
+      if (laneWait(pipeline)) return { ...base, owner: "waiting", sinceMs: parseMs(laneWait(pipeline)!.since) ?? moved };
       return { ...base, owner: "working", sinceMs: moved };
     case "provisioning":
       return { ...base, owner: pipeline.stateDetail?.startsWith("waiting for disk space:") ? "waiting" : "working", sinceMs: moved };
@@ -162,6 +165,8 @@ export function cardState(card: CardInput, nowSeconds: number): CardState | null
   if (card.motion.key === "working" || lead?.owner === "working") {
     return { owner: "working", subject: lead?.owner === "working" && card.motion.key !== "working" ? { kind: "lane", lane: lead } : { kind: "motion" }, lanes, sinceMs: motionSince ?? lead?.sinceMs ?? null };
   }
+  /* The lane under way leads the lanes that stand: its motion line says what it waits on. */
+  if (card.motion.reason === "publishing" || card.motion.reason === "cpu-queue") return { owner: "waiting", subject: { kind: "motion" }, lanes, sinceMs: motionSince ?? lead?.sinceMs ?? null };
   /* A lane that waits on something it names (a retry's time, a clearing, a stop, a merge's checks) says it. */
   const namedWait = lanes.find((lane) => lane.owner === "waiting" && (lane.retryAtMs !== null || lane.cleared || lane.stop || lane.answer === "delivery" || laneMergeWord(lane.pipeline) === "waiting"));
   if (namedWait) return { owner: "waiting", subject: { kind: "lane", lane: namedWait }, lanes, sinceMs: namedWait.sinceMs };

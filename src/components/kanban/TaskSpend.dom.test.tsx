@@ -1,6 +1,6 @@
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { act } from "react";
+import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import { PRICE_TABLE_DATE } from "@/lib/activity/tokenPrices";
@@ -93,7 +93,8 @@ globalThis.fetch = (async (input: RequestInfo | URL) => {
 }) as unknown as typeof fetch;
 
 const { TaskSpendMarks, PhoneTaskSpend } = await import("./TaskSpend");
-const { resetTaskSpend, flushTaskSpend, pendingTaskSpendRefresh, setTaskSpendClock } = await import("./taskSpendSummaries");
+const { SpendFlap, SpendTokens, spendRows, useSpendFlap } = await import("./TaskSpendFlap");
+const { resetTaskSpend, flushTaskSpend, pendingTaskSpendRefresh, setTaskSpendClock, useTaskSpend } = await import("./taskSpendSummaries");
 /* A clock that never fires: each read runs when a test flushes it. */
 setTaskSpendClock({ set: () => ({}), clear: () => {} });
 const { setLocale } = await import("@/lib/i18n");
@@ -113,6 +114,19 @@ afterAll(() => {
   globalThis.fetch = previousFetch;
   setTaskSpendClock(null);
 });
+
+/** The two halves of a card's spend, the way the board card holds them. */
+function SpendCard({ taskId }: { taskId: string }) {
+  const ref = useRef<HTMLElement>(null);
+  const flap = useSpendFlap(ref);
+  const summary = useTaskSpend(taskId);
+  return (
+    <article ref={ref} data-card={taskId}>
+      {summary?.providers.length ? <SpendTokens taskId={taskId} summary={summary} flap={flap} place="foot" /> : null}
+      {flap.open && summary ? <SpendFlap taskId={taskId} summary={summary} /> : null}
+    </article>
+  );
+}
 
 /* The store's pending read, run now. */
 const settle = async () => {
@@ -138,27 +152,17 @@ async function mount(node: React.ReactNode): Promise<HTMLElement> {
 
 const spendCalls = () => calls.filter((url) => url.startsWith("/api/task-spend?")).map((url) => new URL(url, "http://localhost").searchParams.get("ids")!.split(","));
 
-const marks = (host: Element, id: string) => [...host.querySelectorAll(`[data-spend='${id}'] .spend-p`)].map((p) => [
-  p.querySelector("[data-engine-mark]")?.getAttribute("data-engine-mark"), p.querySelector(".spend-n")?.textContent,
-]);
+const marks = (host: Element, id: string) => [...host.querySelectorAll(`[data-spend='${id}'] [data-engine]`)].map((p) => [p.getAttribute("data-engine"), p.textContent]);
+const pop = (id: string) => document.querySelector<HTMLElement>(`[data-spend-pop='${id}']`);
+const press = async (id: string) => {
+  await act(async () => document.querySelector<HTMLElement>(`[data-spend='${id}']`)!.click());
+  return pop(id);
+};
+/* The table as it reads: its name, its tokens and its price, row by row. */
+const cells = (flap: HTMLElement, part: "tbody" | "tfoot") => [...flap.querySelectorAll(`${part} tr`)].map((row) => [...row.children].map((cell) => (cell.textContent ?? "").replace(/\s/g, " ")));
 
-async function open(id: string): Promise<HTMLElement> {
-  const trigger = document.querySelector<HTMLElement>(`[data-spend='${id}']`)!;
-  await act(async () => trigger.dispatchEvent(new dom.FocusEvent("focus") as unknown as Event));
-  /* React listens for focusin. */
-  await act(async () => trigger.dispatchEvent(new dom.FocusEvent("focusin", { bubbles: true }) as unknown as Event));
-  return document.querySelector<HTMLElement>(`[data-spend-pop='${id}']`)!;
-}
-
-test("Claude and Codex show identical icon and token badges, alone and together", async () => {
-  const host = await mount(<>
-    <TaskSpendMarks taskId="two" interactive />
-    <TaskSpendMarks taskId="large" interactive />
-    <TaskSpendMarks taskId="norate" interactive />
-    <TaskSpendMarks taskId="counting" interactive />
-    <TaskSpendMarks taskId="tiny" interactive />
-    <TaskSpendMarks taskId="single" interactive />
-  </>);
+test("the tokens stand beside the title as one number per engine and name themselves to a screen reader; a task with no counted work shows nothing", async () => {
+  const host = await mount(<>{["two", "large", "norate", "counting", "tiny", "single"].map((id) => <SpendCard key={id} taskId={id} />)}</>);
   expect(spendCalls()).toEqual([["two", "large", "norate", "counting", "tiny", "single"]]);
   expect(marks(host, "tiny")).toEqual([["claude", "17m"]]);
   expect(marks(host, "single")).toEqual([["codex", "45m"]]);
@@ -166,20 +170,20 @@ test("Claude and Codex show identical icon and token badges, alone and together"
   expect(marks(host, "large")).toEqual([["claude", "610m"], ["codex", "652m"]]);
   expect(marks(host, "norate")).toEqual([["claude", "41m"], ["codex", "21m"]]);
   expect(host.querySelector("[data-spend='counting']")).toBeNull();
-  expect(host.querySelector(".scale")).toBeNull();
-  expect(host.querySelector("[data-spend='large']")!.getAttribute("aria-label")).toBe("Task usage: Claude 610m tokens, Codex 652m tokens");
-  expect(host.querySelector("[data-spend='two']")!.getAttribute("role")).toBe("button");
+  const tokens = host.querySelector("[data-spend='large']")!;
+  expect(tokens.tagName).toBe("BUTTON");
+  expect(tokens.getAttribute("aria-label")).toBe("Task usage: Claude 610m tokens, Codex 652m tokens");
 });
 
 test("a card that mounts while a read is out is asked for after the settle delay, not the next beat", async () => {
   let answer!: () => void;
   hold = new Promise<void>((resolve) => { answer = resolve; });
-  render(<TaskSpendMarks taskId="two" interactive />);
+  render(<SpendCard taskId="two" />);
   expect(pendingTaskSpendRefresh()).toBe(250);
   let first!: Promise<void>;
   act(() => { first = flushTaskSpend(); });
   /* The first read is out for «two»; «large» mounts before it answers. */
-  const host = render(<TaskSpendMarks taskId="large" interactive />);
+  const host = render(<SpendCard taskId="large" />);
   expect(spendCalls()).toEqual([["two"]]);
   await act(async () => { answer(); await first; });
   expect(host.querySelector("[data-spend='large']")).toBeNull();
@@ -193,44 +197,44 @@ test("a card that mounts while a read is out is asked for after the settle delay
 });
 
 test("partly priced tiers and unpriced models retain their tokens and never add a guessed amount", async () => {
-  await mount(<TaskSpendMarks taskId="models" interactive />);
-  const pop = await open("models");
-  expect(pop.querySelector(".pop-main")!.textContent).toBe("Codex 5m tokens · ≈$24.00 for priced tokens");
-  expect(pop.querySelector("[data-spend-model='gpt-6.3-astra']")!.textContent)
-    .toBe("GPT-6.3 Astra · 3m tokens · ≈$24.00 for priced tokens · No API price for 1m tokens");
-  expect(pop.querySelector("[data-spend-model='preview']")!.textContent).toBe("preview · 2m tokens · No API price");
+  await mount(<SpendCard taskId="models" />);
+  const flap = (await press("models"))!;
+  expect(cells(flap, "tbody")).toEqual([
+    ["GPT-6.3 Astra", "3m", "≈$24.00 for priced tokens"],
+    ["preview", "2m", "no price yet"],
+  ]);
+  expect(cells(flap, "tfoot")).toEqual([["Totalwithout preview", "5m", "≈$24.00 for priced tokens"]]);
 });
 
-test("a screen reader reaches the popover's lines: the open marks are described by the bubble", async () => {
-  await mount(<TaskSpendMarks taskId="two" interactive />);
-  const trigger = document.querySelector<HTMLElement>("[data-spend='two']")!;
-  expect(trigger.hasAttribute("aria-describedby")).toBe(false);
-  await open("two");
-  const described = document.getElementById(trigger.getAttribute("aria-describedby")!)!;
-  expect(described.getAttribute("role")).toBe("tooltip");
-  const text = described.textContent!;
-  for (const line of ["193m tokens", "33m tokens", "GPT-6.3 Astra", "Opus 5.5", "API prices"] ) expect(text).toContain(line);
-  await act(async () => trigger.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as unknown as Event));
-  expect(trigger.hasAttribute("aria-describedby")).toBe(false);
+test("a press keeps the spend open until the next one or Escape, and the button says which", async () => {
+  await mount(<SpendCard taskId="two" />);
+  const tokens = document.querySelector<HTMLElement>("[data-spend='two']")!;
+  expect(tokens.getAttribute("aria-expanded")).toBe("false");
+  const flap = (await press("two"))!;
+  expect(tokens.getAttribute("aria-expanded")).toBe("true");
+  expect(flap.getAttribute("role")).toBe("region");
+  expect(flap.getAttribute("aria-label")).toBe("Task usage");
+  /* It folds out inside its own card, and leaving the card does not take away what a press opened. */
+  expect(flap.closest("[data-card]")?.getAttribute("data-card")).toBe("two");
+  await act(async () => document.querySelector("[data-card]")!.dispatchEvent(new dom.PointerEvent("pointerleave") as unknown as Event));
+  expect(pop("two")).not.toBeNull();
+  expect(await press("two")).toBeNull();
+  expect(tokens.getAttribute("aria-expanded")).toBe("false");
+  await press("two");
+  await act(async () => document.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as unknown as Event));
+  expect(pop("two")).toBeNull();
 });
 
-test("a tap opens the popover and the next tap closes it: a touch pointer neither hovers it open nor focuses it open", async () => {
-  await mount(<TaskSpendMarks taskId="two" interactive />);
-  const trigger = document.querySelector<HTMLElement>("[data-spend='two']")!;
-  const pointer = (type: string) => new dom.PointerEvent(type, { bubbles: type !== "pointerenter", pointerType: "touch" }) as unknown as Event;
-  const tap = async (focus: boolean) => {
-    await act(async () => trigger.dispatchEvent(pointer("pointerover")));
-    await act(async () => trigger.dispatchEvent(pointer("pointerenter")));
-    await act(async () => trigger.dispatchEvent(pointer("pointerdown")));
-    if (focus) await act(async () => trigger.dispatchEvent(new dom.FocusEvent("focusin", { bubbles: true }) as unknown as Event));
-    await act(async () => trigger.dispatchEvent(new dom.MouseEvent("click", { bubbles: true }) as unknown as Event));
-  };
-  await tap(true);
-  expect(document.querySelector("[data-spend-pop='two']")).not.toBeNull();
-  expect(trigger.getAttribute("aria-expanded")).toBe("true");
-  await tap(false);
-  expect(document.querySelector("[data-spend-pop='two']")).toBeNull();
-  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+test("a mouse that rests on the tokens opens the spend and leaving the card takes it away; a finger never opens it by hovering", async () => {
+  await mount(<SpendCard taskId="two" />);
+  const tokens = document.querySelector<HTMLElement>("[data-spend='two']")!;
+  const over = (pointerType: string) => act(async () => { tokens.dispatchEvent(new dom.PointerEvent("pointerover", { bubbles: true, pointerType }) as unknown as Event); await new Promise((resolve) => setTimeout(resolve, 260)); });
+  await over("touch");
+  expect(pop("two")).toBeNull();
+  await over("mouse");
+  expect(pop("two")).not.toBeNull();
+  await act(async () => document.querySelector("[data-card]")!.dispatchEvent(new dom.PointerEvent("pointerleave") as unknown as Event));
+  expect(pop("two")).toBeNull();
 });
 
 test("a single engine keeps its only total in the row and a sub-cent cost stays visible", async () => {
@@ -239,45 +243,43 @@ test("a single engine keeps its only total in the row and a sub-cent cost stays 
   expect(host.querySelector(".spend-unit")!.textContent).toBe("<$0.01");
 });
 
-test("the compact popover marks estimates and shows one total token line", async () => {
-  await mount(<TaskSpendMarks taskId="two" interactive />);
-  const pop = await open("two");
-  expect(pop).not.toBeNull();
-  const text = pop.textContent!;
-  expect(text).toContain("Claude 193m tokens · ≈$19.30");
-  expect(text).toContain("Codex 33m tokens · ≈$3.30");
-  expect(text.match(/API prices/g)).toHaveLength(1);
-  expect(text).toContain(new Date(PRICE_TABLE_DATE).toLocaleDateString("en-GB", { dateStyle: "medium", timeZone: "UTC" }));
-  expect(text).toContain("Actual payments aren’t shown");
-  expect(pop.querySelectorAll(".pop-row")).toHaveLength(2);
-
-  expect(pop.querySelector(".pop-title")!.textContent).toBe("Task usage · 226m tokens");
-  expect(pop.querySelectorAll(".pop-note")).toHaveLength(1);
-  expect(pop.textContent).not.toContain("Now 12%");
-  const trigger = document.querySelector<HTMLElement>("[data-spend='two']")!;
-  await act(async () => trigger.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as unknown as Event));
-  expect(document.querySelector("[data-spend-pop='two']")).toBeNull();
+test("the table holds one row per model and one total, and says whose prices they are", async () => {
+  await mount(<SpendCard taskId="two" />);
+  const flap = (await press("two"))!;
+  expect(cells(flap, "tbody")).toEqual([["Opus 5.5", "193m", "≈$19.30"], ["GPT-6.3 Astra", "33m", "≈$3.30"]]);
+  expect(cells(flap, "tfoot")).toEqual([["Total", "226m", "≈$22.60"]]);
+  const caption = flap.querySelector("caption")!.textContent!;
+  expect(caption).toContain(new Date(PRICE_TABLE_DATE).toLocaleDateString("en-GB", { dateStyle: "medium", timeZone: "UTC" }));
+  expect(caption).toContain("Actual payments aren’t shown");
 });
 
-test("Ukrainian phone and desktop share the same model breakdown and coverage warning", async () => {
+test("tokens an engine counted with no model beside them keep a row of their own", () => {
+  const rows = spendRows({ providers: [{ ...TASKS.models!.providers[0]!, tokens: 9e6 }] });
+  expect(rows.map((row) => [row.model, row.tokens, row.usd])).toEqual([["gpt-6.3-astra", 3e6, 24], ["preview", 2e6, null], [null, 4e6, null]]);
+});
+
+test("Ukrainian phone and desktop name the same models, prices and missing history", async () => {
   setLocale("uk");
   guest = true;
-  await mount(<><TaskSpendMarks taskId="large" interactive /><PhoneTaskSpend taskId="large" headingClass="h" /></>);
-  const pop = await open("large");
-  for (const root of [pop, document.querySelector("[data-phone-task-spend='large']")!]) {
+  await mount(<><SpendCard taskId="large" /><PhoneTaskSpend taskId="large" headingClass="h" /></>);
+  const flap = (await press("large"))!;
+  const phone = document.querySelector("[data-phone-task-spend='large']")!;
+  for (const root of [flap, phone]) {
+    const text = root.textContent!.replace(/\s/g, " ");
     expect(root.querySelector("[data-spend-account]")).toBeNull();
     expect(root.querySelectorAll("[data-spend-model]")).toHaveLength(2);
-    expect(root.textContent!.replace(/\s/g, " ")).toContain("Claude 610 млн токенів · ≈$61,00");
-    expect(root.textContent).toContain("≈$65,20");
-    expect(root.textContent).toContain(new Date(PRICE_TABLE_DATE).toLocaleDateString("uk-UA", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }));
-    expect(root.querySelector("h2 .pop-total, .pop-title .pop-total")!.textContent!.replace(/\s/g, " ")).toContain("1,3 млрд токенів");
-    expect(root.textContent).toContain("Роботу до початку обліку не враховано");
-    expect(root.textContent!.match(/Фактичну оплату/g)).toHaveLength(1);
+    expect(text).toContain("≈$61,00");
+    expect(text).toContain("≈$65,20");
+    expect(text).toContain(new Date(PRICE_TABLE_DATE).toLocaleDateString("uk-UA", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).replace(/\s/g, " "));
+    expect(text).toContain("Роботу до початку обліку не враховано");
+    expect(text.match(/Фактичну оплату/g)).toHaveLength(1);
   }
+  expect(cells(flap, "tfoot")[0]![1]).toBe("1,3 млрд");
+  expect(phone.querySelector("h2")!.textContent!.replace(/\s/g, " ")).toContain("1,3 млрд токенів");
 });
 
 test("the phone's face is passive, and its task screen lists the numbers; a refused read draws nothing", async () => {
-  const host = await mount(<><TaskSpendMarks taskId="two" interactive={false} /><PhoneTaskSpend taskId="two" headingClass="h" /></>);
+  const host = await mount(<><TaskSpendMarks taskId="two" /><PhoneTaskSpend taskId="two" headingClass="h" /></>);
   const face = host.querySelector("[data-spend='two']")!;
   expect(face.getAttribute("role")).toBeNull();
   expect(face.getAttribute("aria-hidden")).toBe("true");
@@ -288,21 +290,15 @@ test("the phone's face is passive, and its task screen lists the numbers; a refu
   for (const root of roots.splice(0)) act(() => root.unmount());
   resetTaskSpend();
   refuse = true;
-  const refused = await mount(<TaskSpendMarks taskId="two" interactive />);
+  const refused = await mount(<SpendCard taskId="two" />);
   expect(refused.querySelector("[data-spend]")).toBeNull();
 });
 
-test("legacy summaries still name unpriced models and flag partial history without subscription details", async () => {
-  await mount(<><TaskSpendMarks taskId="noFixedLimit" interactive /><TaskSpendMarks taskId="unpriced" interactive /><TaskSpendMarks taskId="partial" interactive /></>);
-  const noLimit = (await open("noFixedLimit")).textContent!;
-  expect(noLimit).toContain("100m tokens · ≈$10.00");
-  expect(noLimit).not.toContain("plan");
-  const unpriced = (await open("unpriced")).textContent!;
-  expect(unpriced).toContain("Claude 100m tokens · No API price");
-  expect(unpriced).toContain("fixture-model");
-  expect(unpriced).not.toContain("$");
-  const partial = (await open("partial")).textContent!;
-  expect(partial).toContain("≈$10.00 for priced tokens");
-  expect(partial).toContain("No API price for 100m tokens fixture-model");
-  expect(partial).toContain("Some older tokens have no separate price history");
+test("an older aggregate with no models keeps its engine's total and flags the history it lacks", async () => {
+  await mount(<><SpendCard taskId="unpriced" /><SpendCard taskId="partial" /></>);
+  expect(cells((await press("unpriced"))!, "tbody")).toEqual([["Claude", "100m", "no price yet"]]);
+  expect(pop("unpriced")!.textContent).not.toContain("$");
+  const partial = (await press("partial"))!;
+  expect(cells(partial, "tbody")).toEqual([["Claude", "200m", "≈$10.00 for priced tokens"]]);
+  expect(partial.textContent).toContain("Some older tokens have no separate price history");
 });

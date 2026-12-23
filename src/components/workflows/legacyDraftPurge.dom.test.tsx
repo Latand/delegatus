@@ -165,7 +165,7 @@ const agentControl = (): { disabled: boolean; dispatchEvent: (event: Event) => b
    «Hand off to a new agent» in the reader's actions menu. */
 const expandCards = async () => {
   if (!(await waitFor(() => dom.document.querySelector(".card") !== null))) return false;
-  for (const button of dom.document.querySelectorAll('.card .fold[aria-expanded="false"]')) {
+  for (const button of dom.document.querySelectorAll('.card .title-trigger[aria-expanded="false"]')) {
     flushSync(() => button.dispatchEvent(new dom.MouseEvent("click", { bubbles: true })));
   }
   return true;
@@ -349,9 +349,10 @@ test("the 390px draft inherits its directory and exposes a 44px launch target", 
   }
 });
 
-test("a task card agent action seeds the task prompt and canonical project directory", async () => {
+test("«Another agent on this task» seeds the task prompt and canonical project directory", async () => {
   const project = "task-agent-project";
   const projectRoot = `/home/user/Projects/${project}`;
+  const path = "/sessions/task-agent.jsonl";
   const task: BoardTask = {
     id: "task-agent-draft",
     project,
@@ -359,21 +360,27 @@ test("a task card agent action seeds the task prompt and canonical project direc
     text: "Investigate the cache race\nand add a regression test.",
     placement: "pinned",
     pos: { x: 120, y: 120 },
-    assignments: [],
-    /* Freshly touched: a quiet old card folds into the status stack strip
-       (taskStacks.ts), and this test drives the FULL card's agent action. */
+    assignments: [{ path, panePid: null, state: "delivered", error: null, engine: "codex", at: new Date().toISOString() }],
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
+  const file: FileEntry = {
+    path, root: "codex-sessions", name: "task-agent.jsonl", project, cwd: projectRoot, projectRoot,
+    title: "Cache race", engine: "codex", kind: "session", fmt: "codex", parent: null, mtime: 1, size: 1,
+    activity: "recent", proc: null, pid: null, model: null, pendingQuestion: null, waitingInput: null,
+  };
+  G.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input) === "/api/links/shared") return Response.json({ shared: { v: 1, all: false, projects: [] }, known: [] });
+    if (init?.method === "PATCH" && String(input) === "/api/board") return BOARD_WRITE_REFUSED;
+    return { ok: true, status: 200, json: async () => ({}), text: async () => "" };
+  }) as unknown as typeof fetch;
   const previousMatchMedia = G.matchMedia;
   G.matchMedia = (query: string) => ({ ...mobileMatchMedia(query), matches: false });
   try {
-    roots.push(mount(<ProjectDashboard {...dashboardProps(project)} projectCwd={projectRoot} tasks={[task]} />));
+    roots.push(mount(<ProjectDashboard {...dashboardProps(project)} projectCwd={projectRoot} tasks={[task]} files={[file]} />));
 
-    /* Expand the current default-collapsed card to reach its agent action. */
-    expect(await expandCards()).toBe(true);
-    expect(await waitFor(() => dom.document.querySelector(`[data-add-agent="task:${task.id}"]`) !== null)).toBe(true);
-    (dom.document.querySelector(`[data-add-agent="task:${task.id}"]`) as unknown as HTMLButtonElement).click();
+    /* The action lives in the ⋯ of the conversation's own window. */
+    expect(await readerAction(path, "Another agent on this task")).toBe(true);
 
     expect(await waitFor(() => dom.document.querySelector(`[data-kanban-card="task:${task.id}"] ${AGENT_PANE}`) !== null)).toBe(true);
     const prompt = dom.document.querySelector('textarea[aria-label="First prompt text"]') as unknown as HTMLTextAreaElement | null;

@@ -135,63 +135,50 @@ const click = (element: Element | null | undefined) => {
   expect(element).toBeTruthy();
   flushSync(() => (element as HTMLElement).click());
 };
-/* A task card draws one ⋯ (#2148): its lanes are one row of it, which lists
-   them by title when the card holds more than one, and each opens its own
-   actions as a page. */
-const openLanes = (host: HTMLElement) => {
-  click(card(host).querySelector("[data-menu]"));
-  click(document.querySelector('.menu [data-cm-section="pipelines"]'));
+/* The card's links and its lanes' own menus stand in its technical details
+   (docs/design/board-rewrite/README.md). */
+const openTechnical = (host: HTMLElement) => click(card(host).querySelector("[data-technical-toggle]"));
+const laneAttach = (host: HTMLElement, id: string) => {
+  click(card(host).querySelector(`[data-lane-menu="${id}"]`));
+  return [...document.querySelectorAll<HTMLElement>('.menu [role^="menuitem"]')].find((row) => row.textContent?.includes("Attach PR or issue…"));
 };
-const attachOf = (laneTitle: string) => {
-  click([...document.querySelectorAll<HTMLElement>(".menu [data-cm-section]")].find((row) => row.querySelector(".lbl")?.firstChild?.textContent === laneTitle));
-  expect(document.querySelector(".menu [data-cm-back]")?.textContent).toBe(laneTitle);
-  return [...document.querySelectorAll<HTMLElement>('.menu [role^="menuitem"]')].find((row) => row.textContent?.includes("Attach PR or issue to the pipeline…"));
-};
-const laneAttach = (host: HTMLElement, laneTitle: string) => {
-  openLanes(host);
-  return attachOf(laneTitle);
+const typeLink = (value: string) => {
+  const input = document.querySelector<HTMLInputElement>('[data-work-links-panel="pipeline:p-two"] [data-work-link-input]')!;
+  const setter = Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!;
+  flushSync(() => {
+    setter.call(input, value);
+    input.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  return input;
 };
 
-test("each lane row draws its own chips at the end of its chain line, and a lane with no PR says so as plain text", async () => {
+test("the technical details draw each link of the task and its lanes once, as a link to the forge", async () => {
   const host = mount();
   await tick();
-  const one = card(host).querySelector('[data-work-links="p-one"]');
-  expect(chips(one)).toEqual(["merged:#41", "issue:#2059"]);
-  /* Never on the head line, where it would take the title's width (#2072, variant B). */
-  expect(card(host).querySelector(".pb-head .wl-row")).toBeNull();
-  expect(one?.parentElement?.classList.contains("pb-chain")).toBe(true);
-  const chip = one!.querySelector<HTMLAnchorElement>(".wl-chip")!;
+  const row = () => card(host).querySelector('[data-work-links="t-chips"]');
+  expect(row()).toBeNull();
+  openTechnical(host);
+  expect(card(host).querySelectorAll("[data-work-links]")).toHaveLength(1);
+  expect(chips(row())).toEqual(["draft:#44", "merged:#41", "closed:#40", "issue:#2059"].slice(0, chips(row()).length));
+  const rest = row()!.querySelector<HTMLElement>("[data-work-links-more]");
+  expect(chips(row()).length + Number(rest?.dataset.workLinksMore ?? 0)).toBe(5);
+  const chip = [...row()!.querySelectorAll<HTMLAnchorElement>(".wl-chip")].find((entry) => entry.textContent === "#41")!;
   expect(chip.getAttribute("href")).toBe("https://github.com/acme/widgets/pull/41");
   expect(chip.getAttribute("target")).toBe("_blank");
   expect(chip.getAttribute("rel")).toBe("noopener noreferrer");
   expect(chip.getAttribute("aria-label")).toContain("Pull request #41 · merged");
-  const two = card(host).querySelector('[data-work-links="p-two"]')!;
-  expect(two.querySelector(".wl-chip")).toBeNull();
-  expect(two.querySelector("[data-work-links-nopr]")?.textContent).toBe("no PR");
-  expect(two.querySelector("a")).toBeNull();
-});
-
-test("the card's row draws each link once: what no lane row draws; closed, the card draws its top lane's chain with that lane's PR, and opened again its row lists every link with × on the attached one only", async () => {
-  const host = mount();
-  await tick();
-  const row = () => card(host).querySelector('[data-work-links="t-chips"]');
-  /* #41 and #2059 are on the lane's chain line, so the task's row leaves them out (#2072, variant B). */
-  expect(chips(row())).toEqual(["draft:#44", "closed:#40", "issue:#2060"]);
-  expect(row()!.querySelector("[data-work-links-more]")).toBeNull();
-  click(card(host).querySelector(".icon-btn.fold"));
+  /* Closed, the card draws no link at all. */
+  click(card(host).querySelector(".title-trigger"));
   await tick();
   expect(card(host).getAttribute("data-collapsed")).toBe("1");
-  /* Closed (docs/design/calm-task-cards-build.md §2.3): no lane row and no
-     task row; the one chain row carries the top lane's PR as text. */
-  expect(card(host).querySelector('.pblock[data-density="task"]')).toBeNull();
-  expect(row()).toBeNull();
-  expect(card(host).querySelector('[data-card-chain] .pblock[data-density="card"] [data-work-links-text]')).not.toBeNull();
+  expect(card(host).querySelector("[data-work-links], .wl-chip")).toBeNull();
+});
 
-  /* Every link stays one ⋯ away: the task's attach form lists them all. */
-  click(card(host).querySelector(".icon-btn.fold"));
+test("the task's attach form lists every link, with × on the attached one only", async () => {
+  const host = mount();
   await tick();
-  click(card(host).querySelector("[data-menu]"));
-  click(document.querySelector('.menu .cm-quick [aria-label="Attach PR or issue…"]'));
+  openTechnical(host);
+  click(card(host).querySelector('[data-attach-link="t-chips"]'));
   await tick();
   const panel = document.querySelector('[data-work-links-panel="task:t-chips"]')!;
   expect([...panel.querySelectorAll("[data-work-link-row]")].map((entry) => entry.getAttribute("data-work-link-row")))
@@ -199,61 +186,22 @@ test("the card's row draws each link once: what no lane row draws; closed, the c
   expect([...panel.querySelectorAll("[data-work-link-detach]")].map((button) => button.getAttribute("data-work-link-detach"))).toEqual(["acme/widgets#2059"]);
 });
 
-test("the card's ⋯ names the task's Attach and each lane's apart, and a lane's attach form sends attach-link with what was typed, and draws the answer at once", async () => {
+test("an attach on a lane sends attach-link with what was typed, and the task's row draws the answer at once, not at the next poll", async () => {
   const host = mount({ pipelines: { "p-two": { links: [], noPr: true } }, tasks: {} });
   await tick();
-  /* The lane draws no ⋯ of its own on a task card. */
-  expect(card(host).querySelector('.pblock[data-pipeline="p-two"] [data-pipeline-menu]')).toBeNull();
-  click(card(host).querySelector("[data-menu]"));
-  /* The task's own Attach is an icon cell at rest, apart from the lanes' behind their row. */
-  expect([...document.querySelectorAll('.menu .cm-quick [role="menuitem"]')].map((cell) => cell.getAttribute("aria-label"))).toContain("Attach PR or issue…");
-  expect([...document.querySelectorAll('.menu [role^="menuitem"]')].some((row) => row.textContent?.includes("to the pipeline"))).toBe(false);
-  click(document.querySelector('.menu [data-cm-section="pipelines"]'));
-  expect([...document.querySelectorAll(".menu [data-cm-section] .lbl")].map((label) => label.firstChild?.textContent)).toEqual(["Header chips", "A lane with nothing published"]);
-  const attach = attachOf("A lane with nothing published");
-  click(attach);
-  await tick();
-  const input = document.querySelector<HTMLInputElement>('[data-work-links-panel="pipeline:p-two"] [data-work-link-input]')!;
-  expect(input.getAttribute("placeholder")).toBe("#2059 or URL");
-  const setter = Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!;
-  flushSync(() => {
-    setter.call(input, " #2059 ");
-    input.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
-  });
-  answer = { links: [link(2059, { kind: null, state: null, checkedAt: null, source: "manual", via: ["manual"], url: "https://github.com/acme/widgets/issues/2059" })], noPr: false };
-  click(document.querySelector('[data-work-links-panel="pipeline:p-two"] [data-work-link-attach]'));
-  await tick(20);
-  expect(patches).toEqual([{ url: "/api/pipelines/p-two", body: { action: "attach-link", link: "#2059" } }]);
-  expect(chips(card(host).querySelector('[data-work-links="p-two"]'))).toEqual(["unknown:#2059"]);
-  expect(card(host).querySelector('[data-work-links="p-two"] [data-work-links-nopr]')).toBeNull();
-});
-
-test("an attach on a pipeline redraws the task card that aggregates it from the same answer, not the next poll", async () => {
-  const host = mount({ pipelines: { "p-two": { links: [], noPr: true } }, tasks: {} });
-  await tick();
+  openTechnical(host);
   expect(card(host).querySelector('[data-work-links="t-chips"]')).toBeNull();
-  click(laneAttach(host, "A lane with nothing published"));
+  expect([...card(host).querySelectorAll("[data-lane-row]")].map((row) => row.getAttribute("data-lane-row"))).toEqual(["p-one", "p-two"]);
+  click(laneAttach(host, "p-two"));
   await tick();
-  const input = document.querySelector<HTMLInputElement>('[data-work-links-panel="pipeline:p-two"] [data-work-link-input]')!;
-  const setter = Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!;
-  flushSync(() => {
-    setter.call(input, "47");
-    input.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
-  });
+  expect(typeLink(" #47 ").getAttribute("placeholder")).toBe("#2059 or URL");
   const attached = link(47, { source: "manual", via: ["manual"] });
   answer = { links: [attached], noPr: false };
   taskAnswer = { "t-chips": { links: [attached], noPr: false } };
   click(document.querySelector('[data-work-links-panel="pipeline:p-two"] [data-work-link-attach]'));
   await tick(20);
-  expect(patches).toEqual([{ url: "/api/pipelines/p-two", body: { action: "attach-link", link: "47" } }]);
-  expect(chips(card(host).querySelector('[data-work-links="p-two"]'))).toEqual(["open:#47"]);
-  /* Drawn once: on the lane's line while the card is open; closed, the card
-     draws no task row (docs/design/calm-task-cards-build.md §2.3). */
-  expect(card(host).querySelector('[data-work-links="t-chips"]')).toBeNull();
-  click(card(host).querySelector(".icon-btn.fold"));
-  await tick();
-  expect(card(host).querySelector('[data-work-links="t-chips"]')).toBeNull();
-  expect(card(host).querySelector("[data-card-chain]")).not.toBeNull();
+  expect(patches).toEqual([{ url: "/api/pipelines/p-two", body: { action: "attach-link", link: "#47" } }]);
+  expect(chips(card(host).querySelector('[data-work-links="t-chips"]'))).toEqual(["open:#47"]);
 });
 
 /* Audit B17: a detach is drawn at once and comes back on a refusal. */

@@ -668,6 +668,35 @@ test("a stage in flight puts its card among the working ones, and a paused lane'
   expect(cardHasLiveWork(held)).toBe(false);
 });
 
+/* The builder finished: the lane commits and publishes its result, or queues
+   for a CPU slot. No agent works, and the card never says it stopped. */
+test("a lane that publishes or queues waits by name, and a building one works", () => {
+  const building = buildingLane("pipeline-export", "export", { startedAt: iso(NOW - 600) });
+  const doneAt = iso(NOW - 240);
+  const settled = (state: "committing" | "passed", extra: Partial<Pipeline> = {}) => ({ ...building,
+    cursor: { stageId: "build", state: "committing", input: null, activatedBy: null },
+    runs: [{ stageId: "build", attempts: [{ ...building.runs[0]!.attempts[0]!, state, completedAt: state === "passed" ? doneAt : null }] }], ...extra }) as Pipeline;
+  const queued = settled("passed", { stateDetail: "Waiting for the CPU queue · 2nd · waited 7 min · high priority" });
+  const stepped = [{ id: "ship", text: "Ship the export", state: "open" as const, ref: "pipeline-export" }];
+  for (const steps of [undefined, stepped]) {
+    const cardOf = (pipeline: Pipeline) => model([task("export", "assigned", [], steps ? { steps } : {})], [], { pipelines: [pipeline] }).columns.assigned.cards[0]!;
+    expect(cardOf(building).motion).toMatchObject({ key: "working", reason: null });
+    expect(cardOf(settled("committing")).motion).toMatchObject({ key: "waiting", reason: "publishing", since: null });
+    const publishing = cardOf(settled("passed"));
+    expect(publishing.motion).toMatchObject({ key: "waiting", reason: "publishing", since: doneAt });
+    expect(taskReasonFiltersOfCard(publishing)).toEqual(["waiting"]);
+    const waiting = cardOf(queued);
+    expect(waiting.motion).toMatchObject({ key: "waiting", reason: "cpu-queue" });
+    expect(taskReasonFiltersOfCard(waiting)).toContain("queued");
+    /* The Overview keeps both: the lane is under way. */
+    for (const card of [publishing, waiting]) expect(cardHasLiveWork(card)).toBe(true);
+    expect(cardOf({ ...queued, state: "paused", pausedState: "running", pausedAt: iso(NOW - 60) } as Pipeline).motion).toMatchObject({ key: "waiting", reason: "paused" });
+  }
+  /* Another lane's agent still at work is the card's news. */
+  const other = buildingLane("pipeline-other", "export", { startedAt: iso(NOW - 60) });
+  expect(model([task("export", "assigned")], [], { pipelines: [settled("passed"), other] }).columns.assigned.cards[0]!.motion.key).toBe("working");
+});
+
 /* Recent first (docs/design/kanban-recent-first.md): a column sorts by work in
    flight, then by the newest agent work, lane movement included. */
 function parkedLane(id: string, taskId: string, attempt: Record<string, unknown>, extra: Partial<Pipeline> = {}): Pipeline {
@@ -1738,12 +1767,12 @@ test("zero-member in-flight and step work move as working and agree in header, c
   }
 });
 
-test("a step operator hold keeps its note, age and needs-you total, and sorts with its column by work", () => {
+test("a step operator hold keeps its note, age and needs-you total, and stands first in its column", () => {
   const hold = { kind: "operator" as const, note: "Choose release A or B", since: iso(NOW - 1200), by: "agent" as const };
   const board = model([task("t906", "blocked", [], { updatedAt: iso(NOW - 10) }), task("t907", "blocked", [], { updatedAt: iso(NOW - 20), steps: [{ id: "ask", text: "Choose release", state: "open", hold }] })], []);
-  /* Needs-you does not pin a card: the untouched task edited last stands first. */
-  expect(board.columns.blocked.cards.map((entry) => entry.task!.id)).toEqual(["t906", "t907"]);
-  const card = board.columns.blocked.cards[1]!;
+  /* The question stands above the task edited last. */
+  expect(board.columns.blocked.cards.map((entry) => entry.task!.id)).toEqual(["t907", "t906"]);
+  const card = board.columns.blocked.cards[0]!;
   expect(card.task?.id).toBe("t907");
   expect(card.motion).toMatchObject({ key: "needs-you", reason: hold, since: hold.since });
   expect(card.stepSummary?.needsYou).toBe(1);
@@ -1808,7 +1837,7 @@ test("terminal steps do not manufacture work while passed stages await publicati
     const card = board.columns.done.cards[0]!;
     expect(card.members).toHaveLength(0);
     expect(card.pipelines[0]!.chips.map(chip => chip.state)).toEqual(["passed", "pending"]);
-    expect(card.motion.key).toBe(state === "open" ? "working" : "done");
+    expect(card.motion).toMatchObject(state === "open" ? { key: "waiting", reason: "publishing" } : { key: "done", reason: null });
     /* A passed stage awaiting publication runs no agent turn. */
     expect(board.totals.working).toBe(0);
     expect(board.columns.done.working).toBe(0);

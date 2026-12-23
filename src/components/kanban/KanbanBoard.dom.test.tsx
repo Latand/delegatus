@@ -352,11 +352,11 @@ test("choosing a status moves the card at once, writes it with the guard, and of
     changed: () => {},
   };
   const { host } = mount([task("a", "inbox", "Write the release notes")], ports);
-  /* The column names the status; the card's ⋯ opens with the columns to move to first. */
+  /* The column names the status; the card's ⋯ holds the other columns under «Move». */
   click(host.querySelector('.card[data-id="task:a"] [data-menu]'));
-  expect(host.querySelector(".menu [data-cm-shown]")?.firstElementChild?.querySelector("[data-cm-segments]")?.getAttribute("aria-label")).toBe("Move to");
-  const done = [...host.querySelectorAll('.menu [role="menuitemradio"]')].find((item) => item.textContent?.includes("Done"));
-  click(done);
+  click(host.querySelector('.gm [data-menu-row="move"]'));
+  expect([...host.querySelectorAll('.gm [data-menu-row^="status:"]')].map((item) => item.textContent)).toEqual(["In progress", "Waiting", "Done"]);
+  click(host.querySelector('.gm [data-menu-row="status:done"]'));
   expect(columnOf(host, "a")).toBe("done");
   expect(host.querySelector('.card[data-id="task:a"]')?.getAttribute("data-pending")).toBe("1");
   expect(receiptTexts(host)).toContain("Moved «Write the release notes» to Done");
@@ -445,7 +445,8 @@ test("a status changed elsewhere puts the card where the server has it and offer
   };
   const { host } = mount([task("a", "inbox", "Repair old links")], ports);
   click(host.querySelector('.card[data-id="task:a"] [data-menu]'));
-  click([...host.querySelectorAll('.menu [role="menuitemradio"]')].find((item) => item.textContent?.includes("In progress")));
+  click(host.querySelector('.gm [data-menu-row="move"]'));
+  click(host.querySelector('.gm [data-menu-row="status:assigned"]'));
   await tick();
   await tick();
   expect(columnOf(host, "a")).toBe("blocked");
@@ -525,7 +526,17 @@ test("U undoes the last edit after its receipt has closed (#1856)", async () => 
 
 const NO_PORTS: TaskMutationPorts = { patch: async () => ({ ok: false, status: 500, error: "unused" }), read: async () => null, changed: () => {} };
 const column = (host: HTMLElement, status: TaskStatus) => host.querySelector<HTMLElement>(`.column[data-status="${status}"]`)!;
-const widthButton = (host: HTMLElement, status: TaskStatus) => host.querySelector<HTMLElement>(`[data-col-width="${status}"]`);
+/* A column's width rows, read from its ⋯: open the menu, look, and either press the row or close it again. */
+const closeMenu = () => flushSync(() => { document.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event); });
+const widthRow = (host: HTMLElement, status: TaskStatus, id: "widen" | "narrow" | "keepWide") => {
+  if (!host.querySelector('[data-group-menu="column"]')) click(host.querySelector(`[data-colmenu="${status}"]`));
+  return host.querySelector<HTMLElement>(`[data-group-menu="column"] [data-menu-row="${id}"]`);
+};
+const widthRows = (host: HTMLElement, status: TaskStatus) => {
+  const rows = (["widen", "narrow", "keepWide"] as const).filter((id) => widthRow(host, status, id));
+  closeMenu();
+  return rows;
+};
 const wideColumns = (host: HTMLElement) => [...host.querySelectorAll<HTMLElement>('.column[data-wide="1"]')].map((node) => node.dataset.status);
 
 /* happy-dom lays nothing out; the board is given a 1440 px desktop so it
@@ -545,21 +556,21 @@ test("a shelf takes the wide share, one at a time, and gives it back when work r
   localStorage.clear();
   const tasks = [task("a", "assigned", "Repair old links"), task("d", "done", "Merge the approved queue adapter"), task("b", "blocked", "Waiting on a review")];
   const { host } = mount(tasks, NO_PORTS);
-  /* Assigned already is the wide one: no button draws on it. */
-  expect(widthButton(host, "assigned")).toBeNull();
+  /* Assigned already is the wide one: its ⋯ offers no width. */
+  expect(widthRows(host, "assigned")).toEqual([]);
   expect(wideColumns(host)).toEqual(["assigned"]);
-  expect(widthButton(host, "done")?.getAttribute("aria-label")).toBe("Widen Done");
+  expect(widthRows(host, "done")).toEqual(["widen", "keepWide"]);
 
-  click(widthButton(host, "done"));
+  click(widthRow(host, "done", "widen"));
   expect(wideColumns(host)).toEqual(["done"]);
   expect(column(host, "done").className).toContain("wide");
   expect(column(host, "assigned").className).toContain("shelf");
   expect(host.querySelector<HTMLElement>("[data-board]")!.style.getPropertyValue("--c-done")).toContain("1fr");
-  expect(widthButton(host, "done")?.getAttribute("aria-label")).toBe("Back to narrow");
-  expect(widthButton(host, "assigned")?.getAttribute("data-col-width-action")).toBe("widen");
+  expect(widthRows(host, "done")).toEqual(["narrow", "keepWide"]);
+  expect(widthRows(host, "assigned")).toEqual(["widen"]);
 
   /* Widening another narrows the previous one. */
-  click(widthButton(host, "blocked"));
+  click(widthRow(host, "blocked", "widen"));
   expect(wideColumns(host)).toEqual(["blocked"]);
 
   /* Reading inside the wide column keeps it wide; a focus on a card in Assigned gives the space back. */
@@ -568,12 +579,13 @@ test("a shelf takes the wide share, one at a time, and gives it back when work r
   flushSync(() => host.querySelector<HTMLElement>('.card[data-id="task:a"]')!.dispatchEvent(new dom.FocusEvent("focusin", { bubbles: true }) as unknown as Event));
   expect(wideColumns(host)).toEqual(["assigned"]);
 
-  /* Pinned, it stays wide through work in Assigned and across a remount. */
-  click(widthButton(host, "done"));
-  const pin = () => host.querySelector<HTMLElement>('[data-col-pin="done"]');
-  expect(pin()?.getAttribute("aria-pressed")).toBe("false");
-  click(pin());
-  expect(pin()?.getAttribute("aria-pressed")).toBe("true");
+  /* «Keep wide» widens it and holds it through work in Assigned and across a remount. */
+  const keep = widthRow(host, "done", "keepWide");
+  expect([keep?.getAttribute("role"), keep?.getAttribute("aria-checked")]).toEqual(["menuitemcheckbox", "false"]);
+  click(keep);
+  expect(wideColumns(host)).toEqual(["done"]);
+  expect(widthRow(host, "done", "keepWide")?.getAttribute("aria-checked")).toBe("true");
+  closeMenu();
   expect(localStorage.getItem("llv:kanban-wide:v1")).toBe("done");
   flushSync(() => {
     const card = host.querySelector<HTMLElement>('.card[data-id="task:a"]')!;
@@ -587,8 +599,8 @@ test("a shelf takes the wide share, one at a time, and gives it back when work r
   const again = mount(tasks, NO_PORTS);
   expect(wideColumns(again.host)).toEqual(["done"]);
 
-  /* Back to narrow unpins. */
-  click(widthButton(again.host, "done"));
+  /* «Back to narrow» lets it go. */
+  click(widthRow(again.host, "done", "narrow"));
   expect(localStorage.getItem("llv:kanban-wide:v1")).toBeNull();
   expect(wideColumns(again.host)).toEqual(["assigned"]);
   localStorage.clear();
@@ -615,18 +627,18 @@ test("the mouse resting in a narrow column widens it after the dwell, with the c
     wait(DWELL_MS / 2);
     expect(wideColumns(host)).toEqual(["done"]);
     expect(column(host, "done").hasAttribute("data-dwell")).toBe(false);
-    /* Exactly the Widen button's result: not pinned, and the button now narrows. */
+    /* Exactly what «Widen» does: not kept, and the menu now narrows. */
     expect(localStorage.getItem("llv:kanban-wide:v1")).toBeNull();
-    expect(widthButton(host, "done")?.getAttribute("data-col-width-action")).toBe("narrow");
+    expect(widthRows(host, "done")).toEqual(["narrow", "keepWide"]);
 
     /* A column menu open over the board: Blocked stays narrow under the resting pointer. */
     click(host.querySelector('[data-colmenu="inbox"]'));
-    expect(host.querySelector(".menu")).toBeTruthy();
+    expect(host.querySelector(".gm")).toBeTruthy();
     rest("blocked", 900);
     wait(DWELL_MS * 2);
     expect(wideColumns(host)).toEqual(["done"]);
     flushSync(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as unknown as Event));
-    expect(host.querySelector(".menu")).toBeNull();
+    expect(host.querySelector(".gm")).toBeNull();
 
     /* A reader composer's menu (model, mic, account) portals to the body, outside
        the board's own menu state: Blocked still stays narrow while it is open. */
@@ -642,7 +654,7 @@ test("the mouse resting in a narrow column widens it after the dwell, with the c
     composerMenu.remove();
 
     /* Pinned, the wide shelf keeps its share against any dwell. */
-    click(host.querySelector('[data-col-pin="done"]'));
+    click(widthRow(host, "done", "keepWide"));
     rest("blocked", 910);
     wait(DWELL_MS / 2);
     expect(column(host, "blocked").hasAttribute("data-dwell")).toBe(false);
@@ -662,7 +674,7 @@ test("the Overview keeps its fixed shares: no width control and no read of a pro
   const tasks = [task("a", "assigned", "Repair old links"), task("b", "blocked", "Waiting on a review")];
   const { host } = mount(tasks, NO_PORTS, { project: "__overview__", overview: { names: { fixture: "fixture" }, onOpenProject: () => {}, keep: () => true } });
   expect(host.querySelector("[data-board]")?.getAttribute("data-mode")).toBe("wide");
-  expect(host.querySelector("[data-col-width], [data-col-pin]")).toBeNull();
+  expect(widthRows(host, "blocked")).toEqual([]);
   expect(host.querySelector('.column[data-wide]')).toBeNull();
   /* Its shelves keep the 264 px cap a project board gave up on large screens. */
   expect(host.querySelector<HTMLElement>("[data-board]")!.style.getPropertyValue("--c-blocked")).toBe("minmax(232px, var(--shelf-w))");
@@ -719,7 +731,7 @@ test("on a large screen a project board balances its columns; narrow, scroll, ta
   /* The wide share (#1841) swaps onto the widened shelf, and Assigned takes a balanced shelf's track. */
   atBoardWidth(1920, () => {
     const { host } = mount(tasks, NO_PORTS);
-    click(widthButton(host, "done"));
+    click(widthRow(host, "done", "widen"));
     expect(tracks(host)).toEqual({ inbox: BALANCED, assigned: BALANCED, blocked: BALANCED, done: WORK });
   });
   localStorage.clear();
@@ -788,10 +800,10 @@ test("an empty column draws as a strip and a filled one does not", () => {
   localStorage.clear();
 });
 
-test("in tabs every column is already full width, so no column draws the control", () => {
+test("in tabs every column is already full width, so no column offers a width", () => {
   const { host } = mount([task("d", "done", "Merge the approved queue adapter")], NO_PORTS);
   expect(host.querySelector("[data-board]")?.getAttribute("data-mode")).toBe("tabs");
-  expect(host.querySelector("[data-col-width]")).toBeNull();
+  expect(widthRows(host, "done")).toEqual([]);
 });
 
 test("O folds and unfolds the orchestrator seat while no field holds the keys", () => {

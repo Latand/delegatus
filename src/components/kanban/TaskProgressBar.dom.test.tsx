@@ -46,12 +46,12 @@ const minutesAgo = (minutes: number) => new Date(NOW - minutes * 60_000).toISOSt
 const estimate = (value: number, setAt: string, by: TaskProgress["by"] = { kind: "agent", role: "builder", conversationId: "conversation_a" }): TaskProgress => ({ value, setAt, by });
 const WORKING = { owner: "working", subject: { kind: "motion" }, lanes: [], sinceMs: NOW - 5 * 60_000 } as unknown as CardStateModel;
 
-function mount(progress: ComponentProps<typeof CardStateLine>["progress"], phone = false): HTMLElement {
+function mount(progress: ComponentProps<typeof CardStateLine>["progress"]): HTMLElement {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
   roots.push(root);
-  flushSync(() => root.render(<CardStateLine state={WORKING} nowMs={NOW} title="Import contacts" motion={<span>Working</span>} phone={phone} progress={progress} />));
+  flushSync(() => root.render(<CardStateLine state={WORKING} nowMs={NOW} title="Import contacts" motion={<span>Working</span>} progress={progress} />));
   return host;
 }
 
@@ -107,17 +107,4 @@ test("the words are Ukrainian under the Ukrainian interface", () => {
   setLocale("uk");
   const t = (key: string, vars?: Record<string, string | number>) => translate("uk", key as never, vars as never);
   expect(progressLine(t as never, estimate(35, minutesAgo(18), { kind: "operator" }), NOW)).toBe("Оцінка агента ≈35% · 18 хв тому · оператор");
-});
-
-test("the dot's popover carries the estimate on a second line; the phone's passive dot has none", () => {
-  const host = mount({ progress: estimate(65, minutesAgo(12)), running: false, color: null });
-  const dot = host.querySelector<HTMLElement>("[data-card-state-dot]")!;
-  flushSync(() => dot.dispatchEvent(new (globalThis as unknown as { MouseEvent: typeof MouseEvent }).MouseEvent("click", { bubbles: true })));
-  const pop = document.querySelector("[data-card-state-pop]")!;
-  expect(pop.textContent).toBe("Working for 5m");
-  expect(document.querySelector("[data-card-progress-line]")!.textContent).toBe("Agent estimate ≈65% · 12m ago · Builder");
-  expect(dot.getAttribute("aria-label")).toContain("Agent estimate ≈65%");
-  const phone = mount({ progress: estimate(65, minutesAgo(12)), running: false, color: null }, true);
-  expect(phone.querySelector("[data-card-state-dot]")).toBeNull();
-  expect(phone.querySelector(".task-progress")!.getAttribute("aria-valuetext")).toContain("65%");
 });

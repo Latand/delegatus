@@ -126,33 +126,33 @@ const nudge = (target: Element, from: [number, number], to: [number, number]) =>
 
 /** The handles a hand lands on, none of which is the card's padding. */
 const handles = (card: HTMLElement) => ({
-  "title button": card.querySelector<HTMLElement>("[data-rename]")!,
+  "title button": card.querySelector<HTMLElement>(".title-trigger")!,
   "description button": card.querySelector<HTMLElement>("[data-describe]")!,
-  "conversation tile": card.querySelector<HTMLElement>(".tile")!,
+  "conversation row": card.querySelector<HTMLElement>("[data-member]")!,
   "card itself": card,
 });
 
-test("a click without movement renames the task, and so does one that moves less than 8 px", () => {
+test("a click without movement closes the open card, and so does one that moves less than 8 px", () => {
   const host = mount();
-  const title = cardOf(host).querySelector<HTMLElement>("[data-rename]")!;
+  const title = cardOf(host).querySelector<HTMLElement>(".title-trigger")!;
   fire(title, point("pointerdown", 100, 40));
   fire(title, point("pointerup", 100, 40));
   fire(title, new dom.MouseEvent("click", { bubbles: true, cancelable: true }) as unknown as Event);
-  expect(host.querySelector('[data-kanban-board] textarea, [data-kanban-board] input[type="text"]')).not.toBeNull();
+  expect(cardOf(host).dataset.collapsed).toBe("1");
   expect(ghost(host)).toBeNull();
 
   const second = mount();
-  const again = cardOf(second).querySelector<HTMLElement>("[data-rename]")!;
+  const again = cardOf(second).querySelector<HTMLElement>(".title-trigger")!;
   fire(again, point("pointerdown", 100, 40));
   fire(again, point("pointermove", 105, 44));
   runFrames();
   expect(ghost(second)).toBeNull();
   fire(again, point("pointerup", 105, 44));
   fire(again, new dom.MouseEvent("click", { bubbles: true, cancelable: true }) as unknown as Event);
-  expect(second.querySelector('[data-kanban-board] textarea, [data-kanban-board] input[type="text"]')).not.toBeNull();
+  expect(cardOf(second).dataset.collapsed).toBe("1");
 });
 
-test("8 px of movement starts the drag from the title, the description, a conversation tile or the card itself", () => {
+test("8 px of movement starts the drag from the title, the description, a conversation row or the card itself", () => {
   for (const [name] of Object.entries(handles(cardOf(mount())))) {
     const host = mount();
     const target = handles(cardOf(host))[name as keyof ReturnType<typeof handles>];
@@ -173,23 +173,23 @@ test("8 px of movement starts the drag from the title, the description, a conver
 
 test("the click that ends a drag is swallowed, and the next one is not", async () => {
   const host = mount();
-  const title = cardOf(host).querySelector<HTMLElement>("[data-rename]")!;
+  const title = cardOf(host).querySelector<HTMLElement>(".title-trigger")!;
   /* Released over no column, so the card stays where it is. */
   nudge(title, [400, 40], [1300, 90]);
   fire(title, point("pointerup", 1300, 90));
   fire(title, new dom.MouseEvent("click", { bubbles: true, cancelable: true }) as unknown as Event);
-  expect(host.querySelector('[data-kanban-board] textarea, [data-kanban-board] input[type="text"]')).toBeNull();
+  expect(cardOf(host).dataset.collapsed).toBe("0");
   await new Promise((resolve) => setTimeout(resolve, 5));
   fire(title, point("pointerdown", 100, 40));
   fire(title, point("pointerup", 100, 40));
   fire(title, new dom.MouseEvent("click", { bubbles: true, cancelable: true }) as unknown as Event);
-  expect(host.querySelector('[data-kanban-board] textarea, [data-kanban-board] input[type="text"]')).not.toBeNull();
+  expect(cardOf(host).dataset.collapsed).toBe("1");
 });
 
 test("the click after a drag that Escape cancelled is swallowed too, once the button is released", async () => {
   const host = mount();
-  const title = cardOf(host).querySelector<HTMLElement>("[data-rename]")!;
-  const editing = () => host.querySelector('[data-kanban-board] textarea, [data-kanban-board] input[type="text"]');
+  const title = cardOf(host).querySelector<HTMLElement>(".title-trigger")!;
+  const toggled = () => cardOf(host).dataset.collapsed === "1";
   nudge(title, [400, 40], [700, 90]);
   flushSync(() => { document.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event); });
   expect(ghost(host)).toBeNull();
@@ -198,28 +198,28 @@ test("the click after a drag that Escape cancelled is swallowed too, once the bu
   fire(title, point("pointermove", 100, 40));
   fire(title, point("pointerup", 100, 40));
   fire(title, new dom.MouseEvent("click", { bubbles: true, cancelable: true }) as unknown as Event);
-  expect(editing(), "the release's click opens nothing").toBeNull();
+  expect(toggled(), "the release's click does nothing").toBe(false);
   await new Promise((resolve) => setTimeout(resolve, 5));
   fire(title, point("pointerdown", 100, 40));
   fire(title, point("pointerup", 100, 40));
   fire(title, new dom.MouseEvent("click", { bubbles: true, cancelable: true }) as unknown as Event);
-  expect(editing(), "the next click is the operator's").not.toBeNull();
+  expect(toggled(), "the next click is the operator's").toBe(true);
 });
 
 test("a press after an Escape whose release never came is not swallowed", async () => {
   const host = mount();
-  const title = cardOf(host).querySelector<HTMLElement>("[data-rename]")!;
+  const title = cardOf(host).querySelector<HTMLElement>(".title-trigger")!;
   nudge(title, [400, 40], [700, 90]);
   flushSync(() => { document.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event); });
   fire(title, point("pointerdown", 100, 40));
   fire(title, point("pointerup", 100, 40));
   fire(title, new dom.MouseEvent("click", { bubbles: true, cancelable: true }) as unknown as Event);
-  expect(host.querySelector('[data-kanban-board] textarea, [data-kanban-board] input[type="text"]')).not.toBeNull();
+  expect(cardOf(host).dataset.collapsed).toBe("1");
 });
 
 test("a strip that opens under the dragged card moves its neighbours, and the drop goes where the pointer is", async () => {
   const host = mount();
-  const title = cardOf(host).querySelector<HTMLElement>("[data-rename]")!;
+  const title = cardOf(host).querySelector<HTMLElement>(".title-trigger")!;
   /* Inbox and Assigned are 280 wide; Blocked and Done are strips of 48 until one is under the card and opens to 280. */
   prototype.getBoundingClientRect = function (this: HTMLElement) {
     const column = this.classList?.contains("column") ? this.dataset.status as TaskStatus : null;
@@ -249,7 +249,7 @@ test("a strip that opens under the dragged card moves its neighbours, and the dr
 test("nothing is selected while a card is dragged, and selecting works again afterwards", () => {
   const host = mount();
   const card = cardOf(host);
-  const title = card.querySelector<HTMLElement>("[data-rename]")!;
+  const title = card.querySelector<HTMLElement>(".title-trigger")!;
   const selectstart = () => { const event = new dom.Event("selectstart", { bubbles: true, cancelable: true }) as unknown as Event; title.dispatchEvent(event); return event.defaultPrevented; };
   expect(selectstart()).toBe(false);
   nudge(title, [100, 40], [160, 90]);
@@ -263,7 +263,7 @@ test("nothing is selected while a card is dragged, and selecting works again aft
 
 test("the move path writes one transform per frame: no layout read, no left/top, no hit test", () => {
   const host = mount();
-  const title = cardOf(host).querySelector<HTMLElement>("[data-rename]")!;
+  const title = cardOf(host).querySelector<HTMLElement>(".title-trigger")!;
   /* In Assigned, the card's own column: no strip opens, so no rectangle changes. */
   nudge(title, [400, 40], [430, 40]);
   const moving = ghost(host)!;
@@ -287,7 +287,7 @@ test("the move path writes one transform per frame: no layout read, no left/top,
 
 test("dropping over another column moves the task; over nothing, or after Escape, moves nothing", async () => {
   const host = mount();
-  const title = cardOf(host).querySelector<HTMLElement>("[data-rename]")!;
+  const title = cardOf(host).querySelector<HTMLElement>(".title-trigger")!;
   nudge(title, [400, 40], [700, 90]);
   expect(host.querySelector('.column[data-status="blocked"]')!.hasAttribute("data-drop")).toBe(true);
   expect(host.querySelector('.column[data-status="assigned"]')!.hasAttribute("data-drop")).toBe(false);
@@ -297,7 +297,7 @@ test("dropping over another column moves the task; over nothing, or after Escape
   expect(host.querySelector(".column[data-drop]")).toBeNull();
 
   const other = mount();
-  const handle = cardOf(other).querySelector<HTMLElement>("[data-rename]")!;
+  const handle = cardOf(other).querySelector<HTMLElement>(".title-trigger")!;
   nudge(handle, [400, 40], [700, 90]);
   flushSync(() => { document.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event); });
   fire(handle, point("pointerup", 700, 90));
@@ -309,7 +309,7 @@ test("dropping over another column moves the task; over nothing, or after Escape
 test("a text field is never a drag handle", () => {
   const host = mount();
   const card = cardOf(host);
-  fire(card.querySelector<HTMLElement>("[data-rename]")!, new dom.MouseEvent("click", { bubbles: true, cancelable: true }) as unknown as Event);
+  fire(card, new dom.KeyboardEvent("keydown", { key: "F2", bubbles: true, cancelable: true }) as unknown as Event);
   const field = host.querySelector<HTMLElement>('[data-kanban-board] textarea, [data-kanban-board] input[type="text"]')!;
   expect(field).toBeTruthy();
   nudge(field, [100, 40], [200, 90]);
@@ -328,7 +328,7 @@ test("a press on a scrollbar belongs to the scroller, and a press beside it does
 
 test("only a strip carries the class that opens it: the board is restyled once for a strip, and a column that is already open takes an attribute nothing else names (2026-10-16)", async () => {
   const host = mount();
-  const title = cardOf(host).querySelector<HTMLElement>("[data-rename]")!;
+  const title = cardOf(host).querySelector<HTMLElement>(".title-trigger")!;
   const column = (status: TaskStatus) => host.querySelector<HTMLElement>(`.column[data-status="${status}"]`)!;
   const state = (status: TaskStatus) => [column(status).hasAttribute("data-drop"), column(status).classList.contains("drop-open")];
   /* Blocked holds a card; Done holds none and is a strip. */
@@ -348,7 +348,7 @@ test("only a strip carries the class that opens it: the board is restyled once f
 
 test("a board held by a pointer does not render a poll or a clock tick, and catches up when the card is let go", async () => {
   const { host, render } = mountLive();
-  const title = cardOf(host).querySelector<HTMLElement>("[data-rename]")!;
+  const title = cardOf(host).querySelector<HTMLElement>(".title-trigger")!;
   const blocked = () => host.querySelector('.column[data-status="blocked"]')!.textContent ?? "";
   expect(blocked()).toContain("Waiting on a review");
   nudge(title, [400, 40], [430, 40]);
@@ -368,7 +368,7 @@ test("a board held by a pointer does not render a poll or a clock tick, and catc
 
 test("a drag cancelled with Escape releases the held board too", async () => {
   const { host, render } = mountLive();
-  const title = cardOf(host).querySelector<HTMLElement>("[data-rename]")!;
+  const title = cardOf(host).querySelector<HTMLElement>(".title-trigger")!;
   nudge(title, [400, 40], [430, 40]);
   render("Waiting on legal", 1_800_000_000);
   expect(host.querySelector('.column[data-status="blocked"]')!.textContent).toContain("Waiting on a review");

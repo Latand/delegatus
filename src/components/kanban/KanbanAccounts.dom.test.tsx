@@ -8,6 +8,7 @@ import type { ConversationMigration, FileEntry } from "@/lib/types";
 
 import { stageDigest, stageDigests } from "@/lib/pipelines/stageDigest";
 
+import { cardMenuDom } from "./cardMenuDom.fixture";
 import type { PipelinePorts, PipelineWriteResult } from "./pipelinePorts";
 import type { TaskMutationPorts } from "./useTaskMutations";
 import { setKanbanCardsOpenByDefault } from "@/components/kanban/cardOpenDefault";
@@ -241,6 +242,7 @@ const click = (element: Element | null | undefined) => {
   expect(element).toBeTruthy();
   flushSync(() => (element as HTMLElement).click());
 };
+const { openStages, stage: stageOn } = cardMenuDom(click);
 const press = (element: Element | null | undefined) => {
   expect(element).toBeTruthy();
   (element as HTMLElement).focus();
@@ -264,7 +266,7 @@ const kv = (host: HTMLElement) => [...(picker(host)?.querySelectorAll(".acct-now
 const notes = (host: HTMLElement) => [...(picker(host)?.querySelectorAll(".acct-sub, .note") ?? [])].map((node) => node.textContent);
 
 async function openWaitingStage(host: HTMLElement) {
-  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  click(stageOn(card(host), "merge"));
   await tick();
 }
 async function openPicker(host: HTMLElement, chip: HTMLElement | null) {
@@ -272,7 +274,7 @@ async function openPicker(host: HTMLElement, chip: HTMLElement | null) {
   await tick(20);
 }
 async function openVerify(host: HTMLElement) {
-  click(card(host).querySelector('.pb-pills [data-stage="verify"]'));
+  click(stageOn(card(host), "verify"));
   await tick();
 }
 
@@ -313,7 +315,7 @@ test("the project's choice clears a stage's pin, and the stage's menu opens the 
   const { host, route } = mount(searchPipeline({ account: "account-c" }));
   await tick();
   await openWaitingStage(host);
-  click(card(host).querySelector("[data-panel-menu]"));
+  click(host.querySelector("[data-panel-menu]"));
   const item = [...host.querySelectorAll<HTMLElement>('.menu [role="menuitem"]')].find((entry) => entry.textContent === "Run on account…");
   click(item);
   await tick(20);
@@ -678,7 +680,7 @@ test("a cancel refused before anything was written (the journal unreadable) offe
 test("the Stages sheet carries the same chips: a waiting stage's pane names its first turn's account, a started stage's reader its conversation's", async () => {
   const { host } = mount(searchPipeline({ account: "account-c" }));
   await tick();
-  press(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick(20);
   /* One stage is open under the tabs: a tab press brings the next pane in. */
   const pane = (stageId: string) => {

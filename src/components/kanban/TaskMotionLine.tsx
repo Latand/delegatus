@@ -5,6 +5,8 @@ import type { BoardTask } from "@/lib/tasks/types";
 import type { TaskMotion } from "@/lib/tasks/motion";
 import { fmtAgeSeconds } from "@/components/utils";
 
+import { motionLabel } from "./motionWords";
+
 /** The reason stays above the collapsed contents. A needs-you question has
     its own slot immediately below this line in the sibling card design. */
 export function TaskMotionLine({ laneShown = false, motion, working, nowMs, plain = false, full = false, taskTitle, onOpenTask, referenceUrl, finding, cpuWaiting = false }: { finding?: BoardTask["finding"]; /** A lane row on the card states how its work ended. */ laneShown?: boolean; motion: TaskMotion; working: number; nowMs: number; plain?: boolean; full?: boolean; taskTitle?: string; onOpenTask?: () => void; referenceUrl?: string | null; cpuWaiting?: boolean }) {
@@ -15,10 +17,7 @@ export function TaskMotionLine({ laneShown = false, motion, working, nowMs, plai
   const quiet = motion.key === "not-started" || motion.key === "done" || (laneShown && motion.key === "stopped" && !motion.reason) || (cpuWaiting && motion.key === "working");
   if (quiet && !recurred) return null;
   const hold = typeof motion.reason === "object" ? motion.reason : null;
-  const date = hold?.until ? new Date(hold.until).toLocaleString(locale === "uk" ? "uk-UA" : "en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
-  const label = motion.key === "not-started" || motion.key === "done" || (cpuWaiting && motion.key === "working") ? "" : hold ? t(`kanban.hold.${hold.kind}`, { note: hold.note, ref: taskTitle ?? hold.ref?.match(/\/(?:pull|issues)\/(\d+)/)?.[1] ?? hold.ref ?? "?", date })
-    : motion.reason === "paused" ? t("kanban.motion.paused")
-      : motion.key === "working" && working ? t("kanban.motion.workingN", { count: working }) : t(`kanban.motion.${motion.key}`);
+  const label = cpuWaiting && motion.key === "working" ? "" : motionLabel(t, locale, motion, working, taskTitle);
   const note = hold && !["operator", "external", "postponed", "unstated"].includes(hold.kind) ? hold.note : "";
   const refUrl = referenceUrl ?? (hold?.ref && /^https?:\/\//i.test(hold.ref) ? hold.ref : null);
   const age = !quiet && motion.since ? fmtAgeSeconds(Math.max(0, (nowMs - Date.parse(motion.since)) / 1000)) : "";

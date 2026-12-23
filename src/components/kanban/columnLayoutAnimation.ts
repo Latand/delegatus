@@ -7,7 +7,7 @@ export const COLUMN_LAYOUT_END = "columnlayoutend";
 // A soft ease-out caps travel even when a throttled paint spans two RAFs.
 const EASING = "cubic-bezier(0, 0, 0.9, 1)";
 const COLUMN = ".board > .column[data-wide]";
-const CONTENT_SURFACE = ".card, .col-head, .divider, .empty, .remote-unbound";
+const CONTENT_SURFACE = ".card, .col-head, .empty, .remote-unbound";
 interface Shot {
   node: HTMLElement; column: HTMLElement; rect: DOMRect;
   width: string; height: string; widthAsNumber: number; visible: boolean; opacity: number;
@@ -78,7 +78,7 @@ export function installColumnLayoutAnimation(root: HTMLElement): { prepare(): vo
       if (node.shadowRoot) return null;
       const shadow = node.attachShadow({ mode: "open" });
       group = document.createElement("div"); group.dataset.columnTextGroup = "";
-      group.style.cssText = `display:inherit;flex-direction:inherit;flex-wrap:inherit;align-items:inherit;align-content:inherit;justify-content:inherit;gap:inherit;min-width:0;min-height:0;flex:${node.matches(".divider") ? "0 1 auto" : "1 1 auto"};transform-origin:top left`;
+      group.style.cssText = `display:inherit;flex-direction:inherit;flex-wrap:inherit;align-items:inherit;align-content:inherit;justify-content:inherit;gap:inherit;min-width:0;min-height:0;flex:1 1 auto;transform-origin:top left`;
       group.append(document.createElement("slot"));
       const overlays = document.createElement("slot"); overlays.name = "column-layout-overlay";
       shadow.append(overlays, group);
@@ -88,7 +88,7 @@ export function installColumnLayoutAnimation(root: HTMLElement): { prepare(): vo
     return group;
   };
   const groupSurfaces = () => {
-    for (const column of root.querySelectorAll<HTMLElement>(COLUMN)) column.querySelectorAll<HTMLElement>(".col-head, .col-body > .card, .col-body > .divider, .col-body > .empty, .col-body > .remote-unbound").forEach(groupFor);
+    for (const column of root.querySelectorAll<HTMLElement>(COLUMN)) column.querySelectorAll<HTMLElement>(".col-head, .col-body > .card, .col-body > .empty, .col-body > .remote-unbound").forEach(groupFor);
   };
   groupSurfaces();
   const mark = (node: HTMLElement, role: string) => {
@@ -378,7 +378,7 @@ export function installColumnLayoutAnimation(root: HTMLElement): { prepare(): vo
     const shots: Shot[] = [];
     for (const column of root.querySelectorAll<HTMLElement>(COLUMN)) {
       const viewport = column.querySelector(".col-body")?.getBoundingClientRect();
-      for (const node of [column, ...column.querySelectorAll<HTMLElement>(".col-head, .col-body > .card, .col-body > .divider, .col-body > .empty, .col-body > .remote-unbound")]) {
+      for (const node of [column, ...column.querySelectorAll<HTMLElement>(".col-head, .col-body > .card, .col-body > .empty, .col-body > .remote-unbound")]) {
         const rect = node.getBoundingClientRect();
         if (!rect.width || !rect.height) continue;
         const visible = node === column || node.matches(".col-head") || !(rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth || (viewport && (rect.bottom < viewport.top || rect.top > viewport.bottom)));

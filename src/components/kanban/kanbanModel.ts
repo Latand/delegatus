@@ -8,6 +8,7 @@ import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import { groupHideState, isSeatConversation, seatAssignment, seatOnlyTask, type GroupHideState, type GroupResurfaceReason, type SeatRefs } from "@/lib/tasks/groupHide";
 import { LAUNCH_NOT_STARTED_ERROR, TASK_COLORS, taskPriority, type BoardTask, type TaskColor, type TaskPriority, type TaskStatus } from "@/lib/tasks/types";
 import { taskMotion, type TaskMotion } from "@/lib/tasks/motion";
+import { lanesWait, laneWait } from "@/lib/pipelines/laneStanding";
 import { deriveTaskSteps, type TaskStepsSummary } from "@/lib/tasks/steps";
 import { priorityRank } from "@/lib/tasks/priority";
 import type { FileEntry } from "@/lib/types";
@@ -228,9 +229,10 @@ export function taskReasonFiltersOfCard(card: KanbanCard): TaskReasonFilter[] {
   const reason = typeof card.motion.reason === "object" ? card.motion.reason : null;
   const filters = new Set<TaskReasonFilter>();
   if (card.motion.key === "needs-you") filters.add("needs-you");
-  if (reason?.kind === "worker" || reason?.kind === "resource" || reason?.kind === "limit") filters.add("queued");
+  const cpuQueued = card.motion.reason === "cpu-queue";
+  if (cpuQueued || reason?.kind === "worker" || reason?.kind === "resource" || reason?.kind === "limit") filters.add("queued");
   if (reason?.kind === "postponed") filters.add("postponed");
-  if (card.motion.key === "waiting" && reason?.kind !== "postponed" && !["worker", "resource", "limit"].includes(reason?.kind ?? "")) filters.add("waiting");
+  if (card.motion.key === "waiting" && !cpuQueued && reason?.kind !== "postponed" && !["worker", "resource", "limit"].includes(reason?.kind ?? "")) filters.add("waiting");
   if (cardHasUnknownReason(card)) filters.add("no-reason");
   for (const stepReason of card.stepSummary?.reasons ?? []) {
     if (stepReason.kind === "queued") filters.add("queued");
@@ -420,18 +422,22 @@ export function landUnderReading(cards: KanbanCard[], reading: ReadonlySet<strin
   cards.splice(0, cards.length, ...rest.slice(0, anchor + 1), ...moved, ...rest.slice(anchor + 1));
 }
 
+/** Whether the card waits for the operator's own answer. */
+const asksOperator = (card: KanbanCard) => card.motion.key === "needs-you";
+
 /**
  * The order of a column, the Not-on-a-task list and the phone's columns alike.
  *
- * Cards with work in flight come first, the one whose work started last on
- * top. A start moves only when a turn or a stage attempt starts or ends, so
+ * A card that waits for the operator's answer comes first, above work in
+ * flight: it is the one thing in the column only they can move. Then the cards
+ * with work in flight, the one whose work started last on top. A start moves only when a turn or a stage attempt starts or ends, so
  * the working cards keep their places while their agents stream. Then the
  * newest agent work, lane movement included, then the newest edit of the task,
- * then the id. Motion (needs-you, waiting, stopped) does not order a column:
- * the card keeps its motion line wherever it sorts, and the header's
- * needs-you filter gathers those cards.
+ * then the id. Waiting and stopped do not order a column: such a card says so
+ * wherever it sorts.
  */
 export function compareCards(a: KanbanCard, b: KanbanCard): number {
+  if (asksOperator(a) !== asksOperator(b)) return asksOperator(a) ? -1 : 1;
   if ((a.workingSinceMs === null) !== (b.workingSinceMs === null)) return a.workingSinceMs === null ? 1 : -1;
   if (a.workingSinceMs !== null && b.workingSinceMs !== null) return b.workingSinceMs - a.workingSinceMs || a.id.localeCompare(b.id);
   return b.lastAgentWorkAtMs - a.lastAgentWorkAtMs
@@ -475,13 +481,14 @@ export function timelineGroup(card: KanbanCard, nowMs: number): TimelineGroup {
 }
 
 /**
- * The Inbox's order: cards worked recently first, in {@link compareCards}
- * order; then the rest, high, normal, low, with {@link compareCards} inside
- * each level. Untouched work keeps the priority queue, and only work of the
- * last three days rises above it. Every other column keeps
- * {@link compareCards} alone.
+ * The Inbox's order: cards that wait for the operator, then cards worked
+ * recently, in {@link compareCards} order; then the rest, high, normal, low,
+ * with {@link compareCards} inside each level. Untouched work keeps the
+ * priority queue, and only a question or work of the last three days rises
+ * above it. Every other column keeps {@link compareCards} alone.
  */
 export function compareInboxCards(a: KanbanCard, b: KanbanCard, nowMs: number): number {
+  if (asksOperator(a) || asksOperator(b)) return compareCards(a, b);
   const recentA = workedRecently(a, nowMs);
   if (recentA !== workedRecently(b, nowMs)) return recentA ? -1 : 1;
   if (recentA) return compareCards(a, b);
@@ -504,7 +511,9 @@ export function cardMatches(card: KanbanCard, query: string): boolean {
     A card whose reason is a fault (a message stuck in delivery, a failed
     launch) stays in view though it waits on nobody: its state line names it. */
 export function cardHasLiveWork(card: KanbanCard): boolean {
-  return card.motion.key === "working" || card.motion.key === "needs-you" || card.reasons.length > 0;
+  return card.motion.key === "working" || card.motion.key === "needs-you" || card.reasons.length > 0
+    /* A lane that publishes or queues for a CPU slot is under way. */
+    || card.motion.reason === "publishing" || card.motion.reason === "cpu-queue";
 }
 
 interface CachedCard {
@@ -965,8 +974,10 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     cleared.sort((a, b) => b.at - a.at || a.need.key.localeCompare(b.need.key));
     const working = members.filter((member) => member.working).length;
     /* Work in flight and when its newest part started: a working member's
-       turn, or the attempt of a stage running in a lane that is not paused. */
-    const inFlight = summaries.flatMap((summary) => (summary.pipeline.state === "paused" ? [] : summary.chips
+       turn, or the attempt of a stage running in a lane that is not paused
+       and whose agent has not finished (a publication and a CPU queue are no
+       agent's work). */
+    const inFlight = summaries.flatMap((summary) => (summary.pipeline.state === "paused" || laneWait(summary.pipeline) ? [] : summary.chips
       .filter((chip) => IN_FLIGHT_STAGES.has(chip.state))
       .map((chip) => parseMs(latestAttempt(summary.pipeline, chip.stage.id)?.startedAt))));
     const workingSinceMs = working > 0 || inFlight.length > 0
@@ -979,6 +990,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       ? groupHideState(task, { members: members.map((member) => member.file), pipelines: summaries.map((summary) => summary.pipeline), seat: input.seat })
       : { hidden: false, resurfaced: null };
     const stepProjection = deriveTaskSteps(task?.steps, summaries.map(summary => summary.pipeline), now * 1000);
+    const waitingLanes = new Set(summaries.flatMap((summary) => (laneWait(summary.pipeline) ? [summary.pipeline.id] : [])));
     const color = task?.color && (TASK_COLORS as readonly string[]).includes(task.color) ? task.color : null;
     /* A placeholder no agent will name any more borrows its conversation's
        title rather than staying «Untitled task» for good. */
@@ -1038,7 +1050,9 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       /* A card holding only unsent drafts has started nothing, so nothing stopped: it reads as not started in any column. */
       motion: taskMotion({ status: !task && !members.length && !mirrors.length && drafts.length > 0 ? "inbox" : status, hold: overridden && overridden !== "blocked" ? undefined : task?.hold, needsYou, working,
         inFlight: inFlight.length > 0, pipelines: summaries.map(summary => summary.pipeline),
-        steps: stepProjection.steps.map(step => ({ motion: step.motion, open: step.effectiveState === "open", hold: step.hold, since: step.since })) }, now * 1000),
+        laneWait: lanesWait(summaries.map(summary => summary.pipeline)),
+        /* A step carried by such a lane is open work, and no evidence that an agent works on it. */
+        steps: stepProjection.steps.map(step => ({ motion: step.motion === "working" && step.ref && waitingLanes.has(step.ref) ? "waiting" : step.motion, open: step.effectiveState === "open", hold: step.hold, since: step.since })) }, now * 1000),
       working,
       needsYou,
       reasons,
