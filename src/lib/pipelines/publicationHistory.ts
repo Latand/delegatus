@@ -26,6 +26,17 @@ export function publicationPrivacyRefusal(line: string): boolean {
   return /^PRIVACY GATE:[ \t]*FAIL$|^pre-push: privacy:.*(?:failed|refused)/.test(line.trim());
 }
 
+/** The added-lines scan names the refused commit and a digest of its path. */
+export function publicationPrivacyCommitContent(output: string, sha: string): boolean {
+  if (!/^[0-9a-f]{40}$/i.test(sha)) return false;
+  const notice = `commit_content: ${sha.slice(0, 12).toLowerCase()} `;
+  const lines = output.split("\n").map(line => line.trim());
+  return lines.includes("PRIVACY GATE: FAIL")
+    && !lines.includes(TRANSPORT_ADMITTED) && !publicationRemoteRefusalLine(output)
+    && lines.some(line => line.startsWith(notice)
+      && /^file-sha256:[0-9a-f]{64}(?::\d+)? (?!inspection_error$|tool_unavailable$|configuration_error$)[a-z_]+$/.test(line.slice(notice.length)));
+}
+
 /** Every failed scanner report must contain only its configuration fault.
  * Missing or mixed summaries retain the scanner's refusal. */
 export function publicationPrivacyConfigurationFault(output: string): boolean {
@@ -81,6 +92,20 @@ export function recoverablePublication(result: { error: string; failure?: Pipeli
     || result.failure?.changedFiles === 0 && publicationFailurePhase(result.failure) !== "privacy" && !publicationRemoteRefusal(result.failure);
 }
 
+/** Exclude identified content even if the push was interrupted after the
+ * scanner reported it. Rewrite authority separately requires a settled refusal. */
+export function privacyRefusedSha(failure: PipelinePublicationFailure, head: string): string | null {
+  if (failure.privacyCommitContentRefused === true || publicationPrivacyCommitContent(failure.outputTail, head)) return head;
+  const parent = failure.privacyRefusedParent;
+  return parent && /^[0-9a-f]{40}$/.test(parent) ? parent : null;
+}
+
+function excludePrivacyCommit(pipeline: Pipeline, sha: string): void {
+  const heads = pipeline.publicationRecovery ??= {};
+  const refused: PipelinePublicationRecovery = heads[sha] ??= { sha, failures: 0, totalAttempts: 0, history: [] };
+  refused.privacyCommitContentRefused = true;
+}
+
 /** One recorded operation owns one cause and retry time across recovery.
  * Superseded admissions retain their disposition without spending a budget. */
 export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<PipelineStageAttempt, "publicationRetry"> | undefined,
@@ -95,10 +120,15 @@ export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<Pipel
   const inheritedFailures = (legacy?.failures ?? 0) + (legacy?.exhausted ? 1 : 0);
   const recovery = heads[operation.sha] ??= { sha: operation.sha, failures: inheritedFailures,
     totalAttempts: Math.max(0, inheritedFailures - (sameLegacy ? 1 : 0)), history: [] };
-  const recorded = recovery.history.find(item => item.operationId === operation.id);
-  if (recorded) return recorded;
   const result = operation.result ?? operation.executor?.result;
   const superseded = input.cause === "superseded" || result?.outcome === "superseded";
+  const refused = result?.failure && privacyRefusedSha(result.failure, operation.sha);
+  if (refused) excludePrivacyCommit(pipeline, refused);
+  const recorded = recovery.history.find(item => item.operationId === operation.id);
+  if (recorded) {
+    if (refused) recorded.privacyRefusedSha = refused;
+    return recorded;
+  }
   const recoverable = !superseded && input.recoverable;
   const cause = superseded ? "superseded" : result?.ok === false && publicationEnvironmentFailure(result) || input.detail.startsWith("stage environment:")
     ? "environment" : input.cause === "check-failure" && result?.ok === false && publicationRemoteRefusal(result.failure)
@@ -134,6 +164,7 @@ export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<Pipel
       : new Date(Math.min(end, Date.parse(input.at) + PUBLICATION_RETRY_DELAYS_MS[Math.min(count, PUBLICATION_RETRY_DELAYS_MS.length - 1)]!)).toISOString();
   }
   const record = { operationId: input.operationId, epoch: input.epoch, at: input.at,
+    ...(refused ? { privacyRefusedSha: refused } : {}),
     cause: admissionWait ? "cpu-admission" as const : cause, detail, retryAt };
   if (!superseded) recovery.totalAttempts++;
   recovery.history = [...recovery.history, record].slice(-HISTORY_LIMIT);
@@ -150,6 +181,8 @@ export function mergePublicationRecovery(previous: Pipeline["publicationRecovery
     if (!old) { merged[sha] = structuredClone(row); continue; }
     const entries = new Map([...old.history, ...row.history].map(entry => [entry.operationId, entry]));
     merged[sha] = { sha, failures: Math.max(old.failures, row.failures),
+      ...(old.privacyCommitContentRefused === true || row.privacyCommitContentRefused === true
+        ? { privacyCommitContentRefused: true as const } : {}),
       ...((old.app403Since || row.app403Since) ? { app403Since: [old.app403Since, row.app403Since].filter((at): at is string => !!at).sort()[0] } : {}),
       totalAttempts: Math.max(old.totalAttempts, row.totalAttempts, [...entries.values()].filter(entry => entry.cause !== "superseded").length),
       history: [...entries.values()].sort((a, b) => a.epoch - b.epoch || a.at.localeCompare(b.at)).slice(-HISTORY_LIMIT) };
@@ -164,11 +197,15 @@ export function isPublicationRecovery(value: unknown): boolean {
     if (!/^[0-9a-f]{40}$/i.test(sha) || !item || typeof item !== "object" || Array.isArray(item)) return false;
     const row = item as PipelinePublicationRecovery;
     return row.sha === sha && Number.isSafeInteger(row.failures) && row.failures >= 0
+      && (row.privacyCommitContentRefused === undefined || row.privacyCommitContentRefused === true)
       && (row.app403Since === undefined || typeof row.app403Since === "string" && Number.isFinite(Date.parse(row.app403Since)))
       && Number.isSafeInteger(row.totalAttempts) && Array.isArray(row.history) && row.history.length <= HISTORY_LIMIT
       && row.totalAttempts >= row.failures && row.totalAttempts >= row.history.filter(entry => entry?.cause !== "superseded").length
       && new Set(row.history.map(entry => entry?.operationId)).size === row.history.length
       && row.history.every(entry => entry && typeof entry.operationId === "string" && !!entry.operationId
+        && (entry.decisionAnswerId === undefined || typeof entry.decisionAnswerId === "string"
+          && entry.decisionAnswerId.length > 0 && entry.decisionAnswerId.length <= 200)
+        && (entry.privacyRefusedSha === undefined || typeof entry.privacyRefusedSha === "string" && /^[0-9a-f]{40}$/.test(entry.privacyRefusedSha))
         && Number.isSafeInteger(entry.epoch) && entry.epoch > 0 && typeof entry.at === "string" && Number.isFinite(Date.parse(entry.at))
         && ["cpu-admission", "infrastructure-deadline", "interrupted", "check-failure", "app-git-403", "environment", "remote-refusal", "superseded"].includes(entry.cause)
         && typeof entry.detail === "string" && entry.detail.length <= 400
