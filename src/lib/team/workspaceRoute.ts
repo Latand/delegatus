@@ -15,6 +15,8 @@ import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipa
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { agentSeatWriteRefusal } from "@/lib/orchestrator/seatAuthority";
+import { seatMutationRefusal } from "@/lib/orchestrator/seatMutationGate";
 import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
 
 type Scope = ReturnType<typeof workspaceScope>;
@@ -353,6 +355,8 @@ export function filterWorkspaceRows<T extends { project?: string | null }>(scope
 export function workspaceRoute<F extends (...args: never[]) => unknown>(route: string, handler: F, collection = false): F {
   const invoke = handler as unknown as (...args: unknown[]) => Response | Promise<Response>;
   const wrapped = (request: Request, ...args: unknown[]): Response | Promise<Response> => {
+    const replaced = seatMutationRefusal(request, route, agentSeatWriteRefusal);
+    if (replaced) return replaced;
     let scope: Scope | null;
     try { scope = requestWorkspaceScope(request); }
     catch { return unavailable(); }

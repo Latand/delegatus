@@ -5,7 +5,7 @@ import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeEach, expect, test } from "bun:test";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-revoked-seat-mcp-"));
 const original = process.env.LLV_STATE_DIR;
@@ -13,7 +13,11 @@ process.env.LLV_STATE_DIR = path.join(root, "state");
 const { AgentRegistry } = await import("@/lib/agent/registry");
 const { createMcpToolService, MemoryMcpReceiptStore, MCP_TOOL_NAMES, MUTATING_MCP_TOOL_NAMES } = await import("./server");
 const { viewerMcpBindings, viewerMcpToolPolicy } = await import("./bindings");
-const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, failOrchestratorSeatIntent, revokedOrchestratorSeatConversationsOrUnknown } = await import("@/lib/orchestrator/seats");
+const { addStoredSeatRows, damageStoredRevocation } = await import("@/lib/orchestrator/seatStoreFixture");
+const { readSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
+const { memoryProblemSignals } = await import("@/lib/memory/roleProblems");
+const { leaveLessons, recordLessonRequest } = await import("@/lib/memory/roleStore");
 const { loadTasks } = await import("@/lib/tasks/store");
 type McpToolBindings = import("./server").McpToolBindings;
 type McpToolName = import("./server").McpToolName;
@@ -41,7 +45,11 @@ function seat(project: string, conversationId: string, key: string): void {
   completeOrchestratorSeatIntent({ project, clientRequestId: key, conversationId, path: null, now: NOW });
 }
 
-beforeAll(() => {
+/* Every case reads its own record: some of them designate a seat again, and
+   the order they run in must not decide what the others see. */
+let records = 0;
+beforeEach(() => {
+  process.env.LLV_STATE_DIR = path.join(root, `state-${++records}`);
   seat(PROJECT, RETURNED, "seat-returned");
   seat(PROJECT, RETIRED, "seat-retired");
   seat(PROJECT, SUCCESSOR, "rotation-that-replaced");
@@ -169,12 +177,10 @@ test("a seat designated again writes again", async () => {
   const returned = service(RETURNED);
   expect(await returned.call("create_task", { project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
   seat(PROJECT, RETURNED, "seat-returned-again");
-  try {
-    expect(await returned.call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
-    // And the seat it took over from is the one refused now.
-    const displaced = await service(SUCCESSOR).call("create_task", { project: PROJECT });
-    expect(displaced.ok ? "" : displaced.error).toContain(`current successor: ${RETURNED}`);
-  } finally { seat(PROJECT, SUCCESSOR, "seat-successor-again"); }
+  expect(await returned.call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+  // And the seat it took over from is the one refused now.
+  const displaced = await service(SUCCESSOR).call("create_task", { project: PROJECT });
+  expect(displaced.ok ? "" : displaced.error).toContain(`current successor: ${RETURNED}`);
 });
 
 test("the real task tool writes nothing for a revoked seat and writes for its successor", async () => {
@@ -199,15 +205,130 @@ test.each([
   expect(result.ok ? "" : result.error).toContain(`orchestrator seat ${RETIRED} is revoked; current successor: ${SUCCESSOR}`);
 });
 
-/* A record that cannot be read proves no revocation: most callers never held a
-   seat. The pipeline tools keep their own closed check. */
-test("an unreadable seat record stops nobody's task writes", async () => {
+/* A record that cannot be read establishes no authority: every agent's write
+   waits for it, the operator's does not, and correct decisions resume (#5490). */
+test("an unreadable seat record holds every agent's writes as retryable and stops neither the operator nor a stage report", async () => {
   const unreadable = path.join(root, "unreadable-state");
   fs.mkdirSync(unreadable, { recursive: true });
-  fs.writeFileSync(path.join(unreadable, "orchestrator-seats.json"), "{");
+  const record = path.join(unreadable, "orchestrator-seats.json");
+  fs.writeFileSync(record, "{");
   const standing = process.env.LLV_STATE_DIR;
+  const agents = [RETIRED, SUCCESSOR, WORKER].map(service);
   process.env.LLV_STATE_DIR = unreadable;
   try {
-    expect(await service(WORKER).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+    for (const agent of agents) {
+      for (const [tool, args] of [["create_task", { project: PROJECT }], ["conversation_action", { conversationId: WORKER }], ["send_message", { conversationId: SUCCESSOR, text: "Handoff." }],
+        ["rotate_orchestrator", { project: PROJECT, clientRequestId: "rotation-that-replaced" }]] as [McpToolName, Record<string, unknown>][]) {
+        expect({ tool, result: await agent.call(tool, args) }).toMatchObject({ tool, result: { ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true } });
+      }
+      expect(agent.calls).toEqual([]);
+      expect(await agent.call("stage_report", {})).toMatchObject({ ok: true });
+      expect(await agent.call("leave_lesson", {})).toMatchObject({ ok: true });
+    }
+    expect(await service(null).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
   } finally { process.env.LLV_STATE_DIR = standing; }
+  const [retired, successor, worker] = agents;
+  // The refusal burned no key: the same request is decided afresh.
+  expect(await worker!.call("create_task", { project: PROJECT, clientRequestId: "revoked-1" })).toMatchObject({ ok: true });
+  expect(await successor!.call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+  expect(await retired!.call("create_task", { project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked", retryable: false });
+});
+
+test("an unreadable registry leaves an agent's identity unproven, so its write waits", async () => {
+  const calls: string[] = [];
+  const bindings = Object.fromEntries(MCP_TOOL_NAMES.map(name => [name, async () => { calls.push(name); return {}; }])) as unknown as McpToolBindings;
+  const domain = { ...domainFor(RETIRED_ALIAS) as object, registrySnapshot: () => { throw new Error("fixture registry is unreadable"); } } as never;
+  const tools = createMcpToolService(bindings, new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domain));
+  expect(await tools.callTool("create_task", { clientRequestId: "unproven", project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true });
+  expect(calls).toEqual([]);
+});
+
+/* A pending designation protects the host it is about to seat, and gives it no
+   authority: only the commit does (#5490). */
+test("a replaced seat stays fenced while its own redesignation is pending, through a failure and until the commit", async () => {
+  const returned = service(RETURNED);
+  const refused = async (key: string) => expect({ key, result: await returned.call("create_task", { project: PROJECT }) })
+    .toMatchObject({ key, result: { ok: false, code: "orchestrator_seat_revoked" } });
+  const begin = (key: string) => beginOrchestratorSeatIntent({ project: PROJECT, mandate: "Own the fixture board.", clientRequestId: key, mode: "existing", conversationId: RETURNED, now: NOW });
+  begin("redesignation-that-fails");
+  await refused("pending");
+  expect(revokedOrchestratorSeatConversationsOrUnknown()!.has(RETURNED)).toBe(false); // Its host is still kept.
+  failOrchestratorSeatIntent(PROJECT, "redesignation-that-fails", "fixture delivery failed", NOW);
+  await refused("failed");
+  begin("redesignation-that-commits");
+  await refused("pending again");
+  completeOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "redesignation-that-commits", conversationId: RETURNED, path: null, now: NOW });
+  expect(await returned.call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+});
+
+/* The document still parses without the row, so the read answered, and what it
+   answered was that nobody had replaced this seat (#5490). */
+test.each([
+  ["no revokedAt", (value: Record<string, unknown>) => { delete value.revokedAt; return value; }],
+  ["no conversation", (value: Record<string, unknown>) => ({ ...value, conversationId: 7 })],
+  ["nothing at all", () => null],
+] as const)("a dropped revocation row defers writes until repaired: %s", async (_name, damage) => {
+  const agents = { retired: service(RETIRED), incumbent: service(SUCCESSOR), worker: service(WORKER) };
+  const repair = damageStoredRevocation(RETIRED, damage);
+  const create = (agent: ReturnType<typeof service>) => agent.call("create_task", { project: PROJECT, clientRequestId: "one-key" });
+  const deferred = { ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true };
+  for (const agent of Object.values(agents)) expect(await create(agent)).toMatchObject(deferred);
+  // A designation written meanwhile, in any project, does not wash the row out.
+  seat(OTHER, `${WORKER}-second`, "seat-elsewhere-again");
+  for (const agent of Object.values(agents)) { expect(await create(agent)).toMatchObject(deferred); expect(agent.calls).toEqual([]); }
+  expect(await service(null).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+  repair();
+  expect(await create(agents.retired)).toMatchObject({ ok: false, code: "orchestrator_seat_revoked", retryable: false });
+  expect(await create(agents.incumbent)).toMatchObject({ ok: true });
+  expect(await create(agents.worker)).toMatchObject({ ok: true });
+});
+
+test("a dropped seat row defers writes until its project gets a seat again", async () => {
+  addStoredSeatRows([{ key: `seat:${OTHER}`, value: { project: OTHER, state: "active" } }]);
+  expect(await service(SUCCESSOR).call("create_task", { project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true });
+  seat(OTHER, `${WORKER}-second`, "seat-elsewhere-again");
+  expect(await service(SUCCESSOR).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+  expect(await service(RETIRED).call("create_task", { project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+});
+
+/* The operator's session can name a conversation too, and an outage is when it
+   is needed most. Whatever the call is attributed to beside it is still asked. */
+test("a verified root conversation can create a task during a seat-store outage", async () => {
+  const ROOT = "conversation_operator-root";
+  const as = (authority: object, attribution: object) => {
+    const domain = { ...domainFor(null) as object, attentionAuthority: () => authority, callerAttribution: () => attribution } as never;
+    const calls: string[] = [];
+    const bindings = { ...viewerMcpBindings(undefined, undefined, domain), create_task: async () => { calls.push("create_task"); return {}; } } as unknown as McpToolBindings;
+    return { calls, create: (key: string) => createMcpToolService(bindings, new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domain)).callTool("create_task", { clientRequestId: key, project: PROJECT }) };
+  };
+  const root = { kind: "root", conversationId: ROOT };
+  const operator = as(root, { kind: "gateway", conversationId: ROOT, role: null });
+  const worker = as({ kind: "worker", conversationId: WORKER, role: "builder" }, { kind: "agent", conversationId: WORKER, role: "builder" });
+  const behalf = as(root, { kind: "agent", conversationId: RETIRED, role: "orchestrator" });
+  const deputy = as(root, { kind: "manager", conversationId: SUCCESSOR, role: null, via: { deputy: RETIRED } });
+  expect(await behalf.create("readable-behalf")).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  expect(await deputy.create("readable-deputy")).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  damageStoredRevocation(RETIRED, () => null);
+  expect(await operator.create("outage-root")).toMatchObject({ ok: true });
+  for (const agent of [worker, behalf, deputy]) {
+    expect(await agent.create("outage-agent")).toMatchObject({ ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true });
+    expect(agent.calls).toEqual([]);
+  }
+  expect(operator.calls).toEqual(["create_task"]);
+});
+
+test("a former seat can read a wake problem but cannot edit the monitor note", async () => {
+  const problem = { statement: "The locale list in the instructions disagrees with the locale gate.", evidence: "The gate lists six languages; the instructions list four." };
+  const source = { project: PROJECT, pipelineId: "problem-lane", stageId: "fix", attempt: 1, roleId: "builder", conversationId: WORKER, fixRound: true };
+  recordLessonRequest({ ...source, taskId: "problem-task", at: NOW });
+  leaveLessons({ request: source, source, lessons: [], none: null, problem });
+  const [signal] = memoryProblemSignals(PROJECT, []);
+  const tools = createMcpToolService(viewerMcpBindings(undefined, undefined, domainFor(RETIRED)), new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domainFor(RETIRED)));
+  const before = JSON.stringify(readSeatTickSettings(PROJECT));
+  expect(await tools.callTool("seat_tick_settings", { clientRequestId: "problem-read", project: PROJECT, verbose: true, problemId: signal!.id })).toMatchObject({ ok: true, problem });
+  expect(await tools.callTool("seat_tick_settings", { clientRequestId: "problem-note", project: PROJECT, problemId: signal!.id, appendLine: "A late note." }))
+    .toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  // The selector belongs to this tool alone.
+  expect(await service(RETIRED).call("role_presets", { problemId: signal!.id })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  expect(JSON.stringify(readSeatTickSettings(PROJECT))).toBe(before);
 });

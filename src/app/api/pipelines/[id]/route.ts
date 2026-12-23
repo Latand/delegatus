@@ -9,7 +9,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { directOperatorActivityAuthority, requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { OPERATOR_PAUSE_RESUME_ACTOR, type PauseResumeActor } from "@/lib/pauseResumeActor";
-import { revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
+import { registryIdentities, revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
 import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { carryingTaskWorkLinks, pipelineWorkLinks } from "@/lib/forge/resolve";
@@ -59,7 +59,7 @@ function pipelineControlAdmission(req: NextRequest): { actor: PauseResumeActor }
   if ("error" in caller) return { refusal: NextResponse.json({ error: caller.error }, { status: caller.status ?? 403 }) };
   if (caller.kind === "operator") return { actor: OPERATOR_PAUSE_RESUME_ACTOR };
   try {
-    const revoked = revokedSeatPipelineRefusal(caller.conversationId, id => registry.canonicalConversationId(id as `conversation_${string}`));
+    const revoked = revokedSeatPipelineRefusal(caller.conversationId, registryIdentities);
     if (revoked) return { refusal: NextResponse.json({ error: revoked, code: "orchestrator_seat_revoked" }, { status: 403 }) };
     return { actor: { kind: "agent", conversationId: caller.conversationId, role: null } };
   } catch (error) {

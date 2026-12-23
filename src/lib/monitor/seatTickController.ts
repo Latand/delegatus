@@ -2979,7 +2979,7 @@ async function check(
   // Outcomes are visible even when the seat needs no wake or operator answer.
   if (!legatus && !priorityInput) await sources.recordRuleReports?.(input.project, new Date(input.now).toISOString());
   const authDetail = await recoverSeatAuthentication(input, sources, readState, writeState, ensureCard, dependencies.seatAuth ?? {});
-  const autoRotateDetail = priorityInput ? null : await runSeatAutoRotation(input, sources, readState, writeState, ensureCard, deliver, dependencies.seatAutoRotation ?? {});
+  const autoRotateDetail = priorityInput ? null : await runSeatAutoRotation(input, sources, readState, writeState, ensureCard, deliverWake, dependencies.seatAutoRotation ?? {});
   input = withAgenda(input);
   const agendaDecision = seatTickDecision(input);
   if (responseHeld && !(agendaDecision.verdict.kind === "wake" && agendaDecision.verdict.urgentLegatus)) {

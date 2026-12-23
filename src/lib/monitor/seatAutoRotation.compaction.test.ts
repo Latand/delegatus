@@ -228,6 +228,7 @@ describe("the rotation note names the trigger that fired", () => {
     expect(note).toContain("367854 tokens");
     expect(note).not.toContain("reached the threshold of 50%");
     // The stored attempt keeps the trigger, so later notices say the same.
+    expect(attempt.triggerTokens).toBe(331_068);
     expect(attempt.lowered).toEqual({ triggerTokens: 331_068, compactAtTokens: 367_854 });
     expect(cards[0]!.record).toContain("trigger lowered to 331068 tokens");
   });
@@ -237,12 +238,13 @@ describe("the rotation note names the trigger that fired", () => {
     expect(note).toContain("Automatic rotation because the context reached the threshold of 50%:");
     expect(note).not.toContain("lowered");
     expect(attempt.lowered).toBeUndefined();
-    expect(cards[0]!.record).not.toContain("lowered");
+    expect(attempt.triggerTokens).toBe(500_000);
+    expect(cards[0]!.record).not.toContain("lowered"); expect(cards[0]!.record).not.toContain("not recorded");
   });
 
   test("the board card of a lowered trigger names no percentage that did not fire", () => {
     const rotated: AutoRotationAttempt = { id: "x", seatEpoch: 3, conversationId: "conversation_before", startedAt: iso(NOW), tokens: 340_000,
-      windowTokens: 1_000_000, thresholdPercent: 50, lowered: { triggerTokens: 331_068, compactAtTokens: 367_854 }, state: "rotated",
+      windowTokens: 1_000_000, thresholdPercent: 50, triggerTokens: 331_068, lowered: { triggerTokens: 331_068, compactAtTokens: 367_854 }, state: "rotated",
       successorConversationId: "conversation_after", told: { report: false, card: false } };
     expect(autoRotationCardNotice(rotated, "en", null).text)
       .toBe("Orchestrator replaced\nContext neared the size at which Claude compacts it; a fresh orchestrator took over with a handoff.");
@@ -252,6 +254,67 @@ describe("the rotation note names the trigger that fired", () => {
     // A malformed record drops the field and keeps the attempt.
     const broken = { ...rotated, lowered: { triggerTokens: "many" } };
     expect(normalizeSeatAutoRotation(JSON.parse(JSON.stringify({ lastAttempt: broken })))?.lastAttempt).toEqual({ ...rotated, lowered: undefined });
+  });
+});
+
+/* #5490: the previous release recorded no trigger with its attempts, and one of
+   them can still be pending, or untold, when this one starts. */
+describe("an attempt the previous release recorded", () => {
+  const stored = (tokens: number, state: AutoRotationAttempt["state"]): AutoRotationAttempt => normalizeSeatAutoRotation(JSON.parse(JSON.stringify({ lastAttempt: {
+    id: "seat-autorotate:fixture:3:old", seatEpoch: 3, conversationId: "conversation_before", startedAt: iso(NOW), tokens, windowTokens: 1_000_000, thresholdPercent: 50,
+    reason: "context", state, ...(state === "failed" ? { error: "fixture failure" } : { successorConversationId: "conversation_after" }), told: { report: false, card: false } } })))!.lastAttempt!;
+
+  /** The card, the bridge report and the handoff note of one stored attempt. */
+  async function told(tokens: number, locale: "en" | "uk") {
+    const project = `legacy-${locale}-${tokens}`, stateFile = path.join(scratch(), "state.json");
+    const { updateOperatorSettings } = await import("@/lib/operator/settings");
+    const { readBridgeReportLog } = await import("@/lib/bridge/store");
+    expect(updateOperatorSettings({ locale }, iso(NOW))).not.toBeNull();
+    expect(setBridgeReports(project, true, "fixture", iso(NOW))).not.toBeNull();
+    const notes: string[] = [], cards: { text: string; record: string }[] = [];
+    const run = async (state: AutoRotationAttempt["state"], id: string) => {
+      const lastAttempt = { ...stored(tokens, state), id };
+      if (state === "pending") delete lastAttempt.successorConversationId;
+      writeSeatTickState(project, { ...emptySeatTickState(), autoRotation: { lastAttempt } }, stateFile);
+      const active = state === "pending" ? { conversationId: "conversation_before", seatEpoch: 3, intent: { clientRequestId: "seat" } }
+        : { conversationId: "conversation_after", seatEpoch: 4, intent: { clientRequestId: "seat" } };
+      const sources = { seatFor: () => ({ active, pending: null, history: [] }), now: () => NOW,
+        seatContextUsage: () => ({ engine: "claude", model: "opus", tokens: 20_000, windowTokens: 1_000_000, estimated: false }) } as unknown as SeatTickSources;
+      const rotate = (async (body: { handoffNotes: string }) => { notes.push(body.handoffNotes); return { status: 202, body: { ok: true, code: "rotation_launch_pending" } }; }) as unknown as typeof executeOrchestratorRotation;
+      await runSeatAutoRotation({ project, now: NOW, seat: { ...seat, conversationId: active.conversationId, seatEpoch: active.seatEpoch }, state: readSeatTickState(project, stateFile),
+        settings: settingsWith({ thresholdPercent: 50 }), policy: DEFAULT_SEAT_TICK_POLICY } as unknown as SeatTickCheckInput, sources,
+        name => readSeatTickState(name, stateFile), (name, row) => writeSeatTickState(name, row, stateFile),
+        (_name, card) => { if (card.detail) cards.push({ text: card.detail, record: card.record ?? "" }); return true; }, async () => { throw new Error("no nudge here"); }, { rotate });
+    };
+    await run("rotated", `${project}:rotated`); await run("pending", `${project}:pending`);
+    return { card: cards[0]!, note: notes[0]!, report: readBridgeReportLog().reports.find(row => row.project === project)!.body };
+  }
+
+  /* A check that comes late finds the context past the lowered trigger and past
+     the configured percentage as well. Its size cannot say which one fired. */
+  test.each([["en", 331_500], ["uk", 331_500], ["en", 520_000], ["uk", 520_000]] as const)("legacy overshoot does not identify the configured trigger: %s at %i tokens", async (locale, tokens) => {
+    const { card, note, report } = await told(tokens, locale);
+    const percent = `${Math.round(tokens / 10_000)}%`;
+    expect(card.text).toContain(percent); expect(card.text).not.toContain("50%");
+    for (const text of [card.record, note]) { expect(text).toContain(`${tokens} tokens`); expect(text).toContain("not recorded"); expect(text).not.toContain("reached the threshold of 50%"); }
+    expect(report).toContain(percent); expect(report).toContain(locale === "en" ? "not recorded" : "не записано");
+    expect(report).not.toContain(locale === "en" ? "at the context threshold" : "за порогом контексту");
+    expect(autoRotationCardNotice(stored(tokens, "failed"), locale, null).record).toContain("not recorded");
+  });
+
+  test("replayed by this release, its handoff note says the same", async () => {
+    const stateFile = path.join(scratch(), "state.json");
+    writeSeatTickState("fixture-replay", { ...emptySeatTickState(), autoRotation: { lastAttempt: { ...stored(331_500, "pending"), successorConversationId: undefined } } }, stateFile);
+    const notes: string[] = [];
+    const active = { conversationId: "conversation_before", seatEpoch: 3, intent: { clientRequestId: "seat" } };
+    const sources = { seatFor: () => ({ active, pending: null, history: [] }), now: () => NOW,
+      seatContextUsage: () => ({ engine: "claude", model: "opus", tokens: 340_000, windowTokens: 1_000_000, estimated: false }) } as unknown as SeatTickSources;
+    const rotate = (async (body: { handoffNotes: string }) => { notes.push(body.handoffNotes); return { status: 202, body: { ok: true, code: "rotation_launch_pending" } }; }) as unknown as typeof executeOrchestratorRotation;
+    await runSeatAutoRotation({ project: "fixture-replay", now: NOW, seat: { ...seat, conversationId: "conversation_before", seatEpoch: 3 }, state: readSeatTickState("fixture-replay", stateFile),
+      settings: settingsWith({ thresholdPercent: 50 }), policy: DEFAULT_SEAT_TICK_POLICY } as unknown as SeatTickCheckInput, sources,
+      name => readSeatTickState(name, stateFile), (name, row) => writeSeatTickState(name, row, stateFile), () => true, async () => { throw new Error("no nudge here"); }, { rotate });
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain("331500 tokens"); expect(notes[0]).toContain("not recorded"); expect(notes[0]).not.toContain("reached the threshold of 50%");
   });
 });
 
@@ -270,7 +333,9 @@ describe("auto-rotation by conversation age", () => {
   });
   test("an old conversation never rotates mid-turn and is not nudged", () => {
     expect(autoRotationStep({ ...base, seat: busy, usage: old }).kind).toBe("wait");
-    expect(autoRotationStep({ ...base, seat: busy, usage: old, now: NOW + 5 * HOUR })).toMatchObject({ kind: "wait", next: undefined });
+    const later = autoRotationStep({ ...base, seat: busy, usage: old, now: NOW + 5 * HOUR });
+    expect(later.kind).toBe("wait");
+    expect(later.next).not.toHaveProperty("overSince"); expect(later.next).not.toHaveProperty("nudged");
     expect(autoRotationStep({ ...base, seat: { ...seat, turn: "unknown" }, usage: old }).kind).toBe("wait");
     expect(autoRotationStep({ ...base, usage: old, state: { ...base.state, outstandingWake: { conversationId: seat.conversationId } as never } }).kind).toBe("wait");
   });

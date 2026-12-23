@@ -35,6 +35,7 @@ import {
   orchestratorSeatFor,
   type OrchestratorSeatTrigger,
 } from "./seats";
+import { damageStoredRevocation } from "./seatStoreFixture";
 
 /**
  * ONE ROTATION CONTRACT, TWO SURFACES (#1402).
@@ -102,6 +103,8 @@ let controlOrigin = "";
 let routeRequests: RouteRequestRecord[] = [];
 /* Who the session's capability names, for the identity the policy resolves. */
 let caller: string | null = null;
+/* Runs when a request reaches the Viewer, after the tool policy admitted it. */
+let outage: (() => void) | null = null;
 
 /** The Viewer, as far as any caller is concerned: one loopback listener that
     serves the exported rotation route module. */
@@ -122,6 +125,7 @@ beforeAll(() => {
         pathname: url.pathname,
         capability: request.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER),
       });
+      outage?.();
       const answer = await (seatByAgent ? seatRoute : rotateRoute)(new NextRequest(url, {
         method: "POST",
         headers: request.headers,
@@ -265,10 +269,10 @@ interface McpSession {
 
 /** A fresh MCP process, as far as anything durable can tell: its own receipt
     store, its own protocol connection to a freshly registered tool surface. */
-async function mcpSession(): Promise<McpSession> {
+async function mcpSession(receipts = new MemoryMcpReceiptStore()): Promise<McpSession> {
   const service = createMcpToolService(
     viewerMcpBindings(undefined, productionViewerControlDependencies(), domainDependencies),
-    new MemoryMcpReceiptStore(),
+    receipts,
     viewerMcpToolPolicy(domainDependencies),
   );
   const server = createViewerMcpServer(service);
@@ -291,8 +295,8 @@ interface ToolAnswer {
 
 /** One `rotate_orchestrator` call over the MCP protocol, from a session that
     has never called anything before. */
-async function toolRotation(args: Record<string, unknown>, name = "rotate_orchestrator"): Promise<ToolAnswer> {
-  const session = await mcpSession();
+async function toolRotation(args: Record<string, unknown>, name = "rotate_orchestrator", receipts?: MemoryMcpReceiptStore): Promise<ToolAnswer> {
+  const session = await mcpSession(receipts);
   try {
     const result = await session.client.callTool({ name, arguments: args });
     return {
@@ -410,7 +414,8 @@ test("an update hold begun while a rotation composes its handoff prevents its fr
   callerIsOperator();
   const { deps, spawns } = dependencies();
   expect((await routeRotation("operator", { project: "proj-a", clientRequestId: "first-rotation-1" })).status).toBe(200);
-  callerIs(SEAT_ID);
+  // The seat that holds the project now; the one just replaced may order no rotation (#5490).
+  callerIs(SUCCESSOR_ID);
   let entered!: () => void;
   let finish!: () => void;
   const composing = new Promise<void>((resolve) => { entered = resolve; });
@@ -671,7 +676,7 @@ test.each([
   seatSeeded(); callerIsOperator();
   const { deps, spawns } = dependencies();
   expect((await routeRotation("operator", { project: "proj-a", clientRequestId: "first-helper-rotation" })).status).toBe(200);
-  if (actor === "seat") callerIs(SEAT_ID);
+  if (actor === "seat") callerIs(SUCCESSOR_ID);
   const marker = path.join(sandbox, "helper-marker");
   const command = path.join(sandbox, "helper-stub");
   fs.writeFileSync(command, `#!${process.execPath}
@@ -712,4 +717,59 @@ import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(marker)}, "launched
     expect(fs.readFileSync(marker, "utf8")).toBe("launched\n");
     expect(spawns).toHaveLength(2);
   } finally { release(); restorePolicy(); releaseDrain(drainPath, "helper-wait"); }
+});
+
+/* #5490: the reply to A's rotation is lost, and by the time A asks again the
+   seat it made has been rotated away too. The seat record names B's rotation
+   only while B holds the seat; A's own receipt still has the answer. */
+test("the original caller recovers its completed rotation after a second succession", async () => {
+  const NEXT_ID = "conversation_44444444-4444-4444-8444-444444444444";
+  seatSeeded();
+  callerIs(SEAT_ID);
+  const { deps, spawns } = dependencies();
+  const receipts = new MemoryMcpReceiptStore();
+  const args = { clientRequestId: "rotate-lost-reply", project: "proj-a", handoffNotes: "Lane 7 waits for review." };
+  const first = await toolRotation(args, "rotate_orchestrator", receipts);
+  expect(first.payload.conversationId).toBe(SUCCESSOR_ID);
+  callerIs(SUCCESSOR_ID);
+  deps.spawn = async (body) => { spawns.push(body); return { status: 200, body: { ok: true, conversationId: NEXT_ID, path: "/tmp/next.jsonl" } }; };
+  expect((await toolRotation({ clientRequestId: "rotate-second", project: "proj-a" }, "rotate_orchestrator", receipts)).payload.conversationId).toBe(NEXT_ID);
+  const seat = orchestratorSeatFor("proj-a");
+  const controls = routeRequests.length;
+
+  callerIs(SEAT_ID);
+  const recovered = await toolRotation(args, "rotate_orchestrator", receipts);
+  expect(recovered).toMatchObject({ failed: false, payload: { replayed: true, conversationId: SUCCESSOR_ID, rotatedFrom: { conversationId: SEAT_ID } } });
+  // Changed arguments, another key, another caller's key: the refusal, and nothing about any receipt.
+  const refused = { failed: true, payload: { code: "orchestrator_seat_revoked", retryable: false } };
+  expect(await toolRotation({ ...args, handoffNotes: "Something else." }, "rotate_orchestrator", receipts)).toMatchObject(refused);
+  expect(await toolRotation({ ...args, clientRequestId: "rotate-late" }, "rotate_orchestrator", receipts)).toMatchObject(refused);
+  expect(await toolRotation({ clientRequestId: "rotate-second", project: "proj-a" }, "rotate_orchestrator", receipts)).toMatchObject(refused);
+  expect(routeRequests).toHaveLength(controls);
+  expect(spawns).toHaveLength(2);
+  expect(orchestratorSeatFor("proj-a")).toEqual(seat);
+});
+
+/* The tool policy read the seat record; the route could not a moment later. The
+   route admitted nothing, so the caller's key has to survive its answer (#5490). */
+test("an outage between MCP and rotation admission leaves the same key retryable", async () => {
+  seatSeeded("proj-a", BYSTANDER_ID);
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "own the board", clientRequestId: "seed_0000002", mode: "existing", conversationId: SEAT_ID, now: AT });
+  completeOrchestratorSeatIntent({ project: "proj-a", clientRequestId: "seed_0000002", conversationId: SEAT_ID, path: "/tmp/seat.jsonl", now: AT });
+  callerIs(SEAT_ID);
+  const { spawns } = dependencies();
+  const receipts = new MemoryMcpReceiptStore();
+  const args = { clientRequestId: "rotate-through-outage", project: "proj-a" };
+  let repair: (() => void) | null = null;
+  outage = () => { repair ??= damageStoredRevocation(BYSTANDER_ID, () => null); };
+  try {
+    const during = await toolRotation(args, "rotate_orchestrator", receipts);
+    expect(repair).not.toBeNull();
+    expect(during).toMatchObject({ failed: true, payload: { code: "orchestrator_seat_authority_unavailable", retryable: true, details: { outcome: "not-executed", nextAction: "retry-same-key" } } });
+  } finally { outage = null; }
+  expect(spawns).toEqual([]);
+  expect(receipts.lookup("rotate_orchestrator:rotate-through-outage")).toBeNull();
+  repair!();
+  for (let call = 0; call < 2; call++) expect(await toolRotation(args, "rotate_orchestrator", receipts)).toMatchObject({ failed: false, payload: { conversationId: SUCCESSOR_ID } });
+  expect(spawns).toHaveLength(1);
 });

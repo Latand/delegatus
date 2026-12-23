@@ -154,8 +154,9 @@ function readSeatParts(parts: readonly SeatPart[]): OrchestratorSeatFile | null 
  * seats".
  *
  * Individual malformed rows are still dropped rather than refused: a row that
- * does not normalize is not evidence of a seat, and the next designation
- * rewrites the record without it. The answer is the caller's own copy.
+ * does not normalize is not evidence of a seat. {@link orchestratorSeatWriteStanding}
+ * is the reader for a caller that would take a missing revocation for
+ * permission. The answer is the caller's own copy.
  */
 export function readOrchestratorSeatFileOrNull(): OrchestratorSeatFile | null {
   const file = readSeatParts(ALL_SEAT_PARTS);
@@ -630,6 +631,11 @@ export interface BeginSeatIntentInput {
   /** Finish this key's own intent only: a mandate that failed preflight may
       still replay what its first attempt admitted, and never begins anew. */
   replayOnly?: boolean;
+  /** See `OrchestratorSeat.confirmsDesignation`. */
+  confirmsDesignation?: boolean;
+  /** This key's own pending intent predates that text, and no launch was ever
+      admitted under it: record this mandate in its place. */
+  refreshMandate?: boolean;
   now?: string;
 }
 
@@ -675,7 +681,11 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginS
        holds where it matters: delivery is deduplicated by the clientRequestId-
        derived `clientMessageId` and a spawn by its `clientAttemptId` receipt. */
     if (pending && pending.intent.error === null && pending.intent.clientRequestId === input.clientRequestId) {
-      return { write: false, result: { kind: "replay", seat: pending } };
+      if (!input.refreshMandate || !input.confirmsDesignation || pending.confirmsDesignation) return { write: false, result: { kind: "replay", seat: pending } };
+      const seat: OrchestratorSeat = { ...pending, mandate: input.mandate, promptVersion: input.promptVersion ?? null, confirmsDesignation: true };
+      if (typeof input.roleTable === "string") seat.roleTable = input.roleTable;
+      file.pending[project] = seat;
+      return { write: true, result: { kind: "replay", seat } };
     }
     let terminalized: OrchestratorSeatTerminalization | undefined;
     if (pending) {
@@ -711,6 +721,7 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginS
       ...(firstRun ? { firstRun: true as const } : {}),
       mandate: input.mandate,
       ...(typeof input.roleTable === "string" ? { roleTable: input.roleTable } : {}),
+      ...(input.confirmsDesignation ? { confirmsDesignation: true as const } : {}),
       promptVersion: input.promptVersion ?? null,
       predecessorConversationId: null,
       triggeredBy: input.triggeredBy ?? null,
@@ -1164,6 +1175,45 @@ export function orchestratorSeatForOrUnknown(project: string): { active: Orchest
   return { active: active ? cloneOrchestratorSeat(active) : null, pending: pending ? cloneOrchestratorSeat(pending) : null };
 }
 
+/** How long a successor keeps asking whether its designation has committed, and
+    how often. A commit normally follows the launch within minutes. One that
+    waits longer, for the end of the incumbent's turn, reaches the successor as
+    its first wake, so nobody has to keep a turn open for it. */
+export const DESIGNATION_RECHECK_SECONDS = 60;
+export const DESIGNATION_WAIT_MS = 15 * 60_000;
+
+/** Where the designation behind one request key stands, for the conversation
+    it launched. Only `committed` gives it the seat, and only `pending` is worth
+    asking about again. */
+export type DesignationStanding =
+  | { state: "committed" }
+  | { state: "pending"; recheckAfterSeconds: number; giveUpAt: string }
+  /** Still launching, past the wait. */
+  | { state: "late" }
+  | { state: "abandoned"; reason: "failed" | "superseded" | "missing"; error: string | null }
+  /** The seat record could not be read; says nothing either way. */
+  | { state: "unknown"; recheckAfterSeconds: number };
+
+/** `launchedAt`: when the launch under this key was admitted, for an intent
+    that waited before it was dispatched. */
+export function designationStanding(project: string, clientRequestId: string, now: number, launchedAt: string | null = null): DesignationStanding {
+  const file = readSeatParts(["slots", "revocations", "history"]);
+  if (!file) return { state: "unknown", recheckAfterSeconds: DESIGNATION_RECHECK_SECONDS };
+  const canonical = canonicalOrchestratorProject(project);
+  const active = file.seats[canonical];
+  if (active?.intent.clientRequestId === clientRequestId) return { state: "committed" };
+  const pending = file.pending[canonical];
+  if (pending?.intent.clientRequestId === clientRequestId) {
+    if (pending.intent.error !== null) return { state: "abandoned", reason: "failed", error: pending.intent.error };
+    if (active && pending.seatEpoch < active.seatEpoch) return { state: "abandoned", reason: "superseded", error: null };
+    const giveUpAt = Math.max(Date.parse(pending.designatedAt), Date.parse(launchedAt ?? pending.designatedAt)) + DESIGNATION_WAIT_MS;
+    return now < giveUpAt ? { state: "pending", recheckAfterSeconds: DESIGNATION_RECHECK_SECONDS, giveUpAt: new Date(giveUpAt).toISOString() } : { state: "late" };
+  }
+  const ended = file.history.findLast((entry) => entry.seat.project === canonical && entry.seat.intent.clientRequestId === clientRequestId);
+  if (ended) return { state: "abandoned", reason: ended.reason === "terminal_error" ? "failed" : "superseded", error: ended.seat.intent.error };
+  return { state: "abandoned", reason: "missing", error: null };
+}
+
 /** Active-seat evidence for the one-time identity migration. A missing store
  * is valid before any designation; unreadable or malformed durable evidence
  * must keep the migration marker open for a later retry. */
@@ -1241,6 +1291,68 @@ export function revokedOrchestratorSeatConversationsOrUnknown(
   const file = readSeatParts(["slots", "revocations"]);
   if (file === null) return null;
   return revokedOrchestratorSeatConversationsIn(file, resolveAlias);
+}
+
+/** Write standing of every conversation one record names, looked up by the id
+    each row was written with. */
+interface SeatWriteIndex {
+  /** Highest epoch an active seat names the conversation at. */
+  seated: Map<string, number>;
+  /** Its newest revocation. */
+  revoked: Map<string, OrchestratorRevocation>;
+}
+/* Keyed by the shared record itself: the store hands out another one the
+   moment the seats or the project aliases change, so an index is never stale
+   and an unchanged record is indexed once. */
+const seatWriteIndexes = new WeakMap<OrchestratorSeatFile, SeatWriteIndex>();
+
+function seatWriteIndex(file: OrchestratorSeatFile): SeatWriteIndex {
+  let index = seatWriteIndexes.get(file);
+  if (!index) {
+    index = { seated: new Map(), revoked: new Map() };
+    for (const seat of Object.values(file.seats)) {
+      if (seat.conversationId) index.seated.set(seat.conversationId, Math.max(index.seated.get(seat.conversationId) ?? 0, seat.seatEpoch));
+    }
+    for (const revocation of file.revocations) {
+      if (revocation.seatEpoch > (index.revoked.get(revocation.conversationId)?.seatEpoch ?? 0)) index.revoked.set(revocation.conversationId, revocation);
+    }
+    seatWriteIndexes.set(file, index);
+  }
+  return index;
+}
+
+/** Whether a conversation may write as far as the seats are concerned:
+    `revoked` names the project it held and who holds that now. */
+export type SeatWriteStanding =
+  | { kind: "clear" }
+  | { kind: "revoked"; project: string; successorConversationId: string | null }
+  | { kind: "unknown"; unreadable: readonly string[] };
+
+/**
+ * The standing of ONE conversation for WRITE authority (#5490), given every id
+ * the record may name it by. The cost is those ids, never the revocations.
+ *
+ * It differs from {@link revokedOrchestratorSeatConversationsOrUnknown} in one
+ * rule: a pending designation keeps a replaced seat's host alive, because
+ * retiring it would kill the seat being created, but it has given that
+ * conversation nothing yet, so here it stays revoked until the commit. A
+ * record that cannot be read, or that lacks a row nobody can read, proves no
+ * standing at all.
+ */
+export function orchestratorSeatWriteStanding(conversationIds: readonly string[]): SeatWriteStanding {
+  const { file, unreadable } = readOrchestratorSeatStore(["slots", "revocations"]);
+  if (!file || unreadable.length) return { kind: "unknown", unreadable };
+  const index = seatWriteIndex(file);
+  let seated = 0;
+  let revocation: OrchestratorRevocation | undefined;
+  for (const id of conversationIds) {
+    seated = Math.max(seated, index.seated.get(id) ?? 0);
+    const candidate = index.revoked.get(id);
+    if (candidate && candidate.seatEpoch > (revocation?.seatEpoch ?? 0)) revocation = candidate;
+  }
+  if (!revocation || revocation.seatEpoch < seated) return { kind: "clear" };
+  return { kind: "revoked", project: revocation.project,
+    successorConversationId: file.seats[revocation.project]?.conversationId ?? revocation.successorConversationId ?? null };
 }
 
 /* One cached read of slots and revocations, kept while the store signature

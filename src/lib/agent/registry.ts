@@ -12988,6 +12988,12 @@ export class AgentRegistry {
     }), { skipColdKeyInitialization: true });
   }
 
+  /** Every id this conversation is known by, its canonical one included, read
+      through the alias index: the cost is this conversation's own aliases. */
+  conversationIdentities(id: ViewerConversationId): readonly ViewerConversationId[] {
+    return this.readKeyed(file => conversationIdentities(file, id), { skipColdKeyInitialization: true });
+  }
+
   canonicalConversationId(id: ViewerConversationId): ViewerConversationId {
     const store = this.usesPagedInventory() ? this.sqliteStore : null;
     return this.readKeyed(file => store ? store.inventoryCanonicalId(id) as ViewerConversationId

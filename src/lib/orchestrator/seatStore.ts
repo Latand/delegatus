@@ -88,7 +88,10 @@ import {
  * no release target. Until then a read parses the legacy file as before.
  *
  * Writes run under the collection lease: the record is read fresh, a private
- * copy is changed, and only the rows that differ are written.
+ * copy is changed, and only the rows that differ are written. A seat or
+ * revocation row no reader can use is kept as it stands (#5490): it may be the
+ * proof that somebody was replaced, so only its repair, or a new seat for the
+ * same project, ends it.
  */
 
 export const ORCHESTRATOR_SEAT_COLLECTION = "orchestrator_seats";
@@ -362,6 +365,8 @@ interface CanonicalView {
   slotKeys: Map<string, string[]>;
   /** Why the record is unestablished, when it is. */
   unestablished: "gap" | "meta" | null;
+  /** Stored seat and revocation rows the read had to drop. */
+  unreadable: readonly string[];
 }
 
 function databaseIdentity(database: string): string | null {
@@ -371,7 +376,8 @@ function databaseIdentity(database: string): string | null {
 
 /** A stored row whose JSON does not parse, or does not name its own key,
     decodes to no value: the tolerant read drops it, the strict read refuses
-    the record, and the next write removes it, as a torn file used to be. */
+    the record, and the next write removes it, as a torn file used to be,
+    unless it held a seat or a revocation. */
 function decodeStored(row: { key: string; valueJson: string; rowRevision: number }): StoredRow {
   let value: unknown;
   try {
@@ -567,11 +573,14 @@ function buildView(snapshot: StoreSnapshot, resolve: ProjectResolver): Canonical
   const shaped = snapshotDocument(snapshot);
   let file: OrchestratorSeatFile | null = null;
   let unestablished: CanonicalView["unestablished"] = null;
+  const unreadable: string[] = [];
   if (shaped === "gap" || shaped === "meta") {
     unestablished = shaped;
   } else {
     file = performanceSpans.sync("orchestrator.seat-parse", () => normalizeOrchestratorSeatDocument(shaped.document, recorder.resolve, (section, element, index) => {
       keys.set(element, shaped.sources[section][index]!);
+    }, (section, source) => {
+      unreadable.push(section === "seats" ? `${SLOT_PREFIX.seats}${source}` : shaped.sources.revocations[Number(source)]!);
     }), snapshot.parts.size);
     for (const [key, { slot, project }] of shaped.slotRows) {
       const label = `${SLOT_PREFIX[slot]}${recorder.resolve(project)}`;
@@ -583,8 +592,14 @@ function buildView(snapshot: StoreSnapshot, resolve: ProjectResolver): Canonical
     parts: new Set(snapshot.parts.keys()),
     projects: [...recorder.seen.keys()],
     resolved: [...recorder.seen.values()],
-    file, keys, slotKeys, unestablished,
+    file, keys, slotKeys, unestablished, unreadable: reportUnreadable(unreadable),
   };
+}
+
+/** Said once per view, so the log names the rows a person has to repair. */
+function reportUnreadable(rows: string[]): readonly string[] {
+  if (rows.length) console.error(`[orchestrator seats] ${rows.length} stored seat rows cannot be read; agent writes wait until they are repaired: ${rows.join(", ")}`);
+  return rows;
 }
 
 /* --------------------------------------------------------- legacy reads */
@@ -636,15 +651,17 @@ function legacySnapshot(filePath: string): LegacySnapshot {
 
 function legacyView(snapshot: LegacySnapshot, resolve: ProjectResolver): CanonicalView {
   const recorder = resolverRecorder(resolve);
+  const unreadable: string[] = [];
   const file = snapshot.parsed === undefined
     ? emptyOrchestratorSeatFile()
     : snapshot.parsed === null ? null
-      : performanceSpans.sync("orchestrator.seat-parse", () => normalizeOrchestratorSeatDocument(snapshot.parsed, recorder.resolve), 1);
+      : performanceSpans.sync("orchestrator.seat-parse", () => normalizeOrchestratorSeatDocument(snapshot.parsed, recorder.resolve, undefined,
+        (section, source) => { unreadable.push(source === null ? section : `${section === "seats" ? SLOT_PREFIX.seats : SEQUENCE_PREFIX.revocations}${source}`); }), 1);
   return {
     parts: new Set(ALL_SEAT_PARTS),
     projects: [...recorder.seen.keys()],
     resolved: [...recorder.seen.values()],
-    file, keys: new WeakMap(), slotKeys: new Map(), unestablished: file === null ? "meta" : null,
+    file, keys: new WeakMap(), slotKeys: new Map(), unestablished: file === null ? "meta" : null, unreadable: reportUnreadable(unreadable),
   };
 }
 
@@ -657,6 +674,9 @@ export interface SeatStoreRead {
   signature: string | null;
   /** Null: the record could not be established. */
   file: OrchestratorSeatFile | null;
+  /** Seat and revocation rows of the parts asked for that could not be read.
+      `file` lacks them, so it proves nobody's standing while any is here. */
+  unreadable: readonly string[];
 }
 
 /** Whether the SQLite collection exists, i.e. the legacy file was imported. */
@@ -689,17 +709,17 @@ export function readOrchestratorSeatStore(parts: readonly SeatPart[]): SeatStore
         }
         snapshot.view = buildView(snapshot, resolve);
       }
-      return { signature: `sqlite:${database}:${snapshot.identity}:${snapshot.revision}`, file: snapshot.view!.file };
+      return { signature: `sqlite:${database}:${snapshot.identity}:${snapshot.revision}`, file: snapshot.view!.file, unreadable: snapshot.view!.unreadable };
     }
     // Three reads in a row moved past their own snapshot: answer unknown.
-    if (!absent) return { signature: null, file: null };
+    if (!absent) return { signature: null, file: null, unreadable: [] };
   } catch (error) {
     console.error("[orchestrator seats] the seat store could not be read", error instanceof Error ? error.message : String(error));
-    return { signature: null, file: null };
+    return { signature: null, file: null, unreadable: [] };
   }
   const legacy = legacySnapshot(filePath);
   if (!viewCurrent(legacy.view, parts, resolve)) legacy.view = legacyView(legacy, resolve);
-  return { signature: legacy.parsed === null ? null : `legacy:${filePath}:${legacy.signature}`, file: legacy.view.file };
+  return { signature: legacy.parsed === null ? null : `legacy:${filePath}:${legacy.signature}`, file: legacy.view.file, unreadable: legacy.view.unreadable };
 }
 
 /** The committed state's identity without reading any row, for cache keys:
@@ -799,6 +819,7 @@ interface WritableState {
   view: CanonicalView;
   meta: SeatMeta;
   stored: Map<string, StoredRow>;
+  resolve: ProjectResolver;
 }
 
 function writableState(database: string, resolve: ProjectResolver): WritableState {
@@ -818,7 +839,7 @@ function writableState(database: string, resolve: ProjectResolver): WritableStat
     const stored = new Map<string, StoredRow>();
     if (snapshot.meta) stored.set(snapshot.meta.key, snapshot.meta);
     for (const rows of snapshot.parts.values()) for (const row of rows) stored.set(row.key, row);
-    return { snapshot, view, meta, stored };
+    return { snapshot, view, meta, stored, resolve };
   }
   throw new FileTransactionBusyError("orchestrator seat state changed during the write");
 }
@@ -857,10 +878,16 @@ function rowsPatch(state: WritableState, file: OrchestratorSeatFile, keys: WeakM
     }
     if (state.stored.get(key)?.json !== rowJson(key, value)) records.push({ key, value });
   }
-  const deleteKeys = [...state.stored.keys()].filter((key) => !rows.has(key));
+  /* A row nobody can read is evidence until it is repaired (#5490). A seat row
+     ends with the next seat its project gets. */
+  const kept = new Set(state.view.unreadable.filter((key) => !key.startsWith(SLOT_PREFIX.seats)
+    || !file.seats[state.resolve(key.slice(SLOT_PREFIX.seats.length))]));
+  const keptTexts = new Set<string>();
+  for (const key of kept) seatTextDigests(state.stored.get(key)?.value, keptTexts);
+  const deleteKeys = [...state.stored.keys()].filter((key) => !rows.has(key) && !kept.has(key));
   for (const digest of state.snapshot.textKeys ?? []) {
     const key = `${TEXT_PREFIX}${digest}`;
-    if (!rows.has(key)) deleteKeys.push(key);
+    if (!rows.has(key) && !keptTexts.has(digest)) deleteKeys.push(key);
   }
   return { records, deleteKeys, addedRevocations: added.get("revocations") as OrchestratorRevocation[] };
 }
@@ -941,6 +968,8 @@ interface LegacySeatBody {
   mirrorOf: number | null;
   /** What the import dropped that the strict reader would have refused. */
   dropped: string | null;
+  /** Seat and revocation rows no reader can use, carried over as they stand. */
+  unreadable: { section: "seats" | "revocations"; project: string | null; value: unknown }[];
 }
 
 const asWritten: ProjectResolver = (project) => project;
@@ -980,12 +1009,31 @@ function parseLegacySeats(value: unknown): LegacySeatBody {
     throw new Error(`unsupported orchestrator seat schema: ${String(parsed.schemaVersion)}`);
   }
   const { raw, mirrorOf } = withoutMirrorMarker(parsed);
-  const file = normalizeOrchestratorSeatDocument(raw, asWritten);
+  const unreadable: LegacySeatBody["unreadable"] = [];
+  const file = normalizeOrchestratorSeatDocument(raw, asWritten, undefined, (section, source) => {
+    // A seat section that is no map names no project to keep a row for.
+    if (section === "seats" && source === null) return;
+    const rows = raw[section] as Record<string | number, unknown>;
+    unreadable.push({ section, project: section === "seats" ? String(source) : null, value: source === null ? rows : rows[source] });
+  });
   if (!file) throw new Error("orchestrator seat state could not be normalized");
   let dropped: string | null = null;
   try { strictOrchestratorSeatDocument(raw, asWritten); }
   catch { dropped = droppedRows(raw, file); }
-  return { raw, file, mirrorOf, dropped };
+  return { raw, file, mirrorOf, dropped, unreadable };
+}
+
+/** The unreadable rows of a legacy file as stored rows, less those `held`
+    already keeps, numbered after every row in `held`. */
+function unreadableRows(body: LegacySeatBody, held: ReadonlyMap<string, unknown>): SeatRow[] {
+  let seq = Math.max(-1, ...[...held.keys()].map((key) => Number(key.slice(key.indexOf(":") + 1))).filter(Number.isSafeInteger));
+  const known = new Set([...held.values()].map((value) => JSON.stringify(value)));
+  return body.unreadable.flatMap(({ section, project, value }) => {
+    const key = section === "seats" ? `${SLOT_PREFIX.seats}${project}` : sequenceKey(SEQUENCE_PREFIX.revocations, seq + 1);
+    if (held.has(key) || known.has(JSON.stringify(value))) return [];
+    if (section === "revocations") seq += 1;
+    return [{ key, value: value ?? null }];
+  });
 }
 
 function sameJson(left: unknown, right: unknown): boolean {
@@ -1124,7 +1172,9 @@ function mergeLegacySeats(filePath: string, body: LegacySeatBody, baseline: Stat
     if (next.history.length > ORCHESTRATOR_SEAT_HISTORY_CAP) next.history.splice(0, next.history.length - ORCHESTRATOR_SEAT_HISTORY_CAP);
     next.nextSeatEpoch = Math.max(next.nextSeatEpoch, incoming.nextSeatEpoch);
     const patch = rowsPatch(state, next, working.keys);
-    return { records: patch.records, deleteKeys: patch.deleteKeys };
+    const stands = new Map([...state.stored].map(([key, row]) => [key, row.value] as const));
+    for (const row of patch.records) stands.set(row.key, row.value);
+    return { records: [...patch.records, ...unreadableRows(body, stands)], deleteKeys: patch.deleteKeys };
   }, {
     fenceOwner: options.fenceOwner,
     ...(options.consumedSha256 ? { afterPersist: (db) => {
@@ -1178,7 +1228,11 @@ export function orchestratorSeatLegacyCollection(filePath = orchestratorSeatsLeg
     migrationId: MIGRATION_ID,
     legacyPath: filePath,
     parse: parseLegacySeats,
-    toRows: (body) => importRows(body.file),
+    toRows: (body) => {
+      const rows = importRows(body.file);
+      const held = new Map(rows.map((row) => [row.key, (row.value as SeatRow).value] as const));
+      return [...rows, ...unreadableRows(body, held).map((row) => ({ key: row.key, value: row, controllerActive: true }))];
+    },
     repairs: (body) => body.dropped,
     reconcile: (body, baseline, options) => mergeLegacySeats(filePath, body, baseline, options),
     mirrorBody: () => {
