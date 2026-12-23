@@ -1539,6 +1539,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (["stale-working", "task-summary"].includes(new URLSearchParams(location.search).get("scenario") ?? "")
     && ["/api/files", "/api/tasks"].includes(url.pathname)) return serverFetch(input, init);
 
+  if (new URLSearchParams(location.search).get("scenario") === "folder-picker"
+    && ["/api/projects/directories", "/api/resources"].includes(url.pathname)) return serverFetch(input, init);
   if (RUNTIME_PERF && url.pathname === "/api/runtime/snapshot") return serverFetch(input, init);
   const method = (init?.method ?? "GET").toUpperCase();
   if (WORKSPACES) {

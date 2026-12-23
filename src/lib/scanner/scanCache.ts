@@ -1006,19 +1006,39 @@ async function waitForCatalogMembership(
 
 /** The HTTP conversation catalog has the same discovery fence as files and
  * MCP snapshots. A test-injected catalog may deliberately have no filesystem
- * source; a null probe leaves it alone. */
-export async function refreshFileCatalogMembership(): Promise<void> {
+ * source; a null probe leaves it alone. True when the catalog covers the
+ * membership this read observed.
+ *
+ * A full scan can outlast its reader: with `waitMs` the caller gets false at
+ * that bound and serves the last completed catalog, while the shared scan runs
+ * on for the next read. */
+export async function refreshFileCatalogMembership({ waitMs }: { waitMs?: number } = {}): Promise<boolean> {
+  const refresh = reconcileFileCatalogMembership();
+  if (waitMs === undefined) return refresh;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, waitMs)); });
+  try {
+    return await Promise.race([refresh, bound]);
+  } finally {
+    clearTimeout(timer);
+    // A failure after the bound belongs to the shared scan, which records it.
+    void refresh.catch(() => undefined);
+  }
+}
+
+async function reconcileFileCatalogMembership(): Promise<boolean> {
   const slot = globalFileScanSlot();
   try {
     if (!slot.snapshot) {
       if (await probeFileCatalogMembership(slot) !== null) await completedFileScan();
-      return;
+      return true;
     }
-    await waitForCatalogMembership(slot);
+    return await waitForCatalogMembership(slot) === "checked";
   } catch (error) {
     // A source can become unavailable between the membership probe and the
     // scan. The HTTP list may still serve its last completed catalog.
     if (!isFileScanIncompleteError(error)) throw error;
+    return false;
   }
 }
 

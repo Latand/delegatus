@@ -23,11 +23,60 @@ from snapshot import snapshot
 from wire import VERSION, CHUNK, ProtocolError, Upload, frame, receive, pack, unpack, tree_id
 
 
-def runner(key):
-    """One host setting of this installation, read from runner.json beside `origin`."""
+RUNNER_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+def runners():
+    """Every runner of this installation by name, from runner.json beside `origin`.
+
+    The file holds one runner, {"ssh", "host", "hop"}, which is named "default",
+    or several: {"default": NAME, "runners": {NAME: {"ssh", "host", "hop"}, ...}}.
+    Answers the runners by name, in file order, and the default name; the table
+    is empty and the default None when the file is missing or invalid.
+    """
     try:
-        value = json.loads((LIB / "runner.json").read_text())[key]
-    except (OSError, LookupError, TypeError, ValueError):
+        cfg = json.loads((LIB / "runner.json").read_text())
+    except (OSError, ValueError):
+        return {}, None
+    if not isinstance(cfg, dict):
+        return {}, None
+    if "runners" not in cfg:
+        return {"default": cfg}, "default"
+    table = cfg["runners"]
+    if not isinstance(table, dict):
+        return {}, None
+    named = {k: v for k, v in table.items() if isinstance(k, str) and RUNNER_NAME.fullmatch(k)}
+    default = cfg.get("default")
+    return named, default if isinstance(default, str) and default in named else None
+
+
+def project_prefix():
+    """This client's project prefix from runner.json (`project_prefix`), or "" when it has none.
+
+    Several client hosts share a runner; the prefix keeps their caches apart
+    when two of them use the same project name. A malformed prefix stops the
+    client before it connects."""
+    try:
+        cfg = json.loads((LIB / "runner.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    value = cfg.get("project_prefix", "") if isinstance(cfg, dict) else ""
+    if value == "":
+        return ""
+    if not isinstance(value, str) or not RUNNER_NAME.fullmatch(value):
+        raise ValueError("dg-run installation has an invalid project_prefix in runner.json")
+    return value
+
+
+def runner(key, name=None):
+    """One host setting of the named runner, or of the default runner when no name is given."""
+    table, default = runners()
+    chosen = name or default
+    if name is not None and name not in table:
+        raise ValueError(f"dg-run installation has no runner {name!r} in runner.json")
+    try:
+        value = table[chosen][key]
+    except (LookupError, TypeError):
         value = None
     if not isinstance(value, str) or not value or value.startswith("-") or not value.isprintable():
         raise ValueError(f"dg-run installation has no valid runner {key!r} in runner.json")
@@ -37,13 +86,15 @@ def runner(key):
 def parse_args():
     p = argparse.ArgumentParser(
         prog="dg-run", description="Run a command on the private test machine via SSH.",
-        epilog="Examples: dg-run -- bun test   |   dg-run --net -- sh -c 'npm ci && npm test'   |   dg-run status   |   dg-run clean")
+        epilog="Examples: dg-run -- bun test   |   dg-run --net -- sh -c 'npm ci && npm test'   |   dg-run status   |   dg-run clean   |   dg-run -r NAME status   |   dg-run runners")
     p.add_argument("-C", "--dir", type=Path, default=Path.cwd(), help="source directory (default: current directory)")
     p.add_argument("-p", "--project", metavar="NAME", help="stable cache identity shared by the PC and work for this project")
+    p.add_argument("-r", "--runner", metavar="NAME", default=os.environ.get("DG_RUN_RUNNER") or None,
+                   help="runner host from runner.json (default: its default runner, or $DG_RUN_RUNNER); `dg-run runners` lists them")
     runtime = p.add_mutually_exclusive_group()
     runtime.add_argument("--image", default="localhost/dg-run:20261216", help="optional fully qualified container image, e.g. docker.io/library/rust:1")
     runtime.add_argument("--docker", action="store_true", help="run inside a disposable KVM guest with its own Docker daemon")
-    p.add_argument("--light", action="store_true", help="use a slot for smaller tests (2 CPUs, 4 GiB, no Docker VM)")
+    p.add_argument("--light", action="store_true", help="use a slot for smaller tests (2 CPUs and 4 GiB unless the runner sets its own caps, no Docker VM)")
     p.add_argument("--net", action="store_true", help="allow outbound networking for installs or tests")
     p.add_argument("--cache", action="append", default=[], metavar="DIRECTORY", help="persist a build or dependency directory within this project")
     p.add_argument("--no-cache", action="store_true", help="use an isolated one-use source and dependency cache")
@@ -51,7 +102,8 @@ def parse_args():
     p.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="exclude files in addition to .dgignore")
     p.add_argument("--only", action="append", default=[], metavar="PATH", help="send only this file or folder relative to the project (repeatable, keeps privacy filters)")
     p.add_argument("--tracked-only", action="store_true", help="Git tracked files only, including current edits")
-    p.add_argument("--timeout", type=int, default=3600, help="execution timeout in seconds (default 3600)")
+    p.add_argument("--timeout", type=int, default=None,
+                   help="execution timeout in seconds, up to 86400 (default $DG_RUN_TIMEOUT, else 3600); long suites set it per project")
     p.add_argument("--queue-timeout", type=int, metavar="SECONDS",
                    help="slot and cache wait budget, separate from execution (default 10800, --light 3600)")
     p.add_argument("--list", action="store_true", help="print the file list locally without sending it")
@@ -63,7 +115,7 @@ def parse_args():
     opts.action = "run"
     if opts.command and opts.command[0] == "--":
         opts.command.pop(0)
-    elif len(opts.command) == 1 and opts.command[0] in ("status", "clean", "prune"):
+    elif len(opts.command) == 1 and opts.command[0] in ("status", "clean", "prune", "runners"):
         opts.action = opts.command.pop()
     elif opts.command and opts.command[0] == "run":
         opts.command.pop(0)
@@ -75,8 +127,15 @@ def parse_args():
         p.error("run options cannot be combined with maintenance commands")
     if opts.no_cache and opts.clean_after:
         p.error('choose --no-cache or --clean-after, not both')
+    if opts.runner is not None and not RUNNER_NAME.fullmatch(opts.runner):
+        p.error("use lowercase letters, digits and dashes for the runner name")
     if opts.project is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", opts.project):
         p.error("use letters, digits, dashes, dots and underscores for the project name")
+    if opts.timeout is None:
+        configured = os.environ.get("DG_RUN_TIMEOUT") or "3600"
+        if not re.fullmatch(r"[0-9]{1,6}", configured):
+            p.error("DG_RUN_TIMEOUT must be a whole number of seconds")
+        opts.timeout = int(configured)
     if not 1 <= opts.timeout <= 86400:
         p.error("timeout must be between 1 and 86400 seconds")
     if opts.queue_timeout is None:
@@ -86,7 +145,7 @@ def parse_args():
     return opts
 
 
-def project_id(root, name, mode):
+def project_id(root, name, mode, prefix=""):
     if name:
         key = "shared:" + name
     else:
@@ -105,20 +164,22 @@ def project_id(root, name, mode):
                 key = mode + ":git:" + str(Path(parts[0]).resolve()) + "\0" + parts[1]
         except FileNotFoundError:
             pass
+    if prefix:
+        key = "client:" + prefix + "\0" + key
     return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
-def transport(mode):
+def transport(mode, name=None):
     opts = ["/usr/bin/ssh", "-T", "-S", "none", "-a", "-x", "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes",
             "-o", "UpdateHostKeys=no", "-o", "ClearAllForwardings=yes",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
-    target = opts + [runner("ssh"), "exec /usr/bin/python3 -IB /usr/local/lib/dg-run/serve.py"]
+    target = opts + [runner("ssh", name), "exec /usr/bin/python3 -IB /usr/local/lib/dg-run/serve.py"]
     if mode == "work":
         return target
     if mode == "pc":
         hop = "exec " + shlex.join(target)
-        return opts + [runner("hop"), "exec bash -lc " + shlex.quote(hop)]
+        return opts + [runner("hop", name), "exec bash -lc " + shlex.quote(hop)]
     raise ValueError("dg-run installation has no target")
 
 
@@ -177,13 +238,22 @@ def main():
     with contextlib.suppress(OSError):
         os.nice(6)
     start = time.monotonic()
+    if cfg.action == "runners":
+        table, default = runners()
+        for name in table:
+            try:
+                row = f"{name}\t{runner('ssh', name)}\t{runner('host', name)}"
+            except ValueError as exc:
+                row = f"{name}\tinvalid: {exc}"
+            print(row + ("\tdefault" if name == default else ""))
+        return 0 if table else 125
     mode = (LIB / "origin").read_text().strip()
     root = cfg.dir.resolve(strict=True)
     if cfg.action == "run" and (root == Path("/") or root in (Path.home(), Path(pwd.getpwuid(os.getuid()).pw_dir))):
         raise ValueError("choose a project directory instead of the entire home or filesystem")
     if not root.is_dir():
         raise ValueError("source must be a directory")
-    proj = project_id(root, cfg.project, mode)
+    proj = project_id(root, cfg.project, mode, project_prefix())
     rows, skipped = (snapshot(root, cfg.exclude, cfg.tracked_only, cfg.only) if cfg.action == "run" else ([], {}))
     if skipped.get("private_material") and not cfg.json:
         print("dg-run: files with possible embedded credentials were omitted", file=sys.stderr)
@@ -201,9 +271,9 @@ def main():
     if cfg.action == "run" and not cfg.json:
         print(f"dg-run: {len(rows)} files, skipped {skipped}, tree {tree[:12]}", file=sys.stderr, flush=True)
     # Every runner setting is read before connecting, so a broken runner.json starts no job.
-    host = runner("host")
+    host = runner("host", cfg.runner)
     # No command, filename, key material or project content is sent as SSH arguments.
-    child = subprocess.Popen(transport(mode), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    child = subprocess.Popen(transport(mode, cfg.runner), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              start_new_session=True)
     sent = False
     try:
