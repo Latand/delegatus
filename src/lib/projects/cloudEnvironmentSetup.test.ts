@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { deriveRepositorySetup, generatedRepositorySetup, readRepositorySetup, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
+import { carriesRootSetup, deriveRepositorySetup, generatedRepositorySetup, nestedListingUnavailable, readRepositorySetup, retainNestedLockfiles, setupMarker, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -227,7 +228,7 @@ test("rust-toolchain.toml and rust-toolchain pin Rust, and a Cargo root with no 
   expect(toolVersions.reason).toBeNull(); expect(toolVersions.steps).toEqual(["Rust 1.85.0 on the system PATH"]);
 });
 
-test("floating, conflicting and shell-shaped Rust declarations refuse setup and never reach the script", () => {
+test("floating, conflicting and shell-shaped Rust declarations are skipped whole and never reach the script", () => {
   const refused: RepositorySetupFiles[] = [
     { "rust-toolchain.toml": rustToml('channel = "nightly"') }, { "rust-toolchain.toml": rustToml('channel = "beta"') },
     { "rust-toolchain": "stable\nnightly\n" }, { "rust-toolchain.toml": rustToml('channel = "1.85.0"\npath = "/opt/rust"') },
@@ -240,14 +241,17 @@ test("floating, conflicting and shell-shaped Rust declarations refuse setup and 
   ];
   for (const files of refused) {
     const setup = deriveRepositorySetup({ ...files, ".bun-version": "1.4.0" });
-    expect(setup.reason, JSON.stringify(files)).not.toBeNull();
-    for (const value of ["touch /tmp/owned", "$(id)", "/opt/rust", "complete", "nightly\n"]) expect(setup.installScript).not.toContain(value);
+    expect(setup.reason, JSON.stringify(files)).toBeNull();
+    expect(setup.skipped.join("; "), JSON.stringify(files)).toMatch(/Rust|rust-toolchain/);
+    expect(setup.installScript).toBe(deriveRepositorySetup({ ".bun-version": "1.4.0" }).installScript);
+    // With nothing else to set up, the refusal names the unusable declaration.
+    expect(deriveRepositorySetup(files).reason).toContain(setup.skipped[0]!);
   }
   const same = { "rust-toolchain.toml": rustToml('channel = "1.85.0"'), "rust-toolchain": rustToml('channel = "1.85.0"') };
   expect(deriveRepositorySetup(same).reason).toBeNull();
 });
 
-test(".python-version and .tool-versions pin Python for uv and refuse anything inexact", () => {
+test(".python-version and .tool-versions pin Python for uv and skip anything inexact", () => {
   const minor = deriveRepositorySetup({ ".python-version": "3.14\n" });
   expect(minor.reason).toBeNull(); expect(minor.steps).toEqual(["Python 3.14 on the system PATH"]);
   expect(minor.installScript).toContain('"$uv_bin" python install 3.14');
@@ -259,9 +263,10 @@ test(".python-version and .tool-versions pin Python for uv and refuse anything i
   expect(deriveRepositorySetup({ ".bun-version": "1.4.0" }).installScript).not.toContain("uv_bin");
   for (const value of ["system", "3", "pypy3.10", "3.14\n3.12\n", "3.14$(id)", ""]) {
     const setup = deriveRepositorySetup({ ".python-version": value, ".bun-version": "1.4.0" });
-    expect(setup.reason, value).toContain("Python"); expect(setup.installScript).not.toContain("python install");
+    expect(setup.reason, value).toBeNull(); expect(setup.skipped.join("; "), value).toContain("Python");
+    expect(setup.installScript).toBe(deriveRepositorySetup({ ".bun-version": "1.4.0" }).installScript);
   }
-  expect(deriveRepositorySetup({ ".python-version": "3.14", ".tool-versions": "python 3.13.0\n" }).reason).toContain("conflicting Python");
+  expect(deriveRepositorySetup({ ".python-version": "3.14", ".tool-versions": "python 3.13.0\n", ".bun-version": "1.4.0" }).skipped).toEqual(["Repository declares conflicting Python version pins"]);
 });
 
 test("a repository package list adds verified distribution packages and nothing else", () => {
@@ -273,13 +278,13 @@ test("a repository package list adds verified distribution packages and nothing 
   expect(deriveRepositorySetup({ ".delegatus/apt-packages": "postgresql-client\n" }).reason).toBeNull();
   for (const name of ["x; reboot", "$(id)", "Upper", "-oAPT::Update", "a", "with space"]) {
     const refused = deriveRepositorySetup({ ".delegatus/apt-packages": `postgresql-client\n${name}\n`, ".bun-version": "1.4.0" });
-    expect(refused.reason, name).toContain("invalid package");
-    expect(refused.installScript).toContain("--no-install-recommends postgresql-client\n");
+    expect(refused.reason, name).toBeNull(); expect(refused.skipped, name).toEqual([".delegatus/apt-packages names an invalid package"]);
+    expect(refused.installScript).not.toContain("apt-get");
   }
   const many = Array.from({ length: 33 }, (_, index) => `package-${String(index).padStart(2, "0")}`).join("\n");
   const bounded = deriveRepositorySetup({ ".delegatus/apt-packages": many, ".bun-version": "1.4.0" });
-  expect(bounded.reason).toContain("more than 32");
-  expect(bounded.installScript).not.toContain("package-32");
+  expect(bounded.reason).toBeNull(); expect(bounded.skipped[0]).toContain("more than 32");
+  expect(bounded.installScript).not.toContain("package-");
 });
 
 test("lockfiles in subdirectories get their own frozen install, bounded and only when safe", () => {
@@ -290,9 +295,9 @@ test("lockfiles in subdirectories get their own frozen install, bounded and only
   expect(setup.installScript).toContain('(cd "web" && bun install --frozen-lockfile)');
   expect(setup.installScript).toContain('(cd "apps/admin" && bun install --frozen-lockfile)');
   // A nested Bun lockfile needs the root Bun pin, like a root one does.
-  expect(deriveRepositorySetup({ "web/bun.lock": "" }).reason).toContain("Bun version pin");
-  expect(deriveRepositorySetup({ ".node-version": "22.16.0", "web/pnpm-lock.yaml": "" }).reason).toContain("pnpm packageManager pin for web");
-  expect(deriveRepositorySetup({ ".bun-version": "1.4.0", "web/bun.lock": "", "web/yarn.lock": "" }).reason).toContain("conflicting package-manager lockfiles in web");
+  expect(deriveRepositorySetup({ "web/bun.lock": "", ".node-version": "22.16.0" }).skipped).toEqual(["Repository declares no exact Bun version pin for web"]);
+  expect(deriveRepositorySetup({ ".node-version": "22.16.0", "web/pnpm-lock.yaml": "" }).skipped).toEqual(["Repository declares no exact pnpm packageManager pin for web"]);
+  expect(deriveRepositorySetup({ ".bun-version": "1.4.0", "web/bun.lock": "", "web/yarn.lock": "" }).skipped).toEqual(["Repository has conflicting package-manager lockfiles in web"]);
   const pnpm = deriveRepositorySetup({ ".node-version": "22.16.0", "package.json": '{"packageManager":"pnpm@10.1.0"}', "web/pnpm-lock.yaml": "" });
   expect(pnpm.reason).toBeNull(); expect(pnpm.installScript).toContain('(cd "web" && pnpm install --frozen-lockfile)');
   for (const unsafe of ["node_modules/pkg/bun.lock", "a b/bun.lock", ".hidden/bun.lock", "$(id)/bun.lock", "a/b/c/bun.lock", "vendor/x/bun.lock", "../bun.lock"]) {
@@ -302,8 +307,8 @@ test("lockfiles in subdirectories get their own frozen install, bounded and only
   }
   const crowded = Object.fromEntries(Array.from({ length: 9 }, (_, index) => [`app${index}/bun.lock`, ""]));
   const bounded = deriveRepositorySetup({ ".bun-version": "1.4.0", ...crowded });
-  expect(bounded.reason).toContain("more than 8");
-  expect(bounded.installScript).not.toContain("app8");
+  expect(bounded.reason).toBeNull(); expect(bounded.skipped[0]).toContain("more than 8");
+  expect(bounded.installScript).toContain('(cd "app7"'); expect(bounded.installScript).not.toContain("app8");
 });
 
 test("a repository with only a Rust, Python or package declaration needs no JavaScript pin", () => {
@@ -340,8 +345,52 @@ test("snapshot reads Rust and Python pins, the package list and nested lockfiles
   expect(deriveRepositorySetup({ ...full, ".bun-version": "1.4.0" }).reason).toBeNull();
   for (const recursive of ["truncated", "fails"] as const) {
     const partial = await run(recursive);
-    expect(Object.keys(partial).sort()).toEqual([".delegatus/apt-packages", ".python-version", "Cargo.toml", "rust-toolchain.toml"]);
+    expect(Object.keys(partial).sort()).toEqual([".delegatus/apt-packages", ".python-version", nestedListingUnavailable, "Cargo.toml", "rust-toolchain.toml"].sort());
   }
+});
+
+test("extra declarations that are no readable file are skipped, while a root manifest still refuses the snapshot", async () => {
+  const sha = "a".repeat(40);
+  const read = (entries: Record<string, unknown>[], directory: unknown = { truncated: false, tree: [] }) => readRepositorySetup("sample/project", "main", () => {}, async args => {
+    const endpoint = args[1]!;
+    if (endpoint.includes("/commits/")) return JSON.stringify({ sha });
+    if (endpoint.includes("/blobs/")) return JSON.stringify({ encoding: "base64", content: Buffer.from("1.4.0").toString("base64") });
+    if (endpoint.endsWith("?recursive=1")) return JSON.stringify({ truncated: false, tree: [] });
+    if (endpoint.endsWith("d".repeat(40))) return JSON.stringify(directory);
+    return JSON.stringify({ truncated: false, tree: [{ path: ".bun-version", type: "blob", mode: "100644", sha, size: 5 }, ...entries] });
+  });
+  const root = deriveRepositorySetup({ ".bun-version": "1.4.0" }).installScript;
+  const symlink = { type: "blob", mode: "120000", sha, size: 5 }, large = { type: "blob", mode: "100644", sha, size: 65537 }, folder = { type: "tree", mode: "040000", sha };
+  for (const path of ["rust-toolchain", "rust-toolchain.toml", ".python-version"]) for (const shape of [symlink, large, folder]) {
+    // A Cargo root must not fall back to stable beside a pin nobody could read.
+    const setup = deriveRepositorySetup(await read([{ path, ...shape }, { path: "Cargo.toml", type: "blob", mode: "100644", sha, size: 9 }].slice(0, path === ".python-version" ? 1 : 2)));
+    expect(setup.reason).toBeNull(); expect(setup.skipped, path).toHaveLength(1); expect(setup.installScript).toBe(root);
+  }
+  for (const shape of [symlink, folder]) expect(deriveRepositorySetup(await read([{ path: "Cargo.toml", ...shape }])).installScript).toBe(root);
+  const packages = { path: ".delegatus", type: "tree", mode: "040000", sha: "d".repeat(40) };
+  for (const directory of [{ truncated: true, tree: [] }, { truncated: false, tree: [{ path: "apt-packages", ...symlink }] }]) {
+    const setup = deriveRepositorySetup(await read([packages], directory));
+    expect(setup.skipped).toHaveLength(1); expect(setup.installScript).toBe(root);
+  }
+  await expect(read([{ path: ".nvmrc", ...symlink }])).rejects.toThrow("invalid setup file");
+});
+
+test("the root setup is read back out of an intact script only, and retained lockfiles pass the listing's own checks", () => {
+  const root = { ".bun-version": "1.4.0", "bun.lock": "" };
+  const alone = deriveRepositorySetup(root).installScript, everything = deriveRepositorySetup({ ...root, ...polyglot }).installScript;
+  expect(everything).not.toBe(alone);
+  for (const script of [alone, everything]) for (const derived of [alone, everything]) expect(carriesRootSetup(script, derived)).toBe(true);
+  expect(carriesRootSetup(deriveRepositorySetup({ ...root, ".bun-version": "1.4.1" }).installScript, everything)).toBe(false);
+  expect(carriesRootSetup(everything + "echo edited\n", everything)).toBe(false);
+  expect(carriesRootSetup("echo operator\n", alone)).toBe(false);
+  const unavailable = { ...root, [nestedListingUnavailable]: "" };
+  expect(deriveRepositorySetup(retainNestedLockfiles(unavailable, everything)).installScript).toBe(deriveRepositorySetup({ ...root, "web/bun.lock": "" }).installScript);
+  for (const script of [undefined, "echo operator\n", everything + "\n"]) expect(retainNestedLockfiles(unavailable, script)).toBe(unavailable);
+  expect(retainNestedLockfiles(root, everything)).toBe(root);
+  // A checksum anyone can compute buys a forged script nothing.
+  const body = '(cd "$(id)" && bun install --frozen-lockfile)\n(cd "../up" && bun install; reboot)\n(cd "ok" && bun install; reboot)\n';
+  const forged = `${setupMarker}\n# sha256:${createHash("sha256").update(body).digest("hex")}\n${body}`;
+  expect(deriveRepositorySetup(retainNestedLockfiles(unavailable, forged)).installScript).toBe(deriveRepositorySetup({ ...root, "ok/bun.lock": "" }).installScript);
 });
 
 test("a lost authority stops the nested lockfile listing instead of being treated as an unavailable listing", async () => {

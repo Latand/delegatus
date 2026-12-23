@@ -12,7 +12,7 @@ import { initializeStateCollectionsAsync, readStateCollectionRevision, SqliteSta
 import { CloudEnvironmentError, CloudEnvironmentMutationRefused, configurationId, ENVIRONMENT_REASONS, openCloudEnvironmentBackend, type EnvironmentConfiguration } from "@/lib/pipelines/cloudEnvironmentClient";
 import type { HostedCloudDependencies } from "@/lib/pipelines/cloudHostedClient";
 import { readCloudRunSetup } from "./cloudRunSetupImport";
-import { deriveRepositorySetup, readRepositorySetup, generatedRepositorySetup, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
+import { carriesRootSetup, deriveRepositorySetup, readRepositorySetup, retainNestedLockfiles, generatedRepositorySetup, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
 
 export type CloudEnvironmentDependencies = HostedCloudDependencies & {
   repositorySetup?: (repository: string, ref: string, guard: () => void) => Promise<RepositorySetupFiles>;
@@ -117,8 +117,11 @@ export function cloudEnvironmentSelection(project: string, accountId: string): {
   return { environmentId: legacy, source: legacy ? "project-override" : "automatic", revision: override?.revision ?? 0 };
 }
 export function cloudEnvironmentChoiceFingerprint(project: string, accountId: string): string { return JSON.stringify(cloudEnvironmentSelection(project, accountId)); }
-function setupFailureReason(binding: CloudEnvironmentBinding): string | undefined {
-  return binding.code === "setup_pin_missing" || binding.code === "setup_script_missing" ? binding.setupReason : undefined;
+/** Setup text fits its persisted field however many steps a repository declares. */
+const setupText = (text: string, limit = 1800) => text.length > limit ? `${text.slice(0, limit)}… (more omitted)` : text;
+/** Why setup refused readiness, or what a ready environment goes without. */
+function setupReasonOf(binding: CloudEnvironmentBinding): string | undefined {
+  return binding.state === "ready" || binding.code === "setup_pin_missing" || binding.code === "setup_script_missing" ? binding.setupReason : undefined;
 }
 function projection(binding: CloudEnvironmentBinding): CloudEnvironmentProjection {
   const choice = cloudEnvironmentSelection(binding.project, binding.accountId);
@@ -127,7 +130,7 @@ function projection(binding: CloudEnvironmentBinding): CloudEnvironmentProjectio
     environmentId: stale ? choice.environmentId || null : binding.environmentId, revision: binding.revision, accountVersion: binding.accountVersion,
     state: stale ? "discovering" : binding.state, code: stale ? null : binding.code, validatedAt: stale ? null : binding.validatedAt,
     retryAt: binding.retryAt, deadlineAt: binding.deadlineAt, retries: binding.retries,
-    source: choice.source, overrideRevision: choice.revision, reason: stale ? null : setupFailureReason(binding) ?? (binding.code ? ENVIRONMENT_REASONS[binding.code] : null) };
+    source: choice.source, overrideRevision: choice.revision, reason: stale ? null : setupReasonOf(binding) ?? (binding.code ? ENVIRONMENT_REASONS[binding.code] : null) };
 }
 /** Indexed project page. Reads neither initialize storage nor contact Cloud. */
 export function readCloudEnvironmentBindings(project: string, options: { accountId?: string; after?: string; limit?: number } = {}) {
@@ -296,7 +299,7 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     await checkpoint({ environmentId: null, setup: { intent: digest(JSON.stringify([saved.setup.intent, saved.revision, code])) }, state: "discovering",
       template: undefined, code: null, validatedAt: null, retryAt: 0, deadlineAt: now() + 10 * 60_000, retries: 0 });
   };
-  if (saved.state === "unavailable" && now() < saved.retryAt) return { state: "unavailable", reason: setupFailureReason(saved) ?? `Codex Cloud: ${ENVIRONMENT_REASONS[saved.code ?? "configuration_invalid"]} (${saved.code})` };
+  if (saved.state === "unavailable" && now() < saved.retryAt) return { state: "unavailable", reason: setupReasonOf(saved) ?? `Codex Cloud: ${ENVIRONMENT_REASONS[saved.code ?? "configuration_invalid"]} (${saved.code})` };
   if (saved.retryAt > now() && saved.state !== "ready") return { state: "pending", retryAt: saved.retryAt, reason: "Cloud environment approval is pending" };
   let backend: Awaited<ReturnType<typeof openCloudEnvironmentBackend>> | undefined;
   let setupSteps: string[] = [];
@@ -306,7 +309,9 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     try { files = await (dependencies?.repositorySetup ?? readRepositorySetup)(repository, ref, guard); }
     catch { guard(); throw new CloudEnvironmentError("repository_setup_unavailable"); }
     guard();
-    const derived = deriveRepositorySetup(files);
+    // Without a nested listing, the script this row last put in place, or is
+    // putting in place, says which nested installs to keep.
+    let derived = deriveRepositorySetup(retainNestedLockfiles(files, saved.template?.installScript));
     setupSteps = derived.steps;
     if (derived.reason) {
       await checkpoint({ setupReason: derived.reason });
@@ -324,21 +329,31 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     if (!saved.principal) await checkpoint({ principal: backend.principal });
     const matches = async (config: EnvironmentConfiguration) => config.ref === ref && (await backend!.repository(config.repositoryId)).name === repository;
     const ready = async (config: EnvironmentConfiguration): Promise<CloudEnvironmentPreparation> => {
-      guard(); await checkpoint({ environmentId: config.id, state: "ready", code: null, validatedAt: now(), retryAt: now() + 24 * 60 * 60_000,
+      guard();
+      const missing = derived.extras.filter(extra => !config.installScript?.includes(extra.lines)).map(extra => extra.step);
+      const notes = [...missing.length ? [`Recommended setup missing from the selected environment: ${missing.join("; ")}`] : [],
+        ...derived.skipped.length ? [`Skipped setup: ${derived.skipped.join("; ")}`] : []].map(note => setupText(note, 900));
+      await checkpoint({ environmentId: config.id, state: "ready", setupReason: notes.join("; ") || undefined, code: null, validatedAt: now(), retryAt: now() + 24 * 60 * 60_000,
         template: templateSchema.parse({ ...(config.installScript ? { installScript: config.installScript } : {}), ...(config.startSkill ? { startSkill: config.startSkill } : {}),
           ...(config.networkPolicy ? { networkPolicy: config.networkPolicy } : {}) }),
-        setup: { ...saved.setup, configId: config.id, configurationRevision: config.revision, scriptHash: digest(derived.installScript) } });
+        setup: { ...saved.setup, configId: config.id, configurationRevision: config.revision, scriptHash: digest(config.installScript ?? "") } });
       return { state: "ready", environmentId: config.id, selection, revision: saved.revision, principal: saved.principal! };
     };
+    // The script under approval is the one in place from here on, so a listing
+    // that fails before the approval ends cannot change it.
+    const pendingTemplate = () => ({ ...saved.template, installScript: derived.installScript });
     const consider = async (config: EnvironmentConfiguration): Promise<CloudEnvironmentPreparation | null> => {
       guard();
+      if (!saved.template?.installScript) derived = deriveRepositorySetup(retainNestedLockfiles(files, config.installScript));
+      // An operator's selection needs the root setup; the rest is a recommendation.
+      if (choice.environmentId && config.ready && carriesRootSetup(config.installScript ?? "", derived.installScript)) return ready(config);
       if (config.installScript !== derived.installScript) {
         if (config.installScript?.trim() && !generatedRepositorySetup(config.installScript)) {
-          await checkpoint({ setupReason: `Operator installScript preserved. Required setup: ${derived.steps.join("; ")}` });
+          await checkpoint({ setupReason: setupText(`Operator installScript preserved. Required setup: ${derived.steps.join("; ")}`) });
           throw new CloudEnvironmentError("setup_script_missing");
         }
         if (choice.environmentId) {
-          await checkpoint({ setupReason: `Selected environment requires setup: ${derived.steps.join("; ")}` });
+          await checkpoint({ setupReason: setupText(`Selected environment requires setup: ${derived.steps.join("; ")}`) });
           throw new CloudEnvironmentError("setup_script_missing");
         }
         // A ready version's completed receipt cannot approve the new setup.
@@ -399,10 +414,10 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
       finally { store?.close(); }
       // A copied hand-written script remains authoritative and is never replaced.
       if (template?.installScript?.trim() && !generatedRepositorySetup(template.installScript)) {
-        await checkpoint({ setupReason: `Operator installScript preserved. Required setup: ${derived.steps.join("; ")}` });
+        await checkpoint({ setupReason: setupText(`Operator installScript preserved. Required setup: ${derived.steps.join("; ")}`) });
         throw new CloudEnvironmentError("setup_script_missing");
       }
-      await checkpoint({ state: "creating", setup: { ...saved.setup, createDispatched: true, scriptHash: digest(derived.installScript) } });
+      await checkpoint({ state: "creating", template: pendingTemplate(), setup: { ...saved.setup, createDispatched: true, scriptHash: digest(derived.installScript) } });
       const configId = await backend.create(`delegatus-${saved.setup.intent}`, target.id, ref, { ...template, installScript: derived.installScript }).catch(async error => {
         // Only this mutation's confirmed refusal releases its dispatch marker.
         // Record it even if authority changed while the provider was replying.
@@ -421,7 +436,7 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     if (!saved.setup.draftId && config.draft) {
       const existingDraft = await backend.inspectDraft(configId, config.draft.draftId, config.draft.environmentId);
       if (existingDraft.installScript.trim() && !generatedRepositorySetup(existingDraft.installScript)) {
-        await checkpoint({ setupReason: `Operator draft installScript preserved. Required setup: ${derived.steps.join("; ")}` });
+        await checkpoint({ setupReason: setupText(`Operator draft installScript preserved. Required setup: ${derived.steps.join("; ")}`) });
         throw new CloudEnvironmentError("setup_script_missing");
       }
       await checkpoint({ state: "approving", setup: { ...saved.setup, draftId: config.draft.draftId,
@@ -444,7 +459,7 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     const draftId = saved.setup.draftId!;
     if (!saved.setup.operationId) {
       const revision = await backend.configureDraft(configId, draftId, derived.installScript); guard();
-      await checkpoint({ setup: { ...saved.setup, draftRevision: revision } });
+      await checkpoint({ template: pendingTemplate(), setup: { ...saved.setup, draftRevision: revision } });
       const approvalKey = saved.setup.approvalAttempt ? digest(JSON.stringify([saved.setup.intent, saved.setup.approvalAttempt])) : saved.setup.intent;
       const operationId = await backend.begin(configId, draftId, revision, approvalKey);
       await checkpoint({ setup: { ...saved.setup, operationId } }, true); guard();
@@ -487,8 +502,8 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
       : saved.setup;
     await checkpoint({ setup, state: "unavailable", code: safe.code, retries,
       ...(safe.code !== "setup_pin_missing" && safe.code !== "setup_script_missing" ? { setupReason: undefined } : {}),
-      ...(safe.code === "setup_script_missing" && !saved.setupReason ? { setupReason: `Operator draft installScript preserved. Required setup: ${setupSteps.join("; ")}` } : {}),
+      ...(safe.code === "setup_script_missing" && !saved.setupReason ? { setupReason: setupText(`Operator draft installScript preserved. Required setup: ${setupSteps.join("; ")}`) } : {}),
       retryAt: now() + (retries >= 3 || safe.code === "setup_deadline_exceeded" ? 15 * 60_000 : 2000 * 2 ** (retries - 1)) });
-    return { state: "unavailable", reason: setupFailureReason(saved) ?? safe.message };
+    return { state: "unavailable", reason: setupReasonOf(saved) ?? safe.message };
   } finally { backend?.close(); }
 }

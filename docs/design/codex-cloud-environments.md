@@ -71,12 +71,30 @@ Conflicting lockfile families and unpinned pnpm or Yarn also refuse readiness.
 
 The same setup provisions the rest of a polyglot repository from its root
 declarations; each value is checked against an allowlist before it reaches the
-script, and every step is verified like the Bun step under `env -i`:
+script, and every step is verified like the Bun step under `env -i`.
+
+These declarations never take readiness away from a repository whose root setup
+(the Bun and Node pins, package manager and root lockfile above) is valid. One
+that cannot be used is left out of the script whole and reported as skipped.
+Only a repository with nothing else to set up is refused for it. An environment
+the operator selected needs the root setup only: an intact generated script
+that carries it stays accepted, and additional steps it lacks are reported as
+recommended. To tell the two apart, each additional step sits between marker
+comments in the generated script. An automatic environment is repaired to the
+full script through one approval.
+
+A ready binding shows this in its `reason`, as `Skipped setup: …` and
+`Recommended setup missing from the selected environment: …`. The project
+settings response, `GET /api/projects/cloud-environments` and the
+`codex_cloud_environment` tool return it. A binding with nothing to report has
+no reason. The settings page does not render it.
+
+The additional declarations are:
 
 - **Rust.** `rust-toolchain.toml` or `rust-toolchain` (channel, `minimal` or
   `default` profile, components, targets) and `.tool-versions` `rust`. A channel
   is `stable`, `X.Y`, `X.Y.Z` or `nightly-YYYY-MM-DD`; undated `beta` and
-  `nightly`, a `path` toolchain and conflicting files refuse readiness. A root
+  `nightly`, a `path` toolchain and conflicting files skip Rust. A root
   `Cargo.toml` with no pin installs `stable`, the one place a floating release
   is accepted. rustup installs into `/usr/local/rustup` and the toolchain's
   binaries are linked into `/usr/local/bin`, so a task needs no rustup home.
@@ -84,18 +102,28 @@ script, and every step is verified like the Bun step under `env -i`:
 - **Python.** `.python-version` (one `X.Y` or `X.Y.Z` line) and `.tool-versions`
   `python`, installed with `uv python install` into `/usr/local/share/uv/python`
   and linked as `python`, `python3` and `python3.X`. `uv` is taken from the image.
+  Anything inexact, several versions or conflicting files skip Python.
 - **Other `.tool-versions` entries** are not read; only bun, nodejs, python and
   rust are. This is deferred, not refused.
 - **Lockfiles in subdirectories.** One recursive tree read, only when the root
   has directories, finds lockfiles one or two directories deep (not under
   `node_modules`, `vendor`, `third_party`, build output or fixture directories,
   and not dot directories). Each runs its frozen install in its own directory,
-  at most eight; more refuse readiness. An incomplete listing adds none. Nested
-  Bun needs the root Bun pin, and pnpm or Yarn need the root `packageManager`.
+  at most eight; the rest are skipped. Nested Bun and npm need the root Bun or
+  Node pin, and pnpm or Yarn need the root `packageManager`; a directory without
+  its pin, or with two lockfile families, is skipped.
+  A failed or truncated listing is unavailable, which differs from finding no
+  lockfiles: the nested installs of the script in place, or of the one awaiting
+  approval, are kept, so an outage starts no approval and refuses nothing.
 - **System packages.** `.delegatus/apt-packages` lists Debian package names, one
-  per line with `#` comments, at most 32. They install with `apt-get` before
+  per line with `#` comments, at most 32; an invalid or longer list is skipped.
+  They install with `apt-get` before
   the toolchains and each is checked with `dpkg-query`. Versions are the
   distribution's; there is no pin.
+
+An additional file that is a symbolic link, a directory or larger than 64 KiB is
+skipped too. A failed request for one fails the snapshot like any other read and
+is retried, because its content is unknown.
 
 A hand-written script is still preserved and
 still blocks readiness: an operator-approved custom script mode is deferred.
@@ -110,7 +138,7 @@ fields remain with the provider. The script checksum distinguishes intact
 generated setup from operator edits. A hand-written script or an edited
 generated script is preserved, and readiness names the required setup steps.
 Explicit environment selections remain authoritative and require their owner
-to supply missing setup. Approval failures retain their existing typed reason
+to supply missing root setup. Approval failures retain their existing typed reason
 and never establish readiness.
 
 ### Preparation callers
