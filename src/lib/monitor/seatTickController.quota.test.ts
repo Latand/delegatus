@@ -367,9 +367,9 @@ if (RESTARTED) {
       await seat.tick();
       expect(seat.continuations).toHaveLength(1);
       if (how === "operator control") {
-        seat.ports.delivery = async () => "pending";
+        seat.ports.delivery = async () => "pending" as const;
         await cancelSeatQuotaOnControl(conversationId);
-      } else seat.ports.delivery = async () => "failed";
+      } else seat.ports.delivery = async () => "failed" as const;
       setSystemTime(now += 5 * MINUTE);
       await seat.tick();
       expect(readSeatQuotaObligation(PROJECT)?.state).toBe("cancelled");
@@ -398,7 +398,7 @@ if (RESTARTED) {
         expect((await seat.tick())?.verdict).toBe("refused");
       }
     };
-    const stopped = { forms: claude ? [form === "answered" ? "answered" : "requested"] : [], operator: claude ? [] : ["stopped"], legatus: ["stopped"] };
+    const stopped: ReturnType<typeof notices> = { forms: claude ? [form === "answered" ? "answered" : "requested"] : [], operator: claude ? [] : ["stopped"], legatus: ["stopped"] };
     try {
       seatLegatus();
       seat.turn("first", NOW - MINUTE, "answered");
