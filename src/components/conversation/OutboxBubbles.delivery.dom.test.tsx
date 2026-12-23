@@ -708,7 +708,10 @@ test("operator delivery evidence follows adoption and a late check only reads th
     await draw(true);
     expect(host.querySelector("[data-message-row]")).toBe(node);
     expect(host.querySelector("[data-operator-delivery=accepted]")).not.toBeNull();
-    expect(host.querySelector("[data-waiting-turn]")).not.toBeNull();
+    /* A wait for the turn reads as a queue, in words beside the time. */
+    expect(host.querySelector("[data-waiting-turn]")!.textContent).toBe(
+      `${host.querySelector("[data-waiting-turn] time")!.textContent} · Waiting for the current turn to finish`);
+    expect(host.querySelector("[data-waiting-turn] svg")).toBeNull();
     expect(host.querySelector("[data-outbox-status]")?.closest(".sr-only")).not.toBeNull();
     const interrupt = () => host.querySelector<HTMLButtonElement>("[data-outbox-interrupt]")!;
     await act(async () => interrupt().click());
