@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { chromium, type BrowserContext, type CDPSession, type Page } from "playwright-core";
+import type { BrowserContext, CDPSession, Page } from "playwright-core";
 
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
@@ -21,7 +21,7 @@ import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { deliveredMessageOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import type { TranscriptEntry } from "@/lib/voiceCompanion/transcriptRecord";
 import { firedSentence } from "@/lib/voiceCompanion/timerWords";
-import { captureProjectSetupHosts, captureAttentionRing, captureWorkerLimitFrames, capturePrototypeQuestions, captureSeatMandateHandover, openFixture, serveEvidenceFixture, captureLaneReviewFrames, captureTaskTimelinePrototype, readOneLine, readTimerFoldedRows } from "@/components/kanban/issue1695BrowserHarness";
+import { caseChromium as chromium, captureProjectSetupHosts, captureAttentionRing, captureWorkerLimitFrames, capturePrototypeQuestions, captureSeatMandateHandover, openFixture, serveEvidenceFixture, captureLaneReviewFrames, captureTaskTimelinePrototype, readOneLine, readTimerFoldedRows } from "@/components/kanban/issue1695BrowserHarness";
 import { playPath, recordDrag } from "@/components/kanban/dragFrameMeter";
 import { measureStageChain, stageChainFailures, type StageChainLane } from "@/components/pipelines/stageChainMeasure";
 import { stubVoiceDevices } from "@/test-helpers/voiceDevicesStub";
@@ -8666,6 +8666,73 @@ describe("blocked seat recovery alarm on the phone", () => {
   }, 900_000);
 });
 
+describe("an unused voice head and an agent's request on the phone", () => {
+  /*
+   * The phone twin of the two desktop cases in `kanbanBoard.browser.test.tsx`, at 390 × 844 in uk dark and en light: on a
+   * project's board, on Legatus's screen, on its list of forms and in a conversation the offline voice head covers no
+   * bar, control, message field or form, and a wake nobody confirmed holds nothing. An agent's request then leaves the
+   * screen and its scroll alone. Frames go to `$LLV_EVIDENCE_DIR/voice-place/phone/`.
+   */
+  browserTest("the head keeps off the bars, the message field and the forms, and the request moves nothing", async () => {
+    const { readVoiceOverlap } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "voice-place", "phone");
+    const bundle = path.resolve(".artifacts/voice-place-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const [lang, theme] of [["uk", "dark"], ["en", "light"]] as const) {
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&chat=long&voice=1&wake=unconfirmed&agentAsk=1`,
+          { width: 390, height: 844 }, theme, lang, "reduce", true);
+        const name = (frame: string) => `390-${lang}-${theme}-${frame}`;
+        const read = async (frame: string) => {
+          await page.waitForTimeout(1_200);
+          const reading = await readVoiceOverlap(page);
+          readings[name(frame)] = reading;
+          await page.screenshot({ path: path.join(out, `${name(frame)}.png`) });
+          for (const surface of ["header", "controls", "composer", "forms", "text", "pictures"] as const) if (reading.over[surface] > 0) failures.push(`${name(frame)}: over the ${surface} ${JSON.stringify(reading)}`);
+        };
+        const where = () => page.evaluate(() => ({ hash: location.hash, legatus: document.querySelector("[data-legatus-screen]") !== null,
+          scrolled: [...document.querySelectorAll("[data-log-feed-scroller], [data-mobile2-content]")].map((node) => Math.round(node.scrollTop)) }));
+        try {
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await read("board");
+          /* A full column has no room for the unused head; the end of its list has. */
+          const scrollColumn = (end: boolean) => page.evaluate((toEnd) => {
+            for (const node of document.querySelectorAll("[data-phone-kanban-column]")) node.scrollTop = toEnd ? node.scrollHeight : 0;
+          }, end);
+          await scrollColumn(true);
+          await read("board-end");
+          if (!(readings[name("board-end")] as { parts: unknown[] }).parts.length) failures.push(`${name("board-end")}: the head does not come back at the end of the list`);
+          await scrollColumn(false);
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-mobile2-seat-card]", { timeout: 20_000 });
+          await read("legatus");
+          await page.locator("[data-legatus-column]").first().evaluate((column) => column.scrollIntoView({ block: "start" }));
+          await read("forms");
+          const before = await where();
+          await page.evaluate(() => { (window as unknown as { __fixtureRaise: boolean }).__fixtureRaise = true; });
+          await page.waitForSelector('[data-mobile2-bar] [data-mobile2-open="notices"]', { timeout: 15_000 }).catch(() => failures.push(`${name("agent-ask")}: no notice is shown`));
+          await read("agent-ask");
+          const after = await where();
+          if (JSON.stringify(after) !== JSON.stringify(before)) failures.push(`${name("agent-ask")}: the view went from ${JSON.stringify(before)} to ${JSON.stringify(after)}`);
+          await page.locator("[data-legatus-screen] [data-mobile2-seat-card]").first().evaluate((card) => card.scrollIntoView({ block: "center" }));
+          await page.click("[data-mobile2-seat-card] [data-mobile2-seat-open]");
+          await page.waitForSelector("[data-composer-field]", { timeout: 15_000 });
+          await read("conversation");
+          if (pageErrors.length) failures.push(`${lang}: ${pageErrors.join("; ")}`);
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+});
+
 describe("Legatus screen on the phone", () => {
   /*
    * docs/design/legatus/build-plan.md, slice 4, over
@@ -13149,6 +13216,9 @@ describe("phone voice head", () => {
               const first = await boardOf(0);
               const call = group === "navigation";
               if (call) {
+                /* Before the first conversation a full column has no room for the head; the end of its list has. */
+                await page.evaluate(() => { for (const column of document.querySelectorAll("[data-phone-kanban-column]")) column.scrollTop = column.scrollHeight; });
+                await page.waitForSelector(HEAD, { timeout: 10_000 });
                 await headRow("talk");
                 await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") !== "offline", undefined, { timeout: 10_000 });
               }
@@ -17386,3 +17456,57 @@ browserTest("lane question: the phone task screen asks it, refuses a stale revis
   } finally { await browser.close(); stop(); }
   expect(failures).toEqual([]);
 }, 600_000);
+
+browserTest("folder picker above System on first open at 390 px", async () => {
+  const out = path.join(process.env.LLV_EVIDENCE_DIR ?? OUT, "folder-picker");
+  fs.mkdirSync(out, { recursive: true });
+  const drives = ["/mnt/c", "/mnt/d"];
+  const server = await serveFixture({
+    "/api/projects/directories": { dirs: ["/projects/atlas"], wsl: { mountRoot: "/mnt/", distro: "Ubuntu", drives } },
+    "/api/resources": { sessions: [], system: {
+      ramTotal: 16 * 2 ** 30, ramAvailable: 8 * 2 ** 30, swapTotal: 0, swapUsed: 0,
+      loadAverage: 2, cpuCores: 8, capturedAt: "2026-11-30T10:00:00Z",
+    } },
+  });
+  const sockets = ownedBrowserSocketEnvironment();
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
+  try {
+    for (const lang of ["uk", "en"] as const) for (const theme of SCHEMES) {
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}/?scenario=folder-picker`,
+        { width: 390, height: 844 }, theme, lang, "reduce", true, 1, new Date("2026-11-30T10:00:01Z"));
+      try {
+        await page.locator('[data-mobile2-open="projects"]').first().click();
+        const sheet = page.locator('[data-mobile2-sheet="projects"]');
+        await sheet.locator("[data-resources-footer]").waitFor();
+        await sheet.locator("[data-mobile2-project-create]").click();
+        // In dark mode the list grows after the empty popup has opened.
+        if (theme === "dark") await page.route("**/api/projects/directories*", async route => {
+          await sheet.locator('[data-directory-picker="open"]').waitFor();
+          await route.continue();
+        });
+        await sheet.getByRole("button", { name: translate(lang, "rail.useExistingFolder"), exact: true }).click();
+        await sheet.locator("[data-directory-trigger]").click();
+        const group = sheet.locator("[data-directory-drives]");
+        await group.waitFor();
+        // A page screenshot leaves both the sheet and the list at their opening positions.
+        await page.screenshot({ path: path.join(out, `390-${lang}-${theme}-open.png`) });
+        expect(pageErrors).toEqual([]);
+        expect(await group.getByRole("option").evaluateAll(rows => rows.map(row => row.getAttribute("data-directory-option")))).toEqual(drives);
+        const reading = await group.evaluate(group => {
+          const list = group.closest('[role="listbox"]')!;
+          const popup = list.parentElement!.getBoundingClientRect();
+          const body = list.closest("[data-mobile2-sheet-body]")!.getBoundingClientRect();
+          const footer = list.closest("[data-mobile2-sheet]")!.querySelector("[data-resources-footer]")!.getBoundingClientRect();
+          return {
+            top: popup.top - Math.max(body.top, 0),
+            bottom: Math.min(body.bottom, footer.top, innerHeight) - popup.bottom,
+            overflow: list.scrollHeight - list.clientHeight,
+          };
+        });
+        expect(reading.top).toBeGreaterThanOrEqual(-0.5);
+        expect(reading.bottom).toBeGreaterThanOrEqual(-0.5);
+        expect(reading.overflow).toBe(0);
+      } finally { await context.close(); }
+    }
+  } finally { await browser.close(); sockets.close(); server.stop(); }
+}, 120_000);

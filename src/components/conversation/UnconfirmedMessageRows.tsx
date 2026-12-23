@@ -1,11 +1,12 @@
 "use client";
 
-import { CircleAlert, CircleHelp, RefreshCw, RotateCcw } from "lucide-react";
+import { RefreshCw, RotateCcw } from "lucide-react";
 
 import { UserMessageRow } from "@/components/feed/UserMessageRow";
 import { useMessageProvenance } from "@/components/feed/messageProvenance";
 import { Trash2 } from "@/components/icons";
 import { MessageDeliveryPresentation } from "@/hooks/useDeliveryProgress";
+import { useFullDeliveryText } from "@/hooks/useFullDeliveryText";
 import { useLocale } from "@/lib/i18n";
 
 import { MessageDeliveryMenu, type MessageMenuAction } from "./MessageDeliveryMenu";
@@ -15,7 +16,8 @@ import { usePaintUnconfirmedDeliveries, useReportUnconfirmedRow, type Unconfirme
  * The operator's messages whose delivery nobody could confirm and that have
  * no feed row of their own, painted at the end of the conversation (variant
  * 1, chosen 2026-12-19). Each is the operator's own message in the one shape
- * it always has (`UserMessageRow`), with the same indicator and menu every
+ * it always has (`UserMessageRow`), its full words shown, with the same status
+ * line (the time and the state in words) and menu every
  * operator message carries (`MessageDeliveryMenu`): Retry or Re-check by the
  * composer's rule, Discard in the destructive red (held while a hand-over
  * runs), and Copy.
@@ -45,6 +47,7 @@ function UnconfirmedMessageRow({ conversation, item }: { conversation: string; i
   // A team member's send is drawn under their name, as `OperatorMessageRow` draws it.
   const sender = useMessageProvenance().senderForSubmission(item.key);
   const at = Date.parse(item.at);
+  const { text, whole } = useFullDeliveryText(item.operationId, item.text);
   useReportUnconfirmedRow(conversation, item.key, Number.isFinite(at) ? at : 0);
   const actions: MessageMenuAction[] = [
     ...(item.retry ? [{
@@ -63,12 +66,12 @@ function UnconfirmedMessageRow({ conversation, item }: { conversation: string; i
       state: "unknown", local: false, sender,
       controls: (text) => (
         <MessageDeliveryMenu scope={conversation} messageKey={item.key} text={text}
-          icon={item.failure ? CircleAlert : CircleHelp} iconClassName={item.failure ? "text-danger" : "text-warning"}
+          at={Number.isFinite(at) ? at : null} tone={item.failure ? "danger" : "warning"}
           state="unknown" label={item.status} detail={item.failure ?? undefined} actions={actions}
           indicatorAttrs={{ "data-unconfirmed-indicator": item.operationId }} />
       ),
     }}>
-      <UserMessageRow text={item.text} />
+      <UserMessageRow text={whole ? text : `${text.trimEnd()}…`} copyText={text} unfolded />
     </MessageDeliveryPresentation.Provider>
   );
 }

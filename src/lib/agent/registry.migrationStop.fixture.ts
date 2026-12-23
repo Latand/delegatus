@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { recordFullAccount } from "@/lib/accounts/fullAccount.fixture";
 import { AgentRegistry, type RegistryFile } from "./registry";
 
 /*
@@ -83,6 +84,9 @@ export function buildMigrationStopFixture(directory: string, shape: MigrationSto
   const template = seed.ensureConversation("codex", sessionPath(4), MIGRATION_STOP_SOURCE);
   const other = seed.ensureConversation("claude", "/sessions/other-engine-template.jsonl", "claude-account");
   const settled = seed.holdDelivery(template.id, "settled message", "settled-client");
+  /* The source account is full, so a send in these suites follows routing
+     unless a stop's opt-out keeps it. */
+  recordFullAccount(seed, "codex", MIGRATION_STOP_SOURCE);
   const file = seed.snapshot();
   seed.close();
   fs.rmSync(seedPath, { force: true });

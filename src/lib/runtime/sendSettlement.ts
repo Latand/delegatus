@@ -6,7 +6,7 @@ import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTrans
 import { readControlProjection } from "@/lib/agentState/controlStore";
 import { cancelSendFailureNotice, recordSendFailureNotice } from "./sendFailureNotice";
 import { structuredDeliveryHostForConversation } from "./structuredDeliveryController";
-import { processIdentityMayOwn, processIdentityStatus } from "@/lib/processIdentity";
+import { processIdentityMayOwn, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { SEND_SEAT_REVOKED_REASON, seatChannelRecord } from "@/lib/orchestrator/seatChannel";
@@ -47,7 +47,7 @@ import {
 } from "./contracts";
 import { readDeliveryProgress, deliveryProgressPath, ownedDeliveryProgressStore, type DeliveryProgressRecord, type DeliveryProgressSink } from "./deliveryProgress";
 import { readEvidence, readEvidenceSync, readEvidenceWithin, unreadableEvidence, type Evidence } from "./evidence";
-import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
+import { DELIVERY_NEVER_HANDED_OVER, DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
 
 /**
  * Settlement of accepted sends (#1131).
@@ -549,7 +549,7 @@ export function journalVerdict(
   }
   if (status === "failed" || status === "rejected") {
     const primary = normalizeRuntimeDeliveryFailure(primaryFailure)
-      ?? (reason !== SEND_LOST_REASON && reason !== SEND_DISCARDED_REASON && reason !== SEND_SEAT_REVOKED_REASON
+      ?? (reason !== SEND_LOST_REASON && reason !== DELIVERY_NEVER_HANDED_OVER && reason !== SEND_DISCARDED_REASON && reason !== SEND_SEAT_REVOKED_REASON
         ? normalizeRuntimeDeliveryFailure({ status, reason: reason ?? null }) : undefined);
     return {
       state: "failed",
@@ -706,6 +706,16 @@ function recipientTranscriptVersion(file: RegistryFile, conversationId: ViewerCo
   } catch { return "unreadable"; }
 }
 
+/** Whether a send whose recipient cannot be read now was waiting for that
+ * recipient's turn when it last could be, and the recipient still runs. A read
+ * that failed does not show the turn ended, so the send stays pending for the
+ * next sweep. A recipient never seen in a turn keeps the ordinary window. */
+function waitedForLiveTurn(record: DeliveryProgressRecord | null, process: ProcessIdentity | null, bound: boolean): boolean {
+  const sawTurn = record?.waitReason === "awaiting-turn"
+    || record?.deadlinePolicy === "turn-boundary" || record?.deadlinePolicy === "in-turn-ceiling";
+  return sawTurn && (process ? processIdentityStatus(process) === "alive" : bound);
+}
+
 /** A live host's turn, read under its current generation and writer fence.
  * Registry checkpoints can lag; elapsed admission time cannot disprove a turn.
  * The durable renewed deadline leaves the ordinary window after that turn ends,
@@ -776,7 +786,8 @@ async function recipientStillWorking(
     || currentEntry?.structuredHost?.writerClaimEpoch !== entry?.structuredHost?.writerClaimEpoch
     || recipientObservation(current) !== recipientObservation(file)
     || (host && structuredDeliveryHostForConversation(subject.conversationId, registry) !== host)) return true;
-  if (!evidence.readable || !evidence.value) return false;
+  if (!evidence.readable) return waitedForLiveTurn(settlementProgress(ports, subject.operationId), currentEntry?.structuredHost?.process ?? null, host !== null);
+  if (!evidence.value) return false;
   const progress = ports.progress === undefined ? ownedDeliveryProgressStore() : ports.progress;
   progress?.deadline?.(subject.operationId, new Date(observedAt + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS)).toISOString(), "turn-boundary");
   return true;

@@ -12,7 +12,6 @@ const copy = {
     "codex-rollout": "Recorded in the Codex transcript",
     "codex-queue": "Codex recorded this queued input",
     rejected: "Rejected before dispatch", "journal-fence": "Stopped before execution", "reservation-fence": "Stopped before dispatch",
-    review: "Reviewed messages", count: "Unconfirmed in this list",
   },
   uk: {
     accepted: "Прийнято", confirmed: "Доставлено", lost: "Не доставлено", unknown: "Доставку не підтверджено",
@@ -24,7 +23,6 @@ const copy = {
     "codex-rollout": "Записано в історії Codex",
     "codex-queue": "Codex отримав це повідомлення з черги",
     rejected: "Відхилено до відправлення", "journal-fence": "Зупинено до виконання", "reservation-fence": "Зупинено до відправлення",
-    review: "Перегляд повідомлень", count: "Без підтвердження в списку",
   },
 };
 
@@ -32,8 +30,4 @@ export function operatorMessageCopy(locale: Locale, status: OperatorMessageState
   const labels = copy[locale];
   const detail = "proof" in status ? labels[status.proof] : status.state === "accepted" && status.wait ? labels[status.wait] : "";
   return { label: labels[status.state], detail };
-}
-
-export function reviewCopy(locale: Locale, count: number) {
-  return `${copy[locale].review} · ${copy[locale].count} (${count})`;
 }
