@@ -1,23 +1,64 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
+import { createReadStream } from "node:fs";
 import path from "node:path";
+import { writeJsonDurablyIfCurrent } from "@/lib/state/durableJson";
 import type { ExecPort } from "@/lib/workflows/provision";
 import type { CloudStageAttempt } from "./cloudStage";
 import { CONTROLLER_ARTIFACT_DIRECTORY } from "./controllerArtifacts";
 
 type Patch = NonNullable<CloudStageAttempt["patch"]>;
+const MAX_PATCH_BYTES = 16 * 1024 * 1024;
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const patchFile = (directory: string, hash: string) => path.join(directory, `${hash}.patch`);
+
+export type PreparedCloudDiff = { patch: Patch; observed: NonNullable<CloudStageAttempt["observed"]> };
+
+/** Bridge the interval between private-index verification and the pipeline
+ * checkpoint. A bare .patch may be incomplete or a legacy reconstruction.
+ * Only this attempt's terminal export can supply a pending receipt. */
+export function pendingCloudDiff(directory: string, binding: string) {
+  const file = path.join(directory, "pending.json");
+  const checksum = ({ patch, observed }: PreparedCloudDiff) =>
+    digest(JSON.stringify([binding, patch.digest, patch.tree, observed.state, observed.at]));
+  return {
+    async save(receipt: PreparedCloudDiff, assertCurrent: () => void) {
+      await writeJsonDurablyIfCurrent(file, { ...receipt, checksum: checksum(receipt) }, () => { assertCurrent(); return true; });
+    },
+    async read(): Promise<PreparedCloudDiff | null> {
+      let text: string;
+      try { text = await fs.readFile(file, "utf8"); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+      let record;
+      try { record = JSON.parse(text); }
+      catch { throw new Error("Codex Cloud pending diff receipt is unreadable"); }
+      const { digest: hash, tree } = record?.patch ?? {};
+      const { state, at } = record?.observed ?? {};
+      const receipt = { patch: { digest: hash, tree }, observed: { state, at } };
+      if (typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash) || typeof tree !== "string" || !/^[a-f0-9]{40}$/.test(tree)
+        || state !== "completed" && state !== "failed" || typeof at !== "string" || !Number.isFinite(Date.parse(at))
+        || record.checksum !== checksum(receipt)) throw new Error("Codex Cloud pending diff receipt mismatch");
+      const bytes = createHash("sha256");
+      for await (const chunk of createReadStream(patchFile(directory, hash), { end: MAX_PATCH_BYTES })) bytes.update(chunk);
+      if (bytes.digest("hex") !== hash) throw new Error("Codex Cloud pending diff bytes mismatch");
+      return receipt;
+    },
+    clear: () => fs.rm(file, { force: true }),
+  };
+}
 
 /** Build the expected tree in a private index before touching the lane. The
  * receipt and bytes survive a controller restart at the application seam. */
 export async function prepareCloudPatch(directory: string, patch: string, head: string, cwd: string,
   exec: ExecPort, assertCurrent: () => void, label = "Codex Cloud"): Promise<Patch> {
-  if (Buffer.byteLength(patch) > 16 * 1024 * 1024) throw new Error(`${label} diff exceeded its byte limit`);
+  if (Buffer.byteLength(patch) > MAX_PATCH_BYTES) throw new Error(`${label} diff exceeded its byte limit`);
   assertCurrent();
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   const hash = digest(patch), file = patchFile(directory, hash);
-  await fs.writeFile(file, patch, { mode: 0o600 });
+  await fs.writeFile(file, patch, { mode: 0o600, flush: true });
   const scratch = await fs.mkdtemp(path.join(directory, "index-"));
   const env = { GIT_INDEX_FILE: path.join(scratch, "index") };
   const git = async (args: string[]) => {

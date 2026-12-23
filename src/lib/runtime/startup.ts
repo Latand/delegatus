@@ -34,7 +34,7 @@ import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { accountManager } from "@/lib/accounts/manager";
 import { turnStateFromRecords } from "@/lib/accounts/migration/turnState";
 import { launchProfileEngineReadOnly, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { agentRegistry, conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type SpawnReceipt } from "@/lib/agent/registry";
+import { agentRegistry, conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type StructuredHostClaimDecision, type ProcessIdentity, type RegistryFile, type SpawnReceipt } from "@/lib/agent/registry";
 import { registryKeysMatching, registryRowsMatching, registryConversationsForEntryKey, hotRegistryRows, registryStartupSelectionProof, registryStartupSelectionUnchanged, registryStartupSnapshotChanges } from "@/lib/agent/sqliteRegistryStore";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import { effectiveClaudePermissionMode } from "@/lib/agent/cli";
@@ -2533,6 +2533,11 @@ function startupTurnMaxAgeMs(): number {
   return (Number.isFinite(hours) && hours > 0 ? hours : 6) * 3_600_000;
 }
 
+type AdoptionConversation = Pick<RegistryFile["conversations"][string], "id" | "supersededBy"> & {
+  terminal: boolean;
+  busy: boolean;
+};
+
 export async function structuredStartupAdoptionFilter(
   registry: AgentRegistry,
   signals: StructuredStartupSignals,
@@ -2547,10 +2552,13 @@ export async function structuredStartupAdoptionFilter(
   scope: ReadonlySet<string> | null = null,
 ): Promise<StartupAdoptionFilter> {
   const snapshot = prepared ?? await preparedStartupSnapshot(registry);
-  const conversationsByCurrentEntry = new Map<string, RegistryFile["conversations"][string]>();
+  const conversationsByCurrentEntry = new Map<string, AdoptionConversation>();
   for await (const conversation of startupHostedConversationRows(snapshot)) {
     const generation = conversation.generations.at(-1);
-    if (generation) conversationsByCurrentEntry.set(sessionKeyId({ engine: conversation.engine, sessionId: generation.id }), conversation);
+    if (generation) conversationsByCurrentEntry.set(sessionKeyId({ engine: conversation.engine, sessionId: generation.id }), {
+      id: conversation.id, supersededBy: conversation.supersededBy,
+      terminal: conversation.turn.state === "terminal", busy: conversation.turn.state === "busy",
+    });
   }
   const pendingDeliveryConversationIds = new Set(hotRegistryRows(snapshot, "heldDeliveries").map(([, row]) => row)
     .filter((delivery) => delivery.state === "held"
@@ -2564,7 +2572,8 @@ export async function structuredStartupAdoptionFilter(
     const entry = snapshot.entries[key];
     if (entry?.status !== "live" || !entry.structuredHost || conversation.supersededBy || lastEventByHost.has(key)) continue;
     assertStartupReadActive(key);
-    const evidence = await readTranscriptEvidence(conversation.engine, conversation.generations.at(-1)!.path);
+    const row = snapshot.conversations[conversation.id]!;
+    const evidence = await readTranscriptEvidence(row.engine, row.generations.at(-1)!.path);
     assertStartupReadActive(key);
     lastEventByHost.set(key, evidence.lastEventAt);
   }
@@ -2578,7 +2587,7 @@ export async function structuredStartupAdoptionFilter(
 
 function startupAdoptionPredicate(registry: AgentRegistry, facts: {
   signals: StructuredStartupSignals;
-  conversationsByCurrentEntry: ReadonlyMap<string, RegistryFile["conversations"][string]>;
+  conversationsByCurrentEntry: ReadonlyMap<string, AdoptionConversation>;
   pendingDeliveryConversationIds: ReadonlySet<string>;
   orchestratorRecoveries: ReadonlyMap<string, readonly OrchestratorRestartRecoveryTarget[]>;
   orchestratorSeats: () => OrchestratorSeat[];
@@ -2595,17 +2604,17 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
   const maxAgeMs = startupTurnMaxAgeMs();
   const loggedRefusals = new Set<string>();
   // Every clause that admits a cold host must have a source in StartupWorkKeys.
-  const pendingWork = (entry: AgentRegistryEntry): boolean => {
+  const pendingWork = (entry: AgentRegistryEntry, includeDelivery = true): boolean => {
     const conversation = conversationsByCurrentEntry.get(sessionKeyId(entry.key));
     if (!conversation || conversation.supersededBy) return false;
     if (recordedHostHeld(conversation.id)) return true;
     const conversationId = registry.canonicalConversationId(conversation.id);
     return !deferredStageConversationIds.has(conversationId)
-      && (pendingDeliveryConversationIds.has(conversationId)
+      && ((includeDelivery && pendingDeliveryConversationIds.has(conversationId))
         || signals.pendingOperationConversationIds.has(conversationId)
         || entry.pendingAction === "handoff");
   };
-  return Object.assign((entry: AgentRegistryEntry) => {
+  const eligible = (entry: AgentRegistryEntry, includeDelivery = true) => {
     const conversation = conversationsByCurrentEntry.get(sessionKeyId(entry.key));
     if (!conversation || codexBootAdoptionRetired(entry)) return false;
     if (recordedHostHeld(conversation.id)) return !!entry.structuredHost?.process
@@ -2629,7 +2638,7 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
       return true;
     }
     const conversationId = registry.canonicalConversationId(conversation.id);
-    if (pendingWork(entry)) return true;
+    if (pendingWork(entry, includeDelivery)) return true;
     // An idle current seat still needs its surviving native connection. This
     // reconnects its socket without launching a process or a continuation turn.
     if (entry.key.engine === "codex" && (entry.status === "idle" || entry.status === "live")
@@ -2639,7 +2648,7 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
       && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) return true;
     if (!settledStageConversationIds.has(conversationId) && entry.structuredHost?.pendingAttention.length
       && entry.structuredHost.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) return true;
-    if (conversation.turn.state === "terminal") return false;
+    if (conversation.terminal) return false;
     /* A stage attempt the pipeline has already settled has no controller
        left to drive it: no verdict will be accepted and no next stage will
        spawn, so re-hosting it on the strength of its turn claim alone starts
@@ -2658,7 +2667,7 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
        below, so unreadable evidence retires nothing either. */
     if (unreadableTranscriptHostKeys.has(sessionKeyId(entry.key))) return false;
     const runtimeHostedRunning = signals.hostedRunningConversationIds.has(conversationId);
-    const unfinishedTurn = conversation.turn.state === "busy"
+    const unfinishedTurn = conversation.busy
       || Boolean(entry.structuredHost?.activeTurnRef)
       || (entry.status === "live" && runtimeHostedRunning);
     /* Runtime snapshots survive host epochs. A stale hosted/running row cannot
@@ -2675,12 +2684,24 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
       loggedRefusals.add(key);
     }
     return false;
-  }, { pendingWork });
+  };
+  // Only selection that depends on a send needs a delivery witness. Independent
+  // work (including a handoff or a severed seat) can still justify adoption.
+  const requiredDelivery = (entry: AgentRegistryEntry, requirePending: boolean) => {
+    const conversation = conversationsByCurrentEntry.get(sessionKeyId(entry.key));
+    if (!conversation || !pendingDeliveryConversationIds.has(registry.canonicalConversationId(conversation.id))) return;
+    if (requirePending ? pendingWork(entry, false) : eligible(entry, false)) return;
+    return conversation.id;
+  };
+  return Object.assign((entry: AgentRegistryEntry) => eligible(entry), { pendingWork, requiredDelivery });
 }
 
 /** The adoption filter, and its answer to whether a row has work waiting on
     it: a held delivery, a pending runtime operation, a handoff. */
-type StartupAdoptionFilter = StructuredHostAdoptionFilter & { pendingWork(entry: AgentRegistryEntry): boolean };
+type StartupAdoptionFilter = StructuredHostAdoptionFilter & {
+  pendingWork(entry: AgentRegistryEntry): boolean;
+  requiredDelivery(entry: AgentRegistryEntry, requirePending: boolean): ViewerConversationId | undefined;
+};
 
 const SETTLED_STAGE_ATTEMPT_STATES = new Set(["passed", "failed", "needs_decision", "skipped"]);
 
@@ -4190,7 +4211,13 @@ async function adoptStructuredHostsPass(
           }
           const latest = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
           if (!latest || !shouldAdopt(latest)) return null;
-          return registry.claimStructuredHost(entry.key, owner, { allowUnhosted: true, reconnectCodex: socketOwner });
+          const requiredDelivery = eligible.requiredDelivery(latest, evidenceMoved(latest));
+          const decision: StructuredHostClaimDecision = { refusal: null };
+          const claimed = registry.claimStructuredHost(entry.key, owner, {
+            allowUnhosted: true, reconnectCodex: socketOwner, requiredDelivery, decision,
+          });
+          if (decision.refusal === "work-settled") skippedHostKeys.add(sessionKeyId(entry.key));
+          return claimed;
         });
       }, "claiming startup host");
     const codexCandidateCount = adoptionCandidates.filter((entry) => entry.key.engine === "codex").length;

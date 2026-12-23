@@ -10,6 +10,7 @@ import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 
 import { prepareControllerArtifactDirectory, protectExistingControllerArtifacts } from "./controllerArtifacts";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
+import { publicationRefusalText } from "./publicationRefusal";
 import { isStagePromptContext, renderStagePrompt, type StagePromptContext } from "./prompts";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { resolveStageTestGuidance } from "./testGuidance";
@@ -106,13 +107,9 @@ async function composeCurrentStageInput(
 
   const directory = await prepareControllerArtifactDirectory(worktreeDir, exec);
 
-  const artifacts: Array<{ label: string; file: string; text: string }> = [];
-  // Named by the digest of what the file holds, so the worktree sweep can tell
-  // an untouched handoff from one that was edited.
+  const artifacts: StageArtifact[] = [];
   const retainArtifact = (label: string, text: string) => {
-    const digest = crypto.createHash("sha256").update(text).digest("hex");
-    const file = path.join(directory, `${label.replaceAll(" ", "-")}-${digest}.md`);
-    const part = { label, file, text };
+    const part = stageArtifact(directory, label, text);
     artifacts.push(part);
     return part;
   };
@@ -162,21 +159,52 @@ async function composeCurrentStageInput(
       { cause: new PrivacyWorkError("worker-input-too-large") });
   }
   assertPrivacy();
-  for (const { file, text } of artifacts) {
-    const directory = path.dirname(file);
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const temporary = path.join(directory, `.${crypto.randomUUID()}.tmp`);
-    try {
-      fs.writeFileSync(temporary, text, { encoding: "utf8", mode: 0o600, flag: "wx" });
-      fs.renameSync(temporary, file);
-    } finally {
-      fs.rmSync(temporary, { force: true });
-    }
-  }
+  artifacts.forEach(writeStageArtifact);
   return prompt;
 }
 
-function artifactReference(part: { label: string; file: string; text: string }, headBytes: number): string {
+/** A message to a stage that is already running. A refusal whose full text
+    exceeds one message goes through the same protected worktree file as an
+    oversized previous output; `detail` stays in the message either way. */
+export async function composeStageMessage(render: (refusal: string) => string, label: string,
+  refusal: { detail: string; full: string | null }, worktreeDir: string, exec: ExecPort): Promise<string> {
+  const inline = render(publicationRefusalText(refusal));
+  if (refusal.full === null || Buffer.byteLength(inline, "utf8") <= MAX_STRUCTURED_TEXT_BYTES) return inline;
+  try {
+    const text = scrubStageText(await withCurrentRoleMemory(() => withoutStoredLessonsAsync(refusal.full!)));
+    const part = stageArtifact(await prepareControllerArtifactDirectory(worktreeDir, exec), label, text);
+    writeStageArtifact(part);
+    return render(`${refusal.detail}\n\n${artifactReference(part, 512)}`);
+  } catch (error) {
+    // The bounded refusal still names every failure it could hold; losing the
+    // repair turn over its attachment would hand over nothing at all.
+    console.error("publication refusal file was not written", error);
+    return render(refusal.detail);
+  }
+}
+
+type StageArtifact = { label: string; file: string; text: string };
+
+/** Named by the digest of what the file holds, so the worktree sweep can tell
+    an untouched handoff from one that was edited. */
+function stageArtifact(directory: string, label: string, text: string): StageArtifact {
+  const digest = crypto.createHash("sha256").update(text).digest("hex");
+  return { label, file: path.join(directory, `${label.replaceAll(" ", "-")}-${digest}.md`), text };
+}
+
+function writeStageArtifact({ file, text }: StageArtifact): void {
+  const directory = path.dirname(file);
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const temporary = path.join(directory, `.${crypto.randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(temporary, text, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+function artifactReference(part: StageArtifact, headBytes: number): string {
   const bytes = Buffer.from(part.text, "utf8");
   let end = Math.min(headBytes, bytes.length);
   while (end > 0 && end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end -= 1;
