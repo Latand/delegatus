@@ -124,7 +124,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ steps.pin.outputs.version }}
-      - run: bun install --frozen-lockfile
+      - run: node scripts/ci-install.mjs
       - name: Install the pinned native Codex fixture CLI
         run: npm install --prefix "$RUNNER_TEMP/native-codex" --no-save --ignore-scripts @openai/codex@${{ matrix.codex }}
       - name: Exercise cold resume and native queue dispatch
@@ -170,7 +170,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ steps.pin.outputs.version }}
-      - run: bun install --frozen-lockfile
+      - run: node scripts/ci-install.mjs
       - name: Install a supported native Codex fixture CLI
         run: npm install --prefix "$RUNNER_TEMP/native-codex" --no-save --ignore-scripts @openai/codex@${{ matrix.codex }}
       - name: Require the pinned interpreter
@@ -217,7 +217,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ steps.pin.outputs.version }}
-      - run: bun install --frozen-lockfile
+      - run: node scripts/ci-install.mjs
       - name: Resolve the newest reviewed Codex pin
         id: codex
         shell: bash
@@ -287,7 +287,7 @@ jobs:
           bun --revision
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: node scripts/ci-install.mjs
 
       # A check is evidence only if it can go red, and "it goes red, I ran it"
       # is the claim three rounds of #1248 could not attribute to anything.
@@ -341,8 +341,9 @@ jobs:
             bun scripts/ci-test.ts src/lib/runtime/claudeStreamBrokerHost.nativeQueue.test.ts -- -t "$selection"
           )
           verify_claude_delivery 2.1.337 'loopback API: (combined-replay|guarded-delivery|serialized-delivery|restart|interruption)$'
-          # Keep native membership and restart coverage on a wire-proven version.
-          verify_claude_delivery 2.1.334 'combined B/C boundary|loopback API: native-enabled|native Viewer delivery-controller process restart'
+          # Native membership, ambiguity and restart coverage follows the newest admitted version.
+          admitted=$(bun -e 'import { CLAUDE_NATIVE_DELIVERY_VERSIONS } from "./src/lib/runtime/claudeNativeDelivery.ts"; console.log(CLAUDE_NATIVE_DELIVERY_VERSIONS.at(-1))')
+          verify_claude_delivery "$admitted" 'combined B/C boundary|loopback API: native-enabled|native-ambiguous|native Viewer delivery-controller process restart'
 
       - name: Verify deployment handoff adoption
         shell: bash
@@ -464,7 +465,7 @@ jobs:
           bun --revision
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: node scripts/ci-install.mjs
 
       # Reuse compiler work only for matching source and build inputs. A
       # prefix fallback can restore the previous PR revision on every retry.
@@ -622,7 +623,7 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-pr-tests-${{ runner.arch }}-${{ steps.pin.outputs.version }}-${{ hashFiles('bun.lock') }}
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: node scripts/ci-install.mjs
 
       - name: Run the pull request test selection
         env:

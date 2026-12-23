@@ -94,7 +94,7 @@ jobs:
           node-version: 24
       - name: Install checkout dependencies
         if: github.event_name != 'workflow_run' || steps.npm-publication.outputs.npm_succeeded == 'true'
-        run: bun install --frozen-lockfile
+        run: node workflow-source/scripts/ci-install.mjs
       - name: Install the heavy-gate lock utility
         if: github.event_name != 'workflow_run' || steps.npm-publication.outputs.npm_succeeded == 'true'
         run: brew install flock

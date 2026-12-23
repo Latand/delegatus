@@ -69,10 +69,23 @@ snapshots load one ownership resolver for the whole batch.
 - **capability**: MCP keeps its verified caller contract for slice (c). Opaque HTML
   frames use a signed, expiring directory grant minted by the gated artifact route.
 - **peer**: authenticated linked-install transport; its existing peer grant applies.
-- **oauth-bearer**: the read-only observer MCP endpoint. Only an OAuth access
-  token this install issued, on the configured public origin, reaches it; the
-  member who consented is read again on every call and their workspace reach
-  filters every project (docs/design/observer-mcp-oauth.md). A member cookie,
+- **oauth-bearer**: the external MCP endpoint. Only an OAuth access token this
+  install issued, on the configured public origin, reaches it. A
+  `delegatus.read` grant serves the ten read-only observer tools.
+  `delegatus.act` adds messaging a project orchestrator, creating and editing
+  tasks, answering decision forms and reviews, pausing, resuming, retrying a
+  stage, closing and publishing pipelines, and requesting seat rotation.
+  Actions require current `workspaceScope(member).canAct` on the target.
+  The UI decision and rotation handlers retain their own admission rules.
+  No OAuth credential is forwarded to another API. See the [tool and
+  authority table](design/observer-mcp-oauth.md#51-project-actions).
+  The separate `delegatus.manage` grant also serves every Delegatus MCP tool, acting as the
+  member who consented. That member, the grant and its scope are read again on
+  every request and before every Delegatus tool call. The owner acts with
+  installation reach; any other member is held by the MCP workspace fence to
+  the projects where `canAct` holds, cannot launch agents or designate seats
+  through it, and binds a pipeline they create to themselves, as the pipelines
+  route does for a member (docs/design/observer-mcp-oauth.md). A member cookie,
   the access key and agent capabilities open nothing here, and the token opens
   no other route.
 
@@ -85,7 +98,7 @@ snapshots load one ownership resolver for the whole batch.
 | `/team` | Any signed-in member, including one with no workspace. |
 | `/team/workspaces/[id]` | Owner or member of that workspace. |
 | `/sign-in`, `/join/[code]` | Existing read-only sign-in pages; their action endpoints retain their own checks. |
-| `/oauth/authorize` | The observer's OAuth consent page, on the public origin only: the handler reads the member's session itself and sends a signed-out person to sign in. |
+| `/oauth/authorize` | The external MCP endpoint's OAuth consent page, on the public origin only: the handler reads the member's session itself and sends a signed-out person to sign in. |
 | `/oauth/register`, `/oauth/token`, `/oauth/revoke`, `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/api/observer/mcp` | Public OAuth endpoints on the public origin only; each checks its own input and none accepts a cookie. |
 | `/_next/static/*`, `/brand/*`, icons and manifest | Existing static assets; Host checks remain. |
 
@@ -108,7 +121,6 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/accounts/claude/limits` | POST | owner |
 | `/api/accounts/claude/login/[operationId]` | DELETE | owner |
 | `/api/accounts/claude/login/[operationId]/input` | POST | owner |
-| `/api/accounts/claude/policy` | PATCH | owner |
 | `/api/accounts/claude/terminal` | POST | owner |
 | `/api/accounts/cli` | GET | owner |
 | `/api/accounts/codex` | DELETE, POST | owner |

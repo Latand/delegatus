@@ -59,7 +59,7 @@ class Socket extends EventTarget {
 const uploads: File[] = [];
 const traces: Record<string, unknown>[] = [];
 let tokenAnswer: () => Promise<Response> = async () => Response.json({ provider: "soniox", token: "fixture" });
-let batchAnswer: () => Response = () => Response.json({ text: "recovered tail" });
+let batchAnswer: () => Response | Promise<Response> = () => Response.json({ text: "recovered tail" });
 const fakeFetch = (async (url: unknown, init?: RequestInit) => {
   if (String(url).endsWith("/diagnostics")) { traces.push(dictationTraceSchema.parse(JSON.parse(String(init?.body)))); return new Response(null, { status: 204 }); }
   if (String(url).endsWith("/token")) return tokenAnswer();
@@ -84,6 +84,10 @@ function audio(samples = 1600, value = 0.25) {
   p!.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(samples).fill(value) } });
 }
 function segment(text: string, start: number, end: number) { return { tokens: [{ text, start_ms: start, end_ms: end, is_final: true }, { text: "<end>", is_final: true }] }; }
+/* The exact words of a lost transcription, in either shipped language. */
+const lostText = (seconds: number, shown: boolean, saved: boolean) => (["en", "uk"] as const).map(locale => [
+  translate(locale, "dictation.notRecognized", { seconds }), translate(locale, shown ? "dictation.shownKept" : "dictation.nothingShown"),
+  translate(locale, saved ? "dictation.audioSaved" : "dictation.audioNotSaved")].join(" "));
 afterEach(() => { flushSync(() => root?.unmount()); root = undefined; timers.clear(); dom.document.body.replaceChildren(); });
 afterAll(async () => { await new Promise(resolve => setTimeout(resolve, 20)); Date.now = originalNow; dom.setTimeout = originalWindowTimeout; dom.clearTimeout = originalWindowClear; for (const [key, d] of saved) { if (d) Object.defineProperty(globalThis, key, d); else Reflect.deleteProperty(globalThis, key); } });
 
@@ -126,6 +130,18 @@ test.each([5000, 20000])("acceptance 3: capture flows during a %i ms token delay
   if (delay === 20000) expect(Socket.latest).toBeUndefined();
 });
 
+test("a zero-time final commits once and leaves the sent audio for the next endpoint", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio();
+  const first = segment("first", 0, 0);
+  ws.emit(first); ws.emit(first);
+  expect(commits).toEqual(["first"]);
+  expect(uploads).toHaveLength(0);
+  ws.emit(segment("next", 0, 100));
+  expect(commits).toEqual(["first", "next"]);
+  const stopped = current.stop(); ws.emit({ finished: true }); expect(await stopped).toBe("");
+  expect(traces.at(-1)).toMatchObject({ identityRecoveries: [], bufferedSamples: 0, commits: 2 });
+});
+
 test("acceptance 4: replayed finals commit once; identical later speech survives", async () => {
   mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio(6400);
   const first = segment("again again", 0, 100); ws.emit(first); ws.emit(first); ws.emit(segment("again again", 100, 200));
@@ -134,13 +150,27 @@ test("acceptance 4: replayed finals commit once; identical later speech survives
 });
 
 
-test("Stop deadline preserves commits, reports missing tail and blocks send", async () => {
+test("Stop deadline recovers the unconfirmed audio through one batch upload instead of dropping it", async () => {
   mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio(3200);
   ws.emit(segment("kept", 0, 100)); ws.emit({ tokens: [{ text: "unconfirmed", is_final: false }] });
-  const stopped = current.stop(); await advance(8000);
-  expect(await stopped).toBeNull(); expect(commits).toEqual(["kept"]); expect(errors).toHaveLength(1);
-  expect(traces.at(-1)).toMatchObject({ drainOutcome: "deadline", outcome: "incomplete", commits: 1 });
+  const stopped = current.stop(); await advance(8000); await tick();
+  // The provider never finished: everything after the confirmed seam goes to the batch route once.
+  expect(uploads).toHaveLength(1); expect(samplesOf(uploads[0])).toBe(1600);
+  expect(await stopped).toBe("recovered tail"); expect(commits).toEqual(["kept"]); expect(errors).toEqual([]);
+  expect(traces.at(-1)).toMatchObject({ drainOutcome: "deadline", batchOutcome: "ok", outcome: "complete", commits: 2 });
   ws.emit(segment("late", 100, 200)); ws.emit({ finished: true }); expect(commits).toEqual(["kept"]);
+});
+
+test("Stop deadline with a failed recovery keeps the shown words in the field and says the audio was not saved", async () => {
+  mount(); batchAnswer = () => new Response(null, { status: 503 });
+  await current.start(); const ws = Socket.latest!; ws.open(); audio(16000 * 3);
+  ws.emit(segment("kept", 0, 100)); ws.emit({ tokens: [{ text: "words on screen", is_final: false }] }); await settle();
+  expect(current.liveText).toBe("words on screen");
+  const stopped = current.stop(); await advance(8000); await tick(); await settle();
+  expect(await stopped).toBeNull(); expect(commits).toEqual(["kept"]);
+  // The words that were on screen are kept, and the notice says exactly that, and that no audio was kept.
+  expect(unclaimed).toEqual(["words on screen"]); expect(current.liveText).toBe("");
+  expect(errors).toHaveLength(1); expect(lostText(3, true, false)).toContain(errors[0]);
 });
 
 test("connect deadline batches first and last samples and ignores a late open", async () => {
@@ -608,23 +638,26 @@ test("reconnect: an answering socket never counts as stalled during a pause", as
   const stopped = current.stop(); ws.emit({ finished: true }); expect(await stopped).toBe("");
 });
 
-test("reconnect: once the budget is spent the recording stops with recovered text and says why", async () => {
+test("reconnect: a spent budget never ends the recording; capture and retries go on until the connection returns", async () => {
   mount(); await current.start(); const first = Socket.latest!; first.open();
-  // A minute of speech the provider has not confirmed yet, then the connection drops for good.
+  // A minute of speech the provider has not confirmed yet, then the connection drops for 100 seconds.
   for (let i = 0; i < 60; i++) audio(16000, 0.25);
   tokenAnswer = async () => new Response(null, { status: 503 });
   first.drop();
-  for (let second = 1; second < DICTATION_RECONNECT_MS / 1000; second++) { await advance(1000); audio(16000, 0.5); }
+  for (let second = 1; second <= DICTATION_RECONNECT_MS / 1000 + 10; second++) { await advance(1000); audio(16000, 0.5); }
   await settle();
+  // Past the budget: still recording, still reconnecting, nothing uploaded and nothing reported.
   expect(current.phase).toBe("rec"); expect(current.reconnecting).toBe(true);
-  expect(errors).toEqual([]); expect(uploads).toHaveLength(0); expect(Socket.latest).toBe(first);
-  await advance(1000); await tick(); await tick(); await settle();
-  // Every sample of the minute and the outage reaches the recovery; the buffer never filled.
-  expect(uploads).toHaveLength(1); expect(samplesOf(uploads[0])).toBe((60 + 89) * 16000);
-  expect(unclaimed).toEqual(["recovered tail"]);
-  expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.reconnectFailed", { seconds: 90 }))).toContain(errors[0]);
-  expect(errors).toHaveLength(1); expect(current.phase).toBe("idle"); expect(current.reconnecting).toBe(false);
-  expect(traces.at(-1)).toMatchObject({ outcome: "reconnect-limit", path: "live-batch", batchOutcome: "ok" });
+  expect(errors).toEqual([]); expect(uploads).toHaveLength(0); expect(unclaimed).toEqual([]);
+  // The network returns: the next attempt (at most the longest backoff away) resends every retained sample once.
+  tokenAnswer = async () => Response.json({ provider: "soniox", token: "fixture" });
+  for (let i = 0; i < 9 && Socket.latest === first; i++) await advance(1000);
+  const back = Socket.latest!; expect(back).not.toBe(first); back.open(); back.emit({ tokens: [] }); await settle();
+  const sent = back.sent.filter((v): v is ArrayBuffer => v instanceof ArrayBuffer).reduce((n, v) => n + v.byteLength / 2, 0);
+  expect(sent).toBe((traces.at(-1) as { capturedSamples: number }).capturedSamples);
+  expect(current.reconnecting).toBe(false); expect(current.phase).toBe("rec");
+  const stopped = current.stop(); back.emit(segment("everything", 0, 100)); back.emit({ finished: true });
+  expect(await stopped).toBe(""); expect(commits).toEqual(["everything"]); expect(errors).toEqual([]); expect(uploads).toHaveLength(0);
   expect((traces.at(-1) as { reconnects: number }).reconnects).toBeGreaterThan(10);
 });
 
@@ -706,18 +739,20 @@ test("reconnect: a resent backlog waits on a full socket instead of reconnecting
   expect(await stopped).toBe(""); expect(commits).toEqual(["all four", "rest"]); expect(uploads).toHaveLength(0);
 });
 
-test("reconnect: a spent budget whose recovery upload fails reports the loss and claims no recovered text", async () => {
+test("reconnect: Stop after a spent budget whose recovery fails keeps the shown words and claims no recovered text", async () => {
   mount(); batchAnswer = () => new Response(null, { status: 503 });
   await current.start(); const first = Socket.latest!; first.open();
-  audio(3200, 0.25); first.emit(segment("kept", 0, 100));
+  audio(3200, 0.25); first.emit(segment("kept", 0, 100)); first.emit({ tokens: [{ text: "then this", is_final: false }] });
   tokenAnswer = async () => new Response(null, { status: 503 });
   first.drop();
-  for (let second = 0; second < DICTATION_RECONNECT_MS / 1000 + 5 && errors.length === 0; second++) { await advance(1000); audio(16000, 0.5); }
-  await tick(); await settle();
+  for (let second = 0; second < DICTATION_RECONNECT_MS / 1000 + 5; second++) { await advance(1000); audio(16000, 0.5); }
+  await settle(); expect(current.phase).toBe("rec"); expect(errors).toEqual([]);
+  // The words shown before the drop stay on screen through the whole outage.
+  expect(current.liveText).toBe("then this");
+  expect(await current.stop()).toBeNull(); await settle();
   expect(uploads).toHaveLength(1);
-  expect(commits).toEqual(["kept"]); expect(unclaimed).toEqual([]); expect(errors).toHaveLength(1);
-  expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.reconnectLost", { seconds: 90 }))).toContain(errors[0]);
-  expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.reconnectFailed", { seconds: 90 }))).not.toContain(errors[0]);
+  expect(commits).toEqual(["kept"]); expect(unclaimed).toEqual(["then this"]); expect(errors).toHaveLength(1);
+  expect(lostText(DICTATION_RECONNECT_MS / 1000 + 5, true, false)).toContain(errors[0]);
   expect(traces.at(-1)).toMatchObject({ outcome: "incomplete", batchOutcome: "error" });
 });
 
@@ -750,11 +785,10 @@ test("reconnect: a resent backlog that keeps draining past the stall limit keeps
   expect(await current.stop()).toBe("recovered tail"); expect(errors).toEqual([]);
 });
 
-test("reconnect: a failure that recurs on every new connection still runs out of budget instead of reconnecting forever", async () => {
+test("reconnect: a failure that recurs on every new connection slows to the longest backoff and never ends the recording", async () => {
   mount(); await current.start(); audio(1600, 0.25);
   const seen = new Set<Socket>();
-  let elapsed = 0;
-  for (; elapsed < 170 && errors.length === 0; elapsed++) {
+  for (let elapsed = 0; elapsed < 170; elapsed++) {
     const ws = Socket.latest!;
     if (!seen.has(ws)) {
       seen.add(ws); ws.open();
@@ -764,11 +798,10 @@ test("reconnect: a failure that recurs on every new connection still runs out of
     await advance(1000); audio(1600, 0.5);
   }
   await tick(); await settle();
-  // The budget ran out on failing time, well before the buffer could fill.
-  expect(elapsed).toBeLessThanOrEqual(DICTATION_RECONNECT_MS / 1000 + 5);
-  expect(seen.size).toBeGreaterThan(5); expect(seen.size).toBeLessThan(20);
-  expect(uploads).toHaveLength(1); expect(unclaimed).toEqual(["recovered tail"]); expect(errors).toHaveLength(1);
-  expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.reconnectFailed", { seconds: 90 }))).toContain(errors[0]);
+  expect(current.phase).toBe("rec"); expect(errors).toEqual([]); expect(uploads).toHaveLength(0);
+  // Spent failing time keeps the backoff at its longest: a bounded number of attempts, never a tight loop.
+  expect(seen.size).toBeGreaterThan(10); expect(seen.size).toBeLessThan(40);
+  expect(await current.stop()).toBe("recovered tail"); expect(uploads).toHaveLength(1);
   expect(traces.at(-1)).toMatchObject({ outcome: "reconnect-limit" });
 });
 
@@ -915,15 +948,113 @@ test("rotation: a stream the provider ends at its session limit continues on a n
   expect(await stopped).toBe(""); expect(commits).toEqual(["before", "after"]); expect(uploads).toHaveLength(0); expect(errors).toEqual([]);
 });
 
+const collision = { tokens: [
+  { text: "Hel", is_final: true, start_ms: 0, end_ms: 100 },
+  { text: "lo", is_final: true, start_ms: 0, end_ms: 100 },
+  { text: "<end>", is_final: true },
+] };
+
+test("a collision on replay uploads only that utterance and releases following live words in order", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open();
+  audio(); first.emit(segment("before", 0, 100)); audio(1600, 0.5); first.drop();
+  await advance(1000); const ws = Socket.latest!; ws.open();
+  let resolve!: (response: Response) => void;
+  batchAnswer = () => new Promise(r => { resolve = r; });
+  audio(); ws.emit({ tokens: [...collision.tokens, ...segment("next", 100, 200).tokens] });
+  await settle();
+  expect(current).toMatchObject({ phase: "rec", recognizing: true, reconnecting: false });
+  expect(uploads.map(samplesOf)).toEqual([1600]);
+  expect(new Int16Array(await uploads[0].arrayBuffer(), 44)[0]).toBe(16383);
+  audio(); ws.emit(segment("later", 200, 300)); ws.emit({ final_audio_proc_ms: 300 });
+  expect(pcmOf(ws)).toHaveLength(4800); expect(commits).toEqual(["before"]);
+  resolve(Response.json({ text: "Hello" })); await settle();
+  ws.emit(collision); await advance(10000);
+  expect(current.recognizing).toBe(false); expect(Socket.latest).toBe(ws); expect(uploads).toHaveLength(1);
+  expect(commits).toEqual(["before", "Hello", "next", "later"]);
+  const stopped = current.stop(); ws.emit({ finished: true }); expect(await stopped).toBe("");
+  expect(traces.at(-1)).toMatchObject({ reconnects: 1, retireReasons: ["network-close"], bufferedSamples: 0,
+    identityRecoveries: [{ branch: "token-range", baseSample: 1600 }], batchOutcome: "ok" });
+});
+
+test.each(["endpoint-marker", "unstable-commit"])("%s recovers on an open socket and resumes live commits", async branch => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio();
+  ws.emit(segment("first", 0, 100)); audio();
+  if (branch === "endpoint-marker") ws.emit({ tokens: [segment("word", 100, 200).tokens[0]] });
+  ws.emit({ tokens: [...(branch === "unstable-commit" ? [{ text: "word", is_final: true }] : []), { text: "<end>", is_final: true }] });
+  await tick(); expect(ws.readyState).toBe(Socket.OPEN); expect(uploads.map(samplesOf)).toEqual([1600]);
+  audio(); ws.emit(segment("third", 200, 300));
+  expect(commits).toEqual(["first", "recovered tail", "third"]);
+  const stopped = current.stop(); ws.emit({ finished: true }); expect(await stopped).toBe("");
+  expect(traces.at(-1)).toMatchObject({ identityRecoveries: [{ branch, baseSample: 1600 }], retireReasons: [], reconnects: 0 });
+});
+
+test("a repeated collision at the same seam switches to batch and fences a late first answer", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open(); audio();
+  let resolve!: (response: Response) => void;
+  batchAnswer = () => new Promise(r => { resolve = r; });
+  first.emit(collision); await tick(); first.drop();
+  await advance(1000); const ws = Socket.latest!; ws.open();
+  batchAnswer = () => Response.json({ text: "Hello" });
+  ws.emit(collision); await tick(); resolve(Response.json({ text: "late" })); await advance(10000);
+  expect(commits).toEqual(["Hello"]); expect(Socket.latest).toBe(ws);
+  expect(traces.at(-1)).toMatchObject({ path: "live-batch", reconnects: 1, bufferedSamples: 0, identityRecoveries: [
+    { branch: "token-range", baseSample: 0 }, { branch: "token-range", baseSample: 0 }] });
+  expect(await current.stop()).toBe("");
+});
+
+test("two rejected replays at one seam upload immediately, and a commit resets the bound", async () => {
+  mount(); await current.start(); let ws = Socket.latest!; ws.open(); audio();
+  const rejected = { error_code: 400, error_message: "invalid audio" };
+  ws.emit(rejected); await advance(1000); ws = Socket.latest!; ws.open();
+  ws.emit(segment("before", 0, 100)); audio(); ws.emit(rejected); await advance(1000);
+  expect(uploads).toHaveLength(0); expect(Socket.latest).not.toBe(ws);
+  ws = Socket.latest!; ws.open(); ws.emit(rejected); await advance(10000);
+  expect(uploads.map(samplesOf)).toEqual([1600]); expect(Socket.latest).toBe(ws);
+  expect(commits).toEqual(["before", "recovered tail"]);
+  expect(traces.at(-1)).toMatchObject({ path: "live-batch", reconnects: 2, bufferedSamples: 0 });
+  expect(await current.stop()).toBe("");
+});
+
+test("a failed identity upload retries the short seam before releasing queued words", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio();
+  batchAnswer = () => new Response(null, { status: 503 });
+  ws.emit(collision); audio(); ws.emit(segment("later", 100, 200)); await tick();
+  expect(commits).toEqual([]);
+  batchAnswer = () => Response.json({ text: "Hello" }); await advance(1000);
+  expect(uploads.map(samplesOf)).toEqual([1600, 1600]); expect(commits).toEqual(["Hello", "later"]);
+  expect(ws.readyState).toBe(Socket.OPEN);
+  const stopped = current.stop(); ws.emit({ finished: true }); expect(await stopped).toBe("");
+});
+
+test("Stop owns the retained tail while a segment response body is pending", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio();
+  let resolve!: (body: { text: string }) => void;
+  batchAnswer = () => ({ ok: true, json: () => new Promise(r => { resolve = r; }) }) as Response;
+  ws.emit(collision); await tick(); audio(); ws.emit(segment("later", 100, 200));
+  batchAnswer = () => Response.json({ text: "Hello later" });
+  expect(await current.stop()).toBe("Hello later");
+  resolve({ text: "stale" }); await tick();
+  expect(commits).toEqual([]); expect(uploads.map(samplesOf)).toEqual([1600, 3200]);
+});
+
+test("an empty recovery keeps the audio, and a bounded frame backlog hands it to batch", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio();
+  batchAnswer = () => Response.json({ text: "" });
+  ws.emit(collision); await tick();
+  expect(traces.at(-1)).toMatchObject({ bufferedSamples: 1600, commits: 0 });
+  batchAnswer = () => Response.json({ text: "Hello" });
+  for (let i = 0; i < 513; i++) ws.emit({ tokens: [] });
+  await advance(10000);
+  expect(commits).toEqual(["Hello"]); expect(uploads.map(samplesOf)).toEqual([1600, 1600]);
+  expect(await current.stop()).toBe("");
+});
+
 /* Each way a live connection is retired is recorded, so a stall can be told from an identity failure afterwards. */
 const retirePaths: Array<[string, string, (ws: Socket) => void | Promise<void>]> = [
   ["a network close", "network-close", ws => ws.drop()],
   ["a socket error event", "socket-error", ws => { ws.dispatchEvent(new Event("error")); }],
   ["a provider error frame", "provider-error", ws => ws.emit({ error_code: 503, error_message: "overloaded" })],
   ["a stream the provider ended while recording", "provider-finished", ws => ws.emit({ finished: true })],
-  ["two finals sharing one timestamp range", "identity", ws => ws.emit({ tokens: [
-    { text: "a", is_final: true, start_ms: 0, end_ms: 50 }, { text: "b", is_final: true, start_ms: 0, end_ms: 50 }] })],
-  ["an endpoint after untimed finals", "identity", ws => ws.emit({ tokens: [{ text: "a", is_final: true }, { text: "<end>", is_final: true }] })],
   ["an oversized frame", "frame-limit", ws => { ws.dispatchEvent(new MessageEvent("message", { data: " ".repeat(1048577) })); }],
   ["a send that throws", "send-failed", ws => { ws.send = () => { throw new Error("closed"); }; audio(1600); }],
   ["a send buffer that stays full", "socket-full", async ws => { ws.bufferedAmount = 300000; audio(1600); await advance(DICTATION_STALL_MS); audio(1600); }],
@@ -947,7 +1078,7 @@ test("retire reason: a socket that never opens is recorded as connect-deadline",
 });
 
 /* The outage clock starts when the failing attempt or stall began, so the budget runs out before the buffer fills. */
-test("batch: a route that never answers ends on the reconnect budget, never on a full buffer", async () => {
+test("batch: a route that never answers keeps recording past the budget; with no storage the full buffer stops it and says the audio was not saved", async () => {
   mount(); tokenAnswer = async () => new Response(null, { status: 409 });
   const oldFetch = globalThis.fetch;
   globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
@@ -958,38 +1089,41 @@ test("batch: a route that never answers ends on the reconnect budget, never on a
   try {
     await current.start(); await tick();
     let second = 0;
-    for (; second < 400 && errors.length === 0; second++) { audio(16000, 0.25); await advance(1000); }
+    for (; second < 600 && errors.length === 0; second++) {
+      audio(16000, 0.25); await advance(1000);
+      if (second === DICTATION_RECONNECT_MS / 1000 + 60) { await settle(); expect(current.phase).toBe("rec"); expect(errors).toEqual([]); }
+    }
     await settle();
     expect(errors).toHaveLength(1);
-    const lost = (["en", "uk"] as const).flatMap(locale => [translate(locale, "dictation.reconnectLost", { seconds: 90 }), translate(locale, "dictation.reconnectFailed", { seconds: 90 })]);
-    expect(lost).toContain(errors[0]);
-    expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.bufferLimit"))).not.toContain(errors[0]);
+    expect(lostText(DICTATION_BUFFER_SAMPLES / 16000, false, false)).toContain(errors[0]);
     expect(unclaimed).toEqual([]); expect(commits).toEqual([]);
     const trace = traces.at(-1) as { outcome: string; peakBufferedSamples: number; reconnects: number };
     expect(trace.outcome).toBe("incomplete"); expect(trace.reconnects).toBeGreaterThan(0);
-    expect(trace.peakBufferedSamples).toBeLessThan(DICTATION_BUFFER_SAMPLES);
+    expect(trace.peakBufferedSamples).toBe(DICTATION_BUFFER_SAMPLES);
     // Segment attempts, then one recovery upload of everything retained.
-    expect(samplesOf(uploads.at(-1)!)).toBe(trace.peakBufferedSamples);
+    expect(samplesOf(uploads.at(-1)!)).toBe(DICTATION_BUFFER_SAMPLES);
   } finally { globalThis.fetch = oldFetch; }
 });
 
-test("reconnect: connections that open but never answer spend the budget from the first quiet send, before the buffer fills", async () => {
+test("reconnect: connections that open but never answer keep the recording going past the budget; with no storage a full buffer recovers it", async () => {
   mount(); await current.start(); const first = Socket.latest!; first.open();
   // A minute of speech the provider answers but has not confirmed yet.
   for (let second = 0; second < 60; second++) { audio(16000, 0.25); first.emit({ tokens: [] }); await advance(1000); }
   // From here on every connection opens and then answers nothing, not even the probe.
   const seen = new Set<Socket>([first]);
-  for (let second = 0; second < 200 && errors.length === 0; second++) {
+  let second = 0;
+  for (; second < 300 && errors.length === 0; second++) {
     const ws = Socket.latest!;
     if (!seen.has(ws)) { seen.add(ws); ws.open(); }
     audio(16000, 0.5); await advance(1000);
+    if (second === DICTATION_RECONNECT_MS / 1000 + 10) { await settle(); expect(current.phase).toBe("rec"); expect(errors).toEqual([]); }
   }
   await tick(); await settle();
   expect(errors).toHaveLength(1);
-  expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.reconnectFailed", { seconds: 90 }))).toContain(errors[0]);
+  expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.bufferLimit"))).toContain(errors[0]);
   expect(unclaimed).toEqual(["recovered tail"]);
   const trace = traces.at(-1) as { outcome: string; peakBufferedSamples: number; retireReasons: string[] };
-  expect(trace.outcome).toBe("reconnect-limit"); expect(trace.retireReasons.every(reason => reason === "stall")).toBe(true);
-  expect(trace.peakBufferedSamples).toBeLessThan(DICTATION_BUFFER_SAMPLES);
-  expect(samplesOf(uploads[0])).toBe(trace.peakBufferedSamples);
+  expect(trace.outcome).toBe("buffer-limit"); expect(trace.retireReasons.every(reason => reason === "stall")).toBe(true);
+  expect(trace.peakBufferedSamples).toBe(DICTATION_BUFFER_SAMPLES);
+  expect(samplesOf(uploads[0])).toBe(DICTATION_BUFFER_SAMPLES);
 });

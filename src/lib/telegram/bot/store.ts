@@ -7,6 +7,7 @@ import { outboundState } from "./outbound";
 import { openCurrentDatabase } from "@/lib/state/currentDatabase";
 
 import {
+  suggestChatAlias,
   validChatAlias,
   type TelegramBotAttribution,
   type TelegramBotMemberStatus,
@@ -187,10 +188,13 @@ function parseGroupIntake(raw: string): GroupIntakeState | null {
 
 const MEMBER_STATUSES: ReadonlySet<string> = new Set(["creator", "administrator", "member", "restricted", "left", "kicked"]);
 const CHAT_TYPES: ReadonlySet<string> = new Set(["private", "group", "supergroup", "channel"]);
+/** Fields naming the file a message carries. An animation also carries
+    `document`, so `document` comes after it. */
+const MEDIA_KINDS = ["photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker"] as const;
+export type TelegramMediaKind = (typeof MEDIA_KINDS)[number];
 /** Fields whose presence names what a message without text is. */
 const MESSAGE_KINDS = [
-  "photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker", "contact", "location",
-  "venue", "poll", "dice", "story", "new_chat_members", "left_chat_member", "new_chat_title", "new_chat_photo",
+  ...MEDIA_KINDS, "contact", "location", "venue", "poll", "dice", "story", "new_chat_members", "left_chat_member", "new_chat_title", "new_chat_photo",
   "pinned_message", "forum_topic_created", "forum_topic_edited", "forum_topic_closed", "forum_topic_reopened",
   "migrate_to_chat_id", "migrate_from_chat_id", "group_chat_created", "supergroup_chat_created",
 ] as const;
@@ -213,6 +217,15 @@ function messageKind(message: TgMessage): string {
   if (typeof message.text === "string") return "text";
   for (const kind of MESSAGE_KINDS) if (message[kind] !== undefined) return kind;
   return "other";
+}
+
+/** What Telegram made of a file the bot sent. A receipt that carries no media
+    field, as every clone receipt does, takes the kind of the method used. */
+export function sentMediaKind(message: object, methodKind: TelegramMediaKind): TelegramMediaKind {
+  return MEDIA_KINDS.find((kind) => {
+    const media: unknown = Reflect.get(message, kind);
+    return typeof media === "object" && media !== null;
+  }) ?? methodKind;
 }
 
 function encodeCursor(date: number, messageId: number): string {
@@ -271,6 +284,26 @@ const telegramIndexes = declaredIndexes([
   `CREATE INDEX IF NOT EXISTS report_replies_pending ON report_replies(key)
           WHERE json_extract(value_json, '$.state') = 'pending'`,
 ]);
+
+/** The audit record of one operator-ordered secret delivery. */
+export interface SecretDeliveryRow {
+  callerKey: string;
+  clientRequestId: string;
+  state: "pending" | "sent" | "refused";
+  orderedBy: "operator";
+  orderVia: SecretOrderVia;
+  orderQuote: string;
+  /** `operator`, or the sending seat's conversation id. */
+  sentBy: string;
+  secretClass: string | null;
+  chatId: string;
+  messageId: number | null;
+  createdAt: string;
+  sentAt: string | null;
+  errorCode: string | null;
+}
+
+export type SecretOrderVia = "operator" | "owner_relay";
 
 export class TelegramBotStore {
   private readonly db: import("bun:sqlite").Database;
@@ -360,6 +393,14 @@ export class TelegramBotStore {
       if (!messageColumns.has("file_name")) db.exec("ALTER TABLE messages ADD COLUMN file_name TEXT");
       db.exec("CREATE TABLE IF NOT EXISTS sending_bots (bot_id TEXT PRIMARY KEY, name TEXT NOT NULL, username TEXT, connected_at TEXT NOT NULL, token_state TEXT NOT NULL DEFAULT 'ok')");
       db.exec("CREATE TABLE IF NOT EXISTS chat_bots (chat_id TEXT NOT NULL, bot_id TEXT NOT NULL, value_json TEXT NOT NULL, PRIMARY KEY (chat_id, bot_id))");
+      /* One row per operator-ordered secret delivery: who ordered it, who
+         sent it, the class the scan found, the chat and the message. The
+         secret itself, its path and its digest are never stored. */
+      db.exec(`CREATE TABLE IF NOT EXISTS secret_deliveries (
+        caller_key TEXT NOT NULL, client_request_id TEXT NOT NULL, state TEXT NOT NULL,
+        ordered_by TEXT NOT NULL, order_via TEXT NOT NULL, order_quote TEXT NOT NULL, sent_by TEXT NOT NULL,
+        secret_class TEXT, chat_id TEXT NOT NULL, message_id INTEGER, created_at TEXT NOT NULL,
+        sent_at TEXT, error_code TEXT, PRIMARY KEY (caller_key, client_request_id))`);
       for (const [table, column, definition] of [
         ["chats", "forum_known", "INTEGER NOT NULL DEFAULT 0"],
         ["chats", "assigned_bot", "TEXT"], ["chats", "last_delivery", "TEXT"],
@@ -795,20 +836,37 @@ export class TelegramBotStore {
     return this.chat(trimmed);
   }
 
-  /** The operator's allowlist edit. An empty alias clears it, and posting is
-      then off too: an alias is how agents name the chat. */
+  /** The operator's allowlist edit. An empty alias with posting on gets an
+      automatic one (the title's slug, numbered while taken), so the switch
+      works on its own; an empty alias with posting off clears it. */
   setChatSettings(chatId: string, settings: { alias: string | null; postAllowed: boolean }): "ok" | "chat_unknown" | "alias_invalid" | "alias_taken" {
-    const alias = settings.alias === null || settings.alias.trim() === "" ? null : settings.alias.trim().toLowerCase();
+    let alias = settings.alias === null || settings.alias.trim() === "" ? null : settings.alias.trim().toLowerCase();
     if (alias !== null && !validChatAlias(alias)) return "alias_invalid";
     return this.transaction(() => {
-      if (!this.chat(chatId)) return "chat_unknown";
+      const current = this.chat(chatId);
+      if (!current) return "chat_unknown";
+      if (alias === null && settings.postAllowed) alias = this.freeChatAlias(chatId, current.title);
       if (alias !== null) {
         const holder = this.db.query<{ chat_id: string }, [string]>("SELECT chat_id FROM chats WHERE alias = ?1").get(alias);
         if (holder && holder.chat_id !== chatId) return "alias_taken";
       }
-      this.db.query("UPDATE chats SET alias = ?2, post_allowed = ?3 WHERE chat_id = ?1").run(chatId, alias, alias !== null && settings.postAllowed ? 1 : 0);
+      this.db.query("UPDATE chats SET alias = ?2, post_allowed = ?3 WHERE chat_id = ?1").run(chatId, alias, settings.postAllowed ? 1 : 0);
       return "ok";
     });
+  }
+
+  /** An alias nobody holds: the title's slug, else `chat-<id tail>`, with a
+      number after it while another chat has it. */
+  private freeChatAlias(chatId: string, title: string): string {
+    const tail = `chat-${chatId.replace(/^-/, "").slice(-6)}`;
+    const base = suggestChatAlias(title) || tail;
+    const taken = this.db.query<{ chat_id: string }, [string]>("SELECT chat_id FROM chats WHERE alias = ?1");
+    for (let index = 1; index < 100; index += 1) {
+      const candidate = index === 1 ? base : `${base.slice(0, 28)}-${index}`;
+      const holder = taken.get(candidate);
+      if (!holder || holder.chat_id === chatId) return candidate;
+    }
+    return tail;
   }
 
   /* ---- messages --------------------------------------------------------- */
@@ -987,8 +1045,9 @@ export class TelegramBotStore {
   }
 
   /** Identifies settled legacy receipts so callers can preserve them while
-      moving text and media sends into separate key namespaces. */
-  sendKind(callerKey: string, clientRequestId: string): "text" | "photo" | null {
+      moving text and media sends into separate key namespaces. Whatever
+      Telegram made of a sent photo, its receipt is a media receipt. */
+  sendKind(callerKey: string, clientRequestId: string): "text" | "media" | null {
     const row = this.sendRow(callerKey, clientRequestId);
     if (!row?.messageIds.length) return null;
     const query = this.db.query<{ kind: string }, [string, number]>(
@@ -996,7 +1055,8 @@ export class TelegramBotStore {
     );
     for (const id of row.messageIds) {
       const kind = query.get(row.chatId, id)?.kind;
-      if (kind === "text" || kind === "photo") return kind;
+      if (kind === "text") return "text";
+      if (MEDIA_KINDS.some(media => media === kind)) return "media";
     }
     return null;
   }
@@ -1008,6 +1068,35 @@ export class TelegramBotStore {
       const row = query.get(chatId, id);
       return row ? [{ messageId: row.message_id, date: row.date, text: row.text, replyToMessageId: row.reply_to_message_id, topicId: row.topic_id }] : [];
     });
+  }
+
+  /** Opens the audit row of an operator-ordered secret delivery before the
+      file leaves; a retry of the same key starts it again. */
+  beginSecretDelivery(row: Omit<SecretDeliveryRow, "state" | "messageId" | "sentAt" | "errorCode">): void {
+    this.db.query(`INSERT INTO secret_deliveries (caller_key, client_request_id, state, ordered_by, order_via, order_quote,
+        sent_by, secret_class, chat_id, created_at) VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+      ON CONFLICT(caller_key, client_request_id) DO UPDATE SET state='pending', ordered_by=?3, order_via=?4, order_quote=?5,
+        sent_by=?6, secret_class=?7, chat_id=?8, created_at=?9, message_id=NULL, sent_at=NULL, error_code=NULL`)
+      .run(row.callerKey, row.clientRequestId, row.orderedBy, row.orderVia, row.orderQuote, row.sentBy, row.secretClass, row.chatId, row.createdAt);
+  }
+
+  /** A definite refusal: nothing was posted. An unconfirmed send stays pending. */
+  refuseSecretDelivery(callerKey: string, clientRequestId: string, errorCode: string): void {
+    this.db.query("UPDATE secret_deliveries SET state='refused', error_code=?3 WHERE caller_key=?1 AND client_request_id=?2 AND state='pending'")
+      .run(callerKey, clientRequestId, errorCode);
+  }
+
+  /** Every audit row, newest first. */
+  secretDeliveries(): SecretDeliveryRow[] {
+    return this.db.query<{ caller_key: string; client_request_id: string; state: string; ordered_by: string; order_via: string;
+      order_quote: string; sent_by: string; secret_class: string | null; chat_id: string; message_id: number | null;
+      created_at: string; sent_at: string | null; error_code: string | null }, []>(
+      "SELECT * FROM secret_deliveries ORDER BY created_at DESC, client_request_id").all().map(row => ({
+      callerKey: row.caller_key, clientRequestId: row.client_request_id, state: row.state as SecretDeliveryRow["state"],
+      orderedBy: row.ordered_by as SecretDeliveryRow["orderedBy"], orderVia: row.order_via as SecretDeliveryRow["orderVia"],
+      orderQuote: row.order_quote, sentBy: row.sent_by, secretClass: row.secret_class, chatId: row.chat_id,
+      messageId: row.message_id, createdAt: row.created_at, sentAt: row.sent_at, errorCode: row.error_code,
+    }));
   }
 
   failSend(callerKey: string, clientRequestId: string, errorCode: string, sentMessageIds: readonly number[], parts?: number): void {
@@ -1035,7 +1124,7 @@ export class TelegramBotStore {
 
   /** Retains confirmed album items in reply history while the overall claim stays unresolved. */
   recordConfirmedPrefix(input: { callerKey: string; clientRequestId: string; chatId: string; conversationId: string | null;
-    sent: Array<{ messageId: number; date: number; text: string | null; replyToMessageId: number | null; topicId: number | null; kind?: "text" | "photo" | "document"; filename?: string }> }): void {
+    sent: Array<{ messageId: number; date: number; text: string | null; replyToMessageId: number | null; topicId: number | null; kind?: "text" | TelegramMediaKind; filename?: string }> }): void {
     this.transaction(() => {
       const insert = this.db.query(`INSERT OR REPLACE INTO messages
         (chat_id, message_id, direction, date, kind, text, reply_to_message_id, topic_id, sent_by_conversation_id, sent_by_unidentified, file_name)
@@ -1075,11 +1164,19 @@ export class TelegramBotStore {
     clientRequestId: string;
     chatId: string;
     conversationId: string | null;
-    sent: Array<{ messageId: number; date: number; text: string | null; replyToMessageId: number | null; topicId: number | null; kind?: "text" | "photo" | "document"; filename?: string }>;
+    sent: Array<{ messageId: number; date: number; text: string | null; replyToMessageId: number | null; topicId: number | null; kind?: "text" | TelegramMediaKind; filename?: string }>;
     now: Date;
+    /** Settles the send's secret-delivery audit row in the same transaction. */
+    secretDelivery?: boolean;
   }): void {
     const at = input.now.toISOString();
     this.transaction(() => {
+      if (input.secretDelivery) {
+        const settled = this.db.query(`UPDATE secret_deliveries SET state='sent', chat_id=?3, message_id=?4, sent_at=?5
+          WHERE caller_key=?1 AND client_request_id=?2 AND state='pending'`)
+          .run(input.callerKey, input.clientRequestId, input.chatId, input.sent[0]?.messageId ?? null, at);
+        if (settled.changes !== 1) throw new Error("the secret delivery audit row is missing");
+      }
       const insert = this.db.query(`
         INSERT OR REPLACE INTO messages (chat_id, message_id, direction, date, kind, text, reply_to_message_id, topic_id, sent_by_conversation_id, sent_by_unidentified, file_name)
         VALUES (?1, ?2, 'out', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)

@@ -1,3 +1,4 @@
+import { awaitGuardian } from "./guardianReady";
 import { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,6 +7,7 @@ import { procBackend } from "@/lib/proc";
 import { stopFixtureProcess } from "./fixtureProcess";
 import { admitPortableTestRunner } from "./portableTestAdmission";
 import { OWNED_GUARDIAN_FINISH_MS, waitForOwnedScopeDrain } from "./ownedDrain";
+import { ownedProcessReport, spawnOrigin } from "./ownedProcessReport";
 
 /** A zombie can retain its PID and start token until the runner reaps its
  * handle. It has exited and must not keep an owned-child teardown open. */
@@ -19,12 +21,16 @@ export function ownedTestChildIsRunning(
 
 export { waitForOwnedScopeDrain };
 
+/** A test can leave the system clock mocked. Teardown bounds its waits on a
+ * clock that keeps moving. */
+const monotonicNow = performance.now.bind(performance);
+
 /** The preload owns real subprocess handles before spawn returns. This covers
  * imported aliases, fork/execFile and product helpers exercised by a test, too.
  * A separate guardian retains the identities if the test runner is SIGKILLed.
  * The caller awaits the returned teardown before releasing this root.
  */
-export function beginTestChildOwnership(root: string): () => Promise<void> {
+export async function beginTestChildOwnership(root: string, launch?: { prefix: string[]; env: NodeJS.ProcessEnv }): Promise<() => Promise<void>> {
   if (process.platform !== "linux" || !process.env.LLV_OWNED_TEST_RUN_CGROUP) admitPortableTestRunner();
   const owner = captureProcessIdentity(process.pid);
   const supervisor = captureProcessIdentity(process.ppid);
@@ -43,12 +49,18 @@ export function beginTestChildOwnership(root: string): () => Promise<void> {
   const rawBunSpawnSync = Bun.spawnSync;
   // An admitted cgroup owns the complete tree in the test's private service.
   // Otherwise a portable guardian retains the recorded child identities.
-  const guardian = cgroup ? null : rawBunSpawn([process.execPath, path.resolve(import.meta.dir, "../../../scripts/test-child-guardian.ts"), ledger, JSON.stringify(owner)], { env: process.env, stdin: "ignore", stdout: "ignore", stderr: "inherit" });
-  guardian?.unref();
+  const guardian = cgroup ? null : rawBunSpawn([...(launch?.prefix ?? [process.execPath]),
+    path.resolve(import.meta.dir, "../../../scripts/test-child-guardian.ts"), ledger, JSON.stringify(owner)],
+    { env: launch?.env ?? process.env, stdin: "ignore", stdout: "pipe", stderr: "inherit" });
+  if (guardian) await awaitGuardian(guardian);
   const nodeChildren = new Map<ChildProcess, ProcessIdentity>();
   const bunChildren = new Map<ReturnType<typeof Bun.spawn>, ProcessIdentity>();
+  const origins = new Map<number, string | undefined>();
   const record = (pid: number) => {
     const identity = captureProcessIdentity(pid);
+    // Read only when a child is reported: a helper that outlives its test is
+    // often started deep inside the product code the test called.
+    origins.set(pid, new Error().stack);
     if (identity.startIdentity && identity.bootEpoch) fs.appendFileSync(ledger, `${JSON.stringify(identity)}\n`);
     return identity;
   };
@@ -86,8 +98,15 @@ export function beginTestChildOwnership(root: string): () => Promise<void> {
   process.env.LLV_FIXTURE_PARENT_IDENTITY = JSON.stringify(owner);
   return async () => {
     prototype.spawn = rawNodeSpawn; Bun.spawn = rawBunSpawn; Bun.spawnSync = rawBunSpawnSync;
-    const survivors = [...nodeChildren].filter(([, identity]) => ownedTestChildIsRunning(identity)).map(([child]) => child);
-    const bunSurvivors = [...bunChildren].filter(([, identity]) => ownedTestChildIsRunning(identity)).map(([child]) => child);
+    // A direct child can still be acting on a stop it was sent: Bun signals a
+    // timed-out test's children, and the file's teardown follows at once when
+    // that test was its last. Judge direct children after the same bounded
+    // drain as the scope and the guardian; one still running is a survivor.
+    const running = <T>(children: Map<T, ProcessIdentity>) => [...children].filter(([, identity]) => ownedTestChildIsRunning(identity)).map(([child]) => child);
+    await waitForOwnedScopeDrain({ members: () => [...running(nodeChildren), ...running(bunChildren)], wait: milliseconds => Bun.sleep(milliseconds), now: monotonicNow });
+    const survivors = running(nodeChildren);
+    const bunSurvivors = running(bunChildren);
+    for (const pid of new Set([...survivors, ...bunSurvivors].map(child => child.pid!))) console.error(ownedProcessReport(pid, spawnOrigin(origins.get(pid))));
     for (const child of survivors) await stopFixtureProcess(child);
     for (const child of bunSurvivors) {
       child.kill("SIGTERM");
@@ -104,7 +123,8 @@ export function beginTestChildOwnership(root: string): () => Promise<void> {
     // Native CLIs can fork their own protocol servers. Keep the test runner
     // alive while those kernel-owned children finish shutdown, then fail with
     // identities if they exceed the bound. The service reaps persistent tails.
-    const remaining = await waitForOwnedScopeDrain({ members: scopeChildren, wait: milliseconds => Bun.sleep(milliseconds) });
+    const remaining = await waitForOwnedScopeDrain({ members: scopeChildren, wait: milliseconds => Bun.sleep(milliseconds), now: monotonicNow });
+    for (const pid of remaining) console.error(ownedProcessReport(pid, `child of ${procBackend.readPpid(pid) ?? "a process that ended"}`));
     if (remaining.length) throw new Error(`owned test scope children survived teardown: ${remaining.map(pid => `${pid} (${procBackend.processIdentity(pid)})`).join(", ")}`);
     if (survivors.length || bunSurvivors.length || (guardian && guardian.exitCode !== 0)) {
       throw new Error(`owned test children survived teardown: ${[...survivors, ...bunSurvivors].map(child => child.pid).join(", ")}; guardian=${guardian?.exitCode ?? "kernel"}`);

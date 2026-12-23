@@ -54,6 +54,8 @@ export const LIFECYCLE_JOURNAL_VERSION = 1;
 
 /** Events retained in the journal. Older ones are trimmed, their ids retired. */
 export const LIFECYCLE_JOURNAL_CAPACITY = 2_000;
+/** Unresolved holds the trim spares, so holds never crowd out the history. */
+const OPEN_HOLD_CAPACITY = LIFECYCLE_JOURNAL_CAPACITY / 2;
 /** Retired ids kept so a trimmed event cannot be re-appended by a late replay. */
 const RETIRED_ID_CAPACITY = 8_000;
 
@@ -146,6 +148,50 @@ export class LifecycleJournalCorruptError extends Error {
 
 export function lifecycleEventId(key: string): string {
   return `evt_${crypto.createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
+}
+
+export function deliveryEventKey(deliveryId: string, state: string): string {
+  return `delivery:${deliveryId}:${state}`;
+}
+
+function deliverySettled(deliveryId: string, known: (eventId: string) => boolean): boolean {
+  return ["delivered", "failed"].some(state => known(lifecycleEventId(deliveryEventKey(deliveryId, state))));
+}
+
+/** Holds with no recorded outcome, by event id. The event names its delivery
+    only in its summary; the hash in its id proves the name was read back whole. */
+function openHolds(events: Iterable<LifecycleEvent>, known: (eventId: string) => boolean): Map<string, { id: string; conversationId: string | null }> {
+  const open = new Map<string, { id: string; conversationId: string | null }>();
+  for (const event of events) {
+    if (event.type !== "delivery_held") continue;
+    const id = /^delivery (\S+) held$/.exec(event.summary)?.[1];
+    if (!id || lifecycleEventId(deliveryEventKey(id, "held")) !== event.id || deliverySettled(id, known)) continue;
+    open.set(event.id, { id, conversationId: event.conversationId });
+  }
+  return open;
+}
+
+/** The oldest events a trim may drop from `events` (in sequence order). A hold
+    stays until its outcome is recorded, or nothing would read it again. */
+function oldestTrimmable(events: LifecycleEvent[], known: (eventId: string) => boolean, count: number): LifecycleEvent[] {
+  const kept = new Set([...openHolds(events, known).keys()].slice(-OPEN_HOLD_CAPACITY));
+  return events.filter(event => !kept.has(event.id)).slice(0, count);
+}
+
+/** What the journal knows of deliveries: the holds still owed an outcome, and
+    whether it already holds an event for one. */
+export interface JournaledDeliveries {
+  open: { id: string; conversationId: string | null }[];
+  recorded(deliveryId: string): boolean;
+}
+
+export function journaledDeliveries(file: LifecycleJournalFile = readLifecycleJournal()): JournaledDeliveries {
+  const ids = new Set([...file.events.map(event => event.id), ...file.retired]);
+  const known = (id: string) => ids.has(id);
+  return {
+    open: [...openHolds(file.events, known).values()],
+    recorded: id => known(lifecycleEventId(deliveryEventKey(id, "held"))) || deliverySettled(id, known),
+  };
 }
 
 function emptyJournal(): LifecycleJournalFile {
@@ -246,7 +292,9 @@ function withRecoveries(stored: LifecycleJournalFile): LifecycleJournalFile {
   }
   file.events.sort((a, b) => a.seq - b.seq);
   if (file.events.length > LIFECYCLE_JOURNAL_CAPACITY) {
-    const trimmed = file.events.splice(0, file.events.length - LIFECYCLE_JOURNAL_CAPACITY);
+    const trimmed = oldestTrimmable(file.events, id => known.has(id), file.events.length - LIFECYCLE_JOURNAL_CAPACITY);
+    const dropped = new Set(trimmed);
+    file.events = file.events.filter(event => !dropped.has(event));
     file.retired = [...file.retired, ...trimmed.map(event => event.id)].slice(-RETIRED_ID_CAPACITY);
   }
   return file;
@@ -465,7 +513,8 @@ function trimRows(journal: StoredJournal): { records: JournalRow[]; deleteKeys: 
   const deleteKeys: string[] = [];
   const overflow = Math.min(TRIM_BATCH, journal.events.size - LIFECYCLE_JOURNAL_CAPACITY);
   if (overflow > 0) {
-    const oldest = [...journal.events.values()].sort((a, b) => a.seq - b.seq).slice(0, overflow);
+    const oldest = oldestTrimmable([...journal.events.values()].sort((a, b) => a.seq - b.seq),
+      id => journal.events.has(id) || journal.retired.has(id), overflow);
     for (const event of oldest) {
       journal.events.delete(event.id);
       deleteKeys.push(`${EVENT_PREFIX}${event.id}`);
@@ -521,7 +570,11 @@ function appendStored(collection: SqliteStateCollection<JournalRow>, inputs: Lif
         spawnFailureKeysChanged = true;
       }
       const id = lifecycleEventId(input.key);
-      if (known.has(id)) {
+      /* A producer may carry a reading older than the outcome another one
+         recorded. Appended now, that hold would stand as the last state. */
+      const lateHold = input.type === "delivery_held"
+        && deliverySettled(input.key.slice("delivery:".length, -":held".length), eventId => known.has(eventId));
+      if (known.has(id) || lateHold) {
         skipped += 1;
         continue;
       }

@@ -133,8 +133,9 @@ export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<Pipel
     retryAt = Date.parse(input.at) >= end ? null
       : new Date(Math.min(end, Date.parse(input.at) + PUBLICATION_RETRY_DELAYS_MS[Math.min(count, PUBLICATION_RETRY_DELAYS_MS.length - 1)]!)).toISOString();
   }
+  // Callers bound the detail by length, which can end it inside a character.
   const record = { operationId: input.operationId, epoch: input.epoch, at: input.at,
-    cause: admissionWait ? "cpu-admission" as const : cause, detail, retryAt };
+    cause: admissionWait ? "cpu-admission" as const : cause, detail: detail.replace(/[\uD800-\uDBFF]$/, ""), retryAt };
   if (!superseded) recovery.totalAttempts++;
   recovery.history = [...recovery.history, record].slice(-HISTORY_LIMIT);
   return record;

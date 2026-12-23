@@ -9,7 +9,7 @@ import path from "node:path";
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { AgentRegistry } from "@/lib/agent/registry";
+import { AgentRegistry, type AgentRegistryEntry } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { AgentStateService } from "@/lib/agentState/service";
@@ -17,8 +17,9 @@ import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliver
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { procBackend } from "@/lib/proc";
 import { registryLockHolder } from "@/lib/agent/registryLockHolderFixture";
-import { migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
+import { failHeldSwitch, migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
 import type { RuntimeHostClient } from "./client";
+import { SEND_UNSETTLEABLE_REASON, sendReceiptFor } from "./sendSettlement";
 import {
   structuredDeliveryMcpObservation,
   bindStructuredDeliveryQueue,
@@ -31,88 +32,126 @@ import {
   settleKilledStructuredSpawnReceipts,
 } from "./structuredDeliveryController";
 
-test.each(["dead", "silent since launch", "working", "settled projection"] as const)(
-  "the production delivery binding settles hostless controls using transcript liveness (%s)",
-  async processState => {
-    const f = migrationDeliveryFixture();
+for (const kind of ["interrupt", "answer"] as const) test.each([
+  "missing observation", "previous generation", "unknown process", "current closed turn",
+] as const)(
+  `${kind} without an adapter needs current central evidence and opens no transcript (%s)`,
+  async evidence => {
     const now = Date.parse("2026-11-20T12:00:00.000Z");
+    setSystemTime(new Date(now));
+    const f = migrationDeliveryFixture();
+    const observedAt = new Date(now).toISOString();
     const turnId = "turn-inherited";
     const attentionId = "permission-one";
     const pid = 2_000_000_000;
-    const startIdentity = `${pid}:${(now - 120_000) / 1_000}:0`;
     const pidAlive = procBackend.pidAlive.bind(procBackend);
-    const processIdentity = procBackend.processIdentity.bind(procBackend);
-    const processCpuMs = procBackend.processCpuMs.bind(procBackend);
-    const dead = processState === "dead" || processState === "settled projection";
-    const alive = spyOn(procBackend, "pidAlive").mockImplementation(p => p === pid ? !dead : pidAlive(p));
-    const identity = spyOn(procBackend, "processIdentity").mockImplementation(p => p === pid ? startIdentity : processIdentity(p));
-    const cpu = spyOn(procBackend, "processCpuMs").mockImplementation(p => p === pid ? 0 : processCpuMs(p));
-    setSystemTime(new Date(now));
+    const alive = spyOn(procBackend, "pidAlive").mockImplementation(p => p === pid ? false : pidAlive(p));
+    const reconcile = async (entry: AgentRegistryEntry, status: "dead" | "unverified") => {
+      const service = new AgentStateService({ registry: f.registry, now: () => now, owns: () => true,
+        process: () => status, memory: () => null, release: "fixture", publish: async () => false });
+      try {
+        await service.reconcile(entry);
+        return readAgentProjection(f.registry, subjectId(entry))?.facts;
+      } finally { service.stop(); }
+    };
     try {
-      const existing = f.registry.hostEntry(f.key)!;
-      fs.writeFileSync(existing.artifactPath, JSON.stringify({
-        timestamp: new Date(now - (processState === "working" ? 60_000 : 180_000)).toISOString(),
-        type: "response_item", payload: { type: "function_call", call_id: "call-inherited" },
-      }) + "\n");
-      f.registry.upsert({ ...existing, status: "live", structuredHost: {
-        ...existing.structuredHost!, process: captureProcessIdentity(pid), activeTurnRef: turnId, pendingAttention: [attentionId],
+      const original = f.registry.hostEntry(f.key)!;
+      const closed = evidence === "current closed turn";
+      const records = [
+        { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+        { type: "response_item", payload: { type: "function_call", call_id: "call-inherited" } },
+        ...(closed ? [{ type: "event_msg", payload: { type: "task_complete", turn_id: turnId } }] : []),
+      ].map((record, index) => JSON.stringify({ ...record, timestamp: new Date(now - 180_000 + index * 1000).toISOString() })).join("\n") + "\n";
+      fs.writeFileSync(original.artifactPath, records);
+      if (!closed) f.registry.reconcileConversations([{ engine: "codex", path: original.artifactPath, accountId: original.accountId,
+        launchProfile: f.conversation.generations.at(-1)!.launchProfile,
+        turn: { state: "busy", source: "lifecycle", terminalAt: null }, observedAt }]);
+      f.registry.upsert({ ...original, status: "live", structuredHost: {
+        ...original.structuredHost!, process: { pid, startIdentity: "fixture-host", bootEpoch: "fixture-boot" },
+        activeTurnRef: turnId, pendingAttention: [attentionId],
       } });
-      expect(f.registry.agentStateRead(file => Object.keys(file.agentStates))).toEqual([]);
+      let key = f.key;
+      let artifactPath = original.artifactPath;
+      if (evidence === "previous generation") {
+        const predecessor = f.registry.hostEntry(f.key)!;
+        expect(await reconcile(predecessor, "dead")).toMatchObject({
+          process: { determined: true, value: { status: "dead" } }, turn: { determined: true, value: { state: "open" } },
+        });
+        key = { engine: "codex", sessionId: "successor-session" };
+        artifactPath = path.join(f.root, "successor.jsonl");
+        fs.writeFileSync(artifactPath, records);
+        f.registry.upsert({ ...predecessor, key, artifactPath });
+        f.registry.agentStateWrite(file => {
+          const generations = file.conversations[f.conversation.id]!.generations;
+          const previous = generations.at(-1)!;
+          previous.archivedAt = observedAt;
+          generations.push({ ...previous, id: key.sessionId, path: artifactPath, createdAt: observedAt, archivedAt: null });
+        });
+        expect(f.registry.conversation(f.conversation.id)?.generations.at(-1)?.id).toBe(key.sessionId);
+        expect(readAgentProjection(f.registry, subjectId(predecessor))?.facts.process.determined).toBe(true);
+      }
+      const entry = f.registry.hostEntry(key)!;
+      if (closed) {
+        expect(await reconcile(entry, "dead")).toMatchObject({
+          process: { determined: true, value: { status: "dead" } }, turn: { determined: true, value: { state: "closed" } },
+        });
+        fs.unlinkSync(artifactPath);
+      } else if (evidence === "unknown process") {
+        expect(await reconcile(entry, "unverified")).toMatchObject({
+          process: { determined: false }, turn: { determined: true, value: { state: "open" } },
+        });
+      } else {
+        expect(readAgentProjection(f.registry, subjectId(entry))).toBeNull();
+      }
+
       const scope = { type: "session" as const, id: f.conversation.id };
       f.journal.append({ scope, kind: "session-status", producer: { kind: "codex-app-server" }, payload: {
-        conversationId: f.conversation.id, sessionKey: f.key, hostKind: "codex-app-server", host: "hosted", turn: "running",
-        provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root, artifactPath: existing.artifactPath,
+        conversationId: f.conversation.id, sessionKey: key, hostKind: "codex-app-server", host: "hosted", turn: "running",
+        provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root, artifactPath,
         capabilities: { steer: true, structuredAttention: true }, activeTurnId: turnId,
       } });
       f.journal.append({ scope, kind: "attention", payload: {
         id: attentionId, conversationId: f.conversation.id, kind: "question", state: "open", unowned: false,
-        createdAt: new Date(now).toISOString(), request: { question: { prompt: "Proceed?" } }, turnId,
+        createdAt: observedAt, request: { question: { prompt: "Proceed?" } }, turnId,
       } });
-      const answer = f.journal.executeOperation({ kind: "answer", operationId: "answer", idempotencyKey: "answer",
-        conversationId: f.conversation.id, attentionId, resolution: { behavior: "allow" } });
-      const interrupt = f.journal.executeOperation({ kind: "interrupt", operationId: "interrupt", idempotencyKey: "interrupt",
-        conversationId: f.conversation.id, turnId });
-      expect(answer.receipt.status).toBe("pending");
-      expect(interrupt.receipt.status).toBe("pending");
+      const operation = { operationId: kind, idempotencyKey: kind, conversationId: f.conversation.id };
+      const { receipt } = f.journal.executeOperation(kind === "answer"
+        ? { ...operation, kind, attentionId, resolution: { behavior: "allow" } }
+        : { ...operation, kind, turnId });
+      expect(receipt.status).toBe("pending");
+      const effects = () => f.journal.effectBatch(100, [`runtime.${kind}`]);
+      const pending = effects();
+      expect(pending).toHaveLength(1);
 
-      if (processState === "settled projection") {
-        // A confirmed dead host left durable turn evidence before the transcript became unavailable.
-        fs.writeFileSync(existing.artifactPath, ["task_started", "task_complete"].map((type, index) => JSON.stringify({
-          timestamp: new Date(now - (2 - index) * 60_000).toISOString(), type: "event_msg",
-          payload: { type, turn_id: turnId },
-        })).join("\n") + "\n");
-        const service = new AgentStateService({ registry: f.registry, now: () => now, owns: () => true,
-          process: () => "dead", memory: () => null, release: "fixture", publish: async () => false });
+      const withoutTranscriptReads = async (drain: () => Promise<void>) => {
+        const opens = spyOn(fs.promises, "open");
         try {
-          const entry = f.registry.hostEntry(f.key)!;
-          await service.reconcile(entry);
-          expect(f.registry.hostEntry(f.key)?.structuredHost?.activeTurnRef).toBe(turnId);
-          expect(readAgentProjection(f.registry, subjectId(entry))?.facts).toMatchObject({
-            process: { determined: true, value: { status: "dead" } },
-            turn: { determined: true, value: { state: "closed" } },
-          });
-        } finally { service.stop(); }
-        fs.unlinkSync(existing.artifactPath);
-      }
-      await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client,
-        watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
-      await kickStructuredDeliveryQueue();
+          await drain();
+          expect(opens.mock.calls.filter(([target]) => target === artifactPath || target === original.artifactPath)).toHaveLength(0);
+        } finally { opens.mockRestore(); }
+      };
+      await withoutTranscriptReads(async () => {
+        await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client,
+          watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+        await kickStructuredDeliveryQueue();
+      });
 
-      const answerReceipt = f.journal.operationResult("answer")?.receipt;
-      const interruptReceipt = f.journal.operationResult("interrupt")?.receipt;
-      if (processState === "working") {
-        expect(answerReceipt?.status).toBe("pending");
-        expect(interruptReceipt?.status).toBe("pending");
-      } else {
-        const reason = processState === "settled projection" ? "the recorded host ended after its turn settled"
-          : processState === "dead" ? "no longer exists" : "written nothing since its own launch";
-        expect(answerReceipt).toMatchObject({ status: "failed", reason: expect.stringContaining(reason) });
-        expect(interruptReceipt).toMatchObject({ status: "interrupted", reason: expect.stringContaining(reason) });
+      if (!closed) {
+        expect(f.journal.operationResult(kind)?.receipt).toEqual(receipt);
+        expect(effects()).toEqual(pending);
+        expect(await reconcile(f.registry.hostEntry(key)!, "dead")).toMatchObject({
+          process: { determined: true, value: { status: "dead" } }, turn: { determined: true, value: { state: "open" } },
+        });
+        fs.unlinkSync(artifactPath);
+        await withoutTranscriptReads(async () => { await kickStructuredDeliveryQueue(); });
       }
+      expect(f.journal.operationResult(kind)?.receipt).toMatchObject({
+        operationId: kind, status: kind === "answer" ? "failed" : "interrupted",
+        reason: `structured host is severed: ${closed ? "the recorded host ended after its turn settled" : "the process owning the open turn ended"}`,
+      });
+      expect(effects()).toEqual([]);
     } finally {
       setSystemTime();
-      cpu.mockRestore();
-      identity.mockRestore();
       alive.mockRestore();
       await f.cleanup();
     }
@@ -156,6 +195,103 @@ for (const revoked of [false, true]) test(`an addressed startup host retains its
     expect(prepare.mock.calls[0]?.[3]).toBe(operationId);
     expect(f.host.ledger.writes).toHaveLength(revoked ? 0 : 1);
     expect(f.journal.operationResult(operationId)?.receipt.status).toBe(revoked ? "queued" : "delivered");
+  } finally { prepare.mockRestore(); await f.cleanup(); }
+});
+
+/* The 15.12 deploy: the startup census never completed, so the pass that
+   issued a recipient's proof never moved on. A proof refused at dispatch was
+   only renewed by a later pass, and the same queued send was deferred for
+   hours with no terminal answer. The startup pass stays pending in each case
+   below; nothing ends it. */
+for (const renewable of [true, false]) test(`a queued send behind a refused startup proof ${renewable ? "is delivered once after the proof is renewed" : "settles as not delivered and safe to resend after its bound"} while the census never completes`, async () => {
+  const f = migrationDeliveryFixture();
+  const operationId = `startup-stalled-${renewable}`;
+  const startup = await import("./startup");
+  const { StructuredRecoveryHeldForUpdateError } = await import("./structuredRecovery");
+  const { STARTUP_RECIPIENT_REFUSAL_BOUND_MS, STARTUP_RECIPIENT_RENEW_INTERVAL_MS, STARTUP_RECIPIENT_UNAVAILABLE } =
+    await import("./structuredDeliveryController");
+  let clock = Date.parse("2026-12-15T16:59:16.000Z");
+  let current = true;
+  const guard = () => { if (!current) throw new StructuredRecoveryHeldForUpdateError("fixture recipient authority changed"); };
+  const refreshes: ({ force?: boolean } | undefined)[] = [];
+  const prepare = spyOn(startup, "prepareStructuredStartupRecipient").mockImplementation(async () => ({
+    admissionGuard: guard, authorityGuard: guard, acceptSuccessorClaim: guard,
+    // The fixture's startup pass never advances: only a forced renewal can
+    // read fresh authority, and only the renewable case finds it restored.
+    refreshForRetry: async (options?: { force?: boolean }) => {
+      refreshes.push(options);
+      if (options?.force && renewable) current = true;
+    },
+  }));
+  try {
+    f.journal.append({ scope: { type: "session", id: f.conversation.id }, kind: "session-status",
+      producer: { kind: "codex-app-server" }, payload: {
+        conversationId: f.conversation.id, sessionKey: f.key, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+        provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root,
+        artifactPath: f.conversation.generations.at(-1)!.path, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null,
+      } });
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, deferStartupWork: true,
+      watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0, now: () => clock,
+      recover: async () => {
+        await publishStructuredDeliveryHost({ key: f.key, host: f.host });
+        // Startup authority moves after the proof was taken (a host adopted,
+        // a membership revised) and the pass that took it never ends.
+        current = false;
+        return { target: null, path: f.conversation.generations.at(-1)!.path, conversationId: f.conversation.id,
+          spawned: true, admissionGuard: guard };
+      },
+    });
+    f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+      conversationId: f.conversation.id, text: "queued across the deploy", policy: "queue" });
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    expect(f.host.ledger.writes).toHaveLength(0);
+
+    // Within one interval of the refusal only a new startup attempt renews it.
+    clock += STARTUP_RECIPIENT_RENEW_INTERVAL_MS - 1;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.length).toBeGreaterThan(0);
+    expect(refreshes.every(options => options?.force === false)).toBe(true);
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    expect(f.host.ledger.writes).toHaveLength(0);
+
+    clock += 1;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.at(-1)).toEqual({ force: true });
+    if (renewable) {
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+      await kickStructuredDeliveryQueue();
+      expect(f.host.ledger.writes.map(write => write.id)).toEqual([operationId]);
+      return;
+    }
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    const forced = refreshes.filter(options => options?.force).length;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.filter(options => options?.force).length).toBe(forced);
+
+    // One millisecond short of the bound the send is still owed.
+    clock = Date.parse("2026-12-15T16:59:16.000Z") + STARTUP_RECIPIENT_REFUSAL_BOUND_MS - 1;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.filter(options => options?.force).length).toBe(forced + 1);
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+
+    clock += 1;
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(operationId)?.receipt).toMatchObject({
+      status: "failed", reason: STARTUP_RECIPIENT_UNAVAILABLE, operationId, conversationId: f.conversation.id,
+    });
+    expect(f.host.ledger.writes).toHaveLength(0);
+
+    // A resend gets a window of its own, and is delivered once authority returns.
+    f.journal.executeOperation({ kind: "send", operationId: `${operationId}-resend`, idempotencyKey: `${operationId}-resend`,
+      conversationId: f.conversation.id, text: "queued across the deploy", policy: "queue" });
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(`${operationId}-resend`)?.receipt.status).toBe("queued");
+    current = true;
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(`${operationId}-resend`)?.receipt.status).toBe("delivered");
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("failed");
+    expect(f.host.ledger.writes.map(write => write.id)).toEqual([`${operationId}-resend`]);
   } finally { prepare.mockRestore(); await f.cleanup(); }
 });
 
@@ -723,4 +859,59 @@ test("startup checks an archived recipient when its first message arrives", asyn
     recover.mockRestore();
     await f.cleanup();
   }
+});
+
+test.each(["reserved", "compacted", "taken meanwhile"] as const)(
+  "a send an outage ended before its host saw it is named as not sent (%s)", async (state) => {
+    const f = migrationDeliveryFixture();
+    const operationId = "ended-by-outage";
+    try {
+      const client = state !== "taken meanwhile" ? f.client : { ...f.client,
+        transitionOperation: async (...args: Parameters<RuntimeHostClient["transitionOperation"]>) => {
+          /* Another executor takes and requeues it between the read and the write. */
+          if (args[1] === "failed") {
+            f.journal.transitionOperation(operationId, "delivering");
+            f.journal.transitionOperation(operationId, "queued");
+          }
+          return f.journal.transitionOperation(...args);
+        } } as RuntimeHostClient;
+      await bindStructuredDeliveryQueue([{ key: f.key, host: f.host }],
+        { registry: f.registry, client, hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+      const held = f.registry.holdDelivery(f.conversation.id, "check the build", operationId, "text", [], null,
+        { operationId, kind: "send", policy: "queue", turnId: null });
+      f.registry.beginDeliveryAttempt(held.id, held.generationId!);
+      f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+        conversationId: f.conversation.id, text: "check the build", policy: "queue" });
+      /* The journal could not be asked, so the record ended the send unverified. */
+      f.registry.recordDeliveryOutcome(held.id, "failed", SEND_UNSETTLEABLE_REASON, "unverified");
+      expect(f.registry.incomingDeliveryHealth(f.conversation.id)?.uncertain).toBe(1);
+      if (state === "compacted") {
+        setSystemTime(new Date(Date.now() + 8 * 24 * 60 * 60_000));
+        f.registry.compactDeliveryReservations();
+        setSystemTime();
+        expect(f.registry.heldDeliveryById(held.id)).toBeUndefined();
+      }
+      await kickStructuredDeliveryQueue();
+      await kickStructuredDeliveryQueue();
+
+      const unsent = state !== "taken meanwhile";
+      expect(f.host.ledger.writes).toEqual([]);
+      expect(f.journal.effectBatch(100, ["runtime.send"])).toEqual([]);
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe(unsent ? "failed" : "uncertain");
+      expect(sendReceiptFor(f.registry.readOnlySnapshot(), operationId)).toMatchObject(unsent
+        ? { state: "failed", duplicateRisk: false, resend: "safe", reason: expect.stringContaining("never handed to the recipient") }
+        : { state: "failed", duplicateRisk: true, resend: "verify-first" });
+      expect(f.registry.incomingDeliveryHealth(f.conversation.id)?.uncertain).toBe(unsent ? 0 : 1);
+    } finally { await f.cleanup(); }
+  });
+
+test("a message a failed account switch withdrew is not counted as unconfirmed", async () => {
+  const f = migrationDeliveryFixture();
+  try {
+    const { failed } = await failHeldSwitch(f);
+    expect(failed.status).toBe("failed");
+    expect(sendReceiptFor(f.registry.readOnlySnapshot(), "held-send")).toMatchObject({ state: "failed", duplicateRisk: false, resend: "safe" });
+    expect(f.registry.incomingDeliveryHealth(f.conversation.id)?.uncertain).toBe(0);
+    expect(f.host.ledger.writes).toEqual([]);
+  } finally { await f.cleanup(); }
 });

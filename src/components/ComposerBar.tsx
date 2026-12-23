@@ -213,6 +213,7 @@ export interface ComposerBarProps {
       The reason also renders as inline status text (issue #499): a phone has
       no hover, so a tooltip-only explanation leaves the blocked action mute. */
   sendDisabledReason?: string;
+  sendBlockOnMessage?: boolean;
   /** Recovery route for a blocked Send (issue #499): rendered as a Re-check
       action beside the inline reason (e.g. force a runtime snapshot refresh
       while the host is unresolved/offline). */
@@ -418,6 +419,7 @@ export function ComposerBar({
   imageDisabled = false,
   imageDisabledReason,
   sendDisabledReason,
+  sendBlockOnMessage,
   onSendBlockedRecover,
   sendBlockedRecoverLabel,
   sendPayloadAvailable = false,
@@ -792,7 +794,7 @@ export function ComposerBar({
      and the row below it is scrolled to inside the panel rather than shown
      cut across its controls. Decided from the region's own height, which the
      floors do not change while the region is squeezed, so it does not flip. */
-  const lineBelowField = Boolean(status);
+  const lineBelowField = Boolean(status) || Boolean(dictation.stored);
   const controlsFloorWanted = receiptsListHoldsRoom && !isMobile && lineBelowField;
   const [queueControlsWhole, setQueueControlsWhole] = useState(false);
   const hasQueuePanel = Boolean(queuePanel);
@@ -1094,7 +1096,7 @@ export function ComposerBar({
       {/* A blocked Send explains itself inline (issue #499): the tooltip is
           unreachable on a phone, so the reason renders as visible status text
           with the caller's recovery route beside it. */}
-      {sendBlocked ? (
+      {sendBlocked && !sendBlockOnMessage ? (
         <span
           data-testid="composer-send-blocked"
           role="status"
@@ -1141,6 +1143,40 @@ export function ComposerBar({
           className={`block max-h-24 shrink-0 overflow-y-auto whitespace-pre-line break-words text-caption font-semibold ${status.kind === "ok" ? "text-success" : status.kind === "info" ? "text-warning" : "text-danger"}`}
         >
           {status.text}
+        </span>
+      ) : null}
+      {/* A recording no transcription accounted for: its audio is kept in this
+          browser, the notice says exactly what is kept, and the retry is here. */}
+      {dictation.stored ? (
+        <span
+          data-testid="dictation-stored"
+          role="status"
+          aria-live="assertive"
+          className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption font-semibold text-danger"
+        >
+          <span className="min-w-0">{dictation.stored.message}</span>
+          <span className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              data-dictation-retry
+              disabled={dictation.retrying}
+              onClick={() => void dictation.retryStored()}
+              className={`inline-flex ${isMobile ? "min-h-11" : "min-h-8"} shrink-0 items-center gap-1 rounded-control border border-border bg-card px-2 text-caption font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60`}
+            >
+              {dictation.retrying ? <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" aria-hidden /> : null}
+              {dictation.retrying ? t("dictation.retrying") : t("dictation.retry")}
+            </button>
+            <button
+              type="button"
+              aria-label={t("dictation.discardStored")}
+              title={t("dictation.discardStored")}
+              disabled={dictation.retrying}
+              onClick={dictation.dismissStored}
+              className={`inline-flex ${isMobile ? "h-11 w-11" : "h-8 w-8"} shrink-0 items-center justify-center rounded-control text-muted hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60`}
+            >
+              <X className="h-3.5 w-3.5" aria-hidden />
+            </button>
+          </span>
         </span>
       ) : null}
       {imageDisabled && imageDisabledReason ? (

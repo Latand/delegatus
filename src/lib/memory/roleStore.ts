@@ -11,6 +11,7 @@ import { statePath } from "@/lib/configDir";
 import { staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { canonicalProject, projectAliasKeys, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
+import { waitForStateLock } from "@/lib/state/lockWait";
 import { effectiveCurationSetting, readSeatTickSettings, seatTickSettingsPath } from "@/lib/monitor/seatTickSettings";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature, StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 
@@ -922,6 +923,12 @@ export async function projectViewAsync(project: string, now = Date.now()): Promi
   return withViewerOperation("role-memory.view", () => projectViewAsyncMemo(project, now));
 }
 
+/** A curator needs the rule evidence and scope revision independently of the
+ * operator panel's retained passes, sweep counts and scheduling state. */
+export async function curatorScopeViews(project: string, scope: string | null, now: number, signal?: AbortSignal): Promise<ScopeView[]> {
+  return (await projectViewAsyncMemo(project, now, scope, signal)).scopes;
+}
+
 type ProfileBasisMemo = { stamp: string; bytes: number; value: ProfileRulesView };
 type ProjectViewMemo = { stamp: string; guard: string; from: number; until: number; bytes: number; value: RoleMemoryProjectView };
 // One LRU across Next server bundles, bounded by both entries and serialized
@@ -945,13 +952,13 @@ function timedProjectView(value: RoleMemoryProjectView, now: number): RoleMemory
     nextAt: curation.nextAt && Date.parse(curation.nextAt) < now ? new Date(now).toISOString() : curation.nextAt } } : {}) };
 }
 type ProjectViewVersion = { stamp: string; other: string; memoryRevision: number | undefined };
-function projectViewContext(project: string, now: number, allowCachedView = true): {
+function projectViewContext(project: string, now: number, allowCachedView = true, curatorScope?: string | null): {
   canonical: string; file: string; memoKey: string; guard: string; enabled: boolean;
   version: () => ProjectViewVersion; hit: RoleMemoryProjectView | null;
 } {
   const canonical = canonicalProject(project);
   const file = statePath("state.sqlite");
-  const memoKey = `${file}:${canonical}`;
+  const memoKey = curatorScope === undefined ? `${file}:${canonical}` : JSON.stringify([file, canonical, curatorScope]);
   const settingsFile = seatTickSettingsPath();
   const fileStamp = (filename: string) => {
     try { const stat = fs.statSync(filename, { bigint: true }); return `${filename}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`; }
@@ -973,7 +980,9 @@ function projectViewContext(project: string, now: number, allowCachedView = true
   const selector = roleMemorySelectorEnabled();
   const version = (): ProjectViewVersion => {
     const memoryRevision = roleMemoryCollection()?.revision();
-    const other = `${databaseFileIdentity(file)}:${curationRevision()}:${enabled}:${selector}:${swarmRulesEnabled()}:${JSON.stringify(projectAliasSnapshot().aliases)}:${JSON.stringify(effectiveCurationSetting(readSeatTickSettings(canonical)))}`;
+    const ruleInputs = `${databaseFileIdentity(file)}:${enabled}:${selector}:${swarmRulesEnabled()}:${JSON.stringify(projectAliasSnapshot().aliases)}`;
+    const other = curatorScope === undefined
+      ? `${ruleInputs}:${curationRevision()}:${JSON.stringify(effectiveCurationSetting(readSeatTickSettings(canonical)))}` : ruleInputs;
     return { memoryRevision, other, stamp: `${other}|memory:${memoryRevision}` };
   };
   const revision = version().stamp;
@@ -994,16 +1003,18 @@ function projectViewMemo(project: string, now: number): RoleMemoryProjectView {
   return buildProjectView(context, now, buildRevision, all);
 }
 
-async function projectViewAsyncMemo(project: string, now: number): Promise<RoleMemoryProjectView> {
-  const context = projectViewContext(project, now);
+async function projectViewAsyncMemo(project: string, now: number, curatorScope?: string | null, signal?: AbortSignal): Promise<RoleMemoryProjectView> {
+  signal?.throwIfAborted();
+  const context = projectViewContext(project, now, true, curatorScope);
   if (context.hit) return context.hit;
-  joinMovedScopes();
+  if (curatorScope === undefined) joinMovedScopes();
+  else await waitForStateLock("memory.curation-scope-succession", joinMovedScopes, { signal });
   const buildRevision = context.version();
-  const all = await projectViewRowsCooperatively(context.canonical);
-  return performanceSpans.sync("memory.project-view", () => buildProjectView(context, now, buildRevision, all));
+  const all = await projectViewRowsCooperatively(context.canonical, curatorScope, signal);
+  return performanceSpans.sync("memory.project-view", () => buildProjectView(context, now, buildRevision, all, curatorScope));
 }
 
-function buildProjectView(context: ReturnType<typeof projectViewContext>, now: number, buildRevision: ProjectViewVersion, all: RoleMemoryRow[]): RoleMemoryProjectView {
+function buildProjectView(context: ReturnType<typeof projectViewContext>, now: number, buildRevision: ProjectViewVersion, all: RoleMemoryRow[], curatorScope?: string | null): RoleMemoryProjectView {
   const { canonical, file, memoKey, guard, enabled, version } = context;
   const resolve = scopeResolver();
   const rulesById = new Map<string, RoleMemoryRule>();
@@ -1021,8 +1032,8 @@ function buildProjectView(context: ReturnType<typeof projectViewContext>, now: n
       list.push(row); leftByScope.set(scope, list);
     }
   }
-  const ruleTasks = taskCounter(all, rulesById);
-  const wanted = [...all.flatMap((row) => row.kind === "scope" && (scopeProject(row.scope) === canonical || isCrossProjectRoleScope(row.scope)) && scopeKind(row.scope) === "role" ? [row.scope] : []).sort(),
+  const ruleTasks = curatorScope === null ? () => 0 : taskCounter(all, rulesById);
+  const wanted = curatorScope ? [curatorScope] : [...all.flatMap((row) => row.kind === "scope" && (scopeProject(row.scope) === canonical || isCrossProjectRoleScope(row.scope)) && scopeKind(row.scope) === "role" ? [row.scope] : []).sort(),
     projectScope(canonical), MACHINE_SCOPE];
   const scopes: ScopeView[] = wanted.map((scope) => {
     const held = scopesByKey.get(scope);
@@ -1037,21 +1048,23 @@ function buildProjectView(context: ReturnType<typeof projectViewContext>, now: n
     };
     return {
       scope, kind: scopeKind(scope), roleId: scopeRole(scope), revision: held?.revision ?? 0,
+      ...(curatorScope !== undefined && held?.curationCheckpoint ? { curationCheckpoint: held.curationCheckpoint } : {}),
       chars: scopeChars(active), bound: ROLE_MEMORY_BOUND,
       addedToday: active.filter((row) => now - Date.parse(row.createdAt) < DAY_MS).length,
       active: active.map(render), left: left.map(render),
     };
   });
-  if (swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
+  if (curatorScope === undefined && swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
     const active = swarmRulesForRole(role);
     scopes.push({ scope: swarmScope(role), kind: "swarm", roleId: role, revision: 0, chars: scopeChars(active), bound: SWARM_ROLE_BOUND, addedToday: 0,
       active: active.map(row => ({ ...view(row, now, rulesById, 0), fresh: false, awaitingCuration: false })), left: [] });
   }
-  const value = { project: canonical, enabled, ...(!enabled && roleMemorySelectorEnabled() ? { pausedBy: "memorySource" as const } : {}), scopes, curation: curationView(canonical, now, all.flatMap(row => row.kind === "scope" ? [row] : []), false) };
+  const value = { project: canonical, enabled, ...(!enabled && roleMemorySelectorEnabled() ? { pausedBy: "memorySource" as const } : {}), scopes,
+    ...(curatorScope === undefined ? { curation: curationView(canonical, now, all.flatMap(row => row.kind === "scope" ? [row] : []), false) } : {}) };
   const completed = version();
   if (completed.stamp !== buildRevision.stamp) {
     if (completed.other !== buildRevision.other
-      || !projectViewUnaffectedByChanges(canonical, buildRevision.memoryRevision, completed.memoryRevision, all)
+      || !projectViewUnaffectedByChanges(canonical, buildRevision.memoryRevision, completed.memoryRevision, all, curatorScope)
       || version().stamp !== completed.stamp) throw new StateSnapshotChangedError();
   }
   const bytes = Buffer.byteLength(JSON.stringify(value));
