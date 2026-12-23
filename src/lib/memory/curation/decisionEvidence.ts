@@ -66,7 +66,7 @@ function formEvidence(round: PrototypeReviewRound): Evidence | null {
 
 /** Only server-stamped, delivered submissions count. Form deliveries and seat
  * setup are generated messages, so they have their own evidence path. */
-function operatorMessage(owner: DeliveryOperationOwner): boolean {
+function operatorMessage(owner: DeliveryOperationOwner): owner is DeliveryOperationOwner & { settledAt: string; evidenceText: string } {
   const origin = owner.command.origin;
   const key = owner.clientMessageId;
   return !(origin?.kind !== "operator" || owner.terminalState !== "delivered" || !owner.settledAt
@@ -167,9 +167,9 @@ export function findOperatorQuote(project: string, conversationId: string, quote
     if (seen.has(recipient)) continue;
     seen.add(recipient);
     for (const owner of agentRegistry().recentTerminalDeliveryOwners(recipient as ViewerConversationId)) {
-      if (!operatorMessage(owner) || !lessonText(owner.evidenceText!).includes(wanted)) continue;
-      if (found && found.at >= owner.settledAt!) continue;
-      found = { text: wanted, messageRef: owner.command.operationId, conversationId: owner.conversationId, at: owner.settledAt! };
+      if (!operatorMessage(owner) || !lessonText(owner.evidenceText).includes(wanted)) continue;
+      if (found && found.at >= owner.settledAt) continue;
+      found = { text: wanted, messageRef: owner.command.operationId, conversationId: owner.conversationId, at: owner.settledAt };
     }
   }
   return found;
