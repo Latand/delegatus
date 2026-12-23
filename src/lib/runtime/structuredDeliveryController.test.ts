@@ -198,6 +198,103 @@ for (const revoked of [false, true]) test(`an addressed startup host retains its
   } finally { prepare.mockRestore(); await f.cleanup(); }
 });
 
+/* The 15.12 deploy: the startup census never completed, so the pass that
+   issued a recipient's proof never moved on. A proof refused at dispatch was
+   only renewed by a later pass, and the same queued send was deferred for
+   hours with no terminal answer. The startup pass stays pending in each case
+   below; nothing ends it. */
+for (const renewable of [true, false]) test(`a queued send behind a refused startup proof ${renewable ? "is delivered once after the proof is renewed" : "settles as not delivered and safe to resend after its bound"} while the census never completes`, async () => {
+  const f = migrationDeliveryFixture();
+  const operationId = `startup-stalled-${renewable}`;
+  const startup = await import("./startup");
+  const { StructuredRecoveryHeldForUpdateError } = await import("./structuredRecovery");
+  const { STARTUP_RECIPIENT_REFUSAL_BOUND_MS, STARTUP_RECIPIENT_RENEW_INTERVAL_MS, STARTUP_RECIPIENT_UNAVAILABLE } =
+    await import("./structuredDeliveryController");
+  let clock = Date.parse("2026-12-15T16:59:16.000Z");
+  let current = true;
+  const guard = () => { if (!current) throw new StructuredRecoveryHeldForUpdateError("fixture recipient authority changed"); };
+  const refreshes: ({ force?: boolean } | undefined)[] = [];
+  const prepare = spyOn(startup, "prepareStructuredStartupRecipient").mockImplementation(async () => ({
+    admissionGuard: guard, authorityGuard: guard, acceptSuccessorClaim: guard,
+    // The fixture's startup pass never advances: only a forced renewal can
+    // read fresh authority, and only the renewable case finds it restored.
+    refreshForRetry: async (options?: { force?: boolean }) => {
+      refreshes.push(options);
+      if (options?.force && renewable) current = true;
+    },
+  }));
+  try {
+    f.journal.append({ scope: { type: "session", id: f.conversation.id }, kind: "session-status",
+      producer: { kind: "codex-app-server" }, payload: {
+        conversationId: f.conversation.id, sessionKey: f.key, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+        provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root,
+        artifactPath: f.conversation.generations.at(-1)!.path, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null,
+      } });
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, deferStartupWork: true,
+      watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0, now: () => clock,
+      recover: async () => {
+        await publishStructuredDeliveryHost({ key: f.key, host: f.host });
+        // Startup authority moves after the proof was taken (a host adopted,
+        // a membership revised) and the pass that took it never ends.
+        current = false;
+        return { target: null, path: f.conversation.generations.at(-1)!.path, conversationId: f.conversation.id,
+          spawned: true, admissionGuard: guard };
+      },
+    });
+    f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+      conversationId: f.conversation.id, text: "queued across the deploy", policy: "queue" });
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    expect(f.host.ledger.writes).toHaveLength(0);
+
+    // Within one interval of the refusal only a new startup attempt renews it.
+    clock += STARTUP_RECIPIENT_RENEW_INTERVAL_MS - 1;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.length).toBeGreaterThan(0);
+    expect(refreshes.every(options => options?.force === false)).toBe(true);
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    expect(f.host.ledger.writes).toHaveLength(0);
+
+    clock += 1;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.at(-1)).toEqual({ force: true });
+    if (renewable) {
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+      await kickStructuredDeliveryQueue();
+      expect(f.host.ledger.writes.map(write => write.id)).toEqual([operationId]);
+      return;
+    }
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    const forced = refreshes.filter(options => options?.force).length;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.filter(options => options?.force).length).toBe(forced);
+
+    // One millisecond short of the bound the send is still owed.
+    clock = Date.parse("2026-12-15T16:59:16.000Z") + STARTUP_RECIPIENT_REFUSAL_BOUND_MS - 1;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.filter(options => options?.force).length).toBe(forced + 1);
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+
+    clock += 1;
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(operationId)?.receipt).toMatchObject({
+      status: "failed", reason: STARTUP_RECIPIENT_UNAVAILABLE, operationId, conversationId: f.conversation.id,
+    });
+    expect(f.host.ledger.writes).toHaveLength(0);
+
+    // A resend gets a window of its own, and is delivered once authority returns.
+    f.journal.executeOperation({ kind: "send", operationId: `${operationId}-resend`, idempotencyKey: `${operationId}-resend`,
+      conversationId: f.conversation.id, text: "queued across the deploy", policy: "queue" });
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(`${operationId}-resend`)?.receipt.status).toBe("queued");
+    current = true;
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(`${operationId}-resend`)?.receipt.status).toBe("delivered");
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("failed");
+    expect(f.host.ledger.writes.map(write => write.id)).toEqual([`${operationId}-resend`]);
+  } finally { prepare.mockRestore(); await f.cleanup(); }
+});
+
 for (const qualified of [false, true]) test(`${qualified ? "qualified" : "unqualified"} termination preserves a replacement host claimed during writer admission`, async () => {
   const f = migrationDeliveryFixture();
   const registeredHost = qualified ? Object.assign(f.host, { releaseIfOwned: async () => true }) : f.host;
