@@ -33896,7 +33896,9 @@ describe("disk warning destinations", () => {
               const reason = page.locator(reasonSelector).first();
               await reason.waitFor({ state: "visible" });
               await reason.scrollIntoViewIfNeeded();
-              expect(await reason.innerText()).toContain(detail);
+              /* The card's line starts as a sentence does. */
+              const said = detail.slice(1);
+              expect(await reason.innerText()).toContain(said);
               const geometry = await reason.evaluate(element => {
                 const box = element.getBoundingClientRect();
                 return { width: box.width, right: box.right, bottom: box.bottom, scrollWidth: element.scrollWidth, clientWidth: element.clientWidth };
@@ -33912,7 +33914,7 @@ describe("disk warning destinations", () => {
                 lane.stateDetail = null;
                 document.dispatchEvent(new Event("visibilitychange"));
               });
-              await page.waitForFunction(({ selector, detail }) => !document.querySelector(selector)?.textContent?.includes(detail), { selector: reasonSelector, detail });
+              await page.waitForFunction(({ selector, said }) => !document.querySelector(selector)?.textContent?.includes(said), { selector: reasonSelector, said });
               expect(await page.locator(phone ? '[data-pipeline="p-admitted"][data-lane-state="running"]' : '[data-kanban-board] .card[data-doing="run"]:has([data-full-chain="p-admitted"], [data-chain="p-admitted"])').count()).toBeGreaterThan(0);
               expect(pageErrors).toEqual([]);
               await page.screenshot({ path: path.join(out, frame + "-recovered.png") });
