@@ -27,12 +27,16 @@ followed this report applies that decision:
 
 - Removed for Claude: 1.3 (a named pin that cannot start is refused and a form
   is raised), 1.5 (a retry stays on its account), 2.1, 2.2, 2.3, 2.4, 2.8, the
-  capacity-driven move of 2.5 in a bound project and so the 2.6 enrolments it
-  started, the stage usage-guard move that this report did not list, and the
-  per-engine Claude switching toggle from section 3 with its route.
+  move of 2.5 when the account runs out of room or its login fails, in bound
+  and unbound projects, and so the 2.6 enrolments it started, the stage
+  usage-guard move that this report did not list, and the per-engine Claude
+  switching toggle from section 3 with its route.
 - Kept: 1.1, 1.2 for unpinned launches, 1.4, 1.6 to 1.9, 1.11, the manual
   controls 1.12 and 1.13, and the display 1.14. 1.10 keeps the incumbent's
-  account. 2.7, 2.9 and 2.10 choose no account. Codex is unchanged.
+  account. 2.7, 2.9 and 2.10 choose no account. The operator's own engine-wide
+  switch still moves an inactive Claude conversation with its next message, and
+  hiding an account or removing it from a project's pool releases the work on
+  it. Codex is unchanged.
 - The form offers: wait for the reset (or sign in again), or move the work to
   another allowed signed-in Claude account. A move answer runs through
   `override-stage` for a stage and the ordinary seat rotation for a seat; a
