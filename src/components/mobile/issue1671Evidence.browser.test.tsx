@@ -11530,10 +11530,12 @@ describe("role memory curation: reversible window", () => {
           expect(skipped).toBe(translate(lang, "roleMemory.pass.skipped", { count: 2 }));
           expect(await page.locator("[data-curation-pass]").first().innerText()).not.toMatch(/\br_[0-9a-f]{8,}/);
           /* The undo skipped the later writes, so the rule sits in whichever level the pass left it: open that one. */
-          await openLevel(await page.evaluate(async (id) => ((await (await fetch("/api/role-memory?project=atlas")).json()).scopes as { scope: string; active: { id: string }[] }[]).find(entry => entry.active.some(rule => rule.id === id))!.scope, ids[0]!));
+          await openLevel(await page.evaluate(async (id) => ((await (await fetch(`/api/role-memory?project=atlas&panel=rule&target=${id}`)).json()).items as { scope: string }[])[0]!.scope, ids[0]!));
           const returned = page.locator(`[data-learned-rule="${ids[0]}"]`);
           if (!await returned.locator(`[data-rule-versions="${ids[0]}"]`).count()) await returned.locator("button").first().click();
           const earlier = returned.locator(`[data-rule-versions="${ids[0]}"] li`);
+          if (!await returned.locator(`[data-rule-versions="${ids[0]}"][open]`).count()) await returned.locator(`[data-rule-versions="${ids[0]}"] summary`).click();
+          await earlier.first().waitFor();
           expect(await earlier.count()).toBe(1);
           expect(await earlier.first().innerText()).not.toContain(texts[0]);
           /* The pane is the one scroller: nothing inside it scrolls on its own. */
