@@ -61,6 +61,8 @@ export type ProjectReportsRead = ReportsView & {
   save(outcome: ReportOutcome, drawn?: ProjectReportSettings): Promise<ReportSaveResult>;
   /** Reads the stored choice again: the overview may have moved it. */
   reload(): void;
+  /** The section drew the refusal, so nothing keeps it once it closes. */
+  shown(): void;
 };
 
 function settingsOf(body: Partial<ProjectReportSettings>): ProjectReportSettings {
@@ -79,7 +81,8 @@ const WRITE_TIMEOUT_MS = 60_000;
  * shows it (the chip, its popover, the phone's row and sheet). One write is on
  * its way at a time and only the latest choice waits behind it, so the server
  * stores them in the order they were made. It lives outside React: a choice
- * made as its control closes is still sent, and the surface that stays shows it.
+ * made as its control closes is still sent, and the surface that stays or comes
+ * back shows it, with its refusal.
  */
 class ProjectReportsWriter {
   view: ReportsView = EMPTY_VIEW;
@@ -88,6 +91,8 @@ class ProjectReportsWriter {
   private waiting: PendingChoice | null = null;
   private failed: string | null = null;
   private notice: ReportsView["notice"] = null;
+  /** A refusal no section has drawn yet. */
+  private unshown = false;
   /** The newest read or write; an older read's answer is dropped. */
   private turn = 0;
   private readonly listeners = new Set<() => void>();
@@ -105,15 +110,25 @@ class ProjectReportsWriter {
 
   readonly reload = (): void => { void this.read(); };
 
-  readonly save = (outcome: ReportOutcome, drawn?: ProjectReportSettings): Promise<ReportSaveResult> => new Promise((settle) => {
-    this.turn += 1;
-    this.waiting?.settle({ stored: false, latest: false });
-    this.waiting = { outcome, drawn, settle };
-    this.failed = null;
-    this.notice = null;
-    if (this.sending) this.emit();
-    else void this.drain();
-  });
+  readonly shown = (): void => { this.unshown = false; };
+
+  readonly save = (outcome: ReportOutcome, drawn?: ProjectReportSettings): Promise<ReportSaveResult> => {
+    /* A section saves as it unmounts, after its last surface let this writer
+       go. The surface that comes back must find the writer that is sending. */
+    const held = writers.get(this.project);
+    if (held && held !== this) return held.save(outcome, drawn);
+    writers.set(this.project, this);
+    return new Promise((settle) => {
+      this.turn += 1;
+      this.waiting?.settle({ stored: false, latest: false });
+      this.waiting = { outcome, drawn, settle };
+      this.failed = null;
+      this.unshown = false;
+      this.notice = null;
+      if (this.sending) this.emit();
+      else void this.drain();
+    });
+  };
 
   /** A read under a write could answer with the choice before it. The write's
       own answer is newer, and a refusal reads again. */
@@ -163,6 +178,7 @@ class ProjectReportsWriter {
       if (latest) {
         this.sending = null;
         this.failed = reason;
+        this.unshown = refused;
         this.notice = notice;
         this.emit();
       }
@@ -183,9 +199,10 @@ class ProjectReportsWriter {
     for (const listener of [...this.listeners]) listener();
   }
 
-  /** Kept only while something shows it or a write is on its way. */
+  /** Kept only while something shows it, a write is on its way or a refusal
+      waits to be shown. */
   private retire(): void {
-    if (this.listeners.size === 0 && !this.sending && writers.get(this.project) === this) writers.delete(this.project);
+    if (this.listeners.size === 0 && !this.sending && !this.unshown && writers.get(this.project) === this) writers.delete(this.project);
   }
 }
 
@@ -204,7 +221,7 @@ export function useProjectReports(project: string): ProjectReportsRead {
   const writer = useMemo(() => writerOf(project), [project]);
   const view = useSyncExternalStore(writer.subscribe, () => writer.view, () => EMPTY_VIEW);
   useEffect(() => { writer.reload(); }, [writer]);
-  return useMemo(() => ({ ...view, save: writer.save, reload: writer.reload }), [view, writer]);
+  return useMemo(() => ({ ...view, save: writer.save, reload: writer.reload, shown: writer.shown }), [view, writer]);
 }
 
 /** The chat the project posts to, or null for the log only. */
@@ -327,6 +344,7 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
   useEffect(() => { current.current = { save, pickChat }; });
   useEffect(() => () => { void current.current.save(); }, []);
 
+  useEffect(() => { if (reports.failed !== null) reports.shown(); }, [reports]);
   /* A refusal shows beside the list it came from. */
   const failure = reports.failed !== null ? <p role="alert" className="text-ui font-semibold text-danger">{reports.failed || t("seatReports.failed")}</p> : null;
   const control = phone

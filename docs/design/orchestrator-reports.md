@@ -1144,7 +1144,9 @@ program owns its updates through a webhook, and Delegatus must not read chats.
   when it is pressed, the name and a pasted link on blur, on Enter and when the
   section closes. One writer per project sends the choices in order, one at a
   time; only the latest waits, and a refusal shows for that latest choice and
-  brings the stored one back.
+  brings the stored one back. A choice sent as the whole surface closes stays
+  with that writer: the next open shows it, and a refusal waits until a section
+  has shown it.
 - **Chat avatars** (operator request, 2026-12-15). Each group row shows a
   round avatar between its radio mark and its name: the chat's Telegram photo
   (`src/components/telegram/ChatAvatar.tsx`), or, without one, the chat's

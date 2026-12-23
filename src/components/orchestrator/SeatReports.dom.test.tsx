@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { act, useEffect, useState } from "react";
+import { act, useEffect, useState, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import { translate } from "@/lib/i18n";
@@ -71,7 +71,9 @@ beforeEach(() => {
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body)) as { project: string; reportTelegram: Stored };
         puts.push(body);
-        stored[body.project] = body.reportTelegram ?? { chat: null };
+        /* The server resolves a pasted link to its chat: here, the lounge. */
+        const outcome = body.reportTelegram as { chat: string; name: string } | { link: string; name: string } | null;
+        stored[body.project] = outcome === null ? { chat: null } : "link" in outcome ? { chat: "design-lounge", name: outcome.name } : outcome;
         return json({ ok: true, project: body.project, reportTelegram: stored[body.project], reportNameSuggestion: null });
       }
       const project = url.searchParams.get("project")!;
@@ -95,11 +97,24 @@ beforeEach(() => {
 let root: Root | null = null;
 let container: HTMLElement | null = null;
 
-afterEach(async () => {
+/** Writes a test left unanswered. The report writer outlives its surface while
+    one is on its way, so each is accepted before the next test starts. */
+const unanswered = new Set<() => void>();
+
+/** Everything that shows the setting leaves the page at once. */
+async function leave(): Promise<void> {
   if (root) await act(async () => root!.unmount());
   root = null;
   container?.remove();
   container = null;
+}
+
+afterEach(async () => {
+  await leave();
+  while (unanswered.size > 0) {
+    await act(async () => { for (const accept of [...unanswered]) accept(); });
+    await settle();
+  }
   globalThis.fetch = originalFetch;
 });
 
@@ -256,11 +271,15 @@ test("a rejected topic link shows Telegram's reason in the picker", async () => 
 function holdPuts(): () => Promise<void> {
   const served = globalThis.fetch;
   let refuse: () => void = () => {};
+  const accepted = json({ ok: true, reportTelegram: null, reportNameSuggestion: null });
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (init?.method === "PUT" && String(input).includes("/api/projects/settings")) {
       puts.push(JSON.parse(String(init.body)));
-      await new Promise<void>((resolve) => { refuse = resolve; });
-      return json({ error: "settings store busy" }, 503);
+      return new Promise<Response>((resolve) => {
+        const accept = () => { unanswered.delete(accept); resolve(accepted); };
+        unanswered.add(accept);
+        refuse = () => { unanswered.delete(accept); resolve(json({ error: "settings store busy" }, 503)); };
+      });
     }
     return served(input, init);
   }) as typeof fetch;
@@ -422,6 +441,7 @@ test("two choices drawn together and both refused leave the stored choice, not t
   expect(seen.current!.settings?.reportTelegram?.chat).toBe("design-lounge");
   await act(async () => { refusals[1]!(); await new Promise((resolve) => setTimeout(resolve, 0)); });
   expect(seen.current!.settings).toEqual(stored);
+  seen.current!.shown();
 });
 
 /* PR #5291 review: what was chosen last is what is stored and what is shown,
@@ -438,9 +458,12 @@ function holdWrites(when: (outcome: Record<string, unknown> | null) => boolean =
     const body = JSON.parse(String(init.body)) as Held["body"];
     if (!when(body.reportTelegram)) return served(input, init);
     return new Promise<Response>((resolve) => {
+      const accept = () => { unanswered.delete(accept); void served(input, init).then(resolve); };
+      unanswered.add(accept);
       held.push({
         body,
         answer: async (refusal) => {
+          unanswered.delete(accept);
           await act(async () => {
             if (refusal) { puts.push(body); resolve(json({ message: refusal.message }, refusal.status)); }
             else resolve(await served(input, init));
@@ -460,8 +483,8 @@ const checked = (scope: HTMLElement) => [...scope.querySelectorAll<HTMLElement>(
 const typeIn = (element: Element, value: string) => act(async () => reactProps(element).onChange!({ target: { value } }));
 
 /** The two hosts of the section, each closed the ways its user closes it. */
-function PhoneHost() {
-  const [open, setOpen] = useState(true);
+function PhoneHost({ initial }: { initial: boolean }) {
+  const [open, setOpen] = useState(initial);
   return open
     ? <MobileSeatReportsSheet project="repo-beta" projectName="Beta" onClose={() => setOpen(false)} />
     : <MobileSeatReportsRow project="repo-beta" onOpen={() => setOpen(true)} />;
@@ -471,14 +494,19 @@ const body = () => document.body as unknown as HTMLElement;
 const popover = () => q<HTMLElement>(body(), "[data-seat-reports-popover]");
 const sheet = () => q<HTMLElement>(body(), '[data-testid="mobile-seat-reports-sheet"]');
 
+async function mountHost(host: ReactElement): Promise<void> {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => root!.render(host));
+  await settle();
+}
+/** What stays when the section is closed: the chip, or the seat sheet's row. */
+const mountChip = () => mountHost(<SeatReportsChip project="repo-beta" projectName="Beta" />);
+const mountRow = () => mountHost(<PhoneHost initial={false} />);
+
 async function openPopover(): Promise<HTMLElement> {
-  if (!root) {
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    root = createRoot(container);
-    await act(async () => root!.render(<SeatReportsChip project="repo-beta" projectName="Beta" />));
-    await settle();
-  }
+  if (!root) await mountChip();
   const chip = q<HTMLElement>(container!, "[data-seat-reports-chip]")!;
   chip.getBoundingClientRect = () => ({ left: 10, top: 10, right: 60, bottom: 30, width: 50, height: 20, x: 10, y: 10, toJSON: () => ({}) });
   await click(chip);
@@ -486,13 +514,8 @@ async function openPopover(): Promise<HTMLElement> {
 }
 
 async function openSheet(): Promise<HTMLElement> {
-  if (!root) {
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    root = createRoot(container);
-    await act(async () => root!.render(<PhoneHost />));
-    await settle();
-  } else await click(q(container!, '[data-mobile2-open="seat-reports"]'));
+  if (!root) await mountRow();
+  await click(q(container!, '[data-mobile2-open="seat-reports"]'));
   return sheet()!;
 }
 
@@ -674,3 +697,100 @@ test("a refused link stays in its field, is not sent again by a name edit or by 
   expect(popover()).toBeNull();
   expect(writes).toHaveLength(2);
 });
+
+/* The whole surface leaves with text still typed: phone Back from the sheet, or
+   a project switch on the desktop. */
+for (const host of [
+  { name: "the desktop chip", mountClosed: mountChip, open: openPopover },
+  { name: "the phone sheet", mountClosed: mountRow, open: openSheet },
+]) {
+  const nameOf = (section: HTMLElement) => q<HTMLInputElement>(section, "[data-seat-reports-name]")!;
+
+  for (const next of ["nothing more", "a name edit", "a group press"] as const) {
+    test(`${host.name} leaves with a link typed and is back before the answer: the link, then ${next}, is stored and shown`, async () => {
+      const writes = holdWrites();
+      await typeIn(linkField(await host.open()), LINK);
+      await leave();
+      expect(writes.map((write) => write.body.reportTelegram)).toEqual([{ link: LINK, name: "Beta" }]);
+      const section = await host.open();
+      expect(linkField(section).value).toBe(LINK);
+      await writes[0]!.answer();
+      expect(line(section)).toBe("Reports go to the log and to Design Lounge.");
+      expect(checked(section)).toEqual(["design-lounge"]);
+      let last: Stored = { chat: "design-lounge", name: "Beta" };
+      if (next !== "nothing more") {
+        if (next === "a name edit") {
+          last = { chat: "design-lounge", name: "Crew" };
+          await typeIn(nameOf(section), "Crew");
+          await blurName(section);
+        } else {
+          last = { chat: "team-reports", name: "Beta" };
+          await click(q(section, '[data-seat-reports-chat="team-reports"]'));
+        }
+        await writes[1]!.answer();
+      }
+      expect(stored["repo-beta"]).toEqual(last);
+      expect(checked(section)).toEqual([last!.chat!]);
+      expect(nameOf(section).value).toBe(last!.name!);
+    });
+
+    test(`${host.name} leaves with a name typed and is back before the answer: the name, then ${next}, is stored and shown`, async () => {
+      const writes = holdWrites();
+      await typeIn(nameOf(await host.open()), "Crew");
+      await leave();
+      expect(writes.map((write) => write.body.reportTelegram)).toEqual([{ chat: "team-reports", name: "Crew" }]);
+      const section = await host.open();
+      expect(nameOf(section).value).toBe("Crew");
+      let last: Stored = { chat: "team-reports", name: "Crew" };
+      if (next === "a name edit") {
+        last = { chat: "team-reports", name: "Crew two" };
+        await typeIn(nameOf(section), "Crew two");
+        await blurName(section);
+      } else if (next === "a group press") {
+        last = { chat: "design-lounge", name: "Crew" };
+        await click(q(section, '[data-seat-reports-chat="design-lounge"]'));
+      }
+      await writes[0]!.answer();
+      if (next !== "nothing more") await writes[1]!.answer();
+      expect(stored["repo-beta"]).toEqual(last);
+      expect(checked(section)).toEqual([last!.chat!]);
+      expect(nameOf(section).value).toBe(last!.name!);
+    });
+  }
+
+  test(`${host.name} leaves with a link typed that is refused while nothing is mounted: the next open shows the refusal once, over the stored group`, async () => {
+    const writes = holdWrites();
+    await typeIn(linkField(await host.open()), LINK);
+    await leave();
+    await writes[0]!.answer({ status: 409, message: "the bot is not in that chat; add it to the chat first" });
+    /* The closed chip or row draws no reason, so the refusal still waits. */
+    await host.mountClosed();
+    await leave();
+    const section = await host.open();
+    expect(q(section, '[role="alert"]')!.textContent).toBe("the bot is not in that chat; add it to the chat first");
+    expect(line(section)).toBe("Reports go to the log and to Team Reports.");
+    expect(checked(section)).toEqual(["team-reports"]);
+    await leave();
+    expect(q(await host.open(), '[role="alert"]')).toBeNull();
+    expect(writes).toHaveLength(1);
+  });
+
+  test(`${host.name} leaves while a chat is being added and is back before the answer: the added chat is stored and shown`, async () => {
+    const served = globalThis.fetch;
+    let answerAdd: () => void = () => {};
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST" && String(input).includes("/api/telegram/bot")) await new Promise<void>((resolve) => { answerAdd = resolve; });
+      return served(input, init);
+    }) as typeof fetch;
+    const first = await host.open();
+    await typeIn(q(first, "[data-telegram-add-chat-input]")!, "-1000000000404");
+    await click(q(first, "[data-telegram-add-chat-submit]"));
+    await leave();
+    const section = await host.open();
+    await act(async () => answerAdd());
+    await settle();
+    expect(stored["repo-beta"]).toEqual({ chat: "release-notes", name: "Beta" });
+    expect(q(section, "[data-seat-reports-line]")!.textContent).toStartWith("Reports go to the log and to ");
+    expect(checked(section)).toEqual(["release-notes"]);
+  });
+}
