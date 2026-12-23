@@ -14,7 +14,7 @@ import { EXPIRED_HOLD_RETRY_MS, scheduledRootWindow, sweepAttemptTemps,
 /** The Cleaner's pressure rule for a finished lane: its tree is idle this long. */
 export const ATTEMPT_TEMP_OVER_CAP_IDLE_MS = 3 * 60 * 60_000;
 
-export type OverCapPorts = Pick<AttemptTempSweepOptions, "scan" | "references" | "checkoutReads" | "checkoutProgress" | "beforeRootRetirement" | "accountCpuSeconds" | "onRetired"> & {
+export type OverCapPorts = Pick<AttemptTempSweepOptions, "scan" | "references" | "checkoutReads" | "checkoutProgress" | "checkoutFeed" | "beforeRootRetirement" | "accountCpuSeconds" | "onRetired"> & {
   mode: "on" | "dry-run";
   /** The effective cap of this tick's expiry page. */
   capBytes: number;
@@ -140,7 +140,7 @@ export async function reclaimOverCapScratch(store: AttemptTempStore, ports: Over
       const refusal = (owner: SelectedScratch) => scratchSelectionRefusal(selected.get(owner.directory), owner, inUse);
       let stopped = false;
       const result = await sweepAttemptTemps(store, {
-        now: ports.now, mode: ports.mode, scan: ports.scan, references: ports.references, checkoutReads: ports.checkoutReads, checkoutProgress: ports.checkoutProgress,
+        now: ports.now, mode: ports.mode, scan: ports.scan, references: ports.references, checkoutReads: ports.checkoutReads, checkoutProgress: ports.checkoutProgress, checkoutFeed: ports.checkoutFeed,
         beforeRootRetirement: ports.beforeRootRetirement, accountCpuSeconds: ports.accountCpuSeconds, onRetired: ports.onRetired,
         availableBytes: ports.availableBytes, totalBytes: ports.totalBytes, capBytes: ports.configuredCapBytes, runBudgetMs: remaining(),
         authority, state: async (owner, inventory) => (await authority(owner, inventory)).state,

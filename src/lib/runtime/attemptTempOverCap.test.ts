@@ -114,6 +114,33 @@ test("a ledger over its cap with ample free space reclaims finished scratch olde
   expect(present(directories)).toEqual([true, true, false, false]);
 });
 
+test.skipIf(process.platform !== "linux")("reclaim gets back under the cap while an open lane's checkout is being written", async () => {
+  const f = fixture();
+  const directories = Array.from({ length: 24 }, (_, index) => f.make(`x${index + 10}`, f.lane(`lane-${index}`, 5), 4096));
+  const open = f.lane("lane-open", 5, "paused"), linked = directories[0]!, live = directories[1]!;
+  const build = path.join(open.worktreeDir!, "build"); fs.mkdirSync(build);
+  fs.symlinkSync(path.join(linked, "payload"), path.join(open.worktreeDir!, "tool"));
+  f.processes.push({ pid: 2_000_000_001, namespace: null, stamped: false, cwd: live, paths: [live] });
+  let writes = 0;
+  const scan = f.ports.scan;
+  f.ports.scan = () => {
+    fs.writeFileSync(path.join(build, `chunk-${writes++}`), "");
+    fs.rmSync(path.join(build, `chunk-${writes - 5}`), { force: true });
+    return scan();
+  };
+  // The first tick measures what each root really occupies.
+  const bytes = (await f.tick()).bytes, report = await f.tick(bytes / 2);
+  expect(report.overCap).toMatchObject({ ended: "cleared", errors: 0, deferred: 0 });
+  expect(report.expiryPage.removed).toBe(0);
+  expect(report.bytes).toBeLessThanOrEqual(bytes / 2);
+  expect(directories.filter(directory => fs.existsSync(directory)).length).toBeGreaterThanOrEqual(11);
+  expect(present([linked, live])).toEqual([true, true]);
+  // The report and its text name why each visited root stayed.
+  const kept = Object.values(report.keptReasons).flatMap(rows => Object.entries(rows));
+  expect(kept.reduce((sum, [, row]) => sum + row.count, 0)).toBe(report.overCap!.checked - report.overCap!.removed);
+  for (const [code] of kept) expect(f.written().summary).toContain(code);
+}, 60_000);
+
 test("free space at the warning line starts reclaim under any ledger cap, up to the end of the pressure, and removes nothing live or paused", async () => {
   const f = fixture(), GB = 1e9, total = 920 * GB;
   const directories = [4, 6, 8, 10].map(hours => f.make(`h${hours}`, f.lane(`lane-${hours}`, hours), 4 * MiB));

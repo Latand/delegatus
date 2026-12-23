@@ -96,7 +96,27 @@ listed only after that interval, because the kernel's coarse clock would give
 a later link the same timestamps. A link that loops is treated as a dangling
 one: its lexical target is still compared with the root. Inside one reference
 observation the helper reuses a directory validation of the last 5 seconds;
-the fence before each destructive step reads every listed directory again.
+the fence before each destructive step establishes that every listed directory
+is still current.
+
+On a local Linux filesystem that fence reads change events. One tick opens one
+inotify feed, places a watch on each checkout directory before it is listed,
+and shares the feed across every root of the expiry page and of over-cap
+reclaim (`src/lib/runtime/checkoutChangeFeed.ts`). An ordinary file written in
+a watched checkout costs one event. A created, moved or replaced name is
+inspected, and only a link that points into the root being removed, or an entry
+that cannot be read, refuses that removal. A queue overflow, a changed mount
+table, a moved ancestor or a replaced checkout discards that checkout's read
+and it is taken again. A filesystem whose events do not cover other writers
+(network and overlay mounts), a refused watch and any other platform fall back
+to validating every directory, and there a changed directory still refuses.
+An argument path this user may not inspect is left out when the process itself
+could be inspected. For a process that could not, it still holds the root.
+
+The tick report and its `[attempt temp]` line carry `expiredRemaining`: how
+many roots past their retention are still in the ledger, their recorded bytes,
+and how many of them wait for a retry. `keptReasons` groups every root the tick
+kept, on the expiry page or in over-cap reclaim, by outcome and reason code.
 Explicitly retired startup launches are matched in the attempt's retained
 launch history. Declared stage outputs retain their scratch until lane
 completion or explicit close. Both completed and explicitly closed lanes use
@@ -221,3 +241,24 @@ graph and isolated roots. A real container created a private 4 MiB payload
 owned by another uid. A pin retained it; after the pin was removed, namespace
 cleanup retired it and reported at least the payload's allocated bytes. No
 running installation or pre-existing directory was removed by these checks.
+
+## Backlog throughput
+
+`attemptTempProduction.expiredBacklog.test.ts` seeds a ledger shaped like one
+measured on a large installation: a few very large roots, some unmeasured,
+earlier `root_budget`, `ENAMETOOLONG`, unreadable working directory and
+mutation fence failures, and two open lanes whose checkouts are written during
+every pass. Sizes are recorded values; the trees hold a few bytes. One pass
+serves at most 32 roots, so a backlog of `n` expired roots is bounded by
+`ceil(n / 32) + 1` passes when each pass completes its page.
+
+| Ledger | Before the change feed | With it |
+|---|---|---|
+| 600 roots, 160 expired (default run) | none removed within the bound of 6 passes; `checkout_changed` | all unheld roots within 6 passes |
+| 3600 roots, 1235 expired (`LLV_ATTEMPT_TEMP_WORK_BENCHMARK=1`) | not run | all unheld roots in 39 passes, bound 40 |
+
+With about 110 real consumer checkouts, 170,000 directories and the processes
+of a busy machine, one 40-second tick of the earlier code checked 9 roots and
+removed none. The same tick with the feed removed 9 to 15 of the 13 to 21 roots
+it checked, including the first walk of the checkouts. A tick there ends on its
+time budget before its page does, so the count of passes grows accordingly.

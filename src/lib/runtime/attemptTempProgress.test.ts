@@ -634,7 +634,8 @@ test("a large ledger finishes over bounded ticks when every helper reaches its m
   const clock = spyOn(process.hrtime, "bigint").mockImplementation(() => BigInt(elapsed) * BigInt(1_000_000));
   const calm = (file: string) => file.endsWith("meminfo") ? "MemTotal: 67108864 kB\nMemAvailable: 60000000 kB\n"
     : "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
-  const MiB = 1024 ** 2, perProof = 6 * MiB, baseline = 300 * MiB;
+  // Large enough for the few proofs of a page to reach the mark mid-page.
+  const MiB = 1024 ** 2, perProof = 20 * MiB, baseline = 300 * MiB;
   const removedPerTick: number[] = [], tickMs: number[] = [], removedWhenYielded: number[] = [];
   try {
     for (let tick = 0; tick < 400 && eligible.some(directory => fs.existsSync(directory)); tick++) {

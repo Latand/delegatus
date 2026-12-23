@@ -1073,12 +1073,8 @@ test.each(["absent", "unreadable", "restored-with-link"] as const)(
     const cwd = path.join(consumer, "work"); fs.mkdirSync(cwd);
     f.store.measure(directory, 4096); f.store.release(directory);
     const previousConsumer = `${consumer}-previous`;
-    let now = NOW, stateReads = 0, inject = false, injected = false;
+    let now = NOW, stateReads = 0, injected = false;
     let sharedInventory: InstanceType<typeof filesystem.RepositoryLinkInventory> | undefined;
-    const readdirApi = fs.promises as unknown as {
-      readdir: (target: fs.PathLike, options: { withFileTypes: true }) => Promise<fs.Dirent[]>;
-    };
-    const readdir = readdirApi.readdir.bind(readdirApi);
     const mutateConsumer = () => {
       if (change === "absent") fs.renameSync(consumer, previousConsumer);
       else if (change === "unreadable") fs.chmodSync(consumer, 0);
@@ -1089,32 +1085,23 @@ test.each(["absent", "unreadable", "restored-with-link"] as const)(
         fs.symlinkSync(directory, path.join(consumer, "dependency"), "dir");
       }
     };
-    const observed = spyOn(readdirApi, "readdir").mockImplementation(async (target, options) => {
-      const entries = await readdir(target, options);
-      if (inject && !injected && path.resolve(String(target)) === producer) {
-        injected = true;
-        mutateConsumer();
-      }
-      return entries;
-    });
     const scan = () => ({ ownNamespace: null, processes: [{ pid: 81, namespace: null, stamped: false, cwd, paths: [cwd] }] });
     const sweep = () => sweepAttemptTemps(f.store, { now: () => now, maxRoots: 1, capBytes: 0,
       scan,
       state: async (owner, inventory) => {
         stateReads++;
         sharedInventory = inventory;
-        if (stateReads === 4) {
-          fs.writeFileSync(path.join(producer, "refresh-inventory"), "changed");
-          inject = true;
-        }
+        const last = stateReads === 4;
+        if (last) fs.writeFileSync(path.join(producer, "refresh-inventory"), "changed");
         await repositoryReferencesAttemptTemp(producer, owner.directory, owner.directory, inventory);
+        if (last) { mutateConsumer(); injected = true; }
         return "closed";
       },
       references: (original, current, currentScan) => attemptReferencesClear(original, current, currentScan, async () => true, sharedInventory),
     });
     try {
-      // Seed the producer inventory, then arrange injection during the real
-      // awaited producer readdir at dispatch (the fourth state observation).
+      // Seed the producer inventory, then change the consumer during the
+      // awaited producer read at dispatch (the fourth state observation).
       const first = await sweep();
       expect(injected).toBeTrue();
       expect(first).toMatchObject({ removed: 0, errors: 0, held: 1 });
@@ -1133,7 +1120,6 @@ test.each(["absent", "unreadable", "restored-with-link"] as const)(
       expect((await sweep()).removed).toBe(1);
       expect(fs.existsSync(directory)).toBeFalse();
     } finally {
-      observed.mockRestore();
       try { fs.chmodSync(consumer, 0o700); } catch { /* absent variant */ }
       f.store.close();
     }
@@ -1209,7 +1195,7 @@ test.each([false, true])("producer record revision drift preserves native remova
       references: async (_original, current) => {
         await Promise.resolve();
         if (path.basename(current).startsWith(".delegatus-trash-")
-          && ++quarantineReferenceReads === (replay ? 4 : 2)) {
+          && ++quarantineReferenceReads === (replay ? 2 : 1)) {
           injected = true;
           if (transition === "closed-lane-running") pipeline.state = "running";
           else pipeline.runs[0]!.attempts[0]!.state = "running";

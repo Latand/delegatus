@@ -332,7 +332,13 @@ export function scanProcesses(procRoot = "/proc", extraRoots: readonly string[] 
         // for argument matching when it cannot be a filesystem path.
         if (token.startsWith("/") && processPathWithinLimits(token)) paths.add(token);
       }
+      const sections = new Set<string>();
       for (const line of fs.readFileSync(path.join(base, "maps"), "utf8").split("\n")) {
+        // One library maps several ranges, which differ only in the address,
+        // permission and offset fields ahead of its device, inode and path.
+        const file = line.slice(line.indexOf(" ", line.indexOf(" ", line.indexOf(" ") + 1) + 1) + 1);
+        if (sections.has(file) || !file.includes("/")) continue;
+        sections.add(file);
         const target = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\/.*)$/.exec(line)?.[1];
         if (!target) continue;
         paths.add(target.replace(/ \(deleted\)$/, ""));
