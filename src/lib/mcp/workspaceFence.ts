@@ -6,6 +6,7 @@ import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { LEGATUS_REMOTE_SEAT_REFUSAL } from "@/lib/links/seatMessageContract";
 import { legatusHistoryFormEvidence, legatusHistoryFormProject, legatusHistoryText, type LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
 import { readIndexedMessageAt, type TranscriptSearchItem } from "@/lib/search/transcriptSearch";
 import { snippetSegments } from "@/lib/search/snippet";
@@ -330,6 +331,8 @@ export function withWorkspaceMcpFence(
         const progress = () => readDeliveryProgress([operationId]).get(operationId);
         add("message-receipt-target", () => { const id = progress()?.conversationId; return id ? conversationProject(id) : null; });
       }
+      // The same refusal the binding gives an unrestricted Legatus: it names the route that works.
+      if (args.machine && legatus && tool === "send_message_to_orchestrator") return { ...refuse("installation-target"), code: LEGATUS_REMOTE_SEAT_REFUSAL.code, error: LEGATUS_REMOTE_SEAT_REFUSAL.message };
       if (args.machine || ["bridge_report", "bridge_directive"].includes(tool) && (args.seq !== undefined || args.ref !== undefined)) denied("installation-target");
       if (tool === "conversation_action" && ["kill-target", "compact-all"].includes(String(args.action))) denied("installation-action");
       const workspaceRevision = historyRead ? store.workspaceAccessRevision() : null;

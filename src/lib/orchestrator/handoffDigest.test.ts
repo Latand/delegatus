@@ -473,9 +473,9 @@ test("the delivered default mandate fits the delivery bound with room for a rota
     const v59CorrectionBytes = Buffer.byteLength(` ${OPERATOR_CORRECTION_RULE}`);
     // v74 spends its one secret line (docs/design/secure-secret-input.md §14) the same way.
     const v74SecretBytes = Buffer.byteLength(`\n${ORCHESTRATOR_SECRET_DIRECTIVE}`);
-    // v81 spends the chat-decision line the same way.
-    const v81DecisionBytes = Buffer.byteLength(`\n${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}`);
-    expect(remaining + retiredTaskListBytes - Buffer.byteLength(HANDOFF_BOARD_REPORT_POINTER)).toBeGreaterThan(HISTORY_BUDGET_BYTES - v58MaintenancePracticeShortfall - v59CorrectionBytes - v74SecretBytes - v81DecisionBytes);
+    // v82 spends the chat-decision line the same way.
+    const v82DecisionBytes = Buffer.byteLength(`\n${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}`);
+    expect(remaining + retiredTaskListBytes - Buffer.byteLength(HANDOFF_BOARD_REPORT_POINTER)).toBeGreaterThan(HISTORY_BUDGET_BYTES - v58MaintenancePracticeShortfall - v59CorrectionBytes - v74SecretBytes - v82DecisionBytes);
   }
   /* Delivery appends only the role table (#1880) to the current default, and
      preflight measured the delivered text, table included. */

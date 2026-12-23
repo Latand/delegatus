@@ -30,7 +30,7 @@ import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
 import { readSeatContextUsage, type SeatContextUsage } from "./seatAutoRotation";
 import { readDiskPressure, diskPressureLabel, diskPressureWakeReady, type DiskPressure } from "@/lib/state/diskPressure";
 import { currentMemoryPressure, memoryPressureLine, memoryPressureSignals, type MemoryPressure } from "@/lib/state/memoryPressure";
-import { attemptTempSweepStatus, tempSweepStatus } from "@/lib/tempSweep";
+import { attemptTempSweepStatus, tempSweepMode, tempSweepStatus } from "@/lib/tempSweep";
 import { maintenanceRuns } from "@/lib/boardMaintenance/store";
 import { memoryProblemSignals, prepareMemoryProblemRead } from "@/lib/memory/roleProblems";
 import { acknowledgeCurationNoAccountWarning, curationNoAccountWarning } from "@/lib/memory/curation/store";
@@ -72,6 +72,9 @@ import type { SeatTickReportLog } from "./seatTickReports";
 import { operatorLocale } from "@/lib/operator/settings";
 import { bridgeReportsEnabled } from "@/lib/projects/settings";
 import { diskCleanerSignals } from "@/lib/cleaner/diskReport";
+import { diskCleanerMode } from "@/lib/cleaner/mode";
+import { cleanupAlarmSignals } from "@/lib/maintenance/cleanupAlarm";
+import { worktreeSweepMode } from "@/lib/pipelines/worktreeSweep";
 import { viewerRepositoryProjects } from "@/lib/projects/viewerRepository";
 import viewerPackageManifest from "../../../package.json";
 import type { AgentLivenessRecord } from "@/lib/lifecycle/liveness";
@@ -1791,6 +1794,22 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
       const names = `: ${subjects.slice(0, 3).map(subject => subject.label).join("; ")}${more}`;
       found.push({ id: "host-retirement", actionable: true, label: redactBounded(`host retirement: ${failed.length} failed, ${unknown.length} undetermined${names}`, 800) });
     }
+    /* Agent scopes still holding processes after their agent ended, or holding
+       a runaway number of tasks. A scope no row records has no conversation,
+       so it goes to the seat of the Viewer's own project, as machine signals do. */
+    const machineSeat = viewerOwnProjectKeys().includes(project);
+    const scopes = (Array.isArray(report.leftoverScopes) ? report.leftoverScopes : []).flatMap(leftover => {
+      const conversation = subject(leftover.conversationId);
+      if (!conversation && !(leftover.conversationId === null && machineSeat)) return [];
+      const title = conversation ? `${redactBounded(conversation.generations.at(-1)?.launchProfile.title ?? "agent", 60)} (${conversation.id})` : "no recorded agent";
+      const why = leftover.reason === "task-count" ? "runaway task count" : leftover.reason === "agent-ended" ? "agent exited" : "agent gone";
+      return [`${leftover.unit} ${leftover.tasks} tasks, ${why}: ${title}`];
+    });
+    if (scopes.length > 0) {
+      const more = scopes.length > 3 ? `; and ${scopes.length - 3} more` : "";
+      found.push({ id: "agent-scope-leftovers", actionable: true,
+        label: redactBounded(`agent scopes left running or runaway: ${scopes.slice(0, 3).join("; ")}${more}`, 800) });
+    }
   }
   const stalled = sources.retirementJournal
     ? stalledRetirementClause(sources.retirementJournal(sources.now() - RETIREMENT_STALL_WINDOW_MS))
@@ -1827,8 +1846,30 @@ export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: Retu
   const lines: string[] = [];
   if (pressure) lines.push(memoryPressureLine(pressure));
   if (stray && sweep) lines.push(`Last temp sweep at ${sweep.at}: removed ${stray.removed} stray director${stray.removed === 1 ? "y" : "ies"} older than ${stray.maxAgeHours} h from /tmp and /var/tmp (${(stray.removedBytes / 1e9).toFixed(2)} GB), ${stray.deferred} deferred.`);
-  if (scratch) lines.push(`Last stage scratch sweep at ${scratch.at}: ${scratch.removed} removed, ${scratch.held} held, ${scratch.deferred} deferred.`);
+  if (scratch) {
+    const label = `Last stage scratch sweep at ${scratch.at}${scratch.status ? ` (${scratch.status})` : ""}`
+      + (scratch.alarm === "legacy_lock_unproven" ? `, alarm ${scratch.alarm}: a sweep-journal claim of the previous lock protocol has no proof its writer ended; the attempt-temp report names it and its recovery`
+        : scratch.alarm === "sweep_claim_unverifiable" ? `, alarm ${scratch.alarm} (${scratch.alarmReason ?? "unknown"}): a sweep-journal claim could not be verified and every sweep admission waits behind it; the attempt-temp report names it`
+          : "");
+    lines.push(scratch.removed === undefined ? `${label}. Counts unavailable.`
+      : `${label}: ${scratch.removed} removed, ${scratch.held} held, ${scratch.deferred} deferred.`);
+  }
   return lines.join(" ");
+}
+
+/** A cleanup pass that does not work is the Delegatus seat's to fix. An
+    installation without such a seat tells every seat, as it does a low disk. */
+async function cleanupSignals(project: string, sources: SeatTickSources, shown: readonly string[], seat: SeatTickSeatInput | null): Promise<SeatTickSignalInput[]> {
+  const { diskPressure } = sources;
+  if (!diskPressure) return [];
+  const own = viewerOwnProjectKeys();
+  if (!own.includes(project) && own.some(key => sources.seatEverHeld?.(key) ?? true)) return [];
+  const temp = tempSweepMode() === "on";
+  return cleanupAlarmSignals({ shown, seat, pressure: diskPressure, kinds: [
+    ...(worktreeSweepMode() === "on" ? ["worktrees" as const] : []),
+    ...(temp ? ["temp" as const, "attempt-temp" as const, "temporary-data" as const] : []),
+    "release-retention",
+    ...(diskCleanerMode(process.env) === "on" ? ["disk-cleaner" as const] : [])] });
 }
 
 async function diskPressureSignals(sources: SeatTickSources): Promise<SeatTickSignalInput[]> {
@@ -3754,7 +3795,7 @@ async function gatherSeatTickInputWork(
     pullRequestsUnavailable,
     pullRequestsObserved,
     pullRequestEvidenceKey: pullRequestEvidenceKeyAtRead,
-    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, state.itemsShown ?? [], canonicalProject.keys(canonical), state.telegramFailuresShown ?? []), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
+    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, state.itemsShown ?? [], canonicalProject.keys(canonical), state.telegramFailuresShown ?? []), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...await cleanupSignals(canonical, sources, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
     ownLanes,
     settledDeploys,
     settledMaintenance,

@@ -11,6 +11,15 @@ import { legatusReviewTask, historicalReviewTask } from "./legatusDecisions";
 import { operatorOnlySeatQuestions } from "./legatusEligibility";
 import { prototypeReviewSummary, prototypeWaitsOnOperator } from "./model";
 import { findSeatRound } from "./seatRounds";
+import type { PrototypeReviewRound } from "./types";
+
+/** The one form of an agenda project a read answers: the taskless round this very
+ * seat conversation published. It grants reading alone; decidePrototype keeps
+ * its own refusal, and the seat, grant, epoch and receipt checks still apply. */
+function publishedBySeat(round: PrototypeReviewRound, seat: NonNullable<ReturnType<typeof currentLegatusSeat>>): boolean {
+  return round.taskId === null && round.source.conversationId === seat.conversationId
+    && canonicalProject(round.project) === canonicalProject(seat.project);
+}
 
 /** A known task (including null for a seat form) is a keyed read for media,
  * wake pages and disclosure checks. Only the initial by-id read needs discovery. */
@@ -30,7 +39,8 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
   const principal = legatusConversationPrincipal(seat, team);
   if (canonicalProject(round.project) !== project || legatusSeatForProject(conversationId, project)?.seatEpoch !== seat.seatEpoch
     || (principal && !workspacePrincipalAllows(principal, project, team))
-    || isLegatusProject(project) || round.nativeAssociation || !round.questions?.length || operatorOnlySeatQuestions(round)
+    || round.nativeAssociation || !round.questions?.length
+    || (!publishedBySeat(round, seat) && (isLegatusProject(project) || operatorOnlySeatQuestions(round)))
     || (task && runsElsewhere(task))) throw new PrototypeError("Legatus cannot read this form", 403);
   if (!round.decision) {
     const summary = prototypeReviewSummary(task?.prototypeReviews ?? []);
