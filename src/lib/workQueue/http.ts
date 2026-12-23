@@ -54,11 +54,14 @@ function invalid(message: string): never { throw new WorkQueueError("invalid-req
 function hash(data: string | Buffer) { return createHash("sha256").update(data).digest("hex"); }
 function minutes(value: number) { return Math.round(value * 60_000); }
 
-function activeBinding(pipeline: Pipeline, stageId: string): Binding | null {
-  if (!["running", "needs_decision"].includes(pipeline.state) || pipeline.cursor?.stageId !== stageId
+/** A go binds only an attempt that can still run: a retry after a park gets a new
+ * launch. The parked attempt keeps its other request actions through its idle host. */
+function activeBinding(pipeline: Pipeline, stageId: string, includeParked = false): Binding | null {
+  const parked = includeParked ? ["needs_decision"] : [];
+  if (!["running", ...parked].includes(pipeline.state) || pipeline.cursor?.stageId !== stageId
     || pipeline.closedAt || pipeline.activationCloseRequested) return null;
   const attempt = latestOperationalStageAttempt(pipeline, stageId);
-  if (!attempt?.launchId || !["running", "reviewing", "committing", "needs_decision"].includes(attempt.state)
+  if (!attempt?.launchId || !["running", "reviewing", "committing", ...parked].includes(attempt.state)
     || attempt.historical) return null;
   const launch = agentRegistry().spawnReceipt(attempt.launchId);
   if (!launch?.key || launch.conversationId !== attempt.conversationId || launch.key.sessionId !== attempt.sessionId
@@ -109,7 +112,7 @@ function resolveCaller(request: NextRequest): Caller {
   const seatAllows = isSeat && seat?.workspace ? legatusSeatProjectAccess(seat) : () => true;
   let stage: Caller["stage"] = null;
   if (member?.stageId && pipeline?.stages.some(item => item.id === member.stageId)) {
-    const binding = activeBinding(pipeline, member.stageId);
+    const binding = activeBinding(pipeline, member.stageId, true);
     stage = { pipeline, stageId: member.stageId, binding: binding && binding.attempt === member.round
       && member.slot === member.stageId + ":" + member.round && binding.launchId === launch.launchId ? binding : null };
   }
@@ -133,7 +136,7 @@ function requestAuthority(caller: Caller, entry: WorkEntry, action: RequestActio
   const owner = actor.conversationId && entry.requestedBy.conversationId === actor.conversationId;
   const requester = owner && (actor.role !== "stage" || boundStage);
   if (action === "start") {
-    if (!bound) refuse("Starting requires the entry's bound attempt or launch.");
+    if (!bound || boundStage && !activeBinding(stage.pipeline, stage.stageId)) refuse("Starting requires the entry's bound attempt or launch.");
   } else if (action === "receipt") {
     if (!bound && actor.role !== "seat") refuse("A receipt requires the bound attempt, launch or project seat.");
   } else if (!requester && actor.role !== "seat") {

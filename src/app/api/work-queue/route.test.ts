@@ -301,65 +301,102 @@ test("class attribution survives an order-only move and a full-size amendment re
   expect((await read())[1]).toMatchObject({ id: entry.entryId, priorityReason, priorityBy: { role: "seat" } });
 });
 
-test("a taskless draft can move after withdrawal and the destination seat can enqueue it", async () => {
-  const { defaultPipelinePorts, patchPipeline } = await import("@/lib/pipelines/engine");
-  const destination = path.join(directory, "second-project");
-  const draft = pipelineStore.buildPipeline({ id: "moving-draft", state: "draft", task: "Run the check",
-    project: "alpha", repoDir: directory, srcPath: null, srcConversationId: null, now: at, stages: [{
-      id: "build", kind: "run", prompt: "Run the check", next: null,
-      effectiveRole: draftRole,
-    }] });
-  pipelineStore.savePipelines([draft]);
-  persistedPipeline = true;
-  const ports = { ...defaultPipelinePorts(), now: () => at, projectForCwd: (cwd: string) => cwd === destination ? "beta" : "alpha",
-    exec: async () => ({ code: 1, stdout: "", stderr: "" }),
-    preflightRepo: (repoDir: string) => ({ ok: true as const, repoDir, gitCommonDir: path.join(repoDir, ".git"), worktreeParent: directory }),
+test.each(["parked", "running"] as const)("admission of a %s attempt leaves the go to an attempt that can run", async state => {
+  const entry = await expectStatus(post("builder", "work_queue_request", enqueue("builder")), 200);
+  const park = () => {
+    pipeline.state = "needs_decision";
+    pipeline.cursor = { stageId: "build", state: "needs_decision" } as unknown as Pipeline["cursor"];
+    Object.assign(pipeline.runs[0]!.attempts[0]!, { state: "needs_decision", completedAt: at });
   };
-  const target = { pipelineId: draft.id, stageId: "build" };
-  const saved = await expectStatus(post("seat", "work_queue_request", enqueue("seat", target)), 200);
-  const change = { action: "update-draft" as const, repoDir: destination, task: "Run in the destination" };
-  expect(await patchPipeline(draft.id, change, ports)).toMatchObject({ status: 409 });
-  expect(findPipelineRecord(draft.id)).toMatchObject({ project: "alpha", repoDir: directory, task: draft.task });
-  expect((await expectStatus(get("operator"), 200)).queued[0]).toMatchObject({ id: saved.entryId, revision: 1, project: "alpha" });
-  await expectStatus(post("seat", "work_queue_request", { action: "withdraw", entryId: saved.entryId, expectedRevision: 1, clientRequestId: "withdraw-draft" }), 200);
-  expect((await patchPipeline(draft.id, change, ports)).pipeline).toMatchObject({ project: "beta", repoDir: destination, task: change.task });
-  const moved = await expectStatus(post("foreign", "work_queue_request", enqueue("foreign", target)), 200);
-  expect((await expectStatus(get("operator"), 200)).queued[0]).toMatchObject({
-    id: moved.entryId, project: "beta", pipelineId: draft.id, supersedes: null,
+  const start = (who: Identity, key: string) => post(who, "work_queue_request",
+    { action: "start", entryId: entry.entryId, expectedRevision: 2, clientRequestId: key });
+  if (state === "parked") park();
+  await expectStatus(post("legatus", "work_queue_decide", { action: "admit", entryId: entry.entryId,
+    expectedRevision: 1, clientRequestId: "admit" }), 200);
+  const active = async () => (await expectStatus(get("operator"), 200)).active[0];
+  if (state === "running") {
+    expect(await active()).toMatchObject({ status: "admitted", attempt: 1, launchId: launchId("builder") });
+    await expectStatus(start("builder", "start"), 200);
+    return;
+  }
+  expect(await active()).toMatchObject({ status: "admitted", attempt: null, launchId: null });
+  await expectStatus(start("builder", "start-parked"), 403);
+
+  // The seat retries the stage: a fresh attempt with its own launch.
+  pipeline.state = "running";
+  pipeline.cursor = { stageId: "build", state: "running" } as Pipeline["cursor"];
+  pipeline.runs[0]!.attempts.push({ ...makeAttempt("worker"), n: 2 });
+  spyOn(registry, "conversationMemberships").mockImplementation(id => {
+    const round = id === conversation("builder") ? 1 : id === conversation("worker") ? 2 : null;
+    return round ? [{ kind: "pipeline", containerId: "lane", stageId: "build", round, slot: "build:" + round }] as ReturnType<AgentRegistry["conversationMemberships"]> : [];
   });
+  await expectStatus(start("builder", "start-old"), 403);
+  await expectStatus(start("worker", "start-new"), 200);
+  expect(await active()).toMatchObject({ status: "running", attempt: 2, launchId: launchId("worker") });
 });
 
-test.each(["close", "delete", "start"] as const)("draft %s preserves a live entry's stage and project", async action => {
+async function draftFixture() {
   const { defaultPipelinePorts, patchPipeline } = await import("@/lib/pipelines/engine");
   const { registerPipelineTick } = await import("@/lib/pipelines/controllerSignal");
+  const { maintainExistingWorkQueue } = await import("@/lib/workQueue/maintenance");
   const destination = path.join(directory, "second-project");
-  const draft = pipelineStore.buildPipeline({ id: "draft-with-queue", state: "draft", task: "Run the check",
+  const review = { id: "review", kind: "run" as const, engine: "codex" as const, prompt: "Check the change", next: null };
+  const draft = pipelineStore.buildPipeline({ id: "editable-draft", state: "draft", task: "Run the check",
     project: "alpha", repoDir: directory, srcPath: null, srcConversationId: null, now: at, stages: [{
-      id: "build", kind: "run", prompt: "Run the check", next: null,
-      effectiveRole: draftRole,
-    }] });
+      ...review, id: "build", prompt: "Run the check", next: "review", effectiveRole: draftRole,
+    }, { ...review, effectiveRole: draftRole }] });
   pipelineStore.savePipelines([draft]);
   persistedPipeline = true;
   const ports = { ...defaultPipelinePorts(), now: () => at, projectForCwd: (cwd: string) => cwd === destination ? "beta" : "alpha",
-    preflightRepo: () => ({ ok: true as const, repoDir: destination, gitCommonDir: path.join(destination, ".git"), worktreeParent: directory }),
-    engineReadiness: () => "connected" as const,
+    exec: async () => ({ code: 1, stdout: "", stderr: "" }), engineReadiness: () => "connected" as const,
   };
-  const target = { pipelineId: draft.id, stageId: "build" };
+  const patch = (action: DraftEdit) => {
+    const repoDir = action === "move" || action === "start" ? destination : directory;
+    const restoreTick = registerPipelineTick(async () => {});
+    return patchPipeline(draft.id, action === "move" ? { action: "update-draft", repoDir, task: "Run in the destination" }
+      : action === "remove-stage" ? { action, stageId: "review" } : { action }, { ...ports,
+      preflightRepo: () => ({ ok: true as const, repoDir, gitCommonDir: path.join(repoDir, ".git"), worktreeParent: directory }),
+    }).finally(restoreTick);
+  };
+  return { target: { pipelineId: draft.id, stageId: "review" }, patch, maintain: () => maintainExistingWorkQueue(now, () => true),
+    edited: { close: { state: "closed" }, delete: { state: "closed" }, start: { state: "provisioning", project: "beta" },
+      move: { state: "draft", project: "beta" }, "remove-stage": { state: "draft", stages: [{ id: "build" }] } } };
+}
+type DraftEdit = "close" | "delete" | "start" | "move" | "remove-stage";
+
+test.each(["close", "delete", "start", "move", "remove-stage"] as const)("draft %s succeeds and its queued entry is retired", async action => {
+  const { target, patch, maintain, edited } = await draftFixture();
   const entry = await expectStatus(post("seat", "work_queue_request", enqueue("seat", target)), 200);
-  expect(await patchPipeline(draft.id, { action }, ports)).toMatchObject({ status: 409, error: expect.stringContaining("live WORK entry") });
-  expect(findPipelineRecord(draft.id)).toMatchObject({ project: "alpha", repoDir: directory, state: "draft" });
-  expect((await expectStatus(get("operator"), 200)).queued).toMatchObject([{ id: entry.entryId, project: "alpha", position: 1 }]);
-  await expectStatus(post("seat", "work_queue_request", {
-    action: "withdraw", entryId: entry.entryId, expectedRevision: 1, clientRequestId: "withdraw-before-" + action,
-  }), 200);
-  const restoreTick = registerPipelineTick(async () => {});
-  const result = await patchPipeline(draft.id, { action }, ports).finally(restoreTick);
-  expect(result.pipeline).toMatchObject(action === "start"
-    ? { project: "beta", repoDir: destination, state: "provisioning" }
-    : { project: "alpha", state: "closed" });
   const behind = await expectStatus(post("seat", "work_queue_request", enqueue("seat", { clientRequestId: "behind-draft" })), 200);
-  expect((await expectStatus(get("operator"), 200)).queued).toMatchObject([{ id: behind.entryId, position: 1, etaStartAt: now }]);
+  expect((await patch(action)).pipeline).toMatchObject(edited[action]);
+  await expectStatus(post("operator", "work_queue_decide", {
+    action: "admit", entryId: entry.entryId, expectedRevision: 1, clientRequestId: "admit-after-edit",
+  }), 403);
+  await maintain();
+  const read = await expectStatus(post("operator", "work_queue", { settled: 1 }), 200);
+  expect(read.queued).toMatchObject([{ id: behind.entryId, position: 1, etaStartAt: now }]);
+  expect(read.settled).toMatchObject([{ id: entry.entryId, status: "refused", reason: { code: "lane-closed" } }]);
+  if (action !== "move") return;
+  const moved = await expectStatus(post("foreign", "work_queue_request", enqueue("foreign", target)), 200);
+  expect((await expectStatus(get("operator"), 200)).queued[1]).toMatchObject({ id: moved.entryId, project: "beta", supersedes: null });
 });
+
+test.each((["missing", "unreadable", "newer"] as const).flatMap(file =>
+  (["close", "delete", "start", "move", "remove-stage"] as const).map(action => [action, file] as const)))(
+  "draft %s succeeds with a %s queue file", async (action, file) => {
+    const { patch, edited } = await draftFixture();
+    const filename = queue.instanceWorkQueueFile();
+    if (file === "newer") {
+      new queue.WorkQueueStore().close();
+      const raw = new Database(filename);
+      try { raw.exec("PRAGMA user_version=2"); } finally { raw.close(); }
+    } else if (file === "unreadable") {
+      fs.mkdirSync(path.dirname(filename), { recursive: true });
+      fs.writeFileSync(filename, "This is not a database.");
+    }
+    if (file !== "missing") expect(() => queue.readWorkQueue(store => store?.settings())).toThrow();
+    expect((await patch(action)).pipeline).toMatchObject(edited[action]);
+  });
 
 test("maintenance retires queued work after a started lane closes", async () => {
   const { maintainExistingWorkQueue } = await import("@/lib/workQueue/maintenance");
@@ -372,42 +409,6 @@ test("maintenance retires queued work after a started lane closes", async () => 
   const projection = await expectStatus(post("operator", "work_queue", { settled: 1 }), 200);
   expect(projection.queued).toMatchObject([{ id: behind.entryId, position: 1, etaStartAt: now }]);
   expect(projection.settled).toMatchObject([{ id: closed.entryId, status: "refused", reason: { code: "lane-closed" } }]);
-});
-
-test("a draft stage with a live entry must be withdrawn before removal and reuse of its id", async () => {
-  const { defaultPipelinePorts, patchPipeline } = await import("@/lib/pipelines/engine");
-  const review = { id: "review", kind: "run" as const, engine: "codex" as const, prompt: "Check the change", next: null };
-  const draft = pipelineStore.buildPipeline({ id: "editable-draft", state: "draft", task: "Run the check",
-    project: "alpha", repoDir: directory, srcPath: null, srcConversationId: null, now: at, stages: [{
-      ...review, id: "build", prompt: "Run the check", next: "review", effectiveRole: draftRole,
-    }, { ...review, effectiveRole: draftRole }] });
-  pipelineStore.savePipelines([draft]);
-  persistedPipeline = true;
-  const ports = { ...defaultPipelinePorts(), now: () => at, exec: async () => ({ code: 1, stdout: "", stderr: "" }) };
-  const request = enqueue("seat", { pipelineId: draft.id, stageId: review.id });
-  const entry = await expectStatus(post("seat", "work_queue_request", request), 200);
-  const remove = { action: "remove-stage" as const, stageId: review.id };
-  expect(await patchPipeline(draft.id, remove, ports)).toMatchObject({ status: 409, error: expect.stringContaining("live WORK entry") });
-  expect(findPipelineRecord(draft.id)?.stages.map(stage => stage.id)).toEqual(["build", "review"]);
-  expect((await expectStatus(get("operator"), 200)).queued).toMatchObject([{ id: entry.entryId, revision: 1 }]);
-
-  await expectStatus(post("seat", "work_queue_request", {
-    action: "withdraw", entryId: entry.entryId, expectedRevision: 1, clientRequestId: "withdraw-removed-stage",
-  }), 200);
-  expect((await patchPipeline(draft.id, remove, ports)).pipeline?.stages.map(stage => stage.id)).toEqual(["build"]);
-  expect((await expectStatus(get("operator"), 200)).queued).toEqual([]);
-  await expectStatus(post("operator", "work_queue_decide", {
-    action: "admit", entryId: entry.entryId, expectedRevision: 2, clientRequestId: "old-stage-admit",
-  }), 403);
-  expect((await patchPipeline(draft.id, { action: "add-stage", after: "build", stage: review }, ports)).pipeline?.stages.map(stage => stage.id))
-    .toEqual(["build", "review"]);
-  const replacement = await expectStatus(post("seat", "work_queue_request", { ...request, clientRequestId: "replacement-stage" }), 200);
-  expect(replacement).toMatchObject({ revision: 1, status: "queued" });
-  await expectStatus(post("operator", "work_queue_decide", {
-    action: "admit", entryId: entry.entryId, expectedRevision: 2, clientRequestId: "old-stage-admit-after-reuse",
-  }), 409);
-  expect((await expectStatus(get("operator"), 200)).queued).toMatchObject([{ id: replacement.entryId, revision: 1 }]);
-  expect(replacement.entryId).not.toBe(entry.entryId);
 });
 
 function member(id: string, role: Member["role"]): Member {

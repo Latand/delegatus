@@ -170,7 +170,9 @@ Delegatus's cleaner removes only the temporary-data classes of
 `docs/design/temporary-data-lifecycle.md`, each after its proof; the CPU queue
 directory belongs to none of them, so the queue file is as durable as the CPU
 queue beside it. The manifest copies live in the lane's evidence folder and
-follow its lifetime, which is at least the queue's 30-day retention (§1.6).
+follow its lifetime: 7 days after the lane finishes. A finished entry, kept 30
+days (§1.6), can therefore outlive its manifest file; it keeps the SHA-256 and
+the summary.
 
 Writers: the Viewer (route handlers, the engine and the tick reconciler) for
 every transition; gate helpers only for their own run rows (§3). Readers open
@@ -383,7 +385,7 @@ its project's entries. A refusal names the rule and changes nothing.
 
 | Action | Effect |
 |---|---|
-| `admit` | `queued → admitted` when the conditions of §6 pass; `force: true` (operator only) passes the concurrency condition, never the thermal one. If the entry's stage has a live attempt, the route binds that launch now. |
+| `admit` | `queued → admitted` when the conditions of §6 pass; `force: true` (operator only) passes the concurrency condition, never the thermal one. If the entry's stage has an attempt that can still run, the route binds that launch now. A parked attempt stays unbound, and the retried attempt binds itself at `start`. |
 | `reorder` | Moves the entry `before` or `after` another, or sets its class, with a reason. |
 | `cancel` | `queued`/`admitted → refused (cancelled)`; for a running entry, no further run may bind and the entry settles when its live runs end. |
 | `extend` | Once per entry, raises a running entry's limit by up to 50 % with a reason; bound runs keep their own deadlines, later runs get the new one. |

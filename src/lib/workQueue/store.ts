@@ -415,13 +415,6 @@ export class WorkQueueStore {
     }).immediate();
   }
 
-  hasLivePipelineEntry(pipelineId: string, now: number, stageId?: string): boolean {
-    return this.db.query("SELECT 1 FROM work_entries WHERE " + live
-      + " AND pipeline_id IS NOT NULL AND pipeline_id=$pipelineId" + (stageId === undefined ? "" : " AND stage_id=$stageId")
-      + " AND NOT " + due + " LIMIT 1")
-      .get({ pipelineId, now, ...(stageId !== undefined && { stageId }) }) !== null;
-  }
-
   enqueue(input: WorkRequest, actor: WorkActor, now: number, targetLaunchId: string | null = null): WorkEntry {
     return this.db.transaction(() => {
       timing(input);
