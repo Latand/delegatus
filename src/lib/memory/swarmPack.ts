@@ -44,7 +44,7 @@ const pack = validateSwarmPack(shipped);
 
 /** Synthetic read-only rows; these never enter the local rule collection. */
 export function swarmMemoryRule(entry: SwarmRule): RoleMemoryRule {
-  const at = `${entry.since}T00:00:00.000Z`;
+  const at = entry.since ? `${entry.since}T00:00:00.000Z` : "";
   return { kind: "rule", id: entry.id, scope: swarmScope(entry.role), rule: entry.rule, why: "", state: "active", hints: [], createdAt: at, changedAt: at,
     source: { project: "*", pipelineId: "", stageId: "", attempt: 1, roleId: entry.role, fixRound: false, conversationId: "" } };
 }
@@ -64,7 +64,10 @@ export function frozenSwarmRule(scope: string, id: string, digest: string, block
   if (!SWARM_ROLE_IDS.some(eligible => eligible === role)) return null;
   const current = swarmRulesForRole(role).find(entry => entry.id === id);
   const prefix = `- [${id}] `;
-  const text = current?.rule ?? block.split("\n").find(line => line.startsWith(prefix))?.slice(prefix.length);
+  const line = block.split("\n").find(line => line.startsWith(prefix))?.slice(prefix.length);
+  // Lines carry a date since rules show their original word; older blocks have none.
+  const dated = line && swarmRuleId(role, line) !== id ? /^(\d{4}-\d{2}-\d{2}) (.*)$/u.exec(line) : null;
+  const text = current?.rule ?? dated?.[2] ?? line;
   if (!text || [...text].length > RULE_MAX_CHARS || swarmRuleId(role, text) !== id || createHash("sha256").update(text).digest("hex") !== digest) return null;
-  return current ?? swarmMemoryRule({ id, role, rule: text, since: "1970-01-01" });
+  return current ?? swarmMemoryRule({ id, role, rule: text, since: dated?.[1] ?? "" });
 }

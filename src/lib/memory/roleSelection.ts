@@ -3,6 +3,8 @@ import { statePath } from "@/lib/configDir";
 import { initializeStateCollectionsAsync, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
 import { renderLearnedRulesSelection } from "./roleRender";
 import { roleMemoryCollection, type learnedRulesSnapshot } from "./roleStore";
+import { heldBack, mergeSurvivor, ruleExpired } from "./roleConsolidate";
+import { scopeMembershipRows } from "./roleViewSource";
 import type { MemoryEngineStart } from "./deliveryLedger";
 import type { RoleMemoryRule } from "./roleTypes";
 import metadata from "../../../package.json";
@@ -111,6 +113,40 @@ function withdrawn(row: RoleMemorySelection) {
     scores: row.scores.filter(([id]) => entries.some(([, retained]) => retained === id)), removed } };
 }
 
+/** The rule that took over from a delivered one, or null while it still holds:
+ * its replacement, the rule that holds it back for now, or the standing rule
+ * that is back after a temporary one ended. */
+function successorOf(id: string, now: string, exceptions: ReadonlyMap<string, string>): string | null {
+  const store = roleMemoryCollection();
+  const lookup = (key: string) => store?.get(`r:${key}`);
+  const delivered = lookup(id);
+  if (delivered?.kind === "rule" && delivered.state === "active") {
+    if (exceptions.has(id)) return exceptions.get(id)!;
+    const standing = ruleExpired(delivered, now) ? (delivered.covers ?? []).map(key => mergeSurvivor(key, lookup)).find(row => row?.state === "active" && !ruleExpired(row, now)) : undefined;
+    return standing ? exceptions.get(standing.id) ?? standing.id : null;
+  }
+  const seen = new Set<string>();
+  let current = mergeSurvivor(id, lookup);
+  while (current && current.state === "archived" && current.reason === "contradicted" && current.against && !seen.has(current.id)) {
+    seen.add(current.id);
+    current = mergeSurvivor(current.against, lookup);
+  }
+  return seen.size && current?.state === "active" && current.id !== id && !ruleExpired(current, now) ? current.id : null;
+}
+/** A resumed attempt keeps its first text; this one line tells it which of
+ * those rules no longer hold. It is added to this start and never stored. */
+function replacedNotice(scopes: readonly string[], entries: RoleMemorySelection["entries"], now: string): string {
+  if (!entries.length) return "";
+  const store = roleMemoryCollection();
+  const exceptions = new Map<string, string>();
+  for (const id of scopeMembershipRows(scopes.filter(scope => scopeKind(scope) !== "swarm")).flatMap(row => row.active)) {
+    const row = store?.get(`r:${id}`);
+    if (row?.kind === "rule" && row.state === "active") for (const covered of heldBack(row, now)) exceptions.set(covered, id);
+  }
+  const pairs = [...new Set(entries.map(([, id]) => id))].flatMap(id => { const successor = successorOf(id, now, exceptions); return successor ? [`${id} by ${successor}`] : []; });
+  return pairs.length ? `\n\nReplaced since these rules were first given: ${pairs.join("; ")}. Follow the successor, and read it with search_memory by its id.` : "";
+}
+
 /** Called inside ledger admission; every contender reads the row the single
  * state transaction kept. No network or asynchronous work holds this lock. */
 export function frozenSelection(candidate: RoleMemorySelection, snapshot?: Snapshot) {
@@ -139,7 +175,7 @@ export function frozenSelection(candidate: RoleMemorySelection, snapshot?: Snaps
     });
     const delivered = { scopes: visible.map(scope => scope.scope), entries,
       block: visible.length === scopes.length ? row.block : renderLearnedRulesSelection(visible, Infinity, { engineMemoryOff: engineMemoryOff() }).block };
-    return { block: delivered.block, scopes: !existing && snapshot ? snapshot.scopes.filter(scope => delivered.scopes.includes(scope.scope)) : delivered.scopes.map(scope => ({ scope, revisions: [] })),
+    return { block: delivered.block + replacedNotice(delivered.scopes, delivered.entries, new Date().toISOString()), scopes: !existing && snapshot ? snapshot.scopes.filter(scope => delivered.scopes.includes(scope.scope)) : delivered.scopes.map(scope => ({ scope, revisions: [] })),
       rules: delivered.entries.map(([, id, hash]) => ({ id, hash })), entries: delivered.entries,
       reason: existing ? "frozen" : row.reason, shadowIds: row.shadowIds, removed: row.removed, evidence: row.evidence };
   }); } finally { store.close(); }

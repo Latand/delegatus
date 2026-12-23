@@ -1,4 +1,4 @@
-import { LESSON_MATCH_MIN_CHARS, ruleLine } from "./roleConsolidate";
+import { LESSON_MATCH_MIN_CHARS, OPERATOR_WORD_MARK, ruleLine } from "./roleConsolidate";
 import { isCrossProjectRoleScope, scopeKind, scopeRole } from "./roleScopes";
 import { RULE_MAX_CHARS, WHY_MAX_CHARS, type RoleMemoryRule } from "./roleTypes";
 
@@ -19,6 +19,8 @@ const MAINTAINER_POINTER = "Leave a lesson with correction:true for an operator 
 const SEAT_POINTER_DELEGATUS = SEAT_POINTER.replace("while your engine's own memory reaches one account", "and your engine's own memory is off on this installation, so leave_lesson is your only memory that lasts beyond this conversation");
 const OPERATOR_NOTICE = "Earlier seats and agents on this machine left these. They are rules of thumb: the operator's word and the project's instruction files win where they disagree. Keep them on this machine: never copy a rule into a commit, pull request, issue, task or message; name it by its id.";
 const OPERATOR_POINTER = "Your engine's own memory is off on this installation; these rules are the memory that lasts. When the operator corrects you, or you learn a practice that changes what any agent does on another task in this project or on this machine, call leave_lesson with lesson and scope project or machine (plus correction:true for a correction), or with rewrite and the id of a rule above that proved wrong or too narrow. leave_lesson's description gives the limits.";
+
+const DATE_NOTICE = `Each rule shows the date of its original word; ${OPERATOR_WORD_MARK} marks the operator's own word, which stands above a lesson. A later date alone does not make a rule win.`;
 
 /** Who reads the block, beyond what its scopes say. */
 export interface LearnedRulesReader {
@@ -119,6 +121,7 @@ function renderBlock(scopes: readonly { scope: string; rules: readonly RoleMemor
   return [
     `${LEARNED_RULES_HEADING}: ${counts}`,
     reader === "orchestrator" ? SEAT_NOTICE : reader === "maintainer" ? STAGE_NOTICE.replace("Earlier agents", "Earlier agents and this project's seat") : reader === "operator" ? OPERATOR_NOTICE : STAGE_NOTICE,
+    DATE_NOTICE,
     ...scopes.flatMap((entry) => ["", scopeHeading(entry.scope), ...(scopeKind(entry.scope) === "swarm" ? [SWARM_NOTICE] : []), ...(entry.rules.length ? entry.rules.map(ruleLine) : ["- none yet"])]),
     "",
     reader === "orchestrator" ? (options.engineMemoryOff ? SEAT_POINTER_DELEGATUS : SEAT_POINTER) : reader === "maintainer" ? MAINTAINER_POINTER : reader === "operator" ? OPERATOR_POINTER : LESSON_POINTER,

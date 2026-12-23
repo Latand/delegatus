@@ -224,7 +224,8 @@ test("a seat amends adopted operator guidance only on the operator's quoted chat
   send("pending-word", "Always open the separate view before each choice.", { kind: "operator" }, 6, false);
 
   const round = form(31);
-  answer(round, 0, words, 7);
+  // The form was answered before the operator spoke in chat; the later word holds.
+  answer(round, 0, words, 1);
   const pass = claimPass({ project: serviceProject, now: START + 8, repoDir: null })!;
   const ref = pass.decisionEvidence!.find(item => "reviewId" in item && item.reviewId === round.id)!;
   applyCuration(pass, { scopes: order(LEGATUS_SCOPE, `decision:${ref.id}`), adoptDecision: [
@@ -280,8 +281,8 @@ test("a seat amends adopted operator guidance only on the operator's quoted chat
   // Agents now receive the amended wording, and the superseded one is gone.
   const profile = roleMemoryProfileForIdentity(emptyLaunchProfile({ cwd: sandbox }), "legatus", serviceProject, true)!;
   const delivered = await learnedRulesForLaunchProfile(profile, { engine: "codex", conversationId: "conversation_next_seat", cwd: sandbox, home: sandbox }, () => {});
-  expect(delivered).toContain(`- [${ref.id}] ${amended}`);
-  expect(delivered).not.toContain(`- [${ref.id}] ${rule}`);
+  expect(delivered).toContain(`- [${ref.id}] ${at(4).slice(0, 10)}* ${amended}`);
+  expect(delivered).not.toContain(rule);
 
   // The operator can undo it from the learned-rules window.
   revertRule(written.version!, at(12));

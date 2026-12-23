@@ -171,3 +171,14 @@ test("a failure stated in the rule is steered to why, and the rewrite that names
   expect(await call({ rewrite: { id, rule: better, why } })).toMatchObject({ ok: true, left: [{ id, action: "rewrite" }] });
   expect(learnedRulesBlock(project, "orchestrator")).toContain(better);
 });
+
+test("a seat sees the closest rules in the tool's answer and links the one its lesson replaces", async () => {
+  const older = "Send every finished report to the project channel before closing the task.";
+  const first = await call({ lesson: lesson(older, "project") }) as unknown as { left: { id: string }[] };
+  const second = await call({ lesson: lesson("Keep finished reports on the task and send nothing to the project channel.", "project") }) as unknown as { left: { id: string; closest: { id: string; rule: string; at: string }[] }[] };
+  expect(second.left[0]!.closest).toEqual([{ id: first.left[0]!.id, rule: older, at: expect.any(String) }]);
+  const before = learnedRulesBlock(project, "orchestrator");
+  expect(before).toContain(older);
+  expect(await call({ replace: { id: second.left[0]!.id, replaces: first.left[0]!.id } })).toMatchObject({ ok: true, left: [{ id: second.left[0]!.id, replaced: first.left[0]!.id }] });
+  expect(learnedRulesBlock(project, "orchestrator")).not.toContain(older);
+});

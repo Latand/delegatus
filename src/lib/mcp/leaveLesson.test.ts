@@ -97,6 +97,10 @@ test("leave_lesson is a registered, mutating tool with a bounded schema", () => 
   expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", rewrite: { id: "r_example", rule: RULE, why: "w" }, operatorQuote: quote }).success).toBe(true);
   expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", lesson: { scope: "role", rule: RULE, why: "w" }, operatorQuote: quote }).success).toBe(false);
   expect(TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", rewrite: { id: "r_example", rule: RULE, why: "w" }, operatorQuote: "x".repeat(1001) }).success).toBe(false);
+  const accepts = (args: object) => TOOL_INPUT_SCHEMAS.leave_lesson.safeParse({ clientRequestId: "x", ...args }).success;
+  const lesson = { scope: "role", rule: RULE, why: "w" }, replace = { id: "r_new", replaces: "r_old" };
+  for (const args of [{ replace }, { replace, correction: true }, { replace, operatorQuote: quote }, { lesson: { ...lesson, replaces: "r_old" }, operatorQuote: quote }, { lesson: { ...lesson, until: "2026-12-31T00:00:00Z" } }]) expect(accepts(args)).toBe(true);
+  for (const args of [{ replace, lesson }, { replace, none: "Nothing new." }, { replace, applied: ["r_old"] , correction: true }, { replace: { id: "r_new" } }, { lesson: { ...lesson, until: "tomorrow" } }]) expect(accepts(args)).toBe(false);
 });
 
 test("a stage cannot carry the operator's quoted word into a rewrite; only a project seat can", async () => {

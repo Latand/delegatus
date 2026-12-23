@@ -425,6 +425,18 @@ test("implicit stage and lesson targets cannot follow an assignment into a forei
   expect(await call("leave_lesson", { none: "No reusable lesson from this stage." })).toMatchObject(REFUSED);
 });
 
+test("a bound member leaves lessons for their project and changes no saved rule through one", async () => {
+  dependencies.getPipelines().pipelines[0]!.runs.push({ stageId: "build", attempts: [{ conversationId: "conversation_member" }] } as never);
+  const lesson = { scope: "project", rule: "Check the saved revision before writing a shared record.", why: "A second writer had changed the record after its read." };
+  expect((await call("leave_lesson", { lesson })).ok).toBe(true);
+  expect(dispatched.length).toBeGreaterThan(0);
+  dispatched.length = 0;
+  for (const args of [{ lesson: { ...lesson, replaces: "r_0000000000000001" } }, { replace: { id: "r_0000000000000002", replaces: "r_0000000000000001" } }]) {
+    expect(await call("leave_lesson", args)).toMatchObject(REFUSED);
+  }
+  expect(dispatched).toEqual([]);
+});
+
 const HISTORY_PROJECT = "legatus:fixture";
 const HISTORY_CONVERSATION = "conversation_service";
 const codexUser = (message: string) => ({ type: "event_msg", timestamp: AT, payload: { type: "user_message", message } });

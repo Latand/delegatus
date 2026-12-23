@@ -50,11 +50,100 @@ export function withDecisionAncestry(rule: RoleMemoryRule, lookup: RuleLookup): 
 }
 
 function acceptedAtSource(rule: RoleMemoryRule): boolean {
-  return (rule.source.origin === "decision" && rule.source.reviewId !== undefined) || legacyAcceptedRules.some(id => id === rule.id);
+  return (rule.source.origin === "decision" && rule.source.reviewId !== undefined) || !!rule.operatorWord || legacyAcceptedRules.some(id => id === rule.id);
 }
 
 export function operatorAccepted(rule: RoleMemoryRule): boolean {
   return acceptedAtSource(rule) || !!rule.acceptedDecisionIds?.length;
+}
+
+/** The operator's own word: guidance they accepted, returned, quoted or gave
+    in a message. An agent's lesson never replaces it. */
+export function operatorHeld(rule: RoleMemoryRule): boolean {
+  return operatorAccepted(rule) || !!rule.keptByOperatorAt
+    || rule.source.origin === "decision" && (rule.wordingRevision ?? rule.revisedBy)?.by !== "agent";
+}
+
+/** The day of a rule's original word. An edit moves `changedAt` and leaves
+    this alone; a split part takes the date of its source. Guidance that
+    carries merged operator decisions shows the newest of those words. */
+export function wordDate(rule: RoleMemoryRule, lookup: RuleLookup = () => undefined, decisionAt: (id: string) => string | undefined = () => undefined): string {
+  const own = (row: RoleMemoryRule): string => {
+    const seen = new Set<string>();
+    for (let current = row; ;) {
+      seen.add(current.id);
+      const at = current.operatorWord?.at ?? current.wordAt ?? decisionAt(current.versionOf ?? current.id);
+      if (at) return at;
+      if (current.source?.origin === "import") {
+        const written = current.source.occurrences.flatMap(item => item.writtenAt ? [item.writtenAt] : []).sort()[0];
+        if (written && written < current.createdAt) return written;
+      }
+      const source = current.splitFrom && !seen.has(current.splitFrom) ? lookup(current.splitFrom) : undefined;
+      if (source?.kind !== "rule") return current.createdAt;
+      // An amendment made after the split is the source's, not this part's.
+      current = source.operatorWord && current.splitAt && source.operatorWord.at > current.splitAt ? { ...source, operatorWord: undefined } : source;
+    }
+  };
+  const words = (rule.acceptedDecisionIds ?? []).flatMap(id => {
+    const source = id === rule.id ? undefined : lookup(id);
+    return source?.kind === "rule" ? [own(source)] : [];
+  });
+  if (!words.length || acceptedAtSource(rule)) words.push(own(rule));
+  return words.sort().at(-1)!;
+}
+
+/** When the operator last spoke for this rule; undefined for a lesson. Returning
+    a rule to the list counts as speaking for it. */
+export function operatorWordDate(rule: RoleMemoryRule, lookup?: RuleLookup, decisionAt?: (id: string) => string | undefined): string | undefined {
+  if (!operatorHeld(rule)) return undefined;
+  const at = wordDate(rule, lookup, decisionAt);
+  return rule.keptByOperatorAt && rule.keptByOperatorAt > at ? rule.keptByOperatorAt : at;
+}
+
+export const ruleExpired = (rule: Pick<RoleMemoryRule, "expiresAt">, now: string): boolean =>
+  rule.expiresAt !== undefined && Date.parse(rule.expiresAt) <= Date.parse(now);
+
+/** The rules an active one keeps out of a start: the standing rules a
+    temporary one covers until its end, and the looser operator rule a stricter
+    one holds back until the operator answers. */
+export function heldBack(rule: RoleMemoryRule, now: string): string[] {
+  return ruleExpired(rule, now) ? [] : [...(rule.expiresAt ? rule.covers ?? [] : []), ...(rule.holdsOver ?? [])];
+}
+
+/** The active rules an agent is given now. A rule that ended is out, and so is
+    one another rule holds back. Every row stays active, so a standing rule
+    returns by itself. */
+export function rulesInForce<T extends RoleMemoryRule>(rules: readonly T[], now: string, lookup: RuleLookup = () => undefined): T[] {
+  const live = rules.filter(rule => !ruleExpired(rule, now));
+  const covered = new Set(live.flatMap(rule => heldBack(rule, now).map(id => mergeSurvivor(id, lookup)?.id ?? id)));
+  return covered.size ? live.filter(rule => !covered.has(rule.id)) : live;
+}
+
+/** The rule with its recorded conflict against `id` removed; the report to the
+    seat goes with the last of them. */
+export function withoutConflict(rule: RoleMemoryRule, id: string): RoleMemoryRule {
+  if (!rule.conflictsWith?.includes(id)) return rule;
+  const next = { ...rule, conflictsWith: rule.conflictsWith.filter(item => item !== id), holdsOver: rule.holdsOver?.filter(item => item !== id) };
+  if (!next.holdsOver?.length) delete next.holdsOver;
+  if (next.conflictsWith.length) return next;
+  const { conflictsWith, problem, problemEpisode, problemDeliveredAt, ...settled } = next;
+  void conflictsWith; void problem; void problemEpisode; void problemDeliveredAt;
+  return settled;
+}
+
+/** Whether `from` keeps `id` out, directly or through another exception. */
+export function coversReach(from: RoleMemoryRule, id: string, lookup: RuleLookup): boolean {
+  const held = (rule: RoleMemoryRule) => [...(rule.covers ?? []), ...(rule.holdsOver ?? [])];
+  const seen = new Set<string>(), pending = held(from);
+  while (pending.length) {
+    const next = pending.pop()!;
+    if (next === id) return true;
+    if (seen.has(next)) continue;
+    seen.add(next);
+    const row = lookup(next);
+    if (row?.kind === "rule") pending.push(...held(row));
+  }
+  return false;
 }
 
 /** Keep the survivor's own author. Each retained id points to the original
@@ -77,13 +166,23 @@ export function archivedRule(rule: RoleMemoryRule, at: string, reason: RuleLeftR
   return { ...rule, state: "archived", reason, changedAt: at, departures: [...rule.departures ?? [], { at, reason, curated }] };
 }
 
-export function ruleLine(rule: Pick<RoleMemoryRule, "id" | "rule" | "why">): string {
-  return `- [${rule.id}] ${rule.rule}`;
+/** Marks the operator's own word after the date of a delivered rule. */
+export const OPERATOR_WORD_MARK = "*";
+
+/** A rule as an agent reads it: id, day of the original word, text and, for a
+    temporary rule, its end. The caller supplies a resolved `wordAt`. */
+export function ruleLine(rule: Pick<RoleMemoryRule, "id" | "rule"> & Partial<RoleMemoryRule>): string {
+  const words = [rule.operatorWord?.at, rule.wordAt].filter((at): at is string => !!at).sort();
+  const day = (words.at(-1) ?? rule.createdAt)?.slice(0, 10);
+  const mark = rule.source && operatorHeld(rule as RoleMemoryRule) ? OPERATOR_WORD_MARK : "";
+  return `- [${rule.id}] ${day && /^\d{4}-\d{2}-\d{2}$/u.test(day) ? `${day}${mark} ` : ""}${rule.rule}${rule.expiresAt ? ` (until ${rule.expiresAt.slice(0, 16)}Z)` : ""}`;
 }
 
-/** The size of a scope as injected: its rule lines, in code points. */
+/** The size of a scope as stored: ids and texts, in code points. The date a
+    start adds is counted against what one start may carry, so it never makes
+    a stored rule leave. */
 export function scopeChars(rules: readonly Pick<RoleMemoryRule, "id" | "rule" | "why">[]): number {
-  return codePoints(rules.map(ruleLine).join("\n"));
+  return codePoints(rules.map(rule => `- [${rule.id}] ${rule.rule}`).join("\n"));
 }
 
 /** The text two rules are compared by: lower case, each word and each symbol
@@ -97,6 +196,24 @@ function canonical(text: string): string {
 /** Two rules are one rule only when they say the same words and symbols in the same order. */
 export function sameRule(a: string, b: string): boolean {
   return canonical(a) === canonical(b);
+}
+
+/** Equal text is one rule only while it ends at the same time: merging a
+    temporary rule into a standing one would make it permanent or end both. */
+export function duplicateRule(a: Pick<RoleMemoryRule, "rule" | "expiresAt">, b: Pick<RoleMemoryRule, "rule" | "expiresAt">): boolean {
+  return a.expiresAt === b.expiresAt && sameRule(a.rule, b.rule);
+}
+
+const commonWords = new Set("the and for with from this that before after when then into every only its any are not all one each has was have than your use".split(" "));
+/** The active rules that share the most telling words with a new one, closest
+    first. Words found in few rules weigh more; a rule sharing none is left out. */
+export function closestRules<T extends Pick<RoleMemoryRule, "id" | "rule">>(text: string, rules: readonly T[], limit = 3): T[] {
+  const words = (value: string) => new Set((value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).filter(word => !commonWords.has(word)));
+  const wanted = words(text);
+  const documents = rules.map(rule => ({ rule, words: words(rule.rule) }));
+  const weight = new Map([...wanted].map(word => [word, Math.log(1 + rules.length / (1 + documents.filter(item => item.words.has(word)).length)) + 0.1]));
+  return documents.map(item => ({ rule: item.rule, score: [...wanted].reduce((sum, word) => sum + (item.words.has(word) ? weight.get(word)! : 0), 0) / Math.sqrt(item.words.size || 1) }))
+    .filter(item => item.score > 0).sort((a, b) => b.score - a.score || a.rule.id.localeCompare(b.rule.id)).slice(0, limit).map(item => item.rule);
 }
 
 export interface AppendOutcome {
@@ -160,7 +277,7 @@ export function appendRule(active: readonly RoleMemoryRule[], incoming: RoleMemo
   const changed: RoleMemoryRule[] = [];
   const added: string[] = [];
   const merged: { from: string; into: string }[] = [];
-  const duplicate = next.find((rule) => sameRule(rule.rule, incoming.rule));
+  const duplicate = next.find((rule) => duplicateRule(rule, incoming));
   if (duplicate) {
     changed.push({ ...incoming, state: "merged", reason: "duplicate", mergedInto: duplicate.id, mergedAt: at, changedAt: at });
     merged.push({ from: incoming.id, into: duplicate.id });

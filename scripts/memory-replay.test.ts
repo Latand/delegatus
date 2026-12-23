@@ -117,7 +117,7 @@ function fixture(scenario = "complete", rejectedId = "../../sentinel") {
     expect(input.rules.map(({ id, text }: { id: string; text: string }) => ({ id, text }))).toEqual(expectedRules);
     expect(input.learnedRuleLines).toBe(expectedRules.map(r => `- [${r.id}] ${r.text}`).join("\n"));
     const blockLines = input.learnedRuleBlock.split("\n").filter((line: string) => line.startsWith("- ["));
-    expect(blockLines).toEqual(expectedRules.map(r => `- [${r.id}] ${r.text}`));
+    expect(blockLines).toEqual(expectedRules.map(r => `- [${r.id}] 2026-01-01 ${r.text}`));
     expect(JSON.stringify(input)).not.toContain("Schema defect");
     const oracle = JSON.parse(fs.readFileSync(path.join(out, "oracle", "lane.json"), "utf8"));
     expect(oracle.findings[0].reproduction).toContain("run shape probe");
