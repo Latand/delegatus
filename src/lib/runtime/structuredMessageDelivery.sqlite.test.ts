@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterAll, expect, spyOn, test } from "bun:test";
 
 import { emptyLaunchProfile, type SuccessorProviderPort } from "@/lib/accounts/migration/contracts";
+import { recordFullAccount } from "@/lib/accounts/fullAccount.fixture";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { linkedPeer } from "@/lib/links/linked";
@@ -45,6 +46,7 @@ for (const syncing of [false, true]) {
           claimEpoch: 1, claimOwner: "structured-host:link-fixture", pendingAction: null,
         });
         if (reseating) registry.setEngineRouting("codex", "seat-active");
+        if (reseating) recordFullAccount(registry, "codex", "default");
         const before = registry.snapshot();
         expect(conversation.migration).toBeNull();
         const holder = registryLockHolder(sqliteFilename);
@@ -147,6 +149,7 @@ for (const syncing of [false, true]) {
             writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
           claimEpoch: 1, claimOwner: "structured-host:link-fixture", pendingAction: null });
         registry.setEngineRouting("codex", "seat-active");
+        recordFullAccount(registry, "codex", "default");
         const original = admitted ? registry.holdDelivery(conversation.id,
           "Words waiting for a durable reservation.", "linked-reservation-wait", "text", [], null, { policy: "queue" }) : null;
         const before = registry.snapshot();
@@ -236,6 +239,7 @@ for (const syncing of [false, true]) {
       const generation = conversation.generations.at(-1)!;
       for (let n = 0; n < 100; n++) registry.holdDelivery(conversation.id, "Admitted words.", `admitted-${n}`);
       registry.setEngineRouting("codex", "seat-active");
+      recordFullAccount(registry, "codex", "default");
       const before = registry.snapshot();
       const client = { readSession: async () => ({ conversationId: conversation.id, artifactPath,
         sessionKey: { engine: "codex", sessionId: generation.id }, hostKind: "codex-app-server", host: "hosted", turn: "busy",
@@ -265,6 +269,7 @@ for (const syncing of [false, true]) {
       const original = registry.holdDelivery(conversation.id, "Already admitted words.", "link-recovery");
       registry.recordDeliveryOutcome(original.id, "delivered", null, "delivered");
       registry.setEngineRouting("codex", "seat-active");
+      recordFullAccount(registry, "codex", "default");
       const before = registry.snapshot();
       let guardReads = 0;
       let commands = 0;

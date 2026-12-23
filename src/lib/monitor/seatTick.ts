@@ -1543,8 +1543,10 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   if (input.signals.some(signal => signal.id === "disk-space" && signal.episode && signal.episode !== input.state.diskPressureShown)) {
     candidates.unshift({ kind: "disk-pressure", detail: "free space on a volume Delegatus writes to is below the warning threshold" });
   }
-  if (input.signals.some(signal => signal.id.startsWith("disk-cleaner:") && signal.actionable !== false)) {
-    candidates.unshift({ kind: "disk-cleaner", detail: "a disk-cleaner completion is waiting for the project seat" });
+  const cleaner = input.signals.filter(signal => signal.id.startsWith("disk-cleaner:") && signal.actionable !== false);
+  if (cleaner.length) {
+    candidates.unshift({ kind: "disk-cleaner", detail: cleaner.some(signal => signal.id.startsWith("disk-cleaner:alarm:"))
+      ? "a cleanup pass does not free the disk and needs the project seat" : "a disk-cleaner completion is waiting for the project seat" });
   }
 
   const periodicLaneIds = new Set(input.pipelines.filter(lane => isOpenLane(lane) && !lane.pausedBy).map(lane => lane.id));

@@ -522,6 +522,7 @@ function CreateProjectRows({ onCreate, onCreated }: { onCreate: CreateProject; o
       {existingOpen && !target.member ? (
         <DirectoryPicker
           id="mobile-create-root"
+          popupRef={revealFolderPopup}
           value={root}
           dirs={dirs}
           disabled={busy}
@@ -563,4 +564,22 @@ function CreateProjectRows({ onCreate, onCreated }: { onCreate: CreateProject; o
       )}
     </form>
   );
+}
+
+/* The absolute popup extends past the form. Keep it inside the sheet body
+   when it opens and when directory suggestions or the footer arrive later. */
+function revealFolderPopup(popup: HTMLDivElement | null) {
+  const body = popup?.closest<HTMLElement>("[data-mobile2-sheet-body]");
+  if (!popup || !body) return;
+  const reveal = () => {
+    const bounds = body.getBoundingClientRect();
+    const box = popup.getBoundingClientRect();
+    if (box.bottom > bounds.bottom) body.scrollTop += Math.min(box.bottom - bounds.bottom, box.top - bounds.top);
+  };
+  reveal();
+  if (typeof ResizeObserver === "undefined") return;
+  const observer = new ResizeObserver(reveal);
+  observer.observe(popup);
+  observer.observe(body);
+  return () => observer.disconnect();
 }

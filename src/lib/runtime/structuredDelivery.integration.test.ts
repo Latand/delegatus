@@ -1430,7 +1430,9 @@ test("a failed route kick retries queued controls and messages without a host-st
     expect(journal.operationResult("operation-route-answer")?.receipt.status).toBe("answered");
     expect(journal.operationResult("operation-route-interrupt")?.receipt.status).toBe("interrupted");
     expect(journal.operationResult("operation-route-send")?.receipt.status).toBe("delivered");
-    expect(effectBatchCalls - baselineEffectBatchCalls).toBe(2);
+    // The failed listing, its retry, and at most one more when the interrupt ends the turn.
+    expect(effectBatchCalls - baselineEffectBatchCalls).toBeGreaterThanOrEqual(2);
+    expect(effectBatchCalls - baselineEffectBatchCalls).toBeLessThanOrEqual(3);
     expect(hostCalls).toEqual([
       "answer:attention-route-kick",
       "interrupt:turn:route-kick",
@@ -4302,12 +4304,14 @@ test("successor cleanup drains a delayed publication before restoring path-only 
     registry: () => registry,
     kick: kickStructuredDeliveryQueue,
   });
-  // Admission owns an independent recipient pass. Join it before observing
-  // the engine write and closing the journal that records its completion.
   await kickStructuredDeliveryQueue(true, conversation.id);
 
   if (!result?.ok) throw new Error("rollback follow-up admission was refused");
   const operationId = result.operationId;
+  // The general pass may hold this recipient's lane, and then the recipient's
+  // own pass leaves the message to it. Wait for the ending before reading the
+  // engine write and closing the journal.
+  await waitForCondition(() => journal.operationResult(operationId)?.receipt.status === "delivered", 2_500);
   expect(result).toMatchObject({ ok: true, structured: true, target: conversation.id });
   expect(sourceLedger.writes.map((entry) => entry.id)).toEqual([operationId]);
   expect(sourceLedger.writes).toMatchObject([{
@@ -4547,11 +4551,12 @@ test("late discarded-successor cleanup republishes the committed retarget host",
     registry: () => registry,
     kick: kickStructuredDeliveryQueue,
   });
-  // The general sweep can finish while this recipient's fresh pass is active.
   await kickStructuredDeliveryQueue(true, conversation.id);
 
   if (!result?.ok) throw new Error("retarget follow-up admission was refused");
   const operationId = result.operationId;
+  // Either the general pass or this recipient's own pass may hold its lane.
+  await waitForCondition(() => journal.operationResult(operationId)?.receipt.status === "delivered", 2_500);
   expect(result).toMatchObject({ ok: true, structured: true, target: conversation.id });
   expect(committedLedger.writes.map((entry) => entry.id)).toEqual([operationId]);
   expect(committedLedger.writes).toMatchObject([{

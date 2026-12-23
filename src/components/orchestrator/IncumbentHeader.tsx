@@ -9,7 +9,7 @@ import type { ReactNode } from "react";
 import { Badge } from "@/components/ui/Badge";
 import { EngineBadge } from "@/components/EngineMark";
 import { reasoningTierLabel } from "@/components/RuntimePill";
-import { modelDisplayName } from "@/lib/agent/models";
+import { modelDisplayName, normalizeClaudeLaunchModel } from "@/lib/agent/models";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
@@ -199,6 +199,15 @@ export function IncumbentHeader({
   );
 }
 
+/** The release behind a launch alias. «opus» is whatever release the installed
+    CLI gives it, and a newer CLI gives a newer one, so a seat launched by alias
+    is named by the model its own transcript reports. A pinned launch id, or a
+    transcript still on another family after a switch, keeps the launch's word. */
+function runningRelease(model: string, file: FileEntry | null): string {
+  const alias = model.trim().toLowerCase().replace(/\[1m\]$/, "");
+  return file?.engine === "claude" && file.model && !/\d/.test(alias) && normalizeClaudeLaunchModel(file.model) === alias ? file.model : model;
+}
+
 /** Who holds the seat, as every desktop surface names it: the status read's
     answer, else what the board's own card carries. */
 export function incumbentIdentity(t: TFunction, incumbent: OrchestratorIncumbent | null, file: FileEntry | null, catalog: LaunchAccountCatalog | null) {
@@ -216,7 +225,7 @@ export function incumbentIdentity(t: TFunction, incumbent: OrchestratorIncumbent
      «opus · high» above «Opus 5.5 · High». */
   return {
     engine, model, account, context,
-    modelName: model ? modelDisplayName(engine ?? "claude", model) : null,
+    modelName: model ? modelDisplayName(engine ?? "claude", runningRelease(model, file)) : null,
     effortName: effort ? reasoningTierLabel(t, effort) : null,
   };
 }
