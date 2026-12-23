@@ -1964,6 +1964,14 @@ export async function enqueueStructuredMessage(
    * simply inject again once the switch has landed.
    */
   if (request.kind === "inject" && deliveryFence(conversation) === "held") {
+    /* A resend of a key whose injection was already admitted: that reservation
+       still stands, and a rolled-back switch returns it to this thread. A
+       "nothing was reserved" answer would invite a second insertion under a
+       new key, so the resend names the original operation instead. */
+    const admitted = registry.deliveryAdmissionForKey(conversation.id, idempotencyKey);
+    if (admitted.outcome === "admitted") {
+      return injectionAckUnavailable(admitted.operationId, "this context injection was already admitted and its account switch is still pending");
+    }
     return refusedBeforeReservation({
       ok: false,
       structured: true,

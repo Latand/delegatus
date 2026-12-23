@@ -3299,10 +3299,10 @@ test("a held drain names the host's recovery on the send's record before awaitin
   registry.close();
 });
 
-test("an injection a switch overtook between preflight and its reservation is recorded before its ending waits for the lock, and ends failed or stays held, never typed", async () => {
+test("an injection a switch overtook between preflight and its reservation is recorded before its ending waits for the lock, and ends failed or stays held without claiming acceptance, never typed", async () => {
   /* docs/design/delivery-progress-and-drain.md, P1/P5, A1, Note 2. */
   const { sqliteRegistryFixture, registryLockHolder } = await import("@/lib/agent/registryLockHolderFixture");
-  const overtaken = async (lockHeldMs: number) => {
+  const overtaken = async (lockHeldMs: number, afterwards?: (context: { registry: AgentRegistry; conversationId: Parameters<AgentRegistry["rollbackConversationMigration"]>[0]; replay: () => ReturnType<typeof enqueueStructuredMessage> }) => Promise<void>) => {
     const made = sqliteRegistryFixture("llv-inject-switch-race", { sqliteWriterDeadlineMs: 150 });
     const holder = registryLockHolder(made.sqliteFilename);
     const registry = made.registry;
@@ -3329,15 +3329,21 @@ test("an injection a switch overtook between preflight and its reservation is re
         if (correlation.label === "delivery.terminalize" && correlation.operationId) duringEnding = progress.get(correlation.operationId);
         return originalWrite(correlation, write as never, correlate);
       }) as AgentRegistry["deliveryWrite"];
-      const result = await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id, clientMessageId: "overtaken-injection",
+      const send = () => enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id, clientMessageId: "overtaken-injection",
         kind: "inject", text: "context the switch overtook" }, {
         enabled: () => true, registry: () => registry, progress, kick: () => {}, requestMigrationTick: () => {},
         client: () => ({ readSession: sessionReader(async () => snapshot(conversation.id)),
           command: async () => { commands += 1; throw new Error("nothing may be commanded"); } }) as unknown as RuntimeHostClient,
       } as never);
+      const result = await send();
       const operationId = (result as { operationId: string }).operationId;
-      return { result, duringEnding, after: progress.get(operationId), commands, operationId,
+      const observed = { result, duringEnding, after: progress.get(operationId), operationId,
         reservation: Object.values(registry.snapshot().heldDeliveries).find((delivery) => delivery.clientMessageId === "overtaken-injection") };
+      if (afterwards) {
+        await holder.release();
+        await afterwards({ registry, conversationId: conversation.id, replay: send });
+      }
+      return { ...observed, commands };
     } finally {
       await holder.close();
       registry.close();
@@ -3345,8 +3351,25 @@ test("an injection a switch overtook between preflight and its reservation is re
     }
   };
 
-  const refused = await overtaken(600);
-  expect(refused.result).toMatchObject({ ok: true, outcome: "held" });
+  /* An injection is never reported accepted without the writer's
+     acknowledgement (#4889). While its refusal cannot be written the sender
+     gets an unconfirmed answer that names the operation to read, and no claim
+     that nothing was reserved. */
+  const refused = await overtaken(600, async ({ registry, conversationId: id, replay }) => {
+    const original = Object.values(registry.snapshot().heldDeliveries)[0]!;
+    const { operationId } = original.command;
+    expect(sendReceiptFor(registry.snapshot(), operationId)).toMatchObject({ state: "in-flight", kind: "inject", reason: "switching-accounts" });
+    /* A resend under the same key names the standing operation. */
+    const again = await replay();
+    expect(again).toMatchObject({ ok: false, status: 503, operationId, transportUncertain: true });
+    expect(again).not.toHaveProperty("admission");
+    /* A rolled-back switch returns the one reservation to its own thread. */
+    registry.rollbackConversationMigration(id);
+    expect(Object.values(registry.snapshot().heldDeliveries)).toMatchObject([{ id: original.id, state: "assigned",
+      generationId: registry.conversation(id)!.generations.at(-1)!.id, command: { operationId, kind: "inject" } }]);
+  });
+  expect(refused.result).toMatchObject({ ok: false, outcome: "failed", status: 503, operationId: refused.operationId, transportUncertain: true });
+  expect(refused.result).not.toHaveProperty("admission");
   expect(refused.duringEnding).toMatchObject({ operationId: refused.operationId, waitReason: "switching-accounts", originalKey: "overtaken-injection", terminal: null });
   expect(refused.after).toMatchObject({ waitReason: "switching-accounts", terminal: null });
   expect(refused.reservation).toMatchObject({ state: "held" });
