@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -11,6 +12,7 @@ process.env.LLV_STATE_DIR = SANDBOX;
 const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { defaultSeatTickSources } = await import("@/lib/monitor/seatTickSources");
 const { appendLifecycleEvents, journaledDeliveries, lifecycleEventId, readLifecycleJournal, resetLifecycleJournalForTests } = await import("./journal");
+type RegistryFile = import("@/lib/agent/registry").RegistryFile;
 type Registry = InstanceType<typeof AgentRegistry>;
 type Conversation = ReturnType<Registry["ensureConversation"]>["id"];
 
@@ -38,8 +40,24 @@ function switching(name: string): Conversation {
 const hold = (conversation: Conversation, count: number, prefix: string) =>
   Array.from({ length: count }, (_, index) => registry.holdDelivery(conversation, "pending", `${prefix}-${index}`).id);
 const withdraw = (id: string) => expect(registry.withdrawHeldDelivery(id, null, "withdrawn")).toBe("withdrawn");
-const dropRow = (id: string) => (registry as unknown as { mutate(edit: (file: { heldDeliveries: Record<string, unknown> }) => void): void })
-  .mutate(file => { delete file.heldDeliveries[id]; });
+const mutate = (edit: (file: RegistryFile) => void) => (registry as unknown as { mutate(edit: (file: RegistryFile) => void): void }).mutate(edit);
+const dropRow = (id: string) => mutate(file => { delete file.heldDeliveries[id]; });
+/** Moves every settled row to the archive, as the reaper does. */
+const archive = () => {
+  const { sqliteStore } = registry as unknown as { sqliteStore: { archiveInactive(limit: number): number } };
+  while (sqliteStore.archiveInactive(1_000) > 0) { /* the next page */ }
+};
+/** The plan of every query `run` makes by delivery id. */
+function deliveryIdPlans(run: () => void): string[][] {
+  const seen = new Map<string, Database>();
+  const { query } = Database.prototype;
+  Database.prototype.query = function (this: Database, sql: string) {
+    if (sql.includes("'$.deliveryId'")) seen.set(sql, this);
+    return query.call(this, sql);
+  } as typeof query;
+  try { run(); } finally { Database.prototype.query = query; }
+  return [...seen].map(([sql, db]) => db.prepare<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => row.detail));
+}
 /** What the journal retained for one delivery, oldest first. */
 const history = (id: string) => readLifecycleJournal().events.filter(event => event.summary.startsWith(`delivery ${id} `)).map(event => event.type);
 const filler = (batch: string) => appendLifecycleEvents(Array.from({ length: 1_000 }, (_, index) => ({ key: `filler:${batch}:${index}`, type: "stage_started" as const, at: AT })));
@@ -147,6 +165,44 @@ if (process.env.LLV_DELIVERY_OUTCOMES_CHILD) {
     check();
     expect(readLifecycleJournal().lastSeq).toBe(lastSeq);
   });
+
+  test("60 holds whose rows are gone each get their outcome once, through the delivery id index alone", () => {
+    const [delivered, failed, retried, removed] = ["delivered", "failed", "retried", "removed"]
+      .map(name => hold(switching(name), name === "retried" ? 1 : name === "removed" ? 19 : 20, name)) as [string[], string[], string[], string[]];
+    const holds = [...delivered, ...failed, ...retried, ...removed];
+    check();
+    for (const id of delivered) registry.recordDeliveryOutcome(id, "delivered");
+    for (const id of [...failed, ...retried]) withdraw(id);
+    /* The one that was resent until it arrived: the delivered owner is the last
+       of as many settled owners as a recipient keeps. */
+    mutate(file => {
+      const [operationId, first] = Object.entries(file.deliveryOperationOwners).find(([, owner]) => owner.deliveryId === retried[0])!;
+      for (let attempt = 1; attempt < 200; attempt += 1) {
+        const next = `retry-${String(attempt).padStart(3, "0")}`;
+        file.deliveryOperationOwners[next] = { ...first, command: { ...first.command, operationId: next }, retryOfOperationId: operationId,
+          ...(attempt === 199 ? { terminalState: "delivered" as const, terminalDisposition: null } : {}) };
+      }
+    });
+    for (const id of [...delivered, ...failed, ...retried]) dropRow(id);
+    for (const id of removed) registry.discardDelivery(id);
+    archive();
+    const file = registry.readOnlySnapshot();
+    expect(holds.filter(id => file.heldDeliveries[id])).toEqual([]);
+    expect(Object.values(file.deliveryOperationOwners).filter(owner => owner.deliveryId === retried[0])).toHaveLength(200);
+
+    const plans = deliveryIdPlans(check);
+    expect(plans).not.toEqual([]);
+    for (const plan of plans) expect(plan).toEqual(["SEARCH registry_rows USING INDEX registry_lookup_deliveryId (collection=? AND <expr>=?)"]);
+
+    const arrived = new Set([...delivered, ...retried]);
+    expect(holds.filter(id => history(id).join() !== `delivery_held,${arrived.has(id) ? "delivery_delivered" : "delivery_expired"}`)).toEqual([]);
+    const lost = readLifecycleJournal().events.filter(event => event.summary.includes("no recorded outcome"));
+    expect(lost).toHaveLength(removed.length);
+    expect(journaledDeliveries().open).toEqual([]);
+    const { lastSeq } = readLifecycleJournal();
+    check();
+    expect(readLifecycleJournal().lastSeq).toBe(lastSeq);
+  }, 60_000);
 
   test("a producer with an older reading cannot put a hold after its outcome", () => {
     const event = (state: "held" | "failed") => ({ key: `delivery:late:${state}`, type: state === "held" ? "delivery_held" as const : "delivery_expired" as const, at: AT, summary: `delivery late ${state}` });

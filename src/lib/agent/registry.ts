@@ -7715,9 +7715,14 @@ export class AgentRegistry {
         if (held.has(id)) continue;
         const row = file.heldDeliveries[id];
         if (row) { if (row.state !== "held") rows.set(id, row); continue; }
-        // The operation owner keeps the outcome of a compacted row.
-        const owners = registryRowsMatching(file, "deliveryOperationOwners", "deliveryId", id);
-        const owner = owners.find(item => item.terminalState === "delivered") ?? owners.find(item => item.terminalState);
+        /* The operation owner keeps the outcome of a compacted row. The bounded
+           selection seeks the deliveryId index of the current rows, archived
+           ones included; the archive itself has none. Its limit is all the
+           settled owners a recipient retains, so no retry is cut off. */
+        const owners = registryKeysMatchingBounded(file, "deliveryOperationOwners", [
+          { field: "deliveryId", value: id }, { field: "custodyState", value: "terminal" },
+        ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => file.deliveryOperationOwners[key]!);
+        const owner = owners.find(item => item.terminalState === "delivered") ?? owners[0];
         const at = owner?.settledAt ?? now();
         rows.set(id, {
           id, conversationId: (owner?.conversationId ?? conversationId) as ViewerConversationId,
