@@ -52,8 +52,8 @@ test("a cloud session is filed once under its project, lane, stage, role, accoun
   expect(stored("usage_days")).toEqual(counted(1));
 });
 
-async function inNewProcess(n: number, at = AT) {
-  const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "cloudUsage.child.ts"), JSON.stringify(session), JSON.stringify(reading(n, at)), String(USAGE_NOW)],
+async function inNewProcess(usage: number | ReturnType<typeof reading>, at = AT) {
+  const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "cloudUsage.child.ts"), JSON.stringify(session), JSON.stringify(typeof usage === "number" ? reading(usage, at) : usage), String(USAGE_NOW)],
     { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   const errors = await new Response(child.stderr).text();
   expect(await child.exited, errors).toBe(0);
@@ -74,6 +74,30 @@ test("after a restart a repeated reading adds nothing and a later larger total r
   /* The figure stays one record, filed where it was first counted. */
   expect(rows("usage_hours")).toEqual([expect.objectContaining({ hour: Math.floor(AT / HOUR) })]);
 }, 60_000);
+
+test("redistributed input and cache counts keep the largest actual session total across restart", async () => {
+  const total = async (input: number, cacheRead: number, hour: number) => {
+    const usage = { inputTokens: input, outputTokens: 0, cacheReadInputTokens: cacheRead, cacheCreationInputTokens: 0 };
+    await inNewProcess({ at: AT + hour * HOUR, models: cloudModelUsage({ "claude-opus-5-5": usage }) });
+    const spend = await taskSpend();
+    return { hours: stored("usage_hours"), days: stored("usage_days"), spend: spend?.[0]?.tokens };
+  };
+  const figure = (input: number, cacheRead: number) => {
+    const counts = { ...usageCounts(0), input, cacheRead, requests: 1 };
+    return { hours: counts, days: counts, spend: input + cacheRead };
+  };
+  expect(await total(100, 100, 0)).toEqual(figure(100, 100));
+  expect(await total(50, 140, 1)).toEqual(figure(100, 100));
+  expect(await total(60, 160, 2)).toEqual(figure(60, 160));
+  expect(await total(60, 160, 3)).toEqual(figure(60, 160));
+}, 60_000);
+
+test("a correction stays with the member the figure was filed under", async () => {
+  await record(1);
+  read(store => store.db.exec("UPDATE usage_hours SET member='m_first'; UPDATE usage_days SET member='m_first'"));
+  await recordCloudSessionUsage(session, { at: AT, models: [{ model: "claude-opus-5-5", counts: { ...usageCounts(1), input: 1, cacheRead: 200, requests: 1 } }] }, USAGE_NOW);
+  for (const table of ["usage_hours", "usage_days"]) expect(rows(table)).toEqual([expect.objectContaining({ member: "m_first", input: 1, cache_read: 200 })]);
+});
 
 test("missing, zero and malformed model usage counts nothing, and a broken entry leaves a sound one alone", () => {
   const sound = modelUsage(1);
@@ -106,21 +130,22 @@ function spendWorld(): SpendDependencies {
     observations: () => new Map(), labels: () => new Map(), history: () => ({ series: {} }) };
 }
 
+async function taskSpend() {
+  const store = ActivityStore.open();
+  try {
+    for (let pass = 0; pass < 4; pass++) await refreshTaskLimitSpend(store, spendWorld());
+    return readTaskLimitSpend(store.db, ["task-cloud"], { canChoose: true }, spendWorld()).tasks["task-cloud"]?.providers;
+  } finally { store.close(); }
+}
+
 test("the task's spend follows from the same records and grows once", async () => {
-  const spend = async () => {
-    const store = ActivityStore.open();
-    try {
-      for (let pass = 0; pass < 4; pass++) await refreshTaskLimitSpend(store, spendWorld());
-      return readTaskLimitSpend(store.db, ["task-cloud"], { canChoose: true }, spendWorld()).tasks["task-cloud"]?.providers;
-    } finally { store.close(); }
-  };
   /* With nothing counted the task names no provider, so no zero stands for the work. */
-  expect(await spend()).toEqual([]);
+  expect(await taskSpend()).toEqual([]);
   await record(1);
-  expect(await spend()).toMatchObject([{ engine: "claude", tokens: 120 }]);
+  expect(await taskSpend()).toMatchObject([{ engine: "claude", tokens: 120 }]);
   await record(3, AT + HOUR);
   await record(3, AT + HOUR);
-  expect(await spend()).toMatchObject([{ engine: "claude", tokens: 360 }]);
+  expect(await taskSpend()).toMatchObject([{ engine: "claude", tokens: 360 }]);
 });
 
 test("a store that cannot be opened is reported and never fails the caller", async () => {

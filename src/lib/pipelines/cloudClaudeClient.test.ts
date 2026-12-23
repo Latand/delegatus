@@ -531,6 +531,17 @@ test("a failed turn and a session that ends early carry their totals; a running 
   expect(await quiet.poll(submitted)).toEqual({ state: "completed", model: "claude-opus-5-5" });
 });
 
+test("the final message and diff reads report the newest totals, also when they then refuse", async () => {
+  const fake = provider({ modelUsage: spentBy(10) });
+  const client = createClaudeCloudStageClient(fake.dependencies);
+  const seen: unknown[] = [];
+  const bound = { ...access(await client.submit(submitInput())), onUsage: (usage: { models: unknown }) => { seen.push(usage.models); } };
+  fake.push(fake.sessionId, { type: "result", subtype: "success", is_error: false, result: "", modelUsage: spentBy(15) });
+  expect((await client.readFinalMessage(bound)).message).toContain("All checked.");
+  await expect(client.readDiff(bound)).rejects.toThrow("missing");
+  expect(seen).toEqual([counted(15), counted(15)]);
+});
+
 test("a writer's diff comes back whole from harness output, and a tampered export is refused", async () => {
   const patch = `diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+${"new ".repeat(5_000)}\n`;
   const fake = provider({ exportDiff: patch });

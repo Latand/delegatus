@@ -15,7 +15,7 @@ import { MarkPatterns } from "./marks";
 import { writeRange, type PageRange } from "./pageParams";
 import {
   BY_KEYS, chartBuckets, cloudLine, ColumnChart, compact, CoverageDot, entityName, exact, foldWeeks, inputTotal, KindMeter, Legend, money, namedKeys,
-  coverageLines, Optional, OWNER_BY, percent, RankedList, rangeCounted, TOKEN_BY, TOKEN_KINDS, tokenTotal, tokenTrust,
+  coverageLines, datesLabel, Optional, OWNER_BY, percent, RankedList, rangeCounted, TOKEN_BY, TOKEN_KINDS, tokenTotal, tokenTrust,
   type ListEntry, type TokenBy, type TokenCtx,
 } from "./tokenParts";
 
@@ -257,6 +257,78 @@ function modelRows(answer: ActivityTokensResponse, locale: Locale): ListEntry[] 
   });
 }
 
+/** Days of one account that are listed before the rest fold away. */
+const OUTSIDE_DAYS_SHOWN = 7;
+
+function OutsideDays({ days, ctx }: { days: ReadonlyArray<{ date: string; tokens: number; final: boolean }>; ctx: TokenCtx }) {
+  const { answer, locale, t } = ctx;
+  const today = new Date(answer.generatedAt).toISOString().slice(0, 10);
+  return (
+    <ul>
+      {days.map((day) => (
+        <li key={day.date} className="flex items-baseline justify-between gap-3 py-0.5" data-token-outside-day={day.date}>
+          <span className="min-w-0 text-secondary">
+            {datesLabel(day.date, day.date, locale)}
+            {day.final ? null : <span className="text-muted"> · {t(day.date === today ? "activity.tokens.outside.today" : "activity.tokens.outside.provisional")}</span>}
+          </span>
+          <span className="shrink-0 font-semibold tabular-nums text-primary" title={exact(day.tokens, locale)}>{compact(day.tokens, locale)}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Codex work outside this machine, per account and day: an estimate kept
+    apart from every total (docs/design/activity-token-usage.md §4 rule 12). */
+function CodexOutsideCard({ ctx }: { ctx: TokenCtx }) {
+  const { answer, locale, t } = ctx;
+  const outside = answer.codexOutside;
+  if (!outside) return null;
+  const today = new Date(answer.generatedAt).toISOString().slice(0, 10);
+  const partial = !answer.coverage.complete && answer.coverage.pendingBytes > 0;
+  return (
+    <section className="min-w-0 rounded-[12px] border border-border bg-card px-[22px] py-4 shadow-1 max-sm:px-4" data-token-card="outside">
+      <h2 className="text-[12px] font-semibold text-secondary">{t("activity.tokens.outside.title")}</h2>
+      <p className="mt-1 text-[11.5px] text-muted">{t("activity.tokens.outside.note")}</p>
+      {partial ? <p className="mt-1 text-[11.5px] text-secondary" data-token-outside-partial="">{t("activity.tokens.outside.partial")}</p> : null}
+      <div className="mt-3 grid gap-3 text-[12.5px] sm:max-w-[440px]">
+        {outside.accounts.map((account) => {
+          const days = account.days ? [...account.days].reverse() : null;
+          /* A listed day carries its own label; one below the threshold is named here. */
+          const pending = account.provisional.filter((date) => !days?.some((day) => day.date === date))
+            .map((date) => (date === today ? t("activity.tokens.outside.pendingToday") : datesLabel(date, date, locale)));
+          return (
+            <div key={account.keys.join(" ")} className="min-w-0" data-token-outside-account={days ? "read" : "unread"}>
+              <div className="break-words font-semibold text-primary">{account.names.join(", ")}</div>
+              {!days ? <p className="text-muted">{t("activity.tokens.outside.unread")}</p>
+                : !days.length ? <p className="text-muted">{t("activity.tokens.outside.none")}</p>
+                : (
+                  <>
+                    <OutsideDays days={days.slice(0, OUTSIDE_DAYS_SHOWN)} ctx={ctx} />
+                    {days.length > OUTSIDE_DAYS_SHOWN ? (
+                      <details>
+                        <summary className="cursor-pointer py-0.5 text-muted max-sm:min-h-11 max-sm:py-3">
+                          {t("activity.tokens.outside.earlier", { count: days.length - OUTSIDE_DAYS_SHOWN })}
+                        </summary>
+                        <OutsideDays days={days.slice(OUTSIDE_DAYS_SHOWN)} ctx={ctx} />
+                      </details>
+                    ) : null}
+                  </>
+                )}
+              {pending.length ? <p className="text-muted" data-token-outside-pending="">{t("activity.tokens.outside.pending", { dates: pending.join(", ") })}</p> : null}
+              {days && account.missing > 0 ? <p className="text-muted" data-token-outside-missing="">{t("activity.tokens.outside.missing", { count: account.missing })}</p> : null}
+              {days?.length && account.ambiguous ? <p className="text-secondary" data-token-outside-ambiguous="">{t("activity.tokens.outside.ambiguous")}</p> : null}
+            </div>
+          );
+        })}
+      </div>
+      <p className="mt-3 text-[11px] text-muted" data-token-outside-rule="">
+        {t("activity.tokens.outside.rule", { dates: datesLabel(outside.from, outside.to, locale), share: percent(outside.minShare, locale), floor: compact(outside.minTokens, locale) })}
+      </p>
+    </section>
+  );
+}
+
 export function ActivityTokensBody({ answer, by, onBy, project, onProject, member, onMember, filters, onFilter, loading, phone, locale, t }: {
   answer: ActivityTokensResponse;
   by: TokenBy;
@@ -365,7 +437,10 @@ export function ActivityTokensBody({ answer, by, onBy, project, onProject, membe
   if (!phone) {
     return (
       <div className={`grid ${anything ? "grid-cols-[minmax(0,1fr)_420px]" : "grid-cols-1"} items-start gap-4 ${dim}`} data-token-tab="desktop" data-activity-loaded="tokens">
-        <section className="rounded-[12px] border border-border bg-card px-[22px] pb-3.5 pt-5 shadow-1" data-token-card="main">{figure}{chart}</section>
+        <div className="grid min-w-0 gap-4">
+          <section className="rounded-[12px] border border-border bg-card px-[22px] pb-3.5 pt-5 shadow-1" data-token-card="main">{figure}{chart}</section>
+          <CodexOutsideCard ctx={ctx} />
+        </div>
         {anything ? (
           <section className="overflow-hidden rounded-[12px] border border-border bg-card shadow-1" data-token-card="breakdown">
             <div className="px-[18px] pb-3 pt-4">
@@ -383,6 +458,7 @@ export function ActivityTokensBody({ answer, by, onBy, project, onProject, membe
       {/* The desktop page defines the hatch of uncounted days; the phone draws it here. */}
       <MarkPatterns />
       <section className="rounded-[12px] border border-border bg-card px-4 pb-3 pt-4 shadow-1" data-token-card="main">{figure}{chart}</section>
+      <CodexOutsideCard ctx={ctx} />
       {anything ? (
         <>
           <div className="text-[12px] font-semibold text-secondary">{t("activity.tokens.by.title")}</div>

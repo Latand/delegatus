@@ -149,6 +149,8 @@ export type CloudTaskAccess = {
   signal: AbortSignal;
   /** Recheck lane and account authority immediately before each remote effect. */
   assertCurrent: () => void;
+  /** The session's running totals as the final message and diff reads see them, also when that read then refuses. */
+  onUsage?: (usage: CloudSessionUsage) => void;
 };
 
 /** A transport owns authenticated, abortable I/O and removes credentials from

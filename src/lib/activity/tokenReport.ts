@@ -6,10 +6,11 @@ import { memberInitials } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
 import { listClaudeAccounts } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
-import { ActivityStore, activityStorePath } from "./store";
+import { ActivityStore, activityStorePath, LOCAL_HOST_KEY } from "./store";
 import { ActivityMemberForbidden, catalogProjectNames, type ActivityRequestViewer } from "./report";
 import { readActivitySettings } from "./settings";
-import { parseActivityDates, shiftDay, dateRangeDays, weekOfDay, type TokenPreset } from "./range";
+import { codexOutsideAccounts, codexOutsideWindow, localCodexDays, OUTSIDE_MIN_SHARE, OUTSIDE_MIN_TOKENS, utcDate, type CodexOutsideAccount, type CodexUsageReading } from "./codexOutside";
+import { parseActivityDates, shiftDay, dateRangeDays, TOKEN_PRESETS, weekOfDay, type TokenPreset } from "./range";
 import { accountKey, addTokens, emptyTokens, tokenTotal, type TokenCounts } from "./tokenUsage";
 import { countsFromRow, dailyUsageCutoff, DAY, HOUR, LEGATUS_SEAT_ROW, SEAT_ADJUSTMENT, SUM_TOKENS, usageMeta, usageZones, type UsageMeta } from "./tokenStore";
 
@@ -37,6 +38,10 @@ export interface ActivityTokensResponse {
   /** Top 12 by total (500 with `top=all`), then one row keyed "other". */
   list: TokenListRow[];
   previous?: { from: string; to: string; totals: TokenCounts; costBasis: TokenCostBasis[] };
+  /** Codex work outside this machine, estimated per account over the UTC days
+      `from`–`to`; part of no total, project or task. Null when no account total
+      was read, or the view is not one a whole account's figure belongs to. */
+  codexOutside: { from: string; to: string; minShare: number; minTokens: number; accounts: CodexOutsideAccount[] } | null;
 }
 interface Dependencies {
   now(): number;
@@ -47,6 +52,8 @@ interface Dependencies {
   projectNames(): Promise<ReadonlyMap<string, string>>;
   roster(): ActivityTokensResponse["member"]["members"];
   accounts(): ReadonlyMap<string, string>;
+  /** Each Codex account's daily total as currently held. Only the route reads accounts, so no other caller starts a CLI. */
+  codexUsage(): readonly CodexUsageReading[];
   measured?(query: "totals" | "series" | "list" | "previous", ms: number, plan: () => unknown,
     scheduling: { cpuMs: number; involuntarySwitches: number }): void;
 }
@@ -57,6 +64,7 @@ const production: Dependencies = {
   // Both engines label their main account the same, so each row names its engine.
   accounts: () => new Map([...listClaudeAccounts().map(a => [accountKey("claude", a.id), `Claude · ${a.label}`] as const),
     ...listCodexAccounts().map(a => [accountKey("codex", a.id), `Codex · ${a.label}`] as const)]),
+  codexUsage: () => [],
 };
 type CacheEntry = { key: string; body: ActivityTokensResponse; at: number };
 const shared = globalThis as typeof globalThis & { __delegatusActivityTokensCache?: Map<string, CacheEntry> };
@@ -114,6 +122,11 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
   for (const dimension of ["role", "model", "account", "engine"] as const) {
     const value = safeValue(search.get(dimension)); if (value) filters[dimension] = value;
   }
+  /* A whole account's total belongs to the owner's view of everything: it
+     names no project, member, role or model to narrow it to. */
+  const accountWide = canChoose && !viewer.workspaceProjects && !scoped && (!member || member === "all") && !filters.role && !filters.model
+    && (!filters.engine || filters.engine === "codex") && (!filters.account || filters.account.startsWith("codex:"));
+  const readings = accountWide ? deps.codexUsage() : [];
   const file = deps.file();
   const store = ActivityStore.openReadOnly(file);
   try {
@@ -125,7 +138,8 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
     const cutoff = meta && store ? dailyUsageCutoff(store.db, now, meta) : "";
     const storeId = store?.db.query<{ store_id: string }, []>("SELECT store_id FROM activity_meta WHERE singleton=1").get()?.store_id ?? null;
     const key = JSON.stringify([file, storeId, meta, cutoff, range.from, range.to, range.tz, range.preset, bucket, stack, list, filters, scoped, member,
-      search.get("compare") === "previous", listLimit, aliases, canChoose, viewer.memberId, viewer.workspaceProjects]);
+      search.get("compare") === "previous", listLimit, aliases, canChoose, viewer.memberId, viewer.workspaceProjects,
+      readings.length ? [utcDate(now), readings.map(reading => [reading.key, reading.name, reading.stamp])] : null]);
     const cached = cache.get(key);
     if (cached && now - cached.at >= 0 && now - cached.at < CACHE_TTL_MS) {
       cache.delete(key); cache.set(key, cached);
@@ -263,6 +277,19 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
       const to = shiftDay(range.from, -1), from = shiftDay(to, 1 - range.days.length);
       const costBasis = totalsRead(from, to, "previous"); return { from, to, totals: sum(costBasis), costBasis };
     })() : undefined;
+    const codexOutside = ((): ActivityTokensResponse["codexOutside"] => {
+      if (!store || !meta || !readings.some(reading => reading.days)) return null;
+      /* The provider's days are UTC: a preset counts back from the UTC date, whatever
+         day the page's zone is on. Dates picked by hand are read as UTC dates. */
+      const today = utcDate(now);
+      const asked = range.preset ? { from: shiftDay(today, 1 - TOKEN_PRESETS[range.preset]), to: today } : { from: range.from, to: range.to };
+      const window = codexOutsideWindow({ ...asked, now, countedFrom: meta.counted_from,
+        readUntil: store.hostState(LOCAL_HOST_KEY)?.coveredUntil ?? null });
+      if (!window) return null;
+      const accounts = codexOutsideAccounts(readings, localCodexDays(store.db, window), window)
+        .filter(account => !filters.account || account.keys.includes(filters.account));
+      return accounts.some(account => account.days) ? { ...window, minShare: OUTSIDE_MIN_SHARE, minTokens: OUTSIDE_MIN_TOKENS, accounts } : null;
+    })();
     // Release the WAL snapshot before resolving asynchronous display decoration.
     store?.db.exec("COMMIT");
     const names = await deps.projectNames();
@@ -272,7 +299,7 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
     const body: ActivityTokensResponse = { generatedAt: now, params: { from: range.from, to: range.to, preset: range.preset, tz: range.tz, bucket, stack, list, filters },
       scope: scoped ? { project: scoped, name: names.get(scoped) ?? null } : null,
       member: { selection: member && member !== "all" ? "member" : "all", memberId: member && member !== "all" ? member : null, canChoose, members: roster },
-      coverage: coverage(meta, range.from, range.tz), totals, costBasis, series, list: selected, ...(previous ? { previous } : {}) };
+      coverage: coverage(meta, range.from, range.tz), totals, costBasis, series, list: selected, ...(previous ? { previous } : {}), codexOutside };
     cache.set(key, { key, body: structuredClone(body), at: now });
     while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value!);
     return body;

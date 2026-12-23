@@ -2,7 +2,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import { conversationDigest, type TurnOwner } from "./store";
 import { shiftDay, weekOfDay } from "./range";
-import { emptyTokens, TOKEN_FIELDS, type CodexCounters, type TokenCounts, type UsageAttribution, type UsageRecord } from "./tokenUsage";
+import { emptyTokens, TOKEN_FIELDS, tokenTotal, type CodexCounters, type TokenCounts, type UsageAttribution, type UsageRecord } from "./tokenUsage";
 
 export const HOUR = 3_600_000;
 export const DAY = 24 * HOUR;
@@ -135,19 +135,18 @@ function markCloudCounting(db: Database, now: number): void {
   db.query("UPDATE usage_meta SET claude_cloud_from=?, version=version+1 WHERE singleton=1 AND claude_cloud_from IS NULL").run(now);
 }
 
-/** Reduces a session's running total to what exceeds the figure already counted
-    for it, and returns the time that figure is filed under; null when nothing
-    does. The figure only grows, so a smaller later total leaves it as it is. */
+/** Turns a session's running total into its change from the figure already
+    counted for it, and returns the time that figure is filed under; null when
+    there is nothing to add. The figure is always one whole reading, the largest
+    so far: a later smaller one leaves it alone, and a larger one that moved
+    tokens between kinds takes them off the kind they left. */
 function growCloudSession(db: Database, session: string, model: string, at: number, counts: TokenCounts): number | null {
   const held = db.query<CountsRow & { at: number }, [string, string]>("SELECT * FROM usage_cloud_sessions WHERE session = ? AND model = ?").get(session, model);
-  const before = held ? countsFromRow(held) : emptyTokens(), total = emptyTokens();
-  for (const field of TOKEN_FIELDS) {
-    total[field] = Math.max(before[field], counts[field]);
-    counts[field] = total[field] - before[field];
-  }
-  if (TOKEN_FIELDS.every(field => !counts[field])) return null;
+  const before = held ? countsFromRow(held) : emptyTokens();
+  if (tokenTotal(counts) <= tokenTotal(before)) return null;
   db.query(`INSERT OR REPLACE INTO usage_cloud_sessions(session, model, at, ${columns}) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(session, model, held?.at ?? at, ...tokenBindings(total));
+    .run(session, model, held?.at ?? at, ...tokenBindings(counts));
+  for (const field of TOKEN_FIELDS) counts[field] -= before[field];
   return held?.at ?? at;
 }
 
@@ -260,6 +259,9 @@ export function commitUsage(db: Database, batch: UsageBatch): void {
     const row: HourRow = { hour: Math.floor(at / HOUR), conversation: conversationDigest(batch.owner.conversation),
       model: rec.model ?? attr.model ?? "unknown", tier: rec.tier ?? attr.tier ?? "standard", account: attr.account,
       engine: rec.engine, project: batch.owner.project, role: batch.owner.role, member: attr.member, ...countsFromCounts(counts) };
+    // A session's correction can be negative in one kind, so it goes to the owner the figure was filed under.
+    if (rec.total) Object.assign(row, db.query<Pick<HourRow, "tier" | "account" | "project" | "role" | "member">, SQLQueryBindings[]>(
+      "SELECT tier, account, project, role, member FROM usage_hours WHERE host='' AND hour=? AND conversation=? AND model=?").get(row.hour, row.conversation, row.model));
     const key = JSON.stringify(hourKey(row));
     const prior = hours.get(key);
     if (prior) { for (const column of columns.split(", ") as Array<keyof CountsRow>) prior[column] += row[column]; }

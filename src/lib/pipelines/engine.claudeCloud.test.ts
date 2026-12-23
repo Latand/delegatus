@@ -575,6 +575,46 @@ test("a retry that re-attaches to the session replaces its figure with the large
   } finally { fake.stop(); }
 });
 
+test("later result between poll and final read grows session once without extra requests", async () => {
+  /** One builder stage; `later` is the total a result reports just before each of the two reads that follow the poll. */
+  const run = async (sessionId: string, later: { final: number; diff: number }) => {
+    const native = await realProvisioningRepo(`claude-cloud-usage-${sessionId.slice(4)}`);
+    try {
+      const { repo, root, git, realExec } = native;
+      fs.writeFileSync(path.join(repo, "existing.txt"), "before\n");
+      await git(repo, "add", "."); await git(repo, "commit", "-m", "base");
+      const origin = path.join(root, "origin.git");
+      await git(root, "init", "--bare", "--initial-branch=main", origin);
+      await git(repo, "remote", "add", "origin", origin); await git(repo, "push", "origin", "main");
+      const patch = ["diff --git a/existing.txt b/existing.txt", "--- a/existing.txt", "+++ b/existing.txt", "@@ -1 +1 @@", "-before", "+after", ""].join("\n");
+      const { h, fake } = await fixture({ sessionId, modelUsage: sessionTotals(2), exportDiff: patch, repoDir: repo, stages: [{ id: "build", kind: "run", runtime: "claude-cloud",
+        role: { roleId: "builder" }, engine: "claude", model: "opus", effort: "high", access: "read-write", prompt: "Implement {{task}}", next: null }] });
+      try {
+        const { realProvisionExec } = await import("./git"); h.ports.provisionExec = realProvisionExec;
+        h.ports.exec = async (command, args, cwd, env, options) => realExec(command, args.map(arg => arg === "https://github.com/sample/project.git" ? origin : arg), cwd, env, options);
+        const client = h.ports.claudeCloudClient!, seen: unknown[] = [];
+        const end = (total: number) => { seen.push(laneUsage()); fake.push(sessionId, { type: "result", subtype: "success", is_error: false, result: "", modelUsage: sessionTotals(total) }); };
+        h.ports.claudeCloudClient = { ...client,
+          readFinalMessage: async input => { end(later.final); return client.readFinalMessage(input); },
+          readDiff: async input => { end(later.diff); return client.readDiff(input); } };
+        for (let i = 0; i < 16 && advancing(); i++) { h.advanceWallClock(30_000); await step(h); }
+        expect(attempt().cloud?.patch?.applied).toBe(true);
+        expect(attempt().verdict).toMatchObject({ status: "pass" });
+        await step(h);
+        const row = (n: number) => [{ ...laneTotals(n)[0]!, role: "builder", stage: "build" }];
+        return { seen, counted: laneUsage(), row, reads: fake.calls.filter(call => call.method === "GET" && call.path.includes("/events")).length };
+      } finally { fake.stop(); }
+    } finally { await settlePipelineControllerJobs(); fs.rmSync(native.root, { recursive: true, force: true }); }
+  };
+  const grown = await run("cse_grown0001", { final: 3, diff: 5 });
+  expect(grown.seen).toEqual([grown.row(2), grown.row(3)]);
+  expect(grown.counted).toEqual(grown.row(5));
+  const repeated = await run("cse_repeated0001", { final: 2, diff: 2 });
+  expect(repeated.counted).toEqual(repeated.row(2));
+  /* The poll, the final message and the diff: a larger total asks for nothing more. */
+  expect([grown.reads, repeated.reads]).toEqual([3, 3]);
+}, 60_000);
+
 test("a pause that lands while the totals wait for the store keeps the count and settles nothing", async () => {
   const { h, fake } = await fixture({ sessionId: "cse_paused0001", modelUsage: sessionTotals(1) });
   try {

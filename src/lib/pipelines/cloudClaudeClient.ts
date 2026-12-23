@@ -51,7 +51,6 @@ export type ClaudeCloudDependencies = {
   /** Test seam; production admission queues the complete allowed project pool. */
   queueTaskPreparation?: (project: string, assertCurrent: () => void) => void;
 };
-type Access = Pick<CloudTaskAccess, "account" | "signal" | "assertCurrent">;
 type Event = { sequence: number; type: string; payload: Row; at?: number };
 
 const record = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
@@ -505,10 +504,13 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     return receipt();
   }
 
-  async function boundFinal(input: Access & CloudTaskAccess) {
+  async function boundFinal(input: CloudTaskAccess) {
     const { sessionId, token } = sessionOf(input);
     input.assertCurrent();
     const events = await eventsBack(input.account, input.signal, sessionId, found => found.some(event => carriesPart(event, token)));
+    // A turn can have ended since the poll, so its totals can be larger.
+    const usage = sessionUsage(events, dependencies.now());
+    if (usage) input.onUsage?.(usage);
     const bound = boundTurn(events, token);
     if (bound.state !== "completed") throw new HostedCloudError("Claude Cloud final message is not bound to the last input part", "invalid");
     return bound;
