@@ -70,6 +70,10 @@ lane's landing (`:135`, `:171`).
 once `startEvent` has returned a non-null handle. Firing at request time would
 caption sounds that never play.
 
+One caption is the message itself: an agent's request for the operator's
+attention (`evenSilent`, `visibleMs` in `captions.ts`). It shows with sounds
+off, at volume 0, during a call and under an autoplay lock, and it stays 8 s.
+
 ## 2. Carrying the subject to the play
 
 The lane coalesces: one play can stand for `n` requests (`batch`). The caption
@@ -204,7 +208,9 @@ root next to `<AttentionHost>` (`Viewer.tsx:1974`), following the precedent of
   button, a chip) and no icon, keeping 4 px from each: the places the voice popup
   keeps to (`src/lib/voiceCompanion/placement.ts`'s `Occupancy` grid, read only).
   A control wider than that (a card's title row, a tab) counts by its text and
-  icons, since a toast over its blank part hides nothing. What a person cannot
+  icons, since a toast over its blank part hides nothing. In the column of forms
+  (`[data-decision-column]`) every control counts whole, because a press on any
+  part of an answer chooses it. What a person cannot
   see (under a window's scrim, in a skipped card) does not count, and the toasts
   themselves never do. The geometry is `placeStack` and the page reading is
   `readObstacles` in `src/components/soundCaptionPlacement.ts`.

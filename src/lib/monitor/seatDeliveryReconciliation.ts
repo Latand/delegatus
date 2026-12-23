@@ -1,13 +1,10 @@
-import fs from "node:fs";
-
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { canReconcileUnconfirmedDelivery, ROTATED_UNCONFIRMED_DELIVERY_TTL_MS, type AgentRegistry } from "@/lib/agent/registry";
-import { fileSignature } from "@/lib/agentState/transcript";
 import { runtimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
 import { readEvidenceWithin } from "@/lib/runtime/evidence";
 import { confirmJournalDelivery } from "@/lib/runtime/sendSettlement";
 
-import { transcriptUserMessages } from "./seatRecoveryAlarmRead";
+import { transcriptScanHolds, transcriptUserMessageAt, transcriptUserMessages } from "./seatRecoveryAlarmRead";
 
 const JOURNAL_PAGE = 8;
 const attempt = <T>(read: () => T): T | null => { try { return read(); } catch { return null; } };
@@ -33,17 +30,16 @@ export async function reconcileSeatUnconfirmedDeliveries(
     const pending = owners.filter(owner => owner.targetGenerationId === generation.id);
     if (!pending.length) continue;
     if (!remaining() || !current()) return;
-    const texts = new Set(pending.map(owner => owner.evidenceText!));
-    const read = await readEvidenceWithin(() => transcriptUserMessages(generation.path, conversation.engine, generation.id, texts), remaining(),
+    const read = await readEvidenceWithin(() => transcriptUserMessages(generation.path, conversation.engine, generation.id), remaining(),
       "seat delivery transcript is unavailable");
     if (!read.readable || !read.value) continue;
-    const { signature, messages } = read.value;
-    const proven = pending.filter(owner => (messages.get(owner.evidenceText!) ?? -Infinity) >= Date.parse(owner.createdAt));
+    const scan = read.value;
+    const proven = pending.filter(owner => transcriptUserMessageAt(scan, owner.evidenceText!) >= Date.parse(owner.createdAt));
     if (!proven.length || !remaining() || !current()) continue;
     const proof = {
       generationId: generation.id, path: generation.path,
       waitDeadlineAt: Date.now() + remaining(),
-      current: () => !!remaining() && current() && attempt(() => fileSignature(fs.statSync(generation.path, { bigint: true }))) === signature,
+      current: () => !!remaining() && current() && attempt(() => transcriptScanHolds(generation.path, scan)) === true,
     };
     if (!journal) {
       await registry.reconcileUnconfirmedDeliveries(conversationId, proven, proof);
