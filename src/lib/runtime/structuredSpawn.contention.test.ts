@@ -18,6 +18,7 @@ import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { reportSpawnHeaders } from "@/lib/telegram/reportSpawn";
 import { accountManager } from "@/lib/accounts/manager";
+import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { runClaimedRequest } from "@/lib/externalRelay/runner";
 import { contextRequest, relayReply } from "@/lib/externalRelay/request.fixture";
@@ -33,7 +34,7 @@ import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "./client";
 import { startRetainedCustodyProcess } from "./structuredSpawn.custody.fixture";
 import { spawnManagedEngine } from "./agentSignalSandbox";
-import { captureStructuredSetupCleanupTree, spawnStructuredConversation, terminalizeStaleStructuredSpawns, type SpawnedStructuredHost } from "./structuredSpawn";
+import { captureStructuredSetupCleanupTree, SPAWN_NOTHING_STARTED, spawnStructuredConversation, terminalizeStaleStructuredSpawns, type SpawnedStructuredHost } from "./structuredSpawn";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
@@ -103,10 +104,14 @@ interface CustodyControl {
   sleep: (ms: number, now: number) => Promise<number>;
 }
 
-async function fixture(held: "released" | "late-release" | "expired" | "revoked" | "owner-released" | "pipeline" | "stalled" | "repeat" | "retained" | "retained-concurrent" | "retained-expired" | "retained-revoked" | "retained-owner-released" | "native-retained" | "native-retained-expired" | "native-retained-concurrent" | "socket-retained" | "socket-retained-expired" | "native-retained-fence" | "native-retained-fence-expired" | "socket-retained-fence" | "socket-retained-fence-expired" = "released", retryMs?: number, queuedDeadlineMs?: number, control?: CustodyControl, preHostWriter?: PreHostWriter) {
+async function fixture(held: "released" | "late-release" | "expired" | "revoked" | "owner-released" | "pipeline" | "stalled" | "repeat" | "retained" | "retained-concurrent" | "retained-expired" | "retained-revoked" | "retained-owner-released" | "native-retained" | "native-retained-expired" | "native-retained-concurrent" | "socket-retained" | "socket-retained-expired" | "native-retained-fence" | "native-retained-fence-expired" | "socket-retained-fence" | "socket-retained-fence-expired" | "late-contention" | "expired-once" | "concurrent-permit" = "released", retryMs?: number, queuedDeadlineMs?: number, control?: CustodyControl, preHostWriter?: PreHostWriter) {
   const retainingFence = held.includes("-fence");
+  const observed: Array<{ starts: number; accountLock: boolean }> = [];
+  const atPermit = Promise.withResolvers<void>();
+  let permitArrivals = 0;
+  let permitRelease: Promise<void> | undefined;
   const retainingSocket = held.startsWith("socket-retained");
-  const custodyRetryLimitMs = retainingSocket ? 5_000 : 2_000;
+  const custodyRetryLimitMs = 5_000;
   const retainingNative = held.startsWith("native-retained") || retainingSocket;
   const retaining = held.startsWith("retained") || retainingNative;
   const nativeProcesses: ReturnType<typeof captureProcessIdentity>[] = [];
@@ -144,7 +149,7 @@ async function fixture(held: "released" | "late-release" | "expired" | "revoked"
     LLV_RUNTIME_HOST_SOCKET: path.join(root, "unused.sock") });
   const holder = control
     ? { hold: () => control.hold(storage.sqliteFilename), release: control.release }
-    : registryLockHolder(storage.sqliteFilename, preHostWriter ? "migration.stop.sweep" : "");
+    : registryLockHolder(storage.sqliteFilename, preHostWriter ? "migration.stop.sweep" : "fixture.slow-writer");
   if ("close" in holder) cleanups.push(() => holder.close());
   let nativeWriter: Database | undefined;
   const releaseNativeWriter = () => {
@@ -257,6 +262,13 @@ async function fixture(held: "released" | "late-release" | "expired" | "revoked"
         }, {
           now: () => clock,
           sleep: async ms => {
+            observed.push({ starts, accountLock: accountMutationHeld() });
+            if (held === "late-contention" || held === "concurrent-permit") {
+              delays.push(ms); waits++; clock += ms;
+              if (held === "late-contention") await holder.release();
+              else await (permitRelease ??= holder.release());
+              return;
+            }
             if (!retaining) {
               expect(starts).toBe(0);
               expect(sends).toBe(0);
@@ -284,8 +296,8 @@ async function fixture(held: "released" | "late-release" | "expired" | "revoked"
             if (retainingNative) {
               if (!held.endsWith("expired") || clock >= Date.parse("2026-11-13T12:00:00Z") + custodyRetryLimitMs) releaseNativeWriter();
             } else if (held === "late-release" ? clock >= Date.parse("2026-11-13T12:00:02.250Z")
-              : held !== "expired" && held !== "retained-expired"
-                || retaining && clock >= Date.parse("2026-11-13T12:00:02Z")) await holder.release();
+              : held !== "expired" && held !== "expired-once" && held !== "retained-expired"
+                || retaining && clock >= Date.parse("2026-11-13T12:00:00Z") + custodyRetryLimitMs) await holder.release();
             if (held === "retained-concurrent") custodyResolved.resolve();
             if (held === "retained-owner-released") {
               // The releasing owner snapshots the live roots before its own stop.
@@ -299,7 +311,11 @@ async function fixture(held: "released" | "late-release" | "expired" | "revoked"
           startHost: async current => {
             launchIds.push(current.receipt.launchId);
             const ordinal = ++attempts;
-            if (!retaining && !preHostWriter) await holder.hold();
+            if (held === "concurrent-permit") {
+              /* Both launches reach the exec permit while one writer holds the lock. */
+              if (++permitArrivals === 2) { await holder.hold(); atPermit.resolve(); }
+              await atPermit.promise;
+            } else if (!retaining && !preHostWriter && !(held === "expired-once" && ordinal > 1)) await holder.hold();
             let child: ChildProcessWithoutNullStreams | undefined;
             let close: (() => Promise<void>) | undefined;
             try {
@@ -348,6 +364,11 @@ async function fixture(held: "released" | "late-release" | "expired" | "revoked"
             let healthRead = false;
             return { engine: "claude", identity: { sessionId },
               health: async () => {
+                if (held === "late-contention" && !healthRead) {
+                  /* The engine took longer to start than one custody wait, then meets a second brief writer. */
+                  clock += 8_000;
+                  await holder.hold();
+                }
                 if (retaining && !retainingNative && ordinal === 1 && !healthRead) {
                   await holder.hold();
                 }
@@ -374,13 +395,13 @@ async function fixture(held: "released" | "late-release" | "expired" | "revoked"
         }).finally(() => {
           // The sibling must not release the lock held across health(). That
           // lock belongs to the retry wake or the failing host's cleanup.
-          if (!retaining) return holder.release();
+          if (!retaining && held !== "concurrent-permit") return holder.release();
         });
       },
     });
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   };
-  return { root, registry, launch, spec, launchIds, journal, delays, nativeProcesses, submitted: () => submitted,
+  return { observed, root, registry, launch, spec, launchIds, journal, delays, nativeProcesses, submitted: () => submitted,
     submission: (clientAttemptId: string) => submissions.get(clientAttemptId)!,
     drain: async () => { for (const work of pending.splice(0)) await work(); },
     drainConcurrent: async () => { await Promise.all(pending.splice(0).map(work => work())); },
@@ -434,7 +455,7 @@ for (const [held, preHostWriter] of [
   expect(Object.values(f.registry.readOnlySnapshot().receipts)).toHaveLength(1);
   expect(new Set(f.launchIds).size).toBe(1);
   const original = Object.values(f.registry.readOnlySnapshot().receipts)[0]!;
-  expect(original).toMatchObject(held === "released" ? { state: "completed" } : { state: "failed", error: FAILURE });
+  expect(original).toMatchObject(held === "released" ? { state: "completed" } : { state: "failed", error: expect.stringContaining(FAILURE) });
   // Replaying the relay claim cannot acquire another launch or send a reply twice.
   expect(await runClaimedRequest(relay, request, undefined, { leaseWorker: false })).toEqual(result);
   expect(f.counts().starts).toBe(held === "released" ? 1 : 0);
@@ -492,7 +513,7 @@ for (const [held, preHostWriter] of [
     expect(receipts[0]!.hostSetup!.processes).toHaveLength(1);
     expect(Object.values(f.registry.readOnlySnapshot().entries)).toHaveLength(1);
   }
-  else expect(receipts[0]).toMatchObject({ state: "failed", error: held === "expired" ? FAILURE : "fixture authority revoked" });
+  else expect(receipts[0]).toMatchObject({ state: "failed", error: held === "expired" ? expect.stringContaining(FAILURE) : "fixture authority revoked" });
   expect(f.preHostRefusals()).toBe(preHostWriter ? 1 : 0);
   if (held !== "expired") expect(f.counts().waits).toBe(preHostWriter ? 0 : 1);
   else {
@@ -572,11 +593,16 @@ test(`post-health custody retry preserves final refusal: ${outcome}`, async () =
   expect(receipts[0]!.hostSetup!.processes.every(process => processIdentityStatus(process) === "dead")).toBe(true);
   expect(f.journal.operationResult(`spawn_message_${receipts[0]!.launchId}`)).toBeNull();
   if (outcome === "expired") {
-    expect(f.delays.reduce((sum, ms) => sum + ms, 0)).toBe(2_000);
-    expect(receipts[0]).toMatchObject({ state: "failed", error: FAILURE });
+    expect(f.delays.reduce((sum, ms) => sum + ms, 0)).toBe(5_000);
+    /* Read before matching: the matcher may rewrite the field it matched. */
+    const refusal = receipts[0]!.error!;
+    expect(receipts[0]!.state).toBe("failed");
+    expect(refusal).toStartWith(`${FAILURE}; holder=`);
+    /* The engine had started, so the refusal makes no claim that it had not. */
+    expect(refusal).not.toContain(SPAWN_NOTHING_STARTED);
     expect(await replayInNewProcess(f.submitted())).toMatchObject({ starts: 0, deferred: 0,
-      body: { launchId: receipts[0]!.launchId, conversationId: receipts[0]!.conversationId, state: "failed", error: FAILURE },
-      receipts: [{ state: "failed", error: FAILURE }] });
+      body: { launchId: receipts[0]!.launchId, conversationId: receipts[0]!.conversationId, state: "failed", error: refusal },
+      receipts: [{ state: "failed", error: refusal }] });
   } else if (outcome === "revoked") expect(receipts[0]).toMatchObject({ state: "failed", error: "fixture authority revoked" });
   else expect(receipts[0]).toMatchObject({ state: "starting", admissionOwner: null });
   expect((await sdk.call()).isError).not.toBe(true);
@@ -597,7 +623,7 @@ async function assignFixtureTask(root: string) {
 for (const adapter of ["native", "socket"] as const)
 for (const boundary of ["PID", "fence"] as const)
 for (const expired of [false, true]) test.skipIf(adapter === "socket" && process.platform !== "linux")(`native PID custody retries only its write: ${adapter} ${boundary} expired=${expired}`, async () => {
-  const retryLimitMs = adapter === "socket" ? 5_000 : 2_000;
+  const retryLimitMs = 5_000;
   const f = await fixture(`${adapter}-retained${boundary === "fence" ? "-fence" : ""}${expired ? "-expired" : ""}`);
   const taskId = await assignFixtureTask(f.root);
   const sdk = await connect(f);
@@ -646,7 +672,7 @@ test("custody retry keeps a shorter caller budget", async () => {
   await sdk.call(); await f.drain();
   expect(f.delays).toEqual([25, 15]);
   expect(f.counts()).toEqual({ attempts: 1, starts: 0, sends: 0, waits: 2 });
-  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([{ state: "failed", error: FAILURE }]);
+  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([{ state: "failed", error: expect.stringContaining(FAILURE) }]);
 });
 
 test("queued recovery retries custody independently from its single runtime admission attempt", async () => {
@@ -738,7 +764,7 @@ for (const release of ["before", "after"] as const) test.skipIf(phase === "socke
   expect(pinned).toHaveLength(1);
   const launchId = pinned[0].launchId;
   const cutoff = phase === "caller" ? Date.parse(pinned[0].queuedPinnedSpawn.admissionDeadlineAt)
-    : Date.parse("2026-11-13T12:00:00Z") + (phase === "socket-PID" ? 5_000 : 2_000);
+    : Date.parse("2026-11-13T12:00:00Z") + 5_000;
   if (phase === "caller") {
     expect(cutoff).toBe(Date.parse("2026-11-13T12:00:00.100Z"));
     send(0);
@@ -756,11 +782,11 @@ for (const release of ["before", "after"] as const) test.skipIf(phase === "socke
   if (phase === "caller" || phase === "post-health") send(0);
   const waiting = phase === "native-PID" || phase === "socket-PID" ? first : await next();
   expect(waiting).toMatchObject({ action: "wait", ms: 25,
-    now: cutoff - (phase === "caller" ? 100 : phase === "socket-PID" ? 5_000 : 2_000) });
+    now: cutoff - (phase === "caller" ? 100 : 5_000) });
   // The parent owns the lock and clock independently of the launch process.
   // Its wake crosses the original writer deadline without another child loop.
   const wake = cutoff + (release === "after" ? 1 : -1);
-  if (phase === "caller") expect(wake - waiting.now!).toBeLessThan(2_000);
+  if (phase === "caller") expect(wake - waiting.now!).toBeLessThan(5_000);
   expect(wake >= cutoff).toBe(release === "after");
   expect(entries()).toBe(0);
   expect(fs.existsSync(path.join(root, "native-starts"))).toBe(phase === "post-health");
@@ -817,7 +843,7 @@ test("a delayed wake spends the original custody deadline before another write",
   await sdk.call(); await f.drain();
   expect(f.delays).toEqual([25]);
   expect(f.counts()).toEqual({ attempts: 1, starts: 0, sends: 0, waits: 1 });
-  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([{ state: "failed", error: FAILURE }]);
+  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([{ state: "failed", error: expect.stringContaining(FAILURE) }]);
 });
 
 test("a completed writer wait permits a later uncontended exec check", async () => {
@@ -834,9 +860,78 @@ test("an expired launch keeps its terminal refusal when the same request returns
   const sdk = await connect(f);
   await sdk.call(); await f.drain();
   const replay = await replayInNewProcess(f.submitted());
-  expect(replay).toMatchObject({ status: 200, starts: 0, deferred: 0, receipts: [{ state: "failed", error: FAILURE }] });
+  expect(replay).toMatchObject({ status: 200, starts: 0, deferred: 0, receipts: [{ state: "failed", error: expect.stringContaining(FAILURE) }] });
   expect(replay.receipts).toHaveLength(1);
   expect(f.counts().starts).toBe(0);
+});
+
+/** The waits a launch recorded for its custody writes, as the Viewer log carries them. */
+function custodyWaitRecords() {
+  const lines: string[] = [];
+  const warn = spyOn(console, "warn").mockImplementation((line: unknown) => {
+    if (String(line).startsWith("[registry] spawn.setup-custody")) lines.push(String(line));
+  });
+  cleanups.push(() => warn.mockRestore());
+  return lines;
+}
+const states = (f: Awaited<ReturnType<typeof fixture>>) => Object.values(f.registry.readOnlySnapshot().receipts)
+  .map(row => ({ state: row.state, error: row.error }));
+
+test("each brief writer is waited out, however long the engine took to start after the first", async () => {
+  const f = await fixture("late-contention");
+  const records = custodyWaitRecords();
+  const sdk = await connect(f);
+  await sdk.call(); await f.drain();
+  expect(states(f)).toEqual([{ state: "completed", error: null }]);
+  expect(f.counts()).toEqual({ attempts: 1, starts: 1, sends: 1, waits: 2 });
+  /* The first wait preceded any native process, the second followed exec; neither held the account lock. */
+  expect(f.observed).toEqual([{ starts: 0, accountLock: false }, { starts: 1, accountLock: false }]);
+  expect(records).toHaveLength(2);
+  for (const record of records) expect(record).toMatch(/waited 25ms .* holder=fixture\.slow-writer pid=\d+/);
+});
+
+test("a writer held past the deadline before exec starts nothing, and a new request starts", async () => {
+  const f = await fixture("expired-once");
+  const records = custodyWaitRecords();
+  const sdk = await connect(f);
+  await sdk.call({ clientRequestId: "custody-first" }); await f.drain();
+  const [failed] = states(f);
+  expect(failed).toMatchObject({ state: "failed" });
+  expect(failed!.error).toStartWith(`${FAILURE}; holder=fixture.slow-writer `);
+  expect(failed!.error).toContain(SPAWN_NOTHING_STARTED);
+  expect(f.counts()).toMatchObject({ attempts: 1, starts: 0, sends: 0 });
+  expect(f.delays.reduce((sum, ms) => sum + ms, 0)).toBe(5_000);
+  expect(records).toHaveLength(1);
+  expect(records[0]).toMatch(/waited 5000ms .*wrote nothing.* holder=fixture\.slow-writer pid=\d+/);
+
+  await sdk.call({ clientRequestId: "custody-repeat" }); await f.drain();
+  expect(states(f).map(row => row.state)).toEqual(["failed", "completed"]);
+  expect(f.counts()).toMatchObject({ attempts: 2, starts: 1, sends: 1 });
+});
+
+test("two launches refused at the exec permit together both start, once each", async () => {
+  const f = await fixture("concurrent-permit");
+  const sdk = await connect(f);
+  await sdk.call({ clientRequestId: "custody-first" });
+  await sdk.call({ clientRequestId: "custody-second" });
+  await f.drainConcurrent();
+  expect(states(f)).toEqual([{ state: "completed", error: null }, { state: "completed", error: null }]);
+  expect(f.counts()).toMatchObject({ attempts: 2, starts: 2, sends: 2 });
+  expect(f.counts().waits).toBeGreaterThanOrEqual(2);
+});
+
+test("a custody write refused for any reason but a busy writer fails at once", async () => {
+  const f = await fixture("released");
+  const write = spyOn(f.registry, "recordStructuredHostSetup").mockImplementation(() => {
+    throw new Error("structured setup custody changed");
+  });
+  cleanups.push(() => write.mockRestore());
+  const sdk = await connect(f);
+  await sdk.call(); await f.drain();
+  expect(states(f)).toEqual([{ state: "failed", error: "structured setup custody changed" }]);
+  expect(f.delays).toEqual([]);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(f.counts()).toMatchObject({ attempts: 1, starts: 0, sends: 0 });
 });
 
 async function replayInNewProcess(body: Record<string, unknown>) {
