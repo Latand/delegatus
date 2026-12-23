@@ -518,6 +518,9 @@ async function requestViewerControl(
     try {
       const headers = controlRequestHeaders(init.headers, token);
       if (pathname === "/api/attention/needs-you") headers.set("x-llv-read-deadline", String(Math.min(expiresAt - 300, now + 3500)));
+      // A conversation search answers with what it has before this attempt gives
+      // up. A plain list waits for the scan and retries.
+      if (pathname.startsWith("/api/conversations?") && new URLSearchParams(pathname.slice(pathname.indexOf("?"))).has("q")) headers.set("x-llv-read-deadline", String(Date.now() + Math.min(CONTROL_ATTEMPT_TIMEOUT_MS, remainingMs)));
       if (init.method === "POST") {
         headers.set("origin", baseUrl);
         headers.set("sec-fetch-site", "same-origin");
@@ -3797,9 +3800,18 @@ async function listConversations(
   if (!Array.isArray(source.items) || typeof source.total !== "number") {
     throw new ViewerControlResponseError("Viewer control returned a malformed conversation catalog page");
   }
-  if (project && source.total === 0) {
-    let knownProject = false;
-    if (query) {
+  const partial = source.partial === true;
+  const catalogRefreshing = source.catalogRefreshing === true;
+  const notes = [
+    partial ? "The search stopped at its time budget: total counts the matches found so far. Pass nextCursor as cursor to search the older conversations, even when this page is empty." : "",
+    catalogRefreshing ? "The conversation catalog is being refreshed: conversations started in the last moments may be missing. Repeat the call without cursor shortly to include them." : "",
+  ].filter(Boolean);
+  const freshness = { ...(partial ? { partial } : {}), ...(catalogRefreshing ? { catalogRefreshing } : {}) };
+  // A cursor and an unfinished search both prove the project has conversations.
+  if (project && source.total === 0 && !partial && !text(args.cursor)) {
+    let knownProject = typeof source.projectTotal === "number" && source.projectTotal > 0;
+    // A Viewer from before projectTotal needs the second read.
+    if (query && typeof source.projectTotal !== "number") {
       const validation = await readViewerControl(
         control,
         `/api/conversations?project=${encodeURIComponent(project)}&limit=1`,
@@ -3814,7 +3826,8 @@ async function listConversations(
         count: 0,
         conversations: [],
         code: "UNKNOWN_PROJECT",
-        hint: "The requested project does not match a canonical project key in the conversation catalog.",
+        ...freshness,
+        hint: ["The requested project does not match a canonical project key in the conversation catalog.", ...notes].join(" "),
       });
     }
   }
@@ -3834,6 +3847,7 @@ async function listConversations(
   return redactPayload({ count: rows.length, total: source.total, conversations: rows,
     nextCursor: source.nextCursor ?? null, hasMore: Boolean(source.nextCursor),
     omittedCount: Math.max(0, source.total - rows.length), omittedRecordCount: fullAnswer(args) ? 0 : rows.length,
+    ...freshness, ...(notes.length ? { hint: notes.join(" ") } : {}),
     readMore: "Pass nextCursor as cursor with the same filters. compact:false retains the full title; get_conversation reads one conversation." });
 }
 
