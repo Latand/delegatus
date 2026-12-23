@@ -22,6 +22,10 @@ import type { RuntimeHostClient } from "./client";
 import { reconcileDeadStructuredRegistryHost, stopOrphanedStructuredHost, stopTerminalStructuredOrphan } from "./registry";
 import { recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredResumeUnpublishedError } from "./structuredRecovery";
 import { ORPHANED_HOST_IN_FLIGHT_GRACE_MS } from "./orphanedHost";
+import { FileRuntimeEventStore } from "./eventStore";
+import type { RuntimeEvent } from "./engineHost";
+import { interruptionObligationDirectory, readInterruptionObligations } from "./interruptionObligations";
+import { dispatchStructuredControl } from "./structuredControls";
 import { materializeStructuredHostAccess, structuredResumeSessionId } from "./structuredSpawn";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
@@ -33,7 +37,7 @@ import { cpuPriorityFromEnv, readCpuPriority } from "./cpuPriority";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { CodexAppServerHost } from "./codexAppServerHost";
 import { FakeEngineHost, createFakeDeliveryLedger } from "./fixtures/fakeEngineHost";
-import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost } from "./structuredDeliveryController";
+import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost, publishStructuredDeliveryHost } from "./structuredDeliveryController";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
 
@@ -2450,4 +2454,203 @@ test.each(["claude", "codex"] as const)("a %s host whose owner process runs is n
     fixture.registry.close();
     await Promise.all([stopFixtureTree(host), stopFixtureTree(ownerChild)]);
   }
+});
+
+/* A seat's engine that outlived a service restart. Its turn ended after its
+   owner died, so the row still names that turn and nothing will ever clear it. */
+const SEAT_SHELL = [
+  { type: "assistant", uuid: "shell-call", timestamp: "2026-07-12T23:58:00.000Z", message: { role: "assistant", model: "claude", stop_reason: "tool_use",
+    content: [{ type: "tool_use", id: "toolu_seat_shell", name: "Bash", input: { command: "while sleep 5; do :; done", description: "Watch the nightly queue", run_in_background: true } }] } },
+  { type: "user", uuid: "shell-result", timestamp: "2026-07-12T23:58:01.000Z",
+    message: { role: "user", content: [{ tool_use_id: "toolu_seat_shell", type: "tool_result", content: "Command running in background with ID: seatshell." }] },
+    toolUseResult: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: "seatshell" } },
+];
+const SEAT_TURN_END = { type: "assistant", uuid: "turn-end", timestamp: "2026-07-12T23:59:00.000Z",
+  message: { role: "assistant", model: "claude", stop_reason: "end_turn", content: [{ type: "text", text: "Watching." }] } };
+const SEAT_EARLIER_END = { ...SEAT_TURN_END, uuid: "earlier-end", timestamp: "2026-07-12T23:50:00.000Z" };
+const SEAT_BACKGROUND_WAIT_MS = 2 * 60_000;
+
+async function orphanedSeatFixture(name: string, options: { records: unknown[]; activeTurnRef: string | null; tail?: string }) {
+  const host = orphanFixtureChild();
+  const viewer = orphanFixtureChild();
+  const owner = captureProcessIdentity(viewer.pid!);
+  await stopFixtureTree(viewer);
+  const identity = captureProcessIdentity(host.pid!);
+  const f = orphanHostFixture("claude", { host: identity, owner, activeTurnRef: options.activeTurnRef,
+    records: options.records.map(record => `${JSON.stringify(record)}\n`).join("") + (options.tail ?? "") });
+  const project = `orphaned-seat-${name}`;
+  beginOrchestratorSeatIntent({ project, clientRequestId: project, mandate: "coordinate work", mode: "existing" });
+  completeOrchestratorSeatIntent({ project, clientRequestId: project, conversationId: f.conversation.id, path: f.artifactPath });
+  return { ...f, identity, request: { path: f.artifactPath, conversationId: f.conversation.id, admittedAt: ORPHAN_ADMITTED_AT },
+    obligations: () => readInterruptionObligations(interruptionObligationDirectory(f.registry.filename)),
+    cleanup: async () => { f.registry.close(); if (host.exitCode === null && host.signalCode === null) await stopFixtureTree(host); } };
+}
+
+function hostLedger(sessionId: string, events: Array<Record<string, unknown>>) {
+  const store = new FileRuntimeEventStore();
+  events.forEach((event, index) => store.append(sessionId, { ...event, seq: index + 1 } as RuntimeEvent));
+}
+const ledgerFrame = (record: unknown, turnId: string | null) => ({ kind: "item", turnId, phase: "completed", item: record });
+
+test.each([
+  ["native", "3f0c1d52-turn", "ledger"], ["native", "3f0c1d52-turn", "no ledger"], ["background", "claude-background:9b1e", "ledger"],
+] as const)("a seat whose owner is gone is not held by a stale %s turn ref (%s, %s)", async (name, turnRef, ledger) => {
+  const f = await orphanedSeatFixture(`stale-${name}-${ledger.replace(" ", "-")}`, { activeTurnRef: turnRef, records: [SEAT_EARLIER_END, SEAT_TURN_END] });
+  try {
+    if (ledger === "ledger") hostLedger(f.key.sessionId, [ledgerFrame(SEAT_EARLIER_END, null), { kind: "turn-started", turnId: turnRef }]);
+    await expect(recoverDeadStructuredConversation(f.request, f.dependencies(Date.parse(ORPHAN_ADMITTED_AT)))).resolves.toMatchObject({ spawned: true });
+    expect(processIdentityStatus(f.identity)).toBe("dead");
+    expect(await f.obligations()).toEqual([]);
+  } finally { await f.cleanup(); }
+});
+
+test.each([["agent", "seat-turn"], ["operator", "seat-turn"], ["agent", null]] as const)(
+  "a seat left with only a background shell waits two minutes from its first observation (%s message, turn ref %p)", async (sender, turnRef) => {
+  const f = await orphanedSeatFixture(`wait-${sender}-${turnRef}`, { activeTurnRef: turnRef, records: [...SEAT_SHELL, SEAT_TURN_END] });
+  const observed = Date.parse(ORPHAN_ADMITTED_AT);
+  const until = new Date(observed + SEAT_BACKGROUND_WAIT_MS).toISOString();
+  const origin = sender === "agent" ? { kind: "agent" as const, role: "builder" } : { kind: "operator" as const };
+  try {
+    await expect(recoverDeadStructuredConversation({ ...f.request, origin }, f.dependencies(observed))).rejects.toThrow(until);
+    // A later pass, a send admitted since and a restarted Viewer all read the first observation back.
+    const successor = new AgentRegistry(f.registry.filename, undefined, undefined, { sqliteMode: "off" });
+    try {
+      const last = observed + SEAT_BACKGROUND_WAIT_MS - 1;
+      const held = recoverDeadStructuredConversation({ ...f.request, origin, operationId: "a-later-send", admittedAt: new Date(last).toISOString() },
+        { ...f.dependencies(last), registry: successor });
+      await expect(held).rejects.toBeInstanceOf(StructuredOrphanGraceError);
+      await expect(held).rejects.toThrow(until);
+    } finally { successor.close(); }
+    expect(processIdentityStatus(f.identity)).toBe("alive");
+    expect(f.spawnCalls()).toBe(0);
+    expect(await f.obligations()).toEqual([]);
+
+    await expect(recoverDeadStructuredConversation({ ...f.request, origin }, { ...f.dependencies(observed + SEAT_BACKGROUND_WAIT_MS),
+      deliverCutNotice: async () => {} })).resolves.toMatchObject({ spawned: true });
+    expect(processIdentityStatus(f.identity)).toBe("dead");
+    expect(f.spawnCalls()).toBe(1);
+    // Owed before the engine ended, so a Viewer that died here still sends it.
+    expect(await f.obligations()).toMatchObject([{ state: "owed", conversationId: f.conversation.id,
+      checkpoint: { backgroundTasks: ["background task seatshell"] }, seat: { project: `orphaned-seat-wait-${sender}-${turnRef}` } }]);
+  } finally { await f.cleanup(); }
+});
+
+test("the resumed seat is told once which background commands were cut, by their descriptions", async () => {
+  const f = await orphanedSeatFixture("notice", { activeTurnRef: "seat-turn", records: [...SEAT_SHELL, SEAT_TURN_END] });
+  const journal = new RuntimeJournal(path.join(path.dirname(f.artifactPath), "runtime.sqlite"), { structuredHosts: true });
+  const client = {
+    append: async (event: Parameters<RuntimeJournal["append"]>[0]) => journal.append(event),
+    producerCursor: async () => 0, snapshot: async () => journal.snapshot(),
+    readSession: async (identity: Parameters<RuntimeJournal["readSession"]>[0]) => journal.readSession(identity),
+    command: async (command: Parameters<RuntimeJournal["executeOperation"]>[0]) => journal.executeOperation(command),
+    effectBatch: async (kinds: string[], after: number) => journal.effectBatch(100, kinds, after),
+    operationStatus: async (id: string) => journal.operationResult(id),
+    transitionOperation: async (...args: Parameters<RuntimeJournal["transitionOperation"]>) => journal.transitionOperation(...args),
+  } as unknown as RuntimeHostClient;
+  const ledger = createFakeDeliveryLedger();
+  const successor = captureProcessIdentity(process.pid);
+  const base = f.dependencies(Date.parse(ORPHAN_ADMITTED_AT));
+  const engineColumns = f.registry.hostEntry(f.key)!.structuredHost!;
+  const recoverAt = (now: number) => recoverDeadStructuredConversation(f.request, { ...f.dependencies(now), client,
+    spawn: async input => {
+      const columns = { ...engineColumns, endpoint: "stdio:resumed", process: successor, activeTurnRef: null };
+      const claim = f.registry.claimStructuredHost(f.key, successor, { allowUnhosted: true, setupHost: { ...columns, process: null } })!;
+      f.registry.setStructuredHostClaimed(f.key, { ...columns, writerClaimEpoch: claim.claimEpoch }, "idle", claim.claimOwner!, claim.claimEpoch);
+      const host = Object.assign(new FakeEngineHost(ledger, { status: "idle", sessionKey: f.key.sessionId, endpoint: columns.endpoint, pid: successor.pid,
+        processStartIdentity: successor.startIdentity, eventCursor: 5, protocolVersion: "fixture", activeTurnRef: null, pendingAttention: [], activeFlags: [], account: null }),
+      { setWriterFence: () => {}, onStateChange: () => () => {} });
+      await publishStructuredDeliveryHost({ key: f.key, host, writerEpoch: claim.claimEpoch } as never, async () => true);
+      return base.spawn(input);
+    } });
+  const notices = () => ledger.writes.filter(write => write.text?.includes("background work you started was still running"));
+  try {
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client, watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+    const observed = Date.parse(ORPHAN_ADMITTED_AT);
+    await expect(recoverAt(observed)).rejects.toBeInstanceOf(StructuredOrphanGraceError);
+    await expect(recoverAt(observed + SEAT_BACKGROUND_WAIT_MS)).resolves.toMatchObject({ spawned: true });
+    for (let turn = 0; turn < 200 && notices().length === 0; turn += 1) { await kickStructuredDeliveryQueue(); await Bun.sleep(10); }
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]!.text).toContain('background task seatshell was "Watch the nightly queue"');
+    for (let turn = 0; turn < 200 && (await f.obligations())[0]?.state === "owed"; turn += 1) await Bun.sleep(10);
+    expect((await f.obligations()).map(obligation => obligation.state)).not.toContain("owed");
+
+    // Another resume of the same conversation finds nothing left to tell.
+    const { deliverOrphanedSeatCut } = await import("./orphanedSeatCut");
+    await deliverOrphanedSeatCut(f.registry, client, f.key);
+    await kickStructuredDeliveryQueue();
+    expect(notices()).toHaveLength(1);
+  } finally {
+    await bindStructuredDeliveryQueue([], { client: null });
+    await f.cleanup(); journal.close();
+  }
+});
+
+test("a stop refused before its first signal owes the seat no notice", async () => {
+  const f = await orphanedSeatFixture("withdrawn", { activeTurnRef: "seat-turn", records: [...SEAT_SHELL, SEAT_TURN_END] });
+  try {
+    const stop = await stopOrphanedStructuredHost(f.registry, f.key, {
+      now: () => Date.parse(ORPHAN_ADMITTED_AT), admittedAt: ORPHAN_ADMITTED_AT, graceMs: 0, refusedHoldMs: 100,
+      recheck: () => fs.appendFileSync(f.artifactPath, `${JSON.stringify({ type: "user", message: { role: "user", content: "<task-notification>" } })}\n`),
+    });
+    expect(stop.state).toBe("refused");
+    expect(processIdentityStatus(f.identity)).toBe("alive");
+    expect(await f.obligations()).toEqual([]);
+  } finally { await f.cleanup(); }
+});
+
+/* #5133 holds: everything here passes before and after the bounded wait. */
+test.each(["cut mid-tool", "turn the engine has not written about", "unanswered permission", "unreadable transcript", "unreadable background work", "unreadable ledger"] as const)(
+  "an orphaned seat keeps its engine through %s", async work => {
+  const f = await orphanedSeatFixture(`kept-${work.replaceAll(" ", "-")}`, {
+    activeTurnRef: "seat-turn",
+    records: work === "cut mid-tool" ? [...SEAT_SHELL, SEAT_TURN_END, { type: "user", uuid: "next", timestamp: "2026-07-12T23:59:10.000Z", message: { role: "user", content: "go on" } },
+      { type: "assistant", uuid: "open-call", timestamp: "2026-07-12T23:59:11.000Z", message: { role: "assistant", model: "claude", stop_reason: "tool_use", content: [{ type: "tool_use", id: "toolu_open", name: "Read", input: {} }] } }]
+      : work === "turn the engine has not written about" ? [SEAT_EARLIER_END]
+        : [...SEAT_SHELL, SEAT_TURN_END],
+    ...(work === "unreadable transcript" ? { tail: '{"type":"assistant","mess' } : {}),
+  });
+  try {
+    if (work === "turn the engine has not written about") hostLedger(f.key.sessionId, [ledgerFrame(SEAT_EARLIER_END, null), { kind: "turn-started", turnId: "seat-turn" }]);
+    if (work === "unreadable ledger") {
+      hostLedger(f.key.sessionId, [{ kind: "turn-started", turnId: "seat-turn" }]);
+      const directory = statePath("structured-host-events");
+      const file = fs.readdirSync(directory).map(name => path.join(directory, name)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0]!;
+      fs.appendFileSync(file, "not a record\n");
+    }
+    if (work === "unreadable background work") {
+      const text = fs.readFileSync(f.artifactPath, "utf8").split("\n");
+      fs.writeFileSync(f.artifactPath, ['{"backgroundTaskId": broken', ...text].join("\n"));
+    }
+    if (work === "unanswered permission") {
+      const entry = f.registry.hostEntry(f.key)!;
+      f.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, pendingAttention: ["permission-1"] } });
+    }
+    const now = Date.parse(ORPHAN_ADMITTED_AT);
+    for (const at of [now, now + SEAT_BACKGROUND_WAIT_MS, now + 60 * 60_000]) {
+      await expect(recoverDeadStructuredConversation(f.request, f.dependencies(at))).rejects.toBeInstanceOf(StructuredOrphanGraceError);
+      expect(processIdentityStatus(f.identity)).toBe("alive");
+    }
+    expect(f.spawnCalls()).toBe(0);
+  } finally { await f.cleanup(); }
+});
+
+test.each(["background shell", "open turn"] as const)("resuming an orphaned seat with a %s says why it waits and when it is tried again", async work => {
+  const f = await orphanedSeatFixture(`resume-${work.replace(" ", "-")}`, { activeTurnRef: "seat-turn",
+    records: work === "background shell" ? [...SEAT_SHELL, SEAT_TURN_END] : [SEAT_SHELL[0]] });
+  const observed = Date.parse(ORPHAN_ADMITTED_AT);
+  const resumeAt = (now: number) => dispatchStructuredControl({ path: "", conversationId: f.conversation.id, action: "resume" }, {
+    registry: f.registry, enabled: () => true, now: () => now, republish: async () => false, kick: () => {}, onResumed: () => {},
+    recover: request => recoverDeadStructuredConversation(request, { ...f.dependencies(now), deliverCutNotice: async () => {} }),
+  });
+  try {
+    const waiting = await resumeAt(observed);
+    const retryAt = new Date(observed + (work === "background shell" ? SEAT_BACKGROUND_WAIT_MS : ORPHANED_HOST_IN_FLIGHT_GRACE_MS)).toISOString();
+    expect(waiting).toMatchObject({ status: 503, body: { code: "orphaned-host-waiting", retryable: true, retryAt } });
+    const error = (waiting!.body as { error: string }).error;
+    expect(error).toContain(retryAt);
+    expect(error).toContain(work === "background shell" ? "background task seatshell" : "a turn not proven finished");
+    if (work === "open turn") return;
+    expect(await resumeAt(Date.parse(retryAt))).toMatchObject({ status: 200, body: { outcome: "resumed", spawned: true } });
+    expect(processIdentityStatus(f.identity)).toBe("dead");
+  } finally { await f.cleanup(); }
 });

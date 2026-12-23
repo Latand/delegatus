@@ -158,6 +158,8 @@ export type StageFindingSeverity = typeof STAGE_FINDING_SEVERITIES[number];
 export type StageFinding = { severity: StageFindingSeverity | null; text: string };
 
 export type StageVerdict = {
+  /** The final screenshots a passing visual check looked at. */
+  frames?: import("./verdict").RenderedFrame[];
   status: StageVerdictStatus;
   /** Explicit inability to proceed. Prose never classifies this state. */
   blocked?: boolean;
