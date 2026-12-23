@@ -45,6 +45,14 @@ export const STATE_LEASE_MAX_AGE_MS = 15 * 60_000;
 export class StateSnapshotChangedError extends Error {
   constructor() { super("controller snapshot changed; reconcile on the next pass"); }
 }
+/** One projected fact set per row, valid for one database file, one decode
+ * authority and one collection revision. */
+export type OwnerProjection<R> = { identity: string | null; authority: string; revision: number; rows: Map<string, { order: number; value: R }> };
+type OwnerRow = { row_key: string; row_order: number; value_json: string };
+/** The projected facts in the collection's own order. */
+export function projectedOwners<R>(projection: OwnerProjection<R>): R[] {
+  return [...projection.rows].sort(([left, a], [right, b]) => a.order - b.order || (left < right ? -1 : left > right ? 1 : 0)).map(([, row]) => row.value);
+}
 export class StatePatchRowBudgetExceededError extends Error {
   constructor(limit: number, attempted: number, collection: string, operation: string, key?: string) {
     const row = key === undefined ? "" : ` ${JSON.stringify(key.slice(0, 80))}`;
@@ -327,9 +335,17 @@ export interface StateBoundedTransaction<T> {
   delete(key: string): void;
 }
 
+/** Compiled statements one connection keeps, least recently used out first.
+ * Bun's own limit is 20. Two collections written in turn (a synced task and
+ * its link cursor) use 35, so each write compiled its statements again, and an
+ * INSERT into `state_rows` compiles the whole trigger graph (29 ms measured on
+ * a busy machine). */
+const CACHED_STATEMENTS = 128;
+
 function sqliteDatabase(): typeof import("bun:sqlite").Database {
   const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
   if (!sqlite) throw new Error("SQLite state stores require the Bun runtime");
+  (sqlite.Database as unknown as { MAX_QUERY_CACHE_SIZE: number }).MAX_QUERY_CACHE_SIZE = CACHED_STATEMENTS;
   return sqlite.Database;
 }
 
@@ -2673,6 +2689,13 @@ export class SqliteStateCollection<T> {
       WHERE row_key=? AND stageId=? AND historical=0 ORDER BY position DESC LIMIT 1`).all(key,stage);
   }
 
+  pipelineLaunchOwner(launchId: string): string | null {
+    const rows = sharedStateReadonlyDatabase(this.filename).query<{ row_key: string }, [string]>(
+      "SELECT row_key FROM pipeline_owner_refs WHERE kind IN ('launchId','archive:launchId') AND identity=? LIMIT 2",
+    ).all(launchId);
+    return rows.length === 1 ? rows[0]!.row_key : null;
+  }
+
   pipelineOwnerExists(identities: readonly [string, string][], live: boolean): boolean {
     return identities.some(([kind, identity]) => {
       const source = live ? kind === "srcConversationId" ? "conversationId" : kind === "srcPath" ? "agentPath" : null : null;
@@ -3015,20 +3038,90 @@ export class SqliteStateCollection<T> {
   }
 
   /** A synchronous guard needs a fresh snapshot but only a few facts from each
-   * row. Stream one statement, never load the full history into the list cache.
-   * An opaque row may still own a checkout, so reject the entire projection. */
-  projectOwners<R>(project: (record: T) => R): R[] {
+   * row. One read transaction pins the rows, so a commit made meanwhile shows at
+   * the next read and never fails this one. With `prior`, only the rows changed
+   * since it are decoded. An opaque row may still own a checkout, so reject the
+   * entire projection. */
+  projectOwners<R>(project: (record: T) => R, prior?: OwnerProjection<R>): OwnerProjection<R> {
     const context = this.refreshReadCache();
-    const rows: R[] = [];
-    for (const row of this.readDb.query<{ value_json: string }, [string]>(
-      "SELECT value_json FROM state_rows WHERE collection=? ORDER BY row_order, row_key",
-    ).iterate(this.options.collection)) {
-      const record = this.decodeRow(row.value_json);
-      if (record === null) throw new Error("cannot verify ownership of an unreadable state row");
-      rows.push(project(record));
+    const authority = JSON.stringify(context.authority ?? null);
+    this.readDb.exec("BEGIN");
+    try {
+      const next = this.resumeProjection(this.readDb, context, authority, prior, project, true);
+      if (!next.complete) for (const row of this.readDb.query<OwnerRow, [string]>(
+        "SELECT row_key, row_order, value_json FROM state_rows WHERE collection=? ORDER BY row_order, row_key",
+      ).iterate(this.options.collection)) this.projectOwner(next.projection, row, project, true);
+      this.readDb.exec("COMMIT");
+      this.assertReadContext(context);
+      return next.projection;
+    } catch (error) { rollbackQuietly(this.readDb); throw error; }
+  }
+
+  /** `projectOwners` for a cold history of gigabytes: a first read is paged and
+   * yields between pages, and an unreadable archived row is skipped as every
+   * other archive reader skips it. The caller names what its facts depend on,
+   * so a persisted projection survives changes that cannot alter them. */
+  async projectOwnersPaged<R>(project: (record: T) => R, prior?: OwnerProjection<R>, authority = ""): Promise<OwnerProjection<R>> {
+    const db = connectReadonlyDatabase(this.filename);
+    const context = this.refreshReadCache();
+    try {
+      db.exec("BEGIN");
+      const next = this.resumeProjection(db, context, authority, prior, project, false);
+      let order = -1, key = "";
+      while (!next.complete) {
+        const rows = db.query<OwnerRow, [string, number, number, string]>(`
+          SELECT row_key, row_order, value_json FROM state_rows
+          WHERE collection = ? AND row_order >= ? AND (row_order > ? OR row_key > ?)
+          ORDER BY row_order, row_key LIMIT 16
+        `).all(this.options.collection, order, order, key);
+        for (const row of rows) {
+          order = row.row_order; key = row.row_key;
+          this.projectOwner(next.projection, row, project, false, db);
+        }
+        if (!rows.length) break;
+        await yieldToRuntime();
+      }
+      db.exec("COMMIT");
+      if (databaseFileIdentity(this.filename) !== context.identity) throw new StateSnapshotChangedError();
+      return next.projection;
+    } catch (error) { rollbackQuietly(db); throw error; }
+    finally { db.close(); }
+  }
+
+  private projectOwner<R>(projection: OwnerProjection<R>, row: OwnerRow, project: (record: T) => R, strict: boolean, db?: Database): void {
+    const record = this.decodeRow(row.value_json, db);
+    if (record === null) {
+      if (strict) throw new Error("cannot verify ownership of an unreadable state row");
+      projection.rows.delete(row.row_key);
+    } else projection.rows.set(row.row_key, { order: row.row_order, value: project(record) });
+  }
+
+  /** The prior projection brought up to this transaction's revision, or an
+   * empty one to fill when its database, authority or change history no longer
+   * covers it. */
+  private resumeProjection<R>(db: Database, context: CollectionReadContext, authority: string, prior: OwnerProjection<R> | undefined,
+    project: (record: T) => R, strict: boolean): { projection: OwnerProjection<R>; complete: boolean } {
+    const meta = db.query<{ revision: number; change_floor: number }, [string]>(
+      "SELECT revision, change_floor FROM state_collections WHERE collection = ?").get(this.options.collection);
+    if (!meta) throw new Error(`SQLite state collection disappeared: ${this.options.collection}`);
+    const base = { identity: context.identity, authority, revision: meta.revision };
+    if (!prior || context.identity === null || prior.identity !== context.identity || prior.authority !== authority
+      || prior.revision > meta.revision || prior.revision < meta.change_floor) return { projection: { ...base, rows: new Map() }, complete: false };
+    if (prior.revision === meta.revision) return { projection: prior, complete: true };
+    const projection: OwnerProjection<R> = { ...base, rows: new Map(prior.rows) };
+    let changed = 0;
+    for (const row of db.query<{ row_key: string; row_order: number | null; value_json: string | null }, [string, number, number]>(`
+      SELECT c.row_key, r.row_order, r.value_json
+      FROM (SELECT DISTINCT row_key FROM state_changes WHERE collection = ?1 AND revision > ?2 AND revision <= ?3) c
+      LEFT JOIN state_rows r ON r.collection = ?1 AND r.row_key = c.row_key`)
+      .iterate(this.options.collection, prior.revision, meta.revision)) {
+      changed++;
+      if (row.value_json === null || row.row_order === null) projection.rows.delete(row.row_key);
+      else this.projectOwner(projection, { row_key: row.row_key, row_order: row.row_order, value_json: row.value_json }, project, strict, db);
     }
-    this.assertReadContext(context);
-    return rows;
+    // A revision without its change rows says nothing about what changed.
+    if (!changed) return { projection: { ...base, rows: new Map() }, complete: false };
+    return { projection, complete: true };
   }
 
   /** The rows under one key prefix whose top-level `field` is not `excluded`,

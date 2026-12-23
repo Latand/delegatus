@@ -224,12 +224,13 @@ test("a confirmed pre-turn refusal permits retry without treating it as an unres
   expect(attempt().cloud?.submissionUnresolved).toBe(false);
 });
 
-test.each(["poll", "readFinalMessage", "readDiff"] as const)("transient %s failures retain the receipt and durable retry budget", async operation => {
-  const { h, submits } = await fixture({ stages: operation === "readDiff" ? [{ ...stage, role: { roleId: "builder" }, access: "read-write" }] : undefined });
+// A failing diff export is retried instead of parked; engine.cloud.collect.test.ts covers it.
+test.each(["poll", "readFinalMessage"] as const)("transient %s failures retain the receipt and durable retry budget", async operation => {
+  const { h, submits } = await fixture();
   await submitted(h);
   let polls = 0;
   h.ports.cloudClient![operation] = async () => { polls++; throw new HostedCloudError("Cloud unavailable", "unavailable"); };
-  for (const [failures, delay] of [[1, 2000], [2, 4000]] as const) {
+  for (const [failures, delay] of [[1, 30_000], [2, 120_000]] as const) {
     if (operation === "poll" && failures === 2) {
       const child = spawnSync(process.execPath, [path.join(process.cwd(), "src/lib/pipelines/fixtures/cloudStageRestart.ts"), lane().id,
         "poll-unavailable", h.ports.now()], { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, encoding: "utf8" });
@@ -253,9 +254,8 @@ test.each(["poll", "readFinalMessage", "readDiff"] as const)("transient %s failu
   expect(attempt().cloud?.fallbackEligible).toBe(false);
   const receipt = attempt().cloud!.taskId, n = attempt().n;
   if (operation === "poll") h.ports.cloudClient!.poll = async () => ({ state: "completed", model: "gpt-6.1-sol" });
-  else if (operation === "readFinalMessage") h.ports.cloudClient!.readFinalMessage = async () => ({ message: pass, model: "gpt-6.1-sol" });
-  // A diff retry is exercised against real Git by the builder checks below.
-  if (operation !== "readDiff") {
+  else h.ports.cloudClient!.readFinalMessage = async () => ({ message: pass, model: "gpt-6.1-sol" });
+  {
     const child = spawnSync(process.execPath, [path.join(process.cwd(), "src/lib/pipelines/fixtures/cloudStageRestart.ts"), lane().id], {
       env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, encoding: "utf8" });
     expect(child.status).toBe(0); expect(JSON.parse(child.stdout).taskId).toBe(receipt);
@@ -486,12 +486,15 @@ for (const [id, refuseHook, exhaustedWriter, diffOutage, lateWriter] of [["build
     if (diffOutage) {
       const readDiff = h.ports.cloudClient!.readDiff;
       h.ports.cloudClient!.readDiff = async () => { throw new HostedCloudError("Cloud diff unavailable", "unavailable"); };
-      for (const delay of [2000, 4000, 0]) { await step(h); h.advanceWallClock(delay); }
+      for (const delay of [2000, 4000, 8000]) { await step(h); h.advanceWallClock(delay); }
       await step(h);
-      expect(lane().state).toBe("needs_decision"); expect(h.spawnInputs).toHaveLength(0);
+      // A finished turn whose export fails is not parked; it is exported again.
+      expect(lane().state).toBe("running"); expect(h.spawnInputs).toHaveLength(0);
+      expect(attempt().cloud).toMatchObject({ phase: "polling", save: { completed: true } });
+      expect(attempt().cloud?.save?.failures).toBeGreaterThanOrEqual(3);
       expect(attempt().cloud?.fallback).toBeUndefined(); expect(submits).toHaveLength(1);
       h.ports.cloudClient!.readDiff = readDiff;
-      expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+      h.advanceWallClock(5 * 60_000);
     }
     const record = lane(), current = record.runs[0]!.attempts.at(-1)!;
     const previous = { ...structuredClone(current), n: 1, state: "passed" as const, cloud: undefined,

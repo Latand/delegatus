@@ -32,6 +32,8 @@ work identically for live and deleted checkouts:
    repo is the path prefix before the first `worktrees`/`.worktrees` segment;
    specialized `.claude`/`.codex` containers are left to #2/#4. The
    first container wins, so a worktree-of-a-worktree groups under the outermost repo.
+   `worktreeFromSharedCheckout` follows it: the checkouts `scripts/stage-checkout.ts`
+   lends, at `<repo>/.git/delegatus-checkouts/<name>`.
 4. `worktreeFromCodexPath` — Codex worktrees at `~/.codex/worktrees/<hash>/<Repo>`
 
 Only then the **disk-dependent** resolvers, as fallbacks:
@@ -210,7 +212,7 @@ hook's `types`, `eslint`, `touched tests`, `Linux tests`, `Linux backend` and
 (`scripts/dg-run-step.ts`, §8.15) and never fall back here.
 The privacy scan of the SSH client runs on the capture first, and its refusal
 sends nothing. Each launch passes dg-run an explicit `--queue-timeout` sized
-from the runner's reported queue depth (10 to 45 minutes) and a `--timeout`
+from the runner's reported queue depth (10 to 90 minutes) and a `--timeout`
 from what is left of the publication deadline. The queue wait is credited to
 the CPU wait ledgers like a CPU admission wait, so it never shortens the run.
 Without a remote verdict a step ends with `gate-runner: no
@@ -253,17 +255,24 @@ variable the project's instruction files name". Here that is `LLV_STATE_DIR`:
 besides HOME, XDG_CONFIG_HOME and TMPDIR, isolate `LLV_STATE_DIR` for every
 test run.
 
-Keep the stage's `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR` and `GOMODCACHE` when
+Keep the stage's `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `GOMODCACHE`,
+`GOCACHE` and `GOTOOLCHAIN` when
 isolating HOME or the XDG directories. Use the shared package caches in place and leave
 uv at its default link mode. Never copy a cache into scratch. A check that
-needs a clean cache can explicitly set its own cache directory under TMPDIR and record that
-choice in its report. If a check modifies installed files, use
+needs a clean cache can set an empty cache under the check directory, remove it
+when the check and its subprocesses finish, and record the choice in its report.
+If a check modifies installed files, use
 `UV_LINK_MODE=copy` for that environment only. A restricted stage that needs
-to install can explicitly select a cache under TMPDIR.
+to install can select a writable cache under the check directory.
 
-Reuse one scratch copy of large state across probes. Use a Git worktree for
-repository probes, or hardlink files that each probe only reads. Delete each
-probe directory as soon as its run and subprocesses finish.
+Never copy the repository into scratch. `bun scripts/stage-checkout.ts <commit>`
+prints a clean checkout shared by every stage on the machine, for reading and
+running only; `--edit <commit>` prints a private one, removed when the stage ends.
+Start a dg-run job with `bun scripts/stage-checkout.ts --job [<commit>] -- dg-run
+[options] -- <command>`: it freezes the working tree (or the commit) as hard links
+to the shared checkout and removes that source when the job ends. No `-C`.
+Reuse one scratch copy of large state across probes, or hardlink files that each
+probe only reads. Delete each probe directory as soon as its run finishes.
 
 ## This repository is public — publication surfaces carry no identities
 
@@ -443,6 +452,13 @@ an issue adds a case to it:
 The committed `evidence/**/*.json` files are the record and stay, including the
 ones whose driver is gone. Do not name a new file after your issue number; a
 driver whose only caller is the issue that wrote it is dead the day it merges.
+
+A frame reaches a public pull request only when a driver recorded taking it
+from a fixture (`docs/design/pull-request-frames.md`). Keep `LLV_EVIDENCE_DIR`
+set while a driver runs, list its files unchanged, launch browsers through the
+harness's `caseChromium`, and pass `outsideData: true` to
+`serveEvidenceFixture` when a case fills the fixture from a file outside the
+repository. New drivers are listed in `scripts/capture-drivers.json`.
 
 A visual critic frames product screens through the kanban board driver
 (`src/components/kanban/kanbanBoard.browser.test.tsx`), the conversation-window

@@ -363,27 +363,39 @@ test("dg-run's queue budget comes from the runner's queue depth and its executio
     statusLoad: '"regular_slots":4,"regular_jobs":4,"light_slots":6,"light_jobs":0,"queue":{"regular":6,"light":0}' });
   expect(deep.error).toBeNull();
   // 60 s left: a 6 s margin, all of the remaining 54 s to run.
-  expect(deep.runs.map(budgets)).toEqual([{ queue: 1_440_000, timeout: 54_000 }]);
-  expect(deep.log.slice(deep.log.indexOf("list"))).toEqual(["list", "list", "status", "run queue=1440 timeout=54"]);
-  expect(deep.stepLog("types")).toContain("gate-runner: dg-run budgets: queue up to 1440s for a regular slot (regular 4/4 running, 6 queued), run up to 54s; the queue wait is excluded from the execution budget; a caller's own timeout must exceed 1494s");
+  expect(deep.runs.map(budgets)).toEqual([{ queue: 4_320_000, timeout: 54_000 }]);
+  expect(deep.log.slice(deep.log.indexOf("list"))).toEqual(["list", "list", "status", "run queue=4320 timeout=54"]);
+  expect(deep.stepLog("types")).toContain("gate-runner: dg-run budgets: queue up to 4320s for a regular slot (regular 4/4 running, 6 queued), run up to 54s; the queue wait is excluded from the execution budget; a caller's own timeout must exceed 4374s");
 }, 120_000);
 
 test("the queue budget grows with the runner's queue depth within a floor and a ceiling, and the execution budget keeps what is left of the deadline", () => {
   const load = (running: number, slots: number, queued: number) => ({ running, slots, queued });
-  // Empty: a slot is free, so only the floor applies.
-  expect(queueBudget(load(0, 4, 0), false)).toEqual({ ms: QUEUE_FLOOR_MS, basis: "regular 0/4 running, 0 queued" });
-  expect(queueBudget(load(3, 4, 0), false).ms).toBe(QUEUE_FLOOR_MS);
+  // Empty: a slot is free, so only the one job length of headroom applies.
+  expect(queueBudget(load(0, 4, 0), false)).toEqual({ ms: TYPICAL_JOB_MS.regular, basis: "regular 0/4 running, 0 queued" });
+  expect(queueBudget(load(3, 4, 0), false).ms).toBe(TYPICAL_JOB_MS.regular);
   // Full with nobody queued: one wave ahead and one of headroom.
   expect(queueBudget(load(4, 4, 0), false).ms).toBe(2 * TYPICAL_JOB_MS.regular);
   // Deep: six queued behind four running slots fill them twice.
   expect(queueBudget(load(4, 4, 6), false)).toEqual({ ms: 3 * TYPICAL_JOB_MS.regular, basis: "regular 4/4 running, 6 queued" });
-  expect(queueBudget(load(4, 4, 6), false).ms).toBe(24 * 60_000);
+  expect(queueBudget(load(4, 4, 6), false).ms).toBe(72 * 60_000);
   // Very deep: the ceiling bounds it.
   expect(queueBudget(load(4, 4, 40), false).ms).toBe(QUEUE_CEILING_MS);
-  expect(QUEUE_CEILING_MS).toBe(45 * 60_000);
-  // Light slots use their own length; a short queue still gets the floor.
+  expect(QUEUE_CEILING_MS).toBe(90 * 60_000);
+  // Light slots use their own length; a free one still gets the floor.
   expect(queueBudget(load(6, 6, 12), true)).toEqual({ ms: 4 * TYPICAL_JOB_MS.light, basis: "light 6/6 running, 12 queued" });
-  expect(queueBudget(load(6, 6, 0), true).ms).toBe(QUEUE_FLOOR_MS);
+  expect(queueBudget(load(6, 6, 0), true).ms).toBe(2 * TYPICAL_JOB_MS.light);
+  expect(queueBudget(load(5, 6, 0), true).ms).toBe(QUEUE_FLOOR_MS);
+  // Measured on 2026-12-23: behind 39 light jobs a request moved 18 places in
+  // 1354 s, so its turn comes after about 49 minutes. The budget covers that
+  // pace with a quarter to spare, and the ceiling does not cut it.
+  const measured = queueBudget(load(6, 6, 39), true);
+  expect(measured).toEqual({ ms: 64 * 60_000, basis: "light 6/6 running, 39 queued" });
+  expect(measured.ms).toBeGreaterThan(1.25 * 39 * (1_354_000 / 18));
+  expect(measured.ms).toBeLessThan(QUEUE_CEILING_MS);
+  // The same day two regular steps behind 12 jobs reached places 1 and 2 after
+  // 2400 s, when a budget of that length ended their wait: about 10 places in
+  // 40 minutes. The budget covers all 12 at that pace.
+  expect(queueBudget(load(6, 6, 12), false).ms).toBeGreaterThan(12 * (2_400_000 / 10));
   expect(queueBudget(undefined, true)).toEqual({ ms: QUEUE_UNKNOWN_MS, basis: "light queue depth unknown" });
 
   // The load comes from dg-run's status record, per slot class; a record
@@ -399,14 +411,15 @@ test("the queue budget grows with the runner's queue depth within a floor and a 
 
   const deep = queueBudget(load(4, 4, 6), false);
   // Without a deadline dg-run still gets explicit budgets, never its three-hour default.
-  expect(launchBudgets({ reserveMs: 0 }, deep, true, 0)).toEqual({ queueSeconds: 1440, timeoutSeconds: 3600, basis: deep.basis, credited: true });
+  expect(launchBudgets({ reserveMs: 0 }, deep, true, 0)).toEqual({ queueSeconds: 4320, timeoutSeconds: 3600, basis: deep.basis, credited: true });
   // A credited queue moves every deadline around the run, so the run keeps
   // all of what is left (less the finish margin) however long the queue is.
-  expect(launchBudgets({ deadline: 600_000, reserveMs: 480_000 }, deep, true, 0)).toEqual({ queueSeconds: 1440, timeoutSeconds: 585, stopAt: 585_000, basis: deep.basis, credited: true });
+  expect(launchBudgets({ deadline: 600_000, reserveMs: 480_000 }, deep, true, 0)).toEqual({ queueSeconds: 4320, timeoutSeconds: 585, stopAt: 585_000, basis: deep.basis, credited: true });
   // Without a ledger the queue comes out of the deadline and leaves the
   // execution reserve, at most half of what is left.
   expect(launchBudgets({ deadline: 600_000, reserveMs: 480_000 }, deep, false, 0)).toEqual({ queueSeconds: 292, timeoutSeconds: 585, stopAt: 585_000, basis: deep.basis, credited: false });
-  expect(launchBudgets({ deadline: 3_600_000, reserveMs: 480_000 }, deep, false, 0)).toMatchObject({ queueSeconds: 1440, timeoutSeconds: 3585 });
+  expect(launchBudgets({ deadline: 3_600_000, reserveMs: 480_000 }, deep, false, 0)).toMatchObject({ queueSeconds: 3105, timeoutSeconds: 3585 });
+  expect(launchBudgets({ deadline: 7_200_000, reserveMs: 480_000 }, deep, false, 0)).toMatchObject({ queueSeconds: 4320, timeoutSeconds: 7185 });
   for (const credited of [true, false]) {
     expect(launchBudgets({ deadline: 2_000, reserveMs: 480_000 }, deep, credited, 0)).toEqual({ cause: "the publication deadline leaves 2s, too little to queue and run" });
     expect(launchBudgets({ deadline: 0, reserveMs: 0 }, deep, credited, 5_000)).toEqual({ cause: "the publication deadline leaves 0s, too little to queue and run" });
@@ -424,11 +437,11 @@ test("a job that queues past the publication deadline still gets its whole run: 
   expect(queued.placed).toContain("probe types ran");
   expect(queued.elapsed).toBeGreaterThan(10_000);
   expect(queued.runs).toHaveLength(1);
-  expect(budgetsOf(queued.runs[0]!).queue).toBe(1440);
-  expect(queued.receipts).toMatchObject([{ exit: 0, queueTimeout: 1440, queueBasis: "regular 4/4 running, 6 queued", queueCredited: true }]);
+  expect(budgetsOf(queued.runs[0]!).queue).toBe(4320);
+  expect(queued.receipts).toMatchObject([{ exit: 0, queueTimeout: 4320, queueBasis: "regular 4/4 running, 6 queued", queueCredited: true }]);
   const progress = queued.stepLog("types").split("\n").filter(line => line.startsWith("gate-runner: queued "));
   expect(progress.length).toBeGreaterThanOrEqual(4);
-  expect(progress[0]).toMatch(/^gate-runner: queued \d+s of up to 1440s for a regular slot \(regular 4\/4 running, 6 queued at launch; last: waiting for an earlier eligible request, regular queue #2, waited 0s, job \w+\)$/);
+  expect(progress[0]).toMatch(/^gate-runner: queued \d+s of up to 4320s for a regular slot \(regular 4\/4 running, 6 queued at launch; last: waiting for an earlier eligible request, regular queue #2, waited 0s, job \w+\)$/);
   // No progress line once the job runs.
   const log = queued.stepLog("types");
   expect(log.lastIndexOf("gate-runner: queued ")).toBeLessThan(log.indexOf("gate-runner: dg-run: running on "));

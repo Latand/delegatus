@@ -131,8 +131,10 @@ that launch proof; status must match the persisted execution instance and mount.
 Each operation opens and closes its own socket and native auth client under a
 deadline. Mutating RPCs are sent once. An unanswered launch remains ambiguous;
 the pipeline refuses automatic resubmission. Diff retrieval is available behind
-the interface, with 3,072-byte chunks, canonical base64, a 16 MiB bound and a
-cloud-computed SHA-256 checked before returning any patch. It includes new,
+the interface: the container compresses the patch, which arrives in 6,000-byte
+chunks (inside the 8,192-byte command output cap) as canonical base64, with a
+16 MiB bound on the expanded patch and a cloud-computed SHA-256 checked before
+returning it. It includes new,
 unignored files with intent-to-add and reads all changes relative to the
 accepted head. It launches no follow-up model turn. Writable stages leave their
 changes uncommitted for the lane controller.
@@ -184,9 +186,12 @@ validate the same stage contract. `controllerPass.ts` indexes the next poll and
 deadline so waiting cloud work does not trigger a whole-store scan.
 
 Submission and polls run in bounded controller jobs outside the lane mutation
-lease. Delays grow from two seconds to thirty seconds. A persisted thirty minute
-deadline spans restarts. Ordered input submission uses the remaining stage
-budget; jobs that poll or read results have an additional thirty second deadline.
+lease. Delays grow from two seconds to thirty seconds. A persisted deadline spans
+restarts: thirty minutes from admission, replaced for Codex Cloud by the
+observation limit once a task receipt arrives (see "How long a task is
+observed"). Ordered input submission uses the remaining stage budget; jobs that
+poll or read results have an additional thirty second deadline.
+The diff export of a finished turn has its own limits (see below).
 The Viewer tick never sleeps waiting for cloud work. This change claims no
 performance gain. The clean accepted head must match the published branch before
 submission and completion. Internal, released or moved lanes fail. A first Cloud stage publishes the
@@ -198,9 +203,10 @@ Confirmed failed Codex Cloud turns, missing environments, Cloud limits and
 exhausted availability retries stop with the original reason. Running locally
 requires an explicit runtime override. Claude Cloud retains its existing visible
 fallback to the same stage locally once.
-Transport reads retry at two and four seconds, retaining the task receipt and a
-durable limit of three failures. Exhausted reads and an expired observation
-budget park with the original receipt; they never authorize local execution.
+A failed read of a task retries with the receipt under a durable limit of three
+failures: after 30 seconds and two minutes for Codex Cloud, two and four seconds
+for Claude Cloud. Exhausted reads and a reached limit park with the original
+receipt; they never authorize local execution.
 A poll confirms failure only for a provider turn marked failed or interrupted,
 with an absent error or an error object containing a nonempty message. An error
 on another status or a malformed error parks with the receipt. A confirmed failed
@@ -253,6 +259,35 @@ or account credential is needed for these checks.
 fingerprints, explicit importer paths, raw check exit codes and repeated
 whole-file observations on the implementation and its starting revision.
 
+## How long a task is observed (#4773)
+
+A Codex Cloud turn that is still running is not a reason to park. The receipt of
+a submitted task moves `cloud.deadlineAt` to `CLOUD_CODEX_TURN_LIMIT_MS`, four
+hours, for readers and writers alike; `retry-stage` grants the same span to the
+task it observes again. Preparation and submission keep the thirty minute budget,
+and Claude Cloud keeps its own limits.
+
+The limit decides only what a "still running" answer means. A task with a
+receipt is read once more however late, so a turn that completed while the
+Viewer was down, or during the read that crossed the limit, is collected, and a
+provider failure keeps its own reason. A "still running" answer at or after the
+limit parks the lane with the limit's time, the task id and the fact that the
+remote task may still be running.
+
+A failed read of a held task says nothing about the turn. A provider outage
+(including a failed handshake), the job's own read timeout, a session deadline
+and this controller's `controller snapshot changed` are retried on the same
+attempt and task, after 30 seconds and then two minutes; the third consecutive
+failure parks with its reason. A successful read clears the count. None of these
+submits a second task. A snapshot that moves before the submission is dispatched
+retries it under the same three-failure limit, and one that moves while a saved
+diff is applied defers the apply to the next pass.
+
+The stage read reports `remoteTurn` for an unsettled Codex Cloud attempt with a
+task: `state`, the provider's last answer (`pending`, `completed` or `failed`);
+`readAt`, when it was read; and `limitAt`. A running turn has a recent `readAt`.
+An old or missing one means the reads are not getting through.
+
 ## Deferred registry connect and execution identity
 
 A ready ASB configuration can create a thread whose runtime environment has not
@@ -282,3 +317,59 @@ its actual execution place and failure reason. A receiptless unresolved
 submission reports `unknown`; a legacy failed submission without explicit
 no-work proof also remains `unknown`. The board labels a retained
 fallback as local after a Cloud failure, including the cause in the stage pane.
+
+## Saving a finished turn's diff (#4797)
+
+A Codex Cloud builder's work exists only in its hosted container until the diff
+is exported, and the container does not outlive the turn for long. The thread
+record cannot replace it: agents edit through shell commands, which the record
+holds as `commandExecution` text, and three live threads held no `fileChange`
+item among 495, 924 and 278 items. Recorded commands are never replayed.
+
+So the diff is saved as soon as the turn is terminal (completed, failed or
+interrupted). `saveCloudDiff` exports it, `prepareCloudPatch` verifies it against
+the accepted head, and `cloud.patch` records its digest and tree. It is written
+once per task and head. Saving applies and commits nothing.
+
+| How the turn's end is reached | Who saves |
+| --- | --- |
+| The running stage polls it | The stage job, before it reads the final message, so a refusal there cannot lose the diff |
+| The stage wait limit passed, the lane is parked for any reason, or it is paused | The held-task watcher, on each controller visit to the lane |
+| Delegatus restarted | Either of the above, from the durable receipt and `cloud.save` |
+
+The watcher serves only the current attempt of a `paused` or `needs_decision`
+lane that still owns its task: not closed, not hidden, not abandoned, with its
+account still in the project pool. It watches until 24 hours after the stage
+wait limit.
+
+**Time limits.** The export's duration grows with the patch: a measured live
+export of 132 KB took 31 s, 28 s of it in 44 sequential reads of 3,072 bytes.
+Compression and larger chunks reduce the reads. Each step (the setup, then every
+chunk) has 3 minutes and the deadline restarts when a chunk arrives; one export
+has a 60 minute ceiling; a container command has 2 minutes.
+
+**Failures.** `cloud.save` keeps the failure count, the next time due, whether
+the turn is known to have completed and, once watching stops, why. An outage or a
+timeout is retried with backoff up to 5 minutes. While a completed turn's export
+is outstanding the lane stays `running` past the stage wait limit, and its state
+detail says so. Watching stops after five consecutive `environment_offline`
+refusals, or five refusals that are not outages. The lane then parks with a refusal that
+names the task.
+
+**Collecting.** `retry-stage` or `resume` uses a saved diff without touching the
+container. `readFinalMessage` reads the thread record; its one container use is
+the head check, which an offline container skips. Applying keeps its existing
+guards. The stage read reports `diffSaved` for a saved, unapplied diff.
+
+A turn whose submission was interrupted before a task id was recorded cannot be
+observed, and Claude Cloud keeps its own export in the session transcript; the
+watcher does not apply to it.
+
+### Leaving cloud custody
+
+A task that has an id keeps custody for the runtime that owns it. After
+`override-stage` moves the stage to another runtime, `retry-stage` records the
+old task as abandoned (`cloud.submissionAbandoned`, shown as `custodyReleased`
+in the stage read) and starts attempt N+1 on the stage's current runtime. The
+remote task is never polled again and its result is ignored. Without an
+override, `retry-stage` keeps collecting from the original task.
