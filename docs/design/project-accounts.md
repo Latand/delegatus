@@ -29,7 +29,8 @@ account itself.
   and its row says why. For a Claude sign-in without its token or its plan that
   rule sits in the selector itself, so a launch passes over the account too, and
   a refusal with no account left names the sign-ins to repair, one whose
-  credentials are gone included. A sign-in that could not be read is not named;
+  credentials are gone included, also while another allowed account waits for its
+  limit to reset. A sign-in that could not be read is not named;
   naming it by hand still works. "Subscription ended" needs an earlier reading that
   named a paid plan. An account with no reading says "No data".
 - "No work is running on Claude accounts" names its engine and stands only when

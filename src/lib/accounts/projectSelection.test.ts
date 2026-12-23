@@ -510,6 +510,22 @@ test("a refusal names the permitted sign-ins that are gone or lack a token or a 
   expect(select([], [binding(unread)])).toEqual({ kind: "unavailable", allowedAccountIds: [unread] });
 });
 
+test.each(["bound", "unbound"] as const)("a %s pool whose other account is at its limit names the sign-in to repair and keeps the reset", pool => {
+  const reset = Math.floor(NOW / 1_000) + 3_600;
+  const select = (lacking: Partial<SelectionAccount>, over: Partial<Parameters<typeof selectProjectAccount>[0]> = {}) => selectProjectAccount({
+    project: ATLAS, engine: "claude", accounts: [{ id: RESERVED, authPresent: true, ...lacking }, { id: SPARE, authPresent: true }],
+    observations: [observation(SPARE, 100, reset)], bindings: pool === "bound" ? [binding(RESERVED), binding(SPARE)] : [], inactiveIds: [], now: NOW, ...over });
+  const full = { kind: "exhausted" as const, resetsAt: reset, allowedAccountIds: [RESERVED, SPARE] };
+  for (const missing of [{ credentialGap: "no_subscription" }, { credentialGap: "signed_out" }, { authPresent: false, credentialState: "absent" }] as const) {
+    expect(select(missing)).toEqual({ ...full, signInAgain: [RESERVED] });
+    /* Work held to the full account waits for that one, whatever the other lacks. */
+    expect(select(missing, { requestedId: SPARE, requireCapacity: true })).toEqual({ ...full, allowedAccountIds: [SPARE] });
+    expect(select(missing, { inactiveIds: [RESERVED] })).toEqual({ ...full, allowedAccountIds: [SPARE] });
+  }
+  for (const credentialState of ["unknown", "unsafe"] as const) expect(select({ authPresent: false, credentialState })).toEqual(full);
+  expect(select({}, { observations: [observation(RESERVED, 100, reset + 60), observation(SPARE, 100, reset)] })).toEqual(full);
+});
+
 test("fallback placement keeps ongoing work while new launches return to a primary", () => {
   const input = { project: ATLAS, engine: "claude" as const,
     observations: [observation(RESERVED, 0), observation(SPARE, 70)],

@@ -689,10 +689,10 @@ export function projectAccountRefusalDetail(
   if (resolution.kind === "not_allowed") {
     return `${engine} account ${resolution.accountId} is not allowed on project ${project} (${allowed})`;
   }
+  const signIn = resolution.signInAgain?.length ? `; sign in again: ${resolution.signInAgain.join(", ")}` : "";
   if (resolution.kind === "exhausted") {
     const reset = resolution.resetsAt === null ? "unknown" : new Date(resolution.resetsAt * 1_000).toISOString();
-    return `no allowed ${engine} account has capacity for project ${project} (${allowed}); resetsAt=${reset}`;
+    return `no allowed ${engine} account has capacity for project ${project} (${allowed}); resetsAt=${reset}${signIn}`;
   }
-  const signIn = resolution.signInAgain?.length ? `; sign in again: ${resolution.signInAgain.join(", ")}` : "";
   return `no allowed ${engine} account is available for project ${project} (${allowed})${signIn}`;
 }

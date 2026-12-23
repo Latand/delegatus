@@ -119,9 +119,10 @@ export type ProjectAccountSelection =
       engine's own default account stands. */
   | { kind: "available"; accountId: string | null }
   | { kind: "not_allowed"; accountId: string; allowedAccountIds: string[] }
-  | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[] }
   /** `signInAgain`: the consulted accounts whose sign-in is known to be gone
-      or to lack its token or its plan, so a refusal can say which to repair. */
+      or to lack its token or its plan, so a refusal can say which to repair.
+      Beside an exhausted account that repair ends the wait before the reset. */
+  | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[]; signInAgain?: string[] }
   | { kind: "unavailable"; allowedAccountIds: string[]; signInAgain?: string[] }
   /** The account the work names is hidden by the operator («Сховати»). Never
       substituted: the work waits until somebody names another account or
@@ -275,9 +276,9 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
   );
   if (selected.kind === "available") return selected;
   const consulted = requestedId ? [requestedId] : (allowed ?? permitted.map((account) => account.id)).filter((id) => !inactive.has(id));
-  if (selected.kind === "exhausted") return { kind: "exhausted", resetsAt: selected.resetsAt, allowedAccountIds: consulted };
   const signInAgain = permitted.filter((account) => signInMissing(account) && consulted.includes(account.id)).map((account) => account.id);
-  return { kind: "unavailable", allowedAccountIds: consulted, ...(signInAgain.length ? { signInAgain } : {}) };
+  const refused = { allowedAccountIds: consulted, ...(signInAgain.length ? { signInAgain } : {}) };
+  return selected.kind === "exhausted" ? { kind: "exhausted", resetsAt: selected.resetsAt, ...refused } : { kind: "unavailable", ...refused };
 }
 
 /**

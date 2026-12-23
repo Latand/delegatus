@@ -438,6 +438,14 @@ test("the refusal wording names capacity, the project and the accounts it may us
     ATLAS,
   )).toBe(`no allowed claude account has capacity for project ${ATLAS} (allowed claude accounts: ${RESERVED}); resetsAt=unknown`);
 
+  /* One allowed account is full and the other needs a sign-in, which ends the
+     wait sooner. The start of the sentence is what a parked stage reads back. */
+  expect(projectAccountRefusalDetail(
+    { kind: "exhausted", resetsAt: Date.parse("2026-08-30T11:00:00.000Z") / 1_000, allowedAccountIds: [RESERVED, SHARED], signInAgain: [SHARED] },
+    "claude",
+    ATLAS,
+  )).toBe(`no allowed claude account has capacity for project ${ATLAS} (allowed claude accounts: ${RESERVED}, ${SHARED}); resetsAt=2026-08-30T11:00:00.000Z; sign in again: ${SHARED}`);
+
   expect(projectAccountRefusalDetail(
     { kind: "unavailable", allowedAccountIds: [] },
     "codex",
