@@ -9,7 +9,8 @@ let reads = 0;
 try {
   const catalog = capped ? [1, 2, 3].map(n => ({ ...entry, path: `${entry.path}-${n}` })) : [entry];
   if (mode.endsWith("seed")) await store.search(catalog, "orchard", { readText: async () => { reads++; return { title: "Title", firstPrompt: "Orchard" }; } });
-  const matches = await store.search(capped ? catalog.slice(-2) : catalog, "orchard", { readText: async () => { throw new Error("restart reopened a retained transcript"); } });
+  if (mode.endsWith("prepare")) await store.prepare(catalog, { readText: async () => { reads++; return { title: "Title", firstPrompt: "Orchard" }; } });
+  const matches = await store.search(capped ? catalog.slice(0, 2) : catalog, "orchard", { readText: async () => { throw new Error("restart reopened a retained transcript"); } });
   const db = new Database(filename, { readonly: true });
   try {
     const retained = db.query<{ rows: number }, []>("SELECT rows FROM meta").get()!.rows;

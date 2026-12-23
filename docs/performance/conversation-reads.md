@@ -92,12 +92,10 @@ normalized title/prompt/project text inside SQLite. Prompt text stays out of
 JavaScript on a warm query. Only matching entries reach cursor pagination and
 page-sized filesystem stats.
 
-The cache retains up to 50,000 entries and 512 MiB of accounted payload, evicting
-the oldest eligible hydration records. During a sweep, a temporary path table
-protects identities not yet visited, so inserting an early miss cannot evict a
-later hit. The database file has a 262,144-page ceiling (1 GiB with 4 KiB pages);
-SQLite also owns its WAL and shared-memory companions. A batch matches before
-eviction, so exceeding a cache limit keeps results complete. One global owner
+The cache retains up to 100,000 entries and 1.5 GiB of accounted payload; see
+"The search cache stops rewriting itself" below for what happens above that.
+The database file has a 524,288-page ceiling (2 GiB with 4 KiB pages);
+SQLite also owns its WAL and shared-memory companions. One global owner
 per state directory serializes up to 64 admitted searches. A queued request
 can cancel before dispatch; active cancellation closes its reads before
 returning. Foreground search, including queue time, has an 11-second deadline;
@@ -220,3 +218,43 @@ starting, failed after 29.75 seconds.
 The rows cover an idle event loop and one blocked 40% of the time, over
 the same corpus and scan length. Every failed call used two attempts; every
 answer after the change used one.
+
+## The search cache stops rewriting itself, 2026-12-23
+
+Production's catalog had grown to 31,569 conversations with about 685 MB of
+text, above the former 512 MiB limit. Preparation runs in searches of 24 rows,
+and only those 24 were protected from eviction, so each pass evicted rows that
+it or the next pass needed and wrote them again: about 370 GB a day.
+
+The limits are now 100,000 entries, 1.5 GiB of text and 2 GiB of pages, and a
+catalog above them no longer cycles. A pass goes through the catalog newest
+first and is the only one that evicts: first conversations that left the
+catalog, then ones older than the row being stored. A row that finds no room is
+matched from its transcript and not written. A search stores a missing row only
+while there is room. Preparation also leaves the title and project of a valid
+row alone; it used to put the catalog's values back over the registry titles
+that every search then wrote again.
+
+Measured at 1/16 of the production size, transcripts of 12–34 KB, three rounds
+of base and candidate in turn on one machine (load1 7.5–16). Rows and bytes are
+per pass and equal in all rounds; bytes are all `write` calls of the process,
+WAL and checkpoints included; times are medians. "Same limit" is the former
+code with the new limit, to separate the two changes.
+
+| Catalog, unchanged since the last pass | Rows written | Rows evicted | MB written | Pass, ms | Full search, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,200 rows, fits both limits: before | 0 | 0 | 0 | 7 | 56 |
+| 1,200 rows: after | 0 | 0 | 0 | 6 | 49 |
+| 1,973 rows, today's proportion: before | 1,973 | 1,973 | 106 | 1,331 | 470 |
+| 1,973 rows: after | 0 | 0 | 0 | 11 | 91 |
+| 5,600 rows, a third above the new limit: before | 5,600 | 5,600 | 302 | 3,640 | 3,089 |
+| 5,600 rows: before, same limit | 5,600 | 5,600 | 306 | 3,923 | 1,146 |
+| 5,600 rows: after | 0 | 0 | 0.03 | 506 | 693 |
+
+A pass that found 33 new or changed conversations above the limit wrote 33
+rows, evicted 31 and wrote 2.4 MB; the former code with the same limit wrote
+5,574 rows and 313 MB.
+
+An existing file is kept as it is: no schema change and no rebuild. The first
+pass adds the conversations that are missing, and the file grows with the
+catalog. An earlier release opens the grown file and trims it to its own limit.

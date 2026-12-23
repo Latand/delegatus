@@ -71,11 +71,11 @@ test("byte and entry eviction preserve complete results above either ceiling", a
       const plans = [
         db.query(`EXPLAIN QUERY PLAN ${conversationSearchMatchSql(1)}`).all('["orchard"]', row(0).path),
         db.query(`EXPLAIN QUERY PLAN ${conversationSearchMatchSql(3)}`).all('["orchard"]', row(0).path, row(0).path, row(1).path),
-        db.query("EXPLAIN QUERY PLAN SELECT bytes FROM texts ORDER BY seq,path LIMIT 24").all(),
+        db.query("EXPLAIN QUERY PLAN SELECT seq,path FROM texts WHERE (seq,path)>(?,?) ORDER BY seq,path LIMIT 500").all(-1, ""),
       ];
       expect(JSON.stringify(plans[0])).toContain("sqlite_autoindex_texts_1");
       expect(JSON.stringify(plans[1])).toContain("sqlite_autoindex_texts_1");
-      expect(JSON.stringify(plans[2])).toContain("text_eviction");
+      expect(JSON.stringify(plans[2])).toContain("SEARCH texts USING COVERING INDEX text_eviction");
     } finally { db.close(); }
   }
 });
@@ -104,6 +104,109 @@ test("repeated searches retain future cached rows while misses are hydrated", as
       expect(totals.bytes).toBeLessThanOrEqual(limits.bytes);
     } finally { after.close(); }
   }
+});
+
+/** Commits another connection sees, and what is cached. */
+function watch(filename: string) {
+  const db = new Database(filename, { readonly: true });
+  return {
+    commits: () => db.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version,
+    names: () => db.query<{ path: string }, []>("SELECT path FROM texts ORDER BY mtime DESC").all().map(row => path.basename(row.path, ".jsonl")),
+    totals: () => db.query<{ rows: number; bytes: number }, []>("SELECT rows,bytes FROM meta").get()!,
+    close: () => db.close(),
+  };
+}
+
+test("a repeated pass over a catalog that fits reads and writes nothing", async () => {
+  const { store, filename } = fixture();
+  const catalog = Array.from({ length: 100 }, (_, n) => ({ ...row(n), mtime: n + 1 }));
+  let reads = 0;
+  const readText = async (entry: ConversationCatalogEntry) => { reads++; return text(entry); };
+  await store.prepare(catalog, { readText });
+  expect(reads).toBe(100);
+  const cache = watch(filename);
+  try {
+    const before = cache.commits();
+    await store.prepare(catalog.map(entry => ({ ...entry })), { readText });
+    expect(reads).toBe(100);
+    expect(cache.commits()).toBe(before);
+    // The probe sees a real write.
+    await store.prepare([...catalog, { ...row(100), mtime: 101 }], { readText });
+    expect(cache.commits()).not.toBe(before);
+  } finally { cache.close(); }
+});
+
+test("a catalog above either limit keeps its newest conversations and repeated passes write nothing", async () => {
+  for (const limits of [{ entries: 30, bytes: 1_000_000 }, { entries: 1000, bytes: 13_000 }]) {
+    const { store, filename } = fixture(limits);
+    // Directory order: the oldest conversations come first.
+    const catalog = Array.from({ length: 100 }, (_, n) => ({ ...row(n), mtime: n + 1 }));
+    // A cache an earlier release or a narrow search filled with old conversations.
+    await store.search(catalog.slice(0, 60), "orchard", { readText: text });
+    await store.prepare(catalog, { readText: text });
+    const cache = watch(filename);
+    try {
+      const kept = cache.names();
+      expect(kept.length).toBeGreaterThan(24);
+      expect(kept).toEqual(Array.from({ length: kept.length }, (_, n) => `${99 - n}`));
+      const before = cache.commits();
+      let reads = 0;
+      const readText = async (entry: ConversationCatalogEntry) => { reads++; return text(entry); };
+      for (let round = 0; round < 2; round++) await store.prepare(catalog, { readText });
+      expect(await store.search(catalog, "БУРШТИН orchard", { readText })).toHaveLength(100);
+      expect(await store.search(catalog, "title 3", { readText })).toHaveLength(19);
+      expect(await store.search(catalog, "missing", { readText })).toEqual([]);
+      expect(reads).toBe(5 * (100 - kept.length));
+      expect(cache.commits()).toBe(before);
+      expect(cache.totals().rows).toBeLessThanOrEqual(limits.entries);
+      expect(cache.totals().bytes).toBeLessThanOrEqual(limits.bytes);
+    } finally { cache.close(); }
+  }
+});
+
+test("new, changed and removed conversations reach a full cache at the cost of the oldest only", async () => {
+  const { store, filename } = fixture({ entries: 30, bytes: 1_000_000 });
+  const catalog = Array.from({ length: 100 }, (_, n) => ({ ...row(n), mtime: n + 1 }));
+  await store.prepare(catalog, { readText: text });
+  const cache = watch(filename);
+  try {
+    expect(cache.names().at(-1)).toBe("70");
+    const added = [...catalog, { ...row(100), mtime: 101 }];
+    await store.prepare(added, { readText: text });
+    expect(cache.names()).toEqual(Array.from({ length: 30 }, (_, n) => `${100 - n}`));
+    // An old conversation that is written again becomes the newest one.
+    const changed = added.map(entry => entry.name === "5" ? { ...entry, mtime: 200, size: 101 } : entry);
+    const rewritten = async (entry: ConversationCatalogEntry) => entry.name === "5" ? { title: "Rewritten", firstPrompt: "kestrel" } : text(entry);
+    await store.prepare(changed, { readText: rewritten });
+    expect(cache.names()).toEqual(["5", ...Array.from({ length: 29 }, (_, n) => `${100 - n}`)]);
+    expect((await store.search(changed, "kestrel", { readText: rewritten })).map(entry => entry.title)).toEqual(["Rewritten"]);
+    // Two removed conversations make room before any that is still listed.
+    const removed = changed.filter(entry => entry.name !== "99" && entry.name !== "90");
+    await store.prepare(removed, { readText: rewritten });
+    expect(cache.names()).toEqual(["5", "100", ...Array.from({ length: 30 }, (_, n) => `${98 - n}`).filter(name => name !== "90").slice(0, 28)]);
+    expect(await store.search(removed, "orchard", { readText: rewritten })).toHaveLength(98);
+    expect(cache.totals().rows).toBe(30);
+    const settled = cache.commits();
+    await store.prepare(removed, { readText: rewritten });
+    expect(cache.commits()).toBe(settled);
+  } finally { cache.close(); }
+});
+
+test("a pass does not put back the title and project that a search applied", async () => {
+  const { store, filename } = fixture();
+  const catalog = [row(1), row(2)];
+  const owned = catalog.map(entry => ({ ...entry, project: "owned" }));
+  const projectTitle = (entry: { title: string }) => { entry.title = "Registry title"; };
+  await store.prepare(catalog, { readText: text });
+  expect(await store.search(owned, "registry owned", { readText: text, projectTitle })).toHaveLength(2);
+  const cache = watch(filename);
+  try {
+    const before = cache.commits();
+    await store.prepare(catalog, { readText: text });
+    expect(await store.search(owned, "registry owned", { readText: text, projectTitle })).toHaveLength(2);
+    expect(cache.commits()).toBe(before);
+  } finally { cache.close(); }
+  expect(await store.search(catalog, "registry", { readText: text })).toEqual([]);
 });
 
 test("foreground search runs between publication batches and returns complete scoped matches", async () => {
@@ -274,6 +377,13 @@ test("persisted text survives a real process restart", async () => {
   fs.unlinkSync(filename);
   expect(await run("capped-seed")).toEqual({ reads: 3, matches: 2, retained: 2 });
   expect(await run("capped-reopen")).toEqual({ reads: 0, matches: 2, retained: 2 });
+  // What no longer fits is read again after a restart; the file stays as it is.
+  const cache = watch(filename);
+  try {
+    const before = cache.commits();
+    expect(await run("capped-prepare")).toEqual({ reads: 1, matches: 2, retained: 2 });
+    expect(cache.commits()).toBe(before);
+  } finally { cache.close(); }
 });
 
 test("a peer replacing an untouched row during hydration cannot supply another version's matches", async () => {
