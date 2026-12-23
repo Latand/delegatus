@@ -10,6 +10,14 @@ board control. Without it, publication uses an English board title or derives a 
 from the English stage report's first line. A retained lane with neither gets
 the English fallback “Implement project changes”. This is a deterministic
 fallback without a translation service; it makes no translation-quality claim.
+The creator, current project seat or operator can replace the override with
+`pipeline_action` using `action: "set-pr-title"` and `prTitle`. Creation uses
+the latest override. For a linked open PR the action verifies the delivery,
+patches only the title through REST and reads it back before saving. Ordinary
+body refreshes preserve the forge title. Both input paths require a single
+English line of 1–120 characters and reject non-Latin prose detected by the
+script check. Stored legacy titles keep their advisory publication checks.
+
 Stage prompts request English final reports and structured summaries. Reports
 with foreign-script prose are omitted from generated PR bodies. Code, links
 and quoted interface labels retain their source language.
@@ -17,7 +25,7 @@ and quoted interface labels retain their source language.
 Before creating or refreshing a pipeline PR, script hints identify the title
 or body line, without storing matched content. Hints are advisory. The attempt
 retains them, and the lifecycle projector emits a deduplicated high-signal
-`publication_language_hint` event for the seat. Explicit titles and existing
+`publication_language_hint` event for the seat. Previously stored titles and existing
 PR text with hints remain reviewable and do not refuse the lane. The script
 detector cannot distinguish languages that share Latin script.
 

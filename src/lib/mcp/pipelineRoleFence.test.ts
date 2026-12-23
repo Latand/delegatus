@@ -70,8 +70,8 @@ function call(caller: CallerAttribution, tool: "create_pipeline" | "pipeline_act
     callerAttribution: () => caller,
     authorizedSeats: () => [],
     registrySnapshot: () => registry,
-    patchPipeline: async (id: string, body: unknown) => {
-      patched.push({ id, body });
+    patchPipeline: async (id: string, body: unknown, _ports: unknown, actor: unknown) => {
+      patched.push({ id, body, actor });
       return { pipeline: { id, stages: [], state: "running" }, ...(advisory ? { briefWarningCount: 1 } : {}) };
     },
     getPipelines: () => ({ pipelines: [] }),
@@ -193,4 +193,11 @@ test("MCP acknowledges brief warnings on ordinary and queued creates and stage a
     if (capability === undefined) delete process.env.LLV_SPAWN_CAPABILITY;
     else process.env.LLV_SPAWN_CAPABILITY = capability;
   }
+});
+
+test("set-pr-title forwards the authenticated conversation and ignores a claimed operator", async () => {
+  const request = { pipelineId: "0a1b2c3d", action: "set-pr-title", prTitle: "Narrow publication scope" };
+  expect(await call(BUILDER, "pipeline_action", { ...request, actor: { kind: "operator" } })).toMatchObject({ ok: true });
+  expect(patched).toMatchObject([{ id: request.pipelineId, body: { action: request.action, prTitle: request.prTitle },
+    actor: { kind: "agent", conversationId: BUILDER.conversationId } }]);
 });
