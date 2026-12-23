@@ -79,7 +79,9 @@ LIMITS = {"regular": (_SIZES["regular_cpus"], _SIZES["regular_memory_gib"]),
           "docker": (_SIZES["docker_cpus"], _SIZES["docker_memory_gib"]),
           "light": (_SIZES["light_cpus"], _SIZES["light_memory_gib"])}
 # A job is admitted only while this much memory beyond its own cap is
-# available, so more slots never start a job the box cannot hold. A runner
+# available. The check reads the memory in use at that moment and reserves
+# nothing: jobs admitted close together all count the same free memory, so
+# caps that add up to more than the box has can still overcommit it. A runner
 # whose runner.json sizes no slot, cap or margin checks light jobs only.
 MEMORY_MARGIN = _SIZES["memory_margin_gib"]
 
@@ -386,43 +388,60 @@ def waiting_summary(rows, key):
     return counts, own
 
 
+def free_slot(pool):
+    """Under dispatch_lock. The lock of one free slot of this pool, or None."""
+    prefix, count = ("small-", LIGHT_SLOTS) if pool == "light" else ("slot-", SLOTS)
+    for n in range(count):
+        slot = lock(prefix + str(n))
+        if slot:
+            return slot
+    return None
+
+
 def try_admit(rows, key, job, pool, floor):
     """Select the oldest eligible request per pool, preserving cache order.
 
-    A job waits for `floor` bytes of available memory; 0 skips that check."""
+    A job waits for `floor` bytes of available memory; 0 skips that check.
+    Where regular jobs have that check, an older one with its cache and a slot
+    free holds back younger light jobs: only memory can still delay it, and
+    each light job admitted meanwhile would take some of what it waits for."""
     seen = set()
-    older_ready = False
+    ready = set()
+    pools = {pool, "regular"} if memory_floor("regular") else {pool}
     for _, kind, project, other in rows:
         if other == job:
             break
         if project in seen:
             continue
         seen.add(project)
-        if kind == pool and not older_ready:
+        if kind in pools and kind not in ready:
             held = lock("p-" + project)
             if held:
                 held.close()
-                older_ready = True
+                ready.add(kind)
     else:
         raise ProtocolError("job registration lost")
     if key in seen:
         return None, "cache"
-    if older_ready:
+    if pool in ready:
         return None, "queue"
+    if ready:
+        slot = free_slot("regular")
+        if slot:
+            slot.close()
+            return None, "queue"
     lease = lock("p-" + key)
     if not lease:
         return None, "cache"
     try:
         if floor and memory_available() < floor:
             return None, "memory"
-        prefix, count = ("small-", LIGHT_SLOTS) if pool == "light" else ("slot-", SLOTS)
-        for n in range(count):
-            slot = lock(prefix + str(n))
-            if slot:
-                result = lease, slot
-                lease = None
-                return result, None
-        return None, "capacity"
+        slot = free_slot(pool)
+        if not slot:
+            return None, "capacity"
+        result = lease, slot
+        lease = None
+        return result, None
     finally:
         if lease:
             lease.close()
@@ -433,6 +452,10 @@ def admission(key, job, kind, announce, budget=3600):
     pool = "light" if kind == "light" else "regular"
     floor = memory_floor(kind)
     with dispatch_lock():
+        # The runner may have started draining since the request arrived. Checked
+        # together with the ticket, no job can appear after a status read that
+        # showed a draining runner with nothing running or queued.
+        draining("run")
         ticket = ROOT/"waiting"/f"{time.monotonic_ns():020d}-{pool}-{key}-{job}"
         record = ticket.open("xb")
         fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -905,6 +928,7 @@ def serve():
     key = req["project"]
     path = ROOT / "cache" / key
     code = 0
+    # Read before status takes dispatch_lock to count jobs, see admission().
     is_draining = draining(op)
     if op == "status":
         with dispatch_lock():

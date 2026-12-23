@@ -40,8 +40,9 @@ the current release ships none, so it stays in history.
 | `4b372cbfaae3fc67` | 2026-12-16 20:16 | yes | yes |
 
 Two later releases were built and installed from a branch before its source
-was merged here: client `fa6c5da95d21bd5f` and runner `086b90bfd42143d5`, both
-from the same files. They have everything listed below.
+was merged here: client `fa6c5da95d21bd5f` and then runner `086b90bfd42143d5`,
+from a later commit that changed no client file. Together they have what is
+listed below, except the two admission fixes marked as new.
 
 The next release is built from this repository and installed after its pull
 request merges; its id is computed from the merged files (see "Build and
@@ -60,9 +61,13 @@ release"). What this source adds to `4b372cbfaae3fc67`:
 - `prune-idle.py` prunes a runner that gets no jobs.
 - A runner whose state folder holds a `draining` file refuses new jobs while
   queued and running ones finish, and its `status` reports it. Remove the
-  file to admit jobs again.
+  file to admit jobs again. New: a request still being set up when the file
+  appears is refused too, so once `status` reports draining with nothing
+  running and nothing queued, no job starts any more.
 - The runner reads its free-disk floor, slot counts, per-profile CPU and
-  memory caps and memory admission margin from its `runner.json`.
+  memory caps and memory admission margin from its `runner.json`. New: light
+  jobs cannot keep an older regular job waiting for memory (see "Memory
+  admission" below).
 
 Without a runner table, without the optional `runner.json` keys and without
 `DG_RUN_RUNNER` or `DG_RUN_TIMEOUT`, one runner serves with the default values
@@ -146,6 +151,17 @@ ahead of younger jobs in its pool. Light jobs always have this check (8 GiB by
 default). Regular and `--docker` jobs have it as soon as `runner.json` sets any
 key of this table; a file that sets none leaves them unchecked.
 
+Where regular and `--docker` jobs have the check, the oldest of them whose
+cache and a regular slot are free also holds back every younger `--light` job
+until it is admitted, so light jobs cannot keep taking the memory it waits for.
+One that waits for its cache or for a slot holds no light job back. Keep each
+cap plus the margin below the runner's total memory: a job that can never have
+its memory holds the queue until its own queue timeout.
+
+The check reads the memory in use at that moment and reserves nothing. Jobs
+admitted close together count the same free memory, so slots whose caps add up
+to more than the runner has can still overcommit it.
+
 `serve.py` refuses to run under another host name or account, or as root, and
 stops at import when the file is missing or any value is invalid. A new
 `runner.json` takes effect for each request started after it is in place; a
@@ -222,13 +238,15 @@ clock and checks which caches `prune()` removes and that a job touches its cache
 `test_prune_idle.py` checks that the timer's request passes `serve.py`'s own
 validation and that the receipt decides its exit.
 `test_drain.py` starts `serve.py` as an SSH session does and checks that a
-draining runner refuses only new jobs. It is skipped for root, which `serve.py`
+draining runner refuses only new jobs, including one that was being set up when
+the drain began. It is skipped for root, which `serve.py`
 refuses.
 `test_capacity.py` checks that slot counts, per-profile caps and the memory
 margin come from `runner.json`, that a file without them keeps the defaults and
 checks memory for light jobs only, that invalid values stop the runner at
 import, and that on a sized runner every profile waits for its cap plus the
-margin in available memory.
+margin in available memory and a regular job waiting for memory is not passed
+by younger light ones.
 
 `test_integration.py` compares the installed release with this copy against
 the current runner (`status`, and `--light -- true` under project

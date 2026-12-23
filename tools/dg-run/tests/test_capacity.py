@@ -196,6 +196,49 @@ class MemoryAdmission(Loaded):
         self.assertEqual(self.admit("regular", PROJECT_B, JOB_B, rows), (None, "queue"))
 
 
+class LightBehindRegular(Loaded):
+    """An older regular job that lacks only memory is not passed by light ones."""
+    rows = [(1, "regular", PROJECT_A, JOB_A), (2, "light", PROJECT_B, JOB_B)]
+
+    def light(self, rows=None):
+        return self.admit("light", PROJECT_B, JOB_B, rows or self.rows)
+
+    def test_a_light_job_that_fits_waits_behind_a_regular_job_waiting_for_memory(self):
+        for kind, short in (("regular", 17), ("docker", 25)):
+            with self.subTest(kind):
+                self.available = short * GIB
+                self.assertEqual(self.admit(kind, PROJECT_A, JOB_A, self.rows), (None, "memory"))
+                self.assertEqual(self.light(), (None, "queue"))
+                # Waiting took nothing the regular job needs.
+                self.available = 26 * GIB
+                self.assertIsNone(self.admit(kind, PROJECT_A, JOB_A, self.rows)[1])
+                self.release_all()
+
+    def test_memory_that_just_became_free_goes_to_the_regular_job_first(self):
+        # The light job may look at the queue before the regular one does.
+        self.available = 18 * GIB
+        self.assertEqual(self.light(), (None, "queue"))
+        self.assertIsNone(self.admit("regular", PROJECT_A, JOB_A, self.rows)[1])
+        self.available = 8 * GIB
+        self.assertIsNone(self.light(self.rows[1:])[1])
+
+    def test_a_light_job_passes_a_regular_job_waiting_for_a_slot(self):
+        for n in range(3):
+            self.hold(f"slot-{n}")
+        self.available = 8 * GIB
+        self.assertIsNone(self.light()[1])
+
+    def test_a_light_job_passes_a_regular_job_waiting_for_its_cache(self):
+        self.hold("p-" + PROJECT_A)
+        self.available = 8 * GIB
+        self.assertIsNone(self.light()[1])
+
+    def test_a_light_job_older_than_the_regular_one_is_not_held(self):
+        rows = [(1, "light", PROJECT_B, JOB_B), (2, "regular", PROJECT_A, JOB_A)]
+        self.available = 8 * GIB
+        self.assertIsNone(self.light(rows)[1])
+
+
 class Unsized(Loaded):
     """A runner.json that sizes nothing: only light jobs wait for memory."""
     extra = {}
@@ -210,6 +253,11 @@ class Unsized(Loaded):
         self.assertEqual(self.admit("light"), (None, "memory"))
         self.available = 8 * GIB
         self.assertIsNone(self.admit("light")[1])
+
+    def test_an_older_regular_job_does_not_hold_a_light_one(self):
+        self.available = 8 * GIB
+        rows = [(1, "regular", PROJECT_A, JOB_A), (2, "light", PROJECT_B, JOB_B)]
+        self.assertIsNone(self.admit("light", PROJECT_B, JOB_B, rows)[1])
 
 
 class Noticed(Exception):

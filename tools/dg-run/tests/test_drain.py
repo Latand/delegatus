@@ -115,6 +115,19 @@ class Drain(unittest.TestCase):
         self.assertEqual(queued.wait(timeout=30), 125)
         self.assertEqual(list((self.root / "jobs").iterdir()), [])
 
+    def test_a_job_still_being_set_up_when_the_drain_begins_is_refused(self):
+        # The request passed the first check and its upkeep, and has no ticket yet.
+        with open(self.root / "locks" / "dispatch-v1", "a+b") as dispatch:
+            fcntl.flock(dispatch, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            child = self.start("run")
+            self.assertIn("requesting regular slot", self.event(child)[1]["message"])
+            self.assertEqual(list((self.root / "waiting").iterdir()), [])
+            self.drain()
+        self.assertEqual(self.event(child), (b"X", {"error": REFUSAL}))
+        self.assertEqual(child.wait(timeout=30), 125)
+        for name in ("waiting", "granted", "jobs"):
+            self.assertEqual(list((self.root / name).iterdir()), [], name)
+
 
 if __name__ == "__main__":
     unittest.main()
