@@ -497,6 +497,14 @@ members, decoded XML and nested packages up to two levels deep, with a
 combined 20 MB expanded limit and 4096 member limit. Uninspectable Office
 packages answer `document_invalid`.
 
+An MP4 goes out as `sendVideo` with the size a player shows (pixel aspect ratio
+and rotation applied), its length in whole seconds and a JPEG `thumbnail` of at
+most 320 px per side and under 200 kB. ffprobe and ffmpeg read them from a
+private temporary copy within ten seconds in all. When either tool is missing,
+fails or runs out of time, the video goes out without the fields it would have
+given. A clone relay's wire schema has no such fields, so a video sent through
+the relay carries none of them. Albums hold photos only.
+
 A credential detected in a text or Office document, caption, path, or send
 metadata answers `document_secret` with its detector class, line and safe field
 or Office package-member location. Remove the credential before sending.
