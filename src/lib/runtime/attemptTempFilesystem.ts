@@ -683,7 +683,7 @@ export class RepositoryLinkInventory {
     fed.finish(kept.links!);
     return fed.current();
   }
-  private async readCheckout(repository: string, remaining: number, now: number, kept?: RepositoryLinkSnapshot & { at: number }):
+  private async readCheckout(repository: string, remaining: number, now: number, kept?: RepositoryLinkSnapshot & { at: number; weight: number }):
     Promise<RepositoryLinkSnapshot & { fed?: FedCheckout; at?: number }> {
     const { feed, trustFreshReads, progress } = this.options;
     const read = (fed?: FedCheckout) => { this.walks.push(repository); return repositoryLinkTargets(repository, Math.min(this.options.walkMs ?? 15_000, attemptTempRemaining(remaining)), trustFreshReads,
