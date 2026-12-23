@@ -29,6 +29,7 @@ import { operatorLocale } from "@/lib/operator/settings";
 import { accountsCollectionRevision } from "@/lib/accounts/accountsStore";
 import { UnknownAccountError } from "@/lib/accounts/codex";
 import { UnknownClaudeAccountError } from "@/lib/accounts/claude";
+import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
 import { accountProbeIdentity, accountProbeSnapshot, AccountAdmissionChangedError, AccountMutationBusyError, isAccountAdmissionRetryable, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { accountManager, ProjectAccountRefusedError, resolveHealthySpawnAccount, type HealthySpawnAccountResolution } from "@/lib/accounts/manager";
 import { emptyLaunchProfile, validExplicitProject } from "@/lib/accounts/migration/contracts";
@@ -140,11 +141,12 @@ function prefersUkrainian(req: Pick<NextRequest, "headers">): boolean {
     of capacity carries none. */
 function projectAccountRefusedResponse(error: ProjectAccountRefusedError | MemberAccountRefusedError, project: string | null, hidden = false): NextResponse<ApiError> {
   const reason = error instanceof MemberAccountRefusedError ? error.reason
-    : error.resolution.kind === "not_allowed" ? "outside_account_list" : undefined;
+    : error.resolution.kind === "not_allowed" ? "outside_account_list"
+      : error.resolution.kind === "inactive" ? "account_inactive" : undefined;
   /* A member's automatic pick on a project with no account list chose among
      accounts they are not shown: a refusal of capacity or availability names
      none of them and no limit window, whichever seam raised it. */
-  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed";
+  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed" && error.resolution.kind !== "inactive";
   const message = concealed ? hiddenAccountsSelectionRefusal(error.engine, project ?? "") : error.message;
   const body: ApiError & { code: string; reason?: string } = { error: message, code: "project_account_refused", ...(reason ? { reason } : {}) };
   return NextResponse.json(body, { status: 409 });
@@ -171,6 +173,10 @@ function pinFallbackTitle(req: Pick<NextRequest, "headers">): string {
     ? PIN_FALLBACK_TITLE_UK
     : PIN_FALLBACK_TITLE_EN;
 }
+
+/** Guards every admission pass of one launch. A `guardOnly` pass runs outside
+    the account lease: it may refuse, and must leave every store unwritten. */
+export type AccountAdmissionCommit = (pass?: { guardOnly: boolean }) => void;
 
 export interface SpawnCommandDependencies {
   /** Trusted in-process service authority; never read from the request body.
@@ -243,7 +249,7 @@ export interface SpawnCommandDependencies {
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
-  prepareAccountAdmission?(accountId: string): (() => void) | Promise<() => void>;
+  prepareAccountAdmission?(accountId: string): AccountAdmissionCommit | Promise<AccountAdmissionCommit>;
 }
 
 class CuratorSpawnAdmissionError extends Error {
@@ -1287,7 +1293,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
         }
         dependencies.assertAccountAdmission?.(account.accountId);
-        commitAccountAdmission?.();
+        commitAccountAdmission?.({ guardOnly: !accountMutationHeld() });
       }
     });
     if (begun.kind === "conflict") return NextResponse.json({ error: "spawn attempt conflicts with its original request" }, { status: 409 });
