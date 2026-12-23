@@ -318,8 +318,10 @@ test("a text field is never a drag handle", () => {
 
 test("a press on a scrollbar belongs to the scroller, and a press beside it does not", () => {
   const scroller = document.createElement("button");
-  Object.defineProperties(scroller, { scrollHeight: { value: 400 }, clientHeight: { value: 120 }, clientWidth: { value: 90 } });
+  Object.defineProperties(scroller, { scrollHeight: { value: 400 }, clientHeight: { value: 120 }, clientWidth: { value: 90 }, offsetWidth: { value: 105 } });
   expect(isCardHandle({ target: scroller, offsetX: 95 })).toBe(false);
+  /* The chain's line leaves its own place's box: a press on it still holds the card. */
+  expect(isCardHandle({ target: scroller, offsetX: 140 })).toBe(true);
   expect(isCardHandle({ target: scroller, offsetX: 40 })).toBe(true);
   const flat = document.createElement("button");
   Object.defineProperties(flat, { scrollHeight: { value: 120 }, clientHeight: { value: 120 }, clientWidth: { value: 90 } });

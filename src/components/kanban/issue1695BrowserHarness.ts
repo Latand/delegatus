@@ -4405,7 +4405,7 @@ export async function captureTaskFilesFrames(browser: Browser, out: string, phon
       const closeAlbum = async () => { await page.locator("[data-album-close]").click(); await page.locator("[data-task-album]").waitFor({ state: "detached" }); };
       const openFiles = async () => {
         if (phone) await page.locator(`[data-phone-task-files="${TASK}"]`).click();
-        else { await page.locator(`${"[data-kanban-board]"} .card[data-id="task:${TASK}"] [data-album-button="${TASK}"]`).click(); await page.waitForSelector("[data-album-view]"); await page.locator("[data-album-view='files']").click(); }
+        else await page.locator(`[data-kanban-board] .card[data-id="task:${TASK}"] [data-card-files="${TASK}"]`).click();
       };
       const enter = async (next: Phase) => {
         if (await page.locator("[data-task-album]").count()) await closeAlbum();
@@ -4435,8 +4435,8 @@ export async function captureTaskFilesFrames(browser: Browser, out: string, phon
           /* The picture count arrives with the board's summary read. */
           await page.waitForFunction((id) => /\d/.test(document.querySelector(`[data-album-button="${id}"]`)?.textContent ?? ""), TASK, { timeout: 30_000 });
           const withPictures = await button.evaluate((element) => ({ aria: element.getAttribute("aria-label"), text: element.textContent }));
-          /* A task with lanes and no pictures: the Files entry alone. */
-          const bare = page.locator(`[data-kanban-board] .card[data-id="task:t-upload"] [data-album-button="t-upload"]`);
+          /* A task with lanes and no pictures: the Files row alone. */
+          const bare = page.locator(`[data-kanban-board] .card[data-id="task:t-upload"] [data-card-files="t-upload"]`);
           await bare.waitFor({ timeout: 10_000 });
           await page.locator(`[data-kanban-board] .card[data-id="task:t-upload"]`).evaluate((element) => element.scrollIntoView({ block: "center" }));
           await page.waitForTimeout(300);

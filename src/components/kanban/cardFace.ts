@@ -177,6 +177,14 @@ export function haltName(t: TFunction, place: Pick<ChainPlace, "halt">): string 
   return place.halt ? t(`boardCard.halt.${place.halt}`) : "";
 }
 
+/** The engine's own note on a stop whose kind names nothing («stopped»), as the lane's line: the account is hidden,
+    the attempts are spent. An agent's or a person's note is news, never the state. */
+export function stopNote(task: KanbanCard["task"], lane: Pick<LaneState, "owner" | "stop" | "cleared" | "retryAtMs"> | null): string | null {
+  const note = task?.note;
+  if (!lane || lane.owner !== "waiting" || lane.stop?.kind !== "other" || lane.cleared || lane.retryAtMs !== null) return null;
+  return note?.author.kind === "orchestrator" && !note.author.conversationId ? note.text.trim().replace(/\.$/, "") : null;
+}
+
 type FaceInput = Pick<KanbanCard, "pipelines" | "motion" | "task" | "working" | "workingSinceMs" | "origin" | "holdTarget" | "priority">;
 
 /** Which lane the chain draws: the one the state is about, else the one still under way, else the newest that ended. */
@@ -264,6 +272,8 @@ export function cardFace(words: FaceWords, card: FaceInput, state: CardState | n
   const { lead, speaks } = speaker(card, state);
   const summary = lead ? card.pipelines.find((entry) => entry.pipeline.id === lead.pipeline.id) ?? null : null;
   const lane = lead && summary ? laneFace(words, summary, lead) : null;
+  const stopped = stopNote(card.task, lead);
+  if (lane && stopped) lane.line = sentence(stopped, locale);
   const own = (): string => (state ? cardStateText(t, state, (ms) => clockText(ms, locale, browserZone())) : null) ?? motionWords(words, card);
   const doing = speaks ? lane!.doing : ownDoing(card, state);
   const overdue = overdueText(words, card.task);

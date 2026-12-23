@@ -19501,7 +19501,7 @@ describe("task limit spend: token totals on the card and API prices behind them"
       if (/\d{4}-\d{2}-\d{2}|\$\d+[.,]\d(?!\d)/.test(got.text)) failures.push(`${label} ${id}: raw date or single decimal in ${got.text}`);
       if (id === "t-search" && got.heading && !got.heading.match(/ · 160(m tokens| млн токенів)$/)) failures.push(`${label}: missing total in ${got.heading}`);
       if (id === "t-export" && (!got.text.includes("claude-preview-x") || !got.text.includes("gpt-6.3-sol-preview")
-        || !/No API price|Ціни API немає/.test(got.text))) failures.push(`${label} ${id}: missing unpriced models`);
+        || !/No API price|Ціни API немає|no price yet|ціни немає/.test(got.text))) failures.push(`${label} ${id}: missing unpriced models`);
       if (got.brokenIds.length) failures.push(`${label} ${id}: a model id breaks across lines: ${got.brokenIds.join(", ")}`);
       if (guest && got.accounts) failures.push(`${label} ${id}: account lines reached a guest`);
     };
@@ -19526,7 +19526,7 @@ describe("task limit spend: token totals on the card and API prices behind them"
               const fit = await host.evaluate((element) => {
                 const flap = element.querySelector<HTMLElement>("[data-spend-pop]")!;
                 const own = element.getBoundingClientRect(), box = flap.getBoundingClientRect();
-                return { inside: box.left >= own.left - 0.5 && box.right <= own.right + 0.5 && box.bottom <= own.bottom + 0.5, cut: [...flap.querySelectorAll<HTMLElement>("*")].filter((node) => !node.children.length && node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).display !== "inline").map((node) => node.textContent) };
+                return { inside: box.left >= own.left - 0.5 && box.right <= own.right + 0.5 && box.bottom <= own.bottom + 0.5, cut: [...flap.querySelectorAll<HTMLElement>("*:not(.sr-only)")].filter((node) => !node.children.length && node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).display !== "inline").map((node) => node.textContent) };
               });
               readings.push({ label, id, name, fit, shape: got });
               judge(label, id, got, false);
@@ -19708,7 +19708,7 @@ describe("a task's album: every picture its agents made, one click from the card
                 text: albumButton.textContent,
                 fresh: albumButton.dataset.albumFresh,
                 insideCard: own.left >= box(cardElement).left - 0.5 && own.right <= box(cardElement).right + 0.5,
-                newText: albumButton.querySelector("[data-album-card-new]")?.textContent ?? null,
+                newText: cardElement.querySelector("[data-album-card-new]")?.textContent ?? null,
                 exportFresh: document.querySelector<HTMLElement>('[data-album-button="t-export"]')?.dataset.albumFresh ?? null,
                 buttonsOnBoard: [...document.querySelectorAll("[data-album-button]")].filter((button) => /\d/.test(button.textContent ?? "")).length,
               };
@@ -20040,7 +20040,7 @@ describe("optimistic UI fix line: refusals and older pages say so in place", () 
             /* The row that came back is read whole beside the toast: every text range
                of its block is clear of the toast's box, and inside the window. */
             const cover = await page.evaluate(() => {
-              const block = document.querySelector('[data-pipeline="p-closed"]');
+              const block = document.querySelector('[data-id="task:t-stopped"] [data-full-chain="p-closed"]');
               const box = document.querySelector("[data-task-toasts] [role=status]")?.getBoundingClientRect();
               if (!block || !box) return { block: Boolean(block), toast: Boolean(box), hits: -1, inside: false };
               const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
@@ -21691,6 +21691,7 @@ describe("an empty column folds to a strip; an open agent leaves the columns as 
         strip: column.classList.contains("strip"),
         title: title && title.getBoundingClientRect().height > 0 ? title.textContent : null,
         count: count && count.getBoundingClientRect().width > 0 ? count.textContent : null,
+        word: column.querySelector<HTMLElement>(".col-head .bc-empty-word")?.innerText.trim() ?? null,
         headOverflows: head ? head.scrollWidth > head.clientWidth + 1 : false,
         cards: column.querySelectorAll(".card[data-id]").length,
       }];
@@ -21743,7 +21744,7 @@ describe("an empty column folds to a strip; an open agent leaves the columns as 
               if (!agent) none = reading;
               const blocked = reading.columns.blocked;
               if (!blocked?.strip || blocked.width > 48) failures.push(`${label}: Blocked is ${blocked?.width}px, strip ${blocked?.strip}`);
-              if (!blocked?.title || blocked.count !== "0") failures.push(`${label}: the strip reads «${blocked?.title}» «${blocked?.count}»`);
+              if (!blocked?.title || blocked.word !== translate(lang, "boardCard.columnEmpty")) failures.push(`${label}: the strip reads «${blocked?.title}» «${blocked?.word}»`);
               for (const status of ["inbox", "assigned", "done"]) if (reading.columns[status]?.strip) failures.push(`${label}: ${status} holds cards and folded`);
               if (agent) {
                 if (!reading.pill) failures.push(`${label}: no pill for the open agent`);
@@ -23918,10 +23919,11 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
                   /* Whether the leading «DD.MM HH:mm» is drawn inside the title's
                      own box: the part of a run's title that tells runs apart. */
                   let timeShown: boolean | null = null;
-                  if (title?.firstChild) {
+                  const words = title?.querySelector(".title-trigger")?.firstChild;
+                  if (title && words) {
                     const range = document.createRange();
-                    range.setStart(title.firstChild, 0);
-                    range.setEnd(title.firstChild, Math.min(11, title.firstChild.textContent?.length ?? 0));
+                    range.setStart(words, 0);
+                    range.setEnd(words, Math.min(11, words.textContent?.length ?? 0));
                     const box = title.getBoundingClientRect();
                     const at = range.getBoundingClientRect();
                     timeShown = at.width > 0 && at.right <= box.right + 1 && at.bottom <= box.bottom + 1;
@@ -24741,19 +24743,20 @@ describe("task motion and waiting reasons", () => {
             cases.push({ width, height: 844, locale, topbar, filter: "toggled", pageErrors });
             continue;
           }
-          const stopped = page.locator(`${selector("motion-stopped")} [data-motion="stopped"]`);
-          expect(await stopped.textContent()).toContain(translate(locale, "kanban.motion.stopped"));
-          expect(await page.locator(`${selector("motion-working")} [data-motion="working"]`).count()).toBe(1);
+          /* The desktop card says its state on one line beside its dot; the phone's card keeps its motion line. */
+          const says = async (id: string, motion: string) => (await page.locator(phone ? `${selector(id)} [data-motion="${motion}"]` : `${selector(id)} [data-card-line] .bc-say`).textContent()) ?? "";
+          expect(await says("motion-stopped", "stopped")).toContain(translate(locale, "kanban.motion.stopped"));
+          expect(await page.locator(phone ? `${selector("motion-working")} [data-motion="working"]` : `${selector("motion-working")}[data-doing="run"]`).count()).toBe(1);
           if (phone) expect(await page.locator(`${selector("motion-working")} [data-phone-card-agents]`).textContent()).not.toContain(translate(locale, "mobile2.kanban.working", { count: 1 }));
           expect(translate(locale, "attention.chip")).toBe(locale === "en" ? "Needs you" : "Потрібні ви");
           await page.screenshot({ path: path.join(out, `${width}-${locale}-progress.png`) });
           if (phone) await page.locator('[data-phone-kanban-tab="blocked"]').click();
-          const waiting = page.locator(`${selector("motion-worker")} [data-motion="waiting"]`);
-          expect(await waiting.textContent()).toContain(translate(locale, "kanban.hold.worker"));
-          const operatorLine = await page.locator(`${selector("motion-operator")} [data-motion="needs-you"]`).textContent();
+          expect(await says("motion-worker", "waiting")).toContain(translate(locale, "kanban.hold.worker"));
+          const operatorLine = await says("motion-operator", "needs-you");
           expect(operatorLine).toContain(translate(locale, "kanban.hold.operator", { note: locale === "en" ? "Choose a release to publish" : "Оберіть реліз для публікації" }));
           if (locale === "en") expect(operatorLine).not.toContain("Waiting");
-          expect(await page.locator(`${selector("motion-operator")} .motion-age`).textContent()).toMatch(/20/);
+          if (phone) expect(await page.locator(`${selector("motion-operator")} .motion-age`).textContent()).toMatch(/20/);
+          else expect(operatorLine).toMatch(/\d+\u00a0(m|хв)$/);
           expect(await page.locator(`${selector("motion-operator")} [data-task-steps]`).textContent()).toContain(translate(locale, "kanban.steps.needsYou.one"));
           if (phone) {
             expect(await page.locator(selector("motion-operator")).getAttribute("data-edge")).toBe("warning");
@@ -24765,18 +24768,20 @@ describe("task motion and waiting reasons", () => {
             const heading = waitingColumn.locator("h2");
             const headingBounds = await heading.evaluate((el) => ({ clientWidth: el.clientWidth, scrollWidth: el.scrollWidth }));
             expect(headingBounds.scrollWidth).toBeLessThanOrEqual(headingBounds.clientWidth);
-            expect(await waitingColumn.locator(".needs").textContent()).toContain("1");
-            expect(await waitingColumn.locator(".needs").evaluate((el) => getComputedStyle(el, "::before").content)).toContain("⚠");
+            expect(await waitingColumn.locator('[data-share-bar] [data-share="ask"]').getAttribute("data-count")).toBe("1");
+            expect(await waitingColumn.locator("[data-share-bar]").getAttribute("title")).toContain(translate(locale, "boardCard.share.ask", { count: 1 }));
           }
-          const longLine = page.locator(`${selector("motion-long")} [data-motion]`);
-          const fullLongText = await longLine.getAttribute("title");
-          expect(fullLongText!.split(" · ")[0]!.length).toBeGreaterThanOrEqual(200);
+          /* The phone's card cuts a long reason at two lines and its task says it whole; the desktop card says it whole itself. */
+          const longLine = page.locator(phone ? `${selector("motion-long")} [data-motion]` : `${selector("motion-long")} [data-card-line] .bc-say`);
+          const fullLongText = phone ? await longLine.getAttribute("title") : await longLine.textContent();
+          if (phone) expect(fullLongText!.split(" · ")[0]!.length).toBeGreaterThanOrEqual(200);
           expect(fullLongText).toContain(locale === "en" ? "external audit team" : "зовнішня аудиторська команда");
           const longLineHeight = await longLine.evaluate((el) => {
             const style = getComputedStyle(el);
             return { height: el.getBoundingClientRect().height, lineHeight: Number.parseFloat(style.lineHeight) };
           });
-          expect(longLineHeight.height).toBeLessThanOrEqual(longLineHeight.lineHeight * 2 + 1);
+          if (phone) expect(longLineHeight.height).toBeLessThanOrEqual(longLineHeight.lineHeight * 2 + 1);
+          else expect(await longLine.evaluate((el) => el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1)).toBeTrue();
           await page.locator(selector("motion-long")).screenshot({ path: path.join(out, `${width}-${locale}-card-long.png`) });
           if (phone) {
             await page.locator(selector("motion-long")).click();
@@ -24805,8 +24810,13 @@ describe("task motion and waiting reasons", () => {
           expect(stepBounds.bottom).toBeLessThanOrEqual(845);
           expect(stepBounds.scrollWidth).toBeLessThanOrEqual(stepBounds.clientWidth + 1);
           await page.screenshot({ path: path.join(out, `${width}-${locale}-checklist.png`) });
+          /* On the desktop the address a hold names is in the opened card's technical details. */
+          const technical = async (id: string) => {
+            const fold = page.locator(`${selector(id)} [data-technical-toggle]`);
+            if (await fold.getAttribute("aria-expanded") === "false") await fold.click();
+            return page.locator(`${selector(id)} .bc-technical-body`);
+          };
           const prHold = page.locator(`${selector("motion-pr")} [data-motion] a`);
-          const issueHold = page.locator(`${selector("motion-issue")} [data-motion] a`);
           if (phone) {
             expect(await prHold.count()).toBe(0);
             await page.locator(selector("motion-pr")).click();
@@ -24830,23 +24840,24 @@ describe("task motion and waiting reasons", () => {
             await page.locator("[data-mobile2-back]").click();
             await page.locator('[data-phone-card="task:motion-worker"]').waitFor();
           } else {
-            expect(await prHold.getAttribute("href")).toBe("https://github.com/acme/atlas/pull/2190");
-            expect(await issueHold.getAttribute("href")).toBe("https://github.com/acme/atlas/issues/2044");
-            const taskRefButton = page.locator(`${selector("motion-taskref")} [data-motion] button`);
-            expect(await taskRefButton.evaluate((el) => getComputedStyle(el).textAlign)).toBe(await taskRefButton.evaluate((el) => getComputedStyle(el.parentElement!).textAlign));
+            expect(await (await technical("motion-pr")).locator('a[href*="/pull/"]').first().getAttribute("href")).toBe("https://github.com/acme/atlas/pull/2190");
+            expect(await (await technical("motion-issue")).locator('a[href*="/issues/"]').first().getAttribute("href")).toBe("https://github.com/acme/atlas/issues/2044");
+            const taskRefButton = (await technical("motion-taskref")).locator("[data-hold-target]");
             await page.locator(selector("motion-taskref")).screenshot({ path: path.join(out, `${width}-${locale}-card-taskref.png`) });
-            await page.locator(`${selector("motion-taskref")} [data-motion] button`).click();
+            await taskRefButton.click();
             await page.waitForFunction(() => document.activeElement?.getAttribute("data-id") === "task:motion-bare");
           }
           if (!phone) {
-            const beforeCount = await page.locator('[data-column-no-reason]').getAttribute('data-column-no-reason');
+            /* What the column is made of is its bar, and no filter of the cards changes it. */
+            const shares = () => page.locator('.column[data-status="blocked"] [data-share-bar]').getAttribute("title");
+            const beforeShares = await shares();
             await pickReason("queued");
             const filteredCards = page.locator('[data-id^="task:"]');
             expect(await filteredCards.count()).toBeGreaterThan(0);
             const checklist = page.locator('[data-id="task:motion-checklist"]');
-            expect(await checklist.locator('[data-motion="working"]').count()).toBeGreaterThan(0);
+            expect(await checklist.getAttribute("data-doing")).toBe("run");
             expect(await checklist.locator('[data-task-steps]').textContent()).toContain(locale === "en" ? "1 working · 2 queued" : "1 у роботі · 2 у черзі");
-            expect(await page.locator('[data-column-no-reason]').getAttribute('data-column-no-reason')).toBe(beforeCount);
+            expect(await shares()).toBe(beforeShares);
             await pickReason("queued");
             await pickReason("postponed");
             expect(await page.locator(selector("motion-due")).count()).toBe(1);
@@ -24854,12 +24865,8 @@ describe("task motion and waiting reasons", () => {
             expect(await page.locator(selector("motion-due")).count()).toBe(0);
             expect(await page.locator(selector("motion-bare")).count()).toBe(1);
             await pickReason("no-reason");
-            const stoppedSummary = page.locator('[data-status="assigned"] [data-column-stopped]');
-            const bareSummary = page.locator('[data-status="blocked"] [data-column-no-reason]');
-            expect(Number(await stoppedSummary.getAttribute('data-column-stopped'))).toBeGreaterThan(0);
-            expect(Number(await bareSummary.getAttribute('data-column-no-reason'))).toBeGreaterThan(0);
           }
-          const motionLines = page.locator(phone ? '[data-phone-kanban-column="blocked"] [data-motion]' : '[data-kanban-board] .card[data-id^="task:"] [data-motion]');
+          const motionLines = page.locator(phone ? '[data-phone-kanban-column="blocked"] [data-motion]' : '[data-kanban-board] .card[data-id^="task:"] [data-card-line] .bc-say');
           const lines: Array<{ motion: string | null; text: string | null; left: number; right: number; top: number; bottom: number; width: number; height: number; lineHeight: number; scrollWidth: number; clientWidth: number }> = [];
           for (let index = 0; index < await motionLines.count(); index += 1) {
             const line = motionLines.nth(index);
@@ -24871,7 +24878,7 @@ describe("task motion and waiting reasons", () => {
           }
           expect(lines.length).toBeGreaterThan(0);
           // Scrolling rounds to whole pixels while line rectangles retain fractions.
-          for (const line of lines) { expect(line.left).toBeGreaterThanOrEqual(0); expect(line.right).toBeLessThanOrEqual(width + 1); expect(line.top).toBeGreaterThanOrEqual(0); expect(line.bottom).toBeLessThanOrEqual(845); expect(line.scrollWidth).toBeLessThanOrEqual(line.clientWidth + 1); expect(line.height).toBeGreaterThan(0); expect(line.height).toBeLessThanOrEqual(line.lineHeight * 2 + 1); }
+          for (const line of lines) { expect(line.left).toBeGreaterThanOrEqual(0); expect(line.right).toBeLessThanOrEqual(width + 1); expect(line.top).toBeGreaterThanOrEqual(0); expect(line.bottom).toBeLessThanOrEqual(845); expect(line.scrollWidth).toBeLessThanOrEqual(line.clientWidth + 1); expect(line.height).toBeGreaterThan(0); if (phone) expect(line.height).toBeLessThanOrEqual(line.lineHeight * 2 + 1); }
           await page.screenshot({ path: path.join(out, `${width}-${locale}-waiting.png`) });
           // The same editor is reachable from the card's status menu on desktop
           // and from its task screen's status sheet on the phone.
@@ -24958,10 +24965,10 @@ describe("task motion and waiting reasons", () => {
     expect(gaps).toEqual([]);
   }, 180_000);
 
-  /* A neighbour that took the wide share leaves Assigned a narrow column. Under 300 px every counter in its head
-     shortens to a sign and its number, so the stopped count gives no width to the title and the title stays whole.
+  /* A neighbour that took the wide share leaves Assigned a narrow column. What its cards are in is the bar under
+     the head's one row, so no counter takes width from the title and the title stays whole.
      Frames at 1440 in the grid, 1440 and 1280 with the project rail go to LLV_TASK_STATES_PNG_DIR. */
-  browserTest("a narrow In progress column keeps its whole title beside the stopped counter at 1440 in the grid and with the rail, and at 1280, in en and uk", async () => {
+  browserTest("a narrow In progress column keeps its whole title over its share bar at 1440 in the grid and with the rail, and at 1280, in en and uk", async () => {
     const out = path.resolve(process.env.LLV_TASK_STATES_PNG_DIR ?? ".artifacts/task-states/renders");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -24972,17 +24979,17 @@ describe("task motion and waiting reasons", () => {
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stages`, { width, height: 900 }, "light", locale, "reduce");
         const label = `${width}${hideRail ? "-grid" : "-rail"}-${locale}`;
         try {
-          await page.locator('.column[data-status="assigned"] [data-column-stopped]').waitFor();
+          await page.locator('.column[data-status="assigned"] [data-share-bar] [data-share]').first().waitFor();
           if (hideRail && await page.locator("[data-rail-hide]").count()) await page.locator("[data-rail-hide]").click();
           await columnRow(page, "inbox", null);
           await page.waitForFunction(() => document.querySelector('.column[data-status="inbox"]')?.getAttribute("data-wide") === "1" && !document.querySelector("[data-column-layout]"));
           const head = await page.locator('.column[data-status="assigned"] .col-head').evaluate((node) => {
             const box = node.getBoundingClientRect();
             const title = node.querySelector<HTMLElement>("h2")!;
-            const stopped = node.querySelector<HTMLElement>("[data-column-stopped]")!;
+            const bar = node.querySelector<HTMLElement>("[data-share-bar]")!;
             return {
               width: box.width, titleScroll: title.scrollWidth, titleClient: title.clientWidth,
-              stopped: stopped.textContent, stoppedTitle: stopped.getAttribute("title"), stoppedCount: stopped.getAttribute("data-count"),
+              barTitle: bar.title, shares: [...bar.querySelectorAll<HTMLElement>("[data-share]")].map((share) => ({ id: share.dataset.share!, count: Number(share.dataset.count) })),
               outside: [...node.children].filter((child) => { const rect = child.getBoundingClientRect(); return rect.width > 0 && (rect.left < box.left - 0.5 || rect.right > box.right + 0.5); }).map((child) => child.className || child.tagName),
             };
           });
@@ -24990,7 +24997,7 @@ describe("task motion and waiting reasons", () => {
           if (head.width >= 300) failures.push(`${label}: the head is ${head.width} px wide, not narrow`);
           if (head.titleScroll > head.titleClient) failures.push(`${label}: the title shows ${head.titleClient} of ${head.titleScroll} px`);
           if (head.outside.length) failures.push(`${label}: ${head.outside.join(", ")} leave the head`);
-          if (head.stoppedTitle !== translate(locale, "kanban.columnStopped", { count: Number(head.stoppedCount) })) failures.push(`${label}: the stopped counter lost its full text title`);
+          if (head.barTitle !== head.shares.map(({ id, count }) => translate(locale, `boardCard.share.${id}` as Parameters<typeof translate>[1], { count })).join("; ")) failures.push(`${label}: the share bar says ${JSON.stringify(head.barTitle)}`);
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
       }
@@ -25166,7 +25173,7 @@ describe("needs-you filter: the board dims every card that does not wait on the 
       return [r!, g!, b!, a! / 255] as const;
     };
     const el = document.querySelector(query) as HTMLElement;
-    const title = el.querySelector("h3.title .clamp, h3.title") as HTMLElement;
+    const title = el.querySelector(".bc-title .title-trigger") as HTMLElement;
     const opacity = Number(getComputedStyle(el).opacity);
     const canvas = rgba(getComputedStyle(document.body).backgroundColor === "rgba(0, 0, 0, 0)" ? getComputedStyle(document.documentElement).getPropertyValue("--surface-canvas") : getComputedStyle(document.body).backgroundColor);
     const fill = rgba(getComputedStyle(el).backgroundColor);
@@ -26027,7 +26034,8 @@ describe("whole-card drag rendered evidence", () => {
         for (const [name, has, selector] of cases) {
           const card = page.locator(`.kb .column[data-status="inbox"] .card[data-id^="task:t-drag-"]${has}, .kb .column[data-status="assigned"] .card[data-id^="task:t-drag-"]${has}`).first();
           await card.waitFor();
-          await card.scrollIntoViewIfNeeded();
+          /* Clear of the receipts the drops before it left at the board's foot. */
+          await card.evaluate((node) => node.scrollIntoView({ block: "center" }));
           await page.waitForTimeout(150);
           const id = (await card.getAttribute("data-id"))!;
           const box = await card.locator(selector).first().boundingBox();
@@ -26800,7 +26808,7 @@ describe("task chip: the card's Ask button puts a task in the orchestrator's com
               await note.focus();
               await page.keyboard.press("Tab");
               if (focusTarget === "card") await page.keyboard.press("Shift+Tab");
-              await note.locator('[data-task-note="full"]').waitFor();
+              await note.locator("[data-card-news]").waitFor();
             }
             const ask = page.locator(`[data-ask-orchestrator="task:${id}"]`);
             await ask.scrollIntoViewIfNeeded();
@@ -26913,7 +26921,7 @@ describe("task chip: the card's Ask button puts a task in the orchestrator's com
           if (!chip.inView || chip.cut) failures.push(`${lang}: the chip ${JSON.stringify(chip)}`);
           if (removed.before !== 2 || removed.after !== 1) failures.push(`${lang}: × ${JSON.stringify(removed)}`);
           if (footFit > 0) failures.push(`${lang}: ${footFit} card foot(s) overflow sideways`);
-          if (ask.text !== tr("taskChip.ask")) failures.push(`${lang}: the button says "${ask.text}"`);
+          if (ask.text !== tr("boardCard.ask")) failures.push(`${lang}: the button says "${ask.text}"`);
           if (opened.pageErrors.length) failures.push(`${lang}: page errors ${opened.pageErrors.join(" | ")}`);
         } finally {
           await opened.context.close();
@@ -27048,9 +27056,10 @@ describe("passive task status note", () => {
           }, text);
           if (width === 390) await page.locator('[data-phone-kanban-tab="inbox"]').click();
           const surface = page.locator(width === 390 ? '[data-phone-card="task:t-note"]' : card("t-note"));
-          const note = surface.locator('[data-task-note="compact"] [data-task-note-text]');
-          await page.waitForFunction(({ selector, text }) => document.querySelector(selector)?.textContent === text,
-            { selector: `${width === 390 ? '[data-phone-card="task:t-note"]' : card("t-note")} [data-task-note="compact"] [data-task-note-text]`, text });
+          /* The phone's card carries the note on its face; the desktop card, opened, among its news. */
+          const place = width === 390 ? '[data-phone-card="task:t-note"] [data-task-note="compact"] [data-task-note-text]' : `${card("t-note")} [data-news="note"]`;
+          const note = page.locator(place);
+          await page.waitForFunction(({ selector, text }) => document.querySelector(selector)?.textContent?.endsWith(text), { selector: place, text });
           await surface.scrollIntoViewIfNeeded();
           const geometry = await note.evaluate(element => ({ height: element.clientHeight, fullHeight: element.scrollHeight }));
           expect(geometry.fullHeight).toBeLessThanOrEqual(geometry.height + 1);
@@ -27065,7 +27074,7 @@ describe("passive task status note", () => {
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
 
-  browserTest("notes stay within two lines on desktop and phone, with full text in the task", async () => {
+  browserTest("a note reads whole in the opened desktop card, and in two lines on the phone with its full text in the task", async () => {
     const out = path.resolve(".artifacts/card-status-note");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -27079,6 +27088,25 @@ describe("passive task status note", () => {
           const surface = page.locator(width === 390 ? '[data-phone-card="task:t-note"]' : card("t-note"));
           await surface.waitFor();
           await surface.scrollIntoViewIfNeeded();
+          if (width === 1440) {
+            /* The desktop card tells the note whole, with its time, once opened; closed it keeps to the title and the state. */
+            const told = surface.locator('[data-news="note"]');
+            const text = await told.textContent();
+            const geometry = await told.evaluate((element) => ({ height: element.clientHeight, fullHeight: element.scrollHeight, width: element.clientWidth, fullWidth: element.scrollWidth }));
+            expect(text!.length).toBeGreaterThan(200);
+            expect(geometry.fullHeight).toBeLessThanOrEqual(geometry.height + 1);
+            expect(geometry.fullWidth).toBeLessThanOrEqual(geometry.width + 1);
+            expect(await told.locator("button,input,textarea").count()).toBe(0);
+            expect(await told.locator("time").textContent()).toBeTruthy();
+            await page.screenshot({ path: path.join(out, `${locale}-${width}-card.png`) });
+            await surface.locator(".title-trigger").click();
+            await told.waitFor({ state: "detached" });
+            const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
+            expect(overflow).toBe(false);
+            expect(pageErrors).toEqual([]);
+            cases.push({ locale, width, geometry, overflow, passive: true, fullText: true, pageErrors });
+            continue;
+          }
           const line = surface.locator('[data-task-note="compact"]');
           const text = await line.locator("[data-task-note-text]").textContent();
           const geometry = await line.locator("[data-task-note-text]").evaluate(element => {
@@ -27091,8 +27119,7 @@ describe("passive task status note", () => {
           expect(await line.locator("button,input,textarea").count()).toBe(0);
           expect(await line.locator("time").textContent()).toBeTruthy();
           await page.screenshot({ path: path.join(out, `${locale}-${width}-card.png`) });
-          if (width === 390) await surface.click();
-          else await surface.focus();
+          await surface.click();
           const full = page.locator('[data-task-note="full"]').filter({ hasText: text! }).first();
           await full.waitFor();
           expect(await full.locator("[data-task-note-text]").textContent()).toBe(text);
@@ -27102,13 +27129,6 @@ describe("passive task status note", () => {
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
           expect(overflow).toBe(false);
           expect(pageErrors).toEqual([]);
-          if (width === 1440) {
-            // A folded task retains its compact note even with a reader open.
-            await surface.locator(".title-trigger").click();
-            await surface.evaluate(element => element.classList.add("has-reader"));
-            expect(await line.isVisible()).toBe(true);
-            expect(await surface.locator('[data-task-note="full"]').count()).toBe(0);
-          }
           cases.push({ locale, width, geometry, overflow, passive: true, fullText: true, pageErrors });
         } finally { await context.close(); }
       }
@@ -27141,9 +27161,10 @@ describe("a stage parked on a hidden account", () => {
           const surface = page.locator(selector);
           await surface.waitFor();
           await surface.scrollIntoViewIfNeeded();
-          const note = surface.locator('[data-task-note="compact"] [data-task-note-text]');
+          /* The desktop card says it on the stage it stopped at; the phone's card in its note. */
+          const note = surface.locator(phone ? '[data-task-note="compact"] [data-task-note-text]' : '[data-full-chain] [data-at="here"] .bc-say > span:last-child');
           const text = (await note.textContent())?.trim();
-          if (text !== expected) failures.push(`${key}: the card's note reads «${text}», not «${expected}»`);
+          if (text !== (phone ? expected : expected.replace(/\.$/, ""))) failures.push(`${key}: the card's note reads «${text}», not «${expected}»`);
           const geometry = await note.evaluate(element => ({ height: element.clientHeight, fullHeight: element.scrollHeight }));
           if (geometry.fullHeight > geometry.height + 1) failures.push(`${key}: the note is cut (${geometry.fullHeight} of ${geometry.height})`);
           if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) failures.push(`${key}: the page scrolls sideways`);

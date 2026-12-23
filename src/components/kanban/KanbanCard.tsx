@@ -30,7 +30,7 @@ import type { FileEntry } from "@/lib/types";
 
 import { askOrchestratorAboutTask } from "./askOrchestrator";
 import { CardFacts, CardSummary, cardNews } from "./CardFacts";
-import { cardFace, haltName, laneFace, type CardFace, type LaneFace } from "./cardFace";
+import { cardFace, haltName, laneFace, stopNote, type CardFace, type LaneFace } from "./cardFace";
 import { CardInlineText, type CardEditField } from "./CardInlineText";
 import { ConversationDraftNotice, EditNotices, SeatTickNoticeButton, UnstartedLaunches } from "./CardNotices";
 import { cardAnswers, cardState, laneState, type CardState } from "./cardState";
@@ -295,16 +295,15 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {card.titlePending && editing?.field !== "title" ? <p className="bc-hint">{t("kanban.namePending")}</p> : null}
       {card.creations?.map((creation) => <PipelineCreationBlock key={creation.id} creation={creation} />)}
       {props.holdEditing && props.onSaveHold && props.onCancelHold ? <TaskHoldEditor hold={task?.hold} onSave={(hold) => props.onSaveHold?.(card, hold)} onCancel={props.onCancelHold} /> : null}
-      {collapsed ? null : <OpenedCard {...props} title={title} remote={remote} state={state} face={face} words={words} plain={plain} dot={dot} capsule={capsule} answer={answer} asked={asked} />}
+      {collapsed ? null : <OpenedCard {...props} title={title} remote={remote} face={face} words={words} plain={plain} dot={dot} capsule={capsule} answer={answer} asked={asked} />}
       {flap.open && spend && task ? <SpendFlap taskId={task.id} summary={spend} /> : null}
     </article>
   );
 });
 
 /** Everything under the title of an opened card, from what a returning person reads first to the technical details. */
-function OpenedCard({ title, state, face, words, plain, dot, capsule, answer, asked, remote, ...props }: KanbanCardProps & {
+function OpenedCard({ title, face, words, plain, dot, capsule, answer, asked, remote, ...props }: KanbanCardProps & {
   title: string;
-  state: CardState | null;
   face: CardFace;
   words: Parameters<typeof laneFace>[0];
   plain: ReactNode;
@@ -323,7 +322,9 @@ function OpenedCard({ title, state, face, words, plain, dot, capsule, answer, as
     .map((summary) => (summary === lead?.summary ? lead : laneFace(words, summary)))
     .sort((a, b) => Number(ended(a)) - Number(ended(b)));
   const entries = taskChronology({ taskCreatedAt: task?.createdAt ?? null, pipelines, past: card.past, cleared: card.cleared, seatConversationIds: props.seatConversationIds ?? [] });
-  const { news, routine } = cardNews(entries, noteShownBesideSummary(task?.note, task?.summary));
+  /* A note the state line already says is no news. */
+  const said = lead ? stopNote(task, laneState(lead.summary.pipeline)) : null;
+  const { news, routine } = cardNews(entries, said ? undefined : noteShownBesideSummary(task?.note, task?.summary));
   const store = props.conversationDrafts;
   /* What a lane asks of the operator, or offers, under its own stages. */
   const under = (pipeline: Pipeline) => {

@@ -72,7 +72,7 @@ button.bc-kicker:is(:hover, :focus-visible) { color: var(--color-primary); text-
 .bc-plain { display: flex; align-items: flex-start; gap: 7px; margin: 0; font-size: var(--text-ui); line-height: 16px; color: var(--color-secondary); }
 .bc-marks { display: flex; flex: none; align-items: center; gap: 7px; height: 16px; }
 .bc-plain > .bc-dot { margin-top: 4px; }
-.bc-plain > :is(.bc-say, span:last-child) { flex: 1; min-width: 0; }
+.bc-plain > :is(.bc-say, span:last-child) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .bc-say { min-width: 0; font-size: var(--text-ui); line-height: 16px; color: var(--color-secondary); overflow-wrap: anywhere; text-wrap: pretty; }
 [data-doing="ask"] > .bc-face .bc-say, [data-doing="ask"] .bc-asked .bc-say { color: var(--color-primary); }
 button.bc-answer {
@@ -86,7 +86,7 @@ button.bc-answer {
 .bc-chain .mglyph, .bc-full .mglyph { --glyph-size: 13px; }
 .bc-name { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; font-size: var(--text-label); line-height: 18px; text-align: left; color: var(--color-muted); border-radius: 4px; }
 /* The word stays as low as its line; the target around it is 24 px. */
-button.bc-name { position: relative; }
+button.bc-name { position: relative; z-index: 1; }
 button.bc-name::after { content: ""; position: absolute; inset: -3px 0; }
 button.bc-name:hover { color: var(--color-primary); text-decoration: underline; text-underline-offset: 2px; }
 button.bc-name:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }

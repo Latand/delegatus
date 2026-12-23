@@ -152,13 +152,15 @@ const typeLink = (value: string) => {
   return input;
 };
 
-test("the technical details draw each link of the task and its lanes once, as a link to the forge", async () => {
+test("the technical details draw the task's links as links to the forge, and each of several lanes names its own", async () => {
   const host = mount();
   await tick();
   const row = () => card(host).querySelector('[data-work-links="t-chips"]');
   expect(row()).toBeNull();
   openTechnical(host);
-  expect(card(host).querySelectorAll("[data-work-links]")).toHaveLength(1);
+  expect([...card(host).querySelectorAll("[data-work-links]")].map((entry) => entry.getAttribute("data-work-links"))).toEqual(["t-chips", "p-one", "p-two"]);
+  expect(chips(card(host).querySelector('[data-work-links="p-one"]'))).toEqual(["merged:#41", "issue:#2059"]);
+  expect(card(host).querySelector('[data-work-links="p-two"]')!.textContent).toBe("no PR");
   expect(chips(row())).toEqual(["draft:#44", "merged:#41", "closed:#40", "issue:#2059"].slice(0, chips(row()).length));
   const rest = row()!.querySelector<HTMLElement>("[data-work-links-more]");
   expect(chips(row()).length + Number(rest?.dataset.workLinksMore ?? 0)).toBe(5);

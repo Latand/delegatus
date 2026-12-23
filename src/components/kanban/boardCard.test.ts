@@ -59,6 +59,16 @@ function card(pipelines: Pipeline[], extra: Partial<KanbanCard> = {}): KanbanCar
 const places = (pipeline: Pipeline) => laneChain(summarizePipeline(pipeline)).map((place) => `${place.at}:${place.halt ?? place.chip!.stage.id}`);
 const faceOf = (of: KanbanCard, locale: "en" | "uk" = "en") => cardFace(words(locale), of, cardState(of, NOW / 1000));
 
+test("a stop no kind names says the engine's note, and an agent's note stays news", () => {
+  const stopped = lane("needs_decision", "needs_decision", "needs_decision", { stateDetail: "account hidden: an account is hidden" });
+  const said = (author: object, cardText: string) => faceOf(card([stopped], { task: { id: "t1", status: "assigned", note: { text: cardText, author, updatedAt: iso(1) } } as unknown as BoardTask })).lane!.line;
+  expect(said({ kind: "orchestrator" }, "Account hidden — reassign the stage.")).toBe("Account hidden — reassign the stage");
+  expect(said({ kind: "agent", conversationId: "conversation_a" }, "Almost there")).toBe("Stopped");
+  expect(said({ kind: "orchestrator", conversationId: "conversation_seat" }, "Read the log")).toBe("Stopped");
+  const spent = lane("needs_decision", "needs_decision", "needs_decision", { stateDetail: "publishing the passed stage failed" });
+  expect(faceOf(card([spent], { task: { id: "t1", status: "assigned", note: { text: "Publication is blocked.", author: { kind: "orchestrator" }, updatedAt: iso(1) } } as unknown as BoardTask })).lane!.line).toBe("The branch could not be published");
+});
+
 test("the chain stands on the stage at work, and on a place of its own wherever no agent works", () => {
   expect(places(lane("running", "running", "running"))).toEqual(["past:plan", "here:build", "ahead:review"]);
   /* Paused before its agent finished, the stage is still ahead; paused while its commit is taken, it is behind. */

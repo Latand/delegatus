@@ -125,7 +125,7 @@ export function CardFacts({ taskId, title, news, steps, pipelines, files, filesA
       </> : null}
       {taskId && filesAvailable ? <>
         <dt>{t("files.title")}</dt>
-        <dd><button type="button" className="bc-link" data-task-files={taskId} aria-label={t("album.buttonAriaFilesOnly", { title })} onClick={() => setOpen("files")}>{t("boardCard.filesOpen")}</button></dd>
+        <dd><button type="button" className="bc-link" data-card-files={taskId} aria-label={t("album.buttonAriaFilesOnly", { title })} onClick={() => setOpen("files")}>{t("boardCard.filesOpen")}</button></dd>
       </> : null}
       {taskId && open ? <TaskAlbum taskId={taskId} title={title} pipelines={pipelines} files={files} filesAvailable={filesAvailable} initialView={open} onClose={() => setOpen(null)} /> : null}
     </dl>
