@@ -21,6 +21,8 @@ export function normalizeSeatAutoRotation(value: unknown): SeatAutoRotationState
       tokens: a.tokens ?? null, windowTokens: a.windowTokens ?? null, thresholdPercent: a.thresholdPercent,
       ...(a.reason ? { reason: a.reason } : {}),
       ...(a.reason === "age" && Number.isInteger(a.maxAgeHours) && a.maxAgeHours! > 0 ? { maxAgeHours: a.maxAgeHours } : {}),
+      ...(a.lowered && Number.isFinite(a.lowered.triggerTokens) && a.lowered.triggerTokens >= 0 && Number.isFinite(a.lowered.compactAtTokens) && a.lowered.compactAtTokens > 0
+        ? { lowered: { triggerTokens: a.lowered.triggerTokens, compactAtTokens: a.lowered.compactAtTokens } } : {}),
       state: a.state,
       ...(typeof a.successorConversationId === "string" ? { successorConversationId: a.successorConversationId } : {}),
       ...(typeof a.error === "string" ? { error: redactMonitorText(a.error).slice(0, 500) } : {}),

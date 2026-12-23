@@ -138,6 +138,123 @@ describe("auto-rotation on a Claude seat that compacts before the threshold", ()
   });
 });
 
+/* #5490: one compaction taught a point of 367,854 tokens and lowered a 50%
+   threshold to 331,068 for good, although later seats of the same model were
+   measured at 601,000 to 664,000 tokens. */
+describe("a learned compaction point that a later seat disproves", () => {
+  const half = settingsWith({ thresholdPercent: 50 });
+  const point = { model: "opus", tokens: 367_854, at: iso(NOW - 24 * HOUR) };
+  const state = { ...emptySeatTickState(), autoRotation: { compactionPoint: point } };
+  const none = { count: 0, lastPreTokens: null, lastAt: null, complete: true };
+  const reading = (tokens: number, over: Partial<SeatContextUsage> = {}): SeatContextUsage =>
+    ({ engine: "claude", model: "opus", tokens, windowTokens: 1_000_000, estimated: false, compaction: none, ...over });
+  const step = (usage: SeatContextUsage, over: Partial<Parameters<typeof autoRotationStep>[0]> = {}) =>
+    autoRotationStep({ ...base, settings: half, state, usage, ...over });
+
+  test("a context above the point without a compaction drops it and the configured percentage governs", () => {
+    const between = step(reading(450_000));
+    expect(between.kind).toBe("none");
+    expect(between.next?.compactionPoint).toBeUndefined();
+    const over = step(reading(601_000));
+    expect(over).toMatchObject({ kind: "rotate", reason: "context", triggerTokens: 500_000 });
+    expect(over.next?.compactionPoint).toBeUndefined();
+    // A later reading below the old point is judged by the percentage too.
+    expect(step(reading(340_000), { state: { ...state, autoRotation: between.next } }).kind).toBe("none");
+  });
+
+  test("the dropped point stays dropped in the stored row", () => {
+    const directory = scratch(), stateFile = path.join(directory, "seat-tick-state.json");
+    writeSeatTickState("disproof-fixture", state, stateFile);
+    const decision = step(reading(450_000), { state: readSeatTickState("disproof-fixture", stateFile) });
+    writeSeatTickState("disproof-fixture", { ...state, autoRotation: decision.next }, stateFile);
+    expect(readSeatTickState("disproof-fixture", stateFile).autoRotation?.compactionPoint).toBeUndefined();
+  });
+
+  test("a new compaction is learned again after a point was dropped", () => {
+    const dropped = step(reading(450_000)).next;
+    const again = step(reading(20_000, { compaction: { count: 1, lastPreTokens: 620_000, lastAt: iso(NOW), complete: true } }),
+      { state: { ...state, autoRotation: dropped } });
+    expect(again.next?.compactionPoint).toEqual({ model: "opus", tokens: 620_000, at: iso(NOW) });
+  });
+
+  test.each([
+    ["at the point", reading(367_854)],
+    ["an estimate", reading(450_000, { estimated: true })],
+    ["a transcript not read to its end", reading(450_000, { compaction: { ...none, complete: false } })],
+    ["an unreadable transcript", reading(450_000, { compaction: null })],
+    ["another model", reading(450_000, { model: "fable" })],
+  ] as const)("%s proves nothing and the point stays", (_name, usage) => {
+    expect(step(usage).next?.compactionPoint).toEqual(point);
+  });
+
+  test("a transcript with a compaction keeps what Claude compacted at", () => {
+    const compacted = step(reading(450_000, { compaction: { count: 1, lastPreTokens: 367_854, lastAt: iso(NOW - 24 * HOUR), complete: true } }));
+    expect(compacted.next?.compactionPoint).toEqual(point);
+  });
+});
+
+/* #5490: successors were told the context "reached the threshold of 50%" at 34%
+   of the window, because the trigger in force was the lowered one. */
+describe("the rotation note names the trigger that fired", () => {
+  const half = settingsWith({ thresholdPercent: 50 });
+  const project = "trigger-wording-fixture";
+  async function rotation(tokens: number, compactionPoint: { model: string; tokens: number; at: string } | undefined) {
+    const directory = scratch(), stateFile = path.join(directory, "seat-tick-state.json");
+    expect(setBridgeReports(project, false, "fixture", iso(NOW))).not.toBeNull();
+    writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: 4, ...(compactionPoint ? { autoRotation: { compactionPoint } } : {}) }, stateFile);
+    const active = { seatEpoch: 4, conversationId: seat.conversationId, activatedAt: iso(NOW - HOUR), intent: { clientRequestId: "seed" } };
+    const usage: SeatContextUsage = { engine: "claude", model: "opus", tokens, windowTokens: 1_000_000, estimated: false,
+      compaction: { count: 0, lastPreTokens: null, lastAt: null, complete: true } };
+    const sources = { seatFor: () => ({ active, pending: null, history: [] }), seatContextUsage: () => usage, now: () => NOW } as unknown as SeatTickSources;
+    const notes: string[] = [];
+    const cards: { text: string; record?: string }[] = [];
+    const rotate = (async (body: Parameters<typeof executeOrchestratorRotation>[0]) => {
+      notes.push(String(body.handoffNotes));
+      return { status: 409, body: { ok: false, error: "fixture launch refused" } };
+    }) as typeof executeOrchestratorRotation;
+    await runSeatAutoRotation({ project, now: NOW, seat: { ...seat, seatEpoch: 4 }, state: readSeatTickState(project, stateFile),
+      settings: half, policy: DEFAULT_SEAT_TICK_POLICY, pipelines: [], tasks: [], events: [], pullRequests: [], pullRequestsUnavailable: null,
+      signals: [], ownLanes: [], children: [], childrenUnavailable: null, changeFingerprint: "fixture" }, sources,
+      name => readSeatTickState(name, stateFile), (name, row) => writeSeatTickState(name, row, stateFile),
+      (_name, card) => { cards.push({ text: card.detail, record: card.record }); return true; },
+      async () => { throw new Error("an idle seat is not nudged"); }, { rotate });
+    return { note: notes[0]!, cards, attempt: readSeatTickState(project, stateFile).autoRotation!.lastAttempt! };
+  }
+
+  test("a lowered trigger is stated with the point it was lowered for", async () => {
+    const { note, attempt, cards } = await rotation(340_000, { model: "opus", tokens: 367_854, at: iso(NOW - 24 * HOUR) });
+    expect(note).toContain("the rotation trigger of 331068 tokens");
+    expect(note).toContain("lowered from the 50% threshold");
+    expect(note).toContain("367854 tokens");
+    expect(note).not.toContain("reached the threshold of 50%");
+    // The stored attempt keeps the trigger, so later notices say the same.
+    expect(attempt.lowered).toEqual({ triggerTokens: 331_068, compactAtTokens: 367_854 });
+    expect(cards[0]!.record).toContain("trigger lowered to 331068 tokens");
+  });
+
+  test("the configured threshold is named as before when it governs", async () => {
+    const { note, attempt, cards } = await rotation(520_000, undefined);
+    expect(note).toContain("Automatic rotation because the context reached the threshold of 50%:");
+    expect(note).not.toContain("lowered");
+    expect(attempt.lowered).toBeUndefined();
+    expect(cards[0]!.record).not.toContain("lowered");
+  });
+
+  test("the board card of a lowered trigger names no percentage that did not fire", () => {
+    const rotated: AutoRotationAttempt = { id: "x", seatEpoch: 3, conversationId: "conversation_before", startedAt: iso(NOW), tokens: 340_000,
+      windowTokens: 1_000_000, thresholdPercent: 50, lowered: { triggerTokens: 331_068, compactAtTokens: 367_854 }, state: "rotated",
+      successorConversationId: "conversation_after", told: { report: false, card: false } };
+    expect(autoRotationCardNotice(rotated, "en", null).text)
+      .toBe("Orchestrator replaced\nContext neared the size at which Claude compacts it; a fresh orchestrator took over with a handoff.");
+    expect(autoRotationCardNotice(rotated, "uk", null).text)
+      .toBe("Оркестратора замінено\nКонтекст наблизився до розміру, на якому Claude його стискає, тож справи передано новому оркестратору.");
+    expect(normalizeSeatAutoRotation(JSON.parse(JSON.stringify({ lastAttempt: rotated })))?.lastAttempt).toEqual(rotated);
+    // A malformed record drops the field and keeps the attempt.
+    const broken = { ...rotated, lowered: { triggerTokens: "many" } };
+    expect(normalizeSeatAutoRotation(JSON.parse(JSON.stringify({ lastAttempt: broken })))?.lastAttempt).toEqual({ ...rotated, lowered: undefined });
+  });
+});
+
 describe("auto-rotation by conversation age", () => {
   const young: SeatContextUsage = { engine: "claude", model: "opus", tokens: 90_000, windowTokens: 1_000_000, estimated: false, startedAt: iso(NOW - 6 * HOUR + 1) };
   const old = { ...young, startedAt: iso(NOW - 6 * HOUR) };

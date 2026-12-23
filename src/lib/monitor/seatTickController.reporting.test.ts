@@ -50,7 +50,7 @@ describe("seat auto-rotation through production seams", () => {
     const conversation = registry.ensureConversation("claude", transcript, null);
     let clock = TS;
     let busy = false;
-    const profile = emptyLaunchProfile({ cwd: dir, model: "opus" });
+    const profile = emptyLaunchProfile({ cwd: dir, model: "opus", title: "Rotation fixture seat" });
     function turn(value: boolean | "unknown") {
       busy = value === true;
       registry.reconcileConversations([{ engine: "claude", path: transcript, accountId: account.id, launchProfile: profile,
@@ -538,7 +538,7 @@ describe("seat auto-rotation through production seams", () => {
   }));
   test.each([
     ["turn", "rotated"], ["turn", "failed"], ["update", "rotated"], ["update", "failed"],
-  ] as const)("a %s-held attempt executed after an hour keeps a full cooldown after %s, including restart", (hold, outcome) => fixture(async f => {
+  ] as const)("a %s-held attempt executed after an hour and %s: only a failure holds the cooldown, including restart", (hold, outcome) => fixture(async f => {
     const read = f.rig.deps.sources!.seatContextUsage!;
     const spawnSuccessor = f.command.spawn;
     if (hold === "turn") f.rig.deps.sources!.seatContextUsage = id => { f.turn(true); return read(id); };
@@ -553,10 +553,13 @@ describe("seat auto-rotation through production seams", () => {
     await f.check();
     expect(f.spawns).toHaveLength(1);
     expect(f.state().autoRotation?.lastAttempt).toMatchObject({ id: attemptId, state: outcome, startedAt: new Date(TS + 65 * MINUTE).toISOString() });
-    if (outcome === "rotated") f.appendUsage(720_000, f.active().path!);
+    if (outcome === "rotated") {
+      f.appendUsage(720_000, f.active().path!);
+      f.registry.reconcileConversations([{ engine: "claude", path: f.active().path!, accountId: f.account.id,
+        launchProfile: emptyLaunchProfile({ cwd: f.account.home, model: "opus", title: "Rotation fixture seat" }),
+        turn: { state: "idle", source: "assistant", terminalAt: new Date(TS + 66 * MINUTE).toISOString() }, observedAt: new Date(TS + 66 * MINUTE).toISOString() }]);
+    }
     f.advance(5);
-    await runSeatTickCheck(PROJECT, { ...f.rig.deps, sources: { ...f.rig.deps.sources! } });
-    expect(f.spawns).toHaveLength(1);
     const retryAt = new Date(TS + 125 * MINUTE).toISOString();
     if (outcome === "failed") {
       expect(f.reports()[0]!.body).toContain(retryAt);
@@ -581,7 +584,12 @@ describe("seat auto-rotation through production seams", () => {
     child.stdout!.on("data", data => stdout.push(data)); child.stderr!.on("data", data => stderr.push(data));
     const code = await new Promise<number | null>((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
     expect({ code, stderr: Buffer.concat(stderr).toString() }).toEqual({ code: 0, stderr: "" });
-    expect(JSON.parse(Buffer.concat(stdout).toString())).toEqual({ kind: "wait", detail: `cooldown until ${retryAt}` });
+    // #5490: a success leaves the successor, over its own trigger, nothing to wait for.
+    expect(JSON.parse(Buffer.concat(stdout).toString())).toEqual(outcome === "failed"
+      ? { kind: "wait", detail: `cooldown until ${retryAt}` } : { kind: "rotate", detail: "context threshold reached at an idle point" });
+    await runSeatTickCheck(PROJECT, { ...f.rig.deps, sources: { ...f.rig.deps.sources! } });
+    expect(f.spawns).toHaveLength(outcome === "failed" ? 1 : 2);
+    if (outcome === "rotated") return;
     f.advance(54); await f.check(); expect(f.spawns).toHaveLength(1);
     f.advance(1); await f.check(); expect(f.spawns).toHaveLength(2);
   }));

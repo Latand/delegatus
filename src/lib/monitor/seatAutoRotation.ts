@@ -47,6 +47,9 @@ export interface AutoRotationAttempt {
   reason?: AutoRotationReason;
   /** The age limit an age rotation crossed. */
   maxAgeHours?: number;
+  /** Set when a context rotation fired below the configured percentage: the
+      trigger in force, and the compaction point it was lowered for. */
+  lowered?: { triggerTokens: number; compactAtTokens: number };
   state: "pending" | "rotated" | "failed" | "superseded";
   successorConversationId?: string;
   error?: string;
@@ -124,9 +127,19 @@ function attemptUsage(a: AutoRotationAttempt): string {
     : a.tokens !== null ? `${a.tokens} tokens, provider-reported` : "not reported";
 }
 
+/** The configured percentage, and the trigger in force when that was lower. */
+function thresholdWords(a: AutoRotationAttempt, locale: "en" | "uk"): string {
+  const percent = locale === "en" ? `threshold ${a.thresholdPercent}%` : `поріг ${a.thresholdPercent}%`;
+  if (!a.lowered) return percent;
+  return locale === "en"
+    ? `${percent}, trigger lowered to ${a.lowered.triggerTokens} tokens below Claude's compaction at ${a.lowered.compactAtTokens}`
+    : `${percent}, знижений до ${a.lowered.triggerTokens} токенів, бо Claude стискає контекст на ${a.lowered.compactAtTokens}`;
+}
+
 function attemptCause(a: AutoRotationAttempt): string {
   if (a.reason === "compaction") return `Claude had already compacted this conversation on its own${a.tokens !== null ? ` at ${a.tokens} tokens` : ""}`;
   if (a.reason === "age") return `the conversation was older than ${a.maxAgeHours ?? "the configured"} hours`;
+  if (a.lowered) return `the context reached the rotation trigger of ${a.lowered.triggerTokens} tokens, lowered from the ${a.thresholdPercent}% threshold to stay under the ${a.lowered.compactAtTokens} tokens at which Claude compacted this model's seat`;
   return `the context reached the threshold of ${a.thresholdPercent}%`;
 }
 
@@ -148,7 +161,9 @@ export function autoRotationCardNotice(a: AutoRotationAttempt, locale: "en" | "u
       ? locale === "en" ? "Claude had already compacted its context" : "Claude уже стискав його контекст"
       : a.reason === "age"
         ? locale === "en" ? `Its conversation was older than ${a.maxAgeHours} h` : `Його розмова триває понад ${a.maxAgeHours} год`
-        : locale === "en" ? `Context reached ${a.thresholdPercent}%` : `Контекст досяг ${a.thresholdPercent}%`;
+        : a.lowered
+          ? locale === "en" ? "Context neared the size at which Claude compacts it" : "Контекст наблизився до розміру, на якому Claude його стискає"
+          : locale === "en" ? `Context reached ${a.thresholdPercent}%` : `Контекст досяг ${a.thresholdPercent}%`;
     return {
       text: locale === "en"
         ? `Orchestrator replaced\n${why}; a fresh orchestrator took over with a handoff.`
@@ -161,12 +176,12 @@ export function autoRotationCardNotice(a: AutoRotationAttempt, locale: "en" | "u
     text: locale === "en"
       ? `Automatic rotation failed\nThe current orchestrator keeps working. Next try after ${next}.`
       : `Ротація не вдалася\nПоточний оркестратор працює далі. Наступна спроба після ${next}.`,
-    record: `Automatic rotation failed: ${a.error ?? "unknown error"}. Context ${usage}; threshold ${a.thresholdPercent}%. Current orchestrator ${a.conversationId} stays in charge. Next attempt after ${retry}.`,
+    record: `Automatic rotation failed: ${a.error ?? "unknown error"}. Context ${usage}; ${thresholdWords(a, "en")}. Current orchestrator ${a.conversationId} stays in charge. Next attempt after ${retry}.`,
   };
 }
 
 type AutoRotationDecision = { kind: "none" | "wait" | "nudge" | "rotate"; detail: string | null; next: SeatAutoRotationState | undefined;
-  reason?: AutoRotationReason; triggerTokens?: number | null };
+  reason?: AutoRotationReason; triggerTokens?: number | null; lowered?: AutoRotationAttempt["lowered"] };
 
 /** Silence is no proof of completion. Liveness may correct a stale busy row
  * only when it positively observed an idle turn. */
@@ -190,8 +205,9 @@ export function autoRotationStep(input: {
   let next = input.state.autoRotation;
   let reason: AutoRotationReason | undefined;
   let triggerTokens: number | null = null;
+  let lowered: AutoRotationAttempt["lowered"];
   const answer = (kind: AutoRotationDecision["kind"], detail: string | null): AutoRotationDecision =>
-    ({ kind, detail, next, ...(reason ? { reason, triggerTokens } : {}) });
+    ({ kind, detail, next, ...(reason ? { reason, triggerTokens, ...(reason === "context" && lowered ? { lowered } : {}) } : {}) });
   if (settings.autoRotate?.enabled !== true) return answer("none", null);
   if (!seat || seat.path === null || input.pendingSeat) return answer("wait", "a rotation is already pending or the seat is not readable");
   if (input.authIncidentOpen) return answer("wait", "authentication recovery owns this seat");
@@ -201,10 +217,21 @@ export function autoRotationStep(input: {
   if (usage && observed !== null && (!known || known.tokens !== observed || known.model !== usage.model)) {
     next = { ...next, compactionPoint: { model: usage.model, tokens: observed, at: usage.compaction?.lastAt ?? new Date(now).toISOString() } };
   }
+  const measured = !!usage && !usage.estimated && usage.tokens !== null && Number.isFinite(usage.tokens);
+  /* One compaction teaches a point that would lower the threshold for good. A
+     seat of the same model measured past it, in a transcript read to its end
+     with no automatic compaction, shows Claude does not compact there (#5490).
+     The next real compaction teaches the point again. */
+  const learned = next?.compactionPoint;
+  if (learned && measured && learned.model === usage!.model && usage!.tokens! > learned.tokens
+    && usage!.compaction?.complete === true && usage!.compaction.count === 0) next = { ...next, compactionPoint: undefined };
   const compactAt = usage && next?.compactionPoint?.model === usage.model ? next.compactionPoint.tokens : null;
   const windowKnown = !!usage?.windowTokens && Number.isFinite(usage.windowTokens);
-  const measured = !!usage && !usage.estimated && usage.tokens !== null && Number.isFinite(usage.tokens);
-  if (windowKnown) triggerTokens = autoRotationTriggerTokens(usage!.windowTokens!, settings.autoRotate.thresholdPercent, compactAt).tokens;
+  if (windowKnown) {
+    const trigger = autoRotationTriggerTokens(usage!.windowTokens!, settings.autoRotate.thresholdPercent, compactAt);
+    triggerTokens = trigger.tokens;
+    if (trigger.clamped) lowered = { triggerTokens: trigger.tokens, compactAtTokens: compactAt! };
+  }
   const maxAgeHours = autoRotateMaxAgeHours(settings.autoRotate);
   const started = usage?.startedAt ? Date.parse(usage.startedAt) : NaN;
   if (windowKnown && measured && usage!.tokens! >= triggerTokens!) reason = "context";
@@ -218,7 +245,9 @@ export function autoRotationStep(input: {
   }
   if (reason !== "age" && next?.overSince?.seatEpoch !== seat.seatEpoch) next = { ...next, overSince: { seatEpoch: seat.seatEpoch, at: new Date(now).toISOString() } };
   const attempt = next?.lastAttempt;
-  if (attempt && Date.parse(autoRotationRetryAt(attempt)) > now) return answer("wait", `cooldown until ${autoRotationRetryAt(attempt)}`);
+  /* The hour stops retry loops. A rotation that succeeded has nothing to retry,
+     and holding its successor let a fresh seat run far past its trigger (#5490). */
+  if (attempt && attempt.state !== "rotated" && Date.parse(autoRotationRetryAt(attempt)) > now) return answer("wait", `cooldown until ${autoRotationRetryAt(attempt)}`);
   if (input.drainHeld) return answer("wait", "held for the automatic update");
   const settled = rotationTurnSettled(seat);
   const busy = !settled && (seat.turn === "busy" || seat.activity?.turnState === "busy");
@@ -295,12 +324,14 @@ export async function runSeatAutoRotation(
       ? locale === "en" ? "after Claude compacted its context on its own" : "після того, як Claude сам стиснув його контекст"
       : a.reason === "age"
         ? locale === "en" ? `because its conversation was older than ${a.maxAgeHours} h` : `бо його розмова триває понад ${a.maxAgeHours} год`
-        : locale === "en" ? "at the context threshold" : "за порогом контексту";
+        : a.lowered
+          ? locale === "en" ? "ahead of Claude's compaction" : "перед стисканням контексту в Claude"
+          : locale === "en" ? "at the context threshold" : "за порогом контексту";
     const detail = a.state === "rotated"
-      ? locale === "en" ? `Orchestrator for “${name}” automatically rotated ${cause}: ${usage} tokens, provider-reported; threshold ${a.thresholdPercent}%. Previous: ${a.conversationId}. New: ${a.successorConversationId ?? "pending"}.`
-        : `Оркестратора проєкту «${name}» автоматично ротовано ${cause}: ${usage} токенів, за даними провайдера; поріг ${a.thresholdPercent}%. Попередній: ${a.conversationId}. Новий: ${a.successorConversationId ?? "очікується"}.`
-      : locale === "en" ? `Automatic rotation for “${name}” failed: ${a.error}. Context ${usage}, threshold ${a.thresholdPercent}%. Current orchestrator ${a.conversationId} stays in charge. Next attempt after ${retry}.`
-        : `Автоматична ротація оркестратора проєкту «${name}» не вдалася: ${a.error}. Контекст ${usage}, поріг ${a.thresholdPercent}%. Поточний оркестратор ${a.conversationId} лишається на місці. Наступна спроба після ${retry}.`;
+      ? locale === "en" ? `Orchestrator for “${name}” automatically rotated ${cause}: ${usage} tokens, provider-reported; ${thresholdWords(a, "en")}. Previous: ${a.conversationId}. New: ${a.successorConversationId ?? "pending"}.`
+        : `Оркестратора проєкту «${name}» автоматично ротовано ${cause}: ${usage} токенів, за даними провайдера; ${thresholdWords(a, "uk")}. Попередній: ${a.conversationId}. Новий: ${a.successorConversationId ?? "очікується"}.`
+      : locale === "en" ? `Automatic rotation for “${name}” failed: ${a.error}. Context ${usage}, ${thresholdWords(a, "en")}. Current orchestrator ${a.conversationId} stays in charge. Next attempt after ${retry}.`
+        : `Автоматична ротація оркестратора проєкту «${name}» не вдалася: ${a.error}. Контекст ${usage}, ${thresholdWords(a, "uk")}. Поточний оркестратор ${a.conversationId} лишається на місці. Наступна спроба після ${retry}.`;
     if (!a.told.report) {
       try {
         if (bridgeReportsEnabled(input.project)) {
@@ -342,7 +373,9 @@ export async function runSeatAutoRotation(
   if (decision.kind === "nudge" && input.seat && usage) {
     const pressure = decision.reason === "compaction"
       ? "Claude has already compacted your context on its own, so this conversation has reached the engine's limit."
-      : `Delegatus auto-rotation: your context is at ${Math.round(usage.tokens! / usage.windowTokens! * 100)}% of the window (provider-reported), over this project's auto-rotation trigger (threshold ${input.settings.autoRotate!.thresholdPercent}%${decision.triggerTokens != null ? `, ${Math.round(decision.triggerTokens)} tokens` : ""}).`;
+      : `Delegatus auto-rotation: your context is at ${Math.round(usage.tokens! / usage.windowTokens! * 100)}% of the window (provider-reported), over this project's auto-rotation trigger (threshold ${input.settings.autoRotate!.thresholdPercent}%${decision.lowered
+        ? `, lowered to ${decision.lowered.triggerTokens} tokens because Claude compacts at ${decision.lowered.compactAtTokens}`
+        : decision.triggerTokens != null ? `, ${Math.round(decision.triggerTokens)} tokens` : ""}).`;
     await deliver({ conversationId: input.seat.conversationId, path: input.seat.path ?? "", pid: null,
       clientMessageId: `${seatMessageKeys.nudge}${createHash("sha256").update(`${input.project}:${input.seat.seatEpoch}`).digest("hex")}`,
       text: `${decision.reason === "compaction" ? "Delegatus auto-rotation: " : ""}${pressure} Delegatus rotates this seat through the normal rotation at your next idle point. Finish or park the current step, record what your successor must know in your monitor note (seat_tick_settings appendLine), and end your turn. If you prefer to write the handoff yourself, call rotate_orchestrator with handoffNotes as your last action. Start no new long work.`,
@@ -367,6 +400,7 @@ export async function runSeatAutoRotation(
       windowTokens: usage.windowTokens && Number.isFinite(usage.windowTokens) ? usage.windowTokens : null,
       thresholdPercent: input.settings.autoRotate!.thresholdPercent, reason,
       ...(reason === "age" ? { maxAgeHours: autoRotateMaxAgeHours(input.settings.autoRotate) } : {}),
+      ...(decision.lowered && reason === "context" ? { lowered: decision.lowered } : {}),
       state: "pending", told: { report: false, card: false },
     };
     a.startedAt = new Date(sources.now()).toISOString();

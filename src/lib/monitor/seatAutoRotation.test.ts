@@ -88,10 +88,18 @@ describe("context auto-rotation decision", () => {
     expect(below.kind).toBe("none"); expect(below.next?.overSince).toBeUndefined(); expect(below.next?.nudged).toBeUndefined();
     expect(autoRotationStep({ ...base, usage: { ...usage, tokens: 600_000 } }).kind).toBe("rotate");
   });
-  test.each(["rotated", "failed", "superseded"] as const)("%s attempt enforces a persistent sixty-minute cooldown", state => {
+  test.each(["pending", "failed", "superseded"] as const)("%s attempt enforces a persistent sixty-minute cooldown", state => {
     const row = { ...base.state, autoRotation: { lastAttempt: attempt(state, -59) } };
     expect(autoRotationStep({ ...base, state: row }).kind).toBe("wait");
     expect(autoRotationStep({ ...base, state: row, now: NOW + 60_000 }).kind).toBe("rotate");
+  });
+  // #5490: the hour stops retry loops. A rotation that succeeded retries nothing,
+  // so the successor is replaced as soon as it is due itself.
+  test("a successful rotation leaves no cooldown on the successor", () => {
+    const successor = { ...seat, seatEpoch: 2, conversationId: "conversation_successor" };
+    const row = { ...base.state, autoRotation: { lastAttempt: { ...attempt("rotated", -1), successorConversationId: successor.conversationId } } };
+    expect(autoRotationStep({ ...base, seat: successor, state: row }).kind).toBe("rotate");
+    expect(autoRotationStep({ ...base, seat: successor, state: row, usage: { ...usage, tokens: 100_000 } }).kind).toBe("none");
   });
   test.each([{ pendingSeat: true }, { seat: { ...seat, path: null } }, { authIncidentOpen: true }, { drainHeld: true }])("fence %j creates no attempt", override => {
     const result = autoRotationStep({ ...base, ...override });
