@@ -181,11 +181,39 @@ before another pass. A change reversed between observations can escape detection
 On a verified merge the script checks the landed chain on main, maps its patches
 and closes each still-unchanged original with its landed SHA and batch URL.
 
+### Publishing from a pipeline stage
+
+A merger stage pushes under the stage Git guard
+(`src/lib/git/stageAttemptGuard.ts`), which otherwise admits only the lane's
+own history. A push to `merge-batch/…` passes when all of this holds:
+
+* The attempt holds a gate receipt for that exact tip. `gate --local` writes
+  it when every check passes. A main-only refresh writes one for the rebuilt
+  tip if the tip it replaces had one.
+* The branch is the `merge-batch/<uuid>` the receipt names, on the lane's own
+  repository.
+* `origin` still reports the receipt's main and every member's PR head.
+* The tip is one commit per member on that main, each created in this attempt,
+  and each holds the tree Git produces by merging that PR head into its parent.
+
+The guard recomputes the last two from the remote and the Git objects, so a
+receipt written by hand cannot admit other content. The receipt itself, the
+creation receipts and `origin`'s URL are files of the user the agent runs as.
+An agent could therefore claim a gate that never passed, choose open PRs that
+selection did not, or word a commit message itself. The required hosted checks
+still judge the published tip. A stage must gate a manual `build N@sha,...`
+batch too. A batch tip is refused on every other branch.
+
+If main or a member moves before the push, `land` rebuilds and pushes the new
+tip. Any other refusal is recorded on the attempt and stops the stage's
+settlement. When a command fails, `land` prints that command, its own message
+with credentials and home paths withheld, and the next step.
+
 ## Local batch validation
 
 Selected batches require a green receipt before publication and merge.
 The legacy manual `build N@sha,...` path retains optional local diagnostics
-for existing callers. Always use selection for automatic work, including
+for existing callers outside a pipeline stage. Always use selection for automatic work, including
 an explicitly restricted scope.
 
 The local command records the tested main and tip, ordered PR numbers,
