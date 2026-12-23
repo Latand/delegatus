@@ -140,6 +140,8 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
   const hidden = state.inactive ?? [];
   const catalog = [...state.accounts, ...hidden].map((account) => account.id);
   const ticked = (id: string) => choice !== null && choiceAllows(choice, id);
+  /* Outside the workspace's list: not this project's to tick. */
+  const isBarred = (id: string) => choice !== null && choice.workspace !== null && !choice.workspace.includes(id);
   const obstacleOf = (account: AccountOption) => accountObstacle(account, view?.unfit ?? []);
   const nextId = state.accounts.find((account) => account.id === view?.nextChosenAccountId && obstacleOf(account) === null && ticked(account.id))?.id ?? null;
   const loading = state.status === "loading" && catalog.length === 0;
@@ -193,7 +195,7 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
     const next = !asleep && nextId === id;
     const open = openId === id;
     const isDefault = id === state.active;
-    const barred = choice !== null && choice.workspace !== null && !choice.workspace.includes(id);
+    const barred = isBarred(id);
     const windows = windowsOf(account, now, t);
     const week = windows.find((item) => item.key === "weekly");
     const low = windows.some((item) => leftOf(item.window) < LOW);
@@ -204,6 +206,8 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
     const tone: AccountDotTone = obstacle === "pending" ? "pending" : asleep || obstacle === "signed_out" ? "hollow" : obstacle ? "danger"
       : low ? "warning" : account.authHealth === "authenticated" ? "success" : "muted";
     const stacked = phone && next;
+    /* Said once for the panel, to a screen reader on the box, and again in the opened row. */
+    const explained = barred && !choice?.inherited;
     const chevron = open ? <ChevronDown data-account-chevron className={`h-[15px] w-[15px] shrink-0 text-muted ${stacked ? "col-start-3 row-start-1 row-end-3" : ""}`} aria-hidden />
       : <ChevronRight data-account-chevron className={`h-[15px] w-[15px] shrink-0 text-muted ${stacked ? "col-start-3 row-start-1 row-end-3" : ""}`} aria-hidden />;
     return (
@@ -213,8 +217,9 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
           {choice ? (
             <label className={`flex shrink-0 items-center justify-center rounded-control ${size.box} ${choice.inherited || barred ? "" : "cursor-pointer hover:bg-sunken"}`}>
               <input type="checkbox" data-account-choice checked={selected} disabled={choice.inherited || barred} onChange={() => toggle(id)}
-                aria-label={t("projectAccounts.tick", { label })}
+                aria-label={t("projectAccounts.tick", { label })} aria-describedby={explained ? `${titleId}-${id}` : undefined}
                 className="h-4 w-4 shrink-0 cursor-[inherit] accent-accent focus-visible:outline-2 focus-visible:outline-offset-[3px] focus-visible:outline-accent" />
+              {explained ? <span id={`${titleId}-${id}`} hidden>{t("projectAccounts.barred")}</span> : null}
             </label>
           ) : <span className={`shrink-0 ${size.box}`} />}
           <span className={`flex shrink-0 items-center justify-center ${size.box}`}>
@@ -236,7 +241,7 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
             {chevron}
           </button>
         </div>
-        <div className={`grid text-ui text-secondary ${size.under} ${size.windows} ${stale ? "opacity-70" : ""}`}>
+        <div className={`grid text-ui text-secondary ${size.under} ${size.windows} ${works && next && !phone ? "mt-[7px]" : ""} ${stale ? "opacity-70" : ""}`}>
           {obstacle || windows.length === 0 ? <span data-account-line data-account-reason={obstacle ?? "no_data"}>{t(obstacle ? OBSTACLE_KEY[obstacle] : "projectAccounts.noData")}</span> : (
             <>
               {week ? null : <span data-account-line data-limit-row="weekly" className={`grid items-center ${size.meter}`}><span>{t("projectAccounts.weekly")}</span><span>{t("projectAccounts.noData")}</span></span>}
@@ -245,7 +250,6 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
           )}
         </div>
         {named ? <div data-account-line data-account-named={named.how} className={`mt-1 text-ui text-secondary ${size.under}`}>{namedText(named, now, locale, t)}</div> : null}
-        {barred && !asleep && !choice?.inherited ? <div data-account-line data-account-barred className={`mt-1 text-ui text-secondary ${size.under}`}>{t("projectAccounts.barred")}</div> : null}
         {asleep ? (
           <div data-account-line className={`mt-1 flex items-center justify-between gap-2 text-ui text-secondary ${size.under}`}>
             <span data-account-reason="hidden">{t("projectAccounts.hidden")}</span>
@@ -257,6 +261,7 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
         <div className={size.under}><AccountRowOpening open={open} phone={phone} onOpened={() => { const opened = rowOf(id); if (opened) revealRow(opened); }}>
           {/* One line per fact or control; a line added here needs nothing else. */}
           <div data-account-details={id} className={`flex flex-col text-ui text-secondary ${size.details}`}>
+            {explained ? <span data-account-line data-account-barred className={`flex items-center ${phone ? "min-h-10" : "min-h-[22px]"}`}>{t("projectAccounts.barred")}</span> : null}
             <AccountWeekLine engine={engine} accountId={id} phone={phone} />
             {isDefault ? <span data-account-line className={`flex items-center ${phone ? "min-h-11" : "min-h-[22px]"}`}>{t("projectAccounts.isDefault", { engine: engineName })}</span>
               : !asleep && obstacle === null ? (
@@ -281,6 +286,7 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
 
   const here = state.accounts.filter((account) => ticked(account.id));
   const elsewhere = state.accounts.filter((account) => !ticked(account.id));
+  const anyBarred = [...state.accounts, ...(showHidden ? hidden : [])].some((account) => isBarred(account.id));
   /* Said only on the server's word, and never over a tick still on its way to it. */
   const noneReady = view !== null && !view.launchable && snapshot.drafts[engine] === undefined && !loading;
   const canSignIn = (account: AccountOption) => ["signed_out", "auth_error", "provider_error"].includes(obstacleOf(account) ?? "");
@@ -311,11 +317,11 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
       <div className="shrink-0 pb-1">
         <p data-project-accounts-effect className={`text-ui text-balance text-secondary ${size.side} ${size.effect}`}>{t("projectAccounts.effect")}</p>
         {failed ? alert("load", t("projectAccounts.loadFailed"), retry(() => void store.read())) : null}
-        {choice?.inherited || (choice && choice.workspace) ? <p role="status" data-project-accounts-inherited className={line}>{t(choice.inherited ? "projectAccounts.inherited" : "projectAccounts.withinWorkspace")}</p> : null}
+        {choice?.inherited || (choice && choice.workspace) ? <p role="status" data-project-accounts-inherited className={line}>{t(choice.inherited ? "projectAccounts.inherited" : anyBarred ? "projectAccounts.withinWorkspaceBarred" : "projectAccounts.withinWorkspace")}</p> : null}
         {choice && !choice.workspace ? (
           <label className={`flex min-h-11 cursor-pointer items-center border-t border-border font-semibold hover:text-accent ${size.side} ${size.any}`}>
             <input type="checkbox" data-account-any checked={choice.ids === null} disabled={catalog.length === 0} onChange={() => choose(choice.ids === null ? catalog : null)}
-              className="h-4 w-4 shrink-0 cursor-pointer accent-accent focus-visible:outline-2 focus-visible:outline-offset-[3px] focus-visible:outline-accent" />
+              className="h-4 w-4 shrink-0 cursor-pointer accent-accent disabled:cursor-default focus-visible:outline-2 focus-visible:outline-offset-[3px] focus-visible:outline-accent" />
             {t("projectAccounts.anyAccount")}
           </label>
         ) : null}
@@ -328,7 +334,7 @@ export function ProjectAccountsPanel({ state, store, snapshot, phone, onClose, o
             {offerSignIn ? <button type="button" data-project-accounts-sign-in onClick={() => signIn(signInTarget)}
               className={`inline-flex shrink-0 items-center rounded-control bg-brand px-3.5 py-1.5 font-semibold text-on-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${size.hit}`}>{t("projectAccounts.signIn")}</button> : null}
           </div>
-        ) : view && view.carrying.length === 0 ? <p role="status" data-project-accounts-idle className={line}>{t("projectAccounts.idle")}</p> : null}
+        ) : view?.idle ? <p role="status" data-project-accounts-idle className={line}>{t("projectAccounts.idle", { engine: engineName })}</p> : null}
         {loading || (!view && !failed) ? <AccountRowsSkeleton className="px-1.5 py-1" /> : choice ? (
           <>
             {here.length ? [heading("here", t("projectAccounts.here"), here.length), ...here.map((account) => row(account)),
@@ -369,15 +375,22 @@ export function ProjectAccountsPanelFrame({ phone, onClose, children }: { phone:
     const fit = () => {
       const anchor = box.current?.parentElement?.getBoundingClientRect();
       if (!anchor) return;
+      const panel = box.current!.firstElementChild as HTMLElement;
+      const parts = [...panel.children].reduce((sum, part) => sum + part.getBoundingClientRect().height, 0);
+      const height = Math.ceil(parts) + panel.offsetHeight - panel.clientHeight;
       const width = Math.min(512, window.innerWidth - 16);
       const left = Math.max(8, Math.min(anchor.left + anchor.width / 2 - width / 2, window.innerWidth - width - 8));
-      /* A trigger low in the window (a row of the ⋯ menu) lifts the panel, so it keeps room for its rows. */
-      const top = Math.max(8, Math.min(anchor.bottom + 12, window.innerHeight - 8 - 560));
-      setPlace({ width, left: left - anchor.left, top: top - anchor.top, maxHeight: window.innerHeight - top - 8 });
+      /* Rows that do not fit under the trigger lift the panel; it scrolls only when the window is shorter than its rows. */
+      const top = Math.max(8, Math.min(anchor.bottom + 12, window.innerHeight - 8 - height));
+      const next = { width, left: left - anchor.left, top: top - anchor.top, maxHeight: window.innerHeight - top - 8 };
+      setPlace((now) => now.width === next.width && now.left === next.left && now.top === next.top && now.maxHeight === next.maxHeight ? now : next);
     };
     fit();
     window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
+    /* The rows change height as one opens or the list changes; a panel at its limit keeps its own. */
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
+    for (const part of box.current?.firstElementChild?.children ?? []) observer?.observe(part);
+    return () => { window.removeEventListener("resize", fit); observer?.disconnect(); };
   }, [phone]);
   if (!phone) return <div ref={box} className={`absolute ${Z.modal} flex w-[min(512px,calc(100vw-16px))]`} style={place}>{children}</div>;
   return (

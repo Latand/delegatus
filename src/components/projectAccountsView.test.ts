@@ -7,7 +7,7 @@ import { accountObstacle, choiceAllows, parseProjectAccountsView, projectChoice,
 
 const PROJECT = "project-atlas";
 const view = (over: Partial<ProjectAccountsEngineView> = {}): ProjectAccountsEngineView => ({
-  engine: "claude", nextChosenAccountId: null, launchable: true, restricted: true, allowed: [], carrying: [], bound: ["a"], workspace: null, named: [], unfit: [], ...over,
+  engine: "claude", nextChosenAccountId: null, launchable: true, restricted: true, allowed: [], carrying: [], idle: false, bound: ["a"], workspace: null, named: [], unfit: [], ...over,
 });
 const account = (over: Partial<AccountOption> = {}): AccountOption => ({
   id: "a", label: "A", kind: "managed", authPresent: true, authHealth: "authenticated", loginPending: false, loginState: "authenticated", deviceAuth: null, ...over,

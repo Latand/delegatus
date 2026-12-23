@@ -10,7 +10,7 @@ const store = createProjectAccountsStore(ATLAS);
 
 function engine(over: Partial<ProjectAccountsEngineView> = {}): ProjectAccountsEngineView {
   return { engine: "claude", nextChosenAccountId: null, launchable: true, restricted: true, allowed: [{ accountId: "acct-reserved", label: "Reserved" }],
-    carrying: [], bound: ["acct-reserved"], workspace: null, named: [], unfit: [], ...over };
+    carrying: [], idle: true, bound: ["acct-reserved"], workspace: null, named: [], unfit: [], ...over };
 }
 const read = (...engines: ProjectAccountsEngineView[]): ProjectAccountsSnapshot => ({ ...EMPTY_PROJECT_ACCOUNTS, view: { project: ATLAS, engines } });
 const render = (snapshot: ProjectAccountsSnapshot) => renderToStaticMarkup(<ProjectAccountsStrip store={store} snapshot={snapshot} />);

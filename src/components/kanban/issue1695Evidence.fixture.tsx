@@ -2232,11 +2232,17 @@ if (RAIL_ACCOUNTS) {
 }
 /* Claude work in this project may use accounts A, C and E; Codex is unbound. */
 const CLAUDE_ALLOWED = ["default", "account-c", "account-e"];
+/* The accounts whose agents the board shows at work; a transcript outside an account's folder is the default's. */
+const boardWork = (engine: "claude" | "codex") => {
+  const busy = files.filter((file) => file.project === PROJECT && file.engine === engine && file.authoritativeTurn?.state === "busy");
+  const ids = new Set(busy.map((file) => new RegExp(`^/repo/accounts/${engine}/([^/]+)/`).exec(file.path)?.[1] ?? "default"));
+  return { carrying: [...ids].sort().map((accountId) => ({ accountId, label: accountId })), idle: busy.length === 0 };
+};
 const bindingsBody = {
   project: PROJECT, projectName: PROJECT, bindings: [],
   engines: {
-    claude: { engine: "claude", restricted: true, bound: CLAUDE_ALLOWED, allowed: CLAUDE_ALLOWED.map((accountId) => ({ accountId, label: accountId })), carrying: [], outsidePool: [] },
-    codex: { engine: "codex", restricted: false, allowed: accountsBody.codex.accounts.map((row) => ({ accountId: row.id, label: row.label })), carrying: [], outsidePool: [] },
+    claude: { engine: "claude", restricted: true, bound: CLAUDE_ALLOWED, allowed: CLAUDE_ALLOWED.map((accountId) => ({ accountId, label: accountId })), outsidePool: [] },
+    codex: { engine: "codex", restricted: false, allowed: accountsBody.codex.accounts.map((row) => ({ accountId: row.id, label: row.label })), outsidePool: [] },
   },
 };
 
@@ -5705,11 +5711,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const params = new URLSearchParams(location.search);
     const nextClaude = params.get("nextchoice");
     const nextCodex = params.get("codexnextchoice");
-    const view = nextClaude || nextCodex ? { ...bindingsBody, engines: {
-      ...bindingsBody.engines,
-      claude: { ...bindingsBody.engines.claude, ...(nextClaude ? { nextChosenAccountId: nextClaude } : {}) },
-      codex: { ...bindingsBody.engines.codex, ...(nextCodex ? { nextChosenAccountId: nextCodex } : {}) },
-    } } : bindingsBody;
+    const view = { ...bindingsBody, engines: {
+      claude: { ...bindingsBody.engines.claude, ...boardWork("claude"), ...(nextClaude ? { nextChosenAccountId: nextClaude } : {}) },
+      codex: { ...bindingsBody.engines.codex, ...boardWork("codex"), ...(nextCodex ? { nextChosenAccountId: nextCodex } : {}) },
+    } };
     return evidence.bindingsUnreadable ? json({ error: "the account binding record is unreadable in the evidence fixture", code: "RECORD_UNREADABLE" }, 409) : json(view);
   }
   const migrationRoute = ACCOUNTS && method === "POST" ? /^\/api\/conversations\/([^/]+)\/migration$/.exec(url.pathname) : null;

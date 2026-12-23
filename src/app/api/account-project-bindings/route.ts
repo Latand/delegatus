@@ -9,6 +9,7 @@ import {
   accountProjectRows,
   carrierConversations,
   carryingAccountIds,
+  engineIdle,
   namedCarriers,
   projectEngineAccounts,
   type BoundAccount,
@@ -93,6 +94,7 @@ function projectView(project: string, bindings = accountProjectBindings()) {
         /* False only when no allowed account can take a launch; a selection that
            settles on the engine's own default names no account and is not that. */
         launchable: selected.kind === "available",
+        idle: engineIdle(carrying, project, engine),
         bound: ownAccountIdsForProject(project, engine, bindings),
         workspace: workspace?.[engine].length ? workspace[engine] : null,
         named: namedCarriers(carrying, project, engine, overrides),

@@ -14,6 +14,8 @@ export interface ProjectAccountsEngineView {
   restricted: boolean;
   allowed: NamedAccount[];
   carrying: NamedAccount[];
+  /** True only when the server knows no conversation of this engine is at work in the project. */
+  idle: boolean;
   /** The project's own list, or null when it has none. */
   bound: string[] | null;
   /** The workspace's list, which the project's own choice stays within. */
@@ -59,6 +61,7 @@ export function parseProjectAccountsView(body: unknown): ProjectAccountsView | n
       restricted: view.restricted === true,
       allowed: accounts(view.allowed),
       carrying: accounts(view.carrying),
+      idle: view.idle === true,
       bound: ids(view.bound),
       workspace: ids(view.workspace),
       named: records(view.named).flatMap((item) => typeof item.at === "string" && Number.isFinite(Date.parse(item.at)) ? [{

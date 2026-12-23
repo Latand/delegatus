@@ -37,10 +37,12 @@ export function projectAccountsFixture(initial: ProjectAccountsScenario = "open"
     saves: [] as { accountIds: string[] | null; expected: string[] | null }[],
     calls: [] as { path: string; body: unknown }[],
     history: true,
+    /** Who put the open turn on its account. */
+    actor: "operator" as "operator" | "agent",
     reads: 0,
     reset(scenario: ProjectAccountsScenario, of: Engine = "claude") {
       Object.assign(control, {
-        scenario, engine: of, active: "moss", refuse: null, hold: null, saves: [], calls: [], history: true, reads: 0,
+        scenario, engine: of, active: "moss", refuse: null, hold: null, saves: [], calls: [], history: true, actor: "operator", reads: 0,
         rows: scenario === "empty" ? [] : CATALOG.map((row) => scenario === "exhausted" && row.week ? { ...row, week: [0, row.week[1]] } : { ...row }),
         bound: scenario === "any" || scenario === "idle" || scenario === "inherited" || scenario === "empty" ? null : scenario === "unavailable" ? ["sky"] : ["kite", "moss"],
       });
@@ -62,9 +64,9 @@ export function projectAccountsFixture(initial: ProjectAccountsScenario = "open"
     const quiet = ["idle", "unavailable", "exhausted", "empty"].includes(control.scenario);
     const carrying = quiet ? [] : [control.scenario === "same" ? "kite" : "sun", "snow", "sky", "departed"];
     return {
-      engine: control.engine, restricted: pool !== null, allowed: ids.map(named), carrying: carrying.map(named), outsidePool: [],
+      engine: control.engine, restricted: pool !== null, allowed: ids.map(named), carrying: carrying.map(named), idle: quiet, outsidePool: [],
       nextChosenAccountId: next?.id ?? null, launchable: next !== undefined, bound: control.bound, workspace: workspace(),
-      named: quiet ? [] : [{ accountId: "sun", at: new Date(at(21, 13, 6) * 1000).toISOString(), actor: "operator", how: "launch" }],
+      named: quiet ? [] : [{ accountId: "sun", at: new Date(at(21, 13, 6) * 1000).toISOString(), actor: control.actor, how: "launch" }],
       unfit: control.rows.filter((row) => row.health !== "ready").map((row) => ({ accountId: row.id, reason: row.health === "ended" ? "subscription_ended" : "signed_out" })),
     };
   };

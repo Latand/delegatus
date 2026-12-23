@@ -2744,23 +2744,23 @@ export class SqliteAgentRegistryStore {
     }
   }
 
-  /** Project inputs for busy conversations, in registry order. */
+  /** Project inputs for busy conversations, in registry order. One with no recorded account is among them. */
   busyAccountCarriers(): CarrierSource[] {
     // A legacy registry has only registry_rows. The archive view excludes cold
     // mappings even if their retained payload still describes a busy turn.
     const source = this.recordsSource === "registry_records" ? "registry_hot_rows" : "registry_rows";
     const rows = this.db.query<{
-      conversationId: string; engine: CarrierSource["engine"]; accountId: string; path: string;
+      conversationId: string; engine: CarrierSource["engine"]; accountId: string | null; path: string;
       ownershipProject: string | null; ownershipSource: string | null; project: string | null; cwd: string | null;
     }, []>(`SELECT row_key AS conversationId,${carrierSelect} FROM ${source} WHERE ${busyCarrierRows}
-        AND ${carrierColumns.engine} IN ('claude','codex') AND ${carrierColumns.accountId} IS NOT NULL
+        AND ${carrierColumns.engine} IN ('claude','codex') AND ${carrierColumns.path} IS NOT NULL
       ORDER BY row_order`).all();
-    return rows.filter(row => row.accountId).map(row => ({
+    return rows.map(row => ({
       engine: row.engine,
       busy: true,
       conversationId: row.conversationId,
       path: row.path,
-      accountId: row.accountId,
+      accountId: row.accountId || null,
       ownership: normalizeProjectOwnership({ project: row.ownershipProject, source: row.ownershipSource }),
       launchProfile: { project: row.project, cwd: row.cwd },
     }));

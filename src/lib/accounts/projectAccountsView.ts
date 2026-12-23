@@ -72,17 +72,18 @@ export interface CarrierSource {
  * carefully as the refusal side does, or it under-reports exactly the sessions
  * an operator opens this strip to understand.
  *
- * Only a BUSY conversation with an account can carry anything, so those are the
- * only ones whose project is resolved at all — the fallback reads a transcript
- * head, and paying that per open turn instead of per known conversation is what
- * keeps this cheap on a registry with a long history.
+ * Only a BUSY conversation is work, so those are the only ones whose project is
+ * resolved at all — the fallback reads a transcript head, and paying that per
+ * open turn instead of per known conversation is what keeps this cheap on a
+ * registry with a long history. A busy one with no recorded account carries no
+ * account, and stays in the list because it is still work ({@link engineIdle}).
  */
 export function carrierConversations(
   sources: readonly CarrierSource[],
   projectForTranscript: (transcript: string) => string | null,
 ): CarrierConversation[] {
   return sources.flatMap((source) => {
-    if (!source.busy || !source.accountId) return [];
+    if (!source.busy) return [];
     return [{
       engine: source.engine,
       project: conversationProjectKey(source.ownership, source.launchProfile, {
@@ -110,6 +111,21 @@ export function carryingAccountIds(
       && conversation.project === project
       && conversation.accountId !== null)
     .map((conversation) => conversation.accountId!))].sort();
+}
+
+/**
+ * Whether the server knows that no conversation of this engine is at work in
+ * the project. An open turn whose account is not recorded is work, and one
+ * whose project could not be resolved may be this project's.
+ */
+export function engineIdle(
+  conversations: readonly CarrierConversation[],
+  project: string,
+  engine: BindingEngine,
+): boolean {
+  return !conversations.some((conversation) => conversation.busy
+    && conversation.engine === engine
+    && (conversation.project === project || conversation.project === null));
 }
 
 /** How a named account came to carry a turn that is open right now. */

@@ -6265,7 +6265,8 @@ export async function readVoiceOverlap(page: Page) {
 /**
  * Runs in the page: what is wrong with the project's accounts panel as drawn. The dialog inside the window, one row per
  * account, no cut or overlapping text, 44 px targets on the phone, even row spacing, a status popover that leaves the
- * panel's text alone, and no account that cannot work shown as working or next.
+ * panel's text alone, no account that cannot work shown as working or next, no scrolling while the window has room, a
+ * barred box dimmer than a live one, its reason said once, and two labels of one row standing apart from its quota.
  */
 export function measureProjectAccountsPanel(): string[] {
   const panel = document.querySelector<HTMLElement>("[data-project-accounts-panel]")!;
@@ -6275,6 +6276,13 @@ export function measureProjectAccountsPanel(): string[] {
   if (bounds.left < 0 || bounds.right > innerWidth || bounds.top < 0 || bounds.bottom > innerHeight || panel.scrollWidth > panel.clientWidth) {
     errors.push(`the dialog leaves the window or scrolls sideways: ${[bounds.left, bounds.top, bounds.right, bounds.bottom, panel.scrollWidth, panel.clientWidth].join(" ")}`);
   }
+  if (!phone && panel.scrollHeight > panel.clientHeight + 1 && bounds.height < innerHeight - 17) errors.push(`rows are out of sight while the window has room: ${panel.scrollHeight}/${panel.clientHeight} in ${innerHeight}`);
+  for (const box of panel.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+    /* The light theme's own disabled box is already pale; the dark one keeps a live box's fill. */
+    const dimmed = Number(getComputedStyle(box).opacity) < 0.6;
+    if (dimmed !== (box.disabled && matchMedia("(prefers-color-scheme: dark)").matches)) errors.push(`a ${box.disabled ? "barred" : "live"} box is drawn as the other kind: ${box.getAttribute("aria-label")}`);
+  }
+  if (panel.querySelectorAll("[data-account-barred]").length > 1) errors.push("the workspace's reason is repeated");
   const names = [...panel.querySelectorAll("[data-account-name]")];
   if (new Set(names.map((name) => name.textContent)).size !== names.length) errors.push("an account is drawn twice");
   if (new Set(names.map((name) => getComputedStyle(name).fontSize)).size > 1) errors.push("names differ in size");
@@ -6298,6 +6306,11 @@ export function measureProjectAccountsPanel(): string[] {
     const words = assignment ? rects(assignment.lastElementChild!) : [];
     above.push(name[0]!.top - row.getBoundingClientRect().top);
     below.push(rects(line)[0]!.top - Math.max(name.at(-1)!.bottom, words.at(-1)?.bottom ?? 0));
+    if (!phone && assignment?.childElementCount === 2) {
+      const middle = (rect: DOMRect) => (rect.top + rect.bottom) / 2;
+      const step = middle(rects(line)[0]!) - middle(words[0]!);
+      if (step < 24) errors.push(`${id}: its labels run into its quota, ${step.toFixed(1)} px apart`);
+    }
     const tick = row.querySelector("[data-account-choice]")?.closest("label")?.getBoundingClientRect();
     const dot = row.querySelector("[data-account-status]")!.getBoundingClientRect();
     const toggle = row.querySelector("[data-account-toggle]")!.getBoundingClientRect();

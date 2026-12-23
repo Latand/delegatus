@@ -13376,13 +13376,13 @@ export class AgentRegistry {
       }
       return Object.values(file.conversations).flatMap((row): CarrierSource[] => {
         const latest = row.generations.at(-1);
-        if (row.turn.state !== "busy" || !latest?.accountId || (row.engine !== "claude" && row.engine !== "codex")) return [];
+        if (row.turn.state !== "busy" || !latest || (row.engine !== "claude" && row.engine !== "codex")) return [];
         return [{
           engine: row.engine,
           busy: true,
           conversationId: row.id,
           path: latest.path,
-          accountId: latest.accountId,
+          accountId: latest.accountId || null,
           ownership: row.projectOwnership,
           launchProfile: latest.launchProfile,
         }];

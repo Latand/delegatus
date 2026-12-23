@@ -57369,7 +57369,23 @@ describe("project accounts", () => {
             await visit(state);
             await page.locator(state === "failed" ? '[data-project-accounts-alert="load"]' : state === "within" ? "[data-project-accounts-inherited]" : state === "idle" ? "[data-project-accounts-idle]" : state === "same" ? "[data-current][data-next]" : "[data-project-accounts-none]").waitFor();
             await frame(state);
+            if (state === "within") {
+              /* A barred box says why once its row is open. */
+              await openRow("moss");
+              expect(await row("moss").locator("[data-account-barred]").innerText()).toBe(text("projectAccounts.barred"));
+              await frame("within-row");
+            }
+            if (state === "idle") expect(await page.locator("[data-project-accounts-idle]").innerText()).toBe(text("projectAccounts.idle", { engine: "Claude" }));
           }
+          await visit("open");
+          control.actor = "agent";
+          await page.reload();
+          await page.locator('[data-account-switch-engine="claude"] > button').click();
+          await row("sun").locator("[data-account-named]").waitFor();
+          await frame("by-agent");
+          await visit("idle", "codex");
+          expect(await page.locator("[data-project-accounts-idle]").innerText()).toBe(text("projectAccounts.idle", { engine: "Codex" }));
+          await frame("codex-idle");
           await visit("open", "codex");
           expect(await order()).toEqual(["here", "kite", "moss", "elsewhere", "sun", "snow", "sky"]);
           await frame("codex");
@@ -57422,45 +57438,59 @@ describe("project accounts", () => {
     const browser = await chromium.launch(LAUNCH);
     const failures: string[] = [];
     try {
-      for (const width of [390, 1000, 2254]) {
+      for (const [width, height] of [[390, 844], [1000, 700], [1000, 900], [1440, 900], [2254, 900]] as const) for (const [theme, lang] of [["dark", "uk"], ["light", "en"]] as const) {
         const phone = width === 390;
-        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=accounts`, { width, height: phone ? 844 : 900 }, "dark", "uk", "reduce", phone);
+        const at = `${width}x${height}-${theme}-${lang}`;
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=accounts`, { width, height }, theme, lang, "reduce", phone);
         try {
-          if (phone) {
-            await page.locator('[data-mobile2-open="menu"]').first().click();
-            await page.locator('[data-mobile2-menu-row="accounts-claude"]').click();
-          } else {
-            const bar = page.locator("header.bar");
-            await bar.locator("[data-bar-more]").waitFor();
-            await page.waitForTimeout(1_000);
-            /* A row out of room keeps its switches undrawn and lists them in ⋯. */
-            let switches = bar;
-            if (!(await bar.locator('[data-account-switch-engine="claude"] > button').first().isVisible())) {
-              await bar.locator("[data-bar-more]").click();
-              switches = page.locator("[data-bar-more-menu]");
-              await switches.locator('[data-bar-menu-head="accounts"]').click();
+          for (const engine of ["claude", "codex"] as const) {
+            if (phone) {
+              await page.locator('[data-mobile2-open="menu"]').first().click();
+              await page.locator(`[data-mobile2-menu-row="accounts-${engine}"]`).click();
+            } else {
+              const bar = page.locator("header.bar");
+              await bar.locator("[data-bar-more]").waitFor();
+              await page.waitForTimeout(1_000);
+              /* A row out of room keeps its switches undrawn and lists them in ⋯. */
+              let switches = bar;
+              if (!(await bar.locator(`[data-account-switch-engine="${engine}"] > button`).first().isVisible())) {
+                switches = page.locator("[data-bar-more-menu]");
+                if (!(await switches.isVisible())) await bar.locator("[data-bar-more]").click();
+                if (!(await switches.locator(`[data-account-switch-engine="${engine}"] > button`).isVisible())) await switches.locator('[data-bar-menu-head="accounts"]').click();
+              }
+              await switches.locator(`[data-account-switch-engine="${engine}"] > button`).click();
             }
-            await switches.locator('[data-account-switch-engine="claude"] > button').click();
+            const panel = page.locator(`[data-project-accounts-panel=${engine}]`);
+            await panel.locator("[data-account-row]").first().waitFor();
+            await page.waitForTimeout(400);
+            await page.screenshot({ path: path.join(out, `board-${engine}-${at}.png`) });
+            failures.push(...(await page.evaluate(measureProjectAccountsPanel)).map((issue) => `${engine} ${at}: ${issue}`));
+            /* The board shows agents of both engines at work, so neither panel may deny it. */
+            expect(await panel.locator("[data-project-accounts-idle]").count()).toBe(0);
+            expect(await panel.locator("[data-current]").evaluateAll((rows) => rows.map((item) => item.getAttribute("data-account-row")))).toEqual(["default"]);
+            if (engine === "claude") expect(await panel.locator("[data-account-choice]:checked").count()).toBe(3);
+            expect(await panel.evaluate((element) => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(1);
+            if (!phone && engine === "claude") {
+              /* An opened row makes the list taller: the panel lifts with it, and comes back. */
+              const top = () => panel.evaluate((element) => element.getBoundingClientRect().top);
+              const before = await top();
+              const toggle = panel.locator('[data-account-toggle="account-g"]');
+              await toggle.click();
+              await panel.locator('[data-account-details="account-g"] [data-account-make-default]').waitFor();
+              await page.waitForTimeout(100);
+              expect(await top()).toBeLessThanOrEqual(before);
+              await page.screenshot({ path: path.join(out, `board-row-${at}.png`) });
+              failures.push(...(await page.evaluate(measureProjectAccountsPanel)).map((issue) => `row ${at}: ${issue}`));
+              await toggle.click();
+              await page.waitForTimeout(100);
+              expect(Math.abs(await top() - before)).toBeLessThanOrEqual(1);
+            }
+            await page.keyboard.press("Escape");
+            await page.locator("[data-project-accounts-panel]").waitFor({ state: "detached" });
           }
-          await page.locator("[data-project-accounts-panel=claude] [data-account-row]").first().waitFor();
-          await page.waitForTimeout(400);
-          expect(await page.locator("[data-account-group=here] ~ [data-account-row] [data-account-choice]:checked").count()).toBe(3);
-          await page.screenshot({ path: path.join(out, `board-${width}-dark-uk.png`) });
-          failures.push(...(await page.evaluate(measureProjectAccountsPanel)).map((issue) => `${width}: ${issue}`));
-          /* Under a switch low in the window the panel is shorter than its rows: the last one is a scroll away. */
-          const panel = page.locator("[data-project-accounts-panel]");
-          await panel.evaluate((element) => { element.scrollTop = element.scrollHeight; });
-          const last = await panel.evaluate((element) => {
-            const row = [...element.querySelectorAll("[data-account-row]")].at(-1)!.getBoundingClientRect();
-            const box = element.getBoundingClientRect();
-            return { above: row.top - box.top, below: box.bottom - row.bottom, scrolls: `${element.scrollHeight}/${element.clientHeight}` };
-          });
-          if (last.above < 0 || last.below < 0) failures.push(`${width}: the last row stays out of sight: ${JSON.stringify(last)}`);
-          await page.keyboard.press("Escape");
-          await page.locator("[data-project-accounts-panel]").waitFor({ state: "detached" });
-          failures.push(...pageErrors.map((error) => `${width}: ${error}`));
+          failures.push(...pageErrors.map((error) => `${at}: ${error}`));
         } catch (error) {
-          await page.screenshot({ path: path.join(out, `error-board-${width}.png`) }).catch(() => {});
+          await page.screenshot({ path: path.join(out, `error-board-${at}.png`) }).catch(() => {});
           throw error;
         } finally { await context.close(); }
       }

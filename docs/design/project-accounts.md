@@ -24,12 +24,18 @@ account itself.
   (signed out, no subscription, hidden, a failed provider key) gets neither,
   and its row says why. "Subscription ended" needs an earlier reading that
   named a paid plan. An account with no reading says "No data".
+- "No work is running on Claude accounts" names its engine and stands only when
+  the server answers `idle`: no open turn of that engine is known in the
+  project. A turn whose account or project is not recorded keeps the line away.
 - A press on the row opens it: the weekly limit since the week began, and
   "Make default". Each fact or control there is one line in
   `data-account-details`, so another line needs no layout work.
 - A project that takes its workspace's list shows it and is changed in the
   workspace. A project with its own list inside a workspace can tick only the
-  accounts the workspace allows.
+  accounts the workspace allows. The other boxes are dimmed; the sentence above
+  the list says why once, and an opened row and the box's description repeat it.
+- On the desktop the panel hangs under its switch and rises as far as its rows
+  need. It scrolls only when the window is shorter than the rows.
 - A choice starts with the next launch. Running work stays on its account.
 
 ## What lives in the accounts screen

@@ -4,6 +4,7 @@ import {
   accountProjectRows,
   carrierConversations,
   carryingAccountIds,
+  engineIdle,
   namedCarriers,
   projectEngineAccounts,
 } from "./projectAccountsView";
@@ -139,14 +140,15 @@ test("an adopted conversation's carrier is recovered from its transcript cwd", (
   expect(carryingAccountIds(carriers, ATLAS, "claude")).toEqual([RESERVED]);
 });
 
-test("only a busy conversation with an account is a carrier, and only it costs a transcript read", () => {
+test("only a busy conversation costs a transcript read, and one with no recorded account is work that carries none", () => {
   const read: string[] = [];
   const carriers = carrierConversations(
     [source({ busy: false }), source({ accountId: null }), source({ path: "/transcripts/live.jsonl" })],
     (transcript) => { read.push(transcript); return ATLAS; },
   );
-  expect(carriers.map((carrier) => carrier.accountId)).toEqual([RESERVED]);
-  expect(read).toEqual(["/transcripts/live.jsonl"]);
+  expect(carriers.map((carrier) => carrier.accountId)).toEqual([null, RESERVED]);
+  expect(carryingAccountIds(carriers, ATLAS, "claude")).toEqual([RESERVED]);
+  expect(read).toEqual([ADOPTED_TRANSCRIPT, "/transcripts/live.jsonl"]);
 });
 
 test("a conversation that names its own project never pays for a transcript read", () => {
@@ -157,6 +159,16 @@ test("a conversation that names its own project never pays for a transcript read
   );
   expect(carriers[0]?.project).toBe(BEACON);
   expect(read).toEqual([]);
+});
+
+test("an engine is idle in a project only when no open turn of its own is there or could be", () => {
+  const turn = { engine: "claude" as const, project: ATLAS as string | null, accountId: SPARE as string | null, busy: true };
+  expect(engineIdle([], ATLAS, "claude")).toBe(true);
+  expect(engineIdle([{ ...turn, project: BEACON }, { ...turn, engine: "codex" }, { ...turn, busy: false }], ATLAS, "claude")).toBe(true);
+  expect(engineIdle([{ ...turn, engine: "codex" }], ATLAS, "codex")).toBe(false);
+  expect(engineIdle([turn], ATLAS, "claude")).toBe(false);
+  expect(engineIdle([{ ...turn, accountId: null }], ATLAS, "claude")).toBe(false);
+  expect(engineIdle([{ ...turn, project: null }], ATLAS, "claude")).toBe(false);
 });
 
 test("an open turn is somebody's choice only while the conversation they chose for still works on that account", () => {

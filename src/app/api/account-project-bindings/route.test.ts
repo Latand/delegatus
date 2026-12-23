@@ -314,6 +314,30 @@ test("an account whose sign-in lacks a token or a plan is named with its reason 
   }
 });
 
+test.each(["off", "sqlite"] as const)("the %s view calls an engine idle only while no open turn of its own is known, recorded account or not", async (sqliteMode) => {
+  const { AgentRegistry, agentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
+  const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
+  const previous = agentRegistry();
+  const directory = fs.mkdtempSync(path.join(STATE, "idle-"));
+  const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode });
+  const turn = (state: "busy" | "terminal", accountId: string | null) => registry.reconcileConversations([{
+    engine: "claude", path: path.join(directory, "unrecorded.jsonl"), accountId,
+    launchProfile: { ...emptyLaunchProfile(), project: ATLAS }, turn: { state, source: "assistant", terminalAt: null }, observedAt: new Date().toISOString(),
+  }], { snapshot: false });
+  try {
+    setAgentRegistryForTests(registry);
+    expect(await read(ATLAS)).toMatchObject({ engines: { claude: { idle: true }, codex: { idle: true } } });
+    turn("busy", null);
+    expect(await read(ATLAS)).toMatchObject({ engines: { claude: { carrying: [], idle: false }, codex: { idle: true } } });
+    expect(await read("elsewhere")).toMatchObject({ engines: { claude: { idle: true } } });
+    turn("terminal", null);
+    expect(await read(ATLAS)).toMatchObject({ engines: { claude: { carrying: [], idle: true } } });
+  } finally {
+    setAgentRegistryForTests(previous);
+    registry.close();
+  }
+});
+
 test("a turn somebody started on a named account outside the list says who and when; the workspace's list is told apart from the project's", async () => {
   const overrides = await import("@/lib/accounts/accountOverrides");
   const workspace = await import("@/lib/team/workspaceDefaultsRead");

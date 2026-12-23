@@ -299,11 +299,28 @@ test("a project that inherits its workspace's choice shows it and offers no chan
 
 test("a project's own list cannot reach past its workspace's", async () => {
   const { panel, groups, tick, row, any } = await openPanel("within");
-  expect(panel.querySelector("[data-project-accounts-inherited]")?.textContent).toBe(words("projectAccounts.withinWorkspace"));
+  expect(panel.querySelector("[data-project-accounts-inherited]")?.textContent).toBe(words("projectAccounts.withinWorkspaceBarred"));
   expect(any()).toBeNull();
   expect(groups()).toEqual({ here: ["kite"], elsewhere: ["moss", "sun", "snow", "sky"] });
   expect(["kite", "moss", "sun"].map((id) => tick(id).disabled)).toEqual([false, true, false]);
+  expect(row("moss").querySelector("[data-account-barred]")).toBeNull();
+  /* The reason is the box's own description, and a line of the row once it is open. */
+  const described = (id: string) => tick(id).getAttribute("aria-describedby");
+  expect(["moss", "snow", "sky"].map((id) => document.getElementById(described(id)!)?.textContent)).toEqual(Array(3).fill(words("projectAccounts.barred")));
+  expect([described("kite"), described("sun")]).toEqual([null, null]);
+  await click(row("moss").querySelector("[data-account-toggle]"));
   expect(row("moss").querySelector("[data-account-barred]")?.textContent).toBe(words("projectAccounts.barred"));
+  await click(row("sun").querySelector("[data-account-toggle]"));
+  expect(row("sun").querySelector("[data-account-barred]")).toBeNull();
+});
+
+test("a workspace that allows every account in sight explains no dimmed box", async () => {
+  const server = projectAccountsFixture("within");
+  server.control.rows = server.control.rows.filter((row) => row.id === "kite" || row.id === "sun");
+  serve(server.routes);
+  const host = await draw(<ProjectAccounts project={FIXTURE_PROJECT} />);
+  await click(host.querySelector("[data-account-switch-engine] button"));
+  expect(host.querySelector("[data-project-accounts-inherited]")?.textContent).toBe(words("projectAccounts.withinWorkspace"));
 });
 
 test("a view that could not be read says so, offers no ticks and reads again", async () => {
@@ -340,11 +357,25 @@ test("accounts out of quota are not asked to sign in", async () => {
   expect(host.querySelector("[data-project-accounts-sign-in]")).toBeNull();
 });
 
-test("an idle project that allows any account still has its switch, and says no work is running", async () => {
-  const { panel, any } = await openPanel("idle");
+test.each(["claude", "codex"] as const)("an idle project that allows any account still has its switch, and says no work is running on %s accounts", async (engine) => {
+  const { panel, any } = await openPanel("idle", engine);
   expect(any()!.checked).toBe(true);
-  expect(panel.querySelector("[data-project-accounts-idle]")?.textContent).toBe(words("projectAccounts.idle"));
+  expect(panel.querySelector("[data-project-accounts-idle]")?.textContent).toBe(words("projectAccounts.idle", { engine: engine === "claude" ? "Claude" : "Codex" }));
   expect(panel.querySelector("[data-next]")?.getAttribute("data-account-row")).toBe("kite");
+});
+
+test.each([["an open turn has no recorded account", false], ["the server does not say", undefined]] as const)("with no account shown working the panel claims nothing when %s", async (_, idle) => {
+  const server = projectAccountsFixture("idle");
+  const read = server.routes["/api/account-project-bindings"]!;
+  serve({ ...server.routes, "/api/account-project-bindings": async (request) => {
+    const body = await (await read(request)).json() as { engines: { claude: Record<string, unknown> } };
+    return Response.json({ ...body, engines: { claude: { ...body.engines.claude, idle } } });
+  } });
+  const host = await draw(<ProjectAccounts project={FIXTURE_PROJECT} />);
+  await click(host.querySelector("[data-account-switch-engine] button"));
+  expect(host.querySelectorAll("[data-account-row]").length).toBeGreaterThan(0);
+  expect(host.querySelector("[data-current]")).toBeNull();
+  expect(host.querySelector("[data-project-accounts-idle]")).toBeNull();
 });
 
 test("Show returns a hidden account to the list", async () => {
