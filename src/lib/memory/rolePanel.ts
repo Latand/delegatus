@@ -7,9 +7,9 @@ import { databaseFileIdentity, databaseSwapInProgress, openCurrentDatabase } fro
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { leftRules, leftScope, passClaimedAt, passProject, passRows, ruleChangedAt } from "./rolePanelSchema";
-import { isCrossProjectRoleScope, MACHINE_SCOPE, scopeKind, scopeProject, scopeRole } from "./roleScopes";
+import { isCrossProjectRoleScope, MACHINE_SCOPE, scopeBound, scopeKind, scopeProject, scopeRole } from "./roleScopes";
 import { ruleVersionView, ruleViewDetails } from "./roleStore";
-import { ROLE_MEMORY_BOUND, type CuratorPassView, type RoleMemoryRule, type RuleView } from "./roleTypes";
+import { type CuratorPassView, type RoleMemoryRule, type RuleView } from "./roleTypes";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { SWARM_ROLE_BOUND, SWARM_ROLE_IDS, swarmRulesForRole, swarmScope } from "./swarmPack";
 
@@ -318,7 +318,7 @@ function overview(db: Database | null, family: string[], basis: unknown, input: 
   const scopes: PanelScope[] = wanted.map(scope => {
     const active = db ? activePage(db, family, scope, basis, "", now, limit, Math.floor(384 * 1024 / wanted.length), true)
       : { items: [], next: null, count: 0, revision: 0 };
-    return { scope, kind: scopeKind(scope), roleId: scopeRole(scope), revision: active.revision, bound: ROLE_MEMORY_BOUND,
+    return { scope, kind: scopeKind(scope), roleId: scopeRole(scope), revision: active.revision, bound: scopeBound(scope),
       active: active.items, activeCount: active.count, activeNext: active.next,
       hasLeft: scopeFamily(scope, family).some(key => !!hasLeft?.get(key)) };
   });

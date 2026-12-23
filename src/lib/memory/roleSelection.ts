@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { initializeStateCollectionsAsync, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
-import { renderLearnedRulesSelection } from "./roleRender";
+import { blockLayout, renderLearnedRulesSelection } from "./roleRender";
 import { roleMemoryCollection, type learnedRulesSnapshot } from "./roleStore";
 import type { MemoryEngineStart } from "./deliveryLedger";
 import type { RoleMemoryRule } from "./roleTypes";
@@ -73,12 +73,13 @@ export function selectionCandidate(attempt: Attempt, snapshot: Snapshot): RoleMe
 }
 /** Project the selected ids through the real byte-bounded renderer once. The
  * text, durable entries and ledger ids all describe exactly that projection. */
-export function selectedSnapshot(snapshot: Snapshot, selection: ShadowSelection, reader?: "operator") {
+export function selectedSnapshot(snapshot: Snapshot, selection: Pick<ShadowSelection, "selector" | "shadowIds" | "scores"> & Partial<ShadowSelection>, reader?: "operator", maxBytes = SHADOW_BLOCK_MAX_BYTES) {
   const protectedIds = alwaysOn(snapshot.candidates.flatMap(scope => [...scope.rules]));
   const scopes = snapshot.candidates.map(scope => ({ ...scope, rules: scope.rules
     .filter(rule => selection.selector === "whole" || selection.shadowIds.includes(rule.id))
     .sort((a, b) => Number(protectedIds.has(b.id)) - Number(protectedIds.has(a.id))) }));
-  const rendered = renderLearnedRulesSelection(scopes, SHADOW_BLOCK_MAX_BYTES, { reader, engineMemoryOff: engineMemoryOff() }, protectedIds);
+  const pool = snapshot.candidates.reduce((sum, scope) => sum + scope.rules.length, 0);
+  const rendered = renderLearnedRulesSelection(scopes, maxBytes, { reader, engineMemoryOff: engineMemoryOff() }, protectedIds, pool);
   const rules = rendered.rules.map(rule => ({ id: rule.id, hash: hash(rule.rule) }));
   return { ...snapshot, block: rendered.block, rules,
     entries: rendered.rules.map(rule => [scopes.findIndex(scope => scope.rules.some(candidate => candidate.id === rule.id)), rule.id, hash(rule.rule)] as [number, string, string]),
@@ -91,6 +92,9 @@ function withdrawn(row: RoleMemorySelection) {
   const store = roleMemoryCollection();
   const removed = [...row.removed];
   const scopes = row.scopes.map(scope => ({ scope, rules: [] as RoleMemoryRule[] }));
+  // A layer or parent a curator changed since stays out of a frozen block.
+  const layout = blockLayout(row.block);
+  const principles = new Set(layout.parents.values());
   const entries = row.entries.filter(([index, id, digest]) => {
     if (scopeKind(row.scopes[index] ?? "") === "swarm") {
       const exact = frozenSwarmRule(row.scopes[index], id, digest, row.block);
@@ -104,10 +108,11 @@ function withdrawn(row: RoleMemorySelection) {
     const exact = versions.find(rule => rule?.kind === "rule" && hash(rule.rule) === digest);
     if (exact?.kind !== "rule" || !scopes[index]) reason ??= "unresolved";
     if (reason) { removed.push({ id, reason, at: new Date().toISOString() }); return false; }
-    scopes[index].rules.push({ ...exact as RoleMemoryRule, id, scope: row.scopes[index] });
+    scopes[index].rules.push({ ...exact as RoleMemoryRule, id, scope: row.scopes[index],
+      ...(principles.has(id) ? { layer: "principle", parent: undefined } : { parent: layout.parents.get(id) }) });
     return true;
   });
-  return { scopes, row: entries.length === row.entries.length ? row : { ...row, block: renderLearnedRulesSelection(scopes).block, entries,
+  return { scopes, omitted: layout.omitted, row: entries.length === row.entries.length ? row : { ...row, block: renderLearnedRulesSelection(scopes, Infinity, {}, undefined, entries.length + layout.omitted).block, entries,
     scores: row.scores.filter(([id]) => entries.some(([, retained]) => retained === id)), removed } };
 }
 
@@ -119,12 +124,13 @@ export function frozenSelection(candidate: RoleMemorySelection, snapshot?: Snaps
   try { return store.boundedPatch(2, tx => {
     const saved = tx.get(key(candidate));
     const existing = saved && !legacySelectionBypass(saved) ? saved : null;
-    let { row, scopes } = withdrawn(existing ?? candidate);
+    const kept = withdrawn(existing ?? candidate);
+    let { row, scopes } = kept;
     if (row.shadow || Buffer.byteLength(row.block) > SHADOW_BLOCK_MAX_BYTES) {
       // Retire persisted shadow rows too. Their chosen ids and exact historical
       // texts already exist; conversion needs no new decision or current rewrite.
       const selected = scopes.map(scope => ({ ...scope, rules: scope.rules.filter(rule => !row.shadow || row.selector === "whole" || row.shadowIds.includes(rule.id)) }));
-      const rendered = renderLearnedRulesSelection(selected, SHADOW_BLOCK_MAX_BYTES, { engineMemoryOff: engineMemoryOff() }, alwaysOn(selected.flatMap(scope => scope.rules)));
+      const rendered = renderLearnedRulesSelection(selected, SHADOW_BLOCK_MAX_BYTES, { engineMemoryOff: engineMemoryOff() }, alwaysOn(selected.flatMap(scope => scope.rules)), row.entries.length + kept.omitted);
       const ids = new Set(rendered.rules.map(rule => rule.id));
       row = { ...row, mode: row.selector, shadow: false, block: rendered.block, entries: row.entries.filter(([, id]) => ids.has(id)), scores: row.scores.filter(([id]) => ids.has(id)) };
       scopes = selected.map(scope => ({ ...scope, rules: scope.rules.filter(rule => ids.has(rule.id)) }));
@@ -138,7 +144,7 @@ export function frozenSelection(candidate: RoleMemorySelection, snapshot?: Snaps
       return next < 0 ? [] : [[next, id, digest] as [number, string, string]];
     });
     const delivered = { scopes: visible.map(scope => scope.scope), entries,
-      block: visible.length === scopes.length ? row.block : renderLearnedRulesSelection(visible, Infinity, { engineMemoryOff: engineMemoryOff() }).block };
+      block: visible.length === scopes.length ? row.block : renderLearnedRulesSelection(visible, Infinity, { engineMemoryOff: engineMemoryOff() }, undefined, entries.length + blockLayout(row.block).omitted).block };
     return { block: delivered.block, scopes: !existing && snapshot ? snapshot.scopes.filter(scope => delivered.scopes.includes(scope.scope)) : delivered.scopes.map(scope => ({ scope, revisions: [] })),
       rules: delivered.entries.map(([, id, hash]) => ({ id, hash })), entries: delivered.entries,
       reason: existing ? "frozen" : row.reason, shadowIds: row.shadowIds, removed: row.removed, evidence: row.evidence };

@@ -9,10 +9,10 @@ import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { ROLE_IDS } from "@/lib/roles/types";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
 import { canonicalScope, projectScope, roleMemoryCollection, RoleMemoryRefusal, roleScope } from "../roleStore";
-import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeProject } from "../roleScopes";
+import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeBound, scopeProject } from "../roleScopes";
 import { scopeMembershipRows, persistedMergeEndpoint, budgetArchiveCandidates, curationReadVersion, curationScopeInputs, curationScopeInputSteps, curationRuleInputs, roleRowWithHistory, roleScopeRowKeys, curationRowRevisionSteps } from "../roleViewSource";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { ROLE_MEMORY_BOUND, type RoleMemoryScopeRow, type RoleMemoryRule, CURATION_NEW_LESSONS, type CuratorPassView } from "../roleTypes";
+import { type RoleMemoryScopeRow, type RoleMemoryRule, CURATION_NEW_LESSONS, type CuratorPassView } from "../roleTypes";
 
 import { selectImportBatch, importBatchScopes, type ImportBatch } from "../importCuration";
 import { roleMemoryEnabled } from "../settings";
@@ -439,9 +439,10 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
     for (const [scope, rules] of activeByCanonicalScope) {
       const scopeRules = [...rules.values()];
       const chars = scopeRules.reduce((sum, rule) => sum + rule.chars, Math.max(0, scopeRules.length - 1));
-      urgent ||= changedScopes.has(scope) && chars > ROLE_MEMORY_BOUND;
+      const bound = scopeBound(scope);
+      urgent ||= changedScopes.has(scope) && chars > bound;
       // A full, already-curated scope does not cause an endless sequence of passes.
-      pressure ||= chars > ROLE_MEMORY_BOUND || scopeRules.some(rule => rule.uncurated) && chars >= ROLE_MEMORY_BOUND * 0.9;
+      pressure ||= chars > bound || scopeRules.some(rule => rule.uncurated) && chars >= bound * 0.9;
     }
     summary = { active, pressure, urgent, newLessons, lastAt: held?.lastAt ?? null, lastClaimAt: held?.lastClaimAt ?? null };
     if (cacheSummary) {
