@@ -348,6 +348,11 @@ Compression and larger chunks reduce the reads. Each step (the setup, then every
 chunk) has 3 minutes and the deadline restarts when a chunk arrives; one export
 has a 60 minute ceiling; a container command has 2 minutes.
 
+**Waiting for a slot.** Four jobs export at once, running stages and the
+held-task watcher together. A running stage whose turn has ended and finds the
+slots taken keeps that answer in `cloud.observed`, and reads the turn again only
+in a job that holds a slot.
+
 **Failures.** `cloud.save` keeps the failure count, the next time due, whether
 the turn is known to have completed and, once watching stops, why. An outage or a
 timeout is retried with backoff up to 5 minutes. While a completed turn's export
