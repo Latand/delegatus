@@ -32,6 +32,10 @@ import type { McpToolArgs, McpToolName } from "./server";
  *  - REPORTER WRITES. An issue reporter reads evidence and stores a scrubbed
  *    issue preview; every agent may also propose voice tools without executing them.
  *
+ *  - REPLACED SEATS. A seat whose revocation is recorded changes nothing: it
+ *    reads, hands off to its successor and may repeat the rotation that
+ *    replaced it (#5490, #1509).
+ *
  * The exact-SHA deploy contract, idempotency keys, typed-target validation,
  * receipts and redaction are all enforced in their own layers and are
  * untouched by this policy.
@@ -75,7 +79,7 @@ export type McpCallerIdentity =
 
 export type McpToolVerdict =
   | { allowed: true }
-  | { allowed: false; code: "tool_not_permitted" | "maintainer_tool_refused" | "issue_reporter_write_refused" | "curator_write_refused"; error: string };
+  | { allowed: false; code: "tool_not_permitted" | "maintainer_tool_refused" | "issue_reporter_write_refused" | "curator_write_refused" | "orchestrator_seat_revoked"; error: string };
 
 const ALLOWED: McpToolVerdict = { allowed: true };
 
@@ -309,6 +313,31 @@ export function permitCuratorTool(tool: McpToolName, args: McpToolArgs): McpTool
   const fields = MUTATING_TOOL_READ_FIELDS[tool];
   if (fields && !fields.some(field => args[field] !== undefined)) return ALLOWED;
   return { allowed: false, code: "curator_write_refused", error: `A curator changes memory only through curate_rules; ${tool} would change something else.` };
+}
+
+/* The fields that only select what these settings tools answer with. */
+const SETTINGS_READ_KEYS: ReadonlySet<string> = new Set(["clientRequestId", "project", "repository", "verbose", "full", "compact", "includeHints"]);
+const SETTINGS_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>(["seat_tick_settings", "role_presets", "auto_updates"]);
+/* The tools whose `recoveryOnly` call only looks up an earlier dispatch. */
+const RECOVERY_LOOKUP_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>(["send_message", "send_message_to_orchestrator", "spawn_agent"]);
+
+/** A seat whose revocation is recorded writes nothing (#5490). It keeps what
+    changes no board: reads, lookups of what it already sent, its lessons and a
+    stage report. The handoff to its successor is decided by the caller, which
+    knows who that is. New mutations fail closed. */
+export function permitRevokedSeatTool(tool: McpToolName, args: McpToolArgs, refusal: string): McpToolVerdict {
+  if (tool === "leave_lesson" || tool === "stage_report" || tool === "agent_activity" || tool === "lifecycle_events") return ALLOWED;
+  // The pipeline bindings refuse a revoked seat themselves, and stay closed when its record cannot be read.
+  if (tool === "create_pipeline" || tool === "pipeline_action" || tool === "pipeline_checks") return ALLOWED;
+  if (voiceToolsProposalOrRead(tool, args)) return ALLOWED;
+  if (args.recoveryOnly === true && RECOVERY_LOOKUP_TOOLS.has(tool)) return ALLOWED;
+  if ((tool === "claude_cloud_task" || tool === "codex_cloud_environment" || tool === "recorded_check" || tool === "curate_rules") && args.action === "read") return ALLOWED;
+  if (tool === "account_project_binding" && (args.action === undefined || args.action === "list")) return ALLOWED;
+  if (tool === "relay_clones" && (args.action === "list" || args.action === "status")) return ALLOWED;
+  if (tool === "issue_report" && (args.action === "hints" || args.action === "show")) return ALLOWED;
+  if (tool === "backfill_worktree_projects" && args.dryRun !== false) return ALLOWED;
+  if (SETTINGS_TOOLS.has(tool) && Object.keys(args).every(key => SETTINGS_READ_KEYS.has(key))) return ALLOWED;
+  return { allowed: false, code: "orchestrator_seat_revoked", error: `${refusal}. This conversation was replaced, so ${tool} changes nothing. Hand anything still owed to the successor with send_message; reads still work.` };
 }
 
 /** The operator permits every agent to propose; execution still needs their click. */

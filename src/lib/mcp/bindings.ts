@@ -82,7 +82,7 @@ import { curatorCallerOf } from "@/lib/memory/curation/guard";
 import { applyCuration, readCurationOperation, curationOperationResult, completeCurationMaintenance, type CurationOperationContext, type CurationApply } from "@/lib/memory/curation/apply";
 import { readCuration } from "@/lib/memory/curation/read";
 import { isMutatingMcpTool } from "./server";
-import { permitIssueReporterTool, permitMaintainerTool, permitCuratorTool } from "./toolAllowlist";
+import { permitIssueReporterTool, permitMaintainerTool, permitCuratorTool, permitRevokedSeatTool, type McpToolVerdict } from "./toolAllowlist";
 import { boardSelection } from "./boardSelection";
 import { budgetPage } from "./budgetPage";
 import { fleetAgents, fleetDetailRows, fleetLimitWaits, fleetPublicRow, fleetRuntimeFor, fleetSummary, type FleetScope, type FleetFilters } from "./agentFleet";
@@ -226,7 +226,7 @@ import { statePath } from "@/lib/configDir";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, rotationRecordOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
-import { revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
+import { revokedSeat, revokedSeatMessage, revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError, type RevokedSeat } from "@/lib/orchestrator/seatAuthority";
 import { isCurrentOperatorSeat, productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { cloneFileCallBudgetMs } from "@/lib/externalRelay/cloneToolBudget";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/orchestrator/prompt";
@@ -9133,6 +9133,75 @@ async function dismissAttentionTool(args: McpToolArgs, dependencies: ViewerMcpDo
   };
 }
 
+/** Whether this send reaches the seat that replaced the caller, and nobody else. */
+function handsOffToSuccessor(tool: McpToolName, args: McpToolArgs, seat: RevokedSeat, dependencies: ViewerMcpDomainDependencies): boolean {
+  const successor = seat.successorConversationId;
+  if (!successor || !seat.project) return false;
+  try {
+    if (tool === "send_message") {
+      const lookup = readOnlyConversationLookupFromSnapshot(dependencies.registrySnapshot());
+      const canonical = (id: string) => lookup.canonicalConversationId(id as `conversation_${string}`) ?? id;
+      const id = text(args.conversationId);
+      const transcript = text(args.transcriptPath) || text(args.path);
+      return (!!id || !!transcript)
+        && (!id || canonical(id) === canonical(successor))
+        && (!transcript || lookup.conversationForPath(transcript)?.id === canonical(successor));
+    }
+    if (tool !== "send_message_to_orchestrator" || text(args.machine)) return false;
+    const project = resolveOrchestratorToolProject(text(args.project), dependencies);
+    return canonicalOrchestratorProject(project) === canonicalOrchestratorProject(seat.project)
+      && orchestratorSeatFor(project).active?.conversationId === successor;
+  } catch {
+    return false; // A recipient that cannot be established is not the successor.
+  }
+}
+
+/** The rotation or designation behind the current or launching seat, asked for
+    again under its own key: the seat record answers it and nothing new starts.
+    The caller is usually the seat it replaced. */
+function repeatsSeatIntent(tool: McpToolName, args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): boolean {
+  if ((tool !== "rotate_orchestrator" && tool !== "create_orchestrator") || args.closeStuckIntent !== undefined) return false;
+  const key = text(args.clientRequestId);
+  if (!text(args.project) || !key) return false;
+  try {
+    const project = resolveOrchestratorToolProject(text(args.project), dependencies, false);
+    const { active, pending } = orchestratorSeatSlotFor(canonicalOrchestratorProject(project));
+    const intent = spawnAttemptId(key);
+    return active?.intent.clientRequestId === intent || (pending?.intent.clientRequestId === intent && pending.intent.error === null);
+  } catch {
+    return false;
+  }
+}
+
+/** A mutating call of a seat whose revocation is recorded (#5490, #1509). The
+    caller is the server's own attribution, never an argument. A record that
+    cannot be read proves no revocation: most callers never held a seat, and the
+    pipeline bindings keep their own closed check. */
+function revokedSeatVerdict(tool: McpToolName, args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): McpToolVerdict {
+  if (typeof dependencies.attentionAuthority !== "function") return { allowed: true };
+  const authority = authorityOf(dependencies);
+  const attribution = attributionOf(dependencies);
+  const callers = new Set([authority.kind === "unidentified" ? null : authority.conversationId, attribution.conversationId, attribution.via?.deputy]);
+  let lookup: ReturnType<typeof readOnlyConversationLookupFromSnapshot> | null = null;
+  const resolveAlias = (id: string) => {
+    try {
+      lookup ??= readOnlyConversationLookupFromSnapshot(dependencies.registrySnapshot());
+      return lookup.canonicalConversationId(id as `conversation_${string}`) ?? id;
+    } catch { return id; }
+  };
+  for (const caller of callers) {
+    let seat: RevokedSeat | null;
+    try { seat = revokedSeat(caller ?? null, resolveAlias); }
+    catch (error) {
+      if (error instanceof SeatRevocationStoreUnavailableError) continue;
+      throw error;
+    }
+    if (seat) return repeatsSeatIntent(tool, args, dependencies) || handsOffToSuccessor(tool, args, seat, dependencies)
+      ? { allowed: true } : permitRevokedSeatTool(tool, args, revokedSeatMessage(seat));
+  }
+  return { allowed: true };
+}
+
 /**
  * #691 §6 — the live per-identity fence.
  *
@@ -9170,6 +9239,10 @@ export function viewerMcpToolPolicy(
         if (caller.kind === "worker" && ownerRelayHandoffOnlyGrant(caller.conversationId) && !ownerHandoffSeatRead(tool, args, caller.conversationId)) {
           return { allowed: false, code: "tool_not_permitted", error: "Guest-origin owner relays may use Viewer only to read project seats (get_orchestrator, list_tasks, list_pipelines, and conversation_messages messages of a designated seat) and for the verified project-seat handoff." };
         }
+      }
+      if (!hostHealthProbe && isMutatingMcpTool(tool)) {
+        const verdict = revokedSeatVerdict(tool, args, domainDependencies);
+        if (!verdict.allowed) return verdict;
       }
       // An admitted agent's read surface is independent of role/seat identity.
       // Resolve authority only where the policy uses it. Bindings still verify

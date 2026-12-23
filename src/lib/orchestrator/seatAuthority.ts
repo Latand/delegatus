@@ -8,11 +8,18 @@ export class SeatRevocationStoreUnavailableError extends Error {
   }
 }
 
-/** Only a conversation that still has a standing seat revocation is fenced. */
-export function revokedSeatPipelineRefusal(
+/** A conversation whose seat revocation stands, and who holds that project now. */
+export interface RevokedSeat {
+  conversationId: string;
+  project: string | null;
+  successorConversationId: string | null;
+}
+
+/** Only a conversation that still has a standing seat revocation is one. */
+export function revokedSeat(
   conversationId: string | null,
   resolveAlias: (id: string) => string = (id) => id,
-): string | null {
+): RevokedSeat | null {
   if (!conversationId) return null;
   const canonicalId = resolveAlias(conversationId);
   const revoked = revokedOrchestratorSeatConversationsOrUnknown(resolveAlias);
@@ -22,5 +29,17 @@ export function revokedSeatPipelineRefusal(
     .filter((entry) => resolveAlias(entry.conversationId) === canonicalId)
     .sort((left, right) => right.seatEpoch - left.seatEpoch)[0];
   const successor = revocation && (orchestratorSeatFor(revocation.project).active?.conversationId ?? revocation.successorConversationId);
-  return `orchestrator seat ${conversationId} is revoked; current successor: ${successor ?? "unavailable"}`;
+  return { conversationId, project: revocation?.project ?? null, successorConversationId: successor ?? null };
+}
+
+export function revokedSeatMessage(seat: RevokedSeat): string {
+  return `orchestrator seat ${seat.conversationId} is revoked; current successor: ${seat.successorConversationId ?? "unavailable"}`;
+}
+
+export function revokedSeatPipelineRefusal(
+  conversationId: string | null,
+  resolveAlias: (id: string) => string = (id) => id,
+): string | null {
+  const seat = revokedSeat(conversationId, resolveAlias);
+  return seat && revokedSeatMessage(seat);
 }

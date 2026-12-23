@@ -1,0 +1,213 @@
+/* #5490, #1509: a seat whose revocation is recorded writes nothing. The real
+   policy and service run over the real seat store; only the bindings are spies,
+   so a call that reaches one is a write the policy let through. */
+import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, expect, test } from "bun:test";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-revoked-seat-mcp-"));
+const original = process.env.LLV_STATE_DIR;
+process.env.LLV_STATE_DIR = path.join(root, "state");
+const { AgentRegistry } = await import("@/lib/agent/registry");
+const { createMcpToolService, MemoryMcpReceiptStore, MCP_TOOL_NAMES, MUTATING_MCP_TOOL_NAMES } = await import("./server");
+const { viewerMcpBindings, viewerMcpToolPolicy } = await import("./bindings");
+const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+const { loadTasks } = await import("@/lib/tasks/store");
+type McpToolBindings = import("./server").McpToolBindings;
+type McpToolName = import("./server").McpToolName;
+
+const PROJECT = "fixture-revoked-board";
+const OTHER = "fixture-other-board";
+const RETIRED = "conversation_retired-seat";
+const RETIRED_ALIAS = "conversation_retired-seat-migrated";
+const SUCCESSOR = "conversation_successor-seat";
+const WORKER = "conversation_fixture-worker";
+const RETURNED = "conversation_returned-seat";
+const NOW = "2026-12-23T12:00:00.000Z";
+const SUCCESSOR_PATH = path.join(root, "successor.jsonl");
+const WORKER_PATH = path.join(root, "worker.jsonl");
+
+const snapshot = structuredClone(new AgentRegistry(path.join(root, "fixture-registry.json")).readOnlySnapshot());
+const conversation = (id: string, transcript: string) => ({ id, engine: "claude", agentRole: "orchestrator", projectOwnership: { project: PROJECT },
+  generations: [{ id: `${id}-generation`, path: transcript }], continuityPaths: [], abandonedContinuityPaths: [], migration: null }) as never;
+for (const [id, transcript] of [[RETIRED, path.join(root, "retired.jsonl")], [SUCCESSOR, SUCCESSOR_PATH], [WORKER, WORKER_PATH], [RETURNED, path.join(root, "returned.jsonl")]] as const)
+  snapshot.conversations[id as `conversation_${string}`] = conversation(id, transcript);
+(snapshot.conversationAliases as Record<string, string>)[RETIRED_ALIAS] = RETIRED;
+
+function seat(project: string, conversationId: string, key: string): void {
+  beginOrchestratorSeatIntent({ project, mandate: "Own the fixture board.", clientRequestId: key, mode: "existing", conversationId, now: NOW });
+  completeOrchestratorSeatIntent({ project, clientRequestId: key, conversationId, path: null, now: NOW });
+}
+
+beforeAll(() => {
+  seat(PROJECT, RETURNED, "seat-returned");
+  seat(PROJECT, RETIRED, "seat-retired");
+  seat(PROJECT, SUCCESSOR, "rotation-that-replaced");
+  seat(OTHER, WORKER + "-elsewhere", "seat-elsewhere");
+});
+afterAll(() => {
+  if (original === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = original;
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+function domainFor(caller: string | null) {
+  return {
+    attentionAuthority: () => caller ? { kind: "worker", conversationId: caller, role: "orchestrator" } : { kind: "root", conversationId: null },
+    callerAttribution: () => caller ? { kind: "agent", conversationId: caller, role: "orchestrator" } : { kind: "gateway", conversationId: null, role: null },
+    authorizedSeats: () => [{ conversationId: SUCCESSOR, project: PROJECT, path: SUCCESSOR_PATH }],
+    registrySnapshot: () => snapshot, listPipelineRecords: () => [], operatorLocale: () => "uk",
+  } as never;
+}
+function service(caller: string | null) {
+  const calls: McpToolName[] = [];
+  const bindings = Object.fromEntries(MCP_TOOL_NAMES.map(name => [name, async () => { calls.push(name); return { ran: name }; }])) as unknown as McpToolBindings;
+  const tools = createMcpToolService(bindings, new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domainFor(caller)));
+  let sequence = 0;
+  return { calls, call: (tool: McpToolName, args: Record<string, unknown> = {}) => tools.callTool(tool, { clientRequestId: `revoked-${++sequence}`, ...args }) };
+}
+
+/* A write-shaped argument for the tools that also read. */
+const WRITE_ARGS: Partial<Record<McpToolName, Record<string, unknown>>> = {
+  seat_tick_settings: { project: PROJECT, reason: "A late note." },
+  role_presets: { workerLimit: { value: 2, reason: "late" } },
+  auto_updates: { enabled: false },
+  account_project_binding: { action: "add", project: PROJECT },
+  codex_cloud_environment: { action: "set", project: PROJECT },
+  claude_cloud_task: { action: "prepare", project: PROJECT },
+  relay_clones: { action: "create" },
+  voice_tools: { action: "approve" },
+  backfill_worktree_projects: { dryRun: false },
+  recorded_check: { action: "start" },
+  issue_report: { action: "preview" },
+  curate_rules: { action: "apply" },
+  send_message: { conversationId: WORKER, text: "Carry on." },
+  send_message_to_orchestrator: { project: OTHER, text: "Carry on." },
+};
+/* What changes no board: its lessons, its own stage report, cursor reads. */
+const OPEN = new Set<McpToolName>(["leave_lesson", "stage_report", "agent_activity", "lifecycle_events"]);
+/* Refused by their own bindings, which the real-binding case below covers. */
+const OWN_REFUSAL = new Set<McpToolName>(["create_pipeline", "pipeline_action", "pipeline_checks"]);
+
+test("every mutating tool refuses a revoked seat, names the successor and never reaches its binding", async () => {
+  const retired = service(RETIRED);
+  const writers = [...MUTATING_MCP_TOOL_NAMES].filter(tool => !OPEN.has(tool) && !OWN_REFUSAL.has(tool));
+  expect(writers).toEqual(expect.arrayContaining(["create_task", "update_task", "bridge_report", "spawn_agent", "conversation_action",
+    "publish_prototype_review", "send_message", "rotate_orchestrator", "link_task_to_pipeline"]));
+  for (const tool of writers) {
+    const result = await retired.call(tool, WRITE_ARGS[tool] ?? { project: PROJECT, taskId: "task-fixture" });
+    expect({ tool, result }).toMatchObject({ tool, result: { ok: false, code: "orchestrator_seat_revoked", retryable: false } });
+    expect(result.ok ? "" : result.error).toContain(`current successor: ${SUCCESSOR}`);
+  }
+  expect(retired.calls).toEqual([]);
+});
+
+test("an identity the registry migrated is the same revoked seat", async () => {
+  const retired = service(RETIRED_ALIAS);
+  expect(await retired.call("create_task", { project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  expect(retired.calls).toEqual([]);
+});
+
+test("the handoff to the successor still goes out", async () => {
+  const retired = service(RETIRED);
+  expect(await retired.call("send_message", { conversationId: SUCCESSOR, text: "Handoff." })).toMatchObject({ ok: true });
+  expect(await retired.call("send_message", { transcriptPath: SUCCESSOR_PATH, text: "Handoff." })).toMatchObject({ ok: true });
+  expect(await retired.call("send_message_to_orchestrator", { project: PROJECT, text: "Handoff." })).toMatchObject({ ok: true });
+  expect(retired.calls).toEqual(["send_message", "send_message", "send_message_to_orchestrator"]);
+});
+
+test.each([
+  ["a worker named beside the successor", "send_message", { conversationId: SUCCESSOR, transcriptPath: WORKER_PATH }],
+  ["a path nobody holds", "send_message", { path: path.join(os.tmpdir(), "nobody.jsonl") }],
+  ["no recipient at all", "send_message", {}],
+  ["another project's seat", "send_message_to_orchestrator", { project: OTHER }],
+  ["a linked machine's seat", "send_message_to_orchestrator", { project: PROJECT, machine: "fixture-machine" }],
+] as const)("%s is no handoff", async (_name, tool, args) => {
+  const retired = service(RETIRED);
+  expect(await retired.call(tool, { ...args, text: "Carry on." })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  expect(retired.calls).toEqual([]);
+});
+
+test("the replaced seat may repeat the rotation that replaced it, and order no other", async () => {
+  const retired = service(RETIRED);
+  expect(await retired.call("rotate_orchestrator", { clientRequestId: "rotation-that-replaced", project: PROJECT })).toMatchObject({ ok: true });
+  expect(await retired.call("rotate_orchestrator", { clientRequestId: "another-rotation", project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  expect(await retired.call("rotate_orchestrator", { clientRequestId: "rotation-that-replaced", project: OTHER })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  expect(await retired.call("rotate_orchestrator", { clientRequestId: "rotation-that-replaced", project: PROJECT, closeStuckIntent: { seatEpoch: 1 } }))
+    .toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  expect(retired.calls).toEqual(["rotate_orchestrator"]);
+});
+
+test("a revoked seat keeps its reads and the lookup of what it already sent", async () => {
+  const retired = service(RETIRED);
+  const reads: [McpToolName, Record<string, unknown>][] = [
+    ["get_task", { taskId: "task-fixture" }],
+    ["seat_tick_settings", { project: PROJECT, verbose: true }],
+    ["role_presets", { project: PROJECT }],
+    ["auto_updates", {}],
+    ["account_project_binding", { action: "list", project: PROJECT }],
+    ["codex_cloud_environment", { action: "read", project: PROJECT }],
+    ["backfill_worktree_projects", {}],
+    ["recorded_check", { action: "read" }],
+    ["send_message", { conversationId: WORKER, text: "Carry on.", recoveryOnly: true }],
+  ];
+  for (const [tool, args] of reads) expect({ tool, ok: (await retired.call(tool, args)).ok }).toEqual({ tool, ok: true });
+  expect(retired.calls).toContain("get_task");
+  // `recoveryOnly` opens only the tools that never dispatch under it.
+  expect(await retired.call("create_task", { project: PROJECT, recoveryOnly: true })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+});
+
+test.each([["the designated seat", SUCCESSOR], ["an ordinary worker", WORKER], ["the operator", null]] as const)("%s writes as before", async (_name, caller) => {
+  const tools = service(caller);
+  for (const tool of ["create_task", "update_task", "bridge_report", "spawn_agent", "conversation_action", "publish_prototype_review"] as const) {
+    expect({ tool, result: await tools.call(tool, { project: PROJECT }) }).toMatchObject({ tool, result: { ok: true } });
+  }
+});
+
+test("a seat designated again writes again", async () => {
+  const returned = service(RETURNED);
+  expect(await returned.call("create_task", { project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  seat(PROJECT, RETURNED, "seat-returned-again");
+  try {
+    expect(await returned.call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+    // And the seat it took over from is the one refused now.
+    const displaced = await service(SUCCESSOR).call("create_task", { project: PROJECT });
+    expect(displaced.ok ? "" : displaced.error).toContain(`current successor: ${RETURNED}`);
+  } finally { seat(PROJECT, SUCCESSOR, "seat-successor-again"); }
+});
+
+test("the real task tool writes nothing for a revoked seat and writes for its successor", async () => {
+  const tools = (caller: string) => createMcpToolService(viewerMcpBindings(undefined, undefined, domainFor(caller)),
+    new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domainFor(caller)));
+  const task = withTaskDue({ project: PROJECT, text: "Перевірка дошки", details: "fixture task", icon: "brush-cleaning", color: "slate" });
+  const before = loadTasks().length;
+  expect(await tools(RETIRED).callTool("create_task", { clientRequestId: "real-retired", ...task })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  expect(loadTasks()).toHaveLength(before);
+  expect(await tools(SUCCESSOR).callTool("create_task", { clientRequestId: "real-successor", ...task })).toMatchObject({ ok: true });
+  expect(loadTasks()).toHaveLength(before + 1);
+});
+
+test.each([
+  ["create_pipeline", { task: "Late lane", repoDir: root }],
+  ["pipeline_action", { pipelineId: "pipeline-fixture", action: "close" }],
+  ["pipeline_checks", { pipelineId: "pipeline-fixture" }],
+] as const)("the real %s binding refuses a revoked seat and names the successor", async (tool, args) => {
+  const tools = createMcpToolService(viewerMcpBindings(undefined, undefined, domainFor(RETIRED)),
+    new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domainFor(RETIRED)));
+  const result = await tools.callTool(tool, { clientRequestId: `real-${tool}`, ...args });
+  expect(result.ok ? "" : result.error).toContain(`orchestrator seat ${RETIRED} is revoked; current successor: ${SUCCESSOR}`);
+});
+
+/* A record that cannot be read proves no revocation: most callers never held a
+   seat. The pipeline tools keep their own closed check. */
+test("an unreadable seat record stops nobody's task writes", async () => {
+  const unreadable = path.join(root, "unreadable-state");
+  fs.mkdirSync(unreadable, { recursive: true });
+  fs.writeFileSync(path.join(unreadable, "orchestrator-seats.json"), "{");
+  const standing = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = unreadable;
+  try {
+    expect(await service(WORKER).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+  } finally { process.env.LLV_STATE_DIR = standing; }
+});

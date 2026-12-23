@@ -100,6 +100,8 @@ let previousViewerPort: string | undefined;
 let listener: ReturnType<typeof Bun.serve> | null = null;
 let controlOrigin = "";
 let routeRequests: RouteRequestRecord[] = [];
+/* Who the session's capability names, for the identity the policy resolves. */
+let caller: string | null = null;
 
 /** The Viewer, as far as any caller is concerned: one loopback listener that
     serves the exported rotation route module. */
@@ -154,6 +156,7 @@ beforeEach(() => {
   delete process.env.LLV_VIEWER_DEPLOY_TARGET;
   delete process.env.LLV_VIEWER_PORT;
   routeRequests = [];
+  caller = null;
 });
 
 afterEach(() => {
@@ -176,6 +179,7 @@ function restore(name: string, value: string | undefined): void {
 /** The calling session names itself exactly as a launched agent does: its
     capability in the environment, which the registry maps to `conversationId`. */
 function callerIs(conversationId: string): void {
+  caller = conversationId;
   process.env[VIEWER_SPAWN_CAPABILITY_ENV] = CAPABILITY;
   const digest = crypto.createHash("sha256").update(CAPABILITY).digest("hex");
   setCallerConversationResolverForTests((presented) => (presented === digest ? conversationId : null));
@@ -184,6 +188,7 @@ function callerIs(conversationId: string): void {
 /** An operator lane: nothing in the environment to forward, so the request
     names no conversation. */
 function callerIsOperator(): void {
+  caller = null;
   delete process.env[VIEWER_SPAWN_CAPABILITY_ENV];
   setCallerConversationResolverForTests(() => null);
 }
@@ -250,7 +255,7 @@ async function routeRotation(actor: Actor, body: Record<string, unknown>): Promi
    control transport, so `rotate_orchestrator` makes a real request to the
    listener above. */
 const domainDependencies = {
-  attentionAuthority: () => ({ kind: "worker" as const, conversationId: SEAT_ID, role: "orchestrator" }),
+  attentionAuthority: () => ({ kind: "worker" as const, conversationId: caller ?? SEAT_ID, role: "orchestrator" }),
 } as unknown as ViewerMcpDomainDependencies;
 
 interface McpSession {
