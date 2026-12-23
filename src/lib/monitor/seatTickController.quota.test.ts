@@ -28,8 +28,8 @@ function quotaSeat(engine: Engine, root: string, options: { restarted?: boolean;
   const transcript = path.join(root, "seat.jsonl");
   const telegramLog = path.join(root, "telegram.jsonl");
   const model = engine === "claude" ? "opus" : "gpt-5.6-sol";
-  const sample = (accountId: string, weekly: Window, session: Window, at = Date.now()) => {
-    const window = (value: Window) => value && { usedPercent: value.usedPercent, resetsAt: RESET,
+  const sample = (accountId: string, weekly: Window, session: Window, at = Date.now(), resetsAt = RESET) => {
+    const window = (value: Window) => value && { usedPercent: value.usedPercent, resetsAt,
       ...(value.ageMs === undefined ? {} : { observedAt: (at - value.ageMs) / 1000, source: "live" as const }) };
     registry.recordQuotaObservations([{ engine, accountId, authenticated: true, observedAt: iso(at), authCheckedAt: iso(at), bootId: "fixture",
       limits: { session: window(session), weekly: window(weekly), plan: null, capturedAt: at / 1000 },
@@ -43,25 +43,31 @@ function quotaSeat(engine: Engine, root: string, options: { restarted?: boolean;
     }
     fs.writeFileSync(transcript, "");
   }
-  /** One delivered request and how its turn ended. */
-  const turn = (key: string, startedAt: number, ending: "answered" | "refused") => {
+  /** A native turn in the transcript and how it ended. */
+  const nativeTurn = (text: string, startedAt: number, ending: "answered" | "refused" | "signed-out") => {
     const endedAt = startedAt + 1000;
-    const text = `Inspect ${key}.`;
+    const signedOut = ending === "signed-out";
     const rows = engine === "claude" ? [
       { type: "user", timestamp: iso(startedAt), message: { role: "user", content: text } },
       ending === "answered"
         ? { type: "assistant", timestamp: iso(endedAt), message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Inspected." }] } }
-        : { type: "assistant", timestamp: iso(endedAt), isApiErrorMessage: true, error: "rate_limit",
-          message: { role: "assistant", stop_reason: "stop_sequence", content: [{ type: "text", text: "You've hit your weekly limit" }] } },
+        : { type: "assistant", timestamp: iso(endedAt), isApiErrorMessage: true, error: signedOut ? "authentication_failed" : "rate_limit",
+          message: { role: "assistant", stop_reason: "stop_sequence", content: [{ type: "text", text: signedOut ? "Sign in again" : "You've hit your weekly limit" }] } },
     ] : [
       { type: "event_msg", timestamp: iso(startedAt), payload: { type: "user_message", message: text } },
       { type: "event_msg", timestamp: iso(startedAt), payload: { type: "task_started" } },
       { type: "event_msg", timestamp: iso(endedAt), payload: { type: "task_complete",
-        ...(ending === "answered" ? { last_agent_message: "Inspected." } : { error: { message: "usage limit", codex_error_info: "usage_limit_exceeded" } }) } },
+        ...(ending === "answered" ? { last_agent_message: "Inspected." }
+          : { error: signedOut ? { message: "sign in again", codex_error_info: "unauthorized" } : { message: "usage limit", codex_error_info: "usage_limit_exceeded" } }) } },
     ];
     fs.appendFileSync(transcript, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
     registry.reconcileConversations([{ engine, path: transcript, accountId: "own", launchProfile: emptyLaunchProfile({ cwd: root, project: PROJECT, model }),
       turn: { state: "terminal", source: "assistant", terminalAt: iso(endedAt) }, observedAt: iso(endedAt) }]);
+  };
+  /** One delivered request and how its turn ended. */
+  const turn = (key: string, startedAt: number, ending: "answered" | "refused" | "signed-out") => {
+    const text = `Inspect ${key}.`;
+    nativeTurn(text, startedAt, ending);
     const conversationId = registry.conversationForPath(transcript)!.id;
     const now = Date.now();
     setSystemTime(startedAt - 1);
@@ -93,8 +99,9 @@ function quotaSeat(engine: Engine, root: string, options: { restarted?: boolean;
     ...(options.restarted ? {} : { state: OVERDUE }) });
   rig.deps.sources!.seatFor = orchestratorSeatFor;
   rig.deps.sources!.now = Date.now;
-  rig.deps.sources!.recoverQuota = (project, _rotate, report, _ports, reconcile, refusal) => recoverSeatQuotaFromTick(project,
-    async body => { moves.push(String(body.accountId)); return { status: 503, body: { ok: false, error: "fixture launch refused" } }; }, report, ports, reconcile, refusal);
+  rig.deps.sources!.seatTurnOutcome = defaultSeatTickSources().seatTurnOutcome;
+  rig.deps.sources!.recoverQuota = (project, _rotate, report, _ports, reconcile, evidence) => recoverSeatQuotaFromTick(project,
+    async body => { moves.push(String(body.accountId)); return { status: 503, body: { ok: false, error: "fixture launch refused" } }; }, report, ports, reconcile, evidence);
   rig.deps.mcpHealth = () => ({ status: "healthy", detail: "fixture" });
   rig.deps.seatAuth = { telegram: async input => {
     fs.appendFileSync(telegramLog, `${JSON.stringify({ id: input.clientRequestId, text: input.text })}\n`);
@@ -102,7 +109,7 @@ function quotaSeat(engine: Engine, root: string, options: { restarted?: boolean;
     return { chat: "owner", chatId: "1", messageIds: [1], sentAt: iso(Date.now()) } as never;
   } };
   return {
-    rig, sample, turn, seated, moves, continuations,
+    rig, sample, turn, nativeTurn, seated, moves, continuations,
     tick: () => runSeatTickCheck(PROJECT, rig.deps),
     /** What the owner's chat received: the bot posts one message per request id. */
     telegram: () => {
@@ -129,6 +136,12 @@ async function isolated(run: (root: string) => Promise<void>) {
     for (const [name, value] of previous) if (value === undefined) delete process.env[name]; else process.env[name] = value;
     fs.rmSync(root, { recursive: true, force: true });
   }
+}
+
+function seatLegatus() {
+  const service = ensureLegatusProject();
+  beginOrchestratorSeatIntent({ project: service, conversationId: "conversation_legatus", clientRequestId: "legatus", mandate: "Review the agenda", mode: "existing", now: iso(NOW) });
+  completeOrchestratorSeatIntent({ project: service, conversationId: "conversation_legatus", clientRequestId: "legatus", path: null, now: iso(NOW) });
 }
 
 const RESTARTED = process.env.LLV_SEAT_QUOTA_RESTART;
@@ -208,9 +221,7 @@ if (RESTARTED) {
 
   test.each(["codex", "claude"] as const)("a refused %s seat tells Legatus and the operator once when wakes stop and once when they resume, across restarts", engine => isolated(async root => {
     let seat = quotaSeat(engine, root);
-    const service = ensureLegatusProject();
-    beginOrchestratorSeatIntent({ project: service, conversationId: "conversation_legatus", clientRequestId: "legatus", mandate: "Review the agenda", mode: "existing", now: iso(NOW) });
-    completeOrchestratorSeatIntent({ project: service, conversationId: "conversation_legatus", clientRequestId: "legatus", path: null, now: iso(NOW) });
+    seatLegatus();
     // A Claude refusal already asks the operator in a decision form.
     const formed = engine === "claude";
     try {
@@ -251,6 +262,126 @@ if (RESTARTED) {
       expect(seat.telegram()).toHaveLength(formed ? 1 : 2);
       expect(seat.legatus()).toHaveLength(2);
       expect(seat.legatus()[1]!.text).toContain("resumed");
+    } finally { seat.close(); }
+  }));
+
+  const refusedTwice = (["codex", "claude"] as const).flatMap(engine => (["at 97%", "after its reset passed"] as const)
+    .flatMap(scenario => [false, true].map(wakeResponse => ({ engine, scenario, wakeResponse }))));
+  test.each(refusedTwice)("a $engine seat whose continuation is refused too, $scenario, is not woken until its account answers (wake response read: $wakeResponse)", ({ engine, scenario, wakeResponse }) => isolated(async root => {
+    const seat = quotaSeat(engine, root);
+    const spentUntilReset = scenario !== "at 97%";
+    const later = (NOW + 7 * 24 * 60 * MINUTE) / 1000;
+    let answered = false;
+    if (wakeResponse) seat.rig.deps.sources!.wakeResponse = async () => answered ? { answered }
+      : { answered, providerFailure: true, terminal: true, wait: "provider failure; original request awaits provider recovery" };
+    const stops = () => readClaudeAccountDecisions().length + seat.telegram().filter(text => /зупинено|stopped\./.test(text)).length;
+    const resumes = () => seat.telegram().filter(text => /поновлено|resumed/.test(text)).length;
+    const legatus = (word: string) => seat.legatus().filter(row => row.text.includes(`wakes ${word}`)).length;
+    try {
+      seatLegatus();
+      seat.turn("first", NOW - 3000, "answered");
+      seat.seated();
+      seat.sample("own", { usedPercent: 97 }, null, NOW, later);
+      seat.sample("spare", { usedPercent: 100 }, null, NOW, later);
+      // At 97% the account still answers, so the scheduled wake goes out.
+      expect((await seat.tick())?.verdict).toBe("wake");
+      expect(seat.rig.sent).toHaveLength(1);
+      seat.turn("wake", NOW + 1000, "refused");
+
+      for (let at = NOW + 5 * MINUTE; at <= NOW + 200 * MINUTE; at += 5 * MINUTE) {
+        setSystemTime(at);
+        if (!spentUntilReset || at <= NOW + 30 * MINUTE) {
+          seat.sample("own", { usedPercent: spentUntilReset ? 100 : 97 }, null, at, spentUntilReset ? RESET : later);
+          seat.sample("spare", { usedPercent: 100 }, null, at, later);
+        }
+        const asked = seat.continuations.length;
+        expect((await seat.tick())?.verdict).toBe("refused");
+        if (seat.continuations.length > asked) seat.nativeTurn(seat.continuations.at(-1)!, at, "refused");
+      }
+      expect(seat.continuations).toHaveLength(1);
+      expect(seat.rig.sent).toHaveLength(1);
+      expect(seat.moves).toEqual([]);
+      expect([stops(), legatus("stopped"), resumes(), legatus("resumed")]).toEqual([1, 1, 0, 0]);
+      if (engine === "claude") expect(readClaudeAccountDecisions()).toMatchObject([{ state: "requested" }]);
+
+      let now = NOW + 205 * MINUTE;
+      setSystemTime(now);
+      seat.sample("own", { usedPercent: 1 }, null, now, later);
+      if (!wakeResponse) {
+        // A lower reading releases the wake; only its answer is the resume.
+        expect((await seat.tick())?.verdict).toBe("wake");
+        expect(seat.rig.sent).toHaveLength(2);
+        expect([resumes(), legatus("resumed")]).toEqual([0, 0]);
+      }
+      seat.turn("again", now + 1000, "answered");
+      answered = true;
+      for (let check = 0; check < 3; check++) {
+        setSystemTime(now += 5 * MINUTE);
+        await seat.tick();
+      }
+      expect([stops(), legatus("stopped"), resumes(), legatus("resumed")]).toEqual([1, 1, 1, 1]);
+      if (engine === "claude") expect(readClaudeAccountDecisions()).toMatchObject([{ state: "closed" }]);
+
+      // A later refusal is a new stop and is announced under its own id.
+      seat.nativeTurn("Inspect the next item.", now + 1000, "refused");
+      for (let check = 0; check < 4; check++) {
+        setSystemTime(now += 5 * MINUTE);
+        seat.sample("own", { usedPercent: 98 }, null, now, later);
+        seat.sample("spare", { usedPercent: 100 }, null, now, later);
+        expect((await seat.tick())?.verdict).toBe("refused");
+      }
+      expect([stops(), legatus("stopped"), resumes(), legatus("resumed")]).toEqual([2, 2, 1, 1]);
+    } finally { seat.close(); }
+  }), 120_000);
+
+  test("a Codex seat refused twice below the threshold moves as soon as another account has room", () => isolated(async root => {
+    const seat = quotaSeat("codex", root);
+    try {
+      seat.turn("first", NOW - 3000, "refused");
+      seat.seated();
+      for (let check = 0; check < 6; check++) {
+        const at = NOW + check * 5 * MINUTE;
+        setSystemTime(at);
+        seat.sample("own", { usedPercent: 40 }, null);
+        seat.sample("spare", { usedPercent: check < 5 ? 100 : 10 }, null);
+        const asked = seat.continuations.length;
+        expect((await seat.tick())?.verdict).toBe("refused");
+        if (seat.continuations.length > asked) seat.nativeTurn(seat.continuations.at(-1)!, at, "refused");
+        expect(seat.moves).toEqual(check < 5 ? [] : ["spare"]);
+      }
+      expect(seat.continuations).toHaveLength(1);
+      expect(seat.rig.sent).toHaveLength(0);
+    } finally { seat.close(); }
+  }));
+
+  test.each(["codex", "claude"] as const)("a %s seat whose sign-in failed tells Legatus once when wakes stop and once when they go on, across restarts", engine => isolated(async root => {
+    let seat = quotaSeat(engine, root);
+    seatLegatus();
+    try {
+      seat.turn("first", NOW - 3000, "signed-out");
+      seat.seated();
+      seat.sample("own", { usedPercent: 20 }, null);
+      seat.sample("spare", { usedPercent: 100 }, null);
+      seat.close();
+      await restart(engine, root, NOW);
+      await restart(engine, root, NOW + 5 * MINUTE);
+      seat = quotaSeat(engine, root, { restarted: true });
+      setSystemTime(NOW + 10 * MINUTE);
+      expect((await seat.tick())?.delivery?.outcome).toBe("seat-auth-failed");
+      expect(seat.legatus()).toHaveLength(1);
+      expect(seat.legatus()[0]).toMatchObject({ source_project: PROJECT });
+      expect(seat.legatus()[0]!.text).toContain("«own»: the sign-in failed");
+      expect(seat.telegram()).toHaveLength(1);
+
+      seat.turn("second", NOW + 11 * MINUTE, "answered");
+      seat.close();
+      await restart(engine, root, NOW + 15 * MINUTE);
+      await restart(engine, root, NOW + 20 * MINUTE);
+      seat = quotaSeat(engine, root, { restarted: true });
+      expect(seat.legatus()).toHaveLength(2);
+      expect(seat.legatus()[1]!.text).toContain("wakes resumed");
+      // The operator keeps the one sign-in notice that already existed.
+      expect(seat.telegram()).toHaveLength(1);
     } finally { seat.close(); }
   }));
 

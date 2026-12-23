@@ -49,16 +49,31 @@ graph would enter the delivery controller's production build.
 
 Usage alone never holds the seat's wakes. A Codex seat at 95% keeps looking for
 a replacement on each check, and with none it is woken as usual while its own
-account answers. Wakes stop only behind a provider refusal whose request is
-still unanswered, or while a replacement is on its way.
+account answers. Wakes stop only behind a provider refusal with nothing newer to
+say the account answers, or while a replacement is on its way.
+
+The continuation is sent once. When the provider refuses it too, the settled
+obligation keeps that refusal and the usage it was asked at, whatever the
+percentage, for Claude and Codex alike. Ordinary wakes go on after a lower
+reading, or after a reset named for later than the refusal; another reading at
+the same usage changes nothing. Meanwhile a Codex seat still moves when another
+allowed account has room, and a Claude seat keeps its one decision form open.
 
 `src/lib/monitor/seatWakeStop.ts` tells the Legatus seat and the operator once
 when such a refusal stops a project's wakes and once when they resume, naming
 the project, the account and the reset when it is known. It speaks at once when
-no replacement exists, otherwise 15 minutes after the refusal. The episode is
+no replacement exists, otherwise 15 minutes after the refusal. Every refusal
+until the next answered turn belongs to that stop. "Resumed" is sent after an
+answered turn or a change of seat or account; a wake that was merely sent again
+is no proof. The episode is
 kept in the tick state before anything is sent, and each message carries an id
 built from it, so a restart repeats no notice. The decision form of a refused
 Claude seat counts as the operator's stop notice.
+
+A failed sign-in that stops the wakes reaches Legatus the same way, once per
+incident and once when it ends. The operator keeps the sign-in notice of
+`seatAuthRecovery.ts` as the only one. An incident that ends by moving the seat
+sends Legatus nothing.
 
 Incoming delivery recovery has its own receipts and host proofs. An orphan reap
 with a verified settled turn and a matching retired signal domain can admit a

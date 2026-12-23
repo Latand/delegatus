@@ -60,6 +60,7 @@ export function seatTickStatePath(): string {
 function normalizeSeatWakeStop(value: unknown): SeatWakeStop | undefined {
   const row = value as SeatWakeStop | null;
   return row && typeof row === "object" && typeof row.episode === "string" && row.episode
+    && (row.cause === "limit" || row.cause === "sign-in") && typeof row.conversationId === "string"
     && (row.engine === "claude" || row.engine === "codex") && typeof row.accountId === "string"
     && Number.isFinite(row.refusedAt) && (row.resetsAt === null || Number.isFinite(row.resetsAt))
     && (row.phase === "stopped" || row.phase === "resumed") && Number.isFinite(Date.parse(row.phaseAt))
@@ -359,6 +360,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
       && SEAT_QUOTA_WAIT_REASONS.some(reason => reason === (raw.quotaAlarm as { reason: unknown }).reason)
       ? { quotaAlarm: raw.quotaAlarm as SeatTickProjectState["quotaAlarm"] } : {}),
     ...(normalizeSeatWakeStop(raw.wakeStop) ? { wakeStop: normalizeSeatWakeStop(raw.wakeStop) } : {}),
+    ...(normalizeSeatWakeStop(raw.authWakeStop) ? { authWakeStop: normalizeSeatWakeStop(raw.authWakeStop) } : {}),
     ...(typeof raw.checkErrorAlarmPending === "boolean" ? { checkErrorAlarmPending: raw.checkErrorAlarmPending } : {}),
     ...(typeof raw.checkErrorAlarmEpisodeActive === "boolean" ? { checkErrorAlarmEpisodeActive: raw.checkErrorAlarmEpisodeActive } : {}),
     ...(Number.isSafeInteger(raw.checkErrorAlarmVersion) && Number(raw.checkErrorAlarmVersion) >= 0 ? { checkErrorAlarmVersion: Number(raw.checkErrorAlarmVersion) } : {}),
@@ -489,6 +491,7 @@ export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: numb
     seatEpoch,
     ...(row.quotaAlarmPending !== undefined ? { quotaAlarmPending: row.quotaAlarmPending } : {}),
     ...(row.wakeStop ? { wakeStop: row.wakeStop } : {}),
+    ...(row.authWakeStop ? { authWakeStop: row.authWakeStop } : {}),
     ...(row.checkErrorAlarmPending !== undefined ? { checkErrorAlarmPending: row.checkErrorAlarmPending } : {}),
     ...(row.checkErrorAlarmEpisodeActive !== undefined ? { checkErrorAlarmEpisodeActive: row.checkErrorAlarmEpisodeActive } : {}),
     ...(row.checkErrorAlarmVersion !== undefined ? { checkErrorAlarmVersion: row.checkErrorAlarmVersion } : {}),

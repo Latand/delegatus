@@ -245,9 +245,9 @@ test("an unattributed Codex quota cut evaluates rotation without creating a cont
   f.ports.rotate = (async () => { rotations++; return { status: 202, body: { ok: true } }; }) as never;
   const refusals: unknown[] = [];
   f.ports.reportRotationWait = detail => { report = detail; };
-  f.ports.reportRefusal = refusal => { refusals.push(refusal); };
+  f.ports.reportWakes = evidence => { if (evidence.kind === "refused") refusals.push(evidence.refusal); };
   expect(await f.recover()).toBe(true);
-  expect(refusals).toEqual([{ episode: `cut-conversation_seat-${CUT}`, engine: "codex", accountId: "account-a", refusedAt: CUT, resetsAt: RESET / 1000 }]);
+  expect(refusals).toEqual([{ cause: "limit", conversationId: "conversation_seat", episode: `cut-conversation_seat-${CUT}`, engine: "codex", accountId: "account-a", refusedAt: CUT, resetsAt: RESET / 1000 }]);
   expect(rotations).toBe(0);
   expect(report).toContain("No allowed account");
   expect(f.read()).toBeNull();
@@ -323,6 +323,11 @@ test("a Claude seat cut by its limit waits on its account and raises one decisio
   expect(await f.recover()).toBe(true);
   expect(f.h.sent).toHaveLength(1);
   expect(rotations).toBe(0);
+  // The account may refuse the continuation too, so the form waits for an answer.
+  expect(readClaudeAccountDecisions()).toMatchObject([{ state: "requested" }]);
+  f.ports.delivery = () => "delivered";
+  f.h.observation.evidence = { turn: "terminal", message: { ts: RESET + 5, text: "Inspected." } as never };
+  expect(await f.recover()).toBe(false);
   expect(readClaudeAccountDecisions()).toMatchObject([{ state: "closed" }]);
 });
 

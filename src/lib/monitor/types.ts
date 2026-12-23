@@ -1244,6 +1244,8 @@ export type SeatQuotaWaitReason = typeof SEAT_QUOTA_WAIT_REASONS[number];
 
 /** The provider refused the seat's own account, so its wakes are held. */
 export interface SeatProviderRefusal {
+  cause: "limit" | "sign-in";
+  conversationId: string;
   /** The refused request; stable across checks and restarts. */
   episode: string;
   engine: "claude" | "codex";
@@ -1252,6 +1254,13 @@ export interface SeatProviderRefusal {
   /** Unix seconds, when the provider or a reading named one. */
   resetsAt: number | null;
 }
+
+/** What quota recovery saw of the seat in one check: the refusal that holds its
+ * wakes, or how its latest turn ended (`answeredAt` is null unless the account
+ * answered it). */
+export type SeatWakeEvidence =
+  | { kind: "refused"; refusal: SeatProviderRefusal }
+  | { kind: "turn"; conversationId: string; accountId: string; answeredAt: number | null };
 
 /**
  * One stretch of checks in which a refusal held a seat's wakes, and who has
@@ -1306,6 +1315,8 @@ export interface SeatTickProjectState {
   quotaAlarm?: { seatEpoch: number; reason: SeatQuotaWaitReason };
   /** The provider refusal holding this project's wakes, and who knows. */
   wakeStop?: SeatWakeStop;
+  /** The same for a failed sign-in; the operator has its own notice for it. */
+  authWakeStop?: SeatWakeStop;
   /** A check-error notice may still be open, including a refused close. */
   checkErrorAlarmPending?: boolean;
   /** Whether the current consecutive-error episode has been observed by the watchdog. */

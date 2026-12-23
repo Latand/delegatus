@@ -1024,7 +1024,12 @@ async function spawnPipelineAgent(
       cwd: input.cwd,
       transport: "structured",
       accountId: account.accountId,
-      accountPin: input.role.engine !== "claude" || Boolean(input.requestedAccountId),
+      /* Only an account a person or the stage definition named pins a Claude
+         stage. One the controller kept for a relaunch follows the operator's
+         engine-wide switch like a fresh launch; a replay keeps its receipt's
+         answer, which the registry compares. */
+      accountPin: previousReceipt?.accountPin ?? (input.role.engine !== "claude"
+        || Boolean(input.requestedAccountId) && !input.accountChosenAutomatically),
       parentConversationId: parent.conversationId,
       parentSessionKey: parent.sessionKey,
       parentArtifactPath: parent.conversationId ? input.parentPath : null,

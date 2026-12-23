@@ -10,7 +10,7 @@ import { orchestratorRevocations, orchestratorSeatFor, orchestratorSeatForOrUnkn
 import { agentRegistry, type RegistryConversation } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { accountProjectBindings, allowedAccountIdsForProject, type BindingEngine } from "@/lib/accounts/projectBindings";
-import { accountQuotaVerdict, seatQuotaFreshWindows, seatQuotaUsedPercent, SEAT_QUOTA_ROTATION_PERCENT } from "@/lib/accounts/headlessSelection";
+import { accountQuotaVerdict, seatQuotaFreshWindows, seatQuotaTriggerUsedPercent, seatQuotaUsedPercent, SEAT_QUOTA_ROTATION_PERCENT } from "@/lib/accounts/headlessSelection";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { listClaudeAccountsAsync } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
@@ -31,7 +31,7 @@ import { SEAT_QUOTA_RECOVERY_ROLE } from "@/lib/runtime/recoveryNotices";
 import { assertSeatTickWork, seatTickWorkRemainingMs, seatTickWorkSignal } from "./seatTickWork";
 import { StateLockDeferredError, waitForStateLock } from "@/lib/state/lockWait";
 import { effectiveSeatTickSettings, readSeatTickSettings } from "./seatTickSettings";
-import type { SeatProviderRefusal, SeatQuotaWaitReason } from "./types";
+import type { SeatProviderRefusal, SeatQuotaWaitReason, SeatWakeEvidence } from "./types";
 import { claudeAccountWaitReason, closeClaudeAccountDecisions, requestClaudeAccountDecision } from "@/lib/accounts/claudeAccountDecisions";
 import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 
@@ -48,6 +48,8 @@ export interface SeatQuotaObservation {
   observedAt: number | null;
   resetsAt: number | null;
   usedPercent?: number | null;
+  /** The usage in the last reading, however old it is now. */
+  lastPercent?: number | null;
   quotaWindows?: ReturnType<typeof seatQuotaFreshWindows>;
   stillCurrent?: () => boolean;
   rotationOwner?: () => boolean;
@@ -69,7 +71,17 @@ export interface SeatQuotaObligation {
   controlCursor: number;
   controlThrough?: number;
   capacityObservedAt: number;
+  /** The first refusal of a stretch in which no turn was answered; absent when
+      this obligation opened it. */
+  episode?: SeatRefusalEpisode;
+  /** The account's usage when the continuation was sent. */
+  askedAtPercent?: number | null;
+  /** The provider refused a turn after this obligation was settled. `percent`
+      is the highest usage known to be refused: only a lower reading, or a reset
+      named for after the refusal, says the account may answer again. */
+  refusedAgain?: { at: number; accountId: string; percent: number | null };
 }
+interface SeatRefusalEpisode { id: string; refusedAt: number }
 export interface SeatQuotaRecoveryPorts {
   now(): number;
   seat(project: string): Seat | null;
@@ -86,8 +98,9 @@ export interface SeatQuotaRecoveryPorts {
       this key to settle; {@link awaitQuotaLaunchSettlement} by default. */
   awaitLaunch?(clientRequestId: string): Promise<void>;
   reportRotationWait?(detail: string, reason: SeatQuotaWaitReason): void;
-  /** Called on each check that holds the seat's wakes behind a refusal. */
-  reportRefusal?(refusal: SeatProviderRefusal): void;
+  /** Called on each check that read the seat's turn, and again when a refusal
+      holds its wakes. */
+  reportWakes?(evidence: SeatWakeEvidence): void;
 }
 
 /** Retained stop intents are read incrementally, at most one native page. */
@@ -220,6 +233,10 @@ function readObligationKey(project: string): SeatQuotaObligation | null {
     || !Number.isFinite(row.capacityObservedAt) || row.capacityObservedAt < row.cutAt
     || row.receiptSeat !== undefined && (!Number.isSafeInteger(row.receiptSeat.seatEpoch)
       || typeof row.receiptSeat.conversationId !== "string" || !Number.isFinite(Date.parse(row.receiptSeat.designatedAt)))
+    || row.episode !== undefined && (typeof row.episode?.id !== "string" || !Number.isFinite(row.episode.refusedAt))
+    || row.askedAtPercent !== undefined && row.askedAtPercent !== null && !Number.isFinite(row.askedAtPercent)
+    || row.refusedAgain !== undefined && (!Number.isFinite(row.refusedAgain?.at) || typeof row.refusedAgain.accountId !== "string"
+      || row.refusedAgain.percent !== null && !Number.isFinite(row.refusedAgain.percent))
     || row.id !== obligationId(row)) throw new Error("invalid seat quota obligation; recovery withheld");
   return row;
 }
@@ -368,6 +385,10 @@ async function change(project: string, update: (row: SeatQuotaObligation | null)
 const sameSeat = (a: Seat | null, b: Seat) => !!a && a.conversationId === b.conversationId
   && a.seatEpoch === b.seatEpoch && a.designatedAt === b.designatedAt;
 const open = (row: SeatQuotaObligation) => row.state === "owed" || row.state === "submitted";
+const episodeOf = (row: SeatQuotaObligation): SeatRefusalEpisode => row.episode ?? { id: row.id, refusedAt: row.cutAt };
+/** Closes a settled obligation's stretch of refusals. */
+const EPISODE_ENDED = "a later turn was answered or the seat changed";
+const REFUSED_AGAIN = "a later turn was refused too";
 const evidenceCache = new MeasuredCache<string, StageTurnEvidence>("evidence", "monitor/seatQuotaRecovery");
 const changingAccount = (conversation: RegistryConversation) => !!conversation.switchHold
   || conversation.reconfigure?.status === "applying"
@@ -421,6 +442,46 @@ function eligible(row: SeatQuotaObligation, observation: SeatQuotaObservation, n
     || observation.resetsAt * 1000 > now)) return false;
   return row.resetsAt !== null && now >= row.resetsAt * 1000
     || observation.capacity === "available" && observation.observedAt !== null && observation.observedAt > row.capacityObservedAt;
+}
+/** When the provider says the refused account answers again, if it says so. */
+function namedReset(observation: SeatQuotaObservation): number | null {
+  return observation.evidence.terminalProviderMessage?.usageLimit?.resetsAt ?? observation.resetsAt;
+}
+/** The last reading shows the account spent, and its reset has not passed. */
+function spent(observation: SeatQuotaObservation, now: number): boolean {
+  const reset = observation.resetsAt === null ? null : observation.resetsAt * 1000;
+  return observation.capacity === "exhausted"
+    && !(reset !== null && now >= reset && observation.observedAt !== null && observation.observedAt < reset);
+}
+/** Whether an account that refused a continuation may answer again. Another
+ * reading like the one it was refused on proves nothing. */
+function answersAgain(again: NonNullable<SeatQuotaObligation["refusedAgain"]>, observation: SeatQuotaObservation, now: number): boolean {
+  if (again.accountId !== observation.accountId) return true;
+  if (spent(observation, now)) return false;
+  const reset = namedReset(observation);
+  return reset !== null && reset * 1000 > again.at && now >= reset * 1000
+    || observation.capacity === "available" && observation.observedAt !== null && observation.observedAt > again.at
+      && observation.usedPercent != null && observation.usedPercent < (again.percent ?? SEAT_QUOTA_ROTATION_PERCENT);
+}
+/** The refusal that holds the seat's wakes when no request is owed: a turn
+ * refused after its continuation, or one whose request is unknown while the
+ * account reads as spent. */
+function unansweredRefusal(row: SeatQuotaObligation | null, seat: Seat, observation: SeatQuotaObservation, now: number): SeatProviderRefusal | null {
+  const refusedAt = cut(observation);
+  if (refusedAt === null) return null;
+  const reset = namedReset(observation);
+  const refusal = { cause: "limit" as const, conversationId: seat.conversationId, engine: observation.engine, accountId: observation.accountId,
+    resetsAt: reset !== null && reset * 1000 > refusedAt ? reset : null };
+  if (row?.state === "settled" && row.seat.conversationId === seat.conversationId) {
+    if (row.cutAt >= refusedAt) return null;
+    const again = row.refusedAgain?.at === refusedAt ? row.refusedAgain : { at: refusedAt, accountId: observation.accountId, percent: null };
+    if (answersAgain(again, observation, now)) return null;
+    const { id, refusedAt: since } = episodeOf(row);
+    return { ...refusal, episode: id, refusedAt: since };
+  }
+  // The account changed after this refusal, so it says nothing about the new one.
+  if (row?.cutAt === refusedAt && row.accountId !== observation.accountId) return null;
+  return spent(observation, now) ? { ...refusal, episode: `cut-${seat.conversationId}-${refusedAt}`, refusedAt } : null;
 }
 function quotaAccountAllowed(project: string, observation: SeatQuotaObservation): boolean {
   const allowed = allowedAccountIdsForProject(project, observation.engine, accountProjectBindings());
@@ -508,10 +569,12 @@ export async function prepareSeatQuotaDispatch(operationId: string, conversation
   return assert;
 }
 
-/** Both quota paths share the seat intent, predecessor fence and account
- * re-admission. A terminal launch falls back to waiting for the reset. */
+/** Every quota path shares the seat intent, predecessor fence and account
+ * re-admission. A terminal launch falls back to waiting for the reset.
+ * `without` names why the seat may move with no attributed request: usage at
+ * the threshold, or a refusal nobody owes a request for. */
 async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuotaObservation,
-  ports: SeatQuotaRecoveryPorts, row?: SeatQuotaObligation, forceThreshold = false): Promise<void> {
+  ports: SeatQuotaRecoveryPorts, row?: SeatQuotaObligation, without?: "threshold" | "refusal"): Promise<void> {
   const rotate = ports.rotate;
   if (!rotate) return;
   const report = ports.reportRotationWait;
@@ -558,7 +621,7 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
     assertSeatTickWork();
     if (canonicalProject(project) !== project || ports.held(project) || !sameSeat(ports.seat(project), seat)
       || !ports.current(observation)) return false;
-    if (forceThreshold) return true;
+    if (without) return true;
     const latest = readSeatQuotaObligation(project);
     return !!row && observation.rotationOwner?.() === true && !requestControlled(row)
       && latest?.id === row.id && latest.state === "owed" && row.cutAt <= ports.now()
@@ -572,7 +635,7 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
   }
   const selection = pick(pendingKey);
   const target = selection?.kind === "available" ? selection.accountId : null;
-  if (forceThreshold) {
+  if (without === "threshold") {
     const previous = readProactiveQuotaWait(project);
     const windows = new Map((previous && sameSeat(seat, previous.seat) && previous.accountId === accountId
       ? previous.windows ?? [] : []).map(value => [value.window, value]));
@@ -635,7 +698,7 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
     return;
   }
   const result = await rotate({ project, engine, model: model ?? undefined, accountId: target, clientRequestId, expectedIncumbentSeatEpoch: seatEpoch,
-    handoffNotes: forceThreshold
+    handoffNotes: without === "threshold"
       ? `Automatic replacement at the provider usage threshold of ${SEAT_QUOTA_ROTATION_PERCENT}%.`
       : "Automatic replacement after a provider quota refusal." },
   undefined, null, {
@@ -663,18 +726,44 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
 async function captureQuotaCut(project: string, seat: Seat, observation: SeatQuotaObservation, ports: SeatQuotaRecoveryPorts) {
   const cutAt = cut(observation);
   const original = observation.request;
-  if (cutAt === null || cutAt < Date.parse(seat.designatedAt) || !original
-    || observation.evidence?.promptHistoryComplete !== true || observation.evidence.externalPromptAfterCut) {
-    return readSeatQuotaObligation(project);
+  if (cutAt === null || cutAt < Date.parse(seat.designatedAt)) return readSeatQuotaObligation(project);
+  if (!original || observation.evidence?.promptHistoryComplete !== true || observation.evidence.externalPromptAfterCut) {
+    return noteRefusalAfterSettlement(project, seat, observation, cutAt, ports);
   }
   const proposed: SeatQuotaObligation = { version: 1, id: "", project: canonicalProject(project), seat, accountId: observation.accountId,
     cutAt, resetsAt: observation.evidence.terminalProviderMessage?.usageLimit?.resetsAt ?? observation.resetsAt,
     original, state: "owed", reason: "provider usage limit", controlCursor: 0, capacityObservedAt: cutAt };
   proposed.id = obligationId(proposed);
-  return change(project, current => sameSeat(ports.seat(project), seat) && ports.current(observation)
-    && !requestControlled(proposed) && (!current || current.cutAt < cutAt && current.original.operationId !== original.operationId
-      && (!open(current) || current.state === "owed" && sameSeat(seat, current.seat)
-        && quotaCutState(current, observation) === "superseded")) ? archiveUnresolved(current, proposed) : current);
+  const row = await change(project, current => {
+    if (!(sameSeat(ports.seat(project), seat) && ports.current(observation)
+      && !requestControlled(proposed) && (!current || current.cutAt < cutAt && current.original.operationId !== original.operationId
+        && (!open(current) || current.state === "owed" && sameSeat(seat, current.seat)
+          && quotaCutState(current, observation) === "superseded")))) return current;
+    /* Another request refused before the account answered anything belongs to
+       the stretch the operator already knows about. */
+    const same = current?.seat.conversationId === seat.conversationId && observation.evidence.requestedCutOpen !== false
+      && (current.state === "owed" ? current.accountId : current.state === "settled" ? current.refusedAgain?.accountId : null) === observation.accountId;
+    return archiveUnresolved(current, same ? { ...proposed, episode: episodeOf(current) } : proposed);
+  });
+  return row?.state === "settled" && row.cutAt < cutAt ? noteRefusalAfterSettlement(project, seat, observation, cutAt, ports) : row;
+}
+
+/** The follow-up is never sent twice for its own failure. A refusal newer than
+ * the settled obligation is kept on it, with the usage it was refused at. */
+async function noteRefusalAfterSettlement(project: string, seat: Seat, observation: SeatQuotaObservation, cutAt: number, ports: SeatQuotaRecoveryPorts) {
+  return change(project, current => {
+    if (current?.state !== "settled" || current.seat.conversationId !== seat.conversationId || current.cutAt >= cutAt
+      || !sameSeat(ports.seat(project), seat) || !ports.current(observation)) return current;
+    const known = current.refusedAgain?.at === cutAt ? current.refusedAgain : null;
+    // After an answered turn this is a new stretch, announced under its own id.
+    const fresh = !known && current.reason === EPISODE_ENDED;
+    const again = known ? { ...known } : { at: cutAt, accountId: observation.accountId, percent: fresh ? null : current.askedAtPercent ?? null };
+    const used = observation.usedPercent ?? null;
+    if (again.accountId === observation.accountId && used !== null && observation.observedAt !== null && observation.observedAt > cutAt
+      && used > (again.percent ?? -1) && !answersAgain(again, observation, ports.now())) again.percent = used;
+    return known && known.percent === again.percent ? current : { ...current, reason: REFUSED_AGAIN, refusedAgain: again,
+      ...(fresh ? { episode: { id: `cut-${seat.conversationId}-${cutAt}`, refusedAt: cutAt } } : {}) };
+  });
 }
 
 function archiveUnresolved(current: SeatQuotaObligation | null, proposed: SeatQuotaObligation) {
@@ -708,7 +797,7 @@ function seatLineage(project: string, from: Seat, to: Seat): "successor" | "term
 }
 
 /** Driven by the authoritative-seat ticker. True holds the seat's wakes: the
- * provider refused its account and the request is still unanswered, or a
+ * provider refused its account and nothing since says it would answer, or a
  * replacement is on its way. Usage alone never holds them, whether or not
  * another account could take the seat. */
 export async function recoverSeatQuota(project: string, ports = defaultSeatQuotaRecoveryPorts()): Promise<boolean> {
@@ -780,6 +869,16 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
     }
   }
   if (!observation) return !!row && open(row);
+  const { evidence } = observation;
+  const answeredAt = evidence.turn === "terminal" && !evidence.terminalProviderMessage ? evidence.message?.ts ?? null : null;
+  ports.reportWakes?.({ kind: "turn", conversationId: seat.conversationId, accountId: observation.accountId, answeredAt });
+  if (row?.state === "settled" && row.reason !== EPISODE_ENDED
+    && (row.seat.conversationId !== seat.conversationId || (answeredAt ?? 0) > Math.max(row.cutAt, row.refusedAgain?.at ?? 0))) {
+    const ended = row;
+    closeSeatForms(episodeOf(ended).id, "the seat's account answered or the seat changed");
+    row = await change(project, current => current?.id === ended.id && current.state === "settled"
+      ? { ...current, reason: EPISODE_ENDED, refusedAgain: undefined } : current);
+  }
   if (waiting && proactiveWait && quotaWaitRecovered(proactiveWait, observation)) {
     await setProactiveQuotaWait(canonicalProject(project), null);
     waiting = false;
@@ -798,6 +897,7 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
   let owed = row && open(row) ? row : null;
   let ready = false;
   let controlVerified = false;
+  let refusedAgain = false;
   /* Advance the finite control scan while capacity is held, and decide whether
      the retained request can continue on this account. */
   const verifyContinuation = async (verifying: SeatQuotaObligation) => {
@@ -822,9 +922,15 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
     const transferred = owed.receiptSeat !== undefined && owed.receiptSeat.conversationId !== seat.conversationId;
     const state = transferred ? "same" : quotaCutState(owed, observation);
     if (state === "superseded" || requestControlled(owed)) {
-      const id = owed.id;
-      await change(project, current => current?.id === id && open(current)
-        ? { ...current, state: "cancelled", reason: "request answered, controlled, replaced or account changed" } : current);
+      const { id, cutAt, accountId } = owed;
+      const refusedAt = cut(observation);
+      const again = refusedAt !== null && refusedAt > cutAt && accountId === observation.accountId && !requestControlled(owed)
+        ? { at: refusedAt, accountId } : null;
+      refusedAgain = again !== null;
+      const closed = await change(project, current => current?.id !== id || !open(current) ? current
+        : again ? { ...current, state: "settled", reason: REFUSED_AGAIN, refusedAgain: { ...again, percent: current.askedAtPercent ?? null } }
+          : { ...current, state: "cancelled", reason: "request answered, controlled, replaced or account changed" });
+      if (refusedAgain) row = closed;
       owed = null;
     } else if (state === "same") {
       if (!transferred) owed = await retainExhaustion(project, owed, observation, ports);
@@ -832,36 +938,25 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
     }
   }
   if (claudeStays && row && open(row) && !owed) {
-    const episode = row.id;
-    closeClaudeAccountDecisions(work => work.kind === "seat" && work.episode === episode, "the seat's quota episode ended");
+    closeSeatForms(episodeOf(row).id, "the seat's quota episode ended");
   }
 
   // A known reset can make the retained request runnable even while the last
   // quota sample still holds the proactive alarm. Settle that delivery first
   // when there is no fresh threshold crossing.
   if (ready && owed && (!threshold || !rotate)) {
-    if (claudeStays) {
-      const episode = owed.id;
-      closeClaudeAccountDecisions(work => work.kind === "seat" && work.episode === episode, "the seat continued on its own account");
-    }
+    // The form stays open until the account answers: it may refuse again.
     await submitContinuation(project, owed, observation, ports);
     return true;
   }
-  if (rotate && rotateFirst) {
+  const refusal = owed ? null : unansweredRefusal(row && open(row) ? readSeatQuotaObligation(project) : row, seat, observation, ports.now());
+  if (rotate && (rotateFirst || refusal)) {
     const attributable = owed?.state === "owed" && sameSeat(seat, owed.seat)
       && observation.request?.operationId === owed.original.operationId && observation.rotationOwner?.() === true;
-    try { await rotateQuotaSeat(canonicalProject(project), seat, observation, { ...ports, rotate }, attributable ? owed! : undefined, true); }
+    try { await rotateQuotaSeat(canonicalProject(project), seat, observation, { ...ports, rotate }, attributable ? owed! : undefined, rotateFirst ? "threshold" : "refusal"); }
     catch (error) { if (!(error instanceof StructuredDispatchDeferredError)) throw error; }
     if (!sameSeat(ports.seat(project), seat) || replacementPending(project)) return true;
-    /* The seat stays where it is, so its own account decides. A refusal whose
-       request is unknown left no obligation and holds until the account
-       answers; a settled one was already continued. */
-    const refusedAt = cut(observation);
-    if (!owed && refusedAt !== null && observation.capacity === "exhausted" && !(row?.state === "settled" && row.cutAt === refusedAt)) {
-      ports.reportRefusal?.({ episode: `cut-${seat.conversationId}-${refusedAt}`, engine: observation.engine, accountId: observation.accountId, refusedAt,
-        resetsAt: observation.evidence.terminalProviderMessage?.usageLimit?.resetsAt ?? observation.resetsAt });
-      return true;
-    }
+    // The seat stays where it is, so its own account decides.
     if (threshold && owed && sameSeat(seat, owed.seat)) {
       const transferred = owed.receiptSeat !== undefined && owed.receiptSeat.conversationId !== seat.conversationId;
       if (transferred || quotaCutState(owed, observation) === "same") ({ owed, controlVerified, ready } = await verifyContinuation(owed));
@@ -871,16 +966,27 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
       }
     }
   }
+  /* A Claude seat behind a refusal asks the operator, once per episode. */
+  const askOperator = async (episode: string, accountId: string, resetsAt: number | null) => {
+    requestClaudeAccountDecision({ work: { kind: "seat", project: canonicalProject(project), seatEpoch: seat.seatEpoch,
+      conversationId: seat.conversationId, episode }, accountId, problem: "limit", resetsAt, now: ports.now() });
+    const label = (await listClaudeAccountsAsync()).find(account => account.id === accountId)?.label ?? accountId;
+    ports.reportRotationWait?.(claudeAccountWaitReason("limit", label, resetsAt, operatorLocale() === "en" ? "en" : "uk", operatorTimeZone()), "no-candidate");
+  };
+  if (refusal) {
+    ports.reportWakes?.({ kind: "refused", refusal });
+    if (claudeStays && row?.state === "settled" && episodeOf(row).id === refusal.episode && !requestControlled(row)) {
+      await askOperator(refusal.episode, refusal.accountId, refusal.resetsAt);
+    }
+    return true;
+  }
   if (!owed || !open(owed)) return false;
   if (!sameSeat(seat, owed.seat)) return true;
-  if (owed.state === "owed") ports.reportRefusal?.({ episode: owed.id, engine: observation.engine, accountId: owed.accountId,
-    refusedAt: owed.cutAt, resetsAt: owed.resetsAt });
+  const episode = episodeOf(owed);
+  if (owed.state === "owed") ports.reportWakes?.({ kind: "refused", refusal: { cause: "limit", conversationId: seat.conversationId,
+    episode: episode.id, engine: observation.engine, accountId: owed.accountId, refusedAt: episode.refusedAt, resetsAt: owed.resetsAt } });
   if (claudeStays && controlVerified && owed.state === "owed" && quotaCutState(owed, observation) === "same") {
-    requestClaudeAccountDecision({ work: { kind: "seat", project: canonicalProject(project), seatEpoch: seat.seatEpoch,
-      conversationId: seat.conversationId, episode: owed.id }, accountId: owed.accountId, problem: "limit", resetsAt: owed.resetsAt,
-    now: ports.now() });
-    const label = (await listClaudeAccountsAsync()).find(account => account.id === owed!.accountId)?.label ?? owed.accountId;
-    ports.reportRotationWait?.(claudeAccountWaitReason("limit", label, owed.resetsAt, operatorLocale() === "en" ? "en" : "uk", operatorTimeZone()), "no-candidate");
+    await askOperator(episode.id, owed.accountId, owed.resetsAt);
     return true;
   }
   if (rotate && !rotateFirst && controlVerified && owed.state === "owed" && quotaCutState(owed, observation) === "same") {
@@ -888,6 +994,10 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
     catch (error) { if (!(error instanceof StructuredDispatchDeferredError)) throw error; }
   }
   return true;
+}
+
+function closeSeatForms(episode: string, reason: string): void {
+  closeClaudeAccountDecisions(work => work.kind === "seat" && work.episode === episode, reason);
 }
 
 async function submitContinuation(project: string, obligation: SeatQuotaObligation, observation: SeatQuotaObservation,
@@ -907,6 +1017,7 @@ async function submitContinuation(project: string, obligation: SeatQuotaObligati
   const submitted = await change(project, current => current?.id === obligation.id && open(current)
     && sameSeat(current.seat, seat) && sameSeat(ports.seat(project), seat) && !replacementPending(project)
     ? { ...current, receiptSeat: current.receiptSeat ?? current.seat, state: "submitted",
+      askedAtPercent: observation.usedPercent ?? observation.lastPercent ?? null,
       reason: "continuation admitted or awaiting same-key reconciliation" } : current);
   if (submitted?.id !== obligation.id || submitted.state !== "submitted" || !sameSeat(submitted.seat, seat)
     || !sameSeat(ports.seat(project), seat)) return;
@@ -930,8 +1041,8 @@ export function recoverSeatQuotaFromTick(project: string, rotate: typeof execute
   reportRotationWait?: SeatQuotaRecoveryPorts["reportRotationWait"],
   ports: SeatQuotaRecoveryPorts = defaultSeatQuotaRecoveryPorts(),
   reconcilePendingRotation?: SeatQuotaRecoveryPorts["reconcilePendingRotation"],
-  reportRefusal?: SeatQuotaRecoveryPorts["reportRefusal"]): Promise<boolean> {
-  return recoverSeatQuota(project, { ...ports, rotate, reportRotationWait, reconcilePendingRotation, reportRefusal });
+  reportWakes?: SeatQuotaRecoveryPorts["reportWakes"]): Promise<boolean> {
+  return recoverSeatQuota(project, { ...ports, rotate, reportRotationWait, reconcilePendingRotation, reportWakes });
 }
 
 /** Without `rotate`, an exhausted seat waits for its provider reset. */
@@ -1004,6 +1115,7 @@ export function defaultSeatQuotaRecoveryPorts(clientFor = runtimeHostClient,
       return { engine, model, accountId: generation.accountId, path: generation.path,
         evidence: evidence ?? { turn: "unknown", message: null }, ...(evidence ? {} : { transcriptVerified: false as const }), quotaWindows,
         usedPercent: quotaWindows.length ? Math.max(...quotaWindows.map(window => window.usedPercent)) : null,
+        lastPercent: liveSample ? seatQuotaTriggerUsedPercent(sample, sampleAt, model) : null,
         request: evidence && request?.clientMessageId ? { operationId: request.command.operationId, clientMessageId: request.clientMessageId, createdAt: request.createdAt } : null,
         capacity: fresh && quota.capacity === "available" ? "available" : liveSample && quota.capacity === "exhausted" ? "exhausted" : "unknown",
         observedAt: quota.observedAt ? Date.parse(quota.observedAt) : null, resetsAt: quota.resetsAt,
