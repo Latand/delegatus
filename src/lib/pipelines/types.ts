@@ -496,6 +496,9 @@ export type PipelineStageAttempt = {
       before definitions were bound, which read the live stage. */
   definition?: PipelineAttemptDefinition | null;
   launchId: string | null;
+  /** Successful guard retirement and final spawn evidence apply only to this launch. */
+  gitRetiredLaunchId?: string;
+  closedLaunchSettledId?: string;
   conversationId: string | null;
   sessionId: string | null;
   agentPath: string | null;

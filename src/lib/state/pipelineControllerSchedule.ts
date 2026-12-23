@@ -147,6 +147,10 @@ export function installPipelineControllerSchedule(db: Database, directory: strin
     END`);
   db.exec(`CREATE TRIGGER pipeline_tick_delete AFTER DELETE ON state_rows WHEN OLD.collection='pipelines'
     BEGIN DELETE FROM pipeline_tick_work WHERE row_key=OLD.row_key; END`);
+  if (refresh) db.exec(`DELETE FROM pipeline_tick_work WHERE NOT EXISTS (
+    SELECT 1 FROM state_rows r WHERE r.collection='pipelines' AND r.row_key=pipeline_tick_work.row_key
+      AND (${pipelineControllerObligationSql("r.value_json")})
+  )`);
   db.exec(`INSERT INTO pipeline_tick_work(row_key,row_order,generation)
     SELECT row_key,row_order,row_revision FROM state_rows r WHERE collection='pipelines'
       AND (${pipelineControllerObligationSql("r.value_json")})
@@ -162,9 +166,7 @@ export type PipelineTickWork = { row_key: string; row_order: number; generation:
  * ahead of the walks. A lane before its first attempt bounds each wait by its
  * own step deadline, and that bound only holds if the lane runs when it comes
  * due. The due walk serves the oldest due row first, so a retry due seconds
- * from now otherwise waits behind every overdue lane, and finished lanes keep
- * a controller obligation (host reaping, stage Git retirement) until they are
- * archived, each re-acknowledged 30 seconds out. At most two per pass, and
+ * from now otherwise waits behind every overdue lane. At most two per pass, and
  * never the whole pass, so the walks keep moving. The projection is the slot
  * table the real store maintains. */
 const PROVISIONING_PRIORITY_PER_PASS = 2;
