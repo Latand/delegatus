@@ -134,7 +134,7 @@ export interface ClaudeDeliveryState {
   confirmation?: "operation-bound" | "inferred" | "unverified";
   native?: ClaudeNativeInput;
   nativeUnverified?: boolean;
-  /** A dead writer's interrupted input still fences its own id. */
+  /** The writer process is proven dead; the input still fences its own id. */
   nativeInterrupted?: boolean;
   nativeNoWrite?: boolean;
   nativeResult?: ClaudeNativeResult;
@@ -734,6 +734,19 @@ export function redactClaudeHostDiagnostic(value: unknown): string {
 
 const safeError = redactClaudeHostDiagnostic;
 
+/**
+ * Startup could not read the event ledger earlier generations left. Every
+ * later start reads the same file, so the refusal names the session and the
+ * file: the sender's receipt and the seat then say which conversation cannot
+ * come back and why, instead of a bare ledger error. The file is left as it
+ * is; nothing here rewrites history.
+ */
+function priorLedgerRefusal(sessionId: string, ledgerPath: string | undefined, error: unknown): Error {
+  const file = ledgerPath ? ` (${path.basename(path.dirname(ledgerPath))}/${path.basename(ledgerPath)})` : "";
+  return new Error(`Claude session ${sessionId} cannot start: its runtime event ledger${file} is unreadable and was left unchanged: ${safeError(error)}`,
+    { cause: error });
+}
+
 function subscriptionEnv(
   source: NodeJS.ProcessEnv,
   claudeConfigDir?: string,
@@ -933,31 +946,13 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
   return users;
 }
 
-/** An open request after a tool result belongs to the severed process.
- * No arrival is inferred for an input missing from that transcript. A
- * later writer's durable result also proves the session advanced beyond it
- * when the original cut has scrolled out of the native tail. */
-function isolateInterruptedInputs(states: ClaudeDeliveryState[], tail: StableTailRead, sessionId: string): void {
-  const request = openClaudeApiRequest(tail);
-  const messages = request ? tail.records.slice(0, request.index)
-    .filter(row => row.type === "user" || row.type === "assistant") : [];
-  const result = messages.at(-1), tool = messages.at(-2);
-  const main = (row: JsonObject) => !row.isSidechain && row.parent_tool_use_id == null && row.agent_id == null
-    && (row.sessionId ?? row.session_id ?? sessionId) === sessionId;
-  const results = record(result?.message)?.content, calls = record(tool?.message)?.content;
-  const cut = request && main(tail.records[request.index]!)
-    && result?.type === "user" && main(result) && tool?.type === "assistant" && main(tool)
-    && Array.isArray(results) && Array.isArray(calls) && results.some(block => {
-      const item = record(block);
-      return item?.type === "tool_result" && typeof item.tool_use_id === "string" && item.tool_use_id.length > 0
-        && calls.some(call => record(call)?.type === "tool_use" && record(call)?.id === item.tool_use_id);
-    });
-  let successor: ClaudeNativeResult | undefined;
-  for (let index = states.length - 1; index >= 0; index--) {
-    const state = states[index]!;
-    if (state.nativeResult) successor = state.nativeResult;
-    if (!state.native || state.delivered || state.nativeNoWrite || state.nativeTerminal || state.nativeTurnBoundary) continue;
-    if ((cut || successor && !sameNativeWriter(state.native, successor))
+/** A writer process proven dead can read nothing more from its stdin. Its
+ * unresolved inputs keep their own fence and stay unconfirmed, whatever the
+ * transcript shows, while new inputs may go to the successor. A process that is
+ * alive or cannot be identified keeps the session closed. */
+function isolateDeadWriterInputs(states: ClaudeDeliveryState[]): void {
+  for (const state of states) {
+    if (state.native && !state.delivered && !state.nativeNoWrite && !state.nativeTerminal && !state.nativeTurnBoundary
       && processIdentityStatus(state.native.process) === "dead") state.nativeInterrupted = true;
   }
 }
@@ -1591,14 +1586,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         ? await options.deliveryLedger!.loadDurable(sessionId, supportsClaudeNativeDelivery(auth.version))
         : options.deliveryLedger!.load(sessionId);
       initialDeliveries = await loadDeliveries();
-      if (resume && initialDeliveries.some(state => owesClaudeTurn(state)
-        || state.native && !state.delivered && !state.nativeNoWrite && !state.nativeTerminal && !state.nativeTurnBoundary)) {
+      if (resume && initialDeliveries.some(owesClaudeTurn)) {
         const tail = await readStableTailRecords(claudeTranscriptPath(options.cwd, sessionId, options.claudeProjectsDir));
         const recovery = await recoverStalledClaudeInput(sessionId, initialDeliveries, options, tail);
         if (recovery?.reload) initialDeliveries = await loadDeliveries();
         stalledTurn = recovery?.turnId;
-        isolateInterruptedInputs(initialDeliveries, tail, sessionId);
       }
+      if (resume) isolateDeadWriterInputs(initialDeliveries);
       options.assertCurrent?.();
       child = await spawnManagedEngine(binary, args, {
         cwd: options.cwd,
@@ -2695,7 +2689,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       // The window is a contiguous suffix of the ledger: what discovery appends extends it.
       this.eventWindow.restore(events);
     } catch (error) {
-      return this.refuseLedger(error);
+      return this.refuseLedger(priorLedgerRefusal(this.identity.sessionId, this.eventStore.ledgerPath?.(this.identity.sessionId), error));
     }
     if (!this.eventStore.loadPinned) this.eventStore.invalidate?.(this.identity.sessionId);
     this.startup = { prior, writes: 0, pending: [], pendingBytes: 0, endedTurns: new Set(), resolvedAttentions: new Set(), ownTerminal: false };

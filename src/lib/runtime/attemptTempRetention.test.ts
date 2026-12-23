@@ -273,12 +273,13 @@ test("an incomplete production allocation keeps old bytes until a later full sam
     const ports = { scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true };
     expect(await runAttemptTempSweep(ports, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" })).not.toBeNull();
     expect(store.owner(first)?.bytes).toBe(8 * 1024 ** 3);
-    expect(measured).toEqual([[first, second]]);
+    // Only due roots are sampled. The second root's sample is still fresh.
+    expect(measured).toEqual([[first]]);
     clock.mockReturnValue(NOW + 61_000);
     complete = true;
     expect(await runAttemptTempSweep(ports, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" })).not.toBeNull();
     expect(measured).toHaveLength(2);
-    expect(measured.map(paths => [...paths].sort())).toEqual([[first, second].sort(), [first, second].sort()]);
+    expect(measured.map(paths => [...paths].sort())).toEqual([[first], [first, second].sort()]);
     expect(store.owner(first)?.bytes).toBe(9 * 1024 ** 3);
     expect(store.owner(second)?.bytes).toBe(3 * 1024 ** 3);
   } finally {
