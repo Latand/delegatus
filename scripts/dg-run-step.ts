@@ -12,7 +12,10 @@
  * fails the step with the gate's reason and nothing is sent.
  *
  * What is sent is an isolated copy of exactly the scanned tree, limited to the
- * files `dg-run --tracked-only` would send from the checkout. With `--base`
+ * files `dg-run --tracked-only` would send from the checkout, and for the
+ * compiler and the linter also without the evidence, prose and media neither
+ * opens. The copy shares the checkout's objects and is removed when the step
+ * ends, on a stop signal, or, after a kill, by the next step. With `--base`
  * the copy also carries a binary patch from the base commit's tree to it.
  * On the test machine the script below rebuilds a repository holding the base
  * and the head, checks both tree ids, installs the dependencies into the
@@ -23,7 +26,7 @@
  * Every launch passes dg-run an explicit `--queue-timeout` and `--timeout`.
  * The queue budget comes from the runner's own account of its slot class just
  * before the launch (`dg-run -p NAME status`): one typical job length for each
- * wave of jobs ahead of this one plus one more, at least 10 and at most 45
+ * wave of jobs ahead of this one plus one more, at least 10 and at most 90
  * minutes (20 when the status cannot be read). Lane publications and hand
  * pushes take the same budget, so a later request keeps its place in the
  * runner's first-come queue instead of giving it up after a few minutes.
@@ -79,14 +82,15 @@
  * status line, the seconds queued, the trees, the left-out paths and, without
  * a verdict, its kind and cause, or the privacy gate's refusal.
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { findTree, privacy, ship, type Shipment, type Tree } from "./gate-runner/client";
 import { cpuBudgetTimer } from "../src/lib/runtime/cpuAdmissionBudget";
 import { cpuWaitRoots, reportCpuWait } from "../src/lib/runtime/cpuWaitReporter";
+import { cpuOwnerIdentity, cpuOwnerStatus } from "../src/lib/runtime/signalSandboxContext";
 
 /** Arguments the remote side replaces: the pinned Bun, the Codex executable
     and the copy's own directory, which only exist there. */
@@ -101,12 +105,14 @@ export const PRIVACY_REFUSED = 1;
 /** The execution budget without a deadline. */
 export const EXECUTION_LIMIT_MS = 60 * 60_000;
 /** Queue budgets (dg-run's own default is three hours, or one for --light).
-    A typical job in each slot class, from the steps that fill it: the
-    compiler and the larger test selections take about five to eight minutes
-    on a regular slot, lint and small selections a few on a light one. */
-export const TYPICAL_JOB_MS: Readonly<Record<SlotClass, number>> = { regular: 8 * 60_000, light: 3 * 60_000 };
+    A typical job in each slot class, from how fast its queue moved on
+    2026-12-23. Regular: two steps behind about 12 jobs moved some 10 places in
+    40 minutes over six slots, near 24 minutes a job, and lost places 1 and 2
+    to a budget built on 8. Light: about 18 places in 23 minutes over six
+    slots, near eight minutes a job. */
+export const TYPICAL_JOB_MS: Readonly<Record<SlotClass, number>> = { regular: 24 * 60_000, light: 8 * 60_000 };
 export const QUEUE_FLOOR_MS = 10 * 60_000;
-export const QUEUE_CEILING_MS = 45 * 60_000;
+export const QUEUE_CEILING_MS = 90 * 60_000;
 /** When the runner's status cannot be read before the launch. */
 export const QUEUE_UNKNOWN_MS = 20 * 60_000;
 /** A run needs at least this much of the deadline to be launched. */
@@ -342,6 +348,33 @@ export function checkInputsLeftOut(leftOut: readonly string[], command: readonly
     || [...besides].some(dir => file.startsWith(`${dir}/`)));
 }
 
+/** Tracked paths the compiler and the linter open no byte of: recorded
+    evidence, prose and media. A JSON import is the one way the compiler reads
+    data, and one that named evidence would fail there as unresolved, never
+    pass. Every other command gets the whole selection, because a test may read
+    any tracked file. */
+export function unreadBySourceCheck(files: readonly string[], command: readonly string[]): Set<string> {
+  const compiler = command[0] === "bunx" && command[1] === "tsc", linter = command.includes("scripts/eslint-changes.ts");
+  if (!compiler && !linter) return new Set();
+  return new Set(files.filter(file => /^evidence\/.*\.(?:json|jsonl|md|txt|log)$/.test(file) || /\.(?:md|mdx|svg|png|gif|webm|mp4|wav|mp3)$/.test(file)));
+}
+
+const COPY_NAME = /^dg-run-step-[A-Za-z0-9]{6}$/;
+const COPY_OWNER = "owner.json";
+/** Remove the copies of earlier steps that were killed outright. Only a copy
+    whose recorded owner has provably ended goes; one that cannot be judged
+    stays with its temporary directory. */
+export function removeAbandonedCopies(parent: string): void {
+  let names: string[];
+  try { names = readdirSync(parent).filter(name => COPY_NAME.test(name)); } catch { return; }
+  for (const name of names) {
+    try {
+      const directory = path.join(parent, name);
+      if (lstatSync(directory).isDirectory() && cpuOwnerStatus(JSON.parse(readFileSync(path.join(directory, COPY_OWNER), "utf8"))) === "dead") rmSync(directory, { recursive: true, force: true });
+    } catch { /* no owner record, or another step is removing it */ }
+  }
+}
+
 /** Paths dg-run would send that Git does not track. */
 export function untrackedInSnapshot(listed: string, tracked: string): string[] {
   const known = new Set(tracked.split("\0").filter(Boolean));
@@ -435,7 +468,7 @@ function creditWait(env: NodeJS.ProcessEnv): (() => void) | undefined {
 }
 
 async function attempt(options: Options, copy: string, trees: { head: string; base?: string }, env: NodeJS.ProcessEnv, attempts: number, out: (text: string) => void, err: (text: string) => void, now: () => number,
-  credit: Credit, progressMs: number): Promise<Attempt> {
+  credit: Credit, progressMs: number, launched: (child: ChildProcess) => void): Promise<Attempt> {
   const receipt: Receipt = { attempts, headTree: trees.head, ...(trees.base ? { baseTree: trees.base } : {}) };
   const slotClass: SlotClass = options.light ? "light" : "regular";
   const queue = queueBudget(runnerLoad(readStatus(options, env, STATUS_TIMEOUT_MS).record, options.light), options.light);
@@ -463,6 +496,7 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
     "--", "bash", "-c", REMOTE_SCRIPT, "dg-run-step", marker, trees.head, trees.base ?? "", options.base ?? "", options.bun ?? "", options.codex ?? "",
     options.build ? `${options.build.mode}:${options.build.token}` : "", ...options.command];
   const child = spawn(options.dgRun, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+  launched(child);
   let started = false, setupFailure: string | undefined, running = false, runningAt: number | undefined, stopped = false, queueTimedOut = false, last: string | undefined, position: string | undefined;
   // The deadline holds even if dg-run's own clocks would let the job go on.
   // A credited queue wait moved it, as it moved every enclosing deadline.
@@ -558,8 +592,21 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     return code;
   };
   if (!options.dgRun) return finish({ attempts: 0, cause: "dg-run is not installed on this machine" }, NO_VERDICT);
-  const scratch = mkdtempSync(path.join(env.TMPDIR || tmpdir(), "dg-run-step-"));
+  const parent = env.TMPDIR || tmpdir();
+  removeAbandonedCopies(parent);
+  const scratch = mkdtempSync(path.join(parent, "dg-run-step-"));
+  // A stop signal ends this process before any finally block runs.
+  let job: ChildProcess | undefined;
+  const stopped = (signal: NodeJS.Signals) => {
+    job?.kill("SIGINT");
+    rmSync(scratch, { recursive: true, force: true });
+    process.exit(128 + (signal === "SIGINT" ? 2 : signal === "SIGHUP" ? 1 : 15));
+  };
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  for (const signal of signals) process.once(signal, stopped);
   try {
+    try { writeFileSync(path.join(scratch, COPY_OWNER), JSON.stringify(cpuOwnerIdentity(process.pid))); }
+    catch { /* without the record the copy goes with this process or its parent directory */ }
     let prepared: ReturnType<typeof prepareCopy>;
     try {
       const tree = findTree(cwd);
@@ -578,12 +625,14 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       if (!listing.ok || !tracked.ok) throw new NoVerdict(`the snapshot file list could not be read (${listing.ok ? tracked.err : listing.err})`);
       const extra = untrackedInSnapshot(listing.out, tracked.out);
       if (extra.length) throw new NoVerdict(`the snapshot would carry ${extra.length} untracked paths, first ${extra[0]}`);
-      const listed = listing.out.split("\n").filter(Boolean), trackedFiles = tracked.out.split("\0").filter(Boolean);
+      const selected = listing.out.split("\n").filter(Boolean), trackedFiles = tracked.out.split("\0").filter(Boolean);
+      const unread = unreadBySourceCheck(selected, options.command);
+      const listed = selected.filter(file => !unread.has(file));
       const sending = new Set(listed);
       leftOut = trackedFiles.filter(file => !sending.has(file));
-      const inputs = checkInputsLeftOut(leftOut, options.command);
+      const inputs = checkInputsLeftOut(leftOut.filter(file => !unread.has(file)), options.command);
       if (inputs.length) throw new NoVerdict(`dg-run leaves out ${inputs.length} tracked ${inputs.length === 1 ? "path" : "paths"} this check could read, so the test machine would check a different tree: ${inputs.slice(0, 5).join(", ")}${inputs.length > 5 ? ", …" : ""}`);
-      if (leftOut.length) err(`gate-runner: dg-run leaves out ${leftOut.length} tracked ${leftOut.length === 1 ? "path" : "paths"} no check reads (first ${leftOut[0]}); the receipt lists them\n`);
+      if (leftOut.length) err(`gate-runner: the copy leaves out ${leftOut.length} tracked ${leftOut.length === 1 ? "path" : "paths"} no check reads (first ${leftOut[0]}); the receipt lists them\n`);
       prepared = prepareCopy(tree.root, scratch, shipment, listed, trackedFiles, options.base, env);
       const sent = sh(options.dgRun, ["-C", prepared.copy, "--tracked-only", "--list"], { env });
       const expected = [...listed, ...(prepared.baseTree ? [`${TRANSFER}/base.patch`] : [])].sort().join("\n");
@@ -596,7 +645,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     const credit: Credit = { ms: 0 };
     for (let attempts = 1; ; attempts++) {
       result = await attempt(options, prepared.copy, { head: prepared.headTree, ...(prepared.baseTree ? { base: prepared.baseTree } : {}) }, env, attempts, out, err, now,
-        credit, dependencies.progressMs ?? PROGRESS_MS);
+        credit, dependencies.progressMs ?? PROGRESS_MS, child => { job = child; });
       if (result.verdict) return finish(result.receipt, result.receipt.exit!);
       const status = runnerStatus(options, env);
       err(`gate-runner: dg-run attempt ${attempts} had no verdict: ${result.receipt.cause}; ${status}\n`);
@@ -605,7 +654,10 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       await Bun.sleep(options.pauses[attempts - 1]!);
     }
     return finish(result.receipt, NO_VERDICT);
-  } finally { rmSync(scratch, { recursive: true, force: true }); }
+  } finally {
+    for (const signal of signals) process.removeListener(signal, stopped);
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 if (import.meta.main) process.exit(await main(process.argv.slice(2)));

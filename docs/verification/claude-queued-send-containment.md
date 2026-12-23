@@ -7,6 +7,10 @@ ordinary-operator join. The observations below describe the earlier contained
 revisions and their installed-CLI checks; they are not an admission capability
 statement for the current broker.
 
+To check a new Claude Code version against every condition of #2742, run
+`bash scripts/gate-slot.sh bun scripts/verify-claude-native-delivery.ts`. The
+linked document lists the admitted versions and the last results.
+
 
 Issue #2741 follows the queued-send admission enabled by #2694. The broker
 allocated a turn slot for each input and shifted one slot per result. Claude

@@ -286,9 +286,11 @@ for (const engine of ["claude", "codex"] as const) {
   });
 }
 
-for (const engine of ["claude", "codex"] as const) {
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+for (const engine of ["codex"] as const) {
   test.each(["human", "operator-control", "automatic"] as const)(`${engine} zero-time successor preserves its first cut across %s activity`, async author => {
-    const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", 120_000);
+    const f = await providerRecoveryHarness(engine, "usage_limit_exceeded", "You've hit your session limit", 120_000);
     const third = "fixture-account-c";
     f.h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT, SPARE_ACCOUNT, third];
     f.h.ports.accountForTranscript = (_engine, pathname) => ({ accountId: pathname.includes("stage-1") ? LIMITED_ACCOUNT : pathname.includes("stage-2") ? SPARE_ACCOUNT : third, label: "selected account" });
@@ -307,9 +309,7 @@ for (const engine of ["claude", "codex"] as const) {
     const automatic = author === "automatic" || author === "operator-control";
     const first = providerQuotaRecord(engine, firstAt);
     const latest = providerQuotaRecord(engine, firstAt + 2_000);
-    const prompt = engine === "claude" ? { type: "user", timestamp: new Date(firstAt + 1_000).toISOString(),
-      ...(automatic ? { origin: { kind: "task-notification" }, promptSource: "system" } : { promptSource: "sdk" }), message: { content: "Continue the same stage" } }
-      : { type: "event_msg", timestamp: new Date(firstAt + 1_000).toISOString(), payload: { type: "user_message", message: automatic
+    const prompt = { type: "event_msg", timestamp: new Date(firstAt + 1_000).toISOString(), payload: { type: "user_message", message: automatic
         ? await (await import("@/lib/runtime/codexStructuredUserText.server")).encodeCodexStructuredUserText("Continue the same stage", undefined, null, { kind: "agent", role: "pipeline" })
         : "Continue the same stage" } };
     const file = stageTranscript(`successor-first-cut-${engine}-${author}`, [first, prompt, latest]);
