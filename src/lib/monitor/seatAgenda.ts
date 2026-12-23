@@ -63,7 +63,8 @@ function formPreview(entry: SeatAgendaEntry, recipient: string): string {
   let target;
   try { target = legatusFormTarget(recipient, entry.ref, entry.task_id); }
   catch (error) { if (error instanceof PrototypeError) return ""; throw error; }
-  if (target.project !== canonicalProject(entry.source_project) || target.round.decision) return "";
+  // A form Legatus published waits on the operator: its wake keeps the bare pointer.
+  if (isLegatusProject(target.project) || target.project !== canonicalProject(entry.source_project) || target.round.decision) return "";
   return legatusFormPreview(target.round.questions!);
 }
 
