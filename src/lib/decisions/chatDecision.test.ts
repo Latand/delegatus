@@ -28,7 +28,7 @@ function refusal(run: () => unknown): ChatDecisionRefusal {
 test("a quote is found whatever its line breaks and spacing, and stored in the message's own characters", () => {
   const message = delivered("a", "Looks fine.\n\nTake the  second\n layout (v2.0), please.");
   const found = findQuotedMessage([message], "  Take the second layout\n(v2.0),  please. ");
-  expect(found).toEqual({ messageRef: "op-a", clientMessageId: "message-a", at: at(1), quote: "Take the  second\n layout (v2.0), please.", voice: false, text: "Looks fine.\n\nTake the  second\n layout (v2.0), please." });
+  expect(found).toEqual({ messageRef: "op-a", clientMessageId: "message-a", at: at(1), quote: "Take the  second\n layout (v2.0), please.", voice: false });
   // One text in composed and decomposed letters, with a non-breaking space.
   expect(findQuotedMessage([delivered("b", "Кафе\u0301 й\u00a0меню".normalize("NFD"))], "й меню").messageRef).toBe("op-b");
   // Punctuation at an edge needs no word boundary.
@@ -100,7 +100,7 @@ test("words an agent wrote earlier are refused unless the quote holds the operat
 
 const input = (extra: Partial<ChatDecisionInput> = {}): ChatDecisionInput => ({
   project: "project-a", conversationId: "conversation_seat", answeredBy: "operator", question: "Which layout ships?", decision: "Second layout",
-  message: { messageRef: "op-a", clientMessageId: "message-a", at: at(1), quote: "Take the second layout", voice: false, text: "Take the second layout. Ship it today." }, ...extra,
+  message: { messageRef: "op-a", clientMessageId: "message-a", at: at(1), quote: "Take the second layout", voice: false }, ...extra,
 });
 
 test("one message and question hold one decision: a repeat is a replay, a changed answer is a revision after the first", () => {
@@ -131,30 +131,42 @@ test("one message and question hold one decision: a repeat is a replay, a change
   } finally { db.close(); }
 });
 
-test("the same decision under another question is the same row, and a second decision of the message has to be named as one", () => {
+const holds = (error: ChatDecisionRefusal) => [error.code, error.details];
+
+test("one short answer to two questions is two decisions: the second is refused with the first, then stored by separateFrom", () => {
   const { db } = scratchState(roots);
   try {
-    const text = "Take the second layout, please. Ship it today.";
-    const message = { ...input().message, text };
-    const first = recordChatDecision(db, input({ message }), at(2));
-    const again = input({ message: { ...message, quote: "second layout, please" }, question: "What layout do we ship?", decision: "second layout", comment: "Reworded." });
-    expect(recordChatDecision(db, again, at(3))).toEqual({ ...first, recorded: "already-recorded" });
-    expect(decisionRows(db)).toHaveLength(1);
-
-    const second = input({ message: { ...message, quote: "Ship it today" }, question: "When does it ship?", decision: "Today" });
-    const refused = refusal(() => recordChatDecision(db, second, at(4)));
-    expect([refused.code, refused.details]).toEqual(["message_holds_decisions", { decisions: [{ decisionId: first.decisionId, question: "Which layout ships?", decision: "Second layout" }] }]);
-    // The same choice from other words of the message proves nothing either.
-    expect(refusal(() => recordChatDecision(db, { ...second, decision: "Second layout" }, at(4))).code).toBe("message_holds_decisions");
-    expect(decisionRows(db)).toHaveLength(1);
-    const named = recordChatDecision(db, { ...second, separateFrom: [first.decisionId] }, at(5));
-    expect(named).toMatchObject({ recorded: "new", revision: 1 });
-    // A reworded retry of that call finds its row, although it names only the first decision.
-    expect(recordChatDecision(db, { ...second, question: "Which day?", separateFrom: [first.decisionId] }, at(6))).toEqual({ ...named, recorded: "already-recorded" });
-    // Its own question still changes a decision, and the earlier revision stays.
-    expect(recordChatDecision(db, input({ message, decision: "Third layout" }), at(7))).toEqual({ ...first, revision: 2, recorded: "revision" });
+    const both = { ...input().message, quote: "Yes to both" };
+    const first = recordChatDecision(db, input({ message: both, question: "Merge the export change?", decision: "Yes" }), at(2));
+    const before = decisionRows(db);
+    const second = input({ message: both, question: "Delete the old archive?", decision: "Yes" });
+    expect(holds(refusal(() => recordChatDecision(db, second, at(3))))).toEqual(["message_holds_decisions",
+      { decisions: [{ decisionId: first.decisionId, question: "Merge the export change?", decision: "Yes", comment: null }] }]);
+    expect(decisionRows(db)).toEqual(before);
+    const named = { ...second, separateFrom: [first.decisionId] };
+    const stored = recordChatDecision(db, named, at(4));
+    expect(stored).toMatchObject({ question: "Delete the old archive?", recorded: "new", revision: 1 });
+    expect(recordChatDecision(db, named, at(5))).toEqual({ ...stored, recorded: "already-recorded" });
+    // Another wording of that call names only the first decision, so it learns of the second.
+    expect(holds(refusal(() => recordChatDecision(db, { ...named, question: "Remove the archive?" }, at(6))))).toEqual(["message_holds_decisions",
+      { decisions: [{ decisionId: stored.decisionId, question: "Delete the old archive?", decision: "Yes", comment: null }] }]);
     expect(count(db, "operator_decisions")).toBe(2);
-    expect(refusal(() => recordChatDecision(db, { ...second, question: "Which day?", project: "project-b" }, at(8))).code).toBe("decision_project_fixed");
+  } finally { db.close(); }
+});
+
+test("a condition sent under another wording is refused, and the held question takes it as a revision", () => {
+  const { db } = scratchState(roots);
+  try {
+    const message = { ...input().message, quote: "Yes, deploy" };
+    const first = recordChatDecision(db, input({ message, question: "Deploy?", decision: "Yes" }), at(2));
+    const reworded = input({ message: { ...message, quote: "Yes, deploy, only after the backup." }, question: "Do we deploy the release?", decision: "Yes", comment: "Only after the backup" });
+    expect(refusal(() => recordChatDecision(db, reworded, at(3))).code).toBe("message_holds_decisions");
+    expect(decisionRows(db)).toHaveLength(1);
+    expect(recordChatDecision(db, { ...reworded, question: "Deploy?" }, at(4))).toEqual({ ...first, revision: 2, recorded: "revision" });
+    expect(decisionRows(db).map(row => row.comment)).toEqual([null, "Only after the backup"]);
+    // The refusal shows the condition the decision holds now.
+    expect(refusal(() => recordChatDecision(db, reworded, at(5))).details).toEqual({ decisions: [{ decisionId: first.decisionId, question: "Deploy?", decision: "Yes", comment: "Only after the backup" }] });
+    expect(count(db, "operator_decisions")).toBe(1);
   } finally { db.close(); }
 });
 
@@ -163,7 +175,7 @@ test("a later message replaces an earlier decision without touching what was rec
   try {
     const first = recordChatDecision(db, input(), at(2));
     const before = decisionRows(db);
-    const laterMessage = { messageRef: "op-b", clientMessageId: "message-b", at: at(10), quote: "Go back to the first", voice: true, text: "Go back to the first." };
+    const laterMessage = { messageRef: "op-b", clientMessageId: "message-b", at: at(10), quote: "Go back to the first", voice: true };
     const later = input({ decision: "First layout", message: laterMessage, replaces: first.decisionId });
     const second = recordChatDecision(db, later, at(11));
     expect(second.recorded).toBe("new");

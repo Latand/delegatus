@@ -4,8 +4,8 @@
  * in, its author and its time come from the recipient's delivery records,
  * whose origin the server stamped at admission. Only words the operator typed
  * count. One message and question are one decision: the same decision again
- * changes nothing, another decision appends a revision. A question worded
- * anew meets the decisions the message already holds.
+ * changes nothing, another decision appends a revision. Another question is
+ * refused until the caller tells it from the decisions the message holds.
  */
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
@@ -19,7 +19,7 @@ export class ChatDecisionRefusal extends Error {
   constructor(readonly code: string, message: string, readonly details: Record<string, unknown> = {}) { super(message); }
 }
 
-export interface ChatMessage { messageRef: string; clientMessageId: string; at: string; quote: string; voice: boolean; /** The whole message the quote stands in. */ text: string }
+export interface ChatMessage { messageRef: string; clientMessageId: string; at: string; quote: string; voice: boolean }
 /** Something an agent wrote in the conversation; without a time it may precede any message. */
 export interface AgentText { text: string; at: string | null }
 
@@ -63,7 +63,7 @@ export function findQuotedMessage(deliveries: readonly DeliveryOperationOwner[],
       const own = places.find(place => !copied(part, place, owner.createdAt));
       if (!own) { if (places.length) elsewhere.add("copied"); continue; }
       messages.set(owner.deliveryId, { messageRef: owner.command.operationId, clientMessageId: owner.clientMessageId!,
-        at: owner.settledAt, quote: own.quote, voice: owner.command.origin?.channel === "voice-delegatus", text: owner.evidenceText.normalize("NFC") });
+        at: owner.settledAt, quote: own.quote, voice: owner.command.origin?.channel === "voice-delegatus" });
       break;
     }
   }
@@ -101,27 +101,18 @@ export interface ChatDecisionRecord { decisionId: string; question: string; revi
 interface Head { id: string; project: string; question: string; superseded_by: string | null }
 const head = (db: Database, id: string) => db.query<Head, [string]>("SELECT id, project, question, superseded_by FROM operator_decisions WHERE id = ?").get(id);
 
-/** Whether two excerpts of one message share any of its characters. */
-function overlap(text: string, left: string, right: string): boolean {
-  const places = (quote: string) => { const found: number[] = []; for (let at = text.indexOf(quote); quote && at >= 0; at = text.indexOf(quote, at + 1)) found.push(at); return found; };
-  const others = places(right);
-  return places(left).some(at => others.some(other => at < other + right.length && other < at + left.length));
-}
-
-/** The decision this message already holds under another wording of the
-    question. Anything else it holds is for the caller to tell apart: each
-    agent words the question itself, so only the choice and the words prove
-    that two calls mean one decision. */
-function sameDecision(db: Database, input: ChatDecisionInput, decision: string): Head | null {
-  const held = db.query<Head & { choice: string; quote: string }, [string]>(`SELECT d.id, d.project, d.question, d.superseded_by, r.choice_json AS choice, r.quote
+/** Refuses a question the message does not hold yet while it holds decisions
+    the caller has not told apart. Each agent words the question itself, and the
+    same "Yes" may answer two of them, so only the caller can say which it means. */
+function refuseHeldDecisions(db: Database, input: ChatDecisionInput): void {
+  const held = db.query<{ id: string; question: string; choice: string; comment: string | null }, [string]>(`SELECT d.id, d.question, r.choice_json AS choice, r.comment
     FROM operator_decisions d JOIN operator_decision_revisions r ON r.revision_key =
       (SELECT revision_key FROM operator_decision_revisions WHERE decision_id = d.id ORDER BY revision_key DESC LIMIT 1)
     WHERE d.id >= 'chat:' || ?1 || '#' AND d.id < 'chat:' || ?1 || '$' ORDER BY d.rowid`).all(input.message.messageRef)
-    .filter(row => !input.separateFrom?.includes(row.id)).map(row => ({ ...row, choice: (JSON.parse(row.choice) as string[]).join(", ") }));
-  const same = held.find(row => row.choice.toLowerCase() === decision.toLowerCase() && overlap(input.message.text, row.quote, input.message.quote));
-  if (same || !held.length) return same ?? null;
-  throw new ChatDecisionRefusal("message_holds_decisions", "this message already holds the decisions listed. For one of them, call again with its question word for word; for another decision the operator made in the same message, name the listed ids in separateFrom",
-    { decisions: held.map(row => ({ decisionId: row.id, question: row.question, decision: row.choice })) });
+    .filter(row => !input.separateFrom?.includes(row.id));
+  if (!held.length) return;
+  throw new ChatDecisionRefusal("message_holds_decisions", "nothing was recorded: this message already holds the decisions listed. If you mean one of them as it stands, it needs no other call; to change it or its comment, call again with its question word for word; for another decision the operator made in the same message, name the listed ids in separateFrom",
+    { decisions: held.map(row => ({ decisionId: row.id, question: row.question, decision: (JSON.parse(row.choice) as string[]).join(", "), comment: row.comment })) });
 }
 
 /** One state transaction's work: the decision, its next revision and the replaced decision's pointer. */
@@ -133,11 +124,10 @@ export function recordChatDecision(db: Database, input: ChatDecisionInput, recor
   const question = plain(input.question), decision = plain(input.decision), comment = input.comment?.trim() || null;
   const recommendation = input.recommendation ? plain(input.recommendation) : null;
   const options = input.options?.map(plain) ?? [];
-  const asked = `chat:${message.messageRef}#${createHash("sha256").update(question.toLowerCase()).digest("hex").slice(0, 16)}`;
+  const id = `chat:${message.messageRef}#${createHash("sha256").update(question.toLowerCase()).digest("hex").slice(0, 16)}`;
 
-  const exact = head(db, asked);
-  const reworded = exact ? null : sameDecision(db, input, decision);
-  const held = exact ?? reworded, id = held?.id ?? asked;
+  const held = head(db, id);
+  if (!held) refuseHeldDecisions(db, input);
   if (held && canonicalProject(held.project) !== canonicalProject(input.project)) {
     throw new ChatDecisionRefusal("decision_project_fixed", "this message and question are already recorded under another project; a recorded decision keeps its project");
   }
@@ -161,8 +151,7 @@ export function recordChatDecision(db: Database, input: ChatDecisionInput, recor
       (SELECT count(*) FROM operator_decision_revisions WHERE decision_id = ?1) AS n
     FROM operator_decision_revisions WHERE decision_id = ?1 ORDER BY revision_key DESC LIMIT 1`).get(id);
   const choice = JSON.stringify([decision]);
-  // Another wording adds nothing to the decision it found; its own question, repeated, does.
-  const same = reworded !== null || latest?.choice === choice && latest.comment === comment;
+  const same = latest?.choice === choice && latest.comment === comment;
   const revision = (latest?.n ?? 0) + (same ? 0 : 1);
   if (!same) {
     // The revisions of one message share its time; the padded number orders them.

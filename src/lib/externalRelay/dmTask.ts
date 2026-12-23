@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { agentRegistry } from "@/lib/agent/registry";
-import { bridgeDirectiveBody, bridgeDirectiveId } from "@/lib/bridge/directive";
+import { bridgeDirectiveId, relayTaskBody } from "@/lib/bridge/directive";
 import { statePath } from "@/lib/configDir";
 import { dispatchConversationMessage } from "@/lib/conversation/messageDispatch";
 import { deliverConversationMessage } from "@/lib/delivery";
@@ -235,7 +235,7 @@ async function recoverPendingDelivery(identity: string, relays: PairedRelay[], d
     };
     if (!allowed()) return;
     if (receipt.phase === "creating") writeRelayFile(file, { ...receipt, phase: "created" });
-    const instruction = bridgeDirectiveBody(`Owner request via the Telegram relay. Work on the existing board task ${taskId}.\n\nRequest: ${JSON.stringify(requestContext.trigger.text)}`);
+    const instruction = relayTaskBody(taskId, requestContext.trigger.text);
     const key = bridgeDirectiveId(`telegram_dm_${identity}`, 0);
     if (await deliver(receipt.project, key, instruction, allowed)) {
       writeRelayFile(file, { ...receipt, phase: "submitted" });
@@ -435,7 +435,7 @@ export async function answerDmTask(
     if (result !== "created") return leaseHeld() ? answer(copy[result]) : null;
     if (!alreadyCreated) writeRelayFile(file, { ...next, phase: "created" });
     if (!projectAllowed(selected)) return leaseHeld() ? answer(copy.denied) : null;
-    const instruction = bridgeDirectiveBody(`Owner request via the Telegram relay. Work on the existing board task ${taskId}.\n\nRequest: ${JSON.stringify(text)}`);
+    const instruction = relayTaskBody(taskId, text);
     let submitted = prior.phase === "submitted";
     // A durable receipt makes this safe to retry with the same operation
     // identity when admission fails transiently before the claim completes.

@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { agentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
 import type { AttentionCallerAuthority } from "@/lib/attention/callerAuthority";
+import { relayTaskBody, telegramReplyBody } from "@/lib/bridge/directive";
 import { bridgeTurnStartPrelude, recordManagerReport } from "@/lib/bridge/service";
 import { composeViewerContextPrelude } from "@/components/voice/viewerContextPrelude";
 import { decisionRows } from "@/lib/decisions/decisions.fixture";
@@ -110,6 +111,21 @@ test("text Delegatus put into the operator's message is refused, and the words t
   expect(await call({ quote: "merge it", question: "Merge?", decision: "Yes" })).toMatchObject({ ok: true, recorded: "new" });
 });
 
+test("the lines around the operator's words from Telegram are refused, and the words themselves are recorded", async () => {
+  const call = service(seat);
+  say(seat, "bridge_d_telegram_sticker_0", telegramReplyBody(null, 7));
+  for (const quote of ["its media is not supported", "Operator reply from Telegram", "bridge ref=7"]) {
+    expect(await call({ quote })).toMatchObject({ ok: false, code: "quote_agent_authored" });
+  }
+  say(seat, "bridge_d_telegram_dm_task_0", relayTaskBody("task-one", "Rebuild the index tonight."));
+  expect(await call({ quote: "Work on the existing board task" })).toMatchObject({ ok: false, code: "quote_agent_authored" });
+  expect(rows()).toEqual([]);
+  say(seat, "bridge_d_telegram_words_0", telegramReplyBody("Ship it on Friday.\nNot earlier.", 8));
+  expect(await call({ quote: "Operator reply from Telegram: Ship it on Friday" })).toMatchObject({ ok: false, code: "operator_message_not_found" });
+  expect(await call({ quote: "Ship it on Friday. Not earlier.", question: "When does it ship?", decision: "Friday" })).toMatchObject({ ok: true, recorded: "new", message: { messageRef: "op-bridge_d_telegram_words_0" } });
+  expect(await call({ quote: "Rebuild the index tonight", question: "Rebuild the index?", decision: "Tonight" })).toMatchObject({ ok: true, recorded: "new" });
+});
+
 test("a pasted block and a sentence of the seat's own reply have codes of their own and write nothing", async () => {
   const transcript = path.join(sandbox, "reply.jsonl");
   fs.writeFileSync(transcript, `${JSON.stringify({ type: "response_item", timestamp: "2026-12-01T09:00:00.000Z",
@@ -176,13 +192,14 @@ test("Legatus records under the project a decision concerns, from its own chat o
   expect(rows().map(row => row.project)).toEqual([PROJECT, PROJECT]);
 });
 
-test("a decision a seat recorded is the same row when Legatus words the question anew", async () => {
+test("a decision a seat recorded stays one row when Legatus words the question anew", async () => {
   say(seat, "typed", "Take the second layout. Ship it on Friday.");
   const first = await service(seat)();
   if (!first.ok) throw new Error(String(first.error));
   const call = binding(legatus, { conversationProject: PROJECT });
   const reworded = { ...decision, question: "What layout do we ship?", conversationId: seat };
-  expect(await call(reworded)).toMatchObject({ recorded: "already-recorded", decisionId: first.decisionId, question: decision.question });
+  expect(await refused(call(reworded))).toMatchObject({ code: "message_holds_decisions", decisions: [{ decisionId: first.decisionId, question: decision.question }] });
+  expect(await call({ ...reworded, question: decision.question })).toMatchObject({ recorded: "already-recorded", decisionId: first.decisionId });
   const other = { quote: "Ship it on Friday", question: "When?", decision: "Friday", conversationId: seat };
   expect(await refused(call(other))).toMatchObject({ code: "message_holds_decisions", decisions: [{ decisionId: first.decisionId, question: decision.question, decision: "Second layout" }] });
   expect(rows()).toHaveLength(1);

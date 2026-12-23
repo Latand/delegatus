@@ -3,10 +3,11 @@
  * (docs/design/operator-decisions-table.md §3.6). The composer and the server
  * put text of their own, much of it written by agents, into the same delivery:
  * pending bridge reports, task chips, the view line, the redirect note, a
- * task's text. The operator marks what they paste as a quote or a code block.
- * Neither is the operator's word. operatorDecisionTool.test.ts builds its
+ * task's text, the lines around a message from Telegram. The operator marks
+ * what they paste as a quote or a code block. Neither is the operator's word. operatorDecisionTool.test.ts builds its
  * messages with the producers' real functions, so a changed shape fails there.
  */
+import { BRIDGE_TRAILER, RELAY_TASK_HEADER, TELEGRAM_REPLY_HEADER, TELEGRAM_REPLY_WITHOUT_TEXT } from "@/lib/bridge/directive";
 
 export interface MessagePart { kind: "typed" | "marked" | "composed"; text: string }
 
@@ -15,11 +16,14 @@ const TASK_SEND = /^Task #[\w-]{8}: /u;
 const BRIDGE_OPENS = new Set(["While you were away the manager reported:",
   "Other sessions also reported (NOT the manager — attribute these to their own agent):"]);
 const BRIDGE_CLOSES = "Mention what matters in your own words. Do not read this list aloud.";
+const COMPOSED_LINES = new Set([TELEGRAM_REPLY_HEADER, TELEGRAM_REPLY_WITHOUT_TEXT]);
 const COMPOSED_LINE = [
+  BRIDGE_TRAILER,
   /^\[Delegatus\] Redirected to you, the current orchestrator: /u,
   /^\[viewer context — the operator is looking at: .*\]$/u,
   /^\[task reference — id [\w-]{1,64}, title ".*"; read it with get_task\]$/u,
 ];
+const composedLine = (line: string) => COMPOSED_LINES.has(line) || line.startsWith(RELAY_TASK_HEADER) || COMPOSED_LINE.some(shape => shape.test(line));
 const FENCE = /^\s*(`{3,}|~{3,})/u;
 const CODE_SPAN = /(`{3,}.*?`{3,})/u;
 
@@ -39,7 +43,7 @@ export function messageParts(message: string): MessagePart[] {
   let fence: string | null = null, taskSend: boolean | null = null;
   for (const [index, raw] of lines.entries()) {
     const line = trimmed[index]!;
-    if (taskSend || reported(index) || (fence === null && COMPOSED_LINE.some(shape => shape.test(line)))) { add("composed", raw); continue; }
+    if (taskSend || reported(index) || (fence === null && composedLine(line))) { add("composed", raw); continue; }
     taskSend ??= TASK_SEND.test(raw);
     if (taskSend) { add("composed", raw); continue; }
     const mark = FENCE.exec(line)?.[1];

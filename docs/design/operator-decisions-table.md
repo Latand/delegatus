@@ -401,19 +401,20 @@ the cited rule for the operator (`legatusDecisionMarks.ts:80`).
   comment appends a revision, so `item` and `decision_already_recorded` do not
   exist. A decision the operator changes in a later message is a new decision
   that names the earlier one.
-- Two agents word one question differently, so a new question first meets the
-  decisions its message already holds. The same choice from an overlapping quote
-  is the same decision: the reply is `already-recorded` with the first
-  `decisionId` and its question, and nothing is written. Anything else is
-  refused with `message_holds_decisions`, which lists the ids, questions and
-  choices. The caller repeats a listed question to mean that decision, or names
-  the listed ids in `separateFrom` to record one more.
+- Two agents word one question differently, and one "Yes" may answer two
+  questions, so the server never guesses that two questions mean one decision. A
+  new question on a message that already holds decisions writes nothing and is
+  refused with `message_holds_decisions`, which lists the ids, questions,
+  choices and comments. The caller leaves it when the decision is listed as it
+  stands, repeats a listed question to change that decision or its comment, or
+  names the listed ids in `separateFrom` to record one more.
 - Only words the operator typed count (`src/lib/decisions/operatorWords.ts`).
   What Delegatus put into the message answers `quote_agent_authored`: pending
-  bridge reports, task chips, the view line, the redirect note and a task sent
-  with its button. Markdown quotes, fenced blocks and triple-backtick spans
-  answer `quote_in_quoted_block`. A quote answers `quote_repeats_agent` when it,
-  or the sentence around it, is five or more words long and stands in something
+  bridge reports, task chips, the view line, the redirect note, a task sent with
+  its button, and the lines around the operator's words in a Telegram reply to a
+  report or a Telegram request that became a task. Markdown quotes, fenced
+  blocks and triple-backtick spans answer `quote_in_quoted_block`. A quote
+  answers `quote_repeats_agent` when it, or the sentence around it, is five or more words long and stands in something
   an agent wrote earlier in the conversation: a delivered message, or the
   newest 200 messages of the conversation's own agent within the transcript
   reader's bound. Shorter answers count, because they often name an option the
