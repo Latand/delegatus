@@ -23,6 +23,9 @@ export const useOpen = () => useContext(Open);
 /** What a variant draws of one task's work: in the card, or beside the conversation in the window. */
 export interface WorkProps { task: Task; layout: Layout | "list" }
 
+/** The track over the conversation; it tells the window which bar is pointed at. */
+export interface StripProps { task: Task; onPoint: (talk: Talk | null) => void }
+
 /** A fold that opened or closed changes what stands at the column's foot, so the column settles on whole lines again. */
 export function useSettle(ref: RefObject<HTMLElement | null>, key: string) {
   useEffect(() => { ref.current?.closest(".br-body")?.dispatchEvent(new Event("scroll")); }, [ref, key]);
@@ -63,7 +66,7 @@ export function usePress(task: Task, talk: Talk) {
 }
 
 /** Who, on what, when and how long; under it, the result. `lead` is the variant's own mark at the left. */
-export function Row({ task, talk, lead, name, list = false }: { task: Task; talk: Talk; lead?: ReactNode; /** The pipeline's short name, where nothing else says it. */ name?: string; list?: boolean }) {
+export function Row({ task, talk, lead, name, list = false }: { task: Task; talk: Talk; lead?: ReactNode; /** Its pipeline, on the first row after another one's. */ name?: string; list?: boolean }) {
   return (
     <button {...usePress(task, talk)} className="oc-row" data-list={list ? "" : undefined}>
       {lead ?? <span className="oc-node"><Mark talk={talk} /></span>}
@@ -133,6 +136,11 @@ export function Closed({ task, layout, tokens }: { task: Task; layout: Layout; t
 /** A pipeline's state in its heading: the settled dot, or a tick when it is over. */
 export function LaneMark({ lane }: { lane: Lane }) {
   return lane.chain.doing === "done" ? <Node state="done" /> : <span className="oc-dot" data-doing={lane.chain.doing} aria-hidden />;
+}
+
+/** What a pipeline does and what comes next; a second line starts with what comes next. */
+export function LaneNow({ lane }: { lane: Lane }) {
+  return <><span className="oc-step">{say(lane.now)}{lane.ahead.length ? "," : ""}</span>{lane.ahead.length ? <> <span className="oc-step">{text("далі", "next")} {lane.ahead.join(", ")}</span></> : null}</>;
 }
 
 /** With several pipelines the menu's first group names each one that is not over; its actions drop open under it. */

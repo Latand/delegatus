@@ -17,14 +17,14 @@ import type { Task } from "../prototype/data";
 import { useWholeLines } from "../prototype/parts";
 import { say, text } from "../prototype/say";
 import { WORK, clock, lengthOf, newestFirst, oldestFirst, roleOf, roundOf, STATE_WORDS, type Talk } from "./data";
-import { Open, Who, type WorkProps } from "./parts";
+import { Open, Who, type StripProps, type WorkProps } from "./parts";
 
 /** The order ‹ › walk in: the variant's own order of rows. */
 export function orderOf(task: Task, variant: number): Talk[] {
   const { lanes, talks } = WORK[task.id]!;
   if (variant === 2) return newestFirst(talks);
   if (variant === 3) return oldestFirst(talks);
-  return [...lanes.flatMap((lane) => oldestFirst(talks.filter((entry) => entry.lane === lane.id))), ...newestFirst(talks.filter((entry) => entry.lane === null))];
+  return [...lanes.flatMap((lane) => oldestFirst(talks.filter((entry) => entry.lane === lane.id))), ...(lanes.length ? oldestFirst : newestFirst)(talks.filter((entry) => entry.lane === null))];
 }
 
 function Reading({ talk }: { talk: Talk }) {
@@ -60,10 +60,12 @@ function State({ talk }: { talk: Talk }) {
 export function TalkWindow({ task, talk, variant, phone, Work, Strip, onShow, onClose }: {
   task: Task; talk: Talk; variant: number; phone: boolean; Work: ComponentType<WorkProps>;
   /** Variant 3 stands over the conversation instead of beside it. */
-  Strip?: ComponentType<{ task: Task }>;
+  Strip?: ComponentType<StripProps>;
   onShow: (talk: Talk) => void; onClose: () => void;
 }) {
   const [sheet, setSheet] = useState(false);
+  /** The conversation under the pointer or the focus on the track. */
+  const [pointed, setPointed] = useState<Talk | null>(null);
   const frame = useRef<HTMLElement>(null);
   const beside = useRef<HTMLDivElement>(null);
   const below = useRef<HTMLDivElement>(null);
@@ -118,10 +120,10 @@ export function TalkWindow({ task, talk, variant, phone, Work, Strip, onShow, on
                 <button type="button" className="ocw-close" aria-label={text("Закрити вікно", "Close the window")} title={text("Закрити вікно", "Close the window")} onClick={onClose}><X aria-hidden /></button>
               </header>
             )}
-            {Strip && !phone ? <Strip task={task} /> : null}
+            {Strip && !phone ? <Strip task={task} onPoint={setPointed} /> : null}
             {phone || Strip ? (
               <div className="ocw-steps">{step(before, true)}
-                {phone ? <button type="button" className="ocw-all" aria-expanded={sheet} data-oc-all="" onClick={() => setSheet(!sheet)}>{count}<ChevronDown aria-hidden /></button> : <span>{count}</span>}
+                {phone ? <button type="button" className="ocw-all" aria-expanded={sheet} data-oc-all="" onClick={() => setSheet(!sheet)}>{count}<ChevronDown aria-hidden /></button> : pointed ? <p className="ocw-pointed" data-oc-pointed={pointed.id}><Who talk={pointed} /><span>{say(pointed.about)}</span><time>{pointed.to === null ? `${text("з", "since")} ${clock(pointed.from)}` : `${clock(pointed.from)}–${clock(pointed.to)}`}</time><span>{lengthOf(pointed)}</span></p> : <span>{count}</span>}
                 {step(after, false)}</div>
             ) : null}
             <Reading talk={talk} />

@@ -57140,7 +57140,8 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
             if (!at.classList.contains("br-desktop") && style.overflowX !== "visible" && (box.right > edge.right + 1 || box.left < edge.left - 1)) out.text.push(`cut beside: ${words.slice(0, 40)}`);
             if (style.overflowY !== "visible" && (box.bottom > edge.bottom + 2 || (!scroller && box.top < edge.top - 2))) out.text.push(`cut across: ${words.slice(0, 40)}`);
           }
-          const back = ground(holder);
+          /* A name printed under its bar stands on the strip, though it belongs to the bar. */
+          const back = ground(holder.closest("[data-at=under]") ? holder.closest(".oc3-segments") : holder);
           const [a, b] = [light(over(rgba(getComputedStyle(holder).color), back)), light(back)];
           const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
           if (ratio < 4.5) out.contrast.push(`${ratio.toFixed(2)}: ${words.slice(0, 40)}`);
@@ -57150,9 +57151,9 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
     lines.forEach((one, i) => lines.slice(i + 1).forEach((two) => {
       if (Math.min(one.box.right, two.box.right) - Math.max(one.box.left, two.box.left) > 2 && Math.min(one.box.bottom, two.box.bottom) - Math.max(one.box.top, two.box.top) > 4) out.text.push(`overlap: ${one.words} / ${two.words}`);
     }));
-    for (const mark of document.querySelectorAll(":is([data-br-board], [data-oc-window]) :is(.br-dot, .br-node, .br-capsule, .v2-spine > i, .v3-beads i, .oc-dot, .oc-mark, .oc2-rails > i, .oc3-track > :is(i, b, button))")) {
+    for (const mark of document.querySelectorAll(":is([data-br-board], [data-oc-window]) :is(.br-dot, .br-node, .br-capsule, .v2-spine > i, .v3-beads i, .oc-dot, .oc-mark, .oc2-rails > i, .oc3-track > :is(i, u, b, button))")) {
       const box = mark.getBoundingClientRect();
-      const under = lines.find((line) => line.holder.closest("[data-br-card], [data-oc-window]") === mark.closest("[data-br-card], [data-oc-window]") && (!mark.closest("[data-oc-window]") || line.holder.closest("[data-oc-sheet]") === mark.closest("[data-oc-sheet]")) && !line.holder.closest("[data-br-spend-pop]") && Math.min(line.box.right, box.right) - Math.max(line.box.left, box.left) > 1 && Math.min(line.box.bottom, box.bottom) - Math.max(line.box.top, box.top) > 1);
+      const under = lines.find((line) => line.holder.closest("[data-br-card], [data-oc-window]") === mark.closest("[data-br-card], [data-oc-window]") && (!mark.closest("[data-oc-window]") || line.holder.closest("[data-oc-sheet]") === mark.closest("[data-oc-sheet]")) && !line.holder.closest("[data-br-spend-pop]") && Math.min(line.box.right, box.right) - Math.max(line.box.left, box.left) > 1 && Math.min(line.box.bottom, box.bottom) - Math.max(line.box.top, box.top) > 1 && !(mark.localName === "i" && line.holder.matches(".oc3-segment > [data-at=in]")));
       if (under && !mark.contains(under.holder)) out.text.push(`a mark over: ${under.words}`);
     }
     /* A stage's mark or the capsule never runs into the next one. */
@@ -57480,7 +57481,7 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
         await page.locator("[data-br-card]").first().waitFor();
         await page.evaluate(() => document.fonts.ready);
         await act?.(page, note);
-        if (!phone) await page.mouse.move(700, 58);
+        if (!phone && !name.includes("point")) await page.mouse.move(700, 58);
         await settle(page);
         for (const [what, list] of Object.entries(await page.evaluate(read)) as [string, string[]][]) for (const line of new Set(list)) failures.push(`${label} ${what} · ${line}`);
         const tag = await page.locator(".br-tag").evaluate((at) => {
@@ -57503,6 +57504,56 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       } finally { await context.close(); }
     };
     const TALKS = { parts: 16, receipt: 9 } as const;
+    /* Runs in the page: what an opened card says about order, belonging and time, measured on its text. */
+    const orderly = (scope: string): string[] => {
+      const out: string[] = [];
+      const root = document.querySelector<HTMLElement>(scope)!;
+      const all = (selector: string, under: Element = root) => [...under.querySelectorAll<HTMLElement>(selector)].filter((at) => at.checkVisibility({ checkVisibilityCSS: true }));
+      const ink = (at: Element) => { const range = document.createRange(); range.selectNodeContents(at); return range.getBoundingClientRect(); };
+      const started = (row: Element) => { const [h, m] = row.querySelector("time")!.textContent!.split(":").map(Number); return h! * 60 + m!; };
+      const lanes = all("[data-oc-fold], [data-oc-only]").length > 0 && !all("[data-oc-fold='0']").length;
+      /* Every open group of variant 1 runs one way. */
+      for (const fold of all(".oc1-fold[data-open]")) {
+        const minutes = all("[data-oc-talk]", fold).map(started);
+        if (minutes.some((minute, index) => index > 0 && (lanes ? minute < minutes[index - 1]! : minute > minutes[index - 1]!))) out.push(`order in ${fold.dataset.ocFold}: ${minutes.join(" ")}`);
+        if (/^-?\d+$/.test(fold.dataset.ocFold!) && fold.querySelector(".oc1-head .oc-mark")) out.push("a day carries a conversation's mark");
+      }
+      for (const head of all(".oc1-fold:not([data-open]) .oc1-head .oc-mark[data-state=fail]")) out.push(`a folded group failed: ${head.closest(".oc1-head")!.textContent}`);
+      /* A heading stands closer to its rows than to what is above it. */
+      const lines = all(".oc-work :is(b, time, p, .oc3-title, .oc3-marks > span, .oc-about, .oc-result, .oc1-name > span, .oc3-now)").map((at) => ({ at, box: ink(at) })).filter((line) => line.box.height);
+      const gaps = all(".oc1-head[aria-expanded=true] .oc1-name, .oc2-day, .oc3-head[aria-expanded=true], .oc3-loose").map((head) => {
+        const box = ink(head);
+        const others = lines.filter((line) => !(head.closest("button") ?? head).contains(line.at));
+        return { name: head.textContent!, day: head.matches(".oc2-day"), above: box.top - Math.max(...others.filter((line) => line.box.top < box.top - 4).map((line) => line.box.bottom)), below: Math.min(...others.filter((line) => line.box.top > box.bottom - 8).map((line) => line.box.top)) - box.bottom };
+      });
+      for (const gap of gaps) if (gap.above <= gap.below) out.push(`heading floats: ${JSON.stringify(gap)}`);
+      const days = gaps.filter((gap) => gap.day && Number.isFinite(gap.above)).map((gap) => gap.above);
+      if (days.length && Math.max(...days) - Math.min(...days) > 1.5) out.push(`uneven days: ${days.join(" ")}`);
+      /* Variant 2: a pipeline's name on the row where it changes, and one shape for its headings. */
+      const tags = all("[data-oc-talk]").map((row) => row.querySelector(".oc-lane-name")?.textContent ?? "");
+      if (tags.some(Boolean)) {
+        const said = tags.filter(Boolean);
+        if (!tags[0] || said.some((tag, index) => index > 0 && tag === said[index - 1])) out.push(`tags: ${tags.join("|")}`);
+        const controls = new Set([...document.querySelectorAll("button, a, [role=tab]")].map((at) => at.textContent!.trim()));
+        for (const tag of said) if (controls.has(tag)) out.push(`the tag ${tag} is a control's name`);
+      }
+      const heads = all(".oc2-head:has(> span:not(.oc2-rails))").map((head) => `${Math.round(head.getBoundingClientRect().height)}:${Math.round(ink(head.querySelector(":scope > span:not(.oc2-rails)")!).left)}`);
+      if (all(".oc-work[data-layout=wide]").length && new Set(heads).size > 1) out.push(`headings: ${heads.join(" ")}`);
+      /* Variant 3: the printed hours and days stand clear, one line for each day. */
+      const marks = all(".oc3-marks > span").map((at) => ({ name: at.textContent!, hour: at.dataset.hour !== undefined, box: ink(at) })).sort((a, b) => a.box.left - b.box.left);
+      marks.slice(1).forEach((mark, index) => { const before = marks[index]!; if (mark.box.left - before.box.right < 12) out.push(`${before.name} touches ${mark.name}`); });
+      if (marks.length) {
+        if (marks.some((mark) => mark.hour) ? !marks.some((mark) => mark.name === "15:00") : marks.length !== 3) out.push(`axis: ${marks.map((mark) => mark.name).join(" ")}`);
+        const areas = marks.some((mark) => mark.hour) ? 1 : 3;
+        for (const track of all(".oc3-track")) if (track.querySelectorAll(":scope > i").length !== areas || track.querySelectorAll(":scope > u").length !== areas - 1) out.push("a track without its days");
+      }
+      /* What a pipeline does and what comes next break only between the two. */
+      for (const step of all(".oc-step")) if (step.getBoundingClientRect().height > 20) out.push(`a state broken inside: ${step.textContent}`);
+      /* A paused pipeline names the stage it stands at. */
+      for (const now of all(".oc1-name > span, .oc2-head > span:not(.oc2-rails), .oc3-now")) if (/паузі|aused/.test(now.textContent!) && !now.textContent!.includes("Build")) out.push(`paused where: ${now.textContent}`);
+      return out;
+    };
+    const tidy = async (page: Page, note: (holds: boolean, message: string) => void, scope: string) => { for (const line of await page.evaluate(orderly, scope)) note(false, line); };
     /* The card opens where it stands: summary first, then the work, no editor, every row a whole target that says who, on what, when and how long. */
     const open = (scene: Scene) => async (page: Page, note: (holds: boolean, message: string) => void) => {
       const title = page.locator(`[data-br-card=${scene}] .br-title button`);
@@ -57524,6 +57575,13 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
         };
       });
       note(seen.order && seen.rows >= 3 && !seen.low.length && !seen.bare.length && !seen.edges, `opened: ${JSON.stringify(seen)}`);
+      await tidy(page, note, `[data-br-card=${scene}]`);
+      /* The ⋯ of the first card is whole under the line above the column. */
+      const clear = await page.locator(`[data-br-card=${scene}] > .br-more`).evaluate((more) => {
+        const above = document.querySelector("[data-br-board=phone] .br-tabs") ?? more.closest(".v1-column")!.querySelector(".v1-share")!;
+        return more.getBoundingClientRect().top - 1 - above.getBoundingClientRect().bottom;
+      });
+      note(clear >= 4, `the ⋯ stands ${clear} px under the line`);
     };
     /* Every conversation of the task can be reached from the card, whatever stands folded at rest. */
     const all = (variant: Variant, scene: Scene) => async (page: Page, note: (holds: boolean, message: string) => void) => {
@@ -57533,6 +57591,7 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       for (let left = await shut.count(); left; left = await shut.count()) await shut.first().click();
       const ids = await card.locator("[data-oc-talk]").evaluateAll((rows) => rows.map((row) => (row as HTMLElement).dataset.ocTalk!));
       note(ids.length === TALKS[scene] && new Set(ids).size === ids.length, `reached ${ids.length} of ${TALKS[scene]}`);
+      await tidy(page, note, `[data-br-card=${scene}]`);
       if (variant === 2 && scene === "parts") {
         /* Newest first; a pipeline's row leaves only its own conversations, and a second press brings the rest back. */
         const starts = await card.locator("[data-oc-talk] time").allInnerTexts();
@@ -57566,6 +57625,14 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
         others: layer.querySelectorAll("[data-oc-talk]").length, current: layer.querySelectorAll("[data-oc-talk][aria-current]").length, steps: layer.querySelectorAll("[data-oc-step]").length, all: layer.querySelectorAll("[data-oc-all]").length,
       }));
       note(shape.shown === id && shape.inert && shape.focus && shape.steps === 2 && (shape.all === 1 || (shape.others > 2 && shape.current === 1)), `window ${JSON.stringify(shape)}`);
+      await tidy(page, note, "[data-oc-window]");
+      /* Variant 3 over the conversation: every bar has its name, whole and clear of the others. */
+      const named = await window.evaluate((layer) => {
+        const names = [...layer.querySelectorAll<HTMLElement>(".oc3-segment > span, .oc3-single > :first-child")].map((at) => ({ words: at.textContent!, box: at.getBoundingClientRect(), track: at.closest(".oc3-segments, .oc3-single")!.getBoundingClientRect() }));
+        return { n: names.length, bare: names.filter((name) => !name.words || !name.box.width || name.box.left < name.track.left - 1 || name.box.right > name.track.right + 1).map((name) => name.words),
+          near: names.flatMap((one, index) => names.slice(index + 1).filter((two) => Math.min(one.box.bottom, two.box.bottom) - Math.max(one.box.top, two.box.top) > 2 && Math.min(one.box.right, two.box.right) - Math.max(one.box.left, two.box.left) > -4).map((two) => `${one.words}/${two.words}`)) };
+      });
+      note((!named.n || named.n === TALKS[scene]) && !named.bare.length && !named.near.length, `bars ${JSON.stringify(named)}`);
       const step = window.locator("[data-oc-step]:not(:disabled)").first();
       await step.click();
       const moved = await window.getAttribute("data-oc-window");
@@ -57576,6 +57643,32 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       if (back) return;
       await row.click();
       await window.waitFor();
+    };
+    /** The pointer on one bar: its role, subject and time stand between ‹ and ›. */
+    const point = async (page: Page, note: (holds: boolean, message: string) => void) => {
+      await page.locator("[data-oc-window] [data-oc-talk=plan-critic]").hover();
+      const said = await page.locator("[data-oc-pointed]").innerText();
+      note(["Critic", "Чи читається таблиця", "14:05–14:12"].every((part) => said.includes(part)), `pointed: ${said}`);
+    };
+    /** The card's foot: news, pictures and Ask. */
+    const foot = async (page: Page) => {
+      await page.locator("[data-br-card=parts]").evaluate((card) => {
+        const body = card.closest<HTMLElement>(".br-body")!;
+        body.style.scrollSnapType = "none";
+        body.style.maxHeight = "";
+        body.scrollTop += card.getBoundingClientRect().bottom - body.getBoundingClientRect().bottom + 6;
+        /* On to the next place where no line stands across the upper edge. */
+        const words = [...card.querySelectorAll("b, time, p, dt, dd, .oc-about, .oc-result, .oc-long, .oc3-track, small, svg")];
+        const across = () => { const top = body.getBoundingClientRect().top; return words.some((at) => { const box = at.getBoundingClientRect(); return box.height > 0 && box.height < 60 && box.top < top + 3 && box.bottom > top; }); };
+        for (let moved = 0; moved < 60 && across(); moved += 1) body.scrollTop += 1;
+      });
+      await page.waitForTimeout(420);
+    };
+    /** The menu of a task with several pipelines, one of them opened. */
+    const menu = async (page: Page) => {
+      await page.locator("[data-br-card=parts] .v1-top").hover({ position: { x: 4, y: 4 } });
+      await page.locator("[data-br-more=parts]").click();
+      await page.locator("[data-br-menu] [aria-expanded=false]").first().click();
     };
     const list = (page: Page) => page.locator("[data-oc-all]").click().then(() => page.locator("[data-oc-sheet]").waitFor());
     /** The phone's second frame: the same card, scrolled until its agents fill the page. */
@@ -57591,6 +57684,11 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       })));
       note(JSON.stringify(seen) === JSON.stringify({ parts: [2, 1, "Завершено: 1 конвеєр і 1 розмова", true], receipt: [0, 2, "Завершено: 7 розмов", true], night: [2, 0, "", true] }), `closed ${JSON.stringify(seen)}`);
     };
+    /** On the phone the closed card's chain and its conversations share one text edge. */
+    const edges = async (page: Page, note: (holds: boolean, message: string) => void) => {
+      const lefts = await page.locator("[data-br-card=parts], [data-br-card=receipt]").evaluateAll((cards) => cards.flatMap((card) => [...card.querySelectorAll(".v1-say > span, .oc-now > :nth-child(3)")].map((at) => { const range = document.createRange(); range.selectNodeContents(at); return Math.round(range.getBoundingClientRect().left); })));
+      note(lefts.length > 3 && new Set(lefts).size === 1, `text edges ${lefts.join(" ")}`);
+    };
     const [D, P] = [{ w: 1440, h: 900 }, { w: 390, h: 844 }];
     const then = (...acts: NonNullable<Shot["act"]>[]): Shot["act"] => async (page, note) => { for (const act of acts) await act(page, note); };
     const shots = ([1, 2, 3] as const).flatMap((variant): Shot[] => [
@@ -57605,7 +57703,10 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       { variant, name: "phone-window-dark-uk", scene: "parts", ...P, act: follow("parts", "plan-build") },
       /* Beyond the nine: the phone's list of the same task, and the closed cards there. */
       { variant, name: "extra-phone-list-dark-uk", scene: "parts", ...P, act: then(follow("parts", "plan-build"), list) },
-      ...(variant === 1 ? [{ variant, name: "extra-phone-closed-dark-uk", scene: "parts", ...P } satisfies Shot] : []),
+      { variant, name: "extra-end-dark-uk", scene: "parts", ...D, act: then(open("parts"), foot) },
+      { variant, name: "extra-phone-end-dark-uk", scene: "parts", ...P, act: then(open("parts"), foot) },
+      ...(variant === 1 ? [{ variant, name: "extra-phone-closed-dark-uk", scene: "parts", ...P, act: edges } satisfies Shot, { variant, name: "extra-menu-dark-uk", scene: "parts", ...D, act: menu } satisfies Shot] : []),
+      ...(variant === 3 ? [{ variant, name: "extra-window-point-dark-uk", scene: "parts", ...D, act: then(follow("parts", "plan-build"), point) }, { variant, name: "extra-window-talks-dark-uk", scene: "receipt", ...D, act: follow("receipt", "driver") }] satisfies Shot[] : []),
       /* Read and not kept: everything unfolded, the other theme and language, and the widths between. */
       { variant, name: "read-all-light-en", scene: "parts", ...D, scheme: "light", lang: "en", act: all(variant, "parts") },
       { variant, name: "read-all-talks-uk", scene: "receipt", w: 1280, h: 800, act: all(variant, "receipt") },
@@ -57627,6 +57728,11 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       await page.addStyleTag({ content: "[data-oc-talk=plan-build] .oc3-track{translate:0 18px}[data-oc-talk=plan-critic] .oc-line{height:26px;overflow:hidden}" });
       const broken = await page.evaluate(read);
       expect([broken.text.some((line) => line.startsWith("a mark over")), broken.text.some((line) => line.startsWith("cut across"))]).toEqual([true, true]);
+      /* And the order's own reading: a lost hour, a floating heading, a paused pipeline without its stage. */
+      expect(await page.evaluate(orderly, "[data-br-card=parts]")).toEqual([]);
+      await page.addStyleTag({ content: ".oc3-marks > :nth-child(4){visibility:hidden!important}.oc3-head[aria-expanded=true]{padding:0 0 30px!important}" });
+      await page.locator("[data-oc-fold=refund] .oc3-now").evaluate((now) => { now.textContent = "На паузі з 14:02"; });
+      expect((await page.evaluate(orderly, "[data-br-card=parts]")).map((line) => line.split(":")[0])).toEqual(["heading floats", "axis", "paused where"]);
       await context.close();
     } finally { await stop(); }
   }, 360_000);

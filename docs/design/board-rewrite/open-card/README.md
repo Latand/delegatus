@@ -10,26 +10,26 @@ product component changes.
 ## The variants
 
 **1. Pipelines first.** Which line of work is this?
-Each pipeline is a named heading that folds. The one that moves stands open as the chosen chain, with a row for every run of a stage; conversations outside a pipeline follow in a fold of their own, or by day when there is nothing else.
+Each pipeline is a named heading that folds. The one that moves stands open as the chosen chain, with a row for every run of a stage; conversations outside a pipeline follow in a fold of their own, or by day when there is nothing else. Every open group beside a chain reads downwards, first run first.
 *Cost:* time restarts in every group, so two pipelines that ran side by side do not show it. A paused or finished one is one press further.
 
 **2. One chronology.** What happened last?
-Every conversation in one list, newest first. The pipelines stand above it as the heads of thin rails, and each row sits on its pipeline's rail; a press on a pipeline leaves only its rows.
+Every conversation in one list, newest first. The pipelines stand above it as the heads of thin rails, and each row sits on its pipeline's rail, and the pipeline's name is written on the row where it changes; a press on a pipeline leaves only its rows.
 *Cost:* the rows of one pipeline are scattered between others, and its order reads upwards. The rails take the left edge, and past four or five pipelines they take too much of a phone.
 
 **3. Time track.** What went on at the same time?
 Every conversation is a bar on one axis, so parallel work stands one bar over another. A folded pipeline shows all its bars in one line.
-*Cost:* the tallest rows, and on the phone the fewest on one screen. A short run is a mark a few pixels wide, so its length is read from the figure. A column under 460 px gives the bars a line of their own, as the phone does. Hours without work are left out of the axis, so distance across a break means nothing.
+*Cost:* the tallest rows, and on the phone the fewest on one screen. A short run is a mark a few pixels wide, so its length is read from the figure, and a task over several days makes every bar smaller. A column under 460 px gives the bars a line of their own, as the phone does. Each day is one line from its first start to its last end; the nights between are left out, and a short day is drawn wider than its hours to keep room for its name.
 
 ## What is where
 
 | | 1 | 2 | 3 |
 | --- | --- | --- | --- |
-| Order | Pipeline by pipeline, oldest run first; the rest newest first | Newest first | Pipeline by pipeline, newest run first |
+| Order | Pipeline by pipeline, oldest run first, and the same outside a pipeline; days alone newest first | Newest first | Pipeline by pipeline, newest run first |
 | Open at rest | The pipeline that runs, today, conversations outside a pipeline | The newest eight, on the phone six | The pipeline that runs, conversations outside a pipeline |
 | A long list | A pipeline keeps its newest eight runs, on the phone three; "3 more, from 13:20 to 14:05" stands before them | "8 more" with their times, after the newest | A group keeps its newest ten; "more" stands after them |
 | What comes next | Last line of the open chain | In the pipeline's heading | In the pipeline's heading |
-| Desktop window | The same groups in a list at the left, ‹ › in the header | The same list at the left, ‹ › in the header | The task's track over the conversation, each bar a press; ‹ and › name the neighbours |
+| Desktop window | The same groups in a list at the left, ‹ › in the header | The same list at the left, ‹ › in the header | The task's track over the conversation, each bar named and a press; the pointed one is told whole between ‹ and ›, which name the neighbours. With no pipeline each conversation has a line under its subject |
 | Phone window | ‹ and › name the neighbours, "6 of 16" opens the list | The same | The same |
 
 The same in all three:
@@ -66,7 +66,8 @@ lead nowhere here.
 ## Rendering
 
 The kanban driver has a case for this page. It draws the frames, reads each one for
-cut, overlapping or pale text and for marks over words, opens every fold and counts
+cut, overlapping or pale text and for marks over words, checks the order inside every
+group, the space around headings and the printed hours and days, opens every fold and counts
 the conversations, follows a row into the window and back, and writes the frames
 to `$LLV_EVIDENCE_DIR/board-rewrite-open-card/`:
 
@@ -87,8 +88,16 @@ which is not committed:
 | `phone-talks-dark-uk` | Conversations only, on the phone |
 | `window-dark-uk`, `phone-window-dark-uk` | After a press on a row |
 
-`extra-phone-list-dark-uk` is the phone's list of the task's conversations, and
-`v1-extra-phone-closed-dark-uk` the closed cards on the phone.
+Beyond the nine:
+
+| Frame | What it shows |
+| --- | --- |
+| `extra-phone-list-dark-uk` | The phone's list of the task's conversations |
+| `extra-end-dark-uk`, `extra-phone-end-dark-uk` | The opened card scrolled to its end: news, images, Ask |
+| `v1-extra-phone-closed-dark-uk` | The closed cards on the phone, one answer for all three |
+| `v1-extra-menu-dark-uk` | The menu of a task with several pipelines, for all three |
+| `v3-extra-window-point-dark-uk` | The pointer on one bar of the window's track |
+| `v3-extra-window-talks-dark-uk` | The window's track for conversations only |
 
 `board.fixture.tsx` is the entry: `?variant=1|2|3&first=parts|receipt|night#p=atlas`
 picks the variant and the card at the top of its column. `boot.ts` adds the agents

@@ -10,7 +10,7 @@ import { useState } from "react";
 
 import { say, talksOf, text } from "../prototype/say";
 import { dayName, dayOf, newestFirst, type Talk } from "./data";
-import { Columns, LaneMark, Mark, Rest, Row, useOpen, useSettle, useWork, type WorkProps } from "./parts";
+import { Columns, LaneMark, LaneNow, Mark, Rest, Row, useOpen, useSettle, useWork, type WorkProps } from "./parts";
 
 const SHOWN = { wide: 8, narrow: 6, phone: 6, list: 99 } as const;
 const STEP = 12;
@@ -56,7 +56,7 @@ export function Work2({ task, layout }: WorkProps) {
             <button key={lane.id} type="button" className="oc2-head" data-oc-only={lane.id} aria-pressed={only === lane.id} onClick={pick(lane.id)}>
               <Rails through={lanes.flatMap((_, rail) => rail <= index && ends[rail]! >= 0 ? [rail] : [])} from={index} at={index}><LaneMark lane={lane} /></Rails>
               <b>{list ? say(lane.short) : say(lane.name)}</b>
-              {list ? null : <span>{say(lane.now)}{lane.ahead.length ? text(`, далі ${lane.ahead.join(", ")}`, `, next ${lane.ahead.join(", ")}`) : ""}</span>}
+              {list ? null : <span><LaneNow lane={lane} /></span>}
               <em>{list ? talks.filter((entry) => entry.lane === lane.id).length : talksOf(talks.filter((entry) => entry.lane === lane.id).length)}</em><ListFilter aria-hidden />
             </button>
           ))}
@@ -72,11 +72,13 @@ export function Work2({ task, layout }: WorkProps) {
         {rows.map((entry, index) => {
           const rail = railOf(entry);
           const day = !today && (index === 0 || dayOf(rows[index - 1]!.from) !== dayOf(entry.from)) ? dayName(dayOf(entry.from)) : null;
+          /* The rail says the pipeline on every row; its name stands where it changes. */
+          const turn = lanes.length > 0 && only === null && !list && (index === 0 || rows[index - 1]!.lane !== entry.lane);
           const lane = lanes[rail];
           return (
             <div key={entry.id} data-shown={shown === entry.id ? "" : undefined}>
               {day ? <p className="oc2-day">{day}</p> : null}
-              <Row task={task} talk={entry} list={list} name={lane && only === null && !list ? say(lane.short) : undefined}
+              <Row task={task} talk={entry} list={list} name={turn ? lane ? say(lane.short) : text("Окрема розмова", "On its own") : undefined}
                 lead={<Rails through={passing(index)} to={ends[rail] === index ? rail : undefined} at={rail}><Mark talk={entry} /></Rails>} />
             </div>
           );

@@ -79,18 +79,18 @@ const lane = (id: string, name: Say, short: Say, doing: Doing, now: Say, line: S
 
 const PARTS: Work = {
   lanes: [
-    lane("plan", ["Графік платежів у рахунку", "Payment schedule on the invoice"], ["Графік", "Schedule"], "run",
+    lane("plan", ["Графік платежів у рахунку", "Payment schedule on the invoice"], ["Платежі", "Payments"], "run",
       ["Працює на Build", "Working on Build"],
       ["Працює 1 год 19 хв, рахує дати й суми", "Working for 1 h 19 min on dates and amounts"],
       stages(["Plan", OPUS, "done"], ["Design", SONNET, "done"], ["Critic", ASTRA, "done"], ["Build", OPUS, "run"], ["Review", ASTRA, "todo"], ["Verify", TERRA, "todo"]),
       ["Review", "Verify"],
       [["Build працює 1 год 19 хв", "Build working, 1 h 19 min"], ["Четвертий етап із шести", "Fourth stage of six"]], 60),
     lane("refund", ["Повернення покупки, взятої частинами", "Refund of a purchase paid in parts"], ["Повернення", "Refund"], "pause",
-      ["На паузі з 14:02", "Paused since 14:02"],
-      ["Чекає, доки вийде графік платежів", "Waits until the payment schedule ships"],
+      ["На паузі на Build з 14:02", "Paused at Build since 14:02"],
+      ["Зупинено на Build, доки не вийде графік платежів", "Stopped at Build until the payment schedule ships"],
       stages(["Plan", SONNET, "done"], ["Build", OPUS, "pause"], ["Review", ASTRA, "todo"], ["Merge", SONNET, "todo"]),
       ["Review", "Merge"],
-      [["На паузі 2 год 3 хв", "Paused for 2 h 3 min"], ["Поставив оркестратор", "By the orchestrator"], ["Зупинено на Build", "Stopped at Build"]], 45),
+      [["На паузі 2 год 3 хв", "Paused for 2 h 3 min"], ["Поставив оркестратор", "By the orchestrator"]], 45),
     lane("banks", ["Підключення двох банків", "Connecting the two banks"], ["Банки", "Banks"], "done",
       ["Злито о 12:43 у PR #421", "Merged at 12:43 in PR #421"],
       ["Злито о 12:43 у PR #421", "Merged at 12:43 in PR #421"],

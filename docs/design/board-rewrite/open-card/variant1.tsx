@@ -11,8 +11,8 @@ import { useRef, useState, type ReactNode } from "react";
 
 import { Node } from "../prototype/parts";
 import { say, talksOf, text } from "../prototype/say";
-import { atWork, clock, dayName, dayOf, length, newestFirst, NOW, oldestFirst, type Lane, type Talk } from "./data";
-import { Columns, LaneMark, Mark, Rest, Row, useOpen, useSettle, useWork, type WorkProps } from "./parts";
+import { atWork, clock, dayName, dayOf, lanesOf, length, newestFirst, NOW, oldestFirst, type Lane, type Talk } from "./data";
+import { Columns, LaneMark, Rest, Row, useOpen, useSettle, useWork, type WorkProps } from "./parts";
 
 /** A pipeline of more rows than this keeps its newest and says how many stand before them. On the phone that leaves the stage at work on the first screen. */
 const WHOLE = { wide: 8, narrow: 3, phone: 3, list: 99 } as const;
@@ -29,6 +29,9 @@ function Fold({ id, open, onToggle, mark, name, now, n, children }: { id: string
     </section>
   );
 }
+
+/** A day or a loose group: the dot of work while somebody works, else the dot of what is over. One conversation's cross stays on its own row. */
+const GroupMark = ({ talks }: { talks: Talk[] }) => <span className="oc-dot" data-doing={atWork(talks).length ? "run" : "done"} aria-hidden />;
 
 function Chain({ task, lane, talks, layout }: WorkProps & { lane: Lane; talks: Talk[] }) {
   const [whole, setWhole] = useState(false);
@@ -49,8 +52,9 @@ export function Work1({ task, layout }: WorkProps) {
   const { ref, lanes, talks } = useWork(task);
   const { shown } = useOpen();
   const list = layout === "list";
-  const loose = newestFirst(talks.filter((entry) => entry.lane === null));
   const byDay = !lanes.length;
+  /* A chain reads downwards, so beside one every group does; days alone stand newest first. */
+  const loose = (byDay ? newestFirst : oldestFirst)(talks.filter((entry) => entry.lane === null));
   /* What moves now is open; in the window, also the group of the conversation shown. */
   const home = talks.find((entry) => entry.id === shown);
   const [open, setOpen] = useState<Record<string, boolean>>(() => ({
@@ -64,7 +68,7 @@ export function Work1({ task, layout }: WorkProps) {
   const days = [...new Set(loose.map((entry) => dayOf(entry.from)))];
   return (
     <div ref={ref} className="oc-work oc1" data-layout={layout}>
-      {list ? null : <Columns>{byDay ? talksOf(talks.length) : text(`${lanes.length} конвеєри`, `${lanes.length} pipelines`)}</Columns>}
+      {list ? null : <Columns>{byDay ? text(`${talksOf(talks.length)}, новіші вгорі`, `${talksOf(talks.length)}, newest first`) : text(`${lanesOf(lanes.length)}, розмови за часом`, `${lanesOf(lanes.length)}, each in order of time`)}</Columns>}
       {lanes.map((lane) => {
         const own = talks.filter((entry) => entry.lane === lane.id);
         return <Fold key={lane.id} {...fold(lane.id)} mark={<LaneMark lane={lane} />} name={say(lane.name)} now={list ? undefined : say(lane.now)} n={own.length}><Chain task={task} lane={lane} talks={own} layout={layout} /></Fold>;
@@ -76,11 +80,11 @@ export function Work1({ task, layout }: WorkProps) {
         const failed = own.filter((entry) => entry.state === "fail");
         const since = `${text("з", "from")} ${clock(own.at(-1)!.from)}`;
         return (
-          <Fold key={day} {...fold(String(day))} mark={busy ? <Mark talk={atWork(own)[0]!} /> : failed.length ? <Mark talk={failed[0]!} /> : <Node state="done" />} name={dayName(day)} n={own.length}
+          <Fold key={day} {...fold(String(day))} mark={<GroupMark talks={own} />} name={dayName(day)} n={own.length}
             now={list ? undefined : busy ? text(`${busy} працюють зараз`, `${busy} working now`) : failed.length ? text(`${since}, ${failed.length} не завершено`, `${since}, ${failed.length} not finished`) : text(`${since}, разом ${length(sum)}`, `${since}, ${length(sum)} in all`)}>{rows(own)}</Fold>
         );
       }) : loose.length ? (
-        <Fold {...fold("loose")} mark={<Mark talk={atWork(loose)[0] ?? loose[0]!} />} name={text("Без конвеєра", "Outside a pipeline")} n={loose.length}>{rows(loose)}</Fold>
+        <Fold {...fold("loose")} mark={<GroupMark talks={loose} />} name={text("Без конвеєра", "Outside a pipeline")} n={loose.length}>{rows(loose)}</Fold>
       ) : null}
     </div>
   );
