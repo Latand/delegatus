@@ -558,6 +558,47 @@ test.skipIf(process.env.LLV_PR_CI_CONTROL !== "1")("required PR selection distin
   }
 }, 210_000);
 
+test("a shallow PR checkout and the comparator's clone of it get every listed old release, or the step fails", () => {
+  const fetchReleases = prSteps.findIndex(step => step.name === "Fetch the old releases the linked-install tests start");
+  expect(fetchReleases).toBeGreaterThan(fetchBase);
+  expect(prSteps.findIndex(step => step.run?.includes("bun scripts/ci-pr-tests.ts"))).toBeGreaterThan(fetchReleases);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "old-releases-"));
+  try {
+    const env = { ...isolatedEnvironment(path.join(root, "env"), process.env),
+      GIT_AUTHOR_NAME: "Test", GIT_COMMITTER_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "noreply@example.invalid", GIT_COMMITTER_EMAIL: "noreply@example.invalid",
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z" };
+    const run = (cwd: string, ...command: string[]) => Bun.spawnSync(command, { cwd, env });
+    const git = (cwd: string, ...args: string[]) => {
+      const result = run(cwd, "git", "-c", "core.hooksPath=/dev/null", ...args);
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      return result.stdout.toString().trim();
+    };
+    const origin = path.join(root, "origin"), list = "src/lib/links/oldReleases.txt";
+    fs.mkdirSync(path.join(origin, path.dirname(list)), { recursive: true });
+    git(origin, "init");
+    git(origin, "commit", "--allow-empty", "-m", "first");
+    git(origin, "commit", "--allow-empty", "-m", "old release");
+    const old = git(origin, "rev-parse", "HEAD");
+    fs.writeFileSync(path.join(origin, list), `${old}\n`);
+    git(origin, "add", ".");
+    git(origin, "commit", "-m", "head");
+    const checkout = path.join(root, "checkout"), clone = path.join(root, "clone");
+    git(root, "clone", "--depth=1", `file://${origin}`, checkout);
+    expect(run(checkout, "git", "ls-tree", old).exitCode).not.toBe(0);
+    const step = () => run(checkout, "bash", "-c", prSteps[fetchReleases]!.run!).exitCode;
+    expect(step()).toBe(0);
+    git(root, "clone", "--shared", "--no-checkout", "--", checkout, clone);
+    for (const tree of [checkout, clone]) git(tree, "ls-tree", old.slice(0, 8));
+    // Bounded: the release arrives without its own history.
+    expect(git(checkout, "rev-list", "--count", old)).toBe("1");
+    for (const broken of ["f".repeat(40), old.slice(0, 8), ""]) {
+      fs.writeFileSync(path.join(checkout, list), broken && `${broken}\n`);
+      expect(step()).not.toBe(0);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test("parallel runtime controls require both processes to finish successfully", () => {
   const script = controlScripts.find(script => script.includes("controls_pid="))!;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "runtime-pair-"));

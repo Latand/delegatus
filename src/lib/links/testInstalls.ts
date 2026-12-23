@@ -12,6 +12,10 @@ export type Captured = { request: string; response: string };
 /** Absolute, so a server started from a historical source tree binds too. */
 const FIXTURE_LIFETIME = path.resolve(import.meta.dir, "../testing/fixtureLifetime.ts");
 
+/** Every historical commit these suites start, one full id per line. CI checks
+ * out one commit and fetches exactly this list (bun-runtime.yml). */
+const OLD_RELEASES = fs.readFileSync(path.join(import.meta.dir, "oldReleases.txt"), "utf8").split("\n").filter(Boolean);
+
 export function createLinkTestInstalls() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-link-http-test-"));
   const remote = "code.example.test/acme/widget";
@@ -117,6 +121,7 @@ export function createLinkTestInstalls() {
 
   /** Execute the actual stage decoder/routes, with no branch or live install. */
   function oldSource(revision = "c18ab355"): string {
+    if (!OLD_RELEASES.some((id) => id.startsWith(revision))) throw new Error(`add the full id of ${revision} to src/lib/links/oldReleases.txt, or CI cannot fetch it`);
     const source = path.join(root, `source-${revision}`);
     if (fs.existsSync(source)) return source;
     const archivePath = `${source}.tar`;
