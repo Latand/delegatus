@@ -29,9 +29,11 @@ import { operatorLocale } from "@/lib/operator/settings";
 import { accountsCollectionRevision } from "@/lib/accounts/accountsStore";
 import { UnknownAccountError } from "@/lib/accounts/codex";
 import { UnknownClaudeAccountError } from "@/lib/accounts/claude";
+import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
 import { accountProbeIdentity, accountProbeSnapshot, AccountAdmissionChangedError, AccountMutationBusyError, isAccountAdmissionRetryable, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { accountManager, ProjectAccountRefusedError, resolveHealthySpawnAccount, type HealthySpawnAccountResolution } from "@/lib/accounts/manager";
 import { emptyLaunchProfile, validExplicitProject } from "@/lib/accounts/migration/contracts";
+import { requestClaudeAccountDecision } from "@/lib/accounts/claudeAccountDecisions";
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
 import { antigravityBinaryGap, copilotBinaryGap, freshSpecFor, type AgentEngine } from "@/lib/agent/cli";
 import { NoAntigravityAccountError, UnknownAntigravityAccountError } from "@/lib/accounts/antigravity";
@@ -173,6 +175,10 @@ function pinFallbackTitle(req: Pick<NextRequest, "headers">): string {
     : PIN_FALLBACK_TITLE_EN;
 }
 
+/** Guards every admission pass of one launch. A `guardOnly` pass runs outside
+    the account lease: it may refuse, and must leave every store unwritten. */
+export type AccountAdmissionCommit = (pass?: { guardOnly: boolean }) => void;
+
 export interface SpawnCommandDependencies {
   /** Trusted in-process service authority; never read from the request body.
       `null` launches unbound, and absent leaves the launch to inherit its
@@ -244,7 +250,7 @@ export interface SpawnCommandDependencies {
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
-  prepareAccountAdmission?(accountId: string): (() => void) | Promise<() => void>;
+  prepareAccountAdmission?(accountId: string): AccountAdmissionCommit | Promise<AccountAdmissionCommit>;
 }
 
 class CuratorSpawnAdmissionError extends Error {
@@ -1080,6 +1086,18 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     };
     let account: HealthySpawnAccountResolution;
     const ranking = dependencies.seatRecovery ? "seat-recovery" : undefined;
+    /* Operator decision, 2026-12-19: a launch that names a Claude account which
+       cannot start is refused, never started on another Claude account, and
+       the operator is asked in a decision form (one per project and account
+       while it is open). The answer goes back to the agent that asked. */
+    const refuseClaudePin = async (reason: string, problem: "limit" | "login" | null) => {
+      if (spawnProject && problem) requestClaudeAccountDecision({ work: { kind: "launch", project: spawnProject,
+        requesterConversationId: authenticatedCaller?.kind === "agent" ? authenticatedCaller.conversationId : null,
+        title: String(requestProfileTitle ?? "").slice(0, 200) }, accountId: requestedAccountId!, problem });
+      /* The receipt keeps 240 characters, so the cause is cut short first. */
+      return await terminalizePinnedAccountFailure(new Error(`Claude account ${requestedAccountId} cannot start this launch (${reason.slice(0, 40)}). `
+        + `Delegatus never starts it on another Claude account; sign in again or pass another accountId.${problem ? " Operator asked in a form." : ""}`));
+    };
     try {
       assertRequestedAccountBinding();
       account = existingAttempt && existingAttempt.accountId !== null && !(existingAttempt.accountPin && requestedAccountId)
@@ -1124,7 +1142,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           if (admission.kind === "retry-at" || admission.kind === "admissible") {
             account = { ...pinned, admission, requestedAdmission: admission };
           } else {
-            return await terminalizePinnedAccountFailure(error);
+            return await refuseClaudePin(error instanceof Error ? error.message : String(error),
+              admission.reason === "hard-limit" ? "limit" : admission.reason === "auth-failed" ? "login" : null);
           }
         } catch (fallbackError) {
           if (isAccountAdmissionRetryable(fallbackError)) throw fallbackError;
@@ -1150,6 +1169,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       return await terminalizePinnedAccountFailure(new Error("the requested account is unavailable for this launch"));
     }
     const pinFallback = Boolean(requestedAccountId && !queuedUntil && account.accountId !== requestedAccountId);
+    if (pinFallback && engine === "claude") {
+      const refused = account.requestedAdmission;
+      return await refuseClaudePin(refused?.kind === "unavailable" ? refused.reason : "the account is not available",
+        refused?.kind !== "unavailable" ? null : refused.reason === "hard-limit" ? "limit" : refused.reason === "auth-failed" ? "login" : null);
+    }
     /* Idempotency binds the caller's requested account even when policy
        degrades that pin to a fallback account. A replay can therefore recover
        the admitted fallback while a changed pin still conflicts. */
@@ -1288,7 +1312,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
         }
         dependencies.assertAccountAdmission?.(account.accountId);
-        commitAccountAdmission?.();
+        commitAccountAdmission?.({ guardOnly: !accountMutationHeld() });
       }
     });
     if (begun.kind === "conflict") return NextResponse.json({ error: "spawn attempt conflicts with its original request" }, { status: 409 });

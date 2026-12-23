@@ -26,7 +26,7 @@ const { recordProjectRemote } = await import("@/lib/projects/aliases");
 const { atomicWrite, linkFile, readPeers, setShared, writePeers } = await import("@/lib/links/state");
 const { updateRemoteProjects, recordSeatMessages } = await import("@/lib/links/boardLinks");
 const { queueSeatMessage, resolveSeatMessageMachine, recoverSeatMessage, seatMessageRetryFence, drainSeatMessages, seatMessagesPart, acceptSeatMessages } = await import("@/lib/links/seatMessages");
-const { LEGATUS_REMOTE_SEAT_REFUSAL } = await import("@/lib/links/seatMessageContract");
+const { LEGATUS_REMOTE_SEAT_REFUSAL, LEGATUS_ROUTE } = await import("@/lib/links/seatMessageContract");
 const { acceptAgents, dropAgents } = await import("@/lib/links/agentFeed");
 const { viewerMcpBindings, viewerMcpRecoverableTools } = await import("./bindings");
 const { createMcpToolService, MemoryMcpReceiptStore, FileMcpReceiptStore, SqliteMcpReceiptStore, McpDispatchUncertainError } = await import("./server");
@@ -118,7 +118,7 @@ test("linked sends and receipts name the remote project seat through acceptance 
   if (!sent.ok) throw new Error(sent.error);
   const operationId = String(sent.operationId);
   expect(sent.deliveryNote).toContain("It never delivers to Legatus.");
-  expect(sent.deliveryNote).toContain("To reach Legatus, use the local Legatus channel.");
+  expect(sent.deliveryNote).toContain(LEGATUS_ROUTE);
   const link = resolveSeatMessageMachine(install, project.project)!;
   expect((seatMessagesPart(link).sm.out ?? []).some(row => `seatmsg_${row.id}` === operationId)).toBe(true);
   acceptSeatMessages(link, { v: 1, ack: [{ id: operationId.slice("seatmsg_".length), st: "accepted" }] });
@@ -147,7 +147,7 @@ test("linked Legatus or explicit conversation destinations are refused before di
     });
     expect(answer).toMatchObject({ ok: false, code, details: { outcome: "not-executed" } });
     if (answer.ok) throw new Error("Expected a refusal");
-    expect(answer.error).toContain("local Legatus channel");
+    expect(answer.error).toContain(LEGATUS_ROUTE);
     expect(receipts.lookup(`send_message_to_orchestrator:${clientRequestId}`)).toBeNull();
   }
   expect(posts).toEqual([]);
