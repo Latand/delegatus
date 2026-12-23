@@ -149,3 +149,18 @@ test("legacy consumers keep forty-entry fresh reads on reopen", async () => {
   answer(1, [row("new")], null); await tick();
   expect(result.items[0]!.path).toBe("new");
 });
+
+test("a search interrupted before its first row continues by itself and stays loading", async () => {
+  await start({ query: "orchard" });
+  await new Promise((resolve) => setTimeout(resolve, 300)); // the search debounce
+  const cut = (index: number, items: FileEntry[], nextCursor: string) =>
+    requests[index]!.resolve(Response.json({ items, nextCursor, total: items.length, partial: true }));
+  cut(0, [], "rest-1"); await tick();
+  expect(requests[1]!.url.searchParams.get("cursor")).toBe("rest-1");
+  expect(result.loading).toBe(true);
+  // Rows end the automatic reads; the cursor stays with the reader.
+  cut(1, [row("late")], "rest-2"); await tick();
+  expect(requests).toHaveLength(2);
+  expect(result).toMatchObject({ loading: false, nextCursor: "rest-2" });
+  expect(result.items.map((item) => item.path)).toEqual(["late"]);
+});

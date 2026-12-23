@@ -1,7 +1,7 @@
 import { legatusReservationSchema } from "@/lib/monitor/seatAgendaSchema";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
-import { MeasuredCache } from "@/lib/cacheTelemetry";
+import { cacheCounter, MeasuredCache } from "@/lib/cacheTelemetry";
 import { beginRegistryTransaction } from "./registryTransaction";
 import { observeRegistryWriter } from "./registryWriter";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
@@ -661,6 +661,7 @@ interface RegistryFileReaders {
   liveness: WeakMap<RegistryFile, () => { entries: AgentRegistryEntry[]; receipts: RegistryFile["receipts"][string][] }>;
   retiredHosts?: WeakMap<object, (limit: number, cutBoundary?: string) => RetiredHostSelection>;
   structuredProcess?: WeakMap<object, (pids: readonly number[]) => boolean>;
+  mention?: WeakMap<object, (collection: MentioningCollection, id: string) => string[]>;
   latestAgentStateJournal?: WeakMap<object, (subject: string) => AgentStateJournal | undefined>;
   jsonAgentStateJournalBySubject?: WeakMap<object, Map<string, AgentStateJournal>>;
 }
@@ -691,6 +692,17 @@ const startupSelectionReaders = fileReaders.startupSelection ??= new WeakMap();
 const projectionReaders = fileReaders.projection;
 const livenessReaders = fileReaders.liveness;
 const structuredProcessReaders = fileReaders.structuredProcess ??= new WeakMap();
+const mentionReaders = fileReaders.mention ??= new WeakMap();
+
+/** Collections whose rows name a conversation in a field no index covers. */
+type MentioningCollection = "lineageEdges" | "memberships" | "entries" | "conversations";
+/** The keys of the rows whose stored JSON holds this conversation id, plus
+    every row this transaction changed. SQLite searches the stored text, so a
+    row that does not mention the id is neither returned nor parsed; the caller
+    checks the field it means. Undefined for a file without this index. */
+export function registryKeysMentioning(file: RegistryFile, collection: MentioningCollection, id: string): string[] | undefined {
+  return mentionReaders.get(file)?.(collection,id);
+}
 const latestAgentStateJournalReaders = fileReaders.latestAgentStateJournal ??= new WeakMap();
 const jsonAgentStateJournalIndexes = fileReaders.jsonAgentStateJournalBySubject ??= new WeakMap();
 
@@ -803,32 +815,11 @@ export function registryRowProjection<C extends RowCollection, T>(
   return Object.keys(rows).map(key => [key, projector.project(rows[key]!)]);
 }
 
-/** A reader's frozen copy of one row. `stored` is the stored JSON a complete
-    load decided it from and `grants` the MCP lists that decision left on it;
-    `json` is the decided row's own JSON, taken only when those cannot say. */
-type ReaderRow = { row: unknown; stored: string | undefined; grants: string; json?: string };
+/** One immutable decided value per key. A byte estimate replaces the retained
+ * serialized comparison copy. Receipts and owners can change through another
+ * row, so reuse always compares the normalized result. */
+type ReaderRow = { row: unknown; bytes: number };
 
-/** Stored JSON of a row in a complete load, from the parse cache it was read through. */
-type StoredRowJson = (collection: RowCollection, key: string) => string | undefined;
-
-/**
- * The shared view every whole-file read-only reader holds, and the only objects
- * it is built from. The store's own objects stay private and mutable: the parse
- * cache, which a later load normalizes again, and the loaded rows, which the
- * assembled grant decision rewrites in place. A reader gets frozen copies of
- * them instead, all the way down, so an assignment, push or delete on any part
- * of the view throws, and the next reader gets what the store loaded.
- *
- * A copy is only made for a row whose decided value changed. A view patched
- * after a local commit carries the frozen rows of the view before it. A
- * complete load decides a row from its own stored JSON and, for the MCP grant
- * lists, from the rows that attest to it, which is what the recorded grant
- * decisions already rest on; so a row whose stored JSON and grant lists are
- * both unchanged keeps its copy. An operation owner, which a held delivery can
- * rewrite, and a row a local commit patched in are compared by their decided
- * JSON instead. A copy is never changed, so a view a reader already holds
- * stays as it was.
- */
 function finishSteps<T>(steps: Generator<void, T>): T {
   let next = steps.next();
   while (!next.done) next = steps.next();
@@ -841,7 +832,12 @@ type ColdHeader = { collection: RowCollection; row_key: string; archive_id: numb
 
 /** The archived rows a journal replay found changed since the last view: the
  * keys whose kept version no longer stands and the versions that stand now. */
-type ColdMappingDelta = { removed: Map<RowCollection, Set<string>>; added: ColdHeader[]; ownersChanged: boolean };
+type ColdMappingDelta = { removed: Map<RowCollection, Set<string>>; added: ColdHeader[] };
+
+/** What a refresh read from the journal: whether any archived version moved
+ * and, when some did, which; and the stored operation owners it names. A build
+ * without a journal behind it names none of them and derives from the store. */
+type ReplayedJournal = { archiveUnchanged: boolean; ownerKeys?: ReadonlySet<string>; coldDelta?: ColdMappingDelta };
 
 /** Rows one measured header read returns. A header measured alone spent more
  * in its two measurements than in SQLite: the keys of 20,000 rows took 91 ms
@@ -900,23 +896,20 @@ function* orderedHeaderSteps<T>(rows: T[], compare: (a: T, b: T) => number): Gen
 class RegistryReaderViews {
   private readonly rows = new Map<RowCollection, Map<string, ReaderRow>>();
   private readonly owned = new WeakSet<object>();
+  private readonly charges = new Map<RowCollection, ReturnType<typeof cacheCounter>>();
 
   clear(): void {
     this.rows.clear();
+    for (const charge of this.charges.values()) charge.set(0, 0);
   }
 
-  /** `storedJson` is given for a complete load and absent for a patched view. */
-  view(file: RegistryFile, storedJson?: StoredRowJson): RegistryFile {
-    return finishSteps(this.viewSteps(file, storedJson));
-  }
-
-  *viewSteps(file: RegistryFile, storedJson?: StoredRowJson): Generator<void, RegistryFile> {
+  *viewSteps(file: RegistryFile): Generator<void, RegistryFile> {
     if (this.owned.has(file)) return file;
     const source = file as unknown as Record<string, unknown>;
     const view = {} as Record<string, unknown>;
     for (const key of Object.keys(file)) {
       view[key] = ROW_COLLECTION_KEYS.has(key)
-        ? yield* this.collectionSteps(key as RowCollection, source[key] as Record<string, unknown>, storedJson)
+        ? yield* this.collectionSteps(key as RowCollection, source[key] as Record<string, unknown>)
         : this.value(source[key]);
     }
     const frozen = this.own(Object.freeze(view)) as unknown as RegistryFile;
@@ -939,37 +932,29 @@ class RegistryReaderViews {
     return frozen;
   }
 
-  private *collectionSteps(collection: RowCollection, rows: Record<string, unknown>, storedJson: StoredRowJson | undefined): Generator<void, Record<string, unknown>> {
+  private *collectionSteps(collection: RowCollection, rows: Record<string, unknown>): Generator<void, Record<string, unknown>> {
     if (this.owned.has(rows)) return rows;
     const previous = this.rows.get(collection);
     const next = new Map<string, ReaderRow>();
     const record: Record<string, unknown> = {};
+    let bytes = 0;
     for (const [key, row] of Object.entries(rows)) {
       const known = previous?.get(key);
-      let reader: ReaderRow;
-      if (known && known.row === row) reader = known;
-      else {
-        // Receipts can acquire artifact materialization from a conversation
-        // during normalization, even when their stored JSON is unchanged.
-        const stored = collection === "deliveryOperationOwners" || collection === "receipts"
-          ? undefined : storedJson?.(collection, key);
-        const grants = READER_GRANT_COLLECTIONS.has(collection) ? JSON.stringify(grantLists(collection, row as GrantProfileRow)) : "";
-        if (stored !== undefined && known?.stored === stored && known.grants === grants) reader = known;
-        else {
-          const json = JSON.stringify(row);
-          if (known && (known.json ??= JSON.stringify(known.row)) === json) {
-            known.stored = stored;
-            known.grants = grants;
-            reader = known;
-          } else reader = { row: this.value(row), stored, grants, json };
-        }
-      }
+      const reader = known && (known.row === row || isDeepStrictEqual(known.row, row))
+        ? known : { row: this.value(row), bytes: (JSON.stringify(row)?.length ?? 0) * 2 };
+      bytes += reader.bytes;
       next.set(key, reader);
       record[key] = reader.row;
       yield;
     }
     /* Only the rows of this view: a row it no longer holds is not kept. */
     this.rows.set(collection, next);
+    let charge = this.charges.get(collection);
+    if (!charge) {
+      charge = cacheCounter(this, `frozen.${collection}`, "agent/sqliteRegistryStore", "normalized-json-utf16");
+      this.charges.set(collection, charge);
+    }
+    charge.set(next.size, bytes);
     return this.own(Object.freeze(record));
   }
 
@@ -1136,6 +1121,28 @@ export function hotRegistryRows<C extends RowCollection>(file: RegistryFile, col
   const cold = coldKeyReaders.get(file)?.(collection);
   if (!cold?.size) return Object.entries(rows);
   return (mergedKeysOf(rows) ?? Object.keys(rows)).flatMap((key) => cold.has(key) ? [] : [[key, rows[key]!] as [string, RegistryFile[C][string]]]);
+}
+
+/** Iterate the pinned hot backing rows without materializing the merged
+ * archive or allocating an array of key/value pairs for a background walk. */
+export function* hotRegistryKeys(file: RegistryFile, collection: "entries" | "deliveryOperationOwners" | "heldDeliveries") {
+  const rows = file[collection];
+  const hot = mergedRows.get(rows)?.rows ?? rows;
+  const cold = coldKeyReaders.get(file)?.(collection);
+  for (const key in hot) if (Object.hasOwn(hot, key) && !cold?.has(key)) yield key;
+}
+
+/** An archived delivery can supply an owner without any stored owner row.
+ * Neither the hot backing object nor the ending index contains that key.
+ * A detached envelope has no index reader, so cover its entire pinned list. */
+export function* unindexedEndingOwnerKeys(file: RegistryFile) {
+  const merged = mergedRows.get(file.deliveryOperationOwners);
+  if (merged && !endedOwnerReaders.has(file)) {
+    yield* merged.keys;
+    return;
+  }
+  yield* hotRegistryKeys(file, "deliveryOperationOwners");
+  if (merged?.archived.synthetic) yield* merged.archived.synthetic.keys();
 }
 
 /**
@@ -1319,6 +1326,35 @@ let rowCacheWrites = 0;
 const FREEZE_CACHED_ROW_PARSES = process.env.NODE_ENV === "test";
 function cachedRowParse(parsed: unknown): unknown {
   return FREEZE_CACHED_ROW_PARSES ? deepFreeze(parsed) : parsed;
+}
+
+/** The frozen view owns the census. Only recent keyed reads need a second,
+ * mutable parse. Bound both bulk fills and writes, including oversized rows. */
+class ParsedRows extends MeasuredCache<string, CachedRow> {
+  private bytes = 0;
+
+  constructor(collection: RowCollection) {
+    super(`rows.${collection}`, "agent/sqliteRegistryStore", entry => entry.valueJson.length * 2, "source-utf16");
+  }
+
+  override set(key: string, value: CachedRow): this {
+    this.delete(key);
+    const bytes = value.valueJson.length * 2;
+    const limit = 4 * 1024 * 1024;
+    if (bytes > limit) return this;
+    while (this.size >= 256 || this.bytes + bytes > limit) this.delete(this.keys().next().value!);
+    this.bytes += bytes;
+    return super.set(key, value);
+  }
+
+  override delete(key: string): boolean {
+    const row = this.get(key);
+    if (!row) return false;
+    this.bytes -= row.valueJson.length * 2;
+    return super.delete(key);
+  }
+
+  override clear(): void { super.clear(); this.bytes = 0; }
 }
 
 /** Per grant-bearing row, the stored JSON it was decided from and the MCP lists
@@ -1721,12 +1757,25 @@ function mergedWriterRows(
     list takes over the accessor functions of an earlier complete list. */
 type MergedKeyShape = {
   keys: readonly string[];
+  source?: MergedKeySource;
   target: Record<string, unknown>;
   /** Set once every key has its accessor and the object is closed. */
   getters: Map<string, () => unknown> | null;
   /** Until then, the accessor functions of an earlier complete list. */
   inherited: ReadonlyMap<string, () => unknown> | null;
 };
+/** What a key list was filtered from. The next build of the collection takes
+    the list over, or appends to it, when its own inputs name the same keys;
+    walking 78,000 stored owners to find that out held the loop on every
+    accepted send. The references are weak: a shape outlives its readers. */
+type MergedKeySource = {
+  order: WeakRef<readonly string[]>;
+  ids: WeakRef<ReadonlyMap<string, number>>;
+  synthetic: WeakRef<ReadonlyMap<string, string>> | null;
+  hot: ReadonlySet<string>;
+};
+/** The stored order a longer one extends, with the keys that follow it. */
+const orderAppends = new WeakMap<readonly string[], { from: WeakRef<readonly string[]>; keys: readonly string[] }>();
 /** Returned by an archived-row read for a key the collection does not archive. */
 const NOT_ARCHIVED: unique symbol = Symbol("not archived");
 const NO_ARCHIVED_IDS: ReadonlyMap<string, number> = new Map();
@@ -1770,10 +1819,26 @@ function archivedHas(archived: ArchivedRows, key: string): boolean {
   return archived.ids.has(key) || archived.synthetic?.has(key) === true;
 }
 
-/** The archived keys in archive order, then the synthesized owners. */
-function* archivedKeys(archived: ArchivedRows): Generator<string> {
-  yield* archived.ids.keys();
-  if (archived.synthetic) for (const key of archived.synthetic.keys()) if (!archived.ids.has(key)) yield key;
+/** The keys that follow an earlier key list when nothing else about it
+    changed: the archived rows are the same ones, the stored order is the same
+    or only grew at its end, and the hot rows differ by those appended keys at
+    most. Null when the list has to be filtered from the order again. */
+function* followingKeys(
+  source: MergedKeySource, order: readonly string[], archived: ArchivedRows, hot: ReadonlySet<string>,
+): Generator<void, string[] | null> {
+  if (source.ids.deref() !== archived.ids || (source.synthetic?.deref() ?? null) !== archived.synthetic) return null;
+  const from = source.order.deref();
+  const append = from === order ? undefined : orderAppends.get(order);
+  if (!from || (from !== order && append?.from.deref() !== from)) return null;
+  const appended = new Set(append?.keys);
+  let carried = 0;
+  for (const key of hot) {
+    if (source.hot.has(key)) carried++;
+    else if (!appended.has(key)) return null;
+    yield;
+  }
+  if (carried !== source.hot.size) return null;
+  return [...appended].filter(key => archivedHas(archived,key) || hot.has(key));
 }
 
 /** The keys of a merged collection in its order, read without giving the
@@ -1904,8 +1969,11 @@ export class SqliteAgentRegistryStore {
       every reader it prepares (`startReaderPreparation`): an entry is the parse
       of exactly the JSON it is keyed with, so it holds for any snapshot that
       reads that JSON, and cached parses are never changed in place (frozen
-      under test, see `parseRow`). */
-  private rowCache = new Map<RowCollection, Map<string, CachedRow>>();
+      under test, see `parseRow`). Each collection keeps only recent parses
+      (`ParsedRows`); the frozen reader view owns the full hot census. */
+  private rowCache = new Map<RowCollection, ParsedRows>();
+  /** Set on a prepared reader that shares its writer store's `rowCache`. */
+  private rowCacheBorrowed = false;
   private cwdIndexesPreparation: Promise<void> | null = null;
   private revisionCache: { signature: string; revision: number } | null = null;
   /** Stamped like the grant record: a complete snapshot is only ever handed
@@ -1922,6 +1990,7 @@ export class SqliteAgentRegistryStore {
   private writerSnapshotStarted = false;
   private snapshotChangeId = 0;
   private readOnlyHotFile: RegistryFile | null = null;
+  private readonly archiveHeaders = cacheCounter(this, "archive-headers", "agent/sqliteRegistryStore", "count-only");
   private readonly coldReaderRows = new MeasuredCache<string, { key: string; stamp: string; row: unknown }>("cold-readers", "agent/sqliteRegistryStore");
   /** Normalized archived rows whose reading depends on nothing but their
       immutable version and the pinned grant decision or delivery version.
@@ -1959,6 +2028,8 @@ export class SqliteAgentRegistryStore {
     forgets: number;
     /** Operation owners synthesized from archived deliveries that no stored owner names. */
     syntheticOwners: Map<string, string>;
+    /** Digest of `syntheticOwners`, taken once per map. */
+    synthetic: string;
     /** Immutable hot collections used to build this generation's row maps. */
     hotSources: Map<RowCollection, object>;
     /** `built` yields the merged collection, making it on first use when only
@@ -1976,6 +2047,8 @@ export class SqliteAgentRegistryStore {
       and every prepared reader share one: a new reader's first view, and the
       writer's after a preparation, take over the accessors already made. */
   private mergedShapes = new Map<RowCollection, MergedKeyShape>();
+  /** Per stored owner order, that order with the owners that have none. */
+  private readonly placedOwnerOrders = new WeakMap<readonly string[], readonly string[]>();
   /** Counts forgotten cold grant decisions; a change rebuilds the grant-bearing collections. */
   private coldGrantForgets = 0;
   /** Per projector and version, results normalized under each mapped key. */
@@ -1993,10 +2066,9 @@ export class SqliteAgentRegistryStore {
   /** Whether `registry_antigravity_agent_states` exists in this connection's DB. */
   private antigravityStatesTableReady: boolean | undefined;
   private recordsSource = "registry_rows";
-  private readonly localRows = new Map<string, { dataVersion: string; valueJson: string | null }>();
-  /** Frozen copies of rows for the shared view. Keyed by what a row was
-      decided from, so a copy stays valid across a reopened or replaced
-      database: the same stored JSON and grant lists are the same row. */
+  private readonly localRows = new MeasuredCache<string, { dataVersion: string; valueJson: string | null }>(
+    "journal-replay", "agent/sqliteRegistryStore", row => (row.valueJson?.length ?? 0) * 2, "source-utf16");
+  /** Reuse a frozen row only when the complete decided value agrees. */
   private readerViews = new RegistryReaderViews();
   /** What the assembled grant decision (#739) returned for every grant-bearing
       row at one stored revision. A keyed read of a row claiming more than the
@@ -2750,6 +2822,11 @@ export class SqliteAgentRegistryStore {
       this.preserveIssuedSnapshots();
     } finally {
       this.closed = true;
+      // A reader closed after an aborted preparation must leave the parses
+      // its writer store still shares; it only drops its own reference.
+      if (!this.rowCacheBorrowed) for (const rows of this.rowCache.values()) rows.clear();
+      this.rowCache = new Map();
+      this.localRows.clear();
       this.resetNativeArtifacts();
       this.writerSnapshotCache = null;
       this.writerSnapshotStarted = false;
@@ -2822,6 +2899,7 @@ export class SqliteAgentRegistryStore {
     this.coldGrantTargets.clear();
     this.coldRowProjectionResults.clear();
     this.coldViewCache = null;
+    this.archiveHeaders.set(0, 0);
     this.coldGrantCursor = null;
     this.coldKeys.clear();
     this.coldKeysStamp = "";
@@ -3246,6 +3324,7 @@ export class SqliteAgentRegistryStore {
          with a cache of its own kept a second parse of every hot row next to
          the writer's, and a third while the next reader prepared. */
       reader.rowCache = this.rowCache;
+      reader.rowCacheBorrowed = true;
       // Reuse the bounded frozen-row cache across preparations. Stored values,
       // normalized receipt defaults and decided grants determine equality.
       const priorReader = this.preparedReader;
@@ -3338,6 +3417,7 @@ export class SqliteAgentRegistryStore {
             this.writerSnapshotStarted = false;
             this.readOnlyHotFile = null;
             this.coldViewCache = null;
+            this.archiveHeaders.set(0, 0);
             this.readerViews.clear();
             this.resetHotGrants();
             this.collectionOrders.clear();
@@ -3357,6 +3437,7 @@ export class SqliteAgentRegistryStore {
                 // to those objects, otherwise it keeps its own lease alive.
                 previousReader.readOnlyHotFile = null;
                 previousReader.coldViewCache = null;
+                previousReader.archiveHeaders.set(0, 0);
                 previousReader.readerViews = new RegistryReaderViews();
                 // Published views own frozen hot rows and lazy archive
                 // readers. The retired connection no longer refreshes its
@@ -3773,6 +3854,31 @@ export class SqliteAgentRegistryStore {
     return order.keys;
   }
 
+  /** The keys of these rows that have a stored order, in that order. The rows
+      are the few hot ones of a collection, so they are sorted by the position
+      each was stored at. Rows that share a position are told apart only by the
+      stored order itself, which is then walked. */
+  private *orderedRowKeysSteps(collection: RowCollection, rows: Record<string, unknown>): Generator<void, string[]> {
+    const order = yield* this.orderedKeysSteps(collection);
+    const { orders } = this.collectionOrders.get(collection)!;
+    const placed: Array<{ key: string; at: number }> = [];
+    const positions = new Set<number>();
+    for (const key in rows) {
+      const at = orders.get(key);
+      if (at !== undefined) { placed.push({ key,at }); positions.add(at); }
+      yield;
+    }
+    if (positions.size === placed.length) {
+      return (yield* orderedHeaderSteps(placed,(a, b) => a.at - b.at)).map(row => row.key);
+    }
+    const keys: string[] = [];
+    for (const key of order) {
+      if (Object.hasOwn(rows,key)) keys.push(key);
+      yield;
+    }
+    return keys;
+  }
+
   /** Bring the kept order of every collection up to the journal. A row
       appended after the last kept one, the place every new row takes, and a
       removed row are applied to a copy of the order, because views hold the
@@ -3826,6 +3932,7 @@ export class SqliteAgentRegistryStore {
         ordered.push(row.key);
         orders.set(row.key,row.order);
       }
+      if (!removed.size) orderAppends.set(ordered,{ from: new WeakRef(kept.keys),keys: appended.map(row => row.key) });
       yield;
       this.collectionOrders.set(collection,{ keys: ordered, orders });
     }
@@ -3877,7 +3984,12 @@ export class SqliteAgentRegistryStore {
       ? this.db.query<{ row_key: string; value_json: string }, [string]>(
         `SELECT row_key,value_json FROM ${this.recordsSource} WHERE collection='heldDeliveries' AND row_key=?`).get(owner.deliveryId)
       : this.db.query<{ row_key: string; value_json: string }, [string]>(
-        `SELECT row_key,value_json FROM ${this.recordsSource} WHERE collection='heldDeliveries' AND json_extract(value_json,'$.command.operationId')=? ORDER BY row_order LIMIT 1`).get(operationId);
+        `SELECT row_key,value_json FROM ${this.recordsSource} WHERE collection='heldDeliveries' AND json_extract(value_json,'$.command.operationId')=? ORDER BY row_order LIMIT 1`).get(operationId)
+        // canonicalHeldDeliveryCommand falls back to the delivery id for a
+        // missing, false, zero or empty legacy operation. Keep the key seek.
+        ?? this.db.query<{ row_key: string; value_json: string }, [string]>(
+          `SELECT row_key,value_json FROM ${this.recordsSource} WHERE collection='heldDeliveries' AND row_key=?
+            AND COALESCE(json_extract(value_json,'$.command.operationId'),'') IN ('',0)`).get(operationId);
     this.onRowPayloadRead?.("heldDeliveries",delivery ? 1 : 0);
     if (delivery) this.onRowPayloadParse?.("heldDeliveries",1);
     return this.normalizePartial({ version: 2,entries: {},receipts: {},
@@ -4058,12 +4170,12 @@ export class SqliteAgentRegistryStore {
         "SELECT collection,row_key FROM registry_changes WHERE seq>? ORDER BY seq").iterate(this.snapshotChangeId);
       const changes: Array<{ collection: string; row_key: string }> = [];
       const seenChanges = new Set<string>();
-      let ownersChanged = false;
+      const ownerKeys = new Set<string>();
       try {
         for (;;) {
           const next = changeRows.next();
           if (next.done) break;
-          if (next.value.collection === "deliveryOperationOwners") ownersChanged = true;
+          if (next.value.collection === "deliveryOperationOwners") ownerKeys.add(next.value.row_key);
           const identity = grantDecisionKey(next.value.collection,next.value.row_key);
           if (!seenChanges.has(identity)) { seenChanges.add(identity); changes.push(next.value); }
           yield;
@@ -4243,6 +4355,10 @@ export class SqliteAgentRegistryStore {
         changedCollections.add("deliveryOperationOwners");
         for (const key of affectedOwners) {
           yield;
+          // Owner assembly reads the current owner and delivery directly.
+          // Invalidate even when deletion leaves a synthesized owner behind.
+          this.rowCache.get("deliveryOperationOwners")?.delete(key);
+          this.localRows.delete(grantDecisionKey("deliveryOperationOwners", key));
           if (this.coldKeys.has(grantDecisionKey("deliveryOperationOwners",key))) {
             delete file.deliveryOperationOwners[key];
             continue;
@@ -4254,16 +4370,16 @@ export class SqliteAgentRegistryStore {
       }
       for (const kind of changedCollections) {
         const ordered: Record<string, unknown> = {};
-        for (const key of yield* this.orderedKeysSteps(kind)) {
-          if (Object.hasOwn(file[kind],key)) ordered[key] = file[kind][key];
+        for (const key of yield* this.orderedRowKeysSteps(kind,file[kind])) {
+          ordered[key] = file[kind][key];
           yield;
         }
-        if (kind === "deliveryOperationOwners") {
+        if (kind === "deliveryOperationOwners" && Object.keys(ordered).length < Object.keys(file[kind]).length) {
           /* An owner with no stored row is synthesized from its delivery and
              has no stored order. A whole load lists such owners in the order
              of their deliveries, so a refresh lists them the same way. */
-          for (const id of yield* this.orderedKeysSteps("heldDeliveries")) {
-            const operationId = Object.hasOwn(file.heldDeliveries,id) ? file.heldDeliveries[id]!.command?.operationId : undefined;
+          for (const id of yield* this.orderedRowKeysSteps("heldDeliveries",file.heldDeliveries)) {
+            const operationId = file.heldDeliveries[id]!.command?.operationId;
             if (operationId !== undefined && !Object.hasOwn(ordered,operationId) && Object.hasOwn(file.deliveryOperationOwners,operationId)) {
               ordered[operationId] = file.deliveryOperationOwners[operationId];
             }
@@ -4287,7 +4403,7 @@ export class SqliteAgentRegistryStore {
       let archiveUnchanged = kept !== null;
       /* The journal names every row whose archived version changed, so the
          kept mapping is brought up to date from those rows alone. */
-      const coldDelta: ColdMappingDelta = { removed: new Map(), added: [], ownersChanged };
+      const coldDelta: ColdMappingDelta = { removed: new Map(), added: [] };
       if (kept) for (const change of changes) {
         yield;
         if (!ROW_COLLECTION_KEYS.has(change.collection)) continue;
@@ -4305,9 +4421,8 @@ export class SqliteAgentRegistryStore {
           coldDelta.added.push({ collection, row_key: change.row_key, archive_id: current, row_order: versionOrder.get(current)!.row_order });
         }
       }
-      const ownersUnchanged = archiveUnchanged && !ownersChanged;
       const remembered = yield* this.rememberReadOnlySteps({ file,revision,stamp },false,false,
-        { archiveUnchanged,ownersUnchanged,...(kept && !archiveUnchanged ? { coldDelta } : {}) });
+        { archiveUnchanged,ownerKeys,...(kept && !archiveUnchanged ? { coldDelta } : {}) });
       this.snapshotChangeId = this.changeId();
       if (ownsTransaction) this.db.exec("COMMIT");
       return remembered;
@@ -4609,7 +4724,8 @@ export class SqliteAgentRegistryStore {
           'generations',(SELECT json_group_array(json_object('launchProfile',json_object('mcpServers',json_extract(g.value,'$.launchProfile.mcpServers'))))
             FROM json_each(registry_archive.value_json,'$.generations') g)) AS claims,
         CASE WHEN json_type(value_json,'$.requestDigest')='text' AND json_extract(value_json,'$.requestDigest')!=''
-          THEN json_extract(value_json,'$.command.operationId') END AS operation_id
+          THEN CASE WHEN COALESCE(json_extract(value_json,'$.command.operationId'),'') IN ('',0)
+            THEN json_extract(value_json,'$.id') ELSE json_extract(value_json,'$.command.operationId') END END AS operation_id
         FROM registry_archive WHERE id IN (${ids.map(() => "?").join(",")})`).all(...ids);
       // Many rows in one page carry identical projected JSON. Share its
       // decoding, while evaluating each row and recording its own operation.
@@ -4739,16 +4855,27 @@ export class SqliteAgentRegistryStore {
     const completeShape = (shape: MergedKeyShape) => this.completeMergedShape(shape);
     reader.primeSteps = function* (): Generator<void> {
       if (merged) return;
-      const keys: string[] = [];
-      for (const key of order) {
-        if (archivedHas(archived,key) || Object.hasOwn(rows,key)) keys.push(key);
-        yield;
-      }
       let made = shapes.get(collection);
-      let same = made?.keys.length === keys.length;
-      for (let index = 0; same && index < keys.length; index++) {
-        if (made!.keys[index] !== keys[index]) same = false;
-        if (index % 64 === 63) yield;
+      const hot = new Set<string>();
+      for (const key in rows) { if (Object.hasOwn(rows,key)) hot.add(key); yield; }
+      const source: MergedKeySource = {
+        order: new WeakRef(order),ids: new WeakRef(archived.ids),
+        synthetic: archived.synthetic ? new WeakRef(archived.synthetic) : null,hot,
+      };
+      const followed = made?.source ? yield* followingKeys(made.source,order,archived,hot) : null;
+      let keys: string[] = [];
+      let same = followed?.length === 0;
+      if (followed) { if (!same) keys = [...made!.keys,...followed]; }
+      else {
+        for (const key of order) {
+          if (archivedHas(archived,key) || hot.has(key)) keys.push(key);
+          yield;
+        }
+        same = made?.keys.length === keys.length;
+        for (let index = 0; same && index < keys.length; index++) {
+          if (made!.keys[index] !== keys[index]) same = false;
+          if (index % 64 === 63) yield;
+        }
       }
       if (!same || !made) {
         /* Only the functions of a complete list are carried: an earlier list
@@ -4757,6 +4884,7 @@ export class SqliteAgentRegistryStore {
         made = { keys,target: {},getters: null,inherited: made ? made.getters ?? made.inherited : null };
         shapes.set(collection,made);
       }
+      made.source = source;
       const shape = made;
       const held = shape.keys as string[];
       const complete = () => completeShape(shape);
@@ -4934,15 +5062,62 @@ export class SqliteAgentRegistryStore {
     }).deliveryOperationOwners[operationId]);
   }
 
+  /** The owners synthesized for archived deliveries whose operation has no
+      stored owner, in archive order and keyed to the first delivery of each.
+      The store is asked for the owners of a page of deliveries by key; reading
+      every stored owner's key to answer it walked 78,000 rows. */
+  private *syntheticOwnerSteps(deliveries: readonly ColdHeader[]): Generator<void, Map<string, string>> {
+    const candidates = new Map<string, string>();
+    for (const header of deliveries) {
+      const operationId = this.coldRowProjections.get(header.archive_id)?.operationId;
+      if (operationId && !candidates.has(operationId)) candidates.set(operationId,header.row_key);
+      yield;
+    }
+    const operations = [...candidates.keys()];
+    const owned = this.db.query<{ row_key: string }, [string]>(`SELECT r.row_key FROM json_each(?) j CROSS JOIN registry_rows r
+      WHERE r.collection='deliveryOperationOwners' AND r.row_key=j.value`);
+    for (let offset = 0; offset < operations.length; offset += 256) {
+      for (const row of owned.all(JSON.stringify(operations.slice(offset,offset + 256)))) candidates.delete(row.row_key);
+      yield;
+    }
+    return candidates;
+  }
+
+  /** The synthesized owners after a replayed journal, asked about the reached
+      operations alone. The same map comes back when none of them changed, and
+      null when one entered or moved: only the archive order places it. */
+  private *replaySyntheticOwnersSteps(
+    previous: Map<string, string>, reached: ReadonlySet<string>, archivedDeliveries: ReadonlyMap<string, number> | undefined,
+  ): Generator<void, Map<string, string> | null> {
+    const stored = this.db.query<{ present: number }, [string]>(
+      "SELECT 1 AS present FROM registry_rows WHERE collection='deliveryOperationOwners' AND row_key=?");
+    const named = this.db.query<{ row_key: string }, [string]>(
+      "SELECT row_key FROM registry_rows WHERE collection='heldDeliveries' AND json_extract(value_json,'$.command.operationId')=?");
+    const withdrawn = new Set<string>();
+    for (const operationId of reached) {
+      yield;
+      const owned = stored.get(operationId) !== null;
+      const candidates = owned ? [] : named.all(operationId).filter(({ row_key: key }) => {
+        const id = archivedDeliveries?.get(key);
+        return id !== undefined && this.coldRowProjections.get(id)?.operationId === operationId;
+      });
+      const held = previous.get(operationId);
+      if (candidates.length > 1 || candidates.length === 1 && candidates[0]!.row_key !== held) return null;
+      if (!candidates.length && held !== undefined) withdrawn.add(operationId);
+    }
+    if (!withdrawn.size) return previous;
+    const kept = new Map(previous);
+    for (const operationId of withdrawn) kept.delete(operationId);
+    return kept;
+  }
+
   /** Every snapshot the shared cache holds is the frozen reader view of it.
       `complete` says the file is a complete load through the parse cache. */
   private rememberReadOnly(
     snapshot: StampedSnapshot,
     complete: boolean,
     tracked = false,
-    /* What a refresh already read from the journal: whether any archived
-       version moved, and whether a stored operation owner did. */
-    journal: { archiveUnchanged: boolean; ownersUnchanged: boolean; coldDelta?: ColdMappingDelta } = { archiveUnchanged: false, ownersUnchanged: false },
+    journal: ReplayedJournal = { archiveUnchanged: false },
   ): StampedSnapshot {
     return finishSteps(this.rememberReadOnlySteps(snapshot, complete, tracked, journal));
   }
@@ -4951,9 +5126,7 @@ export class SqliteAgentRegistryStore {
     snapshot: StampedSnapshot,
     complete: boolean,
     tracked = false,
-    /* What a refresh already read from the journal: whether any archived
-       version moved, and whether a stored operation owner did. */
-    journal: { archiveUnchanged: boolean; ownersUnchanged: boolean; coldDelta?: ColdMappingDelta } = { archiveUnchanged: false, ownersUnchanged: false },
+    journal: ReplayedJournal = { archiveUnchanged: false },
   ): Generator<void, StampedSnapshot> {
     /* A whole load that recorded no dependencies leaves none to trust, and no
        journal position the kept orders could be replayed from. */
@@ -4971,7 +5144,10 @@ export class SqliteAgentRegistryStore {
     let coldKeys = cache?.coldKeys;
     let coldIds = cache?.coldIds;
     let coldSignatures = cache?.coldSignatures;
-    let keptOwners = cache && journal.ownersUnchanged ? cache.syntheticOwners : null;
+    /* The operations whose synthesized owner this journal can add, move or
+       withdraw: those whose stored owner it names, and those of the archived
+       deliveries that entered or left the mapping. */
+    let reachedOperations = cache && journal.ownerKeys ? new Set(journal.ownerKeys) : null;
     /* A replayed journal names the archived rows that changed. The kept
        mapping of every other collection stands as it is, and a changed
        collection is rebuilt from its kept headers and the named rows; reading
@@ -5029,14 +5205,18 @@ export class SqliteAgentRegistryStore {
       }
       headers = [...grouped.values()].flat();
       yield;
+      if (journal.ownerKeys) reachedOperations = new Set(journal.ownerKeys);
+      const reachOperation = (id: number) => {
+        const operationId = this.coldRowProjections.get(id)?.operationId;
+        if (operationId) reachedOperations?.add(operationId);
+      };
+      for (const id of retired) { reachOperation(id); yield; }
       yield* this.rememberColdProjectionDeltaSteps(delta.added,retired);
+      for (const header of delta.added) { reachOperation(header.archive_id); yield; }
       for (const results of this.coldRowProjectionResults.values()) {
         for (const id of retired) results.delete(id);
         yield;
       }
-      /* Synthesized owners follow the archived deliveries and the stored
-         owner keys; with neither named by the journal they stand. */
-      if (!delta.ownersChanged && !touched.has("heldDeliveries")) keptOwners = prior.syntheticOwners;
     } else if (!cache && this.changesReady) {
       const readHeaders = yield* headerRowSteps(this.stepStatement<ColdHeader, []>(
         "SELECT c.collection,c.row_key,c.archive_id,a.row_order FROM registry_cold c JOIN registry_archive a ON a.id=c.archive_id").iterate());
@@ -5058,18 +5238,9 @@ export class SqliteAgentRegistryStore {
         else grouped.set(header.collection,[header]);
       }
     }
-    const syntheticOwners = keptOwners ?? new Map<string,string>();
-    const archivedDeliveries = keptOwners ? undefined : grouped.get("heldDeliveries");
-    if (archivedDeliveries) {
-      const storedOwners = new Set<string>();
-      for (const row of yield* headerRowSteps(this.stepStatement<{ row_key: string }, []>(
-        "SELECT row_key FROM registry_rows WHERE collection='deliveryOperationOwners'").iterate())) storedOwners.add(row.row_key);
-      for (const header of archivedDeliveries) {
-        const operationId = this.coldRowProjections.get(header.archive_id)?.operationId;
-        if (operationId && !storedOwners.has(operationId) && !syntheticOwners.has(operationId)) syntheticOwners.set(operationId,header.row_key);
-        yield;
-      }
-    }
+    const syntheticOwners = (prior && reachedOperations
+      ? yield* this.replaySyntheticOwnersSteps(prior.syntheticOwners,reachedOperations,coldIds?.get("heldDeliveries")) : null)
+      ?? (yield* this.syntheticOwnerSteps(grouped.get("heldDeliveries") ?? []));
     if (headers.length) this.grantDecisions = null;
     if (!coldKeys || !coldIds || !coldSignatures) {
       coldKeys = new Map<RowCollection, Set<string>>();
@@ -5126,9 +5297,7 @@ export class SqliteAgentRegistryStore {
       (hot as unknown as Record<string, unknown>)[collection] = rows;
       yield;
     }
-    const storedJson: StoredRowJson | undefined = complete
-      ? (collection,key) => this.rowCache.get(collection)?.get(key)?.valueJson : undefined;
-    this.readOnlyHotFile = yield* this.readerViews.viewSteps(hot,storedJson);
+    this.readOnlyHotFile = yield* this.readerViews.viewSteps(hot);
     const file = { ...this.readOnlyHotFile };
     /* Per collection built here, the grant lists pinned on its archived
        versions that claim more than the baseline. */
@@ -5139,15 +5308,31 @@ export class SqliteAgentRegistryStore {
     const ownerView: OwnerView = { deliveries,stamp: snapshot.stamp };
     /* Normalization also synthesizes owners for hot legacy deliveries;
        neither these nor cold synthetic owners have a stored order yet. */
-    const mergedOrder = function* (collection: RowCollection, order: readonly string[], archived: ArchivedRows): Generator<void, readonly string[]> {
+    const stored = this.collectionOrders, placed = this.placedOwnerOrders;
+    const mergedOrder = function* (collection: RowCollection, order: readonly string[]): Generator<void, readonly string[]> {
       if (collection !== "deliveryOperationOwners") return order;
-      const ordered = new Set(order);
+      const { orders } = stored.get(collection)!;
+      const unplaced = new Set<string>();
       for (const key in file[collection]) {
-        ordered.add(key);
+        if (!orders.has(key)) unplaced.add(key);
         yield;
       }
-      for (const key of archivedKeys(archived)) { ordered.add(key); yield; }
-      return [...ordered];
+      for (const key of syntheticOwners.keys()) {
+        if (!orders.has(key)) unplaced.add(key);
+        yield;
+      }
+      if (!unplaced.size) return order;
+      /* The same list while nothing in it changed, so the next build can tell. */
+      const kept = placed.get(order);
+      if (kept && kept.length === order.length + unplaced.size) {
+        let index = order.length;
+        let same = true;
+        for (const key of unplaced) { if (kept[index++] !== key) { same = false; break; } yield; }
+        if (same) return kept;
+      }
+      const merged = [...order,...unplaced];
+      placed.set(order,merged);
+      return merged;
     };
     /* A collection is reused only when every input to its getters is the
        same: its cold versions, its hot rows (frozen view rows are shared while
@@ -5187,13 +5372,16 @@ export class SqliteAgentRegistryStore {
       }
       return true;
     };
-    const syntheticHash = crypto.createHash("sha256");
-    for (const [operationId,deliveryId] of syntheticOwners) {
-      syntheticHash.update(JSON.stringify([operationId,deliveryId])).update("\n");
-      yield;
+    let synthetic = prior?.syntheticOwners === syntheticOwners ? prior.synthetic : undefined;
+    if (synthetic === undefined) {
+      const syntheticHash = crypto.createHash("sha256");
+      for (const [operationId,deliveryId] of syntheticOwners) {
+        syntheticHash.update(JSON.stringify([operationId,deliveryId])).update("\n");
+        yield;
+      }
+      synthetic = syntheticHash.digest("hex");
     }
-    const synthetic = syntheticHash.digest("hex");
-    const nextCache: NonNullable<typeof this.coldViewCache> = { signature,headers,coldKeys,coldIds,grouped,coldSignatures,forgets: this.coldGrantForgets,syntheticOwners,hotSources: new Map(),collections: new Map() };
+    const nextCache: NonNullable<typeof this.coldViewCache> = { signature,headers,coldKeys,coldIds,grouped,coldSignatures,forgets: this.coldGrantForgets,syntheticOwners,synthetic,hotSources: new Map(),collections: new Map() };
     const reused = new Set<RowCollection>();
     /* Collections whose archived versions and pinned decisions are the ones
        the previous build held: only their hot rows differ, so the accessors
@@ -5244,7 +5432,7 @@ export class SqliteAgentRegistryStore {
          of this view is then one proxy over them (#2761). */
       const order = yield* this.orderedKeysSteps(collection);
       const rows = file[collection] as Record<string, unknown>;
-      const built = this.mergedArchiveReader(collection, cold, yield* mergedOrder(collection,order,cold), rows,
+      const built = this.mergedArchiveReader(collection, cold, yield* mergedOrder(collection,order), rows,
         collection === "deliveryOperationOwners" ? ownerView : undefined);
       yield* built.primeSteps();
       Object.defineProperty(file,collection,{ enumerable: true,configurable: false,get: built });
@@ -5289,7 +5477,7 @@ export class SqliteAgentRegistryStore {
       const order = yield* this.orderedKeysSteps(collection);
       const archived = this.archivedRows(collection, coldIds.get(collection) ?? NO_ARCHIVED_IDS, pinned,
         collection === "deliveryOperationOwners" && syntheticOwners.size ? syntheticOwners : null, identity, snapshot.stamp);
-      const built = this.mergedArchiveReader(collection, archived, yield* mergedOrder(collection,order,archived), file[collection] as Record<string, unknown>,
+      const built = this.mergedArchiveReader(collection, archived, yield* mergedOrder(collection,order), file[collection] as Record<string, unknown>,
         collection === "deliveryOperationOwners" ? ownerView : undefined);
       yield* built.primeSteps();
       Object.defineProperty(file,collection,{ enumerable: true,configurable: false,get: built });
@@ -5302,6 +5490,7 @@ export class SqliteAgentRegistryStore {
     deliveries.read = deliveryDescriptor.get as (() => RegistryFile["heldDeliveries"]) | undefined
       ?? this.constantReader(deliveryDescriptor.value as RegistryFile["heldDeliveries"]);
     this.coldViewCache = nextCache;
+    this.archiveHeaders.set(headers.length, 0, headers.length);
     this.coldGrantCursor = { changeId: coldGrantChangeId,stamp: snapshot.stamp };
     return this.bindReadOnlyReaders(file, snapshot, coldGrantChangeId, identity, coldIds, coldKeys);
   }
@@ -6171,6 +6360,14 @@ export class SqliteAgentRegistryStore {
     const tableHint = claimOwner ? " INDEXED BY registry_receipt_claim_owner" : clauses.length ? (messageAndRecipient ? ` INDEXED BY ${indexedBy}` : "") : ` INDEXED BY ${indexedBy}`;
     return this.db.query<{ row_key: string }, (string | number)[]>(`SELECT row_key FROM registry_rows${tableHint}
       WHERE ${where} ORDER BY row_order LIMIT ?`).all(...args, limit).map(row => row.row_key);
+  }
+
+  /** Seek the insertion tail independently of the held-state page. A long
+      history of settled sends must neither hide a stuck send nor be decoded. */
+  recentDeliveryKeys(limit: number): string[] {
+    return this.db.query<{ row_key: string }, [number]>(
+      "SELECT row_key FROM registry_rows WHERE collection='heldDeliveries' ORDER BY row_order DESC LIMIT ?",
+    ).all(limit).map(row => row.row_key);
   }
 
   /** One seek per filter value; limit before merging, decoding or sorting.
@@ -7583,6 +7780,12 @@ export class SqliteAgentRegistryStore {
         }
         recordedDecisions = unchanged() && recordHolds() ? this.grantDecisions : null;
       }
+      // Evicting a parse entry cannot grant authority or force a whole
+      // registry read on the next keyed check. Re-read its attestors.
+      if (readOnly && recordedDecisions && unchanged() && READER_GRANT_COLLECTIONS.has(collection)
+        && recordedDecisions.rows.get(grantDecisionKey(collection, key))?.storedJson === undefined) {
+        return this.decideStoredRow(collection, key, row) as T;
+      }
       if (recordedDecisions && (dirtyRows.get(collection)?.has(key)
         || applyRecordedGrantDecision(recordedDecisions, collection, key, storedJson, row,
           () => dirtyRows.get(collection)?.add(key)))) return row;
@@ -7658,6 +7861,14 @@ export class SqliteAgentRegistryStore {
         } finally { statement.finalize(); }
       }
       return false;
+    });
+    mentionReaders.set(file, (collection, id) => {
+      if (reorderedCollections.has(collection)) return Object.keys(file[collection]);
+      // Current rows keep their place here once archived, so one table holds them all.
+      const stored = this.db.query<{ row_key: string }, [string, string]>(
+        "SELECT row_key FROM registry_rows WHERE collection=? AND instr(value_json,?)>0 ORDER BY row_order",
+      ).all(collection,JSON.stringify(id).slice(1,-1)).map(row => row.row_key);
+      return [...new Set([...stored,...(dirtyRows.get(collection) ?? [])])];
     });
     structuredProcessReaders.set(file, pids => {
       // A writer may already have installed another process in this view.
@@ -7745,7 +7956,9 @@ export class SqliteAgentRegistryStore {
           } finally { statement.finalize(); }
           /* Every stored row is cached by now, so a larger cache holds rows
              this complete read proved gone. Without this a deleted row's parsed
-             JSON stayed in the process for its lifetime. */
+             JSON stayed in the process for its lifetime. A bounded cache can
+             also keep a few stale keys; they stay within its limit, a hit needs
+             the identical stored JSON, and the next whole reload prunes them. */
           const parsedRows = useRowCache ? this.rowCache.get(collection) : undefined;
           if (parsedRows && storedKeys && parsedRows.size > storedKeys.size) {
             for (const key of parsedRows.keys()) if (!storedKeys.has(key)) parsedRows.delete(key);
@@ -8120,11 +8333,11 @@ export class SqliteAgentRegistryStore {
     }
     let collectionCache = this.rowCache.get(collection);
     if (!collectionCache) {
-      collectionCache = new MeasuredCache<string, CachedRow>(`rows.${collection}`, "agent/sqliteRegistryStore", entry => entry.valueJson.length * 2, "source-utf16");
+      collectionCache = new ParsedRows(collection);
       this.rowCache.set(collection, collectionCache);
     }
     const cached = collectionCache.get(key);
-    if (cached?.valueJson === valueJson) return cached.parsed;
+    if (cached?.valueJson === valueJson) { collectionCache.touch(key); return cached.parsed; }
     const parsed = cachedRowParse(parseSqliteJson(valueJson, this.db));
     this.onRowPayloadParse?.(collection, 1);
     collectionCache.set(key, { valueJson, parsed, written: ++rowCacheWrites });

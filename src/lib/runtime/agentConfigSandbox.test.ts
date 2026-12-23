@@ -8,17 +8,21 @@ import { STATE_OWNER_ENV, underOperatorRoot } from "@/lib/stateOwnership";
 
 import { agentConfigSandboxRoot, withAgentConfigSandbox } from "./agentConfigSandbox";
 
-test("isolating configuration forwards only package cache paths supplied by the source", () => {
+test("isolating configuration pins shared defaults and preserves explicit package caches", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "package-cache-sandbox-"));
   try {
-    const env = { NODE_ENV: "test" as const };
-    const source = { ...env, HOME: root, TMPDIR: root };
-    const caches = { BUN_INSTALL_CACHE_DIR: path.join(root, "bun"), UV_CACHE_DIR: path.join(root, "uv") };
+    const env = { NODE_ENV: "test" as const, HOME: path.join(root, "child-home"), XDG_CACHE_HOME: path.join(root, "child-cache") };
+    const xdg = path.join(root, "machine-cache"), local = path.join(root, "machine-local");
+    const source = { NODE_ENV: env.NODE_ENV, HOME: root, TMPDIR: root, XDG_CACHE_HOME: xdg, LOCALAPPDATA: local };
+    const caches = { BUN_INSTALL_CACHE_DIR: path.join(root, "bun"), UV_CACHE_DIR: path.join(root, "uv"), PIP_CACHE_DIR: path.join(root, "pip") };
     expect(withAgentConfigSandbox({ ...env }, { ...source, ...caches })).toMatchObject(caches);
     const unpinned = withAgentConfigSandbox({ ...env }, source);
-    expect(unpinned.BUN_INSTALL_CACHE_DIR).toBeUndefined();
-    expect(unpinned.UV_CACHE_DIR).toBeUndefined();
-    expect(unpinned.GOMODCACHE).toBeUndefined();
+    expect(unpinned).toMatchObject({
+      BUN_INSTALL_CACHE_DIR: path.join(xdg, ".bun", "install", "cache"),
+      UV_CACHE_DIR: process.platform === "win32" ? path.join(local, "uv", "cache") : path.join(xdg, "uv"),
+      PIP_CACHE_DIR: process.platform === "win32" ? path.join(local, "pip", "Cache") : path.join(xdg, "pip"),
+      GOMODCACHE: path.join(root, "go", "pkg", "mod"),
+    });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
