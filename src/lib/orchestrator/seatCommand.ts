@@ -1963,9 +1963,12 @@ function rotationTrigger(actor: ViewerActor): OrchestratorSeatTrigger {
  * rotated a dozen times designates exactly as cheaply as one that never has.
  *
  * Context pressure only produces a recommendation (`./health`). The seat tick
- * automatically calls this path after an authentication failure, selecting
- * another allowed account, and at the project's context threshold when
- * auto-rotation is enabled. Other rotations are explicitly requested.
+ * automatically calls this path after a Codex authentication failure,
+ * selecting another allowed account, and at the project's context threshold
+ * when auto-rotation is enabled. A Claude seat never changes account by
+ * itself: the operator's answer to a decision form calls this path with the
+ * account they chose (`src/lib/accounts/claudeAccountDecisionForms.ts`).
+ * Other rotations are explicitly requested.
  */
 export function executeOrchestratorRotation(
   rawBody: Record<string, unknown>,

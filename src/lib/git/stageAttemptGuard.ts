@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { statePath } from "@/lib/configDir";
@@ -9,6 +10,28 @@ import { FORGE_PUSH_BASE, parseRepository } from "../../../bin/forge-app-token.m
 
 export function stageGitReceiptDirectory(launchId: string): string {
   return statePath("pipeline-git-attempts", crypto.createHash("sha256").update(launchId).digest("hex"));
+}
+
+/** One merge batch whose gate passed inside this attempt: the branch it may be
+ * pushed to, the main it was built on and its members in commit order. */
+export type StageBatchGate = { branch: string; main: string; tip: string; members: { number: number; head: string }[] };
+
+const stageBatchGateFile = (directory: string, tip: string) => path.join(directory, "batches", tip);
+
+/** Written by scripts/merge-batch.ts when a gate passes, or when that same
+ * membership is rebuilt on a newer main. The pre-push guard below reads it and
+ * recomputes the batch from the remote; the receipt alone admits nothing. */
+export function recordStageBatchGate(directory: string, batch: StageBatchGate): void {
+  const file = stageBatchGateFile(directory, batch.tip);
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const pending = `${file}.${crypto.randomUUID()}`;
+  writeFileSync(pending, [`branch ${batch.branch}`, `main ${batch.main}`,
+    ...batch.members.map(({ number, head }) => `member ${number} ${head}`)].join("\n") + "\n", { flag: "wx", mode: 0o600 });
+  renameSync(pending, file);
+}
+
+export function stageBatchGateRecorded(directory: string, tip: string): boolean {
+  return existsSync(stageBatchGateFile(directory, tip));
 }
 
 // Already installed hooks read this backpointer. Keep it present and make
@@ -194,6 +217,55 @@ stage_refuse() {
   printf '%s\\n' "stage push refused: commit $unproved was not created in the attempt worktree during this attempt; commit in the lane worktree and let Delegatus publish" > "$receipt/refused"
   cat "$receipt/refused" >&2
   exit 1
+}
+# The branch, main and members come from the gate receipt. Everything a remote
+# or an object can answer is recomputed here: main and every PR head are read
+# from origin, and each commit must hold the exact tree Git produces by merging
+# that PR head into its parent. The receipt is still a file of the same user,
+# so "the gate passed" is attested by it and proved by the hosted checks.
+stage_batch_refuse() {
+  printf '%s\\n' "stage push refused: commit $new is not a gated merge batch of this attempt: $1" > "$receipt/refused"
+  cat "$receipt/refused" >&2
+  exit 1
+}
+# The remote moved or could not be read. That proves nothing against the batch,
+# so the push stops without marking the attempt refused.
+stage_batch_retry() {
+  echo "stage batch push stopped: $1; run land again to rebuild and retry" >&2
+  exit 1
+}
+stage_batch_check() {
+  batch_file=$receipt/batches/$new
+  [ "$1" = "$lane_url" ] || stage_batch_refuse 'the destination is not the lane repository'
+  [ -f "$batch_file" ] || stage_batch_refuse 'no passing gate receipt for this tip; build it with scripts/merge-batch.ts in this stage, pass gate --local, then land'
+  batch_branch=$(sed -n 's/^branch //p' "$batch_file")
+  batch_main=$(sed -n 's/^main //p' "$batch_file")
+  batch_members=$(sed -n 's/^member //p' "$batch_file")
+  [ "$remote_ref" = "refs/heads/$batch_branch" ] || stage_batch_refuse 'its gate receipt names another branch'
+  printf '%s\\n' "$batch_branch" | grep -Eqx 'merge-batch/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' || stage_batch_refuse 'the branch is not merge-batch/<uuid>'
+  printf '%s\\n' "$batch_main" | grep -Eqx '[0-9a-f]{40}' || stage_batch_refuse 'its gate receipt is malformed'
+  if [ -z "$batch_members" ] || printf '%s\\n' "$batch_members" | grep -Evqx '[1-9][0-9]* [0-9a-f]{40}'; then stage_batch_refuse 'its gate receipt is malformed'; fi
+  set -- refs/heads/main
+  for number in $(printf '%s\\n' "$batch_members" | cut -d' ' -f1); do set -- "$@" "refs/pull/$number/head"; done
+  # A transport can read stdin, which here still holds the other pushed refs.
+  batch_remote=$(lane_git ls-remote --refs origin "$@" </dev/null) || stage_batch_retry 'origin cannot be read'
+  printf '%s\\n' "$batch_remote" | grep -qxF "$(printf '%s\\t%s' "$batch_main" refs/heads/main)" || stage_batch_retry 'main moved after this tip was built'
+  set -- $(git --no-replace-objects rev-list --topo-order --reverse "$batch_main..$new")
+  batch_parent=$batch_main
+  while read -r number head; do
+    printf '%s\\n' "$batch_remote" | grep -qxF "$(printf '%s\\t%s' "$head" "refs/pull/$number/head")" || stage_batch_retry "the head of #$number moved"
+    [ "$#" -gt 0 ] || stage_batch_refuse "it has no commit for #$number"
+    made=$1
+    shift
+    [ "$(git --no-replace-objects rev-list --parents -n 1 "$made")" = "$made $batch_parent" ] || stage_batch_refuse 'it is not one commit per member on top of main'
+    [ -f "$receipt/commits/$made" ] || stage_batch_refuse "commit $made was not created in this attempt"
+    squashed=$(git --no-replace-objects merge-tree --write-tree --name-only --no-messages "$batch_parent" "$head") || stage_batch_refuse "#$number does not merge cleanly at $made"
+    [ "$squashed" = "$(git --no-replace-objects rev-parse "$made^{tree}")" ] || stage_batch_refuse "commit $made differs from the reviewed head of #$number"
+    batch_parent=$made
+  done <<EOF
+$batch_members
+EOF
+  [ "$#" = 0 ] && [ "$batch_parent" = "$new" ] || stage_batch_refuse 'it carries commits outside its members'
 }
 stage_tag_refuse() {
   printf '%s\\n' "stage tag push refused: $1" > "$receipt/refused"
@@ -428,7 +500,13 @@ if [ "$hook" = pre-push ]; then
 $expected_committer_email" ] || stage_refuse 'unpublished commit identity must match the installation owner noreply address'
       done
     fi
-    if [ "$new" != "$lane_head" ]; then
+    batch_ref=false
+    case "$remote_ref" in refs/heads/merge-batch/*) batch_ref=true ;; esac
+    if [ "$batch_ref" = true ]; then
+      stage_batch_check "$2"
+    elif [ -f "$receipt/batches/$new" ]; then
+      stage_batch_refuse 'a batch tip may be pushed only to its own merge-batch branch'
+    elif [ "$new" != "$lane_head" ]; then
       git merge-base --is-ancestor "$base" "$new" || stage_refuse
       commits=$(git rev-list "$base..$new") || stage_refuse
       count=0
