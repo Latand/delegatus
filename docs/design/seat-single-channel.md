@@ -589,7 +589,9 @@ and it acted beside its successor. Three things now follow an activation.
 - **One notice.** The channel worker sends the outgoing seat one message under
   the operation id `seat_retired_<epoch>`. Every delivery fence admits that id
   for the conversation whose newest revocation carries that epoch, and refuses
-  everything else as before; `/api/runtime/*` refuses the id in a request. A
+  everything else as before; `/api/runtime/*` refuses the id in a request. Once
+  that conversation is designated again, or replaced under a later epoch, the
+  id is refused everywhere and a notice still queued is withdrawn. A
   running turn takes the notice in where the engine can. The notice waits while
   the successor's launch is unproven, because that launch can fail and give the
   seat back. A conversation without a live host gets none: nothing there acts,
@@ -598,7 +600,14 @@ and it acted beside its successor. Three things now follow an activation.
   message it sends, is refused at the point where it would be stored, with the
   current seat named (`src/lib/orchestrator/seatExecution.ts`). An operation
   stored before the change keeps its receipt and finishes, and the seat may
-  repeat the rotation that replaced it to read its answer. Reads, and tools
+  repeat the rotation that replaced it to read its answer. A repeated call
+  whose `clientRequestId` was claimed before the change is let through to its
+  own store: a sent message, a report, a secret request, a notice, a decision
+  form, a link proposal or a deployment answers what it already recorded, and
+  a deployment still waiting for its answer is settled from the admission
+  ledger. Where the store holds nothing for that key, the answer is the
+  original receipt or `outcome_unknown`, and the receipt row stays as it was.
+  Seat changes are excluded from this. Reads, and tools
   whose answer is merely receipted, go on. An unreadable seat record refuses
   nobody at the front door; messages, tasks, pipelines and deployments check
   again where they are stored.
@@ -607,7 +616,9 @@ and it acted beside its successor. Three things now follow an activation.
   reads whole refuses the command; a missing or damaged one lets it run. The
   hook sends no request, so a stopped or busy Viewer cannot hold up an agent.
   The records are derived from the seat store and rebuilt on each seat change
-  and at Viewer start. File edits and other native tools have no hook here: a
+  and at Viewer start. A rebuild that fails is repeated, after one second and
+  then up to every ten, until every conversation was read, and one that cannot
+  be read holds back nobody else's record. File edits and other native tools have no hook here: a
   hook on them would start a process for each call of every agent.
 
 Retirement follows the conversation. It ends only when that conversation is

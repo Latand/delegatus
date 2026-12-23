@@ -487,3 +487,16 @@ test.each(["caller", "project", "task", "malformed"])("HTTP form receipt scope r
   }
   expect(loadSeatRounds()).toHaveLength(1);
 });
+
+test("a replaced seat reads back the form it published and may not publish another", async () => {
+  const form = { clientRequestId: "before", title: "Deploy now?", questions: one };
+  const first = await (await publishAs(seat, form)).json();
+  const replaced: PrototypeWorld = { ...seat, orchestrator: () => "conversation_successor" };
+  const scope = (clientRequestId: string) => reviewScopePOST(request("/api/prototype-reviews/scope", { mode: "publish", clientRequestId }), replaced);
+  expect(await (await scope("before")).json()).toMatchObject({ conversationId: "conversation_seat", taskId: null });
+  expect(await (await publishAs(replaced, form)).json()).toMatchObject({ reviewId: first.reviewId, taskId: null });
+  expect((await publishAs(replaced, { ...form, title: "Deploy later?" })).status).toBe(409);
+  expect((await scope("after")).status).toBe(403);
+  expect((await publishAs(replaced, { ...form, clientRequestId: "after" })).status).toBe(403);
+  expect(loadSeatRounds()).toHaveLength(1);
+});

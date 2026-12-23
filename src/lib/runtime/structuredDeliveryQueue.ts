@@ -22,6 +22,7 @@ import { parseSelectedContextRef, type SelectedContextRef } from "@/lib/selectio
 import { parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
 import { SEAT_QUOTA_RECOVERY_ROLE } from "./recoveryNotices";
 import { CHECKOUT_MERGER_OPERATION_PREFIX } from "./checkoutMergerRecovery";
+import { isSeatRetirementNoticeId } from "@/lib/orchestrator/seatDeliveryKeys";
 import type { RuntimeKillTarget, RuntimeRetirementClaim, RuntimeTransitionOptions, RuntimeInjectionBinding, RuntimeSendSettings, RuntimeTransitionDetails } from "./contracts";
 import { MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
 import { captureProcessIdentity, processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
@@ -2130,7 +2131,8 @@ export class StructuredDeliveryQueue {
     const canCoalesce = (effect: DeliveryEffect): boolean => {
       if (effect.kind !== "send") return false;
       const host = this.resolveHost(effect.conversationId);
-      return !effect.operationId.startsWith(CHECKOUT_MERGER_OPERATION_PREFIX) && !effect.onlyIfIdle && (effect.turnId === undefined || effect.turnId === null)
+      // A batch is fenced by its first member; the retirement notice has a fence of its own.
+      return !effect.operationId.startsWith(CHECKOUT_MERGER_OPERATION_PREFIX) && !isSeatRetirementNoticeId(effect.operationId) && !effect.onlyIfIdle && (effect.turnId === undefined || effect.turnId === null)
         && ["queue", "steer-or-queue", "interrupt-active"].includes(effect.policy ?? "")
         && host?.coalescesQueuedInput === true && host.sendWaitsForRunningTurn === true
         && host.supportsSteer === false

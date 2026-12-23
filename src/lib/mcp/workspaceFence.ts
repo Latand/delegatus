@@ -90,12 +90,15 @@ function oauthMemberPrincipal(team: ReturnType<typeof existingTeamStore>, member
 }
 
 /** Checks also surround bindings, including their HTTP dispatch after preparation. */
-export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity?: () => string, beforeDispatch?: (name: McpToolName, args: McpToolArgs, context?: McpToolCallContext) => void): McpToolBindings {
+export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity?: () => string, beforeDispatch?: (name: McpToolName, args: McpToolArgs, context?: McpToolCallContext) => void | ((error: unknown) => unknown)): McpToolBindings {
   return Object.fromEntries(Object.entries(bindings).map(([name, binding]) => [name, Object.assign((...args: Parameters<typeof binding>) => {
     assertWorkspaceMcpCall();
     // A binding answers with a promise, so its refusal is a rejection too.
-    try { beforeDispatch?.(name as McpToolName, args[0], args[1]); } catch (error) { return Promise.reject(error); }
-    return binding(...args);
+    // The check may hand back how this call's own refusal is to be read.
+    let read: void | ((error: unknown) => unknown);
+    try { read = beforeDispatch?.(name as McpToolName, args[0], args[1]); } catch (error) { return Promise.reject(error); }
+    const translate = read;
+    return translate ? (async () => binding(...args))().catch(error => { throw translate(error); }) : binding(...args);
   }, binding, { receiptIdentity })])) as McpToolBindings;
 }
 

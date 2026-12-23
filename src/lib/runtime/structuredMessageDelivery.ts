@@ -2,7 +2,7 @@ import { LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed, refuseTickLegatusAgenda
 import { withClaudeVideoDigests } from "./videoAttachmentIntake";
 import { settlementDeadlineForRow } from "./sendSettlement";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
-import { seatRecipientVerdict, seatRecipientVerdictAsync, seatRefusalAdmits, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
+import { seatRecipientVerdict, seatRecipientVerdictAsync, seatSendRefusal, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { spawnDiagnosticError, spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/lib/deliveryAdmission";
 import { isLegatusHandoffKey, LEGATUS_HANDOFF_REVOKED, ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
@@ -1539,14 +1539,13 @@ export async function enqueueStructuredMessage(
   // This guard also runs inside the reservation transaction. Its registry
   // identity is captured before admission; the seat store is re-read at use.
   const operationId = request.operationId;
-  const refused = (refusal: ReturnType<typeof orchestratorRecipientRefusal>) => seatRefusalAdmits(refusal, operationId) ? null : refusal;
   const recipientRefusal = () => recipient
-    ? refused(orchestratorRecipientRefusal(recipientIds,
-      id => recipientLookup.canonicalConversationId(id as ViewerConversationId)))
+    ? seatSendRefusal(orchestratorRecipientRefusal(recipientIds,
+      id => recipientLookup.canonicalConversationId(id as ViewerConversationId)), operationId)
     : null;
   const recipientRefusalAsync = async () => recipient
-    ? refused(await orchestratorRecipientRefusalAsync(recipientIds,
-      id => recipientLookup.canonicalConversationId(id as ViewerConversationId)))
+    ? seatSendRefusal(await orchestratorRecipientRefusalAsync(recipientIds,
+      id => recipientLookup.canonicalConversationId(id as ViewerConversationId)), operationId)
     : null;
   const refusedRecipient = await recipientRefusalAsync();
   if (refusedRecipient) {

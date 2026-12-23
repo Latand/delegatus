@@ -1126,3 +1126,41 @@ test("a replaced seat with no live host is not started to be told", async () => 
   expect(await noticeRetiredSeat(orchestratorRevocations().at(-1)!, noticePorts(ports, { client,
     enqueue: async () => { throw new Error("a stopped seat was started"); } }))).toBe(true);
 }));
+
+test("a notice still queued when its seat is designated again is withdrawn", async () => fixture(async (runtime, ports) => {
+  const back = (clientRequestId: string) => {
+    const request = { project: "channel-project", clientRequestId, now: AT };
+    beginOrchestratorSeatIntent({ ...request, mandate: "coordinate", mode: "existing" });
+    completeOrchestratorSeatIntent({ ...request, conversationId: runtime.conversationId, path: runtime.artifactPath });
+  };
+  designate(runtime);
+  await runtime.holdTurn!(true);
+  designate(runtime, true);
+  const revocation = orchestratorRevocations().at(-1)!;
+  const notice = seatRetirementNoticeId(revocation.seatEpoch);
+  expect(await noticeRetiredSeat(revocation, noticePorts(ports))).toBe(true);
+  expect(await seatRecipientVerdictAsync([runtime.conversationId], undefined, notice)).toEqual({ kind: "open" });
+  // The operator puts the first conversation back while its turn still runs.
+  back("channel-back");
+  expect(currentSeat("channel-project")?.conversationId).toBe(runtime.conversationId);
+  expect(await seatRecipientVerdictAsync([runtime.conversationId])).toEqual({ kind: "open" });
+  expect(await seatRecipientVerdictAsync([runtime.conversationId], undefined, notice)).toMatchObject({ kind: "revoked" });
+  expect(await ports.enqueue({ path: runtime.artifactPath, conversationId: runtime.conversationId,
+    operationId: notice, clientMessageId: "late-notice", text: "Stop", images: [] })).toMatchObject({ ok: false, status: 409 });
+  // Work queued behind the notice arrives without it.
+  expect(await ports.enqueue({ path: runtime.artifactPath, conversationId: runtime.conversationId,
+    operationId: "seat_work_after_notice", clientMessageId: "work", text: "Keep working", images: [] })).toMatchObject({ ok: true });
+  await runtime.holdTurn!(false);
+  await runtime.waitForDelivery(runtime.conversationId, 1);
+  expect(runtime.delivered.map(entry => [entry.entryId, entry.text])).toEqual([["seat_work_after_notice", "Keep working"]]);
+  // Replaced once more, it takes the notice of that replacement alone.
+  const again = { project: "channel-project", clientRequestId: "channel-again", now: AT };
+  beginOrchestratorSeatIntent({ ...again, mandate: "coordinate", mode: "existing" });
+  completeOrchestratorSeatIntent({ ...again, conversationId: runtime.successor!.conversationId, path: runtime.successor!.artifactPath });
+  const latest = orchestratorRevocations().at(-1)!;
+  expect(await seatRecipientVerdictAsync([runtime.conversationId], undefined, notice)).toMatchObject({ kind: "revoked" });
+  expect(await noticeRetiredSeat(latest, noticePorts(ports))).toBe(true);
+  await runtime.holdTurn!(false);
+  await runtime.waitForDelivery(runtime.conversationId, 2);
+  expect(runtime.delivered[1]!.entryId).toBe(seatRetirementNoticeId(latest.seatEpoch));
+}), 20_000);

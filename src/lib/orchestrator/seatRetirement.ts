@@ -31,7 +31,8 @@ const RECORD_RETENTION_MS = 30 * 24 * 60 * 60_000;
 let refreshing: Promise<void> = Promise.resolve();
 
 /** Bring the records in line with the seat store. `retired` names the
-    conversations a commit has just replaced. */
+    conversations a commit has just replaced. Rejects when any of them could
+    not be read, after settling the rest. */
 export function refreshRetiredSeatRecords(registry: AgentRegistry, retired: readonly string[], now = Date.now()): Promise<void> {
   const next = refreshing.catch(() => {}).then(() => refresh(registry, retired, now));
   refreshing = next;
@@ -46,22 +47,31 @@ async function refresh(registry: AgentRegistry, retired: readonly string[], now:
       .flatMap(file => sessionKeyFromTranscript(conversation.engine, file)?.sessionId ?? []) : [];
   };
   const settled = new Set<string>();
+  /* One conversation that cannot be read keeps nobody else's record. The
+     caller repeats the refresh until every one was read. */
+  const failures: unknown[] = [];
+  const attempt = async (step: () => Promise<void>) => { try { await step(); } catch (error) { failures.push(error); } };
   /* Current seats first: a conversation designated again, or given its seat
      back after a failed activation, must lose its record whatever alias the
      new designation names. */
   for (const id of new Set([...activeOrchestratorSeats().flatMap(seat => seat.conversationId ?? []), ...retired])) {
-    const ids = registry.conversationIds(id);
-    for (const session of sessionsOf(id)) {
-      settled.add(session);
-      await settle(directory, session, ids, now);
-    }
+    await attempt(async () => {
+      const ids = registry.conversationIds(id);
+      for (const session of sessionsOf(id)) {
+        await settle(directory, session, ids, now);
+        settled.add(session);
+      }
+    });
   }
   for (const session of await sessionNames(directory)) {
     if (settled.has(session)) continue;
-    const record = await readRecord(directory, session);
-    // The name of the current seat moves with every later rotation.
-    await settle(directory, session, record?.conversationIds ?? [], now, record);
+    await attempt(async () => {
+      const record = await readRecord(directory, session);
+      // The name of the current seat moves with every later rotation.
+      await settle(directory, session, record?.conversationIds ?? [], now, record);
+    });
   }
+  if (failures.length) throw failures[0];
 }
 
 async function settle(directory: string, session: string, ids: readonly string[], now: number, known?: RetiredSeatRecord | null): Promise<void> {

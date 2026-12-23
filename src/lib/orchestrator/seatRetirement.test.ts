@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { installProcessCleanupHook, retiredSeatDirectory } from "@/lib/agent/processCleanupPolicy";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { onSeatChannelChange } from "./seatChannelSignal";
 import { refreshRetiredSeatRecords } from "./seatRetirement";
 import { abandonStillbornOrchestratorSeat, beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "./seats";
 
@@ -140,3 +141,58 @@ test("records are rebuilt at start and dropped after their retention", async () 
   await refreshRetiredSeatRecords(registry, [], at + 31 * 24 * 60 * 60_000);
   expect(fs.readdirSync(retiredSeatDirectory())).toEqual([]);
 });
+
+test("a conversation that cannot be read keeps nobody else's record", async () => {
+  const other = { conversationId: seats[2]!.id, project: "another-project", clientRequestId: "other", now };
+  beginOrchestratorSeatIntent({ ...other, mode: "existing", mandate: "fixture" });
+  completeOrchestratorSeatIntent({ ...other, path: seats[2]!.file });
+  await designate(0, "first");
+  await designate(1, "second");
+  const read = registry.conversationIds.bind(registry);
+  const fault = spyOn(registry, "conversationIds").mockImplementation(id => {
+    if (id === seats[2]!.id) throw new Error("database is locked");
+    return read(id);
+  });
+  await expect(designate(0, "third")).rejects.toThrow("database is locked");
+  expect(await tool(seats[0]!.session)).toEqual(runs);
+  expect(await tool(seats[1]!.session)).toEqual({ status: 2, message: expect.stringContaining(seats[0]!.id) });
+  fault.mockRestore();
+});
+
+/* Last in this file: the channel's listener stays with the process. */
+test("the active seat's shell runs again after a transient failure at a restoration and at a re-designation", async () => {
+  const change = (index: number, key: string, provisional = false) => {
+    const request = { conversationId: seats[index]!.id, project, clientRequestId: key, now };
+    beginOrchestratorSeatIntent({ ...request, mode: provisional ? "spawn" : "existing", mandate: "fixture" });
+    completeOrchestratorSeatIntent({ ...request, path: provisional ? null : seats[index]!.file });
+  };
+  const shell = async (index: number, status: number) => {
+    for (const deadline = Date.now() + 15_000; Date.now() < deadline; await Bun.sleep(50)) {
+      if ((await tool(seats[index]!.session)).status === status) return;
+    }
+    throw new Error(`the shell of seat ${index} never answered ${status}`);
+  };
+  const duringOutage = async (seatChange: () => void) => {
+    const failed = Promise.withResolvers<void>();
+    const log = spyOn(console, "error").mockImplementation(line => { if (String(line).includes("retired seat records failed")) failed.resolve(); });
+    const fault = spyOn(registry, "conversationIds").mockImplementation(() => { throw new Error("database is locked"); });
+    try { seatChange(); await failed.promise; } finally { fault.mockRestore(); log.mockRestore(); }
+  };
+  const { startSeatChannel } = await import("./seatChannel");
+  startSeatChannel();
+  try {
+    change(0, "first");
+    change(1, "failed", true);
+    await shell(0, 2);
+    await duringOutage(() => { abandonStillbornOrchestratorSeat({ project, clientRequestId: "failed", now, error: "fixture" }); });
+    await shell(0, 0);
+    // The seat that lost it had no record yet: only a repeated refresh writes one.
+    await shell(1, 2);
+
+    change(2, "third");
+    await shell(0, 2);
+    await duringOutage(() => change(0, "fourth"));
+    await shell(0, 0);
+    await shell(2, 2);
+  } finally { onSeatChannelChange(() => {}); }
+}, 60_000);

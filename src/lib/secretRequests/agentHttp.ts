@@ -7,7 +7,7 @@ import { SECRET_NEXT_STEP, secretRequestAgentView } from "./agentView";
 import { authorizeSecretCaller, secretCallerWorld, type SecretCallerWorld } from "./caller";
 import { SecretDestinationOutsideRoots } from "./destination";
 import { kickSecretOutcome } from "./outcome";
-import { createSecretRequest, findSecretRequestRecord, secretRequestRecords, type CreateSecretRequest } from "./store";
+import { createSecretRequest, findSecretRequestRecord, secretRequestId, secretRequestRecords, type CreateSecretRequest } from "./store";
 import { SecretRequestError, secretError, type SecretRefusal, type SecretRequestRecord, type SecretState } from "./types";
 import { isSecretRequestId } from "./view";
 import { readSecretRequest, withdrawSecretRequest } from "./write";
@@ -106,7 +106,13 @@ export async function secretRequestsPOST(request: NextRequest, world: () => Secr
     }
     if (Object.keys(input).some(key => !CREATE_KEYS.has(key))) throw new SecretRequestError("secret_request_input");
     const view = world();
-    const admitted = authorizeSecretCaller(conversationId, view);
+    /* A caller that may no longer ask (a replaced seat, or an agent it
+       launched) is still answered with the request it already made under this
+       key; the store compares the arguments and creates nothing. */
+    const earlier = findSecretRequestRecord(secretRequestId(conversationId, input.clientRequestId));
+    let admitted: Pick<SecretRequestRecord, "project" | "requester">;
+    try { admitted = authorizeSecretCaller(conversationId, view); }
+    catch (error) { if (!earlier) throw error; admitted = earlier; }
     if (input.taskId !== undefined) {
       const task = typeof input.taskId === "string" && input.taskId ? loadPrototypeTask(input.taskId) : null;
       if (!task || view.canonical(task.project) !== admitted.project) throw new SecretRequestError("secret_request_input");

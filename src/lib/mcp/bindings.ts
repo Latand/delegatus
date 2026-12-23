@@ -218,7 +218,7 @@ import { peekSeatTickState } from "@/lib/monitor/seatTickState";
 import type { SeatTickProjectState } from "@/lib/monitor/types";
 import { authorizedManagerSeats, rotationSuccessorOf, type ManagerAuthoritySources, type RotationRecord } from "@/lib/orchestrator/authority";
 import { deputiesForSeatIn, productionDeputyPrincipal, readDeputies, spawnParentForCaller } from "@/lib/orchestrator/deputies";
-import { beginSeatDeployment, forgetSeatDeploymentRequest, recordSeatDeployment, seatDeploymentForRequestKey, type SeatDeploymentRecord } from "@/lib/orchestrator/seatDeployments";
+import { beginSeatDeployment, forgetSeatDeploymentRequest, recordSeatDeployment, seatDeploymentForRequestKey, seatDeploymentRequest, type SeatDeploymentRecord } from "@/lib/orchestrator/seatDeployments";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { launchHoldRefusal } from "@/lib/selfUpdate/launchHold";
 import { checkoutDeploymentByIdempotencyKey } from "@/lib/selfUpdate/deployments";
@@ -226,7 +226,7 @@ import { statePath } from "@/lib/configDir";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, rotationRecordOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
-import { anySeatRetired, seatExecutionRefusal } from "@/lib/orchestrator/seatExecution";
+import { anySeatRetired, seatRetirement, seatRetirementMessage, type SeatRetirement } from "@/lib/orchestrator/seatExecution";
 import { revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
 import { isCurrentOperatorSeat, productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { cloneFileCallBudgetMs } from "@/lib/externalRelay/cloneToolBudget";
@@ -2899,7 +2899,7 @@ const PIPELINE_CREATION_QUEUED_NOTE = "Pipeline state is not writable right now 
  * name the manager rather than the executing conversation. The identity is
  * read here and the seat store at each call, so a check inside a write
  * transaction never waits for the registry. */
-function executionGuard(dependencies: ViewerMcpDomainDependencies, evidence: McpToolPayload = {}) {
+function callerRetirement(dependencies: ViewerMcpDomainDependencies): { ids: readonly string[]; current(): SeatRetirement | null } {
   const resolved = typeof dependencies.attentionAuthority === "function" ? authorityOf(dependencies) : null;
   const authority = resolved?.kind === "unidentified" ? null : resolved;
   const fallback = authority?.conversationId || !dependencies.callerAttribution ? null : attributionOf(dependencies);
@@ -2909,10 +2909,45 @@ function executionGuard(dependencies: ViewerMcpDomainDependencies, evidence: Mcp
      means no registry read, and a registry that cannot answer leaves the
      caller's own id to decide. */
   if (id) try { if (anySeatRetired()) ids = [id, ...agentRegistry().conversationIds(id)]; } catch { /* the check below reads the store itself */ }
+  return { ids, current: () => ids.length ? seatRetirement(ids) : null };
+}
+
+function retiredSeatRefusal(retirement: SeatRetirement, evidence: McpToolPayload = {}): McpToolRefusal {
+  return new McpToolRefusal(seatRetirementMessage(retirement), { ...evidence, code: "orchestrator_seat_revoked", status: 403, retryable: false });
+}
+
+function executionGuard(dependencies: ViewerMcpDomainDependencies) {
+  const caller = callerRetirement(dependencies);
   return () => {
-    const refusal = ids.length ? seatExecutionRefusal(ids) : null;
-    if (refusal) throw new McpToolRefusal(refusal, { ...evidence, code: "orchestrator_seat_revoked", status: 403, retryable: false });
+    const retirement = caller.current();
+    if (retirement) throw retiredSeatRefusal(retirement);
   };
+}
+
+/** A repeat under a key whose claim predates the replacement: the operation was
+ * accepted, so its own store settles or answers it. Seat changes are left out,
+ * because a rotation that never reached the Viewer would start one now; the
+ * intent that did reach it is answered by `repeatsSeatIntent`. */
+function continuesAcceptedCall(tool: McpToolName, context: McpToolCallContext | undefined, retirement: SeatRetirement): boolean {
+  if (tool === "rotate_orchestrator" || tool === "create_orchestrator" || !context?.continuesClaim) return false;
+  const { claimedAt } = context.continuesClaim;
+  return claimedAt === null || claimedAt < Date.parse(retirement.revokedAt);
+}
+
+/* What the seat's own tools answer a caller that no longer holds the seat. On
+ * the repeat of an accepted call it says who is asking now and nothing about
+ * what the earlier call did. */
+const SEAT_LOSS_CODES: ReadonlySet<unknown> = new Set(["ATTENTION_NOT_PERMITTED", "secret_caller_not_allowed", "not_permitted", "workspace_forbidden", "deploy_caller_not_designated"]);
+
+/** The deployment request a replaced seat made under this key while it held
+ * the seat. The row is written before the request is sent. */
+function retiredSeatDeployment(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies) {
+  const caller = callerRetirement(dependencies);
+  if (!caller.current()) return null;
+  const request = seatDeploymentRequest(text(args.clientRequestId));
+  const revision = text(args.revision).toLowerCase();
+  return request && request.launchId === undefined && caller.ids.includes(request.conversationId)
+    && /^[0-9a-f]{7,40}$/.test(revision) && request.revision.toLowerCase().startsWith(revision) ? request : null;
 }
 
 /* Tools listed as mutating only because their answer is receipted, and the
@@ -4499,6 +4534,44 @@ function deployAuthority(dependencies: ViewerMcpDomainDependencies, revision?: s
   return actor;
 }
 
+function reconcileDeploymentRequest(control: ViewerControlDependencies, revision: string, idempotencyKey: string, context: McpToolCallContext) {
+  return control.post("/api/runtime/deployments/reconcile", { revision, idempotencyKey, reconcileOnly: true }, {}, {
+    // Admission may have consumed the caller's control timeout. Settlement
+    // has its own five-second read/fence budget and never sends admission.
+    ...context, signal: undefined, deadlineAt: Date.now() + 5000,
+  });
+}
+
+/** What became of a deployment the seat asked for before it was replaced. The
+ * admission ledger answers, or closes the key when nothing was admitted; no
+ * branch here sends a deployment. */
+async function settleRetiredSeatDeployment(
+  request: NonNullable<ReturnType<typeof seatDeploymentRequest>>, revision: string, control: ViewerControlDependencies, context: McpToolCallContext,
+): Promise<McpToolPayload> {
+  const accepted = (deploymentId: string, resolved: string) => ({ state: "accepted", deploymentId, revision: resolved, replayed: true, wakeOnSettle: false });
+  if (request.deploymentId) return accepted(request.deploymentId, request.revision);
+  let receipt: Record<string, unknown>;
+  try { receipt = await reconcileDeploymentRequest(control, revision, request.idempotencyKey, context); }
+  catch (error) {
+    if (error instanceof McpToolRefusal && error.details.outcome === "not-executed") {
+      await forgetSeatDeploymentRequest(request.idempotencyKey, request.conversationId);
+      throw error;
+    }
+    throw error instanceof McpDeploymentPendingError ? error
+      : new McpDeploymentPendingError(`deployment reconciliation is unavailable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const { state, deploymentId, revision: resolved } = receipt;
+  // A busy ledger holding this very commit is the deployment this key joined.
+  if (typeof deploymentId !== "string" || !deploymentId || typeof resolved !== "string" || !resolved.toLowerCase().startsWith(revision)
+    || !(state === "accepted" || state === "busy" && resolved.length === revision.length)) {
+    throw new McpDeploymentPendingError("the deployment ledger did not name the admitted deployment");
+  }
+  await recordSeatDeployment({ ...request, deploymentId, revision: resolved }).catch(error => {
+    console.error(`[deploy_exact_sha] could not record attribution for deployment ${deploymentId}: ${error instanceof Error ? error.message : String(error)}`);
+  });
+  return accepted(deploymentId, resolved);
+}
+
 async function deployExactSha(
   args: McpToolArgs,
   control: ViewerControlDependencies,
@@ -4507,8 +4580,10 @@ async function deployExactSha(
 ): Promise<McpToolPayload> {
   const requestedRevision = required(args, "revision");
   if (!/^[0-9a-f]{7,40}$/i.test(requestedRevision)) throw new Error("revision must be a commit SHA or prefix of at least 7 characters");
-  const actor = deployAuthority(dependencies, requestedRevision);
   const revision = requestedRevision.toLowerCase();
+  const retired = retiredSeatDeployment(args, dependencies);
+  if (retired) return settleRetiredSeatDeployment(retired, revision, control, callContext);
+  const actor = deployAuthority(dependencies, requestedRevision);
   const target = { trackedRevision: revision, ...(actor.launchId ? { approvedRevision: actor.approvedRevision } : {}) };
   const assertActor = () => {
     const current = deployAuthority(dependencies, requestedRevision);
@@ -4555,11 +4630,7 @@ async function deployExactSha(
       throw error;
     }
   };
-  const reconcile = () => control.post("/api/runtime/deployments/reconcile", { revision, idempotencyKey, reconcileOnly: true }, {}, {
-    // Admission may have consumed the caller's control timeout. Settlement
-    // has its own five-second read/fence budget and never sends admission.
-    ...callContext, signal: undefined, deadlineAt: Date.now() + 5000, assertCaller: assertSettlementActor,
-  });
+  const reconcile = () => reconcileDeploymentRequest(control, revision, idempotencyKey, { ...callContext, assertCaller: assertSettlementActor });
   let recoveredReceipt: Record<string, unknown> | null = knownAccepted;
   if (callContext.priorAttemptUncertain && !seatDeploymentForRequestKey(idempotencyKey)
     && dependencies.findDeploymentByIdempotencyKey) {
@@ -8724,7 +8795,44 @@ async function focusTargetProject(
 async function requestAttention(
   args: McpToolArgs,
   dependencies: ViewerMcpDomainDependencies,
+  context?: McpToolCallContext,
 ): Promise<McpToolPayload> {
+  /* ── Restart replay (#873 review, finding 3) ─────────────────────────────
+     The operation's durable identity is derived from the clientRequestId and
+     written ON the record at creation, so a run interrupted anywhere after
+     that point leaves a record this re-run can find. Adoption means: no second
+     record and no second notice. */
+  const operationKey = mcpOperationId("request_attention", requestId(args));
+  const findByOperation = dependencies.findAttentionByOperation
+    ?? ((key: string) => readAttentionFile().requests.find((request) => request.operationKey === key) ?? null);
+  /* An agent's request never moves the operator's view: not across projects,
+     not inside the project they are in, not on a screen with no project open.
+     It is raised as a notice the operator may press, so there is no arrival to
+     wait for and the call answers at once. `viewMoved` is read off the record,
+     where a move made for an earlier release's request left its return point. */
+  const answer = (notice: AttentionRequestV1, raised: ReturnType<typeof raiseAttentionRequest> | null) => redactPayload({
+    attentionId: notice.id,
+    request: notice,
+    delivered: "notice",
+    viewMoved: notice.returnPoints.length > 0,
+    handoff: null,
+    /* True when this run adopted a record an interrupted earlier run of the
+       SAME operation already raised — the restart-replay path. */
+    recovered: raised === null,
+    /* A newer request from the same root replaces its own unanswered ones, and
+       an overfull queue drops the oldest routine entry. Both are named so the
+       agent can say so out loud instead of leaving a dropped ask silent. */
+    superseded: raised?.superseded ?? [],
+    dropped: raised?.dropped ?? [],
+    ...mutationReceipt(operationKey),
+  });
+  /* A replaced seat reads back the notice it raised itself; the gate below
+     would refuse the seat it no longer holds. */
+  if (context?.continuesClaim) {
+    const own = findByOperation(operationKey);
+    const caller = own?.raisedBy?.conversationId ? callerRetirement(dependencies) : null;
+    if (own && caller?.current() && caller.ids.includes(own.raisedBy!.conversationId!)) return answer(own, null);
+  }
   /* ── The authority gate, BEFORE any resolution or durable write ──────────
      This call puts a notice in front of the operator, so who may make it is
      decided first, from server-derived evidence only: the durable caller
@@ -8763,36 +8871,7 @@ async function requestAttention(
     throw new McpToolRefusal(projectVerdict.error, { code: "ATTENTION_NOT_PERMITTED", refusedAs: projectVerdict.refusedAs });
   }
 
-  /* ── Restart replay (#873 review, finding 3) ─────────────────────────────
-     The operation's durable identity is derived from the clientRequestId and
-     written ON the record at creation, so a run interrupted anywhere after
-     that point leaves a record this re-run can find. Adoption means: no second
-     record and no second notice. */
-  const operationKey = mcpOperationId("request_attention", requestId(args));
-  const findByOperation = dependencies.findAttentionByOperation
-    ?? ((key: string) => readAttentionFile().requests.find((request) => request.operationKey === key) ?? null);
   const existing = findByOperation(operationKey);
-  /* An agent's request never moves the operator's view: not across projects,
-     not inside the project they are in, not on a screen with no project open.
-     It is raised as a notice the operator may press, so there is no arrival to
-     wait for and the call answers at once. `viewMoved` is read off the record,
-     where a move made for an earlier release's request left its return point. */
-  const answer = (notice: AttentionRequestV1, raised: ReturnType<typeof raiseAttentionRequest> | null) => redactPayload({
-    attentionId: notice.id,
-    request: notice,
-    delivered: "notice",
-    viewMoved: notice.returnPoints.length > 0,
-    handoff: null,
-    /* True when this run adopted a record an interrupted earlier run of the
-       SAME operation already raised — the restart-replay path. */
-    recovered: raised === null,
-    /* A newer request from the same root replaces its own unanswered ones, and
-       an overfull queue drops the oldest routine entry. Both are named so the
-       agent can say so out loud instead of leaving a dropped ask silent. */
-    superseded: raised?.superseded ?? [],
-    dropped: raised?.dropped ?? [],
-    ...mutationReceipt(operationKey),
-  });
   if (existing) return answer(existing, null);
   /* Resolved BEFORE anything durable is written: with no desktop and no phone
      open, the honest answer is a refusal, not a notice nobody could see. */
@@ -10025,7 +10104,7 @@ async function prototypeReceiptScope(mode: "publish" | "read" | "resend",args: M
   const capability = callerCapability();
   if (!capability) throw new Error("prototype reviews require an identified caller");
   const scope = await viewerControlForCall(control,context).post("/api/prototype-reviews/scope",
-    { mode, ...(args.taskId === undefined ? {} : { taskId: args.taskId }), ...(args.reviewId === undefined ? {} : { reviewId: args.reviewId }) },{ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
+    { mode, ...(mode === "publish" ? { clientRequestId: args.clientRequestId } : {}), ...(args.taskId === undefined ? {} : { taskId: args.taskId }), ...(args.reviewId === undefined ? {} : { reviewId: args.reviewId }) },{ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
   /* A seat asking without a task is scoped to its own questions (docs/design/operator-decision-forms.md §2.1). */
   if (typeof scope.conversationId !== "string" || (typeof scope.taskId !== "string" && scope.taskId !== null)) throw new Error("the Viewer did not name the caller and task of this prototype call");
   if (mode !== "resend") {
@@ -10383,8 +10462,9 @@ export function viewerMcpBindings(
     deploy_exact_sha: Object.assign(
       (args: McpToolArgs, context?: McpToolCallContext) => deployExactSha(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
       {
-        authorizeReceipt: (args: McpToolArgs) => { deployAuthority(domainDependencies, text(args.revision)); },
-        receiptScope: async (args: McpToolArgs) => deployAuthority(domainDependencies, text(args.revision)).launchId ?? null,
+        authorizeReceipt: (args: McpToolArgs) => { if (!retiredSeatDeployment(args, domainDependencies)) deployAuthority(domainDependencies, text(args.revision)); },
+        receiptScope: async (args: McpToolArgs) => retiredSeatDeployment(args, domainDependencies) ? null
+          : deployAuthority(domainDependencies, text(args.revision)).launchId ?? null,
       },
     ),
     pipeline_checks: (args, context) => {
@@ -10421,7 +10501,7 @@ export function viewerMcpBindings(
       return budgeted("agent_activity", args, 24_000, () => reads.agent_activity(args, context));
     }, { receiptScope: (args: McpToolArgs) => conversationReadReceiptScope(args, domainDependencies) }),
     lifecycle_events: (args, context) => lifecycleEvents(args, viewerControlForCall(controlDependencies, context), domainDependencies),
-    request_attention: (args) => requestAttention(args, domainDependencies),
+    request_attention: (args, context) => requestAttention(args, domainDependencies, context),
     publish_prototype_review: Object.assign((args: McpToolArgs,context?: McpToolCallContext) => {
       const capability = callerCapability();
       if (!capability) throw new Error("prototype publication requires an identified caller");
@@ -10628,12 +10708,15 @@ export function viewerMcpBindings(
     link_propose: (args, context) => linkedInstallsTool("propose", args, viewerControlForCall(controlDependencies, context), context),
     link_share_project: (args, context) => linkedInstallsTool("share", args, viewerControlForCall(controlDependencies, context), context),
   }, () => viewerReceiptIdentity(domainDependencies), (tool, args, context) => {
-    // The dispatcher settles/replays existing receipts outside this binding.
     // Append has its own receipt inside the task transaction.
     if (!readsOnly(tool, args) && !(tool === "update_task" && context?.taskAppendGeneration)) {
       try {
-        if (repeatsSeatIntent(tool, args)) return;
-        executionGuard(domainDependencies, { outcome: "not-executed", evidence: "dispatch-refused", nextAction: "correct-request" })();
+        const retirement = callerRetirement(domainDependencies).current();
+        if (!retirement || repeatsSeatIntent(tool, args)) return;
+        if (continuesAcceptedCall(tool, context, retirement) || tool === "deploy_exact_sha" && retiredSeatDeployment(args, domainDependencies)) {
+          return error => error instanceof McpToolRefusal && SEAT_LOSS_CODES.has(error.details.code) ? retiredSeatRefusal(retirement) : error;
+        }
+        throw retiredSeatRefusal(retirement, { outcome: "not-executed", evidence: "dispatch-refused", nextAction: "correct-request" });
       } catch (error) {
         /* An unreadable seat record says nothing about this caller, and most
            callers never held a seat. Messages, tasks, pipelines and

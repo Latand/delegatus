@@ -478,6 +478,9 @@ export interface McpToolCallContext {
   deadlineAt?: number;
   /** An earlier attempt of this logical deploy may have reached admission. */
   priorAttemptUncertain?: boolean;
+  /** This call repeats a clientRequestId that already holds a claim; set by the
+      dispatcher alone. `claimedAt` is null where the store keeps no time. */
+  continuesClaim?: { claimedAt: number | null };
   /** Server-issued generation for the task transaction's append receipt. */
   taskAppendGeneration?: string;
   /** Durable MCP receipt proving a prior attempt was accepted. */
@@ -4209,6 +4212,8 @@ export function createMcpToolService(
              its first answer recorded, whatever the name resolves to now. */
           const dispatchArgs = rotationRecovery && claim.kind === "replay" && claim.result.ok && typeof claim.result.project === "string"
             ? { ...effectiveArgs, project: claim.result.project } : effectiveArgs;
+          if (claim.kind !== "fresh") context = { ...context, continuesClaim: {
+            claimedAt: claim.kind === "pending" && claim.unfinishedAgeMs !== undefined ? Date.now() - claim.unfinishedAgeMs : null } };
           const payload = await bindings[typedTool](dispatchArgs, typedTool === "deploy_exact_sha" && (retryDeployment || claim.kind === "pending")
             ? { ...context, priorAttemptUncertain: true,
               ...(retryDeployment && claim.result.ok && claim.result.state === "accepted"
@@ -4226,8 +4231,10 @@ export function createMcpToolService(
           };
           outcome = "success";
         } catch (error) {
-          if (retryBridgeReport && claim.kind === "replay" && error instanceof McpUnadmittedRefusal) {
-            // A refused recovery attempt cannot undo the recorded report.
+          if (claim.kind === "replay" && (retryBridgeReport
+            || error instanceof McpToolRefusal && error.details.code === "orchestrator_seat_revoked")) {
+            // A failed recovery attempt cannot undo the recorded report, and
+            // losing the seat cannot undo what the earlier call recorded.
             outcome = "replay";
             return { ...claim.result, replayed: true };
           }
@@ -4244,6 +4251,13 @@ export function createMcpToolService(
             return recoveryAnswer(typedTool, requestId, {
               outcome: "unknown", evidence: "task-append-receipt", reason: "the task transaction did not return its receipt; retry with the same clientRequestId", ids: {},
             }, claim.kind === "pending");
+          }
+          if (claim.kind === "pending" && error instanceof McpToolRefusal && error.details.code === "orchestrator_seat_revoked") {
+            // The earlier call may have taken effect; its claim stays open.
+            outcome = "pending";
+            return failure(typedTool, requestId, "outcome_unknown",
+              `${error.message} An earlier call under this clientRequestId did not report its outcome; its receipt is kept.`,
+              false, true, { outcome: "unknown", nextAction: "inspect-destination", evidence: "mcp-receipt" });
           }
           if (typedTool === "publish_prototype_review" && error instanceof McpPrototypePublicationPendingError) {
             return failure(typedTool, requestId, "publication_in_progress",

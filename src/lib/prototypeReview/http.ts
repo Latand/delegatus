@@ -104,6 +104,17 @@ function seatProject(caller: PrototypeCaller,world: PrototypeWorld): string | nu
   if (!caller.project || world.orchestrator(caller.project) !== caller.conversationId) throw new PrototypeSeatAuthorityError();
   return caller.project;
 }
+/** The seat a taskless publication asks as. A replaced seat has none, and is
+    still answered with the form it published under the same key: `replay`
+    marks a target that may read that round and never write another. */
+function publicationSeat(caller: PrototypeCaller,world: PrototypeWorld,key: unknown): { project: string | null; replay?: true } {
+  try { return { project: seatProject(caller,world) }; }
+  catch (error) {
+    if (error instanceof PrototypeSeatAuthorityError && caller.project && typeof key === "string"
+      && loadSeatRounds(caller.project).some(round => round.publicationKey === `${caller.conversationId}:${key}`)) return { project: caller.project, replay: true };
+    throw error;
+  }
+}
 /** The task a review read is about: the one named, or the caller's pipeline's
     own. A seat that names none reads its own questions (`taskId: null`). */
 function readTarget(request: NextRequest,named: unknown,world: PrototypeWorld): { caller: PrototypeCaller; taskId: string | null; seat?: string } {
@@ -119,11 +130,11 @@ function readTarget(request: NextRequest,named: unknown,world: PrototypeWorld): 
 }
 /** The task a publication lands on, with every fence a publication passes.
     The project's orchestrator naming no task asks in its own conversation. */
-function publicationTarget(request: NextRequest,named: string | undefined,world: PrototypeWorld): { caller: PrototypeCaller; stage: ReturnType<PrototypeWorld["stage"]>; taskId: string | null; seat?: string } {
+function publicationTarget(request: NextRequest,named: string | undefined,world: PrototypeWorld,key?: unknown): { caller: PrototypeCaller; stage: ReturnType<PrototypeWorld["stage"]>; taskId: string | null; seat?: string; replay?: true } {
   const caller = world.caller(request);
   const stage = caller.conversationId ? world.stage(caller.conversationId) : null;
-  const seat = !stage && !named ? seatProject(caller,world) : null;
-  if (seat) { assertPrototypeReceiptScope(request, caller, null); return { caller, stage, taskId: null, seat }; }
+  const { project: seat, replay } = !stage && !named ? publicationSeat(caller,world,key) : { project: null, replay: undefined };
+  if (seat) { assertPrototypeReceiptScope(request, caller, null); return { caller, stage, taskId: null, seat, ...(replay ? { replay } : {}) }; }
   const taskId = stage ? stage.taskIds[0] : named;
   if (!taskId || (stage && stage.taskIds.length !== 1)) throw new PrototypeError("publication needs exactly one task; a pipeline caller inherits its pipeline's task, and only a project's orchestrator may ask without one");
   if (stage && named && named !== taskId) throw new PrototypeError("pipeline publication is bound to its own task",403);
@@ -148,7 +159,7 @@ export async function reviewScopePOST(request: NextRequest,world: PrototypeWorld
       if (!caller.conversationId) throw new PrototypeError("caller could not be identified", 403);
       return NextResponse.json({ conversationId: caller.conversationId, taskId: round.taskId, reviewId: round.id });
     }
-    const target = await withPrototypeState(() => body.mode === "publish" ? publicationTarget(request,body.taskId,world) : readTarget(request,body.taskId,world));
+    const target = await withPrototypeState(() => body.mode === "publish" ? publicationTarget(request,body.taskId,world,body.clientRequestId) : readTarget(request,body.taskId,world));
     if (!target.caller.conversationId) throw new PrototypeError("caller could not be identified",403);
     return NextResponse.json({ conversationId: target.caller.conversationId, taskId: target.taskId,
       project: target.caller.project ? canonicalProject(target.caller.project) : null },{ headers: { "cache-control": "private, no-store" } });
@@ -189,7 +200,7 @@ export async function publishPOST(request: NextRequest,world: PrototypeWorld = p
     let raw = await request.json();
     if (raw?.issueReport !== undefined) {
       if (!prototypePublishSchema.safeParse(raw).success || raw.taskId !== undefined || raw.title !== undefined || raw.questions !== undefined || raw.variants !== undefined || raw.dir !== undefined) throw new PrototypeError("issueReport is used alone with clientRequestId and issueReportRecommend");
-      const target = await withPrototypeState(() => publicationTarget(request, undefined, world));
+      const target = await withPrototypeState(() => publicationTarget(request, undefined, world, raw.clientRequestId));
       if (target.taskId !== null || !target.seat) throw new PrototypeError("only the designated seat asks for issue-report approval", 403);
       const result = await resolveIssueReportDigest(raw.issueReport);
       if (result.kind === "ambiguous") return NextResponse.json({ error: "issueReport is ambiguous; pass more characters", code: "short_id_ambiguous", field: "issueReport", candidates: result.candidates }, { status: 409 });
@@ -198,15 +209,16 @@ export async function publishPOST(request: NextRequest,world: PrototypeWorld = p
       raw = { clientRequestId: raw.clientRequestId, ...issueReportApprovalForm(preview, operatorLocale() ?? "en", raw.issueReportRecommend) };
     }
     const input = parsePrototypeInput(raw);
-    const { caller, stage, taskId, seat } = await withPrototypeState(() => publicationTarget(request,input.taskId,world));
+    const { caller, stage, taskId, seat, replay } = await withPrototypeState(() => publicationTarget(request,input.taskId,world,input.clientRequestId));
     if (taskId === null && !input.questions?.length) throw new PrototypeError("a decision asked without a task is a form: give it 1–7 questions");
     let critic;
-    if (input.variants?.length) {
+    if (input.variants?.length && !replay) {
       const gate = await withPrototypeState(() => prototypeCriticGate(stage?.source.pipelineId ? world.pipeline(stage.source.pipelineId) : null, stage?.source.stageId ?? ""));
       if (!gate.ok) throw new PrototypeError(criticRefusal(gate.missing), 409);
       critic = gate.pass;
     }
-    const round = await publishPrototype(input,taskId,stage?.source ?? { conversationId: caller.conversationId },seat,critic);
+    const round = await publishPrototype(input,taskId,stage?.source ?? { conversationId: caller.conversationId },seat,critic,
+      replay ? () => { throw new PrototypeSeatAuthorityError(); } : undefined);
     await postPrototypeReviewToTelegram(round);
     return NextResponse.json({ reviewId: round.id, taskId, project: round.project, title: round.title, variants: round.variants.length,
       ...(round.critic ? { critic: { stageId: round.critic.stageId, attempt: round.critic.attempt, outcome: round.critic.outcome } } : {}),

@@ -11,6 +11,7 @@ import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/l
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import * as store from "@/lib/bridge/store";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { setBridgeReports, setReportTelegram } from "@/lib/projects/settings";
 import { StateLockDeferredError } from "@/lib/state/lockWait";
 import { shutdownTaskPageWorker } from "@/lib/links/taskPageWorker";
@@ -170,6 +171,28 @@ for (const sameRequest of [true, false]) {
     expect(store.readBridgeReportLog().reports).toHaveLength(1);
   });
 }
+
+test.each(["refused", "settled"])("a report recorded before its seat was replaced keeps its receipt (retry %s)", async retry => {
+  const seat = "conversation_worker";
+  const designate = (conversationId: string, clientRequestId: string) => {
+    beginOrchestratorSeatIntent({ project: PROJECT, conversationId, clientRequestId, mode: "existing", mandate: "fixture" });
+    completeOrchestratorSeatIntent({ project: PROJECT, conversationId, clientRequestId, path: "fixture.jsonl" });
+  };
+  activeManagerId = seat;
+  designate(seat, "first");
+  const p = await protocol();
+  const fault = deferBookkeeping();
+  expect(await p.call()).toMatchObject({ ok: true, recorded: true, seq: 1 });
+  await p.close();
+  setSystemTime(new Date("2026-09-25T12:01:00.000Z"));
+  designate("conversation_successor", "second");
+  if (retry === "settled") fault.mockRestore();
+  const replaced = await protocol(false);
+  for (let pass = 0; pass < 2; pass++) expect(await replaced.call()).toMatchObject({ ok: true, seq: 1 });
+  expect(await replaced.call({ clientRequestId: "report-fresh", key: "report-fresh" })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  expect(delivered.size).toBe(1);
+  expect(store.readBridgeReportLog().reports).toHaveLength(1);
+});
 
 test("a busy send keeps the recorded row and retries a failed copy once", async () => {
   const p = await protocol();
