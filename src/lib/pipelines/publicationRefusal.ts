@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -55,7 +56,10 @@ type RefusedTest = {
 };
 
 const ENTRY = /^(NEW|FLAKY|PRE-EXISTING|FIXED|REMOVED\/SKIPPED) \S/;
-const HOOK_LINE = /^(?:pre-push: |PRIVACY GATE:|touched-tests: |gate-runner: |gate-slot: |owned runner: |admitted checks exited |\((?:pass|fail|skip|todo)\) |remote: |fatal: |error: (?:failed to push|RPC failed)|To |Everything up-to-date)/;
+const GATE_LINE = /^(?:pre-push: |PRIVACY GATE:|touched-tests: |gate-runner: |gate-slot: |owned runner: |admitted checks exited )/;
+/** Git and the test runner print these, and so does a diagnostic that quotes
+    them. They end an entry that is dropped, never one that is handed over. */
+const QUOTED_LINE = /^(?:\((?:pass|fail|skip|todo)\) |remote: |fatal: |error: (?:failed to push|RPC failed)|To |Everything up-to-date)/;
 
 function refusedTest(text: string): RefusedTest {
   const head = text.indexOf("\n") === -1 ? text.length : text.indexOf("\n");
@@ -89,7 +93,7 @@ export function publicationRefusedTests(output: string): { tests: RefusedTest[];
       close();
       body = [];
       if (entry[1] === "NEW" || entry[1] === "FLAKY") head = line;
-    } else if (HOOK_LINE.test(line.trimStart())) {
+    } else if (head !== null ? GATE_LINE.test(line) : GATE_LINE.test(line.trimStart()) || QUOTED_LINE.test(line.trimStart())) {
       close();
       rest.push(line);
     } else if (!body) rest.push(line);
@@ -187,14 +191,15 @@ export function publicationRecordText(output: string, options: { privacy?: boole
 const fileName = (operationId: string) => `publication-refusal-${operationId}.md`;
 const fileHeader = (operationId: string, sha: string) => `Publication ${operationId} of ${sha} was refused.\n\n`;
 
-/** Keeps one refusal's full NEW and FLAKY text, with what the other checks
-    printed, under its operation and head. Answers where it is, or null when
-    there is nothing beyond the record or the file could not be written. */
+/** Keeps one refusal's full NEW and FLAKY text, with whatever else it printed
+    that the file has room for, under its operation and head. Answers where it
+    is, or null when there is nothing beyond the record or the file could not be
+    written. */
 export async function keepPublicationRefusal(pipelineId: string, operation: { id: string; sha: string }, output: string): Promise<string | null> {
   const { tests, rest } = publicationRefusedTests(output);
   if (!tests.length || output.length <= PUBLICATION_RECORD_CHARS) return null;
   const failures = tests.map(test => test.text).join("\n");
-  const text = failures.length <= REFUSAL_FILE_CHARS ? `${failures}${rest ? `\n\nWhat else the publication printed:\n${publicationDiagnosticTail(rest, PUBLICATION_RECORD_CHARS)}` : ""}`
+  const text = failures.length <= REFUSAL_FILE_CHARS ? `${failures}${rest ? `\n\nWhat else the publication printed:\n${publicationDiagnosticTail(rest, REFUSAL_FILE_CHARS - failures.length)}` : ""}`
     : boundRefusedTests(output, tests, rest, REFUSAL_FILE_CHARS, null);
   const directory = pipelineArtifactsDir(pipelineId);
   const file = path.join(directory, fileName(operation.id));
@@ -227,25 +232,26 @@ async function keptRefusal(pipelineId: string, operationId: string, sha: string)
 
 /** The refusal the next attempt answers: the newest one this lane recorded,
     with the full text kept for its operation. `detail` is what the caller
-    holds, used when no later refusal replaced it. */
-export async function publicationRefusalHandoff(pipeline: Pipeline, attempt: Pick<PipelineStageAttempt, "publicationRepair">, detail: string): Promise<{ detail: string; full: string | null }> {
+    holds, used when no later refusal replaced it. `refused` is false when the
+    lane holds no refusal and `detail` is only what the caller passed. */
+export async function publicationRefusalHandoff(pipeline: Pipeline, attempt: Pick<PipelineStageAttempt, "publicationRepair">, detail: string): Promise<{ detail: string; full: string | null; refused: boolean }> {
   const operation = pipeline.delivery?.operation;
   const repair = attempt.publicationRepair;
   if (operation?.state === "settled" && operation.result?.ok === false && operation.result.outcome !== "superseded" && operation.result.failure) {
-    return { detail: operation.result.error, full: await keptRefusal(pipeline.id, operation.id, operation.sha) };
+    return { detail: operation.result.error, full: await keptRefusal(pipeline.id, operation.id, operation.sha), refused: true };
   }
-  if (!repair) return { detail, full: null };
+  if (!repair) return { detail, full: null, refused: false };
   // A granted push can be refused and its operation replaced while the older
   // repair record stays. The per-head history still names that refusal.
   const later = Object.values(pipeline.publicationRecovery ?? {})
     .flatMap(head => head.history.map(entry => ({ ...entry, sha: head.sha })))
     .filter(entry => entry.cause === "check-failure" && entry.operationId !== repair.operationId && entry.at > repair.refusedAt)
     .sort((a, b) => a.at.localeCompare(b.at)).at(-1);
-  if (!later) return { detail, full: await keptRefusal(pipeline.id, repair.operationId, repair.sha) };
+  if (!later) return { detail, full: await keptRefusal(pipeline.id, repair.operationId, repair.sha), refused: true };
   const refused = "publication refused: ";
   const journal = pipeline.delivery?.journal.findLast(entry => entry.kind === "recovery" && entry.reason.startsWith(refused) && entry.at <= later.at);
   return { detail: journal && journal.at > repair.refusedAt ? journal.reason.slice(refused.length) : later.detail,
-    full: await keptRefusal(pipeline.id, later.operationId, later.sha) };
+    full: await keptRefusal(pipeline.id, later.operationId, later.sha), refused: true };
 }
 
 export function publicationRefusalText(refusal: { detail: string; full: string | null }): string {
@@ -253,19 +259,39 @@ export function publicationRefusalText(refusal: { detail: string; full: string |
     : `${refusal.detail}\n\nEvery NEW and FLAKY failure of this refusal, in full:\n${refusal.full}`;
 }
 
-const REPAIR_SECTIONS = [
-  /(?:^|\n\n)Publication repair round \d+ of \d+\. The previous attempt passed; its committed work is preserved at the accepted head\./,
-  /(?:^|\n\n)The previous attempt passed and its committed work is preserved at the accepted head\. Its producer could not complete publication repair\./,
-];
+const REPAIR_HEADING = String.raw`(?:Publication repair round \d+ of \d+\. The previous attempt passed; its committed work is preserved at the accepted head\.|The previous attempt passed and its committed work is preserved at the accepted head\. Its producer could not complete publication repair\.)\n\nRepair the following publication refusal using this stage's current instructions, [^\n]*:\n\n`;
+/** The key is the digest of the text between the marks, so nothing a refusal
+    prints can close its own block. */
+const REFUSAL_BLOCK = String.raw`\[Publication refusal ([0-9a-f]{12})\]\n[\s\S]*?\n\[End of publication refusal \1\]`;
+const REPAIR_SECTION = new RegExp(`(?:^|\\n\\n)${REPAIR_HEADING}${REFUSAL_BLOCK}`, "g");
+/** Inputs stored before the marks existed: a request ends where the next one
+    or a note appended by prompts.ts begins. */
+const UNMARKED_SECTION = new RegExp(`(?:^|\\n\\n)${REPAIR_HEADING}[\\s\\S]*?(?=\\n\\n(?:${REPAIR_HEADING}|Decision continuation for stage |Attempt \\d+ was cut by |The previous attempt of this stage \\(attempt \\d+\\) was )|$)`, "g");
+const REPLACED_REFUSAL = "[An earlier publication refusal stood here. The newest one follows.]";
 
-/** A producer's input with this repair request at its end. A producer that is
-    itself a repair carries the request it answered; that one is dropped, so
-    the text holds one refusal. */
-export function publicationRepairInput(input: string | null | undefined, request: string[]): string {
-  let own = input ?? "";
-  for (const section of REPAIR_SECTIONS) {
-    const at = own.search(section);
-    if (at !== -1) own = own.slice(0, at);
-  }
-  return [own, ...request].filter(Boolean).join("\n\n");
+export function publicationRefusalBlock(text: string): string {
+  const key = crypto.createHash("sha256").update(text).digest("hex").slice(0, 12);
+  return `[Publication refusal ${key}]\n${text}\n[End of publication refusal ${key}]`;
+}
+
+/** An attempt's input without the refusals it already answered. What was
+    appended after one stays: an operator's answer, a cut or a memory note. */
+export function withoutPublicationRefusals(input: string | null | undefined): string {
+  // Whole blocks go first: a refusal can quote a request heading, and reading
+  // that heading as an unmarked request would run past the end of its block.
+  return (input ?? "").replace(REPAIR_SECTION, "").replace(new RegExp(REFUSAL_BLOCK, "g"), REPLACED_REFUSAL)
+    .replace(UNMARKED_SECTION, "").replace(/^\n+/, "");
+}
+
+/** A producer's input with this repair request at its end, holding the newest
+    refusal and none of the older ones. */
+export function publicationRepairInput(input: string | null | undefined, request: string[], refusal: string): string {
+  return [withoutPublicationRefusals(input), ...request, publicationRefusalBlock(refusal)].filter(Boolean).join("\n\n");
+}
+
+/** The question an answered publication park carries into the next attempt:
+    why the lane parked, and the newest refusal in full. */
+export function publicationDecisionQuestion(stateDetail: string, refusal: { detail: string; full: string | null }): string {
+  return publicationRefusalBlock([stateDetail, publicationRefusalText({ ...refusal, detail: stateDetail.includes(refusal.detail) ? "" : refusal.detail }).trim()]
+    .filter(Boolean).join("\n\n"));
 }

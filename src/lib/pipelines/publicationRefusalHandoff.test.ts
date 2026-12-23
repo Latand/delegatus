@@ -1,6 +1,7 @@
 import { expect, test, fs, path, tickPipelines, rawPatchPipeline, realExec } from "./engine.fixture";
 import { current, fixture, isolatePublicationGit } from "./publicationRecovery.fixture";
 import { publicationFailurePhase } from "./publicationHistory";
+import { pipelineRevision } from "./store";
 
 isolatePublicationGit();
 
@@ -202,5 +203,88 @@ test("retry-stage after an unreachable producer hands over the refusal that is n
     const input = current().runs[0]!.attempts.at(-1)!.input ?? current().cursor!.input!;
     expect(input).toContain("src/work.ts:9 second refusal");
     expect(input).not.toContain("src/first.test.ts");
+  } finally { f.close(); }
+});
+
+type Lane = Awaited<ReturnType<typeof refusedLane>>;
+async function answered(f: Lane, answer: string) {
+  const lane = current(), attempt = lane.runs[0]!.attempts.at(-1)!;
+  const result = await rawPatchPipeline(lane.id, { action: "resolve-decision", clientRequestId: `answer-${attempt.n}`, answer,
+    expectedStageId: "build", expectedAttempt: attempt.n, expectedRevision: pipelineRevision(lane) }, f.h.ports);
+  expect(result.error).toBeUndefined();
+  return launched(f);
+}
+/** Runs the pending attempt and answers what it received. */
+async function launched(f: Lane) {
+  const before = f.h.spawnInputs.length;
+  await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+  expect(f.h.spawnInputs).toHaveLength(before + 1);
+  return received(f.h.spawnInputs.at(-1)!.prompt);
+}
+async function refusedAgain(f: Lane, output: string, n: number) {
+  f.advance(1_000);
+  f.print(output);
+  await f.commit(`repair ${n}`); await f.finish(n);
+}
+
+test("an operator's answer to a repair attempt reaches the attempt that repairs the next refusal", async () => {
+  const f = await refusedLane(refusal([assertion("first")]));
+  try {
+    await launched(f);
+    f.advance(1_000);
+    await tickPipelines([f.h.finish("/codex/stage-2.jsonl", "needs_decision", "Which format governs?")], f.h.ports);
+    const third = await answered(f, "ANSWER-FORMAT-B");
+    // That attempt still works on the first refusal.
+    expect(third).toContain("ANSWER-FORMAT-B");
+    expect(third).toContain(assertion("first"));
+    await refusedAgain(f, refusal([assertion("second")]), 3);
+    const fourth = await launched(f);
+    expect(fourth).toContain("ANSWER-FORMAT-B");
+    expect(fourth).toContain(assertion("second"));
+    expect(fourth).not.toContain("src/first.test.ts");
+  } finally { f.close(); }
+});
+
+test("answering a parked refusal hands over every NEW and FLAKY failure, and a later refusal replaces it but keeps the answer", async () => {
+  const long = Array.from({ length: 200 }, (_, n) => assertion(`case-${n}`));
+  const f = await refusedLane(refusal(long, [intermittent]));
+  try {
+    expect(current().state).toBe("needs_decision");
+    const second = await answered(f, "ANSWER-FIX-HERE");
+    for (const block of [...long, intermittent]) expect(second).toContain(block);
+    expect(second).toContain("ANSWER-FIX-HERE");
+    // The lane record keeps the bounded question.
+    expect(current().decisionAnswers!.at(-1)!.question.length).toBeLessThan(6_000);
+    await refusedAgain(f, refusal([assertion("later")]), 2);
+    const third = await launched(f);
+    expect(third).toContain(assertion("later"));
+    expect(third).toContain("ANSWER-FIX-HERE");
+    expect(third).not.toContain("src/case-");
+  } finally { f.close(); }
+});
+
+test("an answer after both producer repairs are spent carries the newest refusal and no older one", async () => {
+  const third = Array.from({ length: 150 }, (_, n) => assertion(`third-${n}`));
+  const f = await refusedLane(refusal([assertion("first")]));
+  try {
+    await launched(f);
+    await refusedAgain(f, refusal([assertion("second")]), 2);
+    await launched(f);
+    await refusedAgain(f, refusal(third, [intermittent]), 3);
+    await tickPipelines([], f.h.ports);
+    expect((await rawPatchPipeline(current().id, { action: "retry-stage" }, f.h.ports)).error).toContain("exhausted");
+    const text = await answered(f, "ANSWER-CONTINUE");
+    for (const block of [...third, intermittent]) expect(text).toContain(block);
+    expect(text).toContain("ANSWER-CONTINUE");
+    for (const old of ["src/first.test.ts", "src/second.test.ts"]) expect(text).not.toContain(old);
+  } finally { f.close(); }
+});
+
+test.each(["fatal: ROOT-CAUSE", "remote: ROOT-CAUSE", "To equal: ROOT-CAUSE", "(fail) ROOT-CAUSE", "error: failed to push ROOT-CAUSE",
+  "  To equal: ROOT-CAUSE", "  (fail) ROOT-CAUSE", "  pre-push: ROOT-CAUSE", "pre-push: ROOT-CAUSE"])("a diagnostic that continues with %p reaches the next attempt whole", async line => {
+  const block = `${line}\n  at AFTER-MARK\n${"stack frame\n".repeat(400)}  END-MARK`;
+  const f = await refusedLane(refusal([`NEW src/m.test.ts: suite > m\n  Diagnostic src/m.test.ts: git exited 128\n${block}`]));
+  try {
+    expect(await launched(f)).toContain(block);
   } finally { f.close(); }
 });

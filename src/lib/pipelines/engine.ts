@@ -180,7 +180,7 @@ import { equivalentConfig } from "@/lib/roles/equivalents";
 import { clampEffortToScale } from "@/lib/agent/efforts";
 import { isStagePromptContext, renderCutRetryInput, renderDecisionInput, renderOutOfMemoryRetryInput } from "./prompts";
 import { composeStageInput, composeStageMessage } from "./stageInput";
-import { publicationRefusalHandoff, publicationRefusalText, publicationRepairInput } from "./publicationRefusal";
+import { publicationDecisionQuestion, publicationRefusalHandoff, publicationRefusalText, publicationRepairInput, withoutPublicationRefusals } from "./publicationRefusal";
 import { composeCloudStageInput } from "./cloudStageInput";
 import { createStageInputExec } from "./stageInputExec";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
@@ -6891,8 +6891,7 @@ async function startPublicationProducerRepair(pipeline: Pipeline, stage: Pipelin
   pipeline.cursor!.activatedBy = worker.attempt.activatedBy ? { ...worker.attempt.activatedBy } : null;
   pipeline.cursor!.input = publicationRepairInput(worker.attempt.input, [
     `Publication repair round ${round} of ${PUBLICATION_PRODUCER_REPAIR_LIMIT}. The previous attempt passed; its committed work is preserved at the accepted head.`,
-    "Repair the following publication refusal using this stage's current instructions, commit the fix on this branch, then report the result:",
-    publicationRefusalText(refusal)]);
+    "Repair the following publication refusal using this stage's current instructions, commit the fix on this branch, then report the result:"], publicationRefusalText(refusal));
   recordHandLaunch(pipeline, actor, ports.now());
   const replacement = await newAttempt(pipeline, worker.stage, ports.now(), "unknown");
   if (!replacement) return "the publication repair producer run is missing";
@@ -18077,9 +18076,14 @@ async function resolveDecision(
   // Custody refused before completion. Retire it only after the producer checks
   // above, so its decision successor can follow the durable receipt lineage.
   if (custodyDecision) attempt.completedAt ??= decision.at;
+  // The record keeps the bounded question. The attempt that acts on the answer
+  // gets the newest refusal whole, read before its operation is dropped below.
+  const refused = publicationDecision && !custodyDecision ? await publicationRefusalHandoff(pipeline, attempt, decision.question) : null;
   // Keep the original report and worktree. A fresh identity owns the continuation.
   setCursorState(pipeline, stage.id, "pending");
-  pipeline.cursor!.input = renderDecisionInput(attempt.input, decision);
+  pipeline.cursor!.input = refused?.refused
+    ? renderDecisionInput(withoutPublicationRefusals(attempt.input), { ...decision, question: publicationDecisionQuestion(decision.question, refused) })
+    : renderDecisionInput(attempt.input, decision);
   recordHandLaunch(pipeline, actor, decision.at);
   const next = (await newAttempt(pipeline, stage, ports.now()))!;
   next.accounting!.repeatReason = req.repeatReason ?? "unknown";
@@ -19645,8 +19649,7 @@ async function applyPipelinePatch(
           setCursorState(pipeline, stage.id, "pending");
           pipeline.cursor!.input = publicationRepairInput(attempt.input, [
             "The previous attempt passed and its committed work is preserved at the accepted head. Its producer could not complete publication repair.",
-            "Repair the following publication refusal using this stage's current instructions, then report the result:",
-            publicationRefusalText(refusal)]);
+            "Repair the following publication refusal using this stage's current instructions, then report the result:"], publicationRefusalText(refusal));
           recordHandLaunch(pipeline, actor, ports.now());
           await newAttempt(pipeline, stage, ports.now(), req.repeatReason ?? "unknown");
           pipeline.state = "running";

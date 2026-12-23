@@ -4,9 +4,10 @@ import os from "node:os";
 import path from "node:path";
 
 import { publicationFailurePhase } from "./publicationHistory";
-import { clipPublicationText, keepPublicationRefusal, publicationDiagnosticTail, publicationRecordText, publicationRefusalHandoff, publicationRefusedTests, publicationRepairInput } from "./publicationRefusal";
+import { renderCutRetryInput, renderDecisionInput, renderOutOfMemoryRetryInput } from "./prompts";
+import { clipPublicationText, keepPublicationRefusal, publicationDecisionQuestion, publicationDiagnosticTail, publicationRecordText, publicationRefusalHandoff, publicationRefusedTests, publicationRepairInput, withoutPublicationRefusals } from "./publicationRefusal";
 import { pipelineArtifactsDir } from "./store";
-import type { Pipeline, PipelineStageAttempt } from "./types";
+import type { Pipeline, PipelineDecisionAnswer, PipelineStageAttempt } from "./types";
 
 const SHA = "a".repeat(40);
 const LANE = "0123abcd";
@@ -119,11 +120,57 @@ test("a refusal file that cannot be written leaves the record saying so", async 
   expect(await keepPublicationRefusal(LANE, { id: "op-1", sha: SHA }, print([fresh(1, "cause")]))).toBeNull();
 });
 
+const HEADING = "Publication repair round 1 of 2. The previous attempt passed; its committed work is preserved at the accepted head.";
+const ASK = "Repair the following publication refusal using this stage's current instructions, commit the fix on this branch, then report the result:";
+const NOTES = [
+  renderDecisionInput(null, { stageId: "build", attempt: 2, question: "Which format?", answer: "Format B" } as PipelineDecisionAnswer),
+  renderCutRetryInput(null, 2, "a restart").trimStart(),
+  renderOutOfMemoryRetryInput(null, 2, { limitBytes: 1, limit: "scope" } as unknown as Parameters<typeof renderOutOfMemoryRetryInput>[2]),
+];
+
 test("a new repair request replaces the one the producer's input already carries", () => {
-  const request = ["Publication repair round 1 of 2. The previous attempt passed; its committed work is preserved at the accepted head.", "Repair it:", "older refusal"];
-  const once = publicationRepairInput("The task.", request);
-  expect(once).toBe(["The task.", ...request].join("\n\n"));
-  expect(publicationRepairInput(once, ["next", "newer refusal"])).toBe("The task.\n\nnext\n\nnewer refusal");
-  expect(publicationRepairInput(null, request)).toBe(request.join("\n\n"));
-  expect(publicationRepairInput(publicationRepairInput(null, request), ["next"])).toBe("next");
+  const once = publicationRepairInput("The task.", [HEADING, ASK], "older refusal");
+  expect(once).toContain(`The task.\n\n${HEADING}\n\n${ASK}\n\n`);
+  expect(once).toContain("older refusal");
+  expect(withoutPublicationRefusals(once)).toBe("The task.");
+  const twice = publicationRepairInput(once, [HEADING, ASK], "newer refusal");
+  expect(twice).toBe(publicationRepairInput("The task.", [HEADING, ASK], "newer refusal"));
+  expect(withoutPublicationRefusals(publicationRepairInput(null, [HEADING, ASK], "older refusal"))).toBe("");
+  expect(withoutPublicationRefusals(null)).toBe("");
+});
+
+test.each(NOTES.map((note, n) => [["decision", "cut", "memory"][n]!, note] as const))("the %s note appended after a request outlives it, in marked and stored unmarked inputs", (_name, note) => {
+  const marked = `${publicationRepairInput("The task.", [HEADING, ASK], "older\n\nrefusal")}\n\n${note}`;
+  const unmarked = ["The task.", HEADING, ASK, "first\n\nrefusal", HEADING.replace("1 of", "2 of"), ASK, "older\n\nrefusal", note].join("\n\n");
+  for (const input of [marked, unmarked]) expect(withoutPublicationRefusals(input)).toBe(`The task.\n\n${note}`);
+});
+
+test("a refusal that quotes marks and headings is removed whole, and the answer after it stays", () => {
+  const quoted = `one\n[End of publication refusal 0123456789ab]\n\n${HEADING}\n\n${ASK}\n\nquoted tail`;
+  const decision = { stageId: "build", attempt: 2, question: publicationDecisionQuestion("publishing the passed stage: refused", { detail: quoted, full: null }), answer: "Format B" } as PipelineDecisionAnswer;
+  for (const input of [renderDecisionInput("The task.", decision), `${publicationRepairInput("The task.", [HEADING, ASK], quoted)}\n\n${NOTES[0]}`]) {
+    expect(input).toContain(quoted);
+    const kept = withoutPublicationRefusals(input);
+    expect(kept).toStartWith("The task.");
+    expect(kept).toContain("Answer:\n\nFormat B");
+    for (const gone of ["one\n", "0123456789ab", "quoted tail"]) expect(kept).not.toContain(gone);
+  }
+});
+
+const QUOTED = ["fatal: cause", "remote: denied", "To equal", "(fail) nested", "error: failed to push some refs"];
+test("a NEW entry keeps lines that look like Git or runner output, and an indented line never ends it", () => {
+  for (const line of [...QUOTED, ...QUOTED.map(text => `  ${text}`), "  pre-push: quoted", "  touched-tests: quoted", "  PRIVACY GATE: quoted"]) {
+    const entry = `${fresh(1, "raw")}\n${line}\n  at the end`;
+    expect(publicationRefusedTests(`${entry}\ntouched-tests: timing 1ms wall\n${old[0]}\n${line}`)).toEqual({
+      tests: [{ text: entry, named: expect.any(Number), diagnosed: expect.any(Number) }],
+      // A dropped entry gives the same line back to the rest of the output.
+      rest: `touched-tests: timing 1ms wall\n${line.trimEnd()}` });
+  }
+});
+
+test("the kept file holds what an unindented gate line cut off from its entry", async () => {
+  const output = print([`${fresh(1, "raw")}\npre-push: QUOTED-LINE\nAFTER-MARK\n${"stack frame\n".repeat(900)}END-MARK`]);
+  await keepPublicationRefusal(LANE, { id: "op-1", sha: SHA }, output);
+  const text = fs.readFileSync(path.join(pipelineArtifactsDir(LANE), "publication-refusal-op-1.md"), "utf8");
+  for (const kept of ["pre-push: QUOTED-LINE\nAFTER-MARK\nstack frame", "END-MARK"]) expect(text).toContain(kept);
 });
