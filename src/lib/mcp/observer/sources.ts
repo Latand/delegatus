@@ -5,6 +5,7 @@ import { McpToolRefusal } from "@/lib/mcp/server";
 import { recordedProjectRemote } from "@/lib/projects/aliases";
 import type { TeamStore } from "@/lib/team/store";
 import { memberTranscriptProject, workspaceScope } from "@/lib/team/workspaceAccess";
+import { workspaceRecordsFor } from "@/lib/team/workspaceRecords";
 
 import type { ObserverPrincipal, ObserverSources } from "./tools";
 
@@ -18,13 +19,15 @@ import type { ObserverPrincipal, ObserverSources } from "./tools";
 /**
  * The member's reach for one request, read fresh from the team store:
  * `workspaceScope(member).access()` decides every project. `canAct` is never
- * consulted, because nothing here acts.
+ * consulted, because nothing here acts. `records` is the reader every HTTP
+ * route projects a member's records with, so both surfaces answer the same.
  */
 export function observerPrincipal(store: TeamStore, memberId: string): ObserverPrincipal {
   const scope = workspaceScope(store, memberId);
   return {
     memberId,
     owner: scope.owner,
+    records: workspaceRecordsFor(scope),
     allows: (project) => scope.access(project) !== "none",
     /* The seat transcript route's rule: the owner, or a member who can read
        the project's files, and never the Legatus seat, whose records quote
@@ -79,9 +82,13 @@ export function productionObserverSources(): ObserverSources {
       liveSeat: row.liveSeat, openTaskCount: row.openTaskCount })),
     listTasks: async (args) => (await paths()).call("list_tasks", args),
     getTask: async (args) => (await paths()).call("get_task", args),
-    needsYou: async (project, cursor) => {
-      const { readNeedsYou } = await import("@/lib/attention/needsYouRead");
-      return { ...await readNeedsYou(project, cursor ? { cursor } : {}) } as unknown as Record<string, unknown>;
+    workLinks: async (task, records) => {
+      const [{ taskWorkLinks }, { loadPipelinesForList }] = await Promise.all([import("@/lib/forge/resolve"), import("@/lib/pipelines/store")]);
+      return taskWorkLinks(task, records.lanes(loadPipelinesForList()));
+    },
+    needsYou: async (project, cursor, records) => {
+      const [{ readNeedsYou }, { needsYouSources }] = await Promise.all([import("@/lib/attention/needsYouRead"), import("@/lib/team/workspaceNeedsYou")]);
+      return { ...await readNeedsYou(project, cursor ? { cursor } : {}, "panel", needsYouSources(records)) } as unknown as Record<string, unknown>;
     },
     tasks: async () => (await import("@/lib/tasks/store")).loadTasksForList(),
     legatusDecisions: async (limit, before) => (await import("@/lib/prototypeReview/legatusDecisions")).readLegatusDecisions(limit, before),

@@ -4,6 +4,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import { loadTasksForList } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 
+import { assignmentReader } from "./conversationProjects";
 import { memberAccounts, type MemberAccounts } from "./memberAccounts";
 import type { workspaceScope } from "./workspaceAccess";
 import { requestWorkspaceScope } from "./workspaceRoute";
@@ -20,6 +21,9 @@ import { requestWorkspaceScope } from "./workspaceRoute";
  * was read.
  */
 
+/** Whether these are a member's records. Everyone else reads every record as stored. */
+export const restricted = (records: WorkspaceRecords): boolean => records !== unrestricted;
+
 type Scope = ReturnType<typeof workspaceScope>;
 
 export interface WorkspaceRecords {
@@ -27,6 +31,8 @@ export interface WorkspaceRecords {
   reads(project: string | null | undefined): boolean;
   tasks(rows: readonly BoardTask[]): readonly BoardTask[];
   lanes(rows: readonly Pipeline[]): readonly Pipeline[];
+  /** Of these lane ids, the ones the caller reads. */
+  laneIds(ids: readonly string[]): string[];
   /** A task as the caller reads it. */
   task<T extends BoardTask>(task: T): T;
   /** A lane as the caller reads it, the server's own evidence left out. */
@@ -41,7 +47,7 @@ export interface WorkspaceRecordSources {
   lanes: () => readonly Pipeline[];
 }
 
-const stored: WorkspaceRecordSources = { tasks: () => loadTasksForList(), lanes: () => loadPipelinesForList() };
+export const storedRecords: WorkspaceRecordSources = { tasks: () => loadTasksForList(), lanes: () => loadPipelinesForList() };
 
 const EVERY_ACCOUNT: MemberAccounts = { shows: () => true, sentence: text => text, project: value => value };
 
@@ -49,13 +55,14 @@ const unrestricted: WorkspaceRecords = {
   reads: () => true,
   tasks: rows => rows,
   lanes: rows => rows,
+  laneIds: ids => [...ids],
   task: task => task,
   lane: publicProvisioningPipeline,
   accounts: () => EVERY_ACCOUNT,
   answer: (_project, value) => value,
 };
 
-export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecordSources = stored): WorkspaceRecords {
+export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecordSources = storedRecords): WorkspaceRecords {
   if (!scope || scope.owner) return unrestricted;
   const access = new Map<string | null, boolean>();
   const reads = (project: string | null | undefined): boolean => {
@@ -69,36 +76,19 @@ export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecor
     if (!views.has(key)) views.set(key, memberAccounts(key));
     return views.get(key)!;
   };
-  let foreignTasks: ReadonlySet<string> | null = null;
-  const foreignTask = (id: string): boolean => (foreignTasks ??= new Set(sources.tasks().filter(task => !reads(task.project)).map(task => task.id))).has(id);
-  /* The lanes out of reach: their ids, and per task the conversations they
-     put on it as assignments. */
-  let foreignLanes: { ids: ReadonlySet<string>; conversations: ReadonlyMap<string, ReadonlySet<string>> } | null = null;
-  const foreign = () => {
-    if (foreignLanes) return foreignLanes;
-    const ids = new Set<string>();
-    const conversations = new Map<string, Set<string>>();
-    for (const lane of sources.lanes()) {
-      if (reads(lane.project)) continue;
-      ids.add(lane.id);
-      const held = lane.runs.flatMap(run => run.attempts.flatMap(attempt => [attempt.conversationId, attempt.agentPath, attempt.launchId]));
-      for (const task of lane.taskIds ?? []) {
-        const known = conversations.get(task) ?? new Set<string>();
-        for (const id of held) if (id) known.add(id);
-        conversations.set(task, known);
-      }
-    }
-    return foreignLanes = { ids, conversations };
-  };
+  /* An id is named only when its record was read and is in reach: a list may
+     leave records out, so an id it does not hold says nothing of its project. */
+  let taskIds: ReadonlySet<string> | null = null;
+  const readableTask = (id: string): boolean => (taskIds ??= new Set(sources.tasks().filter(task => reads(task.project)).map(task => task.id))).has(id);
+  let lanes: ReadonlySet<string> | null = null;
+  const readableLane = (id: string): boolean => (lanes ??= new Set(sources.lanes().filter(lane => reads(lane.project)).map(lane => lane.id))).has(id);
+  const readableAssignment = assignmentReader(reads);
   return {
     reads, accounts,
     tasks: rows => rows.filter(task => reads(task.project)),
     lanes: rows => rows.filter(lane => reads(lane.project)),
-    task(task) {
-      const held = task.assignments.length ? foreign().conversations.get(task.id) : undefined;
-      const assignments = held ? task.assignments.filter(row => ![row.conversationId, row.path, row.launchId].some(id => id && held.has(id))) : task.assignments;
-      return { ...task, assignments: accounts(task.project).project(assignments) };
-    },
+    laneIds: ids => ids.filter(readableLane),
+    task: task => ({ ...task, assignments: accounts(task.project).project(task.assignments.filter(readableAssignment)) }),
     lane(lane) {
       const view = accounts(lane.project);
       const seen = view.project(publicProvisioningPipeline(lane));
@@ -109,11 +99,11 @@ export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecor
         ...seen,
         // The lane's own line speaks of the stage it stands on.
         stateDetail: typeof lane.stateDetail === "string" ? view.sentence(lane.stateDetail, engine ?? null) : lane.stateDetail,
-        taskIds: (lane.taskIds ?? []).filter(id => !foreignTask(id)),
-        ...(lane.finishesTaskIds ? { finishesTaskIds: lane.finishesTaskIds.filter(id => !foreignTask(id)) } : {}),
-        ...(lane.taskFinishes ? { taskFinishes: lane.taskFinishes.filter(row => !foreignTask(row.taskId)) } : {}),
-        ...(lane.taskFinishWaits ? { taskFinishWaits: lane.taskFinishWaits.filter(row => !foreignTask(row.taskId))
-          .map(row => ({ ...row, open: row.open.filter(id => !foreign().ids.has(id)) })) } : {}),
+        taskIds: (lane.taskIds ?? []).filter(id => readableTask(id)),
+        ...(lane.finishesTaskIds ? { finishesTaskIds: lane.finishesTaskIds.filter(id => readableTask(id)) } : {}),
+        ...(lane.taskFinishes ? { taskFinishes: lane.taskFinishes.filter(row => readableTask(row.taskId)) } : {}),
+        ...(lane.taskFinishWaits ? { taskFinishWaits: lane.taskFinishWaits.filter(row => readableTask(row.taskId))
+          .map(row => ({ ...row, open: row.open.filter(readableLane) })) } : {}),
       };
     },
     answer: (project, value) => accounts(project).project(value),

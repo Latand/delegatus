@@ -298,6 +298,17 @@ export const WORKSPACE_ROUTES = {
   "/api/workflows": "owner",
   "/api/workflows/[id]": "owner"
 } as const;
+
+/** Routes that hand on a seat, a conversation, a launch or a control receipt
+ * whole, any of which can name the account it runs on. The workspace gate takes
+ * the accounts a member may not read out of every answer of theirs; a new route
+ * of this kind is listed here. */
+export const ACCOUNT_ANSWER_ROUTES: ReadonlySet<string> = new Set<keyof typeof WORKSPACE_ROUTES>([
+  "/api/conversation-host", "/api/conversations/[conversationId]/migration",
+  "/api/orchestrator/message", "/api/orchestrator/rotate", "/api/orchestrator/seat", "/api/orchestrator/seat/status",
+  "/api/runtime/answer", "/api/runtime/inject", "/api/runtime/interrupt", "/api/runtime/queue", "/api/runtime/send", "/api/runtime/steer",
+  "/api/spawn", "/api/tasks/[id]/send", "/api/tmux",
+]);
 export type WorkspaceRouteDecision = typeof WORKSPACE_ROUTES[keyof typeof WORKSPACE_ROUTES];
 
 export function workspaceRouteDecision(pathname: string): WorkspaceRouteDecision {

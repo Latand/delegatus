@@ -1,6 +1,6 @@
 import type { FileEntry, FilesResponse } from "@/lib/types";
 import type { RuntimeEvent, RuntimeSnapshot } from "@/lib/runtime/contracts";
-import { workspaceRecordsFor } from "./workspaceRecords";
+import { storedRecords, workspaceRecordsFor } from "./workspaceRecords";
 import { workspaceConversationResolver } from "./workspaceRoute";
 import type { workspaceScope } from "./workspaceAccess";
 
@@ -12,13 +12,8 @@ export function memberFile(row: FileEntry, accounts: MemberAccounts): FileEntry 
   const { spawn, launch, rateLimit, switchHold, migration, predecessorLabel } = row;
   if (!spawn && !launch && !rateLimit && !switchHold && !migration && !predecessorLabel) return row;
   const shown = { ...row, ...accounts.project({ spawn, launch, rateLimit, switchHold, migration }, row.engine) };
-  // These labels are account ids.
+  // This label is an account id.
   if (predecessorLabel && !accounts.shows(row.engine, predecessorLabel)) delete shown.predecessorLabel;
-  if (shown.migration) {
-    const { targetLabel, sourceLabel } = shown.migration;
-    if (targetLabel && !accounts.shows(row.engine, targetLabel)) delete shown.migration.targetLabel;
-    if (sourceLabel && !accounts.shows(row.engine, sourceLabel)) delete shown.migration.sourceLabel;
-  }
   return shown;
 }
 
@@ -26,7 +21,10 @@ export function memberFile(row: FileEntry, accounts: MemberAccounts): FileEntry 
 export function workspaceFiles(scope: Scope, source: FilesResponse): FilesResponse {
   if (scope.owner) return source;
   const allowed = (project: string | null | undefined) => scope.access(project) !== "none";
-  const records = workspaceRecordsFor(scope, { tasks: () => source.tasks, lanes: () => source.pipelines });
+  const records = workspaceRecordsFor(scope, {
+    // The payload leaves out hidden, closed and archived records.
+    tasks: () => [...source.tasks, ...storedRecords.tasks()], lanes: () => [...source.pipelines, ...storedRecords.lanes()],
+  });
   const files = source.files.filter(row => allowed(row.project)).map(row => memberFile(row, records.accounts(row.project)));
   const paths = new Set(files.map(row => row.path));
   const ids = new Set(files.flatMap(row => row.conversationId ? [row.conversationId] : []));

@@ -16,6 +16,8 @@ type Row = Record<string, unknown>;
 const ACCOUNT_ID = /^(?:account|accountId|accountOverride|\w+AccountId|\w+AccountPin)$/;
 const ACCOUNT_IDS = /^(?:\w+AccountIds|\w+Accounts|accountHolds)$/;
 const RESETS = new Set(["resetsAt", "resetAt", "resetLabel"]);
+/** The name shown for the account beside it. */
+const ACCOUNT_LABEL = /^(?:account|source|target)Label$/;
 /** What an agent or a person wrote. The member may read it as it stands. */
 const AUTHORED = new Set(["report", "verdict", "stageReports", "decisionAnswers", "handoff",
   // The same in a runtime session, its attentions and its events.
@@ -24,7 +26,8 @@ const AUTHORED = new Set(["report", "verdict", "stageReports", "decisionAnswers"
 const CONTROLLER_TEXT = new Set(["stateDetail", "detail", "parkDetail", "summary", "error", "failure", "reason", "pendingReason", "outcome", "lastFailure", "lastWriterFailure"]);
 
 const engineOf = (row: Row): string | null => {
-  for (const holder of [row, row.effectiveRole, row.sessionKey, row.role] as (Row | null | undefined)[]) {
+  // An answer about one conversation or seat speaks of that one's engine.
+  for (const holder of [row, row.effectiveRole, row.sessionKey, row.role, row.conversation, row.seat] as (Row | null | undefined)[]) {
     if (holder && typeof holder === "object" && typeof holder.engine === "string") return holder.engine;
   }
   return null;
@@ -74,6 +77,7 @@ export function memberAccounts(project: string | null | undefined): MemberAccoun
     const unlisted = pool(engine) === null;
     let out = text
       .replace(/(waiting for [^;]*?) on account ([^;]+?)((?: to reset at \S+?)?(?: \([^;)]*\))?)(?=;|$)/g, (all, head: string, name: string) => named(engine, name) ? all : head)
+      .replace(/\bthe switch to (\S+)(?= is already applying)/g, (all, name: string) => named(engine, name) ? all : "the switch")
       .replace(/waiting for account ([^;]+?) (?:to reset at [^;\s]+|until a new reading shows capacity)/g, (all, name: string) => named(engine, name) ? all : "waiting for an account")
       .replace(/\b(claude|codex|copilot|antigravity) account ([^\s,]+)(?=,| (?:is|cannot|which)\b)/gi, (all, of: string, name: string) => named(of.toLowerCase(), name) ? all : `${all.slice(0, of.length)} account`)
       .replace(/\b(account) "([^"]+)"/gi, (all, word: string, name: string) => named(engine, name) ? all : word)
@@ -101,10 +105,15 @@ export function memberAccounts(project: string | null | undefined): MemberAccoun
     const conceals = typeof primary === "string" ? hides(primary) : ids.length ? pool(own) === null : concealed;
     const out: Row = {};
     for (const [key, item] of Object.entries(row)) {
+      // A seat keeps a fingerprint of the login it started on; no member reads it.
+      if (key === "authCredentialBaseline") continue;
       if (AUTHORED.has(key)) out[key] = item;
+      // A reseat's answer names the account it chose as `targetId`.
+      else if (key === "targetId" && "targetLabel" in row) out[key] = hides(item) ? null : item;
       else if (typeof item === "string") {
+        if (ACCOUNT_LABEL.test(key)) { if (named(own, item)) out[key] = item; }
         // The one id its readers take as text: they show no name for "".
-        if (ACCOUNT_ID.test(key)) out[key] = !hides(item) ? item : key === "targetAccountId" ? "" : null;
+        else if (ACCOUNT_ID.test(key)) out[key] = !hides(item) ? item : key === "targetAccountId" ? "" : null;
         else if (key === "accountRef") out[key] = item === "unknown" || !hides(item.replace(/^managed:/, "")) ? item : "unknown";
         else if (conceals && RESETS.has(key)) out[key] = null;
         else out[key] = CONTROLLER_TEXT.has(key) ? sentence(item, own) : item;

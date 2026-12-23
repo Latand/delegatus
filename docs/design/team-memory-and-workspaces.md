@@ -825,12 +825,27 @@ was joined into them. `src/lib/team/workspaceRecords.ts` decides both for one
 request: a route that reads the installation's tasks or lanes passes them
 through it before joining, and passes the record it answers through `task` or
 `lane`. A lane or a task the reader cannot reach contributes no link, id or
-conversation. The same reader applies the account list
+conversation; an id whose record the lists leave out counts as out of reach.
+A task's assignment is judged by the project of its own conversation
+(`src/lib/team/conversationProjects.ts`), because the lane that put it there may
+since have closed, been archived or gone, and a conversation no record places
+is withheld. The observer tools of the OAuth connection carry the same reader on
+their principal and read what waits on the owner from the same sources as the
+panel. A «Готово» row is stored once for the installation with the words, icon
+and picture of whichever task its lane carries. A member's copy
+(`src/lib/team/workspaceDone.ts`) takes its words and icon from the tasks they
+read, and once any task of the row is out of reach it shows no picture, since
+the store does not say whose picture it is. `/api/image?done=` serves a picture
+only where that copy shows one. The same reader applies the account list
 (`src/lib/team/memberAccounts.ts`): an account id, its label, its hold and its
 reset time appear in a lane, a flow, a conversation row, a runtime session or
 event, the seat's status, the attach command and the project's cloud accounts
 only when the project's list holds the account; a project with no list shows a
-member none. The owner, a solo install and an unrestricted agent read every
+member none. Routes that hand on a seat, a conversation, a launch or a
+control receipt whole are listed in `ACCOUNT_ANSWER_ROUTES`
+(`src/lib/team/workspaceRoutes.ts`), and `workspaceRoute` applies the list to
+every answer of theirs, refusals included; no member reads the fingerprint a
+seat keeps of its login. The owner, a solo install and an unrestricted agent read every
 record as stored. Two things stay: a waiting lane's own next try
 (`resumeAt`), and the path of a transcript the member may open.
 

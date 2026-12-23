@@ -11,11 +11,11 @@ import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
 import { memberTranscriptProject, workspaceScope } from "./workspaceAccess";
 import type { ImageReach } from "./workspaceExecution";
+import { ACCOUNT_ANSWER_ROUTES } from "./workspaceRoutes";
 import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess } from "./workspacePrincipal";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
-import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
 
 type Scope = ReturnType<typeof workspaceScope>;
 type Context = { params?: Promise<Record<string, string>> };
@@ -57,27 +57,8 @@ export function requestWorkspaceScope(request: Request): Scope | null {
 
 /** Resolve authority from persisted ownership before accepting a caller's hint. */
 export async function workspaceConversationResolver(options?: { skipColdKeyInitialization?: boolean }): Promise<(identity: string) => string | null> {
-  const [{ agentRegistry }, { conversationProjectKey }, { conversationCatalogEntry }] = await Promise.all([
-    import("@/lib/agent/registry"), import("@/lib/accounts/conversationProject"), import("@/lib/scanner/conversationCatalog"),
-  ]);
-  return identity => {
-    if (openCodeSessionId(identity)) {
-      const entry = conversationCatalogEntry(identity);
-      return entry?.engine === "opencode" ? entry.project : null;
-    }
-    const registry = agentRegistry();
-    if (identity.startsWith("spawn:")) {
-      const receipt = registry.spawnReceipt(identity.slice(6));
-      const owner = receipt ? registry.conversation(receipt.conversationId, options) : null;
-      return receipt ? conversationProjectKey(owner?.projectOwnership, receipt.launchProfile) : null;
-    }
-    const conversation = identity.startsWith("conversation_")
-      ? registry.conversation(identity as `conversation_${string}`, options)
-      : registry.conversationForPath(identity, options);
-    const profile = conversation?.generations.at(-1)?.launchProfile ?? registry.launchProfileForPath(identity, options);
-    const entry = conversationCatalogEntry(identity);
-    return conversationProjectKey(conversation?.projectOwnership, profile, entry ? { project: entry.project } : {});
-  };
+  const { conversationProjectOf } = await import("./conversationProjects");
+  return identity => conversationProjectOf(identity, options);
 }
 
 export async function workspaceConversationProject(identity: string): Promise<string | null> {
@@ -222,7 +203,12 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     }
     if ((key === "keys" && route === "/api/attention/done") || (key === "done" && route === "/api/image")) {
       const { readDoneRows } = await import("@/lib/done/store");
-      projects.push(readDoneRows().find(row => row.key === value)?.project ?? null);
+      const row = readDoneRows().find(row => row.key === value) ?? null;
+      if (key === "done" && row) {
+        // The picture is served where the caller's own copy of the row shows it.
+        const [{ readableDoneItem }, { workspaceRecords }] = await Promise.all([import("./workspaceDone"), import("./workspaceRecords")]);
+        projects.push(readableDoneItem(workspaceRecords(request), row)?.frame ? row.project : null);
+      } else projects.push(row?.project ?? null);
     }
     if (key === "path" && ["/api/artifact", "/api/image"].includes(route)) {
       const { realpath } = await import("node:fs/promises");
@@ -343,6 +329,19 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
   return projects;
 }
 
+/** A member's JSON answer without the accounts their project's list does not
+ * hold. One place for every route in `ACCOUNT_ANSWER_ROUTES`, whichever of its
+ * branches answered; an answer about several projects keeps what all of them list. */
+async function withoutUnlistedAccounts(response: Response, projects: readonly (string | null)[]): Promise<Response> {
+  if (!response.headers.get("content-type")?.includes("application/json")) return response;
+  const { memberAccounts } = await import("./memberAccounts");
+  let body: unknown = await response.json();
+  for (const project of new Set(projects)) body = memberAccounts(project).project(body);
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  return NextResponse.json(body, { status: response.status, headers });
+}
+
 /** Collections with a project field are filtered before encoding, never by client selection. */
 export function filterWorkspaceRows<T extends { project?: string | null }>(scope: Scope | null, rows: readonly T[]): T[] {
   return scope && !scope.owner ? rows.filter(row => scope.access(row.project) !== "none") : [...rows];
@@ -405,7 +404,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
       }
       try {
         const before = read ? scopeSignature(scope) : null;
-        const response = await invoke(request, ...args);
+        const response = ACCOUNT_ANSWER_ROUTES.has(route) ? await withoutUnlistedAccounts(await invoke(request, ...args), projects) : await invoke(request, ...args);
         if (read && before !== scopeSignature(requestWorkspaceScope(request))) {
           await response.body?.cancel();
           return workspaceDenied("route-response-authority");
