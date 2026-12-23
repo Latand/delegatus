@@ -13,6 +13,7 @@ import { deferredControllerCapacityLanes, pipelineControllerJobLanes, reportProv
 import { withControllerPipelineScope } from "./controllerScope";
 import { requestPipelineTick } from "./controllerSignal";
 import { advanceProvisioningJob, hasSupersededProvisioningJob, provisioningDueAt, startExcludedProvisioningPass } from "./provisioningJob";
+import type { Pipeline, PipelineStageAttempt } from "./types";
 import { pipelineStopReadLanes, runControllerStopReadLane } from "./controllerStopRead";
 import { controllerAttemptWindow, controllerOtherTerminalHosts, controllerPipelineVersion, deferPipelineControllerWork, acknowledgePipelineControllerWork, findControllerPipeline, recordPipelineControllerSelection, selectPipelineControllerWork, pipelineControllerReady, PipelineStoreError } from "./store";
 
@@ -28,6 +29,16 @@ const owner = globalThis as typeof globalThis & { __llvPipelineControllerPass?: 
   __llvParkedLaneSweeps?: Map<string, { version: string; seen: number; deadline: number; retry: boolean }> };
 const parkedLaneSweeps = owner.__llvParkedLaneSweeps ??= new Map();
 const PARKED_LANE_SWEEPS_MAX = 4096;
+
+/** Whether evidence that writes no row can still move a parked lane: the lock an
+ * answered decision waits for, a late verdict after its recovery gave up, or an
+ * allowed account that is added, logs in or regains capacity. */
+function awaitsUnwrittenEvidence(lane: Pipeline, attempt: PipelineStageAttempt | undefined): boolean {
+  if (lane.remoteAction?.state === "pending") return true;
+  if (lane.state !== "needs_decision" || !attempt || attempt.verdict) return false;
+  return attempt.verdictRecovery?.state === "exhausted"
+    || ["usage_limit", "auth_required"].includes(attempt.providerWait?.condition.kind ?? "");
+}
 
 const pendingLanes = () => [...new Set([...pipelineControllerJobLanes(), ...pipelineStopReadLanes()])];
 
@@ -126,8 +137,9 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           // A parked lane rests only once every attempt has been in a window
           // since its last change. Until then it stays in the ordinary walk, and
           // the deadlines of the windows already seen are kept for its rest.
-          // Three kinds of work have no write to wake a resting lane, so they
-          // keep it in the walk: a retry one of its windows asked for (a
+          // Four kinds of work have no write to wake a resting lane, so they
+          // keep it in the walk: evidence the engine can still recover the lane
+          // from (awaitsUnwrittenEvidence), a retry one of its windows asked for (a
           // withdrawal or a stop that failed), a suspended attempt, whose host
           // each pass stops again if a queued continuation or message revived
           // it, and a finished attempt's host that is not proven gone: a reap
@@ -139,7 +151,7 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           const retry = sweep.retry || retryAsked;
           const suspended = !fresh?.hiddenAt && Boolean(attempt?.suspension) && !attempt?.report && !attempt?.verdict
             && ["running", "needs_decision"].includes(attempt?.state ?? "");
-          const settled = parked && seen >= total && !retry && !suspended;
+          const settled = parked && seen >= total && !retry && !suspended && !awaitsUnwrittenEvidence(fresh, attempt);
           const hostsPending = settled && (Boolean(fresh?.unconfirmedHosts?.length)
             || Boolean(fresh?.terminalReap) && !fresh?.terminalReap?.settledAt
               && await awaitLeasedOperation("controllerOtherTerminalHosts", () => controllerOtherTerminalHosts(item.row_key, [])));
