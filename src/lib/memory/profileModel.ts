@@ -5,7 +5,7 @@ import { MemoryProfileError, OVERALL_SCOPE, profilePrompt, profileSchema, type P
 import type { Locale } from "@/lib/i18n/core";
 
 // The approved model is pinned; catalogue absence must never select an older model.
-export const MEMORY_PROFILE_MODEL = "claude-opus-5-5";
+export const MEMORY_PROFILE_MODEL = "claude-opus-5-6";
 export const MEMORY_PROFILE_FALLBACK_MODEL = "claude-haiku-5-5";
 export type ProfileResult = Pick<JsonAnswer, "answer" | "model">;
 export type ProfileCaller = (input: ProfileInput, locale: Locale) => Promise<ProfileResult>;

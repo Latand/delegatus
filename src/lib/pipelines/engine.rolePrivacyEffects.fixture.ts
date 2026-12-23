@@ -1,4 +1,5 @@
 import "./engineEnvironment.fixture";
+import { fixtureCommand } from "@/lib/testing/fixtureCommand";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
@@ -11,6 +12,7 @@ import { shutdownTaskPageWorker } from "@/lib/links/taskPageWorker";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { StructuredDeliveryQueue } from "@/lib/runtime/structuredDeliveryQueue";
+import { setStructuredDeliveryKick } from "@/lib/runtime/structuredDeliverySignal";
 import type { QueueEntry } from "@/lib/runtime/engineHost";
 import { StructuredInitialMessageTimeoutError, type SpawnedStructuredHost } from "@/lib/runtime/structuredSpawn";
 import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
@@ -41,7 +43,23 @@ export const rolePrivacyEffectScenarios = ["preparation-codex", "preparation-cla
   ...["refused-writer", "refused-unregister", "queued", "delivering", "uncertain", "unverified", "prehost", "writer", "unregister", "release", "native", "late-native", "unreadable", "reaper", "retry-twice", "retry-uncertain", "retry-twice-native", "retry-uncertain-native", "retry-twice-late-native"].flatMap(mode =>
     ["codex", "claude"].map(engine => `unsettled-${mode}-${engine}`))] as const;
 
+function track<T>(into: Promise<unknown>[], promise: Promise<T>): Promise<T> {
+  into.push(promise);
+  return promise;
+}
+
 export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): void {
+  const hostProcesses = new Set<Bun.Subprocess>();
+  async function stopHosts() {
+    const results = await Promise.allSettled([...hostProcesses].map(async child => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await child.exited;
+      hostProcesses.delete(child);
+    }));
+    const errors = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+    if (errors.length) throw new AggregateError(errors, "privacy fixture host cleanup failed");
+  }
+  afterEach(stopHosts);
   afterEach(shutdownTaskPageWorker);
   test.each(rolePrivacyEffectScenarios.filter((_, index) => index % 3 === part))(
   "an immutable stale first-message effect preserves execution evidence: %s", async scenario => {
@@ -63,12 +81,9 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     // scenario starts with its own handles, including when run by itself.
     const directory = fs.mkdtempSync(path.join(process.env.TMPDIR!, "privacy-launch-case-"));
     try {
-      const child = Bun.spawn([process.execPath, "test", "--timeout=60000", testFile,
-        "-t", `^an immutable stale first-message effect preserves execution evidence: ${scenario}$`], {
-        env: { ...process.env, LLV_STATE_DIR: directory, LLV_PRIVACY_TEST_CASE: scenario },
-        stdin: "ignore", stdout: "pipe", stderr: "pipe",
-      });
-      const [code, output, errors] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      const { code, stdout: output, stderr: errors } = await fixtureCommand(
+        ["test", "--timeout=60000", testFile, "-t", `^an immutable stale first-message effect preserves execution evidence: ${scenario}$`],
+        { ...process.env, LLV_STATE_DIR: directory, LLV_PRIVACY_TEST_CASE: scenario }, 40_000);
       expect(code, output + errors).toBe(0);
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
     return;
@@ -90,6 +105,10 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
   setAgentRegistryForTests(registry);
   const journalFile = path.join(root, "runtime.sqlite");
   let journal = new RuntimeJournal(journalFile, { structuredHosts: true });
+  /* This fixture drains the delivery queue itself. Since #4889 a fresh
+     admission needs a registered delivery controller to acknowledge its wake;
+     the fixture's controller only accepts it. */
+  setStructuredDeliveryKick(() => {});
   const clientModule = await import("@/lib/runtime/client");
   const spawnModule = await import("@/lib/runtime/structuredSpawn");
   const guardModule = await import("@/lib/git/stageAttemptGuard");
@@ -100,6 +119,7 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
   const hostStarts: string[] = [];
   const hosts = new Map<string, SpawnedStructuredHost>();
   let termination: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
+  const spawning: Promise<unknown>[] = [];
   let activation: PipelineStageAttempt["activation"];
   let changed = false;
   let churn = 0;
@@ -248,7 +268,7 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
         write(newRule);
         // A new consumer process gets only the unchanged, admitted payload.
         journal.close();
-        const consumer = Bun.spawn([process.execPath, "-e", `
+        const { code, stdout: output, stderr: errors } = await fixtureCommand(["-e", `
           import crypto from "node:crypto";
           import { RuntimeJournal } from "./src/runtime-host/journal";
           import { StructuredDeliveryQueue } from "./src/lib/runtime/structuredDeliveryQueue";
@@ -273,11 +293,9 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
           await queue.drain();
           console.log(JSON.stringify({ sends, receipt: journal.operationResult(effects[0].payload.operationId).receipt }));
           journal.close();
-        `], { cwd: process.cwd(), env: { ...process.env, LLV_PRIVACY_TEST_JOURNAL: journalFile,
-          LLV_PRIVACY_TEST_EFFECT: crypto.createHash("sha256").update(originalEffect).digest("hex") },
-          stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-        const [code, output, errors] = await Promise.all([consumer.exited, new Response(consumer.stdout).text(), new Response(consumer.stderr).text()]);
-        journal = new RuntimeJournal(journalFile, { structuredHosts: true });
+        `], { ...process.env, LLV_PRIVACY_TEST_JOURNAL: journalFile,
+          LLV_PRIVACY_TEST_EFFECT: crypto.createHash("sha256").update(originalEffect).digest("hex") }, 15_000)
+          .finally(() => { journal = new RuntimeJournal(journalFile, { structuredHosts: true }); });
         expect(code, errors).toBe(0);
         const observed = JSON.parse(output);
         expect(observed.sends).toBe(0);
@@ -307,17 +325,25 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
       : input.spec.transcript ?? claudeTranscriptPath(input.spec.cwd, sessionId, transcriptRoot);
     fs.mkdirSync(path.dirname(artifact), { recursive: true });
     let dead = false;
+    // Setup cleanup must prove the host's native process gone before a failed
+    // launch settles (#4563), so each fake host owns a real child that release
+    // stops; this runner's own pid could never be proven gone.
+    const native = Bun.spawn(["sleep", "600"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    hostProcesses.add(native);
+    const nativeIdentity = captureProcessIdentity(native.pid);
     const host: SpawnedStructuredHost = {
       identity: { threadId: sessionId, sessionId, path: artifact },
       supportsSteer: false,
-      health: async () => ({ status: dead ? "dead" : "idle", sessionKey: sessionId, endpoint: "fixture", pid: process.pid,
-        processStartIdentity: "privacy-fixture", eventCursor: 0, protocolVersion: "fixture", activeTurnRef: null,
+      health: async () => ({ status: dead ? "dead" : "idle", sessionKey: sessionId, endpoint: "fixture", pid: native.pid,
+        processStartIdentity: nativeIdentity.startIdentity, eventCursor: 0, protocolVersion: "fixture", activeTurnRef: null,
         pendingAttention: [], activeFlags: [], account: null }),
       onStateChange: () => () => {},
       attach: () => ({ async *[Symbol.asyncIterator]() {} }),
       interrupt: async () => {}, answer: async () => {}, release: async () => {
         if (mode === "release" && launches.length === 1) throw new Error("fixture release refused");
         dead = true;
+        native.kill("SIGKILL");
+        await native.exited;
       },
       send: async (entry, _proof, authorize) => {
         authorize?.();
@@ -440,6 +466,7 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
       termination = Bun.spawn([process.execPath, "-e", "process.stdin.resume(); console.log('ready')"], {
         stdin: "pipe", stdout: "pipe", stderr: "pipe",
       });
+      hostProcesses.add(termination);
       const reader = termination.stdout.getReader();
       try { expect(new TextDecoder().decode((await reader.read()).value).trim()).toBe("ready"); }
       finally { reader.releaseLock(); }
@@ -447,14 +474,14 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     const h = harness();
     if (scenario.startsWith("staged") || stagedPreparation || unsettled) h.advanceWallClock(Date.now() - Date.parse(h.ports.now()));
     const defaults = defaultPipelinePorts();
-    h.ports.spawnAgent = (input, reserved, prepare) => defaults.spawnAgent(input, async receipt => {
+    h.ports.spawnAgent = (input, reserved, prepare) => track(spawning, defaults.spawnAgent(input, async receipt => {
       await reserved(receipt);
       if (["prehost", "reaper"].includes(mode!) && !launches.includes(receipt.launchId)) launches.push(receipt.launchId);
     }, ["prehost", "reaper"].includes(mode!) && !changed ? async () => {
       const prompt = await prepare!();
       write(`${newRule} revision ${++churn}`);
       return prompt;
-    } : prepare).catch(error => { if (["prehost", "reaper"].includes(mode!)) changed = true; throw error; });
+    } : prepare).catch(error => { if (["prehost", "reaper"].includes(mode!)) changed = true; throw error; }));
     h.ports.spawnReceipt = defaults.spawnReceipt;
     h.ports.spawnReceiptState = defaults.spawnReceiptState;
     h.ports.claimSpawnRetry = defaults.claimSpawnRetry;
@@ -487,9 +514,11 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     await create(h.ports, [{ id: "build", kind: "run", role: { roleId: "builder" }, engine,
       ...(engine === "claude" ? { model: "fable" } : {}), prompt: "Build safely", next: null }] as never, { repoDir: root });
     h.ports.sourcePathAllowed = defaults.sourcePathAllowed;
+    /* One tick provisions the checkout and launches the stage (#4460). The
+       assertions below read the launch once it has settled and before any
+       later recovery pass. */
     await tickPipelines([], h.ports);
-    fs.mkdirSync(loadPipelines()[0]!.worktreeDir!, { recursive: true });
-    await tickPipelines([], h.ports);
+    await Promise.allSettled(spawning);
     expect(changed, loadPipelines()[0]!.stateDetail ?? "").toBe(true);
     expect(sent).toHaveLength(timing === "after-handoff" ? 1 : 0);
     expect(launches, loadPipelines()[0]!.stateDetail ?? "").toHaveLength(1);
@@ -523,6 +552,7 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
         if (native) writeNative();
         if (live) {
           termination = Bun.spawn([process.execPath, "-e", "console.log('ready'); await Bun.stdin.text()"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+          hostProcesses.add(termination);
           const ready = termination.stdout.getReader();
           try { expect(new TextDecoder().decode((await ready.read()).value).trim()).toBe("ready"); }
           finally { ready.releaseLock(); }
@@ -777,15 +807,17 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     expect(sendCommands.at(-1)!.roleMemoryRevision).toBe(roleMemoryRevisionToken());
     expect(roleMemoryRevisionToken()).not.toBe(JSON.parse(originalEffect!).payload.roleMemoryRevision);
   } finally {
-    if (termination) { if (termination.exitCode === null) termination.stdin.end(); await termination.exited; }
+    await Promise.allSettled(spawning);
+    await stopHosts();
     for (const clock of preparationClocks) clock.mockRestore();
     recoveryWrite.mockRestore(); admissionRelease.mockRestore(); failure.mockRestore(); deliveryClaim.mockRestore(); spawn.mockRestore(); guard.mockRestore(); resolve.mockRestore(); runtime.mockRestore();
     ids.mockRestore();
     setSystemTime();
+    setStructuredDeliveryKick(null);
     setAgentRegistryForTests(null);
     journal.close();
     if (previousHome === undefined) delete process.env[homeName];
     else process.env[homeName] = previousHome;
   }
-}, 30_000);
+}, process.env.LLV_PRIVACY_TEST_CASE ? 30_000 : 50_000);
 }

@@ -10,7 +10,7 @@ import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
 import { admitOrchestratorRelay, linkedRelayCaller } from "@/lib/orchestrator/relay";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { queueSeatMessage, resolveSeatMessageMachine, SeatMessageRefusal } from "@/lib/links/seatMessages";
-import { isLinkedLegatusTarget, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL } from "@/lib/links/seatMessageContract";
+import { isLinkedLegatusTarget, LEGATUS_REMOTE_SEAT_REFUSAL, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL } from "@/lib/links/seatMessageContract";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { acceptNativeRelayHandoff, inheritNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
 
@@ -46,7 +46,9 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse> {
   try { caller = nativeRelayConversation(req) ?? callerConversationId(req); }
   catch { return NextResponse.json({ error: "relay caller is unavailable", admission: "refused" }, { status: 403 }); }
   if (currentLegatusSeat(caller) && caller && !hasRequesterRelayCustody(caller)) {
-    if (body.machine !== undefined || body.voiceDelegatus !== undefined || body.requesterRequestId !== undefined
+    if (body.machine !== undefined)
+      return NextResponse.json({ error: LEGATUS_REMOTE_SEAT_REFUSAL.message, code: LEGATUS_REMOTE_SEAT_REFUSAL.code, admission: "refused" }, { status: 400 });
+    if (body.voiceDelegatus !== undefined || body.requesterRequestId !== undefined
       || (body.urgent !== undefined && typeof body.urgent !== "boolean")
       || typeof body.clientMessageId !== "string" || !body.clientMessageId.trim() || body.clientMessageId.length > 128) {
       return NextResponse.json({ error: "a local seat and clientMessageId are required for the agenda", admission: "refused" }, { status: 400 });

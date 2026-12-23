@@ -574,6 +574,12 @@ Rules, enforced by a test of the file itself:
   `until` is inclusive, and `effectiveFrom` starts a scheduled rate row. The
   calculator chooses the applicable row by an explicit date (the default is
   the current UTC date), so an expired rate never remains active by accident.
+- A model key may also be resolved from Copilot's dotted spelling of a Claude
+  version (`claude-haiku-4.5`). Google rows carry `cacheWrite5m` and
+  `cacheWrite1h` only from the date Google starts charging for cache writes.
+- `unpriced`: model ids a launch picker offers that have no published price,
+  each with the reason. A test fails for a picker model that has neither a
+  price row nor an entry here.
 - `meter`: optional multiplier per engine, model and speed tier, relative to
   Standard. A missing row means the API price ratio of that tier.
 - `budgets`: meter dollars per window; `low ≤ mid ≤ high`; `grade` is

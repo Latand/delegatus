@@ -31,7 +31,7 @@ export interface SeatTickChange {
   /** Turbo (docs/design/turbo-mode.md): saved on its own, at once, never with the panel's Save. */
   turbo?: Record<string, unknown>;
   release?: { enabled?: boolean; askBeforePublish?: boolean; minChanges?: number | string | null; minGapHours?: number | string | null; hold?: string | null };
-  autoRotate?: { enabled?: boolean; thresholdPercent?: number | string | null };
+  autoRotate?: { enabled?: boolean; thresholdPercent?: number | string | null; maxAgeHours?: number | string | null };
   enabled?: boolean;
   /**
    * Minutes, or `null` for the default — and a `string` for an entry that is
@@ -235,7 +235,9 @@ function optimistic(answer: SeatTickSettingsAnswer, change: SeatTickChange): Sea
     ...(answer.autoRotate && change.autoRotate ? { autoRotate: { ...answer.autoRotate,
       ...(change.autoRotate.enabled !== undefined ? { enabled: change.autoRotate.enabled } : {}),
       ...(typeof change.autoRotate.thresholdPercent === "number" ? { thresholdPercent: change.autoRotate.thresholdPercent } : {}),
-      ...(change.autoRotate.thresholdPercent === null ? { thresholdPercent: answer.autoRotate.defaultPercent } : {}) } } : {}),
+      ...(change.autoRotate.thresholdPercent === null ? { thresholdPercent: answer.autoRotate.defaultPercent } : {}),
+      ...(typeof change.autoRotate.maxAgeHours === "number" ? { maxAgeHours: change.autoRotate.maxAgeHours } : {}),
+      ...(change.autoRotate.maxAgeHours === null ? { maxAgeHours: answer.autoRotate.defaultAgeHours ?? 6 } : {}) } } : {}),
     settings,
     effective: {
       ...answer.effective,
