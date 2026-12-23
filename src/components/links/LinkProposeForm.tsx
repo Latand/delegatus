@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 import { useLocale } from "@/lib/i18n";
 import type { ProposalView } from "@/lib/links/linkProposals";
@@ -11,11 +11,13 @@ import { proposalErrorMessage } from "./linkSeverity";
  * One press links two machines: the other one's confirmation opens in a new tab
  * and, once confirmed there, this machine links by itself. No code to carry.
  */
-export function LinkProposeForm({ busy, error, detail, proposals, onPropose, onCancel }: {
+export function LinkProposeForm({ busy, error, detail, ownName, proposals, onPropose, onCancel }: {
   busy: boolean;
   error: string | null;
   /** The machine a refused name clashes with. */
   detail?: string | null;
+  /** Renames this machine, shown under a refusal of its name. */
+  ownName: ReactNode;
   proposals: ProposalView[];
   /** Answers the confirmation address, or null when none was made. */
   onPropose: (input: { url: string; name: string }) => Promise<string | null>;
@@ -44,6 +46,7 @@ export function LinkProposeForm({ busy, error, detail, proposals, onPropose, onC
       <button type="submit" disabled={busy || !url} data-linked-propose="" className="min-h-11 rounded-[8px] bg-accent px-4 text-ui font-semibold text-white disabled:opacity-50">{t("links.propose.link")}</button>
     </form>
     {error ? <p role="alert" data-linked-propose-error={error} className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{proposalErrorMessage(t, error, detail)}</p> : null}
+    {error === "own-label-taken" ? ownName : null}
     {latest.map((proposal) => <div key={proposal.id} data-linked-proposal={proposal.status} role="status"
       className={`space-y-2 rounded-[8px] border border-border px-3 py-2 text-ui ${proposal.status === "linked" ? "bg-success-soft text-success" : proposal.status === "waiting" || proposal.status === "connecting" ? "bg-sunken text-primary" : "bg-warning-soft text-warning"}`}>
       <p className="[overflow-wrap:anywhere]">{proposal.status === "waiting" ? t(proposal.error === "peer-not-ready" ? "links.propose.blocked" : "links.propose.waiting", { host: proposal.host })
@@ -53,6 +56,7 @@ export function LinkProposeForm({ busy, error, detail, proposals, onPropose, onC
         : proposal.status === "expired" ? t("links.propose.expired", { host: proposal.host })
         : proposal.status === "cancelled" ? t("links.propose.cancelled", { host: proposal.host })
         : t("links.propose.failed", { host: proposal.host, reason: proposalErrorMessage(t, proposal.error ?? "unavailable", proposal.detail) })}</p>
+      {proposal === latest[0] && !error && proposal.error === "own-label-taken" ? ownName : null}
       {proposal.status === "waiting" ? <>
         <p className="text-muted">{t("links.propose.match")} <code data-linked-match="" className="whitespace-nowrap font-mono text-body font-bold text-primary">{proposal.match}</code></p>
         <div className="flex flex-wrap gap-2">

@@ -15,7 +15,7 @@ import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
 import { call, connectPeer, LinkError, peerTarget, refuseTakenLabel, syncPeer } from "./client";
-import { challengeOf, confirmPath, LINK_REQUEST_PROJECTS, LINK_REQUEST_TTL_MS, matchCode, REQUEST_ID, VERIFIER } from "./handoff";
+import { challengeOf, confirmPath, LINK_REQUEST_PROJECTS, LINK_REQUEST_TTL_MS, machineName, matchCode, REQUEST_ID, VERIFIER } from "./handoff";
 import { ensureSelf } from "./self";
 import { atomicWrite, isSharedProject, knownProjects, patchShared, readPeers, shareable, type SharedProject } from "./state";
 
@@ -126,7 +126,8 @@ export async function startLinkProposal(input: { url: string; name?: string; pro
   if (projects.length > LINK_REQUEST_PROJECTS) throw new LinkError("cannot-share");
   const linked = () => readPeers().peers.some((peer) => peer.url === url && peer.state !== "revoked");
   if (linked()) throw new LinkError("already-linked");
-  refuseTakenLabel(input.name ?? "", readPeers().peers.find((peer) => peer.url === url)?.install ?? null);
+  const known = readPeers().peers.find((peer) => peer.url === url)?.install ?? null;
+  refuseTakenLabel(machineName(input.name ?? "", known), known);
   const self = ensureSelf();
   if (!self) throw new LinkError("this-install-unset");
   const same = (row: LinkProposal) => proposalOpen(row) && row.url === url && ports.now() < row.expires;

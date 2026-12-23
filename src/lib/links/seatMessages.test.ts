@@ -195,6 +195,8 @@ test("a linked sender name always ends with the whole source installation label 
   expect(linkedSeatAuthor("", "Machine A", peerId)).toBe("Shared project on Machine A (00112233)");
   // A label that already carries its id is not given it twice.
   expect(linkedSeatAuthor("widget", "Machine A (00112233)", peerId)).toBe("widget on Machine A (00112233)");
+  // The id is the only parenthesis, so a label cannot add a second one.
+  expect(linkedSeatAuthor("widget", "Prod (44556677)", peerId)).toBe("widget on Prod 44556677 (00112233)");
   const long = linkedSeatAuthor("p".repeat(120), "M".repeat(100), peerId);
   expect(long).toBe(`${"p".repeat(5)} on ${"M".repeat(100)} (00112233)`);
   expect(messageOriginProject(long)).toBe(long);

@@ -5,12 +5,12 @@
  * `labelHolder` is the one place that rule is judged: linking, proposing,
  * confirming and renaming refuse on it, and a sync settles around it.
  */
-import { peerLabel } from "./handoff";
+import { machineName, peerLabel } from "./handoff";
 import { readSelf } from "./self";
 import { readGrants, readPeers, type LabelClash } from "./state";
 
-/** How two labels are compared. */
-export const labelKey = (label: string) => peerLabel(label).toLowerCase();
+/** How two labels are compared: without letter case or compatibility forms. */
+export const labelKey = (label: string) => peerLabel(label).normalize("NFKC").toUpperCase().toLowerCase();
 
 /** A label beside the first 8 characters of its installation id. */
 export function withInstall(label: string, install: string): string {
@@ -25,26 +25,28 @@ export function labelHolder(label: string, install: string | null): string | nul
   const wanted = labelKey(label);
   if (!wanted) return null;
   const self = readSelf();
-  const machines = [...(self ? [{ install: self.installId, label: self.label }] : []), ...readPeers().peers.filter((peer) => peer.state !== "revoked"), ...readGrants().grants];
+  const machines = [...(self ? [{ install: self.installId, label: self.label }] : []), ...readPeers().peers.filter((peer) => peer.state !== "revoked"), ...readGrants().grants]
+    .map((machine) => ({ install: machine.install, label: machineName(machine.label, machine.install) }));
   const holder = machines.find((machine) => machine.install !== install && labelKey(machine.label) === wanted);
-  return holder ? withInstall(peerLabel(holder.label), holder.install) : null;
+  return holder ? withInstall(holder.label, holder.install) : null;
 }
 
 /** The label a sync leaves on a link: the peer's own name; while another
-    machine here has that name, the label already held; while that is taken
-    too, the name with the short installation id. Without `reported` (a name
-    crosses only when it is new, and never from an older peer) the name last
-    refused here still counts. Null means nothing changes. */
+    machine here has that name, the label this same clash already left, or the
+    name with the short installation id. A label from before the clash is let
+    go, since another machine may now call itself that. Without `reported` (a
+    name crosses only when it is new, and never from an older peer) the name
+    last refused here still counts. Null means nothing changes. */
 export function settleLabel(row: { install: string; label: string; labelClash?: LabelClash }, reported: unknown): { label: string; labelClash?: LabelClash } | null {
-  const own = typeof reported === "string" && reported.length <= 400 ? peerLabel(reported) : "";
-  const name = own || row.labelClash?.reported || peerLabel(row.label);
+  const own = typeof reported === "string" && reported.length <= 400 ? machineName(reported, row.install) : "";
+  const name = own || row.labelClash?.reported || machineName(row.label, row.install);
   const holder = labelHolder(name, row.install);
   if (!holder) {
     const label = name || row.install.slice(0, 8);
     return label === row.label && !row.labelClash ? null : { label };
   }
   const suffixed = withInstall(name.slice(0, 89), row.install);
-  const label = peerLabel(row.label) && !labelHolder(row.label, row.install) ? row.label
+  const label = row.labelClash?.reported === name && !labelHolder(row.label, row.install) ? row.label
     : labelHolder(suffixed, row.install) ? row.install : suffixed;
   return label === row.label && row.labelClash?.reported === name && row.labelClash.holder === holder ? null
     : { label, labelClash: { reported: name, holder } };

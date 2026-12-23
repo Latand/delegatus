@@ -6,7 +6,7 @@ import https from "node:https";
 import net from "node:net";
 
 import { ensureSelf } from "./self";
-import { peerLabel } from "./handoff";
+import { machineName } from "./handoff";
 import { labelHolder } from "./labels";
 import { findPeer, grantRows, markPeerCall, peerRows, putPeer, refreshPeerLabel, remoteProjects, removePeer, sharedDigest, updateRemoteProjects } from "./protocol";
 import { isSharedProject, readPeers, sharedProjects, type Link, type SharedProject } from "./state";
@@ -105,9 +105,10 @@ export async function connectPeer(input: { url: string; code: string; name?: str
   if (!/^[0-9A-HJKMNP-TV-Z]{16}$/.test(code)) throw new LinkError("invalid-code");
   const self = ensureSelf();
   if (!self) throw new LinkError("this-install-unset");
-  const name = peerLabel(input.name ?? "");
   // A name typed here is judged before the code is spent on it.
-  refuseTakenLabel(name, readPeers().peers.find((peer) => peer.url === target.url.origin)?.install ?? null);
+  const known = readPeers().peers.find((peer) => peer.url === target.url.origin)?.install ?? null;
+  const name = machineName(input.name ?? "", known);
+  refuseTakenLabel(name, known);
   const ownStore = await linkStoreStep("own-store", ownBoardStoreId);
   const id = code.slice(0, 6);
   const port = target.url.port || (target.url.protocol === "https:" ? "443" : "80");
@@ -143,11 +144,14 @@ export async function connectPeer(input: { url: string; code: string; name?: str
   if (remote.id === self.installId || answer.body.storeId === ownStore || readPeers().peers.some((peer) => peer.install === remote.id || peer.store === answer.body.storeId)) {
     return rejectGrant("already-linked");
   }
-  const label = name || peerLabel(remote.label) || remote.id.slice(0, 8);
+  const reported = machineName(remote.label, remote.id);
+  const label = name || reported || remote.id.slice(0, 8);
   const holder = labelHolder(label, remote.id);
   if (holder) return rejectGrant("label-taken", holder);
+  // Only a name typed for a clash outlasts the first sync.
+  const clash = name ? labelHolder(reported, remote.id) : null;
   const link: Link = { id: remote.id, url: target.url.origin, token: grant.token, grantId: grant.id, install: remote.id,
-    label, store: answer.body.storeId, state: "active", lastCall: null, error: null };
+    label, store: answer.body.storeId, state: "active", lastCall: null, error: null, ...(clash ? { labelClash: { reported, holder: clash } } : {}) };
   putPeer(link);
   try { await syncPeer(link.id); }
   catch (error) { if (!options.keepFailedSync) throw error; }
@@ -180,7 +184,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
     if (current.state === "revoked" && !recovering) throw new LinkError("revoked");
     return current;
   };
-  const self = linkedContext().self;
+  const { self, selfLabel } = linkedContext();
   let exchange: ReturnType<typeof taskExchange> | null = null;
   try {
     const target = await peerTarget(peer.url);
@@ -257,7 +261,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       if (sharedDigest(sharedProjects()) !== currentHash || sharedDigest(remoteProjects(id)) !== currentRemoteHash) throw new LinkError("sharing-changed");
       const pushAgents = outboundAgents && ("rows" in outboundAgents || "reset" in outboundAgents) ? outboundAgents : null;
       const push = pushAgents ? { ...(taskParts.push ?? {}), agents: pushAgents } : taskParts.push;
-      const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, ...(toldName.get(id) === self?.label ? {} : { n: self?.label }), ...seatExchange, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,
+      const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, ...(toldName.get(id) === selfLabel ? {} : { n: selfLabel }), ...seatExchange, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,
         ...(batch ? { shared: batch, index: sent, total: local.length } : {}),
         ...(remoteTotal !== null ? { want: received.length } : {}), ...taskParts,
         ...(linked.size ? { agents: encodeCursor(agentState.pull), ...(agentState.pullOffset ? { agentPage: agentState.pullOffset } : {}) } : {}), ...(push ? { push } : {}) }, { "x-delegatus-peer": `${peer.grantId}.${peer.token}` }, undefined, SYNC_CALL_TIMEOUT_MS);
@@ -296,7 +300,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       }
       store = answer.body.store;
       refreshPeerLabel(id, answer.body.n);
-      if (answer.body.n !== undefined && self?.label !== undefined) toldName.set(id, self.label);
+      if (answer.body.n !== undefined && selfLabel !== undefined) toldName.set(id, selfLabel);
       let publicationMore = false;
       if (answer.body.tp !== undefined && !validTelegramPublicationPart(answer.body.tp)) throw new LinkError("malformed", "tp");
 

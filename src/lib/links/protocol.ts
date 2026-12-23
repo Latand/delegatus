@@ -15,7 +15,7 @@ import { acceptSeatMessages, validSeatMessagePart } from "./seatMessages";
 import { recordSeatMessages } from "./boardLinks";
 import { linkedContext, linkedPeer, type LinkedContext } from "./linked";
 import { linkStoreStep } from "./syncFailure";
-import { peerLabel } from "./handoff";
+import { machineName } from "./handoff";
 import { labelHolder, settleLabel } from "./labels";
 
 const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -118,7 +118,7 @@ export function pairIncoming(value: unknown): { status: number; body: object } {
   const self = readSelf();
   if (!self) return { status: 401, body: { error: "unauthorized" } };
   // The code stays unspent, so the other install can rename itself and retry.
-  const label = peerLabel(input.label) || input.install.slice(0, 8);
+  const label = machineName(input.label, input.install) || input.install.slice(0, 8);
   if (labelHolder(label, input.install)) return { status: 409, body: { error: "label-taken" } };
   const storeId = ownBoardStoreId();
   const token = randomBytes(32).toString("base64url");
@@ -299,7 +299,7 @@ export async function incomingSync(grant: Grant, input: unknown): Promise<{ stat
   const stillGranted = () => readGrants().grants.some(row => row.id === grant.id && row.hash === grant.hash && row.install === grant.install && row.scopes.includes("board:sync"))
     && sharedDigest(sharedProjects()) === localHash && sharedDigest(remoteProjects(grant.id)) === remoteHash;
   if (!stillGranted()) return changed;
-  const ownLabel = refreshGrantLabel(grant.id, wire.n).self?.label;
+  const ownLabel = refreshGrantLabel(grant.id, wire.n).selfLabel;
   const projects = linkedPeer("grant", grant.id)?.projects ?? new Set<string>();
   await linkStoreStep("seat-capability", () => recordSeatMessages(`grant:${grant.id}`, wire.sm !== undefined));
   const messageMoved = agreed && wire.sm !== undefined ? await linkStoreStep("seat-messages", () => {

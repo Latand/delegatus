@@ -8,6 +8,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-link-labels-"));
 const previous = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = root;
 const { labelHolder, labelKey, labelRefusalText, settleLabel } = await import("./labels");
+const { machineName } = await import("./handoff");
 const { atomicWrite, readGrants, readPeers, writeGrants, writePeers } = await import("./state");
 const { refreshGrantLabel, refreshPeerLabel } = await import("./protocol");
 
@@ -34,6 +35,28 @@ test("labels compare without letter case, surrounding or repeated spaces", () =>
   expect(labelKey("depot 1")).not.toBe(labelKey("depot 2"));
 });
 
+test("a name that reads the same is the same name, whatever unseen characters or encoding it carries", () => {
+  const unseen = { "zero-width space": "depot\u200b", "right-to-left mark": "\u200fDepot", "soft hyphen": "de\u00adpot", "word joiner": "depot\u2060",
+    "byte order mark": "\ufeffdepot", "Hangul filler": "depot\u3164", "blank Braille cell": "\u2800depot", "variation selector": "depot\ufe0f", "tag character": "depot\u{e0041}",
+    "line separator": "depot\u2028", "no-break space": "\u00a0depot\u3000", "override": "\u202eDepot", "full width": "ｄｅｐｏｔ" };
+  for (const [kind, label] of Object.entries(unseen)) expect([kind, labelHolder(label, PEER)]).toEqual([kind, "depot (aaaaaaaa)"]);
+  expect(labelKey("Київ".normalize("NFD"))).toBe(labelKey("КИЇВ"));
+  expect(labelKey("STRASSE")).toBe(labelKey("straße"));
+  // What is stored keeps the writer's visible characters.
+  expect(machineName(" Склад\u200b №4 ", PEER)).toBe("Склад №4");
+});
+
+test("a label keeps an id in parentheses only when it is the machine's own", () => {
+  for (const label of ["Prod (cccccccc)", "Prod ( CCCCCCCC )", "(cccccccc) Prod", "Prod（cccccccc）", "Prod (ｃｃｃｃｃｃｃｃ)", "Prod (cccc\u200bcccc)", "Prod (cccccccc) (dddddddd)"]) expect(machineName(label, PEER)).toBe("Prod");
+  expect(machineName("Prod (cccc(dddddddd)cccc)", PEER)).toBe("Prod (cccc cccc)");
+  expect(machineName("Prod (bbbbbbbb)", PEER)).toBe("Prod (bbbbbbbb)");
+  expect(machineName("Office (2nd floor)", PEER)).toBe("Office (2nd floor)");
+  // A row an earlier release stored with another machine's id holds the name without it.
+  writePeers({ v: 1, peers: [peer(PEER, "Harbor (cccccccc)")] });
+  expect(labelHolder("harbor", OTHER)).toBe("Harbor (bbbbbbbb)");
+  expect(settleLabel({ install: PEER, label: "Harbor (cccccccc)" }, undefined)).toEqual({ label: "Harbor" });
+});
+
 test("a clash names the other machine: this one, a peer or a grant, never the machine itself", () => {
   expect(labelHolder(" DEPOT ", PEER)).toBe("depot (aaaaaaaa)");
   expect(labelHolder("harbor", OTHER)).toBe("Harbor (bbbbbbbb)");
@@ -48,13 +71,17 @@ test("a clash names the other machine: this one, a peer or a grant, never the ma
   expect(labelRefusalText("unreachable", undefined)).toBeNull();
 });
 
-test("a sync takes the peer's own name, and around a clash keeps a distinct label or adds the short id", () => {
+test("a sync takes the peer's own name, and around a clash adds the short id", () => {
   const row = (label: string) => ({ install: PEER, label });
   expect(settleLabel(row("Harbor"), "Lighthouse")).toEqual({ label: "Lighthouse" });
   expect(settleLabel(row("Harbor"), "Harbor")).toBeNull();
-  const kept = settleLabel(row("Harbor"), "DEPOT");
-  expect(kept).toEqual({ label: "Harbor", labelClash: { reported: "DEPOT", holder: "depot (aaaaaaaa)" } });
-  expect(settleLabel({ install: PEER, ...kept! }, "DEPOT")).toBeNull();
+  const labelClash = { reported: "DEPOT", holder: "depot (aaaaaaaa)" };
+  // The label from before the clash is let go.
+  expect(settleLabel(row("Harbor"), "DEPOT")).toEqual({ label: "DEPOT (bbbbbbbb)", labelClash });
+  // A name typed for this very clash stays, until the peer takes another name or someone else here has it.
+  expect(settleLabel({ install: PEER, label: "Mill", labelClash }, "DEPOT")).toBeNull();
+  expect(settleLabel({ install: PEER, label: "Mill", labelClash }, "Quarry")).toEqual({ label: "Quarry (bbbbbbbb)", labelClash: { reported: "Quarry", holder: "Quarry (cccccccc)" } });
+  expect(settleLabel({ install: PEER, label: "quarry", labelClash }, "DEPOT")).toEqual({ label: "DEPOT (bbbbbbbb)", labelClash });
   const suffixed = settleLabel(row("Depot"), "Depot");
   expect(suffixed).toMatchObject({ label: "Depot (bbbbbbbb)" });
   expect(settleLabel({ install: PEER, ...suffixed! }, "Depot")).toBeNull();
@@ -80,7 +107,7 @@ test("both sides of a link store the settled label and write nothing when it sta
   refreshPeerLabel(PEER, "Lighthouse");
   refreshGrantLabel(OTHER, "LIGHTHOUSE");
   expect(readPeers().peers[0]).toMatchObject({ label: "Lighthouse" });
-  expect(readGrants().grants[0]).toMatchObject({ label: "Quarry", labelClash: { reported: "LIGHTHOUSE", holder: "Lighthouse (bbbbbbbb)" } });
+  expect(readGrants().grants[0]).toMatchObject({ label: "LIGHTHOUSE (cccccccc)", labelClash: { reported: "LIGHTHOUSE", holder: "Lighthouse (bbbbbbbb)" } });
   const inodes = files.map((file) => fs.statSync(file).ino);
   refreshPeerLabel(PEER, "Lighthouse");
   refreshGrantLabel(OTHER, "LIGHTHOUSE");

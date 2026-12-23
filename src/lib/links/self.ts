@@ -8,6 +8,7 @@ import path from "node:path";
 import net from "node:net";
 
 import { statePath } from "@/lib/configDir";
+import { machineName } from "@/lib/links/handoff";
 import { publicEntry } from "@/lib/links/publicEntry";
 import { configuredPublicOrigin } from "@/lib/publicOrigin";
 import { LOOPBACK_PROBE_HOSTS } from "@/runtime-host/deploymentProxy";
@@ -32,7 +33,7 @@ export function readSelf(): LinkSelf | null {
     const value = data as Partial<LinkSelf>;
     if (value.v !== 1 || typeof value.installId !== "string" || typeof value.label !== "string" ||
         (value.publicUrl !== null && typeof value.publicUrl !== "string")) return null;
-    return { v: 1, installId: value.installId, label: value.label, publicUrl: value.publicUrl ?? null, check: value.check ?? null,
+    return { v: 1, installId: value.installId, label: machineName(value.label, value.installId) || value.installId.slice(0, 8), publicUrl: value.publicUrl ?? null, check: value.check ?? null,
       revision: typeof value.revision === "string" ? value.revision : undefined,
       saveRevision: typeof value.saveRevision === "string" ? value.saveRevision : undefined };
   } catch { return null; }
@@ -167,8 +168,9 @@ export async function saveAddress(input: string, label?: string): Promise<{ self
   if (kind === "public" && url?.protocol === "http:") return { refusal: "http-public" };
   if (url && !isLoopbackAddress(url.hostname) && !publicEntry().publishable) return { refusal: "needs-remote-entry" };
   const old = readSelf();
+  const installId = old?.installId ?? randomUUID();
   const self: LinkSelf = {
-    v: 1, installId: old?.installId ?? randomUUID(), label: label?.trim().slice(0, 100) || old?.label || os.hostname(),
+    v: 1, installId, label: machineName(label ?? "", installId) || old?.label || os.hostname(),
     publicUrl: url ? url.origin : null, check: null, saveRevision: randomUUID(),
   };
   if (url) {

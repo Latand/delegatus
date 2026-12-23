@@ -2663,22 +2663,32 @@ letter case could not agree which of them should do a job.
   its name until the answer brings one back, which an older peer never does;
   the accepting side answers a name with its own and tells a rename once. After
   that an idle call carries neither. A failed call starts over.
-- **Labels are unique**, ignoring letter case and spaces, over this machine, its
+- **A label holds only what a reader can see.** Control characters, line
+  separators, zero-width and other format characters go when a name is saved,
+  read or received. "(8 hex characters)" is how this product writes an
+  authenticated id, so a label keeps that form only for its own machine's id.
+- **Labels are unique**, ignoring letter case, spaces and how a character is
+  encoded, over this machine, its
   live links and its grants. A revoked link holds no name, so a reinstalled
   machine can link again. Several rows of one install are one machine. The rule is
   `labelHolder` in `src/lib/links/labels.ts`.
 - **Where someone can answer, a clash is refused** and the refusal names the
   machine: saving this machine's name, proposing a link, connecting with a code
   and confirming a request. The connecting side answers with a name for the peer
-  (`label-taken`) or a new name for itself (`own-label-taken`). The name typed
-  while linking stays only while the peer's own name is taken here.
-- **A sync never fails on a clash.** The link keeps its previous distinct label,
-  or takes the name with the first 8 characters of the installation id, and
-  `labelClash` on the row records the reported name and the machine holding it.
+  (`label-taken`) or a new name for itself (`own-label-taken`), and the settings
+  window puts the field for that name under the refusal. The name typed while
+  linking stays only while the peer's own name is taken here.
+- **A sync never fails on a clash.** The link takes the reported name with the
+  first 8 characters of the installation id, and `labelClash` on the row records
+  the reported name and the machine holding it. The label from before the clash
+  is let go, so two machines that exchange names settle within two syncs each.
+- **A seat message addressed by a name two machines give themselves** is refused
+  as ambiguous, with their full ids, whichever of them shows the bare name.
 - **A peer without the field** keeps its stored label. If that clashes, it takes
   the short id at the next sync; its own name arrives once it is updated.
 - **Relayed seat messages** name the sender as "{project} on {label} ({short
-  id})", with the id of the authenticated link.
+  id})", with the id of the authenticated link. Parentheses inside the label are
+  dropped there, so the header's only ones are the receiving machine's own.
 
 `POST /api/peer/v1/link/request` answers `label-taken` to a request whose name is
 in use here. This tells a stranger one thing beyond `not-ready`: that a name they

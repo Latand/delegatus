@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { machineName } from "@/lib/links/handoff";
 import { labelHolder, labelKey } from "@/lib/links/labels";
 import { currentSelf, saveAddress, checkSavedAddress } from "@/lib/links/self";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
@@ -49,7 +50,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       (body.label === undefined || typeof body.label === "string")) {
     // Only a new name is judged: an address stays savable while an old clash waits for a sync.
     const { self } = currentSelf();
-    const label = body.label as string | undefined;
+    const label = machineName((body.label as string | undefined) ?? "", self?.installId ?? null);
     const holder = label && labelKey(label) !== labelKey(self?.label ?? "") ? labelHolder(label, self?.installId ?? null) : null;
     if (holder) return NextResponse.json({ error: "label-taken", detail: holder }, { status: 409 });
     const saved = await saveAddress(body.publicUrl, label);

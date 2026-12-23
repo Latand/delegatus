@@ -16,7 +16,7 @@ import { randomBytes } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { isStagingMode } from "@/lib/staging";
 
-import { CHALLENGE, challengeOf, LINK_REQUEST_PROJECTS, LINK_REQUEST_TTL_MS, matchCode, peerLabel, REQUEST_ID, VERIFIER } from "./handoff";
+import { CHALLENGE, challengeOf, LINK_REQUEST_PROJECTS, LINK_REQUEST_TTL_MS, machineName, matchCode, REQUEST_ID, VERIFIER } from "./handoff";
 import { labelHolder } from "./labels";
 import { cancelCode, mintCode, standingRefusal, type MintRefusal } from "./protocol";
 import { checkSavedAddress, readSelf } from "./self";
@@ -72,7 +72,7 @@ export function createLinkRequest(value: unknown, now = Date.now()): Answer {
   const input = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
   const projects = input?.projects ?? [];
   if (!input || input.v !== 1 || typeof input.install !== "string" || !INSTALL.test(input.install)
-    || typeof input.label !== "string" || input.label.length > 400 || !peerLabel(input.label)
+    || typeof input.label !== "string" || input.label.length > 400 || !machineName(input.label, input.install)
     || typeof input.challenge !== "string" || !CHALLENGE.test(input.challenge)
     || !Array.isArray(projects) || projects.length > LINK_REQUEST_PROJECTS || !projects.every(isSharedProject)) {
     return answer(400, { error: "malformed" });
@@ -83,7 +83,7 @@ export function createLinkRequest(value: unknown, now = Date.now()): Answer {
   const rows = readRequests(now);
   const held = rows.find((row) => row.challenge === challenge && open(row, now));
   const row = held ?? {
-    id: randomBytes(16).toString("hex"), challenge, install: input.install, label: peerLabel(input.label),
+    id: randomBytes(16).toString("hex"), challenge, install: input.install, label: machineName(input.label, input.install),
     projects: (projects as SharedProject[]).map(({ key, name }) => ({ key, name })), share: [],
     status: "pending" as const, failures: 0, created: now, expires: now + LINK_REQUEST_TTL_MS,
   };

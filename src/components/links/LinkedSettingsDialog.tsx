@@ -88,6 +88,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
   // The machine a refused name clashes with, per form.
   const [selfDetail, setSelfDetail] = useState<string | null>(null);
   const [proposeDetail, setProposeDetail] = useState<string | null>(null);
+  const [renamed, setRenamed] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [connectDetail, setConnectDetail] = useState<{ detail: string | null; name: string }>({ detail: null, name: "" });
   const [linkError, setLinkError] = useState<string | null>(null);
@@ -185,7 +186,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
     return () => { window.clearInterval(poll); void refresh().catch(() => {}); };
   }, [waiting]);
   const propose = async (input: { url: string; name: string }): Promise<string | null> => {
-    setBusy(true); setProposeError(null); setNotice(null);
+    setBusy(true); setProposeError(null); setNotice(null); setRenamed(false);
     try {
       const response = await fetch("/api/links/connect", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url: input.url, ...(input.name ? { name: input.name } : {}) }) });
       const result = await response.json() as { proposal?: ProposalView; error?: string; detail?: string };
@@ -211,15 +212,16 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     if (role === null && ready) setRole(publicHttps(value?.self?.publicUrl) || grants?.grants.length ? "accept" : "connect");
   }, [ready]);
-  const act = async (body: object) => {
+  const act = async (body: object): Promise<boolean> => {
     setBusy(true);
     setSelfError(null);
     try {
       const response = await fetch("/api/links", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       const result = await response.json();
-      if (!response.ok) { setSelfDetail(typeof result.detail === "string" ? result.detail : null); setSelfError(result.error ?? "unavailable"); await refresh().catch(() => {}); return; }
+      if (!response.ok) { setSelfDetail(typeof result.detail === "string" ? result.detail : null); setSelfError(result.error ?? "unavailable"); await refresh().catch(() => {}); return false; }
       setValue(result);
-    } catch { setSelfError("unavailable"); }
+      return true;
+    } catch { setSelfError("unavailable"); return false; }
     finally { setBusy(false); }
   };
   const linkedAction = async (url: string, method: "POST" | "PATCH" | "DELETE", body?: object, report = setLinkError): Promise<boolean> => {
@@ -237,7 +239,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
   // A failed connect is answered under the connect form, never in the line that
   // reports this install's own address.
   const connect = async (input: { url: string; code: string; name: string }) => {
-    setBusy(true); setConnectError(null); setConnectedTo(null); setLinkError(null); setNotice(null);
+    setBusy(true); setConnectError(null); setConnectedTo(null); setLinkError(null); setNotice(null); setRenamed(false);
     try {
       const response = await fetch("/api/links/peers", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) });
       const result = await response.json() as { peer?: { label?: string }; error?: string; detail?: string };
@@ -314,6 +316,13 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
   const snippetAddress = savedAddress ?? address;
   const noGrantsOrPeers = peers !== null && grants !== null && !peers.peers.length && !grants.grants.length;
   const hasLinks = Boolean(peers?.peers.length || grants?.grants.length);
+  /* The other machine refused this one's name: the way out sits under the refusal. */
+  const ownName = renamed ? <p role="status" data-linked-renamed="" className="rounded-[8px] bg-success-soft px-3 py-2 text-ui text-success">{t("links.ownNameSaved", { name: value?.self?.label ?? label })}</p>
+    : <div className="space-y-2" data-linked-own-name="">
+      <label className="block text-ui font-semibold text-primary">{t("links.ownName")}<input value={label} onChange={(event) => setLabel(event.target.value)} className="mt-1 block h-11 w-full rounded-[8px] border border-border bg-raised px-3 font-normal text-primary" /></label>
+      {selfError ? <p role="alert" className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{selfRequestError ?? stateText}</p> : null}
+      <button type="button" disabled={busy || !value || !label.trim()} onClick={() => void act({ action: "save", publicUrl: savedAddress ?? "", label }).then(setRenamed)} className="min-h-11 rounded-[8px] border border-border px-4 text-ui font-semibold text-primary disabled:opacity-50">{t("links.ownNameSave")}</button>
+    </div>;
   const connectedMachines = (
     <section className={`space-y-3 ${hasLinks ? "border-b pb-5" : "border-t pt-5"} border-border`} aria-label={t("links.connectedMachines")}>
       <h3 className="text-body font-semibold text-primary">{t("links.connectedMachines")}</h3>
@@ -327,7 +336,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
         {peer.error ? <p className="mt-1 text-danger" data-linked-peer-error={peer.error}>{peerErrorMessage(t, peer.error, peer.label, peer.detail)}</p> : null}
         <div className="mt-2 flex gap-2"><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/peers/${encodeURIComponent(peer.id)}`, "POST")} className="min-h-11 rounded-[8px] border border-border px-3 text-primary disabled:opacity-50">{t("links.syncNow")}</button><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/peers/${encodeURIComponent(peer.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3 text-primary">{t("links.remove")}</button></div>
       </div>)}
-      {grants?.grants.map((grant) => <div key={grant.id} data-linked-grant="" className="flex items-center justify-between gap-2 rounded-[8px] border border-border p-3 text-ui"><div><p>{t("links.grantRow", { name: grant.label })} · {t("links.counts", { today: grant.today, seven: grant.sevenDays })}</p><SyncLine lastCall={grant.lastCall ?? null} failing={Boolean(grant.error)} now={syncNow} />{grant.error ? <p className="mt-1 text-danger" data-linked-grant-error={grant.error}>{peerErrorMessage(t, grant.error, grant.label, grant.detail, "grant")}</p> : null}</div><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/grants?id=${encodeURIComponent(grant.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3">{t("links.revoke")}</button></div>)}
+      {grants?.grants.map((grant) => <div key={grant.id} data-linked-grant="" className="flex items-center justify-between gap-2 rounded-[8px] border border-border p-3 text-ui"><div className="min-w-0"><p>{t("links.grantRow", { name: grant.label })} · {t("links.counts", { today: grant.today, seven: grant.sevenDays })}</p><SyncLine lastCall={grant.lastCall ?? null} failing={Boolean(grant.error)} now={syncNow} />{grant.error ? <p className="mt-1 text-danger" data-linked-grant-error={grant.error}>{peerErrorMessage(t, grant.error, grant.label, grant.detail, "grant")}</p> : null}</div><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/grants?id=${encodeURIComponent(grant.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3">{t("links.revoke")}</button></div>)}
     </section>
   );
   return (
@@ -337,7 +346,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
           <h2 className="min-w-0 flex-1 text-title font-bold text-primary">{t("links.title")}</h2>
           <button type="button" aria-label={t("common.close")} onClick={onClose} className="flex h-11 w-11 items-center justify-center rounded-[8px] text-muted hover:bg-sunken"><X className="h-5 w-5" /></button>
         </header>
-        <div className="space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
+        <div className="space-y-5 overflow-y-auto break-words px-4 py-5 sm:px-6">
           {/* On a phone a blocker takes the introduction's place, so it reads whole on the first screen. */}
           <p className={`text-ui text-muted ${severity === "blocking" ? "max-sm:hidden" : ""}`}>{t("links.intro")}</p>
           {loadError || linkReadError ? <p role="alert" data-linked-state="unavailable" data-linked-severity="error" className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{t("links.state.unavailable")}</p> : null}
@@ -450,7 +459,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
             <section className="space-y-2" aria-label={t("links.propose.title")}>
               <h4 className="text-body font-semibold text-primary">{t("links.propose.title")}</h4>
               <p className="text-ui text-muted">{t("links.propose.body")}</p>
-              <LinkProposeForm busy={busy} error={proposeError} detail={proposeDetail} proposals={proposals} onPropose={propose} onCancel={(id) => void withdraw(id)} />
+              <LinkProposeForm busy={busy} error={proposeError} detail={proposeDetail} ownName={ownName} proposals={proposals} onPropose={propose} onCancel={(id) => void withdraw(id)} />
             </section>
             <details className="mt-5 space-y-4 border-t border-border pt-3" data-linked-code="connect" open={connectError !== null || connectedTo !== null || undefined}>
               <summary className="flex min-h-11 cursor-pointer items-center text-ui font-semibold text-secondary">{t("links.codeFallback")}</summary>
@@ -463,6 +472,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
                 <p className="text-ui text-muted">{t("links.connectStep.step2Body")}</p>
                 <LinkConnectForm busy={busy} onConnect={(input) => void connect(input)} />
                 {connectError ? <p role="alert" data-linked-connect-error={connectError} className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{SYNC_ERRORS.has(connectError) ? peerErrorMessage(t, connectError, connectDetail.name, connectDetail.detail) : connectErrorMessage(t, connectError, connectDetail.detail)}</p> : null}
+                {connectError === "own-label-taken" ? ownName : null}
               </LinkStep>
               <LinkStep n={3} title={t("links.connectStep.step3")} waiting={!connectedTo}>
                 {connectedTo ? <p role="status" data-linked-connected="" className="rounded-[8px] bg-success-soft px-3 py-2 text-ui text-success">{t("links.connectedThere", { name: connectedTo })}</p> : <p className="text-ui text-muted">{t("links.connectStep.step3Waiting")}</p>}

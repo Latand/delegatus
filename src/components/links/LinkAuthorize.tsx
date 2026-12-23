@@ -103,7 +103,7 @@ export function LinkAuthorize() {
     {view.state === "pending" ? <>
       <Line>{t("links.confirm.body", { peer })}</Line>
       <div className="flex flex-col gap-1 rounded-[8px] border border-border bg-sunken px-3 py-2">
-        <p className="text-ui text-secondary">{t("links.confirm.match", { peer })}</p>
+        <p className="text-ui text-secondary [overflow-wrap:anywhere]">{t("links.confirm.match", { peer })}</p>
         <code data-link-authorize-match="" className="whitespace-nowrap font-mono text-title font-bold tracking-wide text-primary">{view.match}</code>
         <p className="text-ui text-muted">{t("links.confirm.own")}</p>
         <p className="text-ui text-muted">{t("links.confirm.install", { id: view.peerId, time: new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit" }).format(new Date(view.expiresAt)) })}</p>
@@ -117,7 +117,7 @@ export function LinkAuthorize() {
                 <span className="min-w-0 [overflow-wrap:anywhere]">{t("links.confirm.share", { name: project.name })}</span></label>}
         </li>)}
       </ul> : null}
-      {blocked ? <div role="alert" data-link-authorize-blocked={blocked} className="flex flex-col gap-1 rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">
+      {blocked ? <div role="alert" data-link-authorize-blocked={blocked} className="flex flex-col gap-1 rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger [overflow-wrap:anywhere]">
         <p className="font-semibold">{t("links.confirm.blocked")}</p>
         <p>{blocked === "staging" ? t("links.error.staging") : blocked === "label-taken" ? t("links.confirm.labelTaken", { peer, name: view.labelHolder ?? "?" }) : t(`links.state.${blocked}` as MessageKey)}</p>
         {blocked === "label-taken" ? null : <p>{t("links.confirm.fix")}</p>}

@@ -11,11 +11,14 @@ import { statePath } from "@/lib/configDir";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import { boardLinksRevision, remoteProjects } from "./boardLinks";
+import { machineName } from "./handoff";
 import { installPrefix } from "./stamp";
 import { linkFile, readGrants, readPeers, sharedProjects } from "./state";
 
-export type LinkedPeer = { key: string; side: "peer" | "grant"; id: string; install: string; prefix: string; label: string; projects: ReadonlySet<string> };
-export type LinkedContext = { self: { id: string; prefix: string; label?: string } | null; all: ReadonlySet<string>; links: readonly LinkedPeer[]; labels: ReadonlyMap<string, string> };
+export type LinkedPeer = { key: string; side: "peer" | "grant"; id: string; install: string; prefix: string; label: string;
+  /** The name this machine gives itself while another one here has it. */
+  reported?: string; projects: ReadonlySet<string> };
+export type LinkedContext = { self: { id: string; prefix: string } | null; selfLabel?: string; all: ReadonlySet<string>; links: readonly LinkedPeer[]; labels: ReadonlyMap<string, string> };
 
 const EMPTY: LinkedContext = { self: null, all: new Set(), links: [], labels: new Map() };
 let cached: { signature: string; context: LinkedContext } | null = null;
@@ -28,7 +31,7 @@ function readIdentity(): { id: string; label?: string } | null {
   try {
     const value = JSON.parse(fs.readFileSync(statePath("links/self.json"), "utf8")) as { v?: unknown; installId?: unknown; label?: unknown };
     return value.v === 1 && typeof value.installId === "string" && /^[0-9a-f-]{36}$/.test(value.installId)
-      ? { id: value.installId, ...(typeof value.label === "string" ? { label: value.label } : {}) } : null;
+      ? { id: value.installId, ...(typeof value.label === "string" ? { label: machineName(value.label, value.installId) || value.installId.slice(0, 8) } : {}) } : null;
   } catch { return null; }
 }
 
@@ -49,15 +52,15 @@ export function linkedContext(): LinkedContext {
     labels.set(peer.install, peer.label);
     if (peer.state === "revoked") continue;
     const projects = new Set(remoteProjects(peer.id).map((project) => project.key).filter((key) => local.has(key)));
-    links.push({ key: `peer:${peer.id}`, side: "peer", id: peer.id, install: peer.install, prefix: installPrefix(peer.install), label: peer.label, projects });
+    links.push({ key: `peer:${peer.id}`, side: "peer", id: peer.id, install: peer.install, prefix: installPrefix(peer.install), label: peer.label, reported: peer.labelClash?.reported, projects });
   }
   for (const grant of readGrants().grants) {
     if (!labels.has(grant.install)) labels.set(grant.install, grant.label);
     const projects = new Set(remoteProjects(grant.id).map((project) => project.key).filter((key) => local.has(key)));
-    links.push({ key: `grant:${grant.id}`, side: "grant", id: grant.id, install: grant.install, prefix: installPrefix(grant.install), label: grant.label, projects });
+    links.push({ key: `grant:${grant.id}`, side: "grant", id: grant.id, install: grant.install, prefix: installPrefix(grant.install), label: grant.label, reported: grant.labelClash?.reported, projects });
   }
   const all = new Set(links.flatMap((link) => [...link.projects]));
-  const context: LinkedContext = { self: identity ? { ...identity, prefix: installPrefix(identity.id) } : null, all, links, labels };
+  const context: LinkedContext = { self: identity ? { id: identity.id, prefix: installPrefix(identity.id) } : null, selfLabel: identity?.label, all, links, labels };
   cached = { signature, context };
   return context;
 }
