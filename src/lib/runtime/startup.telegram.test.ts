@@ -83,6 +83,8 @@ async function withCutTurn(cut: Cut, run: (f: {
     const ledger = createFakeDeliveryLedger();
     let connector = null as boolean | null;
     await adoptStructuredHostsAtStartup({ registry, client, adoptClaude: async () => [],
+      // One pass per restart: a re-probe left behind would outlive the fixture's journal.
+      schedule: () => ({ unref() {} }),
       resolveCodexOwner: () => ({ home: directory, kind: "managed" }),
       adopt: async (store, optionsFor) => {
         const options = await optionsFor(store.readOnlySnapshot().entries[`codex:${SESSION}`]!);

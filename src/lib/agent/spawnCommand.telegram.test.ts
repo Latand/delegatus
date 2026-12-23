@@ -41,6 +41,7 @@ import { mintSession, MEMBER_COOKIE } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, TeamStore, teamStore } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
 import { admitConversationMember } from "@/lib/team/authorship";
+import { conversationWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { damageStoredSeatRecord } from "@/lib/orchestrator/seatStoreFixture";
 import { ensureOperatorSpawnCapability } from "./operatorCapability";
 import { internalServiceHeaders, setCallerConversationResolverForTests } from "./operatorAuthority";
@@ -1387,10 +1388,10 @@ async function agentOf(member: Member) {
   const cookie = `${MEMBER_COOKIE}=${mintSession(teamStore(), member.id, "telegram", { surface: "desktop", browser: "chrome" }).value}`;
   return settledAgent((await launch("claude", null, undefined, {}, undefined, undefined, { cookie })).receipt);
 }
-function settledAgent(receipt: Awaited<ReturnType<typeof launch>>["receipt"]) {
+function settledAgent(receipt: Awaited<ReturnType<typeof launch>>["receipt"], engine: "claude" | "codex" = "claude") {
   const sessionId = crypto.randomUUID(), artifactPath = path.join(sandbox, `${sessionId}.jsonl`);
   fs.writeFileSync(artifactPath, "{}\n");
-  registry.settleSpawn(receipt!.launchId, { key: { engine: "claude", sessionId }, artifactPath, cwd, accountId: "claude-test",
+  registry.settleSpawn(receipt!.launchId, { key: { engine, sessionId }, artifactPath, cwd, accountId: `${engine}-test`,
     status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
   return { conversationId: receipt!.conversationId, artifactPath, capability: registry.rotateSpawnCapabilityForReceipt(receipt!.launchId) };
 }
@@ -1502,3 +1503,64 @@ test("an installation seat keeps Telegram and its recorded author when a teammat
   expect(probe.evidence).toMatchObject({ reachedEngine: true, tokenMatches: true });
   expect(teamStore().latestConversationMember(root.conversationId)).toBe(owner.id);
 }));
+
+/** Gives the teammate the seat's project. */
+function shareSeat(owner: Member, teammate: Member, seatId: string) {
+  const project = seatProjects.get(seatId)!, workspaceId = `w_${"f".repeat(32)}`;
+  createWorkspace(teamStore(), owner, { id: workspaceId, name: "Seat", projects: [project] });
+  teamStore().putWorkspaceMember(workspaceId, teammate.id, "member", owner.id, "2026-01-01T00:00:00.000Z");
+  return { project, workspaceId };
+}
+/** A settled agent the seat itself launched with Telegram. */
+async function helperOf(engine: "claude" | "codex", seatId: string) {
+  const { response, receipt } = await agentLaunch(engine, seatId);
+  expect(response.status).toBe(202);
+  expect(receipt!.launchProfile.mcpServers).toEqual(["viewer", "telegram"]);
+  return settledAgent(receipt, engine);
+}
+
+for (const engine of ["claude", "codex"] as const) test(`a teammate's message to the owner's seat leaves its ${engine} helpers their Telegram, and one to a helper does not`,
+  async () => withSharedOwnerRoot(engine, async ({ owner, teammate, token }) => {
+    const seatId = seedSeat(), helper = await helperOf(engine, seatId), sibling = await helperOf(engine, seatId);
+    shareSeat(owner, teammate, seatId);
+    const wake = async (target: typeof helper, sender: string) => {
+      const probe = deferredLaunch(engine, token, undefined, undefined, true);
+      await sendToGoneHost(engine, target, probe, { kind: "agent", role: "agent", conversationId: sender });
+      expect(probe.evidence.reachedEngine).toBe(true);
+      return { token: probe.evidence.tokenPresent, server: Boolean(probe.evidence.telegramDefinition) };
+    };
+    const writes = (member: Member, id: string) => admitConversationMember({ kind: "member", memberId: member.id }, id);
+    writes(teammate, seatId);
+    expect(await wake(helper, seatId)).toEqual({ token: true, server: true });
+    expect(await wake(sibling, helper.conversationId)).toEqual({ token: true, server: true });
+    /* What the helper may reach in the team's projects still follows the seat's latest author. */
+    expect(conversationWorkspacePrincipal(read, helper.conversationId)?.memberId).toBe(teammate.id);
+
+    /* A teammate's own message to the helper withholds, and so does what the helper then sends. */
+    writes(teammate, helper.conversationId);
+    expect(await wake(helper, seatId)).toEqual({ token: false, server: false });
+    expect(await wake(sibling, helper.conversationId)).toEqual({ token: false, server: false });
+    writes(owner, helper.conversationId);
+    expect(await wake(helper, seatId)).toEqual({ token: true, server: true });
+  }));
+
+for (const engine of ["claude", "codex"] as const) test(`a ${engine} helper under a member's seat, or a seat that cannot be read, starts without Telegram`,
+  async () => withSharedOwnerRoot(engine, async ({ owner, teammate, token }) => {
+    const seatId = seedSeat(), helper = await helperOf(engine, seatId), { project, workspaceId } = shareSeat(owner, teammate, seatId);
+    const wake = async () => {
+      const probe = deferredLaunch(engine, token, undefined, undefined, true);
+      await sendToGoneHost(engine, helper, probe, { kind: "agent", role: "orchestrator", conversationId: seatId });
+      return { reached: probe.evidence.reachedEngine, token: probe.evidence.tokenPresent, server: Boolean(probe.evidence.telegramDefinition) };
+    };
+    expect(await wake()).toEqual({ reached: true, token: true, server: true });
+    const seat = { project, clientRequestId: "seat-for-member", conversationId: seatId };
+    expect(beginOrchestratorSeatIntent({ ...seat, mandate: "Own it", mode: "existing",
+      workspace: { memberId: teammate.id, workspaceId } }).kind).toBe("begun");
+    expect(completeOrchestratorSeatIntent({ ...seat, path: null }).kind).toBe("activated");
+    expect(await wake()).toEqual({ reached: true, token: false, server: false });
+    /* The owner writing to the member's seat does not make it theirs. */
+    admitConversationMember({ kind: "member", memberId: owner.id }, seatId);
+    expect(await wake()).toEqual({ reached: true, token: false, server: false });
+    damageStoredSeatRecord();
+    expect(telegramWithheld(read, helper.conversationId)).toBe(true);
+  }));

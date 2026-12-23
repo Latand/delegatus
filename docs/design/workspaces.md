@@ -1012,7 +1012,11 @@ the same authority at every host start: launch, message wake, boot re-host and
 account migration (`src/lib/runtime/telegramAuthority.ts`). A conversation whose
 current authority is a teammate, or cannot be read, starts without the server
 and the token. Its durable grant stays, so the next start the owner causes has
-both. An installation-owned seat keeps the connector whoever writes. An engine
+both. An installation-owned seat keeps the connector whoever writes. For this
+decision alone, resolution also ends at a current installation seat it meets
+among the ancestors: a teammate's message to the seat does not take the
+connector from the seat's granted agents, while one written to such an agent
+does. Their project reach keeps the ordinary ancestry rule above. An engine
 that already runs with the connector never takes a teammate's turn: once idle it
 is restarted without it. A teammate's answer to its open question or tool
 request is refused, and so is a teammate's queued message the owner has written

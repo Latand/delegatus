@@ -2,7 +2,7 @@ import type { RegistryConversation } from "@/lib/agent/registry";
 import { orchestratorWorkspacePrincipalsOrUnknown } from "@/lib/orchestrator/seats";
 import { existingTeamStore, UNREADABLE_SENDER, type TeamStore } from "@/lib/team/store";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
-import { conversationWorkspacePrincipal, conversationWorkspaceReach, memberWorkspacePrincipal, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { conversationWorkspaceReach, memberWorkspacePrincipal, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 
 import type { MessageOrigin } from "./messageOrigin";
 
@@ -13,7 +13,8 @@ type ConversationLookup = (id: string) => RegistryConversation | null;
  * durable grant says what a conversation may hold; this says who it works for:
  * a teammate's designation, launch or latest message withholds the connector,
  * and so does authority that cannot be read. An installation-owned seat keeps
- * it whoever writes (docs/design/workspaces.md §14).
+ * it whoever writes, and a teammate's message to that seat takes it from none
+ * of the seat's agents (docs/design/workspaces.md §14).
  *
  * `teammateInput` asks about one message a teammate wrote, which only such a
  * seat may run with the connector, whoever has written since.
@@ -30,7 +31,7 @@ export function telegramWithheld(lookup: ConversationLookup, conversationId: str
       const member = store.member(seat.workspace.memberId);
       if (member?.role !== "owner" || member.status !== "active") return true;
     }
-    const reach = conversationWorkspaceReach(lookup, id, store);
+    const reach = conversationWorkspaceReach(lookup, id, store, true);
     return reach.principal !== null || (teammateInput && (!seat || reach.fromMessage));
   } catch { return true; }
 }
@@ -41,8 +42,8 @@ export function telegramWithheld(lookup: ConversationLookup, conversationId: str
  * What it sends and what it launches take this authority. Null for the owner's
  * turns and for installation seats. Throws when it cannot be read.
  */
-export function turnWorkspacePrincipal(lookup: ConversationLookup, conversationId: string | null, store = existingTeamStore()): WorkspacePrincipal | null {
-  const principal = conversationWorkspacePrincipal(lookup, conversationId, store);
+export function turnWorkspacePrincipal(lookup: ConversationLookup, conversationId: string | null, store = existingTeamStore(), throughInstallationSeats = false): WorkspacePrincipal | null {
+  const { principal } = conversationWorkspaceReach(lookup, conversationId, store, throughInstallationSeats);
   const conversation = conversationId ? lookup(conversationId) : null;
   if (principal || !store || !conversation || !telegramWithheld(lookup, conversation.id, true)) return principal;
   const memberId = store.turnTeammate(conversation.id);
@@ -56,7 +57,7 @@ function senderMember(lookup: ConversationLookup, origin: MessageOrigin | undefi
   if (origin?.kind !== "agent" || !origin.conversationId) return null;
   try {
     if (!lookup(origin.conversationId)) return UNREADABLE_SENDER;
-    return turnWorkspacePrincipal(lookup, origin.conversationId, store)?.memberId ?? null;
+    return turnWorkspacePrincipal(lookup, origin.conversationId, store, true)?.memberId ?? null;
   } catch { return UNREADABLE_SENDER; }
 }
 
