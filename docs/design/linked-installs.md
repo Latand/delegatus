@@ -1867,7 +1867,10 @@ writes nothing. "Synced 12 s ago" is memory only.
   and closes only the `seat-tick-settings` card whose `machine` is this
   install (`src/lib/monitor/seatTickController.ts`). When an older release on
   the peer closes this machine's card, the next check here reopens it under
-  the same id; a card someone closed by hand stays closed.
+  the same id; a card someone closed by hand stays closed. A card hidden while
+  its schedule was active keeps the hide through that close. A card hidden
+  after it closed, or hidden under a schedule this install has since ended, is
+  left alone, and the next schedule opens a visible card.
 - **An owner that is no longer linked.** A task whose owner is not a linked
   install here (revoked, removed, or an earlier install of a reinstalled peer)
   shows "runs on {label} (not linked)", and no machine launches it. There is no

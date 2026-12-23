@@ -57,7 +57,7 @@ import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, runtimeIdempotencyKeyAdmissible } from "
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { createTask, patchTask } from "@/lib/tasks/commands";
 import { loadTasksForList, mutateTasksFile } from "@/lib/tasks/store";
-import { runsHere } from "@/lib/links/linked";
+import { linkedContext, runsHere } from "@/lib/links/linked";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import {
@@ -379,9 +379,23 @@ function seatTickCardRunsHere(task: BoardTask, card: SeatTickCard): boolean {
 }
 
 /** Closed by a monitor whose condition cleared, with no later board move. A
-    move replaces the timestamp or names its actor. */
-function monitorResolved(task: BoardTask): boolean {
-  return !task.statusBy && task.details?.split("\n").includes(`monitor-resolved-at: ${task.updatedAt}`) === true;
+    move replaces the timestamp or names its actor; hiding a card does neither,
+    so a hide of a closed schedule card is read from its own instant. */
+function monitorResolved(task: BoardTask, card: SeatTickCard): boolean {
+  if (task.statusBy || !task.details?.split("\n").includes(`monitor-resolved-at: ${task.updatedAt}`)) return false;
+  return card.kind !== "tick-settings" || !task.groupHidden || Date.parse(task.groupHidden.at) <= Date.parse(task.updatedAt);
+}
+
+/** Whether a closed schedule card carries the schedule again under its own id.
+    A hidden one does so only when a linked installation closed it: the schedule
+    it was hidden under is still running. Once this installation ended that
+    schedule, the next one needs a notice the operator can see. */
+function scheduleCardReturns(task: BoardTask, card: SeatTickCard): boolean {
+  if (!monitorResolved(task, card) || !seatTickCardRunsHere(task, card)) return false;
+  if (!task.groupHidden) return true;
+  const closed = task.sync?.s.status;
+  const self = linkedContext().self;
+  return Boolean(closed && self && !closed.endsWith(`.${self.prefix}`));
 }
 
 function completedSeatTickCard(tasks: readonly BoardTask[], project: string, card: SeatTickCard, at: string, recentCreates: readonly { taskId: string; clientRequestId: string }[] = []): boolean {
@@ -389,7 +403,7 @@ function completedSeatTickCard(tasks: readonly BoardTask[], project: string, car
   return tasks.some(task => {
     if (task.status !== "done" || canonicalOrchestratorProject(task.project) !== project || taskMonitorRef(task) !== card.ref || !seatTickCardRunsHere(task, card)) return false;
     // A monitor-resolved condition can recur; a seat/operator dismissal holds.
-    if (monitorResolved(task)) return false;
+    if (monitorResolved(task, card)) return false;
     const fact = task.details?.match(/^monitor-fact: ([a-f0-9]{64})$/m)?.[1];
     if (fact) return fact === expected;
     // Legacy creates stored their occurrence identity in the receipt. Use it
@@ -525,7 +539,7 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
         canonicalOrchestratorProject(task.project) === project
         && task.status === "done"
         && taskMonitorRef(task) === card.ref
-        && (card.kind !== "tick-settings" || monitorResolved(task) && seatTickCardRunsHere(task, card)));
+        && (card.kind !== "tick-settings" || scheduleCardReturns(task, card)));
       if (completed) {
         const reopened = patchTask(state.tasks, completed.id, { status: "inbox", text, details });
         return reopened.ok
