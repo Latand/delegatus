@@ -18098,6 +18098,26 @@ async function resolveDecision(
   return { pipeline, decisionAnswer: decision, replayed: false };
 }
 
+/** What does work, in the lane's present state, for a caller whose acceptedSha
+ * was refused. Only a custody park takes any reviewed HEAD in place. */
+function refusedHeadNextStep(pipeline: Pipeline, head: string): string {
+  const stage = currentStage(pipeline);
+  const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
+  const operation = pipeline.delivery?.operation?.state;
+  if (pipeline.state === "closed" || pipeline.closedAt || pipeline.hiddenAt) return "start a successor pipeline from the lane head";
+  if (pipeline.state === "paused") return "use resume, then let the stage settle and read the lane again";
+  if (pipeline.state === "needs_review" || terminalReviewPark(pipeline)) return "use accept-head to deliver the retained head, or close the lane";
+  if (pipeline.state === "needs_decision" && passedStageCustodyPark(pipeline, attempt)) return `review the lane head, then use publish acceptedSha=${head}`;
+  if (pipeline.state === "running" || pipeline.state === "provisioning" || operation === "running" || operation === "pending") {
+    return "wait for the stage and its publication to settle, then read the lane again";
+  }
+  if (pipeline.state === "needs_decision" && stage?.kind === "run" && attempt?.completedAt && (passedStagePublicationPark(pipeline, attempt)
+    || (attempt.state === "needs_decision" && attempt.verdict?.status === "needs_decision"))) {
+    return "use resolve-decision to continue from the current head in a fresh attempt";
+  }
+  return `omit acceptedSha to publish the passed commit ${shortId(pipeline.lastPassedCommit)}; later work needs a successor pipeline`;
+}
+
 /** Who may continue a needs_review lane (#1938): the creator, its project's
     current seat, or the operator. Also checked before MCP receipt access. */
 export function continueReviewActorRefusal(pipeline: Pipeline, actor: PauseResumeActor | null): PipelinePatchResult | null {
@@ -18538,7 +18558,7 @@ async function applyPipelinePatch(
       if (!head.ok) return { error: head.error, status: 409 };
       const resolved = resolveShortId([pipeline.lastPassedCommit, head.sha], req.acceptedSha);
       if (resolved.kind === "ambiguous") return { error: `acceptedSha is ambiguous (${resolved.candidates.join(", ")}); pass more characters`, code: "short_id_ambiguous", field: "acceptedSha", status: 409 };
-      if (resolved.kind === "none") return { error: `acceptedSha matches neither passed ${shortId(pipeline.lastPassedCommit)} nor HEAD ${shortId(head.sha)}; review the lane head, then use publish acceptedSha=${head.sha}`, status: 409 };
+      if (resolved.kind === "none") return { error: `acceptedSha matches neither passed ${shortId(pipeline.lastPassedCommit)} nor HEAD ${shortId(head.sha)}; ${refusedHeadNextStep(pipeline, head.sha)}`, status: 409 };
       accepted = resolved.value;
     }
     const moved = accepted !== pipeline.lastPassedCommit;
@@ -18554,32 +18574,53 @@ async function applyPipelinePatch(
     const custodyAcceptance = req.acceptedSha !== undefined && pipeline.state === "needs_decision"
       && passedStageCustodyPark(pipeline, pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null);
     let replacesPassed = false;
+    let custodyProducer: RepairProducerEvidence | undefined;
+    const acceptedHeadRefusal = async (): Promise<string | null> => {
+      const head = await currentPipelineBranchHead(pipeline, ports.exec);
+      if (!head.ok) return head.error;
+      if (head.sha !== accepted) return `worktree HEAD ${shortId(head.sha)} does not equal acceptedSha ${shortId(accepted)}; ${refusedHeadNextStep(pipeline, head.sha)}`;
+      if (!custodyAcceptance) return null;
+      // The stage committer never ran; nothing uncommitted may be left behind.
+      const status = await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv());
+      if (status.code !== 0) return "could not verify the lane worktree is clean; nothing was accepted, repeat publish once git status succeeds there";
+      return status.stdout.trim()
+        ? "the lane worktree has uncommitted changes; commit or remove them before accepting its head, then repeat publish with acceptedSha set to the clean HEAD"
+        : null;
+    };
+    // The guard records an abandoned repair as rejected, which would later
+    // discard repair output. Acceptance keeps the head, so ask on a copy.
+    const custodyProducerRefusal = (row: Pipeline): string | null => {
+      const observed = structuredClone(row);
+      return publicationRepairProducerRefusal(observed, currentAttempt(observed, observed.cursor!.stageId)!, custodyProducer, ports);
+    };
     if (moved || custodyAcceptance) {
       if (!custodyAcceptance && (!awaitingPassedPublication(pipeline) || pipeline.state !== "needs_decision")) {
-        return { error: "accepting a moved head requires a parked passed stage in committing", status: 409 };
+        return { error: `accepting a moved head requires a parked passed stage in committing; ${refusedHeadNextStep(pipeline, accepted)}`, status: 409 };
       }
       if (custodyAcceptance && !mayAnswerPipelineDecision(pipeline, actor, "decision")) {
         return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can accept a head whose commit custody was refused", status: 403 };
       }
       if (!/^[0-9a-f]{40}$/i.test(accepted)) return { error: "publication requires an exact accepted SHA", status: 400 };
-      const head = await currentPipelineBranchHead(pipeline, ports.exec);
-      if (!head.ok) return { error: head.error, status: 409 };
-      if (head.sha !== accepted) return { error: `worktree HEAD ${shortId(head.sha)} does not equal acceptedSha ${shortId(accepted)}; review the lane head, then use publish acceptedSha=${head.sha}`, status: 409 };
+      const headRefusal = await acceptedHeadRefusal();
+      if (headRefusal) return { error: headRefusal, status: 409 };
       const ancestor = await ports.exec("git", ["merge-base", "--is-ancestor", pipeline.lastPassedCommit, accepted], pipeline.worktreeDir, pipelineLiteralGitEnv());
       // A reviewed custody head may amend or rebase commits that were never
       // published. Every other moved head still extends the passed commit.
       replacesPassed = custodyAcceptance && ancestor.code === 1;
       if (ancestor.code !== 0 && !replacesPassed) return { error: ancestor.code === 1
-        ? "the previously passed commit is not an ancestor of acceptedSha; use resolve-decision to continue from the current head in a fresh attempt"
-        : "could not verify the previously passed commit is an ancestor of acceptedSha; nothing was accepted, repeat publish or use resolve-decision to continue in a fresh attempt", status: 409 };
+        ? `the previously passed commit is not an ancestor of acceptedSha; ${refusedHeadNextStep(pipeline, accepted)}`
+        : "could not verify the previously passed commit is an ancestor of acceptedSha; nothing was accepted, repeat publish once git can read the lane worktree", status: 409 };
       if (custodyAcceptance) {
-        // The stage committer never ran; nothing uncommitted may be left behind.
-        const status = await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv());
-        if (status.code !== 0 || status.stdout.trim()) return { error: status.code === 0
-          ? "the lane worktree has uncommitted changes; commit or remove them before accepting its head, then repeat publish with acceptedSha set to the clean HEAD"
-          : "could not verify the lane worktree is clean; nothing was accepted, repeat publish once git status succeeds there", status: 409 };
         const dropped = await publishedHistoryRefusal(pipeline, accepted, ports.exec);
         if (dropped) return { error: dropped, status: 409 };
+        // Read the head again only after the producer: a turn that had ended
+        // by then cannot move the checkout behind this second read.
+        custodyProducer = await readRepairProducerEvidence(pipeline, currentStage(pipeline)!,
+          currentAttempt(pipeline, pipeline.cursor!.stageId)!, ports);
+        const producerRefusal = custodyProducerRefusal(pipeline);
+        if (producerRefusal) return { error: producerRefusal, status: 409 };
+        const movedRefusal = await acceptedHeadRefusal();
+        if (movedRefusal) return { error: movedRefusal, status: 409 };
       }
     }
     if (moved && !custodyAcceptance) {
@@ -18591,7 +18632,7 @@ async function applyPipelinePatch(
         return { error: "the approved review envelope does not match the passed head; a fresh review is required", status: 409 };
       }
       const verified = await verifyPassedHeadIntegration(pipeline, boundary, accepted, ports.exec);
-      if (!verified.ok) return { error: verified.error, status: 409 };
+      if (!verified.ok) return { error: `${verified.error}; ${refusedHeadNextStep(pipeline, accepted)}`, status: 409 };
       integration = { passedSha: verified.passedSha, acceptedSha: verified.acceptedSha, mainSha: verified.mainSha };
     }
     return scopedMutation(async (pipelines, persist) => {
@@ -18652,6 +18693,11 @@ async function applyPipelinePatch(
       // The remote read leaves time for the project's seat to change hands.
       if (custodyAcceptance && !mayAnswerPipelineDecision(current, actor, "decision")) {
         return { error: "the authority to accept this head changed during its verification; the lane's creator, the project's current seat or the operator can repeat publish", status: 403 };
+      }
+      if (custodyAcceptance) {
+        // A delivery can be queued to the producer while the head is read again.
+        const producerRefusal = custodyProducerRefusal(current);
+        if (producerRefusal) return { error: producerRefusal, status: 409 };
       }
       if (moved && attempt?.publicationRepair && publicationRepairPreservesTree(current, attempt)
         && !mayAnswerPipelineDecision(current, actor, "decision")) {

@@ -48,10 +48,17 @@ branch has published nothing. The controller reads the branch before accepting,
 fetching a tip the checkout has never seen, and the publisher repeats the
 fast-forward check at the push. The delivery journal names the accepted head,
 the commit it replaced and the refusal. The report, verdict and earlier
-attempts stay unchanged. A refused head leaves the lane as it was and the
-refusal names the next step: clean the worktree, name the current HEAD, merge
-the published commit, repeat the call when the remote answers, or
-`resolve-decision`.
+attempts stay unchanged. Acceptance applies the same producer guard as
+`resolve-decision`: a running turn, an outstanding delivery or held background
+work refuses it until that turn ends. The controller reads HEAD and the
+worktree status again after the remote and producer reads, so a head that moved
+meanwhile stays in its custody park. A refused head leaves the lane as it was
+and the refusal names the next step: clean the worktree, name the current HEAD,
+merge the published commit, repeat the call when the remote answers or the
+producer finishes, or `resolve-decision`. Outside a custody park the next step
+follows the lane's state: wait for a running stage, `resume` a paused lane,
+`resolve-decision` on a publication park, or `accept-head` on a spent review
+budget.
 
 The next controller tick refreshes parked repair records, including legacy
 records with no send key or start timestamps and passed attempts with no repair
