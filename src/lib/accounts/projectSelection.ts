@@ -340,15 +340,25 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
  * Whether work stays on the account it runs on when the engine's routing
  * points elsewhere. The launch picked this account by room, and routing only
  * broke a tie there, so a later send that moves it onto the routed account
- * undoes the placement for no reason and pays for a migration. An account that
- * is still allowed and still has room keeps the work; one the pool dropped,
- * the operator hid, that is signed out or confirmed full lets the move go
- * ahead.
+ * undoes the placement for no reason and pays for a migration.
  *
  * Launches of an unbound project are placed by the same ranking over every
  * listed account, so the answer is the same with a binding and without one.
+ * An account the pool dropped or the operator hid never holds the work.
+ *
+ * Codex work stays while its account has room; one that is signed out or
+ * confirmed full lets the move go ahead.
+ *
+ * Claude work stays even when its account runs out of room or its login fails:
+ * the operator decides where it goes (decision of 2026-12-19). Their own
+ * engine-wide switch is read by the caller and still moves it.
  */
 export function placedAccountHolds(input: Omit<AutomaticAccountTargetInput, "targetId"> & { accountId: string }): boolean {
+  if (input.engine === "claude") {
+    const allowed = allowedAccountIdsForProject(input.project, input.engine, input.bindings);
+    return (allowed === null || allowed.includes(input.accountId))
+      && !selectionInactiveIds(input.engine, input.inactiveIds).has(input.accountId);
+  }
   return selectProjectAccount({ ...input, accounts: [{ id: input.accountId, authPresent: true }],
     requestedId: input.accountId, requireCapacity: true }).kind === "available";
 }
