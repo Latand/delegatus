@@ -50,3 +50,9 @@ test("windows closer than the gap merge into one mark and distant ones stay apar
   expect(mergeWorkWindows([[0, 10], [11, 20], [100, 110]], 2)).toEqual([[0, 20], [100, 110]]);
   expect(mergeWorkWindows([], 2)).toEqual([]);
 });
+
+test("a one-turn attempt reports its calendar span, and a two-turn attempt with a six-hour gap reports six hours less", () => {
+  const attempt = { startedAtMs: T0, endAtMs: T0 + 8 * HOUR, live: false };
+  expect(attemptWork(attempt, work([[T0, T0 + 8 * HOUR]]), NOW)).toEqual({ kind: "known", ms: 8 * HOUR });
+  expect(attemptWork(attempt, work([[T0, T0 + HOUR], [T0 + 7 * HOUR, T0 + 8 * HOUR]]), NOW)).toEqual({ kind: "known", ms: 2 * HOUR });
+});

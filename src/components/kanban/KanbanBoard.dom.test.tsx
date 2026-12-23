@@ -186,7 +186,7 @@ test("a stage row with no recorded conversation is no control, and the earlier-w
     roots.push(root);
     flushSync(() => root.render(<BoardTimeline project="fixture" cards={[card]} pipelines={[lane]} members={[{ taskId: owner.id, file }]} nowMs={1_800_000_000_000}
       preference={{ view: "timeline", hours, expanded: { resumed: true, [earlierKey("resumed")]: true } }} onPreference={() => {}} onOpenConversation={target => opened.push(target)}
-      loadWork={async () => null} />));
+      loadWork={async () => ({ work: {}, tasks: {} })} />));
     return host;
   };
   const keyOn = (host: HTMLElement, key: string) => flushSync(() => host.querySelector(".bt-stage .bt-label")!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as unknown as Event));
@@ -226,10 +226,13 @@ test("a working card the projection found no lane or turn for says who works and
   document.body.appendChild(host);
   const root = createRoot(host);
   roots.push(root);
+  // The server answers the task with no recorded start; until it does the start slot is empty, never a time.
   flushSync(() => root.render(<BoardTimeline project="fixture" cards={[card]} pipelines={[]} members={[]} nowMs={1_800_000_000_000}
-    preference={{ view: "timeline", hours: 24, expanded: {} }} onPreference={() => {}} />));
+    preference={{ view: "timeline", hours: 24, expanded: {} }} onPreference={() => {}} loadWork={async () => ({ work: {}, tasks: { bare: { firstStartedAtMs: null } } })} />));
   const locale = getLocale();
   const row = host.querySelector('[data-timeline-task="bare"]')!;
+  expect(row.querySelector("[data-timeline-since]")!.textContent!.trim()).toBe("");
+  await tick();
   const words = row.querySelector(".bt-label")!.textContent!;
   expect(words).toContain(translate(locale, "timeline.startUnknown"));
   expect(words).toContain(translate(locale, "mobile2.kanban.agents", { count: 2 }));

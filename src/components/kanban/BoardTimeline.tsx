@@ -6,7 +6,7 @@ import { BAR_CONTROL, BAR_OUTLINED, BAR_PRESSED } from "@/components/ProjectBar"
 import { useLocale } from "@/lib/i18n";
 import { projectTaskTimelines, type TaskTimeline, type TimelineAttempt, type TimelineMember } from "@/lib/board/taskTimeline";
 import { attemptWork, attemptWorkWindows, mergeWorkWindows } from "@/lib/board/attemptWork";
-import { HOUR, anchorShift, attemptSegment, clipSpan, compareTimelineRows, dueMark, pageTo, startWords, timelineDuration, timelineWindow, type DueMark } from "@/lib/board/taskTimelineView";
+import { HOUR, LOUD_SLIPS, anchorShift, attemptSegment, clipSpan, compareTimelineRows, dueMark, lateDuration, localDays, pageTo, startWords, tickOrigin, timelineDuration, timelineWindow, workSegments, type DueMark } from "@/lib/board/taskTimelineView";
 import { formatDue } from "@/lib/tasks/helpers";
 import { timelineGroup, type KanbanCard, type TimelineGroup } from "./kanbanModel";
 import { DONE_TASK_BOARD_RETENTION_MS } from "@/lib/tasks/boardVisibility";
@@ -16,7 +16,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import { STAGE_TONES, stageDisplayName, type StageChipState } from "@/components/pipelines/pipelineModel";
 import { StageGlyph } from "./StageGlyph";
 import { stoppedLanesText } from "@/components/pipelines/stoppedAge";
-import { useAttemptWork, loadAttemptWork, type WorkLoader, type WantedWork } from "./useAttemptWork";
+import { useAttemptWork, loadChartWork, type WorkLoader, type WantedWork } from "./useAttemptWork";
 import { TIMELINE_HOURS, earlierKey, earlierOpen, groupKey, groupOpen, timelineExpanded, type TimelinePreference } from "./boardTimelineStore";
 
 const STILL_LONG_DAYS = DONE_TASK_BOARD_RETENTION_MS / 86_400_000;
@@ -57,13 +57,13 @@ export function BoardTimelineToggle({ active, onToggle }: { active: boolean; onT
 /** What a stage row records of the conversation it ran in; the board's own open-conversation action takes it. */
 export interface AttemptConversation { conversationId: string | null; agentPath: string | null }
 
-export function BoardTimeline({ project, cards, pipelines, members, nowMs, preference, onPreference, phone = false, onOpenConversation, loadWork = loadAttemptWork }: {
+export function BoardTimeline({ project, cards, pipelines, members, nowMs, preference, onPreference, phone = false, onOpenConversation, loadWork = loadChartWork }: {
   project: string; cards: readonly KanbanCard[]; pipelines: readonly Pipeline[]; nowMs: number;
   members?: readonly TimelineMember[];
   preference: TimelinePreference; onPreference: (patch: Partial<TimelinePreference>) => void; phone?: boolean;
   /** Opens the conversation of a stage row, the way a stage chip on a card does. A row without one is not a control. */
   onOpenConversation?: (target: AttemptConversation) => void;
-  /** Reads the turn windows behind a stage's working time; replaceable for tests. */
+  /** Reads the turn windows behind the chart's working time and each task's first start; replaceable for tests. */
   loadWork?: WorkLoader;
 }) {
   const { t, locale } = useLocale();
@@ -74,7 +74,7 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
   // One row per chart task, grouped by the kanban's own rules (`timelineGroup`),
   // and ordered inside a group by due date. A card with a working agent always
   // has a row, even when the projection found no lane or turn for it.
-  const rows = useMemo(() => {
+  const chartRows = useMemo(() => {
     const projected = new Map(projection.tasks.map(task => [task.taskId, task]));
     const list: ChartRow[] = [];
     for (const card of cards) {
@@ -88,9 +88,9 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
       }
       list.push({ card, task: timeline, group });
     }
-    return list.sort((a, b) => compareTimelineRows({ dueAt: a.card.task!.dueAt, startMs: a.task.startedAtMs, id: a.task.taskId }, { dueAt: b.card.task!.dueAt, startMs: b.task.startedAtMs, id: b.task.taskId }));
+    return list;
   }, [cards, projection, nowMs, project]);
-  const hasRows = rows.length > 0;
+  const hasRows = chartRows.length > 0;
   const [paged, setPaged] = useState<{ key: string; end: number } | null>(null);
   const pageKey = `${project}:${preference.hours}`;
   const root = useRef<HTMLDivElement>(null);
@@ -304,20 +304,36 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
   // A stage that ended before the window's left edge offers to page the window back to it.
   const hiddenBefore = (attempt: TimelineAttempt) => attempt.startedAtMs !== null && attempt.endAtMs !== null && attempt.endAtMs >= attempt.startedAtMs && attempt.startedAtMs <= nowMs
     && Math.min(attempt.endAtMs, nowMs) < view.start;
-  const inGroup = (which: TimelineGroup) => rows.filter(row => row.group === which);
-  const working = inGroup("working"), needs = inGroup("needs-you"), still = inGroup("still"), stillLong = inGroup("still-long");
+  const groupsOf = (list: readonly ChartRow[], which: TimelineGroup) => list.filter(row => row.group === which);
   const needsOpen = groupOpen(preference, "needs-you"), stillOpen = groupOpen(preference, "still"), longOpen = groupOpen(preference, "still-long");
+  // What is on screen decides what is read: the order inside a group comes after the reads, so it can use each task's first start.
+  const shownForWork = [...groupsOf(chartRows, "working"), ...(needsOpen ? groupsOf(chartRows, "needs-you") : []),
+    ...(stillOpen ? [...groupsOf(chartRows, "still"), ...(longOpen ? groupsOf(chartRows, "still-long") : [])] : [])];
+  const attemptsOf = (row: ChartRow) => [...row.task.pipelines.flatMap(pipeline => pipeline.attempts), ...row.task.agents];
+  // The working time of every attempt a collapsed row draws in the window, and of every attempt of an open row, is read from its
+  // transcript; so is each shown task's first start. Closed groups and tasks beyond the window cost nothing.
+  const inWindow = (attempt: TimelineAttempt) => (attempt.startedAtMs === null ? attempt.live : attempt.startedAtMs <= view.end)
+    && (attempt.endAtMs ?? nowMs) >= view.start;
+  const wanted: WantedWork[] = shownForWork.flatMap(row => {
+    const open = timelineExpanded(preference, row.task.taskId);
+    return attemptsOf(row).flatMap(attempt => {
+      const identity = attemptIdentity(attempt);
+      return identity && (open || inWindow(attempt)) ? [{ identity, settled: !attempt.live && attempt.endAtMs !== null }] : [];
+    });
+  });
+  const { reads: workReads, starts } = useAttemptWork(wanted, shownForWork.map(row => row.task.taskId), nowMs, loadWork);
+  // A task's own first start: a durable record, so it does not move when a lane archives or a member's turn closes. Until the first
+  // answer the line starts at the projection's earliest work and the start words are an empty slot.
+  const startKnown = (row: ChartRow) => starts.has(row.task.taskId);
+  const startOf = (task: TaskTimeline) => starts.get(task.taskId) ?? task.startedAtMs;
+  const rows = useMemo(() => [...chartRows].sort((a, b) => compareTimelineRows(
+    { dueAt: a.card.task!.dueAt, startMs: starts.get(a.task.taskId) ?? a.task.startedAtMs, id: a.task.taskId },
+    { dueAt: b.card.task!.dueAt, startMs: starts.get(b.task.taskId) ?? b.task.startedAtMs, id: b.task.taskId })), [chartRows, starts]);
+  const working = groupsOf(rows, "working"), needs = groupsOf(rows, "needs-you"), still = groupsOf(rows, "still"), stillLong = groupsOf(rows, "still-long");
   const shown = [...working, ...(needsOpen ? needs : []), ...(stillOpen ? [...still, ...(longOpen ? stillLong : [])] : [])];
   // A history control above the visible range grows a phone stage row, so the fitted viewport is measured again when the count changes.
   const earlierCount = shown.reduce((count, row) => timelineExpanded(preference, row.task.taskId) && earlierOpen(preference, row.task.taskId)
-    ? count + [...row.task.pipelines.flatMap(pipeline => pipeline.attempts), ...row.task.agents].filter(hiddenBefore).length : count, 0);
-  // The working time of every open stage row is read from its transcript; closed tasks cost nothing.
-  const wanted: WantedWork[] = shown.flatMap(row => timelineExpanded(preference, row.task.taskId)
-    ? [...row.task.pipelines.flatMap(pipeline => pipeline.attempts), ...row.task.agents].flatMap(attempt => {
-      const identity = attemptIdentity(attempt);
-      return identity ? [{ identity, settled: !attempt.live && attempt.endAtMs !== null }] : [];
-    }) : []);
-  const workReads = useAttemptWork(wanted, nowMs, loadWork);
+    ? count + attemptsOf(row).filter(hiddenBefore).length : count, 0);
   // A read that lands rewrites a stage row's words and fill, so the fitted viewport is measured again, without moving a chart someone scrolled.
   useLayoutEffect(() => fit(false), [fit, workReads]);
   useLayoutEffect(() => fit(false), [fit, earlierCount]);
@@ -326,18 +342,17 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
   const nowLine = nowX >= 0 && nowX <= laneWidth ? <i className="bt-now" style={{ left: nowX }} aria-hidden /> : null;
   const stepHours = [1, 3, 6, 12, 24, 48, 72, 168].find(hours => hours * HOUR * pxPerMs >= 44) ?? 168;
   const ticks = [];
-  for (let ms = Math.ceil(view.start / (stepHours * HOUR)) * stepHours * HOUR; ms <= view.end; ms += stepHours * HOUR) ticks.push(ms);
-  const days: { start: number; end: number }[] = [];
-  const day = new Date(view.start); day.setHours(0, 0, 0, 0);
-  while (day.getTime() < view.end) {
-    const start = day.getTime(); day.setDate(day.getDate() + 1);
-    days.push({ start, end: day.getTime() });
-  }
+  const origin = tickOrigin(view.start, stepHours);
+  for (let ms = origin; ms <= view.end; ms += stepHours * HOUR) ticks.push(ms);
+  const days = localDays(view);
+  // A day boundary is drawn at local midnight at every scale, stronger than the hour gridlines.
+  const midnightLines = days.map(day => x(day.start)).filter(at => at > 0.5 && at < laneWidth - 0.5)
+    .map(at => <i className="bt-midnight" data-timeline-midnight="" key={at} style={{ left: at }} aria-hidden />);
   const nowLabelLeft = !view.paged && nowX >= 0 && nowX <= laneWidth ? Math.max(52, Math.min(nowX, laneWidth - 52)) : null;
   const scaleIndex = TIMELINE_HOURS.indexOf(preference.hours as typeof TIMELINE_HOURS[number]);
   const scaleWord = preference.hours === 168 ? t("timeline.week") : preference.hours >= 24 ? t("timeline.days", { count: preference.hours / 24 }) : t("timeline.hours", { count: preference.hours });
   const lane = (children: ReactNode) => <div className="bt-lane" style={{ width: laneWidth, backgroundSize: `${stepHours * HOUR * pxPerMs}px 100%`,
-    backgroundPosition: `${(Math.ceil(view.start / (stepHours * HOUR)) * stepHours * HOUR - view.start) * pxPerMs}px 0` }}>{children}{nowLine}</div>;
+    backgroundPosition: `${(origin - view.start) * pxPerMs}px 0` }}>{midnightLines}{children}{nowLine}</div>;
   const toggleExpanded = (key: string, open: boolean) => onPreference({ expanded: { ...preference.expanded, [key]: !open } });
   // How many of the rows are past their due date, and the greatest lateness among them.
   const overdueIn = (list: readonly ChartRow[]) => list.reduce((found, row) => {
@@ -346,33 +361,37 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
   }, { count: 0, lateMs: 0 });
 
   // The board due date as words: «до 13 лист., 14:00 · переносили 6 разів», or the lateness in danger ink.
+  // The slips are their own part: five or more stand out in danger ink, and the count reads without colour.
   const dueWords = (task: BoardTask, mark: DueMark) => {
-    const parts = [mark.overdue ? t("timeline.overdueBy", { duration: timelineDuration(mark.lateMs, locale, t) })
-      : t("timeline.due", { date: formatDue(task.dueAt!, task.dueTz ?? "", intl) })];
-    const slips = task.dueHistory?.slips ?? 0;
-    if (slips > 0) parts.push(t("timeline.slips", { count: slips }));
-    return parts.join(" · ");
+    const due = mark.overdue ? t("timeline.overdueBy", { duration: lateDuration(mark.lateMs, locale, t) })
+      : t("timeline.due", { date: formatDue(task.dueAt!, task.dueTz ?? "", intl) });
+    const count = task.dueHistory?.slips ?? 0;
+    return { due, slips: count > 0 ? { words: t("timeline.slips", { count }), loud: count >= LOUD_SLIPS } : null };
   };
+  const dueText = (words: ReturnType<typeof dueWords>) => words.slips ? `${words.due} · ${words.slips.words}` : words.due;
+  const dueContent = (words: ReturnType<typeof dueWords>) => <>{words.due}{words.slips
+    ? <>{" · "}<span className="bt-slips" data-timeline-slips={words.slips.loud ? "loud" : "quiet"}>{words.slips.words}</span></> : null}</>;
   const dueMarks = (task: BoardTask) => {
     const mark = dueMark(task.dueAt, nowMs, view, laneWidth);
     if (!mark) return null;
     const words = dueWords(task, mark);
-    const title = `${t("cardState.dueTitle", { zone: task.dueTz ?? "" })}: ${words}`;
+    const title = `${t("cardState.dueTitle", { zone: task.dueTz ?? "" })}: ${dueText(words)}`;
     const tone = mark.overdue ? "overdue" : "due";
     // The words sit in the lane's own flow, so a lane too narrow for them grows by a line instead of cutting them.
     // In the window they hang from the flag, shifted left by the share of their width the flag stands across the lane.
     if (mark.place === "in") return <>
       <div className="bt-due-slot"><span className="bt-due-words text-label" data-timeline-due={tone} title={title}
-        style={{ marginLeft: phone ? mark.x * (laneWidth - 2 * DUE_INSET) / laneWidth : mark.x, transform: `translateX(-${anchorShift(mark.x, laneWidth)}%)` }}>{words}</span></div>
+        style={{ marginLeft: phone ? mark.x * (laneWidth - 2 * DUE_INSET) / laneWidth : mark.x, transform: `translateX(-${anchorShift(mark.x, laneWidth)}%)` }}>{dueContent(words)}</span></div>
       <i className="bt-flag" data-timeline-flag={tone} data-flag-head={mark.x > laneWidth - FLAG_HEAD - 1 ? "left" : undefined}
         style={{ left: Math.min(Math.max(1, mark.x), laneWidth - 1) }} aria-hidden />
     </>;
     return <div className="bt-due-slot"><span className={`bt-due-words bt-due-edge text-label${mark.place === "after" ? " bt-due-right" : ""}`} data-timeline-due-edge={mark.place === "before" ? "left" : "right"} data-timeline-due={tone} title={title}>
-      {mark.place === "before" ? <><ChevronLeft size={11} aria-hidden /><Flag size={11} aria-hidden />{words}</> : <>{words}<Flag size={11} aria-hidden /><ChevronRight size={11} aria-hidden /></>}
+      {mark.place === "before" ? <><ChevronLeft size={11} aria-hidden /><Flag size={11} aria-hidden />{dueContent(words)}</> : <>{dueContent(words)}<Flag size={11} aria-hidden /><ChevronRight size={11} aria-hidden /></>}
     </span></div>;
   };
 
-  const taskRow = ({ card, task, group: rowGroup }: ChartRow) => {
+  const taskRow = (row: ChartRow) => {
+    const { card, task, group: rowGroup } = row;
     const record = card.task!;
     const title = tasksById.get(task.taskId)?.text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled");
     const stages = task.pipelines.flatMap(pipeline => pipeline.attempts);
@@ -386,10 +405,12 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
     const foldWords = t("timeline.earlierStages", { count: folded.length, end: `${date(foldEnd)} ${time(foldEnd)}` });
     // A working card the projection found no lane or turn for: its row still says that someone works.
     const bare = !attempts.length && card.working > 0;
-    const liveAttempt = attempts.find(attempt => attemptSegment(attempt, nowMs)?.kind === "live");
+    const evidenceOf = (attempt: TimelineAttempt) => { const identity = attemptIdentity(attempt); return identity ? workReads.get(identity)?.work : undefined; };
+    const liveAttempt = attempts.find(attempt => workSegments(attempt, evidenceOf(attempt), nowMs).kind === "live");
     const liveBox = liveAttempt || bare ? liveMark(nowX) : null;
-    const lineSpan = task.startedAtMs !== null && task.startedAtMs <= nowMs ? clipSpan(task.startedAtMs, nowMs, view, laneWidth, 0) : null;
-    const clipped = task.startedAtMs !== null && task.startedAtMs < view.start;
+    const start = startOf(task);
+    const lineSpan = start !== null && start <= nowMs ? clipSpan(start, nowMs, view, laneWidth, 0) : null;
+    const clipped = start !== null && start < view.start;
     const stoppedWords = stoppedLanesText(t, locale, (card.pipelines ?? []).map(summary => summary.pipeline), nowMs);
     return <Fragment key={task.taskId}>
       <div className="bt-row bt-task" data-timeline-task={task.taskId} data-timeline-group={rowGroup} data-due-at={record.dueAt} data-expanded={open ? "1" : "0"}>
@@ -399,7 +420,7 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
             <ChevronRight size={14} className={open ? "rotate-90" : ""} aria-hidden />
             <span className="bt-text"><span className="bt-title">{title}</span>{" "}
               <span className="bt-meta">
-                <span data-timeline-since="">{since(task.startedAtMs, task.endAtMs)}</span>{" "}
+                <span data-timeline-since="" data-pending={startKnown(row) ? undefined : ""}>{startKnown(row) ? since(start, task.endAtMs) : "\u00a0"}</span>{" "}
                 {stoppedWords ? <><span data-timeline-stopped="">{stoppedWords}</span>{" "}</> : null}
                 {!bare && (stages.length || !task.agents.length) ? <><span>{t("timeline.stages", { count: stages.length })}</span>{" "}</> : null}
                 {task.agents.length || bare ? <><span>{t("mobile2.kanban.agents", { count: bare ? card.working : task.agents.length })}</span>{" "}</> : null}
@@ -412,20 +433,24 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
           {dueMarks(record)}
           <div className="bt-track">
             {lineSpan ? <span className="bt-line" data-timeline-line="" data-timeline-clipped={clipped ? "" : undefined} data-clipped={clipped ? "1" : undefined} data-clipped-end={nowMs > view.end ? "1" : undefined}
-              style={{ left: lineSpan.left, width: lineSpan.width }} title={`${title}: ${since(task.startedAtMs, task.endAtMs)}`} /> : null}
+              style={{ left: lineSpan.left, width: lineSpan.width }} title={`${title}: ${since(start, task.endAtMs)}`} /> : null}
             {clipped && lineSpan ? <ChevronLeft className="bt-clip-glyph" size={11} aria-hidden /> : null}
-            {attempts.map(attempt => {
+            {attempts.flatMap(attempt => {
               const segment = attemptSegment(attempt, nowMs);
-              if (!segment || segment.kind === "live") return null;
-              const common = { "data-timeline-segment": "", "data-start-ms": segment.startMs, "data-end-ms": segment.kind === "span" ? segment.endMs : undefined };
-              if (segment.kind === "tick") {
+              // An attempt with a start and no recorded end is a start mark; thick comes only from the turns the transcript shows.
+              if (segment?.kind === "tick") {
                 const box = clipSpan(segment.startMs, segment.startMs, view, laneWidth, 3);
-                return box ? <span key={`s${attempt.key}`} {...common} data-timeline-tick="" className="bt-segment" style={{ left: box.left, width: 3, background: tone(attempt).color }}
-                  title={attempt.endAtMs === null ? `${name(attempt)} · ${t("timeline.endUnknown")}` : `${name(attempt)} · ${stateWord(attempt)} · ${elapsed(attempt.startedAtMs, attempt.endAtMs)}`} /> : null;
+                return box ? [<span key={`s${attempt.key}`} data-timeline-segment="" data-start-ms={segment.startMs} data-timeline-tick="" className="bt-segment" style={{ left: box.left, width: 3, background: tone(attempt).color }}
+                  title={attempt.endAtMs === null ? `${name(attempt)} · ${t("timeline.endUnknown")}` : `${name(attempt)} · ${stateWord(attempt)} · ${elapsed(attempt.startedAtMs, attempt.endAtMs)}`} />] : [];
               }
-              const box = clipSpan(segment.startMs, segment.endMs, view, laneWidth);
-              return box ? <span key={`s${attempt.key}`} {...common} className="bt-segment" style={{ left: box.left, width: box.width, background: tone(attempt).color }}
-                title={`${name(attempt)} · ${stateWord(attempt)} · ${elapsed(attempt.startedAtMs, attempt.endAtMs)}`} /> : null;
+              const turns = workSegments(attempt, evidenceOf(attempt), nowMs);
+              if (turns.kind !== "windows") return [];
+              const workedMs = turns.spans.reduce((sum, [from, to]) => sum + (to - from), 0);
+              return mergeWorkWindows(turns.spans, 2 / pxPerMs).flatMap(([from, to]) => {
+                const box = clipSpan(from, to, view, laneWidth);
+                return box ? [<span key={`s${attempt.key}:${from}`} data-timeline-segment="" data-start-ms={from} data-end-ms={to} className="bt-segment" style={{ left: box.left, width: box.width, background: tone(attempt).color }}
+                  title={`${name(attempt)} · ${t("timeline.worked", { duration: timelineDuration(workedMs, locale, t) })} · ${elapsed(attempt.startedAtMs, attempt.endAtMs)}`} />] : [];
+              });
             })}
             {liveBox ? <span className="bt-live-mark" data-timeline-live="" style={{ left: liveBox.left, width: liveBox.width, background: `linear-gradient(to right, transparent, ${liveAttempt ? tone(liveAttempt).color : STAGE_TONES.running.color})` }}
               title={`${liveAttempt ? name(liveAttempt) : t("mobile2.kanban.agents", { count: card.working })} · ${t("kanban.graphState.running")} · ${t("timeline.startUnknown")}`} /> : null}
@@ -478,7 +503,7 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
           </div>
           {lane(<>
             {bounds ? <>
-            <span className="bt-stage-bar" data-timeline-bar="" data-start-ms={attempt.startedAtMs ?? undefined} data-end-ms={attempt.endAtMs ?? undefined} style={{ ...bounds, background: "transparent", borderColor: `color-mix(in srgb, ${tone(attempt).color} 60%, transparent)` }} title={`${name(attempt)} · ${workText(attempt)} · ${elapsed(attempt.startedAtMs, attempt.endAtMs)}`} />
+            <span className="bt-stage-bar" data-timeline-bar="" data-start-ms={attempt.startedAtMs ?? undefined} data-end-ms={attempt.endAtMs ?? undefined} style={{ left: bounds.left, width: bounds.width }} title={`${name(attempt)} · ${workText(attempt)} · ${elapsed(attempt.startedAtMs, attempt.endAtMs)}`} />
             {works.map(work => <span key={work.startMs} className="bt-stage-work" data-timeline-work="" data-start-ms={work.startMs} data-end-ms={work.endMs} style={{ left: work.left, width: work.width, background: agentColor(attempt) }} title={workText(attempt)} />)}
             </> : null}
             {stageLive ? <span className="bt-live-mark bt-stage-live" data-timeline-live="" style={{ left: stageLive.left, width: stageLive.width, background: `linear-gradient(to right, transparent, ${tone(attempt).color})` }}
@@ -505,8 +530,9 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
       {phone ? null : lane(null)}
     </div>
   );
-  const overdueNote = ({ count, lateMs }: { count: number; lateMs: number }, attribute: "data-timeline-group-overdue" | "data-timeline-head-overdue" = "data-timeline-group-overdue") => count > 0
-    ? <span className="bt-overdue-note" {...{ [attribute]: "" }}>{t("timeline.group.overdue", { count, duration: timelineDuration(lateMs, locale, t) })}</span> : null;
+  // The summary stands on a collapsed group's line only: an open group's rows say their own lateness, and the head repeats neither.
+  const overdueNote = ({ count, lateMs }: { count: number; lateMs: number }) => count > 0
+    ? <span className="bt-overdue-note" data-timeline-group-overdue="">{t("timeline.group.overdue", { count, duration: lateDuration(lateMs, locale, t) })}</span> : null;
   const workingAgents = working.reduce((sum, row) => sum + row.card.working, 0);
 
   return <section ref={root} className="board-timeline" data-board-timeline="" data-phone={phone ? "1" : "0"} aria-label={t("timeline.title")}>
@@ -515,7 +541,6 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
         <span className="bt-count"><i className="bt-dot" style={{ background: "var(--color-success)" }} aria-hidden />{t("kanban.columnWorking", { count: workingAgents })}</span>
         <span className="bt-count"><i className="bt-dot" style={{ background: "var(--color-warning)" }} aria-hidden />{t("timeline.needsCount", { count: needs.length })}</span>
         <span className="bt-count"><i className="bt-dot" style={{ background: "var(--color-muted)" }} aria-hidden />{t("timeline.stillCount", { count: still.length + stillLong.length })}</span>
-        {overdueNote(overdueIn(rows), "data-timeline-head-overdue")}
       </span>
         <p className="bt-legend text-caption text-secondary">{t("timeline.legend")}</p></div>
       <div className="bt-zoom bar-slot" role="group" aria-label={t("timeline.scale")}>
@@ -538,6 +563,7 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
         <div className="bt-axis" data-paged={view.paged ? "1" : undefined}>
           {phone ? null : <div className="bt-axis-label text-label text-secondary">{t("timeline.task")}</div>}
           <div className="bt-axis-lane" style={{ width: laneWidth }}>
+            {midnightLines}
             {days.map(day => {
               const left = Math.max(x(day.start), 0);
               const right = Math.min(x(day.end), laneWidth);

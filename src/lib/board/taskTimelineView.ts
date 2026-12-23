@@ -1,4 +1,5 @@
 import { humanizeDuration } from "@/components/turnDuration";
+import { attemptWorkWindows, type TranscriptWork } from "@/lib/board/attemptWork";
 import type { Locale, TFunction } from "@/lib/i18n";
 import { isOverdue } from "@/lib/tasks/helpers";
 
@@ -64,6 +65,36 @@ export function attemptSegment(attempt: SegmentInput, nowMs: number): TimelineSe
   return { kind: "span", startMs: start, endMs: Math.min(end, nowMs) };
 }
 
+export interface WorkInput extends SegmentInput {
+  endAtMs: number | null;
+  /** The one native turn the board snapshot carries, already inside the attempt's lifecycle. */
+  observedTurn: { startedAtMs: number; endAtMs: number } | null;
+}
+export type WorkSegments =
+  /** Where an agent's turns ran, in ms. Empty when the evidence shows the attempt only waited. */
+  | { kind: "windows"; spans: Array<[number, number]> }
+  /** Working now, with no turn evidence yet: a fixed-width mark at the clock. */
+  | { kind: "live" }
+  | { kind: "none" };
+
+/**
+ * The one rule for every thick shape on the chart: thick only where an agent's
+ * turns ran. The turn windows of the attempt's transcript clipped to its
+ * lifecycle are the evidence; a transcript that cannot be read through is none.
+ * Without them the one observed turn stands in, and failing that a live attempt
+ * is a fixed-width mark on the clock. The lifecycle itself is never a span, so
+ * waiting, parking, queueing and unknown time stay on the thin line.
+ */
+export function workSegments(attempt: WorkInput, evidence: TranscriptWork | null | undefined, nowMs: number): WorkSegments {
+  const windows = attemptWorkWindows({ startedAtMs: attempt.startedAtMs, endAtMs: attempt.endAtMs, live: attempt.live }, evidence, nowMs);
+  if (windows) return { kind: "windows", spans: windows };
+  const turn = attempt.observedTurn;
+  if (turn && Number.isFinite(turn.startedAtMs) && Number.isFinite(turn.endAtMs) && turn.endAtMs >= turn.startedAtMs && turn.startedAtMs <= nowMs) {
+    return { kind: "windows", spans: [[turn.startedAtMs, Math.min(turn.endAtMs, nowMs)]] };
+  }
+  return attempt.live ? { kind: "live" } : { kind: "none" };
+}
+
 export interface LaneBox { left: number; width: number }
 
 /**
@@ -122,6 +153,42 @@ export function timelineDuration(ms: number, locale: Locale, t: TFunction): stri
   if (days >= DAY_WORDS_FROM_DAYS) return t("mobile2.kanban.ageDays", { count: days });
   const minutes = Math.floor(Math.max(0, ms) / 60_000);
   return minutes < 1 ? t("timeline.underMinute") : humanizeDuration(minutes * 60, locale);
+}
+
+/** How late a task is, in words: whole minutes under an hour, whole hours under two days, whole days after. */
+export function lateDuration(ms: number, locale: Locale, t: TFunction): string {
+  const days = Math.floor(ms / DAY);
+  if (days >= DAY_WORDS_FROM_DAYS) return t("mobile2.kanban.ageDays", { count: days });
+  const hours = Math.floor(Math.max(0, ms) / HOUR);
+  if (hours >= 1) return humanizeDuration(hours * 3600, locale);
+  return timelineDuration(ms, locale, t);
+}
+
+/** A task slipped this many times or more is written in danger ink. */
+export const LOUD_SLIPS = 5;
+
+/**
+ * Hour ticks of the axis: `stepHours` apart, starting from the local midnight
+ * before `viewStart` so a 6 h step lands on 00, 06, 12, 18 in the viewer's zone
+ * (a step of a day or longer lands on local midnights). A DST day of 23 or 25
+ * hours shifts the later ticks of that day by an hour; the midnight lines drawn
+ * from `localDays` are always exact.
+ */
+export function tickOrigin(viewStart: number, stepHours: number): number {
+  const midnight = new Date(viewStart); midnight.setHours(0, 0, 0, 0);
+  const base = midnight.getTime(), step = stepHours * HOUR;
+  return base + Math.ceil((viewStart - base) / step) * step;
+}
+
+/** The local-day boundaries a window covers: each day's start and end in the viewer's zone. */
+export function localDays(view: TimelineView): Array<{ start: number; end: number }> {
+  const days: Array<{ start: number; end: number }> = [];
+  const day = new Date(view.start); day.setHours(0, 0, 0, 0);
+  while (day.getTime() < view.end) {
+    const start = day.getTime(); day.setDate(day.getDate() + 1);
+    days.push({ start, end: day.getTime() });
+  }
+  return days;
 }
 
 /**
