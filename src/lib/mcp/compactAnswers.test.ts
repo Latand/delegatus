@@ -331,7 +331,13 @@ test("Cloud conclusions stay bounded, preserve reports and require settled outpu
   attempt.output = "Unsettled output";
   attempt.verdict = null;
   attempt.state = "running";
+  // Stored output without a verdict is never read as a conclusion. The agent's
+  // held final message is, flagged as unsettled (#4797).
+  expect(pipelineStageRead(pipeline, stage.id).attempt).toMatchObject({
+    summary: attempt.cloud!.result!.output, result: "Cloud verification completed.", resultUnsettled: true });
+  delete attempt.cloud!.result;
   expect(pipelineStageRead(pipeline, stage.id).attempt).toMatchObject({ summary: null, result: null });
+  expect(pipelineStageRead(pipeline, stage.id).attempt).not.toHaveProperty("resultUnsettled");
   attempt.report = { ...reviewedPipeline().runs[0]!.attempts.at(-1)!.report!, summary: "Accepted report", result: "Report result" };
   expect(pipelineStageRead(pipeline, stage.id).attempt).toMatchObject({ summary: "Accepted report", result: "Report result" });
 });
@@ -358,7 +364,13 @@ test("Cloud polling, rejection and legacy local fallback preserve their own evid
   expect(pipelineStageRead(pipeline, stage.id).attempt!.runtime).toMatchObject({ model: null, accountId: null });
   attempt.cloud!.phase = "failed";
   attempt.cloud!.error = "Cloud execution failed";
+  const held = attempt.cloud!.result;
+  delete attempt.cloud!.result;
   expect(pipelineStageRead(pipeline, stage.id).attempt).toMatchObject({ summary: null, result: null });
+  // A finished turn whose collection failed still reads its held result.
+  attempt.cloud!.result = held;
+  expect(pipelineStageRead(pipeline, stage.id).attempt).toMatchObject({ summary: held!.output, result: "Cloud verification completed.", resultUnsettled: true });
+  delete attempt.cloud!.result;
   attempt.executionRuntime = "cloud-then-local";
   attempt.conversationId = "conversation-local";
   attempt.launchId = "launch-local";

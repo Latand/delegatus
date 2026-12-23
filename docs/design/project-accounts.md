@@ -43,8 +43,9 @@ account itself.
 - On the desktop the panel hangs under its switch and rises as far as its rows
   need. It scrolls only when the window is shorter than the rows.
 - A choice starts with the next launch. Running work stays on its account: a
-  list that drops the account moves no conversation. An account that is full,
-  signed out or hidden, and an engine-wide switch, still do.
+  list that drops the account moves no conversation. Hiding the account and an
+  engine-wide switch still do. A Codex conversation also leaves an account that
+  is full or signed out; a Claude one stays there and the operator decides.
 
 ## What lives in the accounts screen
 

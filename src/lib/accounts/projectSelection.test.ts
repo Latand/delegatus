@@ -536,13 +536,16 @@ test("an automatic move onto a hidden account parks the work; placed work on it 
   expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations, now: NOW, inactiveIds: [] })).toBe(true);
 });
 
-test("placed work holds its account until that account is full, signed out or hidden", () => {
+test("placed work holds its account whatever the project's list names; only Claude stays without room", () => {
   const reset = Math.floor(NOW / 1_000) + 3600;
-  const holds = (row: ReturnType<typeof observation> | null, inactiveIds: string[] = []) => placedAccountHolds({
-    project: ATLAS, engine: "claude", accountId: SPARE, observations: row ? [row] : [], now: NOW, inactiveIds });
-  expect(holds(observation(SPARE, 40, reset))).toBe(true);
-  expect(holds(null)).toBe(true);
-  expect(holds(observation(SPARE, 100, reset))).toBe(false);
-  expect(holds({ ...observation(SPARE, 40, reset), authenticated: false })).toBe(false);
-  expect(holds(observation(SPARE, 40, reset), [SPARE])).toBe(false);
+  for (const engine of ["claude", "codex"] as const) {
+    const holds = (row: ReturnType<typeof observation> | null, inactiveIds: string[] = []) => placedAccountHolds({
+      project: ATLAS, engine, accountId: SPARE, observations: row ? [{ ...row, engine }] : [], now: NOW, inactiveIds });
+    const keepsWithoutRoom = engine === "claude";
+    expect(holds(observation(SPARE, 40, reset))).toBe(true);
+    expect(holds(null)).toBe(true);
+    expect(holds(observation(SPARE, 100, reset))).toBe(keepsWithoutRoom);
+    expect(holds({ ...observation(SPARE, 40, reset), authenticated: false })).toBe(keepsWithoutRoom);
+    expect(holds(observation(SPARE, 40, reset), [SPARE])).toBe(false);
+  }
 });

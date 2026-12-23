@@ -51,10 +51,10 @@ const NOW = Date.now();
 
 let sequence = 0;
 
-function observation(project: string, accountId: string) {
+function observation(project: string, accountId: string, engine: "claude" | "codex" = "codex") {
   sequence += 1;
   return {
-    engine: "codex" as const,
+    engine,
     path: `/sessions/${project}-${sequence}.jsonl`,
     accountId,
     launchProfile: emptyLaunchProfile({ cwd: `/checkouts/${project}`, project, title: "Worker" }),
@@ -65,7 +65,7 @@ function observation(project: string, accountId: string) {
 
 /** A registry holding one idle conversation per named project, all on the
     account the migration is moving away from. */
-function registryWith(projects: readonly string[]): { store: Registry; ids: Map<string, string> } {
+function registryWith(projects: readonly string[], engine: "claude" | "codex" = "codex"): { store: Registry; ids: Map<string, string> } {
   sequence = 0;
   const store = new AgentRegistry(
     path.join(SANDBOX, `registry-${crypto.randomUUID()}.json`),
@@ -73,7 +73,7 @@ function registryWith(projects: readonly string[]): { store: Registry; ids: Map<
     undefined,
     { sqliteMode: "off" },
   );
-  const observations = projects.map((project) => observation(project, ORIGIN_ACCOUNT));
+  const observations = projects.map((project) => observation(project, ORIGIN_ACCOUNT, engine));
   store.reconcileConversations(observations);
   const ids = new Map(observations.map((item, index) =>
     [projects[index]!, store.conversationForPath(item.path)!.id] as const));
@@ -81,13 +81,13 @@ function registryWith(projects: readonly string[]): { store: Registry; ids: Map<
 }
 
 /** A live, fresh sample: `usedPercent` 100 is a confirmed exhaustion. */
-function quota(store: Registry, accountId: string, usedPercent: number): void {
+function quota(store: Registry, accountId: string, usedPercent: number, engine: "claude" | "codex" = "codex", authenticated = true): void {
   store.recordQuotaEvaluation({
-    engine: "codex",
+    engine,
     observations: [{
-      engine: "codex",
+      engine,
       accountId,
-      authenticated: true,
+      authenticated,
       authCheckedAt: new Date(NOW - 1_000).toISOString(),
       limits: {
         session: { usedPercent, resetsAt: Math.floor(NOW / 1_000) + 3_600 },
@@ -106,12 +106,12 @@ function quota(store: Registry, accountId: string, usedPercent: number): void {
   });
 }
 
-function bind(rows: readonly { project: string; accountId: string }[]): void {
+function bind(rows: readonly { project: string; accountId: string }[], engine: "claude" | "codex" = "codex"): void {
   fs.mkdirSync(STATE, { recursive: true });
   seedAccountSource(BINDINGS_SOURCE, {
     schemaVersion: 1,
     bindings: rows.map((row) => ({
-      engine: "codex",
+      engine,
       accountId: row.accountId,
       project: row.project,
       createdAt: "2026-08-30T00:00:00.000Z",
@@ -341,7 +341,7 @@ for (const before of ["any account", "a list of two"] as const) for (const turn 
   });
 }
 
-test("a conversation the project's list dropped still leaves an account that is full, and follows an engine-wide switch", () => {
+test("a Codex conversation the project's list dropped still leaves an account that is full, and follows an engine-wide switch", () => {
   const full = registryWith([ATLAS]);
   bind([{ project: ATLAS, accountId: TARGET }]);
   full.store.setEngineRouting("codex", TARGET);
@@ -356,9 +356,32 @@ test("a conversation the project's list dropped still leaves an account that is 
   expect(queuedTargets(switched.store, switched.ids)).toEqual({ [ATLAS]: TARGET });
 });
 
-function operatorSwitch(store: Registry, targetId = TARGET, scope: "active" | "all" = "active") {
-  return store.commitMigrationIntent({ engine: "codex", targetId, origin: "manual", scope,
-    requestId: `switch-${crypto.randomUUID()}`, expectedRevision: store.engineRouting("codex").revision });
+function operatorSwitch(store: Registry, targetId = TARGET, scope: "active" | "all" = "active", engine: "claude" | "codex" = "codex") {
+  return store.commitMigrationIntent({ engine, targetId, origin: "manual", scope,
+    requestId: `switch-${crypto.randomUUID()}`, expectedRevision: store.engineRouting(engine).revision });
+}
+
+/* Operator decision of 2026-12-19: Claude work never changes account by itself
+   once it runs, whatever the project's list names. Only the operator's own
+   engine-wide switch moves it. */
+for (const binding of ["unbound", "bound", "dropped by the list"] as const) {
+  for (const problem of ["full", "signed out"] as const) {
+    test(`${binding}: a message leaves a Claude conversation on its ${problem} account until the operator switches the engine`, () => {
+      const { store, ids } = registryWith([ATLAS], "claude");
+      if (binding !== "unbound") bind((binding === "bound" ? [ORIGIN_ACCOUNT, TARGET] : [TARGET])
+        .map((accountId) => ({ project: ATLAS, accountId })), "claude");
+      store.setEngineRouting("claude", TARGET);
+      quota(store, ORIGIN_ACCOUNT, problem === "full" ? 100 : 40, "claude", problem === "full");
+      sendToEach(store, ids);
+      expect(queuedTargets(store, ids)).toEqual({ [ATLAS]: null });
+      expect(store.readOnlySnapshot().migrationIntents).toEqual({});
+
+      operatorSwitch(store, TARGET, "active", "claude");
+      expect(queuedTargets(store, ids)).toEqual({ [ATLAS]: null });
+      sendToEach(store, ids);
+      expect(queuedTargets(store, ids)).toEqual({ [ATLAS]: TARGET });
+    });
+  }
 }
 
 for (const mode of ["off", "sqlite"] as const) {

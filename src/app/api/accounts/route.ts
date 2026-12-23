@@ -233,7 +233,6 @@ export async function GET() {
   const codexMigration = migrationProjection("codex", snapshot, phasesByIntent);
   const claudeMigration = migrationProjection("claude", snapshot, phasesByIntent);
   const codexAuto = autoBalanceProjection("codex", snapshot, now);
-  const claudeAuto = autoBalanceProjection("claude", snapshot, now);
   const cli = await cliProbe;
   const claudeCli = cli.claude.presence;
   const codexCli = cli.codex.presence;
@@ -258,7 +257,8 @@ export async function GET() {
       hidden: claudeLegacyAccountHidden() ? [HIDDEN_MAIN] : [],
       mutationLocked: claudeAccountsMutationLocked(),
       migration: claudeMigration,
-      autoBalance: claudeAuto,
+      /* No automatic switching block: Claude work never changes account by
+         itself (operator decision, 2026-12-19). */
     },
     /* The recorded Antigravity sign-in; the setup guide and the accounts screens read it. */
     antigravity: antigravityAccountSection(antigravityCli),
@@ -268,7 +268,7 @@ export async function GET() {
     copilot: copilotLaunchSection(),
     mutationLocked: { codex: codexAccountsMutationLocked(), claude: claudeAccountsMutationLocked() },
     migration: { codex: codexMigration, claude: claudeMigration },
-    autoBalance: { codex: codexAuto, claude: claudeAuto },
+    autoBalance: { codex: codexAuto },
     /* Present only when the binding record could not be read, so the answer
        says why the accounts carry no bound projects. */
     ...(bindingsUnreadable ? { bindingsUnreadable } : {}),

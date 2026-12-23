@@ -360,18 +360,24 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
  * Whether work stays on the account it runs on when the engine's routing
  * points elsewhere. The launch picked this account by room, and routing only
  * broke a tie there, so a later send that moves it onto the routed account
- * undoes the placement for no reason and pays for a migration. An account that
- * still has room keeps the work; one the operator hid, that is signed out or
- * confirmed full lets the move go ahead.
+ * undoes the placement for no reason and pays for a migration.
  *
  * The project's list is not asked. It decides what new launches may take, and
  * running work keeps its account when the list drops it
  * (docs/design/project-accounts.md), so the answer is the same with a binding,
- * without one and after one changed.
+ * without one and after one changed. An account the operator hid never holds
+ * the work.
+ *
+ * Codex work stays while its account has room; one that is signed out or
+ * confirmed full lets the move go ahead.
+ *
+ * Claude work stays even when its account runs out of room or its login fails:
+ * the operator decides where it goes (decision of 2026-12-19). Their own
+ * engine-wide switch is read by the caller and still moves it.
  */
-export function placedAccountHolds(input: Omit<AutomaticAccountTargetInput, "targetId" | "bindings"> & { accountId: string }): boolean {
+export function placedAccountHolds(input: OneAccountInput & { accountId: string }): boolean {
   const { accountId } = input;
-  return !selectionInactiveIds(input.engine, input.inactiveIds).has(accountId)
-    && creditGuardBlock(input, accountId) === null
-    && accountCapacity(input, accountId).kind === "available";
+  if (selectionInactiveIds(input.engine, input.inactiveIds).has(accountId)) return false;
+  if (input.engine === "claude") return true;
+  return creditGuardBlock(input, accountId) === null && accountCapacity(input, accountId).kind === "available";
 }

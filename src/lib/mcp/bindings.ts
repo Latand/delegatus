@@ -60,14 +60,14 @@ import { turboChangeContext } from "@/lib/monitor/turboRuntime";
 import { autoRotateMaxAgeHours, changeSeatTickSettings, markAutonomyReported, markAutonomyDecisionReview } from "@/lib/monitor/seatTickSettings";
 import { pipelinePublishesRemoteBranch } from "@/lib/pipelines/publication";
 import { recordSeatProjectSuccessions, seatLaunchCwd } from "@/lib/orchestrator/seatProjectIdentity";
-import { namedProjectDirectory, resolveNamedProject, ProjectNameRefusal, type NamedProjectDirectory } from "@/lib/projects/nameResolution";
+import { namedProjectDirectory, projectsNamed, resolveNamedProject, ProjectNameRefusal, type NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { releaseStatus } from "@/lib/release/answer";
 import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
 import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
 import { hasRequesterRelayCustody, liveOwnerRelayProject, liveOwnerRelayRequest, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
-import { isLinkedLegatusTarget, LEGATUS_REMOTE_SEAT_REFUSAL, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL } from "@/lib/links/seatMessageContract";
+import { isLinkedLegatusTarget, LEGATUS_REMOTE_SEAT_REFUSAL, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL, namesLegatus } from "@/lib/links/seatMessageContract";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { ROTATION_NOTE } from "@/app/api/orchestrator/seat/status/incumbent";
 import { autoRotationCompactionAnswer, autoRotationFailureAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
@@ -518,6 +518,9 @@ async function requestViewerControl(
     try {
       const headers = controlRequestHeaders(init.headers, token);
       if (pathname === "/api/attention/needs-you") headers.set("x-llv-read-deadline", String(Math.min(expiresAt - 300, now + 3500)));
+      // A conversation search answers with what it has before this attempt gives
+      // up. A plain list waits for the scan and retries.
+      if (pathname.startsWith("/api/conversations?") && new URLSearchParams(pathname.slice(pathname.indexOf("?"))).has("q")) headers.set("x-llv-read-deadline", String(Date.now() + Math.min(CONTROL_ATTEMPT_TIMEOUT_MS, remainingMs)));
       if (init.method === "POST") {
         headers.set("origin", baseUrl);
         headers.set("sec-fetch-site", "same-origin");
@@ -3797,9 +3800,18 @@ async function listConversations(
   if (!Array.isArray(source.items) || typeof source.total !== "number") {
     throw new ViewerControlResponseError("Viewer control returned a malformed conversation catalog page");
   }
-  if (project && source.total === 0) {
-    let knownProject = false;
-    if (query) {
+  const partial = source.partial === true;
+  const catalogRefreshing = source.catalogRefreshing === true;
+  const notes = [
+    partial ? "The search stopped at its time budget: total counts the matches found so far. Pass nextCursor as cursor to search the older conversations, even when this page is empty." : "",
+    catalogRefreshing ? "The conversation catalog is being refreshed: conversations started in the last moments may be missing. Repeat the call without cursor shortly to include them." : "",
+  ].filter(Boolean);
+  const freshness = { ...(partial ? { partial } : {}), ...(catalogRefreshing ? { catalogRefreshing } : {}) };
+  // A cursor and an unfinished search both prove the project has conversations.
+  if (project && source.total === 0 && !partial && !text(args.cursor)) {
+    let knownProject = typeof source.projectTotal === "number" && source.projectTotal > 0;
+    // A Viewer from before projectTotal needs the second read.
+    if (query && typeof source.projectTotal !== "number") {
       const validation = await readViewerControl(
         control,
         `/api/conversations?project=${encodeURIComponent(project)}&limit=1`,
@@ -3814,7 +3826,8 @@ async function listConversations(
         count: 0,
         conversations: [],
         code: "UNKNOWN_PROJECT",
-        hint: "The requested project does not match a canonical project key in the conversation catalog.",
+        ...freshness,
+        hint: ["The requested project does not match a canonical project key in the conversation catalog.", ...notes].join(" "),
       });
     }
   }
@@ -3834,6 +3847,7 @@ async function listConversations(
   return redactPayload({ count: rows.length, total: source.total, conversations: rows,
     nextCursor: source.nextCursor ?? null, hasMore: Boolean(source.nextCursor),
     omittedCount: Math.max(0, source.total - rows.length), omittedRecordCount: fullAnswer(args) ? 0 : rows.length,
+    ...freshness, ...(notes.length ? { hint: notes.join(" ") } : {}),
     readMore: "Pass nextCursor as cursor with the same filters. compact:false retains the full title; get_conversation reads one conversation." });
 }
 
@@ -5404,6 +5418,28 @@ function resolveOrchestratorToolProject(named: string, dependencies: ViewerMcpDo
     if (error instanceof ProjectNameRefusal) throw new McpToolRefusal(error.message, error.details);
     throw error;
   }
+}
+
+/** A project seat's relay target. "legatus" names this machine's designated
+    Legatus; a real project of the same name is never replaced by it. */
+function resolveSeatRelayProject(named: string, dependencies: ViewerMcpDomainDependencies): string {
+  if (!namesLegatus(named)) return resolveOrchestratorToolProject(named, dependencies);
+  const legatus = localLegatusProject();
+  if (!legatus || !orchestratorSeatFor(legatus).active?.conversationId) {
+    try { return resolveOrchestratorToolProject(named, dependencies); }
+    catch (error) {
+      if (!(error instanceof McpToolRefusal) || error.details.code !== "unknown_project") throw error;
+      throw new McpToolRefusal("No Legatus is designated on this machine, so nothing was sent. The operator must designate Legatus in Delegatus first.", {
+        code: "legatus_not_designated", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
+      });
+    }
+  }
+  const projects = projectsNamed(named, namedProjectDirectory(dependencies)).filter(project => project !== legatus);
+  if (!projects.length) return legatus;
+  const candidates = [legatus, ...projects];
+  throw new McpToolRefusal(`"legatus" names both Legatus on this machine and a project; pass the project key you mean: ${legatus} for Legatus, ${projects.map(shortId).join(" or ")} for the project`, {
+    code: "ambiguous_project", candidates, outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
+  });
 }
 
 /** Explicit launch names resolve before claims and must still name the cwd. */
@@ -9325,7 +9361,7 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
     ? forward.project : orchestratorSendProject(args, ownerConversationId);
   let project: string | null = null;
   // The agent chose the project from the seat list; an unknown name goes back to it as a refusal.
-  if (named !== null) project = resolveOrchestratorToolProject(named, dependencies);
+  if (named !== null) project = seat ? resolveSeatRelayProject(named, dependencies) : resolveOrchestratorToolProject(named, dependencies);
   if (forward && project && (canonicalOrchestratorProject(forward.project) !== project || !forward.messages.length))
     throw new McpToolRefusal("The forward needs message text and the project named by the owner.", { code: "owner_forward_unresolved" });
   if (!seat && owner && project && !ownerRelayTargetMatches(attribution.conversationId!, project, orchestratorSeatFor(project).active?.conversationId, owner.requesterRequestId)) {

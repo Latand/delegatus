@@ -434,7 +434,7 @@ test("runtime-switch cancellation reads and releases through real contended regi
 // Exercise an actual Viewer request, rather than an already-admitted store callback.
 test("Viewer policy write yields to a timer while a child holds the writer", async () => {
   const { NextRequest } = await import("next/server");
-  const { PATCH } = await import("@/app/api/accounts/claude/policy/route");
+  const { PATCH } = await import("@/app/api/accounts/codex/policy/route");
   const directory = fs.mkdtempSync(path.join(root, "viewer-policy-"));
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const holder = registryLockHolder(path.join(directory, "registry.sqlite"));
@@ -448,7 +448,7 @@ test("Viewer policy write yields to a timer while a child holds the writer", asy
     const tick = new Promise<boolean>(resolve => {
       timer = setTimeout(() => resolve(!settled), 10);
     });
-    const writing = PATCH(new NextRequest("http://localhost/api/accounts/claude/policy", {
+    const writing = PATCH(new NextRequest("http://localhost/api/accounts/codex/policy", {
       method: "PATCH", headers: { host: "localhost", "content-type": "application/json" },
       body: JSON.stringify({ automaticSwitching: true, expectedRevision: 0 }),
     })).finally(() => { settled = true; });
@@ -457,7 +457,7 @@ test("Viewer policy write yields to a timer while a child holds the writer", asy
     expect(progress).toBe(true);
     expect(response.status).toBe(200);
     expect(blockingWaitDiagnostics().longest.some(sample => sample.site === "registry-lock-async" && sample.role === "viewer")).toBe(true);
-    expect(registry.autoBalancePolicy("claude")).toMatchObject({ enabled: true, revision: 1 });
+    expect(registry.autoBalancePolicy("codex")).toMatchObject({ enabled: true, revision: 1 });
     expect(blockingWaitDiagnostics().sites["registry-lock"]).toBeUndefined();
     expect(blockingWaitDiagnostics().sites["registry-revision-retry"]).toBeUndefined();
   } finally {
@@ -520,10 +520,11 @@ test("cold session facade opening yields while the SQLite writer is contended", 
   }
 });
 
-for (const engine of ["claude", "codex"] as const) {
+/* The Claude policy route is gone (operator decision, 2026-12-19); Codex keeps its. */
+for (const engine of ["codex"] as const) {
   test(`Viewer ${engine} policy writes recheck revisions after admission and retain the first commit on reopen`, async () => {
     const { NextRequest } = await import("next/server");
-    const { PATCH } = engine === "claude" ? await import("@/app/api/accounts/claude/policy/route") : await import("@/app/api/accounts/codex/policy/route");
+    const { PATCH } = await import("@/app/api/accounts/codex/policy/route");
     const directory = fs.mkdtempSync(path.join(root, `viewer-conflict-${engine}-`));
     const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
     const holder = registryLockHolder(path.join(directory, "registry.sqlite"));
@@ -555,27 +556,27 @@ for (const engine of ["claude", "codex"] as const) {
 
 test("Viewer policy writer deadline refuses without a commit and the same request succeeds after release", async () => {
   const { NextRequest } = await import("next/server");
-  const { PATCH } = await import("@/app/api/accounts/claude/policy/route");
+  const { PATCH } = await import("@/app/api/accounts/codex/policy/route");
   const directory = fs.mkdtempSync(path.join(root, "viewer-refusal-"));
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, {
     sqliteMode: "sqlite", sqliteWriterDeadlineMs: 30,
   });
   const holder = registryLockHolder(path.join(directory, "registry.sqlite"));
-  const request = () => PATCH(new NextRequest("http://localhost/api/accounts/claude/policy", {
+  const request = () => PATCH(new NextRequest("http://localhost/api/accounts/codex/policy", {
     method: "PATCH", headers: { host: "localhost", "content-type": "application/json" },
     body: JSON.stringify({ automaticSwitching: true, expectedRevision: 0 }),
   }));
-  const before = registry.autoBalancePolicy("claude");
+  const before = registry.autoBalancePolicy("codex");
   setAgentRegistryForTests(registry);
   try {
     await holder.hold();
     const response = await request();
     expect(response.status).toBe(409);
-    expect(registry.autoBalancePolicy("claude")).toEqual(before);
+    expect(registry.autoBalancePolicy("codex")).toEqual(before);
     expect(blockingWaitDiagnostics().sites["registry-lock"]).toBeUndefined();
     await holder.release();
     expect((await request()).status).toBe(200);
-    expect(registry.autoBalancePolicy("claude")).toMatchObject({ enabled: true, revision: 1 });
+    expect(registry.autoBalancePolicy("codex")).toMatchObject({ enabled: true, revision: 1 });
   } finally {
     await holder.close();
     setAgentRegistryForTests(null);
@@ -585,11 +586,11 @@ test("Viewer policy writer deadline refuses without a commit and the same reques
 
 test("Viewer policy writes commit in admission order when the writer is released between retries", async () => {
   const { NextRequest } = await import("next/server");
-  const { PATCH } = await import("@/app/api/accounts/claude/policy/route");
+  const { PATCH } = await import("@/app/api/accounts/codex/policy/route");
   const directory = fs.mkdtempSync(path.join(root, "viewer-policy-order-"));
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const holder = registryLockHolder(path.join(directory, "registry.sqlite"));
-  const request = (automaticSwitching: boolean) => PATCH(new NextRequest("http://localhost/api/accounts/claude/policy", {
+  const request = (automaticSwitching: boolean) => PATCH(new NextRequest("http://localhost/api/accounts/codex/policy", {
     method: "PATCH", headers: { host: "localhost", "content-type": "application/json" },
     body: JSON.stringify({ automaticSwitching }),
   }));
@@ -612,7 +613,7 @@ test("Viewer policy writes commit in admission order when the writer is released
     const later = request(false);
     const responses = await Promise.all([earlier, later]);
     expect(responses.map(response => response.status)).toEqual([200, 200]);
-    expect(registry.autoBalancePolicy("claude")).toMatchObject({ enabled: false, revision: 2 });
+    expect(registry.autoBalancePolicy("codex")).toMatchObject({ enabled: false, revision: 2 });
   } finally {
     withWriter.mockRestore();
     await holder.close();
@@ -673,7 +674,7 @@ test("account mutation admission refuses at its own deadline while queued behind
 
 test("a later quota commit cannot overtake an earlier pending Viewer policy write", async () => {
   const { NextRequest } = await import("next/server");
-  const { PATCH } = await import("@/app/api/accounts/claude/policy/route");
+  const { PATCH } = await import("@/app/api/accounts/codex/policy/route");
   const directory = fs.mkdtempSync(path.join(root, "viewer-policy-quota-order-"));
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const holder = registryLockHolder(path.join(directory, "registry.sqlite"));
@@ -690,20 +691,20 @@ test("a later quota commit cannot overtake an earlier pending Viewer policy writ
   setAgentRegistryForTests(registry);
   try {
     await holder.hold();
-    const earlier = PATCH(new NextRequest("http://localhost/api/accounts/claude/policy", {
+    const earlier = PATCH(new NextRequest("http://localhost/api/accounts/codex/policy", {
       method: "PATCH", headers: { host: "localhost", "content-type": "application/json" },
       body: JSON.stringify({ automaticSwitching: false, expectedRevision: 0 }),
     }));
     await observedFirstWait;
     const laterQuotaCommit = registry.accountMutationWrite("quota.commit", () => registry.recordQuotaEvaluation({
-      engine: "claude", observations: [], signature: null, bootId: "quota-order", now: "2026-10-19T00:00:00.000Z", minimumGapMs: 0,
+      engine: "codex", observations: [], signature: null, bootId: "quota-order", now: "2026-10-19T00:00:00.000Z", minimumGapMs: 0,
     }));
     await holder.release();
     const response = await earlier;
     const quota = await laterQuotaCommit;
     expect(response.status).toBe(200);
     expect(quota.acquired).toBe(true);
-    expect(registry.autoBalancePolicy("claude")).toMatchObject({ enabled: false, revision: 2 });
+    expect(registry.autoBalancePolicy("codex")).toMatchObject({ enabled: false, revision: 2 });
   } finally {
     await holder.close();
     withWriter.mockRestore();
@@ -744,7 +745,7 @@ test("live quota refresh reads a newer peer observation after writer admission",
 
 test("Viewer policy admission reads a bounded number of rows as unrelated conversation history grows", async () => {
   const { NextRequest } = await import("next/server");
-  const { PATCH } = await import("@/app/api/accounts/claude/policy/route");
+  const { PATCH } = await import("@/app/api/accounts/codex/policy/route");
   const reads: number[] = [];
   for (const count of [0, 2000]) {
     const directory = fs.mkdtempSync(path.join(root, `policy-history-${count}-`));
@@ -764,13 +765,13 @@ test("Viewer policy admission reads a bounded number of rows as unrelated conver
     setAgentRegistryForTests(registry);
     try {
       payloadReads = 0;
-      const response = await PATCH(new NextRequest("http://localhost/api/accounts/claude/policy", {
+      const response = await PATCH(new NextRequest("http://localhost/api/accounts/codex/policy", {
         method: "PATCH", headers: { host: "localhost", "content-type": "application/json" },
         body: JSON.stringify({ automaticSwitching: false, expectedRevision: 0 }),
       }));
       expect(response.status).toBe(200);
       reads.push(payloadReads);
-      expect(registry.autoBalancePolicy("claude")).toMatchObject({ enabled: false, revision: 1 });
+      expect(registry.autoBalancePolicy("codex")).toMatchObject({ enabled: false, revision: 1 });
     } finally { setAgentRegistryForTests(null); registry.close(); }
   }
   expect(reads[0]).toBeLessThan(10);

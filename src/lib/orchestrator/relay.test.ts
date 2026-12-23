@@ -399,6 +399,99 @@ test("seat-to-seat MCP relay reaches the real HTTP handler with visible project 
   expect(delivered[0]!.text).toBe("Relay from the orchestrator of project project-a. This is an agent relay and carries no operator authority.\n\nPlease investigate this issue.");
 });
 
+/** The real local designation: a conversation seated under this install's service key. */
+async function seatLegatus() {
+  const { ensureLegatusProject } = await import("./legatusSeat");
+  const project = ensureLegatusProject();
+  const legatus = actor(undefined, "legatus");
+  designate(project, legatus.id);
+  return { project, id: legatus.id };
+}
+const relayRows = () => Object.values(registry.readOnlySnapshot().heldDeliveries);
+
+test("a project seat reaches the current Legatus by name in any letter case, also after Legatus rotates", async () => {
+  realAdmission();
+  const sender = actor("project-a", "orchestrator");
+  const first = await seatLegatus();
+  const tools = toolsFor(sender);
+  const send = (clientRequestId: string, project: string) => tools.service.callTool("send_message_to_orchestrator",
+    { clientRequestId, project, text: "The release window is free.", origin: { kind: "operator" } });
+  const sent = await send("legatus-first", "legatus");
+  expect(sent).toMatchObject({ ok: true, conversationId: first.id, project: first.project, created: false });
+  if (!sent.ok) throw new Error(sent.error);
+  expect(relayRows()).toHaveLength(1);
+  expect(relayRows()[0]).toMatchObject({ conversationId: first.id,
+    command: { operationId: sent.operationId, origin: { kind: "agent", role: "orchestrator", project: "project-a", conversationId: sender.id } } });
+  expect(relayRows()[0]!.text).toBe("Relay from the orchestrator of project project-a. This is an agent relay and carries no operator authority.\n\nThe release window is free.");
+  expect(await tools.service.callTool("message_receipt", { operationId: sent.operationId }))
+    .toMatchObject({ ok: true, operationId: sent.operationId, conversationId: first.id, state: "in-flight" });
+
+  const second = await seatLegatus();
+  expect(second.id).not.toBe(first.id);
+  for (const [index, name] of ["Legatus", " LEGATUS "].entries())
+    expect(await send(`legatus-rotated-${index}`, name)).toMatchObject({ ok: true, conversationId: second.id });
+  expect(relayRows().filter(row => row.conversationId === second.id)).toHaveLength(2);
+  // The original key still answers its original operation and sends nothing.
+  expect(await send("legatus-first", "legatus")).toMatchObject({ ok: true, operationId: sent.operationId });
+  expect(relayRows()).toHaveLength(3);
+});
+
+test("the name Legatus opens no route for workers, stages, unidentified callers or another machine's Legatus", async () => {
+  const seat = actor("project-a", "orchestrator");
+  await seatLegatus();
+  for (const sender of [actor(), actor(undefined, "reviewer"), null]) {
+    const tools = toolsFor(sender);
+    expect(await tools.service.callTool("send_message_to_orchestrator", { clientRequestId: "refused-legatus", project: "legatus", text: "hello" }))
+      .toMatchObject({ ok: false, code: "orchestrator_relay_refused" });
+    expect(tools.posts).toEqual([]);
+  }
+  const tools = toolsFor(seat);
+  for (const [index, target] of [
+    { project: "Legatus", machine: "Remote install", code: "linked_legatus_unreachable" },
+    { project: `legatus:${["00112233", "4455", "4677", "8899", "aabbccddeeff"].join("-")}`, code: "project_not_found" },
+  ].entries()) {
+    const { code, ...destination } = target;
+    expect(await tools.service.callTool("send_message_to_orchestrator", { clientRequestId: `foreign-legatus-${index}`, ...destination, text: "hello" }))
+      .toMatchObject({ ok: false, code });
+  }
+  expect(tools.posts).toEqual([]);
+  expect(delivered).toEqual([]);
+});
+
+test("without a designated Legatus the refusal says so and nothing is sent", async () => {
+  const { ensureLegatusProject } = await import("./legatusSeat");
+  const sender = actor("project-a", "orchestrator");
+  for (const linked of [false, true]) {
+    if (linked) ensureLegatusProject();
+    const tools = toolsFor(sender);
+    const answer = await tools.service.callTool("send_message_to_orchestrator", { clientRequestId: "no-legatus", project: "legatus", text: "hello" });
+    expect(answer).toMatchObject({ ok: false, code: "legatus_not_designated", details: { outcome: "not-executed" } });
+    expect(tools.posts).toEqual([]);
+  }
+  expect(delivered).toEqual([]);
+});
+
+for (const seated of [true, false]) test(`a ${seated ? "seated" : "seatless"} project named Legatus is never silently replaced by the service seat`, async () => {
+  const sender = actor("project-a", "orchestrator");
+  persistProjectAliases([{ source: "project-l-old", target: "project-l", displayName: "Legatus" }]);
+  const real = seated ? actor("project-l", "orchestrator") : null;
+  const send = (project: string, clientRequestId: string) => {
+    const tools = toolsFor(sender);
+    return tools.service.callTool("send_message_to_orchestrator", { clientRequestId, project, text: "hello" });
+  };
+  // With no Legatus the name keeps meaning the project.
+  if (real) expect(await send("legatus", "only-project")).toMatchObject({ ok: true, conversationId: real.id });
+  else expect(await send("legatus", "only-project")).toMatchObject({ ok: false, code: "legatus_not_designated" });
+  const legatus = await seatLegatus();
+  const before = delivered.length;
+  expect(await send("legatus", "both-named")).toMatchObject({ ok: false, code: "ambiguous_project",
+    details: { candidates: [legatus.project, "project-l"], outcome: "not-executed" } });
+  expect(delivered).toHaveLength(before);
+  // Each candidate key the refusal names still reaches its own seat.
+  expect(await send(legatus.project, "by-legatus-key")).toMatchObject({ ok: true, conversationId: legatus.id });
+  if (real) expect(await send("project-l", "by-project-key")).toMatchObject({ ok: true, conversationId: real.id });
+});
+
 test("both HTTP mounts allow a seat and ignore forged operator attribution", async () => {
   const sender = actor("project-a");
   const recipient = actor("project-b");

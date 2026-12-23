@@ -24,7 +24,7 @@ import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import { ForgeAppWriteRefused, ForgeAppTokenSource, mintForgeAppToken, forgeAppWriter, forgeWriter, type ForgeAppWriter } from "./appWrite";
 import { failEdgeExhaustion, passedBudgetFix } from "@/lib/pipelines/failEdgeBudget";
 import { isReviewGate } from "@/lib/roles/sizing";
-import { hasLaterArchivedDeliveryOwner, loadArchivedPipelinesForOwnership, loadPipelinesForList, loadPipelinesForListAsync, loadPipelinesForTasks, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
+import { hasLaterArchivedDeliveryOwner, findPipelineRecord, selectForgePipelines, loadPipelinesForList, loadPipelinesForListAsync, loadPipelinesForTasks, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
 import { openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineMerge, type PipelineMergeMethod, type PipelineStage, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { mergeOnReviewSetting, type MergeOnReviewSetting } from "@/lib/projects/settings";
@@ -105,6 +105,9 @@ export interface AutoMergePorts {
   /** Subprocess boundary for deferred delivery PR refreshes. */
   exec?: ExecPort;
   loadPipelines: () => readonly Pipeline[];
+  /** Discovery only. Authority checks always use the current owners. */
+  selectPipelines?: typeof selectForgePipelines;
+  loadTaskPeers?: typeof loadPipelinesForTasks;
   /** Indexed ancestry reads for refreshes whose originals have archived. */
   loadRefreshAncestors?: (ids: readonly string[]) => readonly Pipeline[];
   /** Indexed immutable creation receipts, including closed and archived children. */
@@ -2159,8 +2162,7 @@ function refreshLimit(ports: AutoMergePorts): number {
   return Math.max(1, Math.min(2, Math.floor(ports.refreshConcurrency ?? 1) || 1));
 }
 
-function refreshCapacityReason(ports: AutoMergePorts, repository: string): string | null {
-  const pipelines = ports.loadPipelines();
+function refreshCapacityReason(ports: AutoMergePorts, repository: string, pipelines = ports.loadPipelines()): string | null {
   const byId = new Map(pipelines.map(pipeline => [pipeline.id, pipeline]));
   const holders = pipelines.filter(pipeline => holdsRefreshCapacity(pipeline)
     && (ports.pullRequestOf(pipeline)?.repository ?? pipeline.merge?.repository
@@ -2283,9 +2285,10 @@ async function* mergeRows<T>(rows: Iterable<T>) {
  */
 export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
   return withViewerOperation("forge.auto-merge", async () => {
-  await ports.prepareRead?.();
+  if (!ports.selectPipelines) await ports.prepareRead?.();
   const now = ports.now();
-  const pipelines = performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
+  const pipelines = ports.selectPipelines ? await ports.selectPipelines("admission")
+    : performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
   const deliveryOwners = indexMergeSuccessors(pipelines, true);
   await reconcileDraftReadiness(pipelines, deliveryOwners, ports);
   await sweepDeferredPullRequestRefreshes(pipelines, ports, now);
@@ -2487,7 +2490,8 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
   for (const { pipeline, pr, stop } of closedReads) await reconcileBatchLanding(pipeline, pr, ports, stop);
   // A refresh and all its successors occupy the original PR's queue slot.
   // Keep the original completion order even when its current carrier is newer.
-  const rows = performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
+  const rows = ports.selectPipelines ? await ports.selectPipelines("queue")
+    : performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
   const byId = new Map<string, Pipeline>();
   for await (const pipeline of mergeRows(rows)) byId.set(pipeline.id, pipeline);
   // Resolve only referenced ancestors. Their queue timestamps survive archival;
@@ -2559,7 +2563,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
       const due = Date.parse(pipeline.merge!.nextReadAt ?? "");
       return !Number.isFinite(due) || due <= now || (!pipeline.merge!.readFailures && mergeWaitExpired(pipeline.merge!, now));
     };
-    const heldReason = refreshCapacityReason(ports, repository);
+    const heldReason = refreshCapacityReason(ports, repository, rows);
     const readable = refreshOutstanding && heldReason ? candidates.filter(entry => entry.pipeline.merge!.state !== "refreshing" && dueNow(entry)).sort((a, b) =>
       Number(mergeWaitExpired(b.pipeline.merge!, now)) - Number(mergeWaitExpired(a.pipeline.merge!, now))
       || (a.pipeline.merge!.readAt ?? "").localeCompare(b.pipeline.merge!.readAt ?? "")) : candidates;
@@ -2820,8 +2824,9 @@ const sameList = (left: readonly string[], right: readonly string[]) => left.len
 export async function sweepTaskFinishes(ports: AutoMergePorts): Promise<void> {
   return withViewerOperation("forge.auto-merge", async () => {
   if (!ports.finishTask) return;
-  await ports.prepareRead?.();
-  const pipelines = performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
+  if (!ports.selectPipelines) await ports.prepareRead?.();
+  const pipelines = ports.selectPipelines ? await ports.selectPipelines("finishes")
+    : performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
   const now = ports.now();
   for await (const pipeline of mergeRows(pipelines)) {
     const marked = unfinishedMarkedTasks(pipeline);
@@ -2841,7 +2846,8 @@ export async function sweepTaskFinishes(ports: AutoMergePorts): Promise<void> {
     }
     if (!finished) continue;
     for (const taskId of marked) {
-      const open = openPipelinesOnTask(pipelines, taskId, pipeline.id);
+      const peers = ports.loadTaskPeers?.([taskId]) ?? (ports.selectPipelines ? ports.loadPipelines() : pipelines);
+      const open = openPipelinesOnTask(peers, taskId, pipeline.id);
       if (open.length) {
         await ports.mutate(pipeline.id, (live) => {
           if (!unfinishedMarkedTasks(live).includes(taskId)) return false;
@@ -2891,7 +2897,9 @@ export function productionAutoMergePorts(overrides: Partial<AutoMergePorts> & Pi
   return {
     now: Date.now,
     exec: realExec,
-    loadRefreshAncestors: loadArchivedPipelinesForOwnership,
+    loadRefreshAncestors: ids => ids.flatMap(id => findPipelineRecord(id) ?? []),
+    selectPipelines: overrides.loadPipelines === loadPipelinesForList ? selectForgePipelines : undefined,
+    loadTaskPeers: overrides.loadPipelines === loadPipelinesForList ? loadPipelinesForTasks : undefined,
     loadRefreshByKey: key => pipelineDeliveryLookup({ requestKey: key }),
     refreshConcurrency: Number(process.env.LLV_MERGE_REFRESH_CONCURRENCY ?? 1),
     run,
