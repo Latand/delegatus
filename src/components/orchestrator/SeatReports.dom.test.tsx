@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { act, useEffect } from "react";
+import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import { translate } from "@/lib/i18n";
@@ -10,7 +10,9 @@ import { installActEnv } from "@/test-helpers/actEnv";
 import { chatAvatarColor, chatAvatarLetter } from "@/components/telegram/ChatAvatar";
 import { MEMBER_COLORS } from "@/lib/team/contract";
 
-import { SeatReportsBody, seatReportsReading, useProjectReports } from "./SeatReports";
+import { MobileSeatReportsRow, MobileSeatReportsSheet } from "@/components/mobile/MobileSeatReportsSheet";
+
+import { SeatReportsBody, SeatReportsChip, seatReportsReading, useProjectReports } from "./SeatReports";
 
 /* The orchestrator's Reports section (docs/design/orchestrator-reports.md
    §5.6): the opt-in stays explicit, the picker lists the chats the bot may
@@ -30,6 +32,7 @@ Object.assign(globalThis, {
   Event: dom.Event,
   MouseEvent: dom.MouseEvent,
   FocusEvent: dom.FocusEvent,
+  KeyboardEvent: dom.KeyboardEvent,
 });
 
 /* Invented chats. */
@@ -419,4 +422,255 @@ test("two choices drawn together and both refused leave the stored choice, not t
   expect(seen.current!.settings?.reportTelegram?.chat).toBe("design-lounge");
   await act(async () => { refusals[1]!(); await new Promise((resolve) => setTimeout(resolve, 0)); });
   expect(seen.current!.settings).toEqual(stored);
+});
+
+/* PR #5291 review: what was chosen last is what is stored and what is shown,
+   and closing the control sends the text still being typed. */
+type Held = { body: { project: string; reportTelegram: Record<string, unknown> | null }; answer(refusal?: { status: number; message?: string }): Promise<void> };
+
+/** Holds every PUT that `when` picks until the test answers it; an accepted one
+    is stored when it is answered, as a slow server stores it. */
+function holdWrites(when: (outcome: Record<string, unknown> | null) => boolean = () => true): Held[] {
+  const served = globalThis.fetch;
+  const held: Held[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method !== "PUT" || !String(input).includes("/api/projects/settings")) return served(input, init);
+    const body = JSON.parse(String(init.body)) as Held["body"];
+    if (!when(body.reportTelegram)) return served(input, init);
+    return new Promise<Response>((resolve) => {
+      held.push({
+        body,
+        answer: async (refusal) => {
+          await act(async () => {
+            if (refusal) { puts.push(body); resolve(json({ message: refusal.message }, refusal.status)); }
+            else resolve(await served(input, init));
+          });
+          await settle();
+        },
+      });
+    });
+  }) as typeof fetch;
+  return held;
+}
+
+const LINK = "https://t.me/c/1000000000505/7";
+const linkField = (scope: HTMLElement) => q<HTMLInputElement>(scope, '[aria-label="Chat or topic link, @username or ID"]')!;
+const line = (scope: HTMLElement) => q(scope, "[data-seat-reports-line]")!.textContent;
+const checked = (scope: HTMLElement) => [...scope.querySelectorAll<HTMLElement>('[role="radio"][aria-checked="true"]')].map((node) => node.dataset.seatReportsChat);
+const typeIn = (element: Element, value: string) => act(async () => reactProps(element).onChange!({ target: { value } }));
+
+/** The two hosts of the section, each closed the ways its user closes it. */
+function PhoneHost() {
+  const [open, setOpen] = useState(true);
+  return open
+    ? <MobileSeatReportsSheet project="repo-beta" projectName="Beta" onClose={() => setOpen(false)} />
+    : <MobileSeatReportsRow project="repo-beta" onOpen={() => setOpen(true)} />;
+}
+
+const body = () => document.body as unknown as HTMLElement;
+const popover = () => q<HTMLElement>(body(), "[data-seat-reports-popover]");
+const sheet = () => q<HTMLElement>(body(), '[data-testid="mobile-seat-reports-sheet"]');
+
+async function openPopover(): Promise<HTMLElement> {
+  if (!root) {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root!.render(<SeatReportsChip project="repo-beta" projectName="Beta" />));
+    await settle();
+  }
+  const chip = q<HTMLElement>(container!, "[data-seat-reports-chip]")!;
+  chip.getBoundingClientRect = () => ({ left: 10, top: 10, right: 60, bottom: 30, width: 50, height: 20, x: 10, y: 10, toJSON: () => ({}) });
+  await click(chip);
+  return popover()!;
+}
+
+async function openSheet(): Promise<HTMLElement> {
+  if (!root) {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root!.render(<PhoneHost />));
+    await settle();
+  } else await click(q(container!, '[data-mobile2-open="seat-reports"]'));
+  return sheet()!;
+}
+
+const pressOutside = () => act(async () => { document.body.dispatchEvent(new dom.Event("pointerdown", { bubbles: true }) as unknown as Event); });
+const pressEscape = () => act(async () => { window.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as unknown as Event); });
+
+for (const host of [
+  { name: "a press outside the popover", open: openPopover, close: pressOutside, shown: popover },
+  { name: "Escape in the popover", open: openPopover, close: pressEscape, shown: popover },
+  { name: "Escape in the phone sheet", open: openSheet, close: pressEscape, shown: sheet },
+]) {
+  test(`${host.name} saves the name being typed, and the next open shows it`, async () => {
+    const section = await host.open();
+    await typeIn(q(section, "[data-seat-reports-name]")!, "Beta team");
+    await host.close();
+    await settle();
+    expect(host.shown()).toBeNull();
+    expect(puts).toEqual([{ project: "repo-beta", reportTelegram: { chat: "team-reports", name: "Beta team" } }]);
+    expect(stored["repo-beta"]).toEqual({ chat: "team-reports", name: "Beta team" });
+    const again = await host.open();
+    expect(q<HTMLInputElement>(again, "[data-seat-reports-name]")!.value).toBe("Beta team");
+    /* Closing with nothing typed writes nothing. */
+    await host.close();
+    await settle();
+    expect(puts).toHaveLength(1);
+  });
+
+  test(`${host.name} saves the link being typed, and a refusal is there on the next open`, async () => {
+    const writes = holdWrites();
+    const section = await host.open();
+    await typeIn(linkField(section), LINK);
+    await host.close();
+    await settle();
+    expect(host.shown()).toBeNull();
+    expect(writes.map((write) => write.body.reportTelegram)).toEqual([{ link: LINK, name: "Beta" }]);
+    const again = await host.open();
+    await writes[0]!.answer({ status: 409, message: "the bot is not in that chat; add it to the chat first" });
+    expect(q(again, '[role="alert"]')!.textContent).toContain("add it to the chat first");
+    expect(line(again)).toBe("Reports go to the log and to Team Reports.");
+  });
+}
+
+for (const surface of ["desktop", "mobile"] as const) {
+  const mountSurface = async (): Promise<HTMLElement> => {
+    function Surface() {
+      return <SeatReportsBody project="repo-beta" projectName="Beta" reports={useProjectReports("repo-beta")} surface={surface} />;
+    }
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root!.render(<Surface />));
+    await settle();
+    return container;
+  };
+
+  for (const refusal of [undefined, { status: 409, message: "the bot is not in that chat" }]) {
+    test(`${surface}: a group pressed from the link field is stored after the ${refusal ? "refused" : "accepted"} link and shown without its answer`, async () => {
+      const writes = holdWrites((outcome) => outcome !== null && "link" in outcome);
+      const section = await mountSurface();
+      await typeIn(linkField(section), LINK);
+      /* The browser's order for one press: the field blurs, then the click lands. */
+      await act(async () => reactProps(linkField(section)).onBlur!({}));
+      await act(async () => q<HTMLElement>(section, '[data-seat-reports-chat="design-lounge"]')!.click());
+      await settle();
+      expect(checked(section)).toEqual(["design-lounge"]);
+      /* The group waits for the link's answer, so it cannot be overwritten by it. */
+      expect(puts).toEqual([]);
+      await writes[0]!.answer(refusal);
+      expect(puts.map((put) => put.reportTelegram)).toEqual([{ link: LINK, name: "Beta" }, { chat: "design-lounge", name: "Beta" }]);
+      expect(stored["repo-beta"]).toEqual({ chat: "design-lounge", name: "Beta" });
+      expect(checked(section)).toEqual(["design-lounge"]);
+      expect(line(section)).toBe("Reports go to the log and to Design Lounge.");
+      expect(linkField(section).value).toBe("");
+      expect(q(section, '[role="alert"]')).toBeNull();
+      expect(q(section, "[data-seat-reports-saved]")!.textContent).toBe("Reports go to the log and to Design Lounge.");
+    });
+  }
+
+  test(`${surface}: a refusal of the first of two quick choices is not shown over the stored second one`, async () => {
+    chats = [...chats, chat({ chatId: "-1000000000303", title: "Release Notes", alias: "release-notes" })];
+    const writes = holdWrites((outcome) => outcome?.chat === "design-lounge");
+    const section = await mountSurface();
+    await click(q(section, '[data-seat-reports-chat="design-lounge"]'));
+    await click(q(section, '[data-seat-reports-chat="release-notes"]'));
+    expect(checked(section)).toEqual(["release-notes"]);
+    await writes[0]!.answer({ status: 503 });
+    expect(stored["repo-beta"]).toEqual({ chat: "release-notes", name: "Beta" });
+    expect(line(section)).toBe("Reports go to the log and to Release Notes.");
+    expect(q(section, '[role="alert"]')).toBeNull();
+    expect(q(section, "[data-seat-reports-saved]")!.textContent).toBe("Reports go to the log and to Release Notes.");
+  });
+
+  test(`${surface}: a refusal of the second of two quick choices shows, over the first one that was stored`, async () => {
+    chats = [...chats, chat({ chatId: "-1000000000303", title: "Release Notes", alias: "release-notes" })];
+    const writes = holdWrites();
+    const section = await mountSurface();
+    await click(q(section, '[data-seat-reports-chat="design-lounge"]'));
+    await click(q(section, '[data-seat-reports-chat="release-notes"]'));
+    /* One write at a time: the second leaves after the first is answered. */
+    expect(writes).toHaveLength(1);
+    await writes[0]!.answer();
+    expect(writes).toHaveLength(2);
+    await writes[1]!.answer({ status: 503 });
+    expect(stored["repo-beta"]).toEqual({ chat: "design-lounge", name: "Beta" });
+    expect(checked(section)).toEqual(["design-lounge"]);
+    expect(q(section, '[role="alert"]')!.textContent).toBe(translate("en", "seatReports.failed"));
+    expect(q(section, "[data-seat-reports-saved]")).toBeNull();
+  });
+
+  test(`${surface}: a read that answers after the write it overlapped leaves the picked group shown, and a name edit keeps it`, async () => {
+    const served = globalThis.fetch;
+    const reads: Array<() => void> = [];
+    let holding = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const answer = await served(input, init);
+      if (holding && !init?.method && String(input).includes("/api/projects/settings")) await new Promise<void>((resolve) => { reads.push(resolve); });
+      return answer;
+    }) as typeof fetch;
+    const live: { reload(): void } = { reload: () => {} };
+    function Reloading() {
+      const reports = useProjectReports("repo-beta");
+      useEffect(() => { live.reload = reports.reload; }, [reports.reload]);
+      return <SeatReportsBody project="repo-beta" projectName="Beta" reports={reports} surface={surface} />;
+    }
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root!.render(<Reloading />));
+    await settle();
+    holding = true;
+    await act(async () => live.reload());
+    await settle();
+    expect(reads).toHaveLength(1);
+    await click(q(container, '[data-seat-reports-chat="design-lounge"]'));
+    await act(async () => reads[0]!());
+    await settle();
+    expect(line(container)).toBe("Reports go to the log and to Design Lounge.");
+    expect(checked(container)).toEqual(["design-lounge"]);
+    await typeIn(q(container, "[data-seat-reports-name]")!, "Beta team");
+    await blurName(container);
+    expect(stored["repo-beta"]).toEqual({ chat: "design-lounge", name: "Beta team" });
+  });
+}
+
+test("a name edited while a link is being resolved keeps the link, and Off pressed then stores the log only", async () => {
+  const writes = holdWrites();
+  const section = await mount("repo-beta");
+  await typeIn(linkField(section), LINK);
+  await enterIn(linkField(section));
+  await typeIn(q(section, "[data-seat-reports-name]")!, "Beta team");
+  await blurName(section);
+  await writes[0]!.answer();
+  expect(writes[1]!.body.reportTelegram).toEqual({ link: LINK, name: "Beta team" });
+  await click(q(section, "[data-seat-reports-switch]"));
+  expect(line(section)).toBe("Reports go to the log only.");
+  await writes[1]!.answer();
+  await writes[2]!.answer();
+  expect(writes.map((write) => write.body.reportTelegram)).toEqual([{ link: LINK, name: "Beta" }, { link: LINK, name: "Beta team" }, null]);
+  expect(stored["repo-beta"]).toEqual({ chat: null });
+  expect(line(section)).toBe("Reports go to the log only.");
+});
+
+test("a refused link stays in its field, is not sent again by a name edit or by closing, and Enter retries it", async () => {
+  const writes = holdWrites((outcome) => outcome !== null && "link" in outcome);
+  const section = await openPopover();
+  await typeIn(linkField(section), LINK);
+  await enterIn(linkField(section));
+  await writes[0]!.answer({ status: 409, message: "the bot is not in that chat" });
+  expect(linkField(section).value).toBe(LINK);
+  await typeIn(q(section, "[data-seat-reports-name]")!, "Beta team");
+  await blurName(section);
+  expect(stored["repo-beta"]).toEqual({ chat: "team-reports", name: "Beta team" });
+  expect(writes).toHaveLength(1);
+  await enterIn(linkField(section));
+  expect(writes).toHaveLength(2);
+  await writes[1]!.answer({ status: 409, message: "the bot is not in that chat" });
+  await pressOutside();
+  await settle();
+  expect(popover()).toBeNull();
+  expect(writes).toHaveLength(2);
 });

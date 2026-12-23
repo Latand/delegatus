@@ -6741,7 +6741,7 @@ export const en = {
   "seatReports.telegram": "Also to Telegram",
   "seatReports.logOnly": "Reports go to the log only.",
   "seatReports.toChat": "Reports go to the log and to {chat}.",
-  "seatReports.pick": "Pick the group for this project's reports and save. Until then they go to the log only.",
+  "seatReports.pick": "Pick the group for this project's reports. Until then they go to the log only.",
   "seatReports.group": "Group",
   "seatReports.noChats": "The bot may post in no chat yet. Add the group by its id below.",
   "seatReports.noBot": "No bot is connected. Connect one to send this project's reports to a group.",

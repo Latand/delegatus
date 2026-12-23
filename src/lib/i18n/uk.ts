@@ -6662,7 +6662,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "seatReports.telegram": "Ще й у Telegram",
   "seatReports.logOnly": "Звіти йдуть лише в журнал.",
   "seatReports.toChat": "Звіти йдуть у журнал і в {chat}.",
-  "seatReports.pick": "Оберіть групу для звітів цього проєкту й збережіть. Доти вони йдуть лише в журнал.",
+  "seatReports.pick": "Оберіть групу для звітів цього проєкту. Доти вони йдуть лише в журнал.",
   "seatReports.group": "Група",
   "seatReports.noChats": "Боту ще не можна писати в жоден чат. Додайте групу за id нижче.",
   "seatReports.noBot": "Бота не підключено. Підключіть його, щоб надсилати звіти цього проєкту в групу.",

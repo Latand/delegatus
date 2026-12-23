@@ -1139,8 +1139,12 @@ program owns its updates through a webhook, and Delegatus must not read chats.
   `mobileNav`), whose × returns to the seat sheet. Both draw one body: a
   "Also to Telegram" switch, the line saying where reports go, the group
   picker over the chats the bot may post in, the add-by-id form, "Name in
-  reports", the public-group warning, and Save. It writes the project's
-  `reportTelegram` through `PUT /api/projects/settings`.
+  reports" and the public-group warning. Every edit writes the project's
+  `reportTelegram` through `PUT /api/projects/settings` as it is made: a group
+  when it is pressed, the name and a pasted link on blur, on Enter and when the
+  section closes. One writer per project sends the choices in order, one at a
+  time; only the latest waits, and a refusal shows for that latest choice and
+  brings the stored one back.
 - **Chat avatars** (operator request, 2026-12-15). Each group row shows a
   round avatar between its radio mark and its name: the chat's Telegram photo
   (`src/components/telegram/ChatAvatar.tsx`), or, without one, the chat's
@@ -1157,7 +1161,7 @@ program owns its updates through a webhook, and Delegatus must not read chats.
   `x-delegatus-avatar: placeholder`, and the row keeps its letter, so a
   missing photo never shows a broken image and the fixed-size box never moves.
 - **The opt-in stays explicit.** A project that never chose reads off.
-  Switching on writes nothing until a group is picked and saved; switching off
+  Switching on writes nothing until a group is picked; switching off
   on a project that posts stores "Log only"; switching off a draft writes
   nothing, so a never-set project stays never-set.
 - **Chats added by id** (telegram-bot-account.md, "Chats added by id"): the
