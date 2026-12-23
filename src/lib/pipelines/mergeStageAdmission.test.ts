@@ -2,7 +2,7 @@ import { expect, test, fs, path, createPipelineFromRequest, harness, loadPipelin
 import { findPipelineRecord } from "./store";
 import { admitQueuedPipelineCreations, pipelineCreationQueueDir, queuePipelineCreation } from "./creationQueue";
 import { pipelineRoleLookup } from "./roles";
-import type { CreatePipelineRequest, Pipeline, PipelineStageInput } from "./types";
+import type { CreatePipelineRequest, PatchPipelineRequest, Pipeline, PipelineStageInput } from "./types";
 
 const PROMPT = "prompt";
 const run = (id: string, roleId: string, next: string | null, params?: Record<string, string>): PipelineStageInput =>
@@ -10,6 +10,9 @@ const run = (id: string, roleId: string, next: string | null, params?: Record<st
 const build = (next: string | null = "merge") => run("build", "builder", next);
 const merge = (prs?: string, next: string | null = null) => run("merge", "merger", next, prs === undefined ? undefined : { prs });
 const SHARED = "refs/heads/feature/shared";
+const failsTo = (stage: PipelineStageInput, to: string): PipelineStageInput => ({ ...stage, onFail: { to, maxRounds: 1 } });
+/** An internal lane that integrates an existing pull request, reviews the result and merges it. */
+const integration = (): PipelineStageInput[] => [run("integrate", "merger", "review"), failsTo(run("review", "reviewer", "merge"), "fix"), merge(), run("fix", "builder", "review")];
 
 function lanes(remote = true) {
   savePipelines([]);
@@ -61,8 +64,14 @@ test("creation refuses a merge stage in a comparison lane on a branch nobody own
 test("creation refuses a merge stage that follows the work of an internal lane with a remote", async () => {
   const f = lanes();
   // A fail edge back to the builder leaves its work ahead of the merge.
-  for (const stage of [merge(), { ...merge(), onFail: { to: "build", maxRounds: 1 } } as PipelineStageInput]) {
-    const refused = await f.create([build(), stage], { publication: "internal", delivery: { branch: SHARED } });
+  for (const stages of [
+    [build(), merge()],
+    [build(), failsTo(merge(), "build")],
+    [run("verify", "reviewer", "build"), build(), merge()],
+    // Work ahead of the first merger is the lane's own, whatever merges after it.
+    [build("integrate"), run("integrate", "merger", "merge", { prs: "13" }), merge()],
+  ]) {
+    const refused = await f.create(stages, { publication: "internal", delivery: { branch: SHARED } });
     expect(refused).toEqual({ error: internalText(SHARED), status: 409 });
   }
   expect(loadPipelines()).toEqual([]);
@@ -127,18 +136,21 @@ test("a lane whose delivery another lane took over refuses a new merge stage", a
   expect((await patchPipeline(next.id, { action: "add-stage", stage: merge(), after: "build" }, f.h.ports)).error).toBeUndefined();
 });
 
-test.each([
+type AllowedCase = { label: string; remote: boolean; stages: PipelineStageInput[]; extra: Partial<CreatePipelineRequest> };
+const allowed: AllowedCase[] = [
   { label: "a lane that publishes by default", remote: true, stages: [build(), merge()], extra: {} },
-  { label: "a lane that publishes explicitly", remote: true, stages: [build(), merge()], extra: { publication: "remote-branch" as const } },
-  { label: "an internal batch merger without a scope", remote: true, stages: [merge()], extra: { publication: "internal" as const } },
-  { label: "an internal batch merger behind a read-only stage", remote: true, stages: [run("verify", "reviewer", "merge"), merge()], extra: { publication: "internal" as const } },
-  { label: "an internal batch merger followed by other work", remote: true, stages: [merge(undefined, "build"), build(null)], extra: { publication: "internal" as const } },
-  { label: "an internal batch merger with a fix stage on its fail edge", remote: true, stages: [{ ...merge(), onFail: { to: "fix", maxRounds: 1 } } as PipelineStageInput, run("fix", "builder", "merge")], extra: { publication: "internal" as const } },
-  { label: "an internal lane whose merger names pull requests", remote: true, stages: [build(), merge("13@abcdef1, #14")], extra: { publication: "internal" as const } },
+  { label: "a lane that publishes explicitly", remote: true, stages: [build(), merge()], extra: { publication: "remote-branch" } },
+  { label: "an internal batch merger without a scope", remote: true, stages: [merge()], extra: { publication: "internal" } },
+  { label: "an internal batch merger behind a read-only stage", remote: true, stages: [run("verify", "reviewer", "merge"), merge()], extra: { publication: "internal" } },
+  { label: "an internal batch merger followed by other work", remote: true, stages: [merge(undefined, "build"), build(null)], extra: { publication: "internal" } },
+  { label: "an internal batch merger with a fix stage on its fail edge", remote: true, stages: [failsTo(merge(), "fix"), run("fix", "builder", "merge")], extra: { publication: "internal" } },
+  { label: "an internal lane that repairs and merges the pull request an earlier merger integrated", remote: true, stages: integration(), extra: { publication: "internal" } },
+  { label: "an internal lane whose merger names pull requests", remote: true, stages: [build(), merge("13@abcdef1, #14")], extra: { publication: "internal" } },
   { label: "a project without a remote", remote: false, stages: [build(), merge()], extra: {} },
-  { label: "an internal lane without a remote", remote: false, stages: [build(), merge()], extra: { publication: "internal" as const } },
+  { label: "an internal lane without a remote", remote: false, stages: [build(), merge()], extra: { publication: "internal" } },
   { label: "a comparison lane without a remote", remote: false, stages: [build(), merge()], extra: { delivery: { branch: SHARED, comparison: true } } },
-])("creation, add-stage and override-stage allow $label", async ({ remote, stages, extra }) => {
+];
+test.each(allowed)("creation, add-stage and override-stage allow $label", async ({ remote, stages, extra }) => {
   const f = lanes(remote);
   const lane = await f.stored(stages, extra);
   expect(lane.stages.map(stage => stage.id)).toEqual(stages.map(stage => stage.id!));
@@ -148,16 +160,42 @@ test.each([
   const stage = stages.find(item => item.id === "merge")!;
   if (stages.indexOf(stage) > 0) {
     savePipelines([]);
-    const other = await f.stored(rest.map(item => ({ ...item, next: null })), extra);
-    const added = await patchPipeline(other.id, { action: "add-stage", stage, after: rest.at(-1)!.id }, f.h.ports);
+    const other = await f.stored(rest.map(item => item.next === "merge" ? { ...item, next: null } : item), extra);
+    const added = await patchPipeline(other.id, { action: "add-stage", stage, after: stages.find(item => item.next === "merge")!.id }, f.h.ports);
     expect(added.error).toBeUndefined();
-    expect(added.pipeline!.stages.at(-1)!.effectiveRole.roleId).toBe("merger");
+    expect(added.pipeline!.stages.at(-1)).toMatchObject({ id: "merge", effectiveRole: { roleId: "merger" } });
   }
   savePipelines([]);
   const plain = await f.stored(stages.map(item => item.id === "merge" ? { ...item, role: { roleId: "reviewer" } } as PipelineStageInput : item), extra);
   const changed = await patchPipeline(plain.id, { action: "override-stage", stageId: "merge", role: stage.role! }, f.h.ports);
   expect(changed.error).toBeUndefined();
   expect(changed.pipeline!.stages.find(item => item.id === "merge")!.effectiveRole.roleId).toBe("merger");
+});
+
+test.each<{ label: string; stages: PipelineStageInput[]; edit: PatchPipelineRequest; draft?: true }>([
+  { label: "add-stage of a builder ahead of it", stages: [run("verify", "reviewer", "merge"), merge()], edit: { action: "add-stage", stage: build(null), after: "verify" } },
+  { label: "override-stage of the stage ahead of it", stages: [run("verify", "reviewer", "merge"), merge()], edit: { action: "override-stage", stageId: "verify", role: { roleId: "builder" } } },
+  { label: "override-stage of the merger ahead of it", stages: integration(), edit: { action: "override-stage", stageId: "integrate", role: { roleId: "reviewer" } } },
+  { label: "set-edge of a pass edge", stages: [run("verify", "reviewer", "merge"), merge(), build()], edit: { action: "set-edge", stageId: "verify", edge: "pass", to: "build" } },
+  { label: "set-edge of a fail edge", stages: [run("verify", "reviewer", "merge"), merge(), run("fix", "builder", "verify")], edit: { action: "set-edge", stageId: "verify", edge: "fail", to: "fix" } },
+  { label: "remove-stage of the merger ahead of it", stages: integration(), edit: { action: "remove-stage", stageId: "integrate" }, draft: true },
+  { label: "reorder-stage that makes a builder the entry", stages: [run("verify", "reviewer", "merge"), merge(), build()], edit: { action: "reorder-stage", stageId: "build", toIndex: 0 }, draft: true },
+])("an edit that makes a stored merge stage inadmissible is refused: $label", async ({ stages, edit, draft }) => {
+  const f = lanes();
+  const lane = await f.stored(stages, { publication: "internal", delivery: { branch: SHARED }, ...(draft ? { autoStart: false } : {}) });
+  const before = findPipelineRecord(lane.id);
+  expect(await patchPipeline(lane.id, edit, f.h.ports)).toEqual({ error: internalText(SHARED), status: 409 });
+  expect(findPipelineRecord(lane.id)).toEqual(before);
+});
+
+test("a fix stage is added to an internal batch merger and wired to its fail edge", async () => {
+  const f = lanes();
+  const lane = await f.stored([run("verify", "reviewer", "merge"), merge()], { publication: "internal" });
+  for (const edit of [
+    { action: "add-stage", stage: run("fix", "builder", "merge") },
+    { action: "set-edge", stageId: "merge", edge: "fail", to: "fix", maxRounds: 1 },
+  ] satisfies PatchPipelineRequest[]) expect((await patchPipeline(lane.id, edit, f.h.ports)).error).toBeUndefined();
+  expect(findPipelineRecord(lane.id)!.stages).toMatchObject([{ id: "verify" }, { id: "merge", onFail: { to: "fix" } }, { id: "fix", next: "merge" }]);
 });
 
 test("a lane stored with such a stage loads, is edited and is closed", async () => {
@@ -172,6 +210,9 @@ test("a lane stored with such a stage loads, is edited and is closed", async () 
     { action: "override-stage", stageId: "merge", effort: "medium" },
     { action: "override-stage", stageId: "merge", role: { roleId: "merger" } },
     { action: "add-stage", stage: run("review", "reviewer", null), after: "build" },
+    { action: "set-edge", stageId: "review", edge: "fail", to: "build" },
+    { action: "override-stage", stageId: "review", role: { roleId: "builder" } },
+    { action: "override-stage", stageId: "review", role: { roleId: "reviewer" } },
     { action: "override-stage", stageId: "merge", role: { roleId: "reviewer" } },
   ] as const) expect((await patchPipeline(lane.id, edit as never, f.h.ports)).error).toBeUndefined();
   expect(findPipelineRecord(lane.id)!.stages.map(stage => stage.effectiveRole.roleId)).toEqual(["builder", "reviewer", "reviewer"]);
