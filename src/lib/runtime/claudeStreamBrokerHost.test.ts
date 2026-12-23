@@ -20,7 +20,7 @@ import { statePath } from "@/lib/configDir";
 import type { RegistryFile } from "@/lib/agent/registry";
 import { readConfirmedSendEvidence } from "./confirmedSend";
 
-import { AgentRegistry, setAgentRegistryForTests, type AgentRegistryStorageOptions } from "@/lib/agent/registry";
+import { AgentRegistry, setAgentRegistryForTests, structuredTreeExitConfirmed, type AgentRegistryStorageOptions } from "@/lib/agent/registry";
 import { registryLockHolder, type RegistryLockHolder } from "@/lib/agent/registryLockHolderFixture";
 import { defaultRegistrySqliteFilename } from "@/lib/agent/registryBackendIdentity";
 import { RuntimeJournal } from "@/runtime-host/journal";
@@ -8068,6 +8068,23 @@ describe("ClaudeStreamBrokerHost", () => {
       expect(fixture.row().structuredTerminationSurvivors).toBeUndefined();
     } finally {
       await fixture.stop();
+    }
+  }, 20_000);
+
+  test("a released host's row proves its tree gone, a host that died on its own does not", async () => {
+    for (const released of [true, false]) {
+      const fixture = await streamHostOverWriterTree({});
+      try {
+        if (released) await fixture.host.release();
+        else process.kill(fixture.tree.engine.pid, "SIGKILL");
+        for (let attempt = 0; attempt < 500 && fixture.row().claimOwner !== null; attempt += 1) await Bun.sleep(10);
+        expect(fixture.row()).toMatchObject({ claimOwner: null });
+        expect(fixture.row().structuredTerminationSurvivors).toBeUndefined();
+        expect(fixture.tree.toolAlive()).toBe(!released);
+        expect(structuredTreeExitConfirmed(fixture.row())).toBe(released);
+      } finally {
+        await fixture.stop();
+      }
     }
   }, 20_000);
 

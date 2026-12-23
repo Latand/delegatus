@@ -276,6 +276,9 @@ interface ObservableStructuredHost {
   setWriterFence(check: () => boolean): void;
   setPersistenceFlush?(flush: () => Promise<void>): void;
   onStateChange(listener: (state: HostState) => void): () => void;
+  /** Whether this host signalled its child after the listener below recorded
+      the child's tree. */
+  capturedTreeSignalled?(): boolean;
   setTerminationCapture?(listener: ((root: number, tree: readonly ProcessIdentity[]) => boolean | Promise<boolean>) | null): void;
 }
 
@@ -351,6 +354,7 @@ async function bindStructuredHostPersistence(
      captured. Another stop's capture is that stop's to finish, so this
      binding gives its terminal write up to it; its own it finishes itself. */
   let ownCapture = false;
+  let treeCaptured = false;
   const cursorDebounceMs = Number.isFinite(options.cursorDebounceMs)
     ? Math.max(0, options.cursorDebounceMs!)
     : DEFAULT_CURSOR_DEBOUNCE_MS;
@@ -453,6 +457,8 @@ async function bindStructuredHostPersistence(
        a process it had not. */
     if (!failed && entry.claimOwner === claimOwner && entry.claimEpoch === writerClaimEpoch
       && (!prior || capture.added.length > 0)) ownCapture = true;
+    // Read from the live child: it still ran after its tree was recorded.
+    treeCaptured = processIdentityStatus(root) === "alive";
     return true;
   })));
 
@@ -560,7 +566,9 @@ async function bindStructuredHostPersistence(
   const settleHeldTerminal = () => {
     if (settling || failed || heldTerminal === null) return;
     settling = true;
-    void endHostStopCapture(registry, key, claimOwner, writerClaimEpoch, options.terminationStop)
+    void endHostStopCapture(registry, key, claimOwner, writerClaimEpoch, {
+      ...options.terminationStop, retainedTreeStopped: treeCaptured && host.capturedTreeSignalled?.() === true,
+    })
       .catch(() => "retry" as const)
       .then(async (outcome) => {
         settling = false;
@@ -1191,10 +1199,10 @@ async function endRecordedStructuredTree(
     withdrawCapturedTree: () => registry.deliveryWriteOrBusy({ label: "registry.orphan-withdraw" }, () => {
       if (capture) registry.withdrawStructuredTerminationSurvivors(key, root, capture, source);
     }),
-    retireRegistryEntry: (target, expected, confirmed, _custody, confirmedScope) =>
+    retireRegistryEntry: (target, expected, confirmed, _custody, confirmedScope, treeConfirmed) =>
       registry.deliveryWriteOrBusy({ label: "registry.orphan-settle" }, () => {
         if (authorize()) return false;
-        return registry.settleStructuredTerminationSurvivors(target, expected, confirmed, source, confirmedScope);
+        return registry.settleStructuredTerminationSurvivors(target, expected, confirmed, source, confirmedScope, treeConfirmed);
       }),
     ...dependencies,
     /* Recovery acts without an operator's request, so it ends only the
@@ -1222,7 +1230,7 @@ async function endRecordedStructuredTree(
 /** Test seams for the termination ladder an orphan stop runs. */
 export type StructuredOrphanStopDependencies = Pick<StructuredHostTerminationDependencies,
   "signal" | "sleep" | "graceMs" | "deadlineMs" | "protectedPids" | "stopScope" | "scopeLoadState"
-  | "spareBackgroundCommands" | "scopeProcesses">;
+  | "spareBackgroundCommands" | "scopeProcesses" | "retainedTreeStopped">;
 
 /** Stops the engine process a terminal row still records, and everything it
     started, once no live writer claim owns that row, so a claim refused over

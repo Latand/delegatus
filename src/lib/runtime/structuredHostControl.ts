@@ -386,7 +386,9 @@ export interface StructuredHostTerminationDependencies {
   terminateOwnedHost?(key: SessionKey, expected: ProcessIdentity,
     authorizeAsync?: () => Promise<Extract<StructuredHostTerminationOutcome, { ok: false }> | null>,
     onAccepted?: () => void): Promise<boolean>;
-  retireRegistryEntry?(key: SessionKey, expected: ProcessIdentity, confirmed: readonly ProcessIdentity[], custody: StructuredHostCustody | null, confirmedScope?: AgentScopeIdentity | null): boolean | void | Promise<boolean | void>;
+  retireRegistryEntry?(key: SessionKey, expected: ProcessIdentity, confirmed: readonly ProcessIdentity[], custody: StructuredHostCustody | null, confirmedScope?: AgentScopeIdentity | null,
+    /** The root's whole process tree was captured and is confirmed gone. */
+    treeConfirmed?: boolean): boolean | void | Promise<boolean | void>;
   /** Captured from the caller's registry before this termination can await. */
   registryCustody?: StructuredHostCustody | null;
   scope?: AgentScopeIdentity | null;
@@ -414,6 +416,9 @@ export interface StructuredHostTerminationDependencies {
   scopeProcesses?(scope: AgentScopeIdentity): Promise<number[]>;
   /** Previously captured descendants whose root may have exited between retries. */
   retainedSurvivors?: readonly ProcessIdentity[];
+  /** The retained survivors are the whole tree another stop captured from this
+      live root before it signalled that root, and this termination finishes it. */
+  retainedTreeStopped?: boolean;
   protectedPids?(): Set<number>;
   /** The caller's own authority over this target, asked again after every
       asynchronous boundary and one step before each signal (#1501): a seat
@@ -443,6 +448,24 @@ function ownAncestry(): Set<number> {
     if (pid !== null) ancestry.add(pid);
   }
   return ancestry;
+}
+
+/** Roots whose captured tree a stop signalled without seeing all of it exit
+    in time. Once such a root is dead its tree can no longer be walked, so this
+    is what lets the next pass confirm the captured one. A root that was only
+    asked to stop and still runs is never listed: it can start more processes.
+    After a restart the tree stays unconfirmed. */
+const stoppedTrees = new Set<string>();
+const STOPPED_TREE_LIMIT = 256;
+const stoppedTreeKey = (root: Readonly<ProcessIdentity>) => `${root.pid}:${root.startIdentity}:${root.bootEpoch ?? ""}`;
+
+export function structuredTreeWasStopped(root: Readonly<ProcessIdentity>): boolean {
+  return stoppedTrees.has(stoppedTreeKey(root));
+}
+
+function rememberStoppedTree(root: Readonly<ProcessIdentity>): void {
+  stoppedTrees.add(stoppedTreeKey(root));
+  if (stoppedTrees.size > STOPPED_TREE_LIMIT) stoppedTrees.delete(stoppedTrees.values().next().value!);
 }
 
 /** A signal that lost its race with an exiting process changed nothing; any
@@ -552,8 +575,8 @@ export async function retireMigratedStructuredHost(
     withdrawCapturedTree: () => write(source, () => {
       if (capture) registry.withdrawStructuredTerminationSurvivors(key, ref, capture, source);
     }),
-    retireRegistryEntry: (key, expected, confirmed, expectedCustody, confirmedScope) => write(source, () =>
-      registry.terminateStructuredHost(key, expected, confirmed, expectedCustody, confirmedScope)),
+    retireRegistryEntry: (key, expected, confirmed, expectedCustody, confirmedScope, treeConfirmed) => write(source, () =>
+      registry.terminateStructuredHost(key, expected, confirmed, expectedCustody, confirmedScope, treeConfirmed)),
   });
   if (!outcome.ok) throw new Error(outcome.error);
 }
@@ -585,11 +608,17 @@ async function terminateStructuredHostTreeFenced(
   const scope = dependencies.scope !== undefined ? dependencies.scope
     : key && defaultRegistry ? recordedAgentScope(defaultRegistry.readOnlySnapshot().entries[sessionKeyId(key)]?.structuredHost) : null;
   const retireRegistry = dependencies.retireRegistryEntry
-    ?? ((target: SessionKey, expected: ProcessIdentity, confirmed: readonly ProcessIdentity[], custody: StructuredHostCustody | null, confirmedScope?: AgentScopeIdentity | null) =>
+    ?? ((target: SessionKey, expected: ProcessIdentity, confirmed: readonly ProcessIdentity[], custody: StructuredHostCustody | null, confirmedScope?: AgentScopeIdentity | null, treeConfirmed?: boolean) =>
       defaultRegistry!.deliveryWriteOrBusy({ label: "termination.retire" },
-        () => defaultRegistry!.terminateStructuredHost(target, expected, confirmed, custody, confirmedScope)));
-  const retire = (target: SessionKey, expected: ProcessIdentity, confirmed: readonly ProcessIdentity[], custody: StructuredHostCustody | null) =>
-    scope ? retireRegistry(target, expected, confirmed, custody, scope) : retireRegistry(target, expected, confirmed, custody);
+        () => defaultRegistry!.terminateStructuredHost(target, expected, confirmed, custody, confirmedScope, treeConfirmed)));
+  const retire = (target: SessionKey, expected: ProcessIdentity, confirmed: readonly ProcessIdentity[], custody: StructuredHostCustody | null,
+    treeStopped = false) => {
+    // An emptied scope held every descendant. One released to spared commands
+    // still holds processes of this host, whatever else was confirmed.
+    const treeConfirmed = !scopeLeftToSpared && (scopeEnded || treeStopped);
+    return scope || treeConfirmed ? retireRegistry(target, expected, confirmed, custody, scope, treeConfirmed)
+      : retireRegistry(target, expected, confirmed, custody);
+  };
   const terminateOwned = dependencies.terminateOwnedHost ?? terminateStructuredDeliveryHost;
   const sleep = dependencies.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const graceMs = dependencies.graceMs ?? TERMINATION_GRACE_MS;
@@ -623,6 +652,7 @@ async function terminateStructuredHostTreeFenced(
     return spare.covers(members, ppids());
   };
   let scopeEnded = false;
+  let scopeLeftToSpared = false;
   const endScope = async (): Promise<Extract<StructuredHostTerminationOutcome, { ok: false }> | null> => {
     if (!scope || scopeEnded) return null;
     try {
@@ -641,7 +671,10 @@ async function terminateStructuredHostTreeFenced(
           if (scope.bootEpoch !== current) throw new Error("agent scope boot identity changed");
           const state = await (dependencies.scopeLoadState
             ?? ((target: AgentScopeIdentity) => agentScopeCommand(["show", "--value", "-p", "LoadState", target.unit])))(scope);
-          if (state !== "not-found" && !await onlySparedRemain(scope)) throw new Error(VERIFIED_SCOPE_STILL_LOADED);
+          if (state !== "not-found") {
+            if (!await onlySparedRemain(scope)) throw new Error(VERIFIED_SCOPE_STILL_LOADED);
+            scopeLeftToSpared = true;
+          }
         }
         const deniedAfter = await dependencies.authorizeAsync?.() ?? dependencies.authorize?.();
         if (deniedAfter) throw new Error(deniedAfter.error);
@@ -692,6 +725,7 @@ async function terminateStructuredHostTreeFenced(
     return { ok: false, status: 403, error: "this pid belongs to the viewer's own process chain", remaining: [], survivors: [] };
   }
 
+  const retainedTreeStopped = dependencies.retainedTreeStopped === true || structuredTreeWasStopped(expected);
   const initialStatus = processIdentityStatus(expected, identityProbe);
   if (initialStatus === "dead" && !alive(pid)) {
     const retained = dependencies.retainedSurvivors ?? [];
@@ -710,7 +744,7 @@ async function terminateStructuredHostTreeFenced(
     if (stillUnresolved.length === 0) {
       const refused = await endScope();
       if (refused) return refused;
-      if (key && await retire(key, expected, retained, registryCustody) === false) {
+      if (key && await retire(key, expected, retained, registryCustody, retainedTreeStopped) === false) {
         return { ok: false, status: 409, error: "structured host changed before registry retirement", remaining: [], survivors: [] };
       }
       return { ok: true, via: "already-exited", pids: retained.map(identity => identity.pid) };
@@ -812,6 +846,14 @@ async function terminateStructuredHostTreeFenced(
   }
   let terminationStarted = false;
   let completed = false;
+  let rootKilled = false;
+  /* The tree is whole only when it was walked from the live root and nothing
+     in it was spared, and it counts as stopped only once this termination had
+     an effect: a root that ran on could start more. */
+  const wholeTreeStopped = () => rootAlive ? terminationStarted && spared.size === 0 : retainedTreeStopped;
+  const rootExited = () => {
+    try { return processIdentityStatus(expected, identityProbe) === "dead"; } catch { return false; }
+  };
   let stoppedVia: "runtime" | "process-group" | undefined;
   /* Asking the runtime is not an effect: an answer of false means it holds
      nothing of this host and ended nothing, so a refusal that follows still
@@ -985,6 +1027,7 @@ async function terminateStructuredHostTreeFenced(
         return null;
       } finally {
         if (!hostSignalled) withdraw?.();
+        else if (value === "SIGKILL") rootKilled = true;
       }
     };
 
@@ -1030,7 +1073,7 @@ async function terminateStructuredHostTreeFenced(
       ...(runtimeFailureReason ? { error: `${scopeRefusal.error}; runtime cleanup failed: ${runtimeFailureReason}` } : {}),
       ...partialEvidence(),
     };
-    if (key && await retire(key, expected, [...identities.values()], registryCustody) === false) {
+    if (key && await retire(key, expected, [...identities.values()], registryCustody, wholeTreeStopped()) === false) {
       const error = "structured host changed before registry retirement";
       return { ok: false, status: 409,
         error: runtimeFailureReason ? `${error}; runtime cleanup failed: ${runtimeFailureReason}` : error,
@@ -1056,6 +1099,7 @@ async function terminateStructuredHostTreeFenced(
       ...evidence,
     };
   } finally {
+    if (!completed && rootAlive && wholeTreeStopped() && (rootKilled || rootExited())) rememberStoppedTree(expected);
     if (!terminationStarted && !completed) {
       try { await dependencies.withdrawCapturedTree?.(); } catch { /* the capture stays; a retry reads it as retained evidence */ }
     }

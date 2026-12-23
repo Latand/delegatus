@@ -99,7 +99,7 @@ import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/mi
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
-import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, setupProcessesGone, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, setupProcessesGone, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, structuredTreeExitConfirmed, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForPath, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { transcriptAllowed } from "@/lib/agent/spawnParent";
@@ -2120,10 +2120,11 @@ export function transcriptlessLaunchRefusal(file: RegistryFile, launchId: string
   if ([exited, ...(entry.pendingHostExits ?? []).map(exit => exit.process)].some(identity => processIdentityMayRun(identity))) {
     return `its host process ${exited.pid} is not proven exited`;
   }
-  // A reboot ends every process of the launch. Otherwise the stop must have
-  // captured the tree and confirmed that none of it remained.
+  // A reboot ends every process of the launch. Otherwise a stop must have
+  // captured the tree of this exact root and confirmed that none of it
+  // remained; an empty survivor list alone does not say so.
   if (bootEpochProvesExit(exited.bootEpoch, systemBootEpoch())) return null;
-  if (entry.structuredTerminationSurvivors === undefined) return "the exit of its whole process tree was never confirmed";
+  if (!structuredTreeExitConfirmed(entry)) return "the exit of its whole process tree was never confirmed";
   const setup = receipt.hostSetup;
   return setup && (setup.cleanupIncomplete || setup.cleanupTreeUnverified || !setupProcessesGone(setup))
     ? "the exit of its setup process tree is not confirmed" : null;

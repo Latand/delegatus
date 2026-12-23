@@ -299,6 +299,10 @@ export interface AgentRegistryEntry {
   /** Names the newest capture of those identities. A capture withdrawn after
       a later one re-captured them leaves them to that later stop. */
   structuredTerminationCaptureId?: string;
+  /** Proof that the whole process tree of this exited root is gone. An empty
+      survivor list only says that nothing is retained: a retirement that never
+      captured a tree writes one too. Read it through structuredTreeExitConfirmed. */
+  structuredTreeExit?: { process: ProcessIdentity; claimEpoch: number };
   claimEpoch: number;
   claimOwner: string | null;
   pendingAction: "spawn" | "resume" | "handoff" | null;
@@ -3552,6 +3556,27 @@ export function storedPaneAgentRuns(
   if (agent.startIdentity === null) return probe.pidAlive(agent.pid);
   const identity = probe.processIdentity(agent.pid);
   return identity === null ? probe.pidAlive(agent.pid) : identity === agent.startIdentity;
+}
+
+/** Whether a stop captured the process tree of this row's exited root and
+    confirmed all of it gone. The claim epoch voids the proof as soon as anyone
+    claims the row again, including an older release that keeps the field. */
+export function structuredTreeExitConfirmed(
+  entry: Pick<AgentRegistryEntry, "structuredTreeExit" | "hostExitProcess" | "claimEpoch">,
+): boolean {
+  const proof = entry.structuredTreeExit;
+  const exited = entry.hostExitProcess;
+  return Boolean(proof?.process && exited && proof.claimEpoch === entry.claimEpoch
+    && sameRecordedProcessIdentity(proof.process, exited) && sameRecordedProcessIdentity(exited, proof.process));
+}
+
+/** Records that proof for the root a stop just ended. A PID namespace takes
+    every member with it, so the confirmed end of the root's own domain is
+    proof by itself. */
+function confirmStructuredTreeExit(entry: AgentRegistryEntry, root: ProcessIdentity | null, treeConfirmed: boolean): void {
+  const domain = entry.structuredHost?.signalDomain;
+  if (!root || !treeConfirmed && !(domain && sameRecordedProcessIdentity(domain.native, root))) return;
+  entry.structuredTreeExit = { process: { ...(entry.structuredHost?.exitProcess ?? root) }, claimEpoch: entry.claimEpoch };
 }
 
 function normalizeEntry(value: AgentRegistryEntry, policy?: McpGrantPolicy): AgentRegistryEntry {
@@ -11746,13 +11771,16 @@ export class AgentRegistry {
   /** Clears a structured row after its host was ended. `expected` binds the
       clearing to the process the caller actually terminated: a row that names
       a different live process belongs to a replacement host and is left
-      alone, inside the same mutation that would otherwise clear it (#1199). */
+      alone, inside the same mutation that would otherwise clear it (#1199).
+      `treeConfirmed` is the caller's evidence that the root's whole process
+      tree was captured and is gone; a dead root alone is no such evidence. */
   terminateStructuredHost(
     key: SessionKey,
     expected?: Readonly<ProcessIdentity>,
     confirmedSurvivors: readonly ProcessIdentity[] = [],
     expectedCustody?: StructuredHostCustody | null,
     confirmedScope: AgentScopeIdentity | null = null,
+    treeConfirmed = false,
   ): boolean {
     return this.mutateHostExit(key, (file) => {
       const keyId = sessionKeyId(key);
@@ -11774,6 +11802,7 @@ export class AgentRegistry {
       if (retained.some(identity => !confirmed.has(`${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`))) return false;
       const domain = entry.structuredHost?.signalDomain;
       if (domain && [domain.monitor, domain.bubblewrap, domain.init, domain.native].some(identity => processIdentityStatus(identity) !== "dead")) return false;
+      confirmStructuredTreeExit(entry, current, treeConfirmed);
       const retiredHost = entry.structuredHost ? { ...entry.structuredHost } : null;
       if (retiredHost && confirmedScope) {
         delete retiredHost.scope;
@@ -11905,6 +11934,7 @@ export class AgentRegistry {
     confirmedSurvivors: readonly ProcessIdentity[],
     source = "unspecified",
     confirmedScope: AgentScopeIdentity | null = null,
+    treeConfirmed = false,
   ): boolean {
     const identityKey = (identity: Readonly<ProcessIdentity>) => `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`;
     const settled = this.mutate((file): ProcessIdentity[] | null => {
@@ -11921,6 +11951,7 @@ export class AgentRegistry {
         entry.structuredHost!.signalDomain = { ...domain, retired: true };
         entry.updatedAt = now();
       }
+      confirmStructuredTreeExit(entry, current, treeConfirmed);
       if (entry.structuredHost && confirmedScope) {
         delete entry.structuredHost.scope;
         if (entry.structuredHost.memory) entry.structuredHost.memory = { ...entry.structuredHost.memory, unit: null };
@@ -12045,6 +12076,7 @@ export class AgentRegistry {
         || (structuredProcess !== null && !staleStructuredWrapper)
         || (entry.claimOwner && !staleStructuredWrapper)
         || (!staleStructuredWrapper && entry.status !== "dead" && entry.status !== "unhosted")) return false;
+      confirmStructuredTreeExit(entry, structuredProcess, false);
       const replacement = {
         ...entry,
         host: null,
@@ -12262,6 +12294,7 @@ export class AgentRegistry {
       if (!claimedHost) return refuse("missing-host");
       entry.claimOwner = requestedOwner;
       entry.claimEpoch += 1;
+      delete entry.structuredTreeExit;
       entry.structuredHost = claimedHost;
       entry.updatedAt = now();
       if (!existing) {
@@ -12297,6 +12330,7 @@ export class AgentRegistry {
       if (entry.claimOwner && entry.claimOwner !== owner) throw new Error("agent session is claimed by another operation");
       entry.claimOwner = owner;
       entry.claimEpoch += 1;
+      delete entry.structuredTreeExit;
       entry.updatedAt = now();
       return clone(entry);
     });

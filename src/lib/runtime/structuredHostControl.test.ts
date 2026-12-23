@@ -1283,3 +1283,88 @@ test("an asynchronous capture refusal sends no signal and a rejected capture ret
     expect(effects).toEqual([]);
   }
 });
+
+/* A retired row names no survivors whether or not a stop ever read the host's
+   tree, so each termination says which it was. */
+async function treeEvidence(run: (host: {
+  alive: Set<number>;
+  sent: Array<[number, NodeJS.Signals]>;
+  stop(over?: Parameters<typeof terminateStructuredHostTree>[1]): ReturnType<typeof terminateStructuredHostTree>;
+}) => Promise<void>): Promise<boolean[]> {
+  const root = 9_000 + treeEvidenceRoots++ * 10;
+  const alive = new Set([root, root + 1]);
+  const sent: Array<[number, NodeJS.Signals]> = [];
+  const evidence: boolean[] = [];
+  await run({ alive, sent, stop: (over = {}) => terminateStructuredHostTree(ref({ pid: root, startIdentity: `${root}:start`, sessionId: CLAUDE_SESSION }), {
+    processIdentity: pid => alive.has(pid) ? `${pid}:start` : null,
+    pidAlive: pid => alive.has(pid),
+    ppidMap: () => new Map(alive.has(root) && alive.has(root + 1) ? [[root + 1, root]] : []),
+    processGroupId: () => null,
+    protectedPids: () => new Set(),
+    terminateOwnedHost: async () => false,
+    signal: (pid, value) => { sent.push([pid, value]); alive.delete(pid); },
+    graceMs: 1, deadlineMs: 40,
+    retireRegistryEntry: (...args) => { evidence.push(args[5] ?? false); },
+    ...over,
+  }) });
+  return evidence;
+}
+let treeEvidenceRoots = 0;
+const survivor = (root: number) => [{ pid: root + 1, startIdentity: `${root + 1}:start`, bootEpoch: BOOT_EPOCH }];
+
+test("a stop confirms the tree it read from the live root and saw exit", async () => {
+  expect(await treeEvidence(async host => { expect(await host.stop()).toMatchObject({ ok: true }); })).toEqual([true]);
+});
+
+test("a root that exited on its own leaves its tree unconfirmed", async () => {
+  expect(await treeEvidence(async host => {
+    const [root] = host.alive;
+    host.alive.delete(root!);
+    expect(await host.stop()).toMatchObject({ ok: true, via: "already-exited" });
+    // Survivors somebody recorded earlier are no whole tree either.
+    host.alive.clear();
+    expect(await host.stop({ retainedSurvivors: survivor(root!) })).toMatchObject({ ok: true });
+  })).toEqual([false, false]);
+});
+
+test("a later pass confirms the tree an earlier stop read, signalled and outlived", async () => {
+  expect(await treeEvidence(async host => {
+    const [root] = host.alive;
+    expect(await host.stop({ signal: pid => { if (pid === root) host.alive.delete(pid); } })).toMatchObject({ ok: false, terminationStarted: true });
+    host.alive.clear();
+    expect(await host.stop({ retainedSurvivors: survivor(root!) })).toMatchObject({ ok: true, via: "already-exited" });
+  })).toEqual([true]);
+});
+
+test("a root that ran on after a refused stop leaves its tree unconfirmed when it exits later", async () => {
+  expect(await treeEvidence(async host => {
+    const [root] = host.alive;
+    let refused = false;
+    expect(await host.stop({ signal: () => { refused = true; },
+      authorize: () => refused ? { status: 409, error: "authority lost" } : null })).toMatchObject({ ok: false, terminationStarted: true });
+    host.alive.clear();
+    expect(await host.stop({ retainedSurvivors: survivor(root!) })).toMatchObject({ ok: true, via: "already-exited" });
+  })).toEqual([false]);
+});
+
+test("a stop that spared a background command leaves the tree unconfirmed", async () => {
+  expect(await treeEvidence(async host => {
+    const [root] = host.alive;
+    expect(await host.stop({ scopeMembers: "verified", spareBackgroundCommands: {
+      taskIds: ["fixture"], spared: () => new Set([root! + 1]), covers: () => true } })).toMatchObject({ ok: true });
+    expect(host.alive.has(root! + 1)).toBe(true);
+  })).toEqual([false]);
+});
+
+test("an emptied scope confirms the tree of a root that exited on its own, a scope left to spared commands does not", async () => {
+  const scope = { unit: "delegatus-agent-claude-treeevidence.scope", bootEpoch: BOOT_EPOCH! };
+  for (const [state, confirmed] of [["not-found", true], ["loaded", false]] as const) {
+    expect(await treeEvidence(async host => {
+      const [root] = host.alive;
+      host.alive.delete(root!);
+      expect(await host.stop({ scope, bootEpoch: () => BOOT_EPOCH, scopeMembers: "verified", scopeLoadState: async () => state,
+        scopeProcesses: async () => [root! + 1], spareBackgroundCommands: {
+          taskIds: ["fixture"], spared: () => new Set([root! + 1]), covers: () => true } })).toMatchObject({ ok: true });
+    })).toEqual([confirmed]);
+  }
+});
