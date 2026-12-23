@@ -1,4 +1,5 @@
 import type { AccountContext } from "@/lib/accounts/contracts";
+import type { CloudSessionUsage } from "@/lib/activity/tokenUsage";
 import type { EffectivePipelineRole, PipelineStage, PipelineStageRuntime, PipelineStageAttempt } from "./types";
 import { stageVerdictFrom, type ParsedStageVerdict, type RejectedStageVerdict } from "./verdict";
 
@@ -133,9 +134,10 @@ export type CloudStageAttempt = {
   result?: ParsedStageVerdict | RejectedStageVerdict;
 };
 
-export type CloudTaskObservation =
+export type CloudTaskObservation = (
   | { state: "pending" | "completed"; model: string | null }
-  | { state: "failed"; error: string; model: string | null };
+  | { state: "failed"; error: string; model: string | null }
+) & { usage?: CloudSessionUsage };
 
 export type CloudTaskAccess = {
   taskId: string;

@@ -15,6 +15,9 @@ export function fakeClaudeCloud(options: {
   beforeRun?: () => Promise<void>;
   runAnswer?: () => Response; sessionId?: string;
   exportDiff?: string; finalMessage?: string;
+  /** The session's cumulative totals each turn's `result` reports, per model, in
+   * the Agent SDK's `ModelUsage` field names. No real cloud values were read. */
+  modelUsage?: Row;
   /** Runs the exact export commands the assignment asked for in this checkout, as a session would. */
   exportFrom?: { cwd: string; home: string };
   /** Replaces the fake's session behaviour for a sent message. */
@@ -27,7 +30,7 @@ export function fakeClaudeCloud(options: {
   let clock = Date.UTC(2026, 10, 1);
   const push = (id: string, payload: Row) => {
     const session = sessions.get(id)!;
-    session.events.push({ sequence_num: String(session.events.length + 1), event_id: `event-${session.events.length + 1}`, event_type: payload.type, source: payload.type === "user" && payload.tool_use_result === undefined ? "client" : "worker", payload });
+    session.events.push({ sequence_num: String(session.events.length + 1), event_id: `event-${session.events.length + 1}`, event_type: payload.type, source: payload.type === "user" && payload.tool_use_result === undefined ? "client" : "worker", created_at: new Date(clock).toISOString(), payload });
   };
   const open = (id: string, prompt: string | null = null) => {
     sessions.set(id, { created: new Date(clock).toISOString(), events: [], status: "active" });
@@ -39,8 +42,9 @@ export function fakeClaudeCloud(options: {
   };
   const assistant = (id: string, content: unknown[]) => push(id, { type: "assistant", message: { role: "assistant", model: "claude-opus-5-5", content } });
   /** A turn's result lists the messages it read; `user_message_uuid` names the first. */
-  const endTurn = (id: string, ...read: string[]) => push(id, { type: "result", subtype: "success", is_error: false, result: "", stop_reason: "end_turn", user_message_uuid: read[0] ?? null, user_message_uuids: read });
-  const endFailedTurn = (id: string, uuid: string, result: string) => push(id, { type: "result", subtype: "error_during_execution", is_error: true, result, user_message_uuid: uuid, user_message_uuids: [uuid] });
+  const spent = () => options.modelUsage ? { modelUsage: structuredClone(options.modelUsage) } : {};
+  const endTurn = (id: string, ...read: string[]) => push(id, { type: "result", subtype: "success", is_error: false, result: "", stop_reason: "end_turn", user_message_uuid: read[0] ?? null, user_message_uuids: read, ...spent() });
+  const endFailedTurn = (id: string, uuid: string, result: string) => push(id, { type: "result", subtype: "error_during_execution", is_error: true, result, user_message_uuid: uuid, user_message_uuids: [uuid], ...spent() });
   const bash = (id: string, useId: string, command: string, stdout: string) => {
     assistant(id, [{ type: "tool_use", id: useId, name: "Bash", input: { command } }]);
     push(id, { type: "user", uuid: `result-${useId}`, message: { role: "user", content: [{ type: "tool_result", tool_use_id: useId, content: stdout, is_error: false }] },

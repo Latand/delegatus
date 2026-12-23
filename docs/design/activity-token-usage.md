@@ -346,6 +346,28 @@ seat's turns by the author of each turn's opening message is deferred.
    transcripts on disk (§1.5), the backfill has none.
 10. **Remote hosts.** Token rows are this host's only (`host = ''`). Linked
    installs do not send them (Deferred), so nothing arrives twice.
+11. **Claude Cloud (#5492).** A cloud session leaves no transcript here. The
+    poll that settles a lane's stage (its turn completed or failed, or the
+    session ended) also takes `modelUsage` from the session's newest `result`
+    event that reports any, with no extra provider request. It is per model and
+    cumulative for the session; the field names are the Agent SDK's
+    `ModelUsage` type (`inputTokens`, `cacheReadInputTokens`,
+    `cacheCreationInputTokens` with its optional one-hour share,
+    `outputTokens` with optional `thinkingTokens`). No real cloud values had
+    been read when this was built. `usage_cloud_sessions` keeps the total
+    already counted per session and model, for as long as the days that hold
+    it (25 months), so only growth is added, filed under the hour the session
+    was first counted: a repeat, a restart or a retry that re-attaches adds
+    nothing, and a larger later total replaces the figure. Each session and
+    model is one request, because a session does not report how many responses
+    it made. A missing, all-zero or malformed entry counts nothing. The rows
+    carry the lane's project, role, pipeline, stage and account, so per-task
+    spend follows; the member is the lane creator's. A store that cannot take
+    the write is reported in the log and the stage goes on. The page always
+    says that Codex Cloud is not counted and from which day Claude Cloud is
+    (`usage_meta.claude_cloud_from`). Not counted: sessions settled before that
+    day, and a session Delegatus stops watching before its turn ends (a time
+    limit never retried, abandoned custody, turns a person adds afterwards).
 
 ## 5. Aggregation store
 
@@ -574,6 +596,7 @@ interface ActivityTokensResponse {
     engines: Array<{ engine: "claude" | "codex" | "copilot" | "openclaw"; read: boolean }>;
     unrecorded: Array<"claude-compaction">;
     memberRule: "launch-chain";
+    claudeCloudFrom: number | null; // §4 rule 11
     daysZone?: { zone: string; before: string };
   };
   totals: TokenCounts;
@@ -882,6 +905,12 @@ Rendered: the chosen variant's states in the board-geometry driver case (§9.6).
 | Ukrainian, light and dark, 1440 and 390, frames from a real route against fixtures in isolated state | §9.1, §9.6 |
 
 ## Deferred — not currently justified
+
+- **Codex Cloud tokens.** Nothing Delegatus reads from a cloud thread carries
+  them. The likely route is the per-thread usage read (`account/usage/read`
+  with `threadId`), once someone checks that it answers for cloud threads.
+- **Backfill of Claude Cloud sessions settled before §4 rule 11, and cloud
+  agent time.**
 
 - **Tokens from linked installs.** Remote hosts send no activity records yet
   (`docs/design/linked-seats-and-activity.md` §2). The tables carry `host` so a

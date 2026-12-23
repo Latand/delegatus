@@ -27,7 +27,9 @@ export interface ActivityTokensResponse {
     members: Array<{ id: string; name: string | null; color: string | null; initials: string | null; self: boolean }> };
   coverage: { countedFrom: number | null; complete: boolean; pendingBytes: number; skippedOld: number; malformed: number; branchSkipped: number;
     engines: Array<{ engine: string; read: boolean }>; unrecorded: Array<"claude-compaction">; memberRule: "launch-chain";
-    daysZone?: { zone: string; before: string }; roundedHourEdges?: boolean };
+    daysZone?: { zone: string; before: string }; roundedHourEdges?: boolean;
+    /** Codex Cloud is never counted; Claude Cloud is from this moment. */
+    claudeCloudFrom: number | null };
   totals: TokenCounts;
   /** Per model AND tier AND kind, so clients can apply dated API prices without guessing. */
   costBasis: TokenCostBasis[];
@@ -282,7 +284,7 @@ function coverage(meta: UsageMeta | null, from: string, tz: string): ActivityTok
   return { countedFrom: meta?.counted_from ?? null, complete: meta?.complete === 1, pendingBytes: meta?.pending_bytes ?? 0,
     skippedOld: meta?.skipped_old ?? 0, malformed: meta?.malformed ?? 0, branchSkipped: meta?.branch_skipped ?? 0,
     engines: ["claude", "codex", "copilot", "openclaw"].map(engine => ({ engine, read: engine === "claude" || engine === "codex" })),
-    unrecorded: ["claude-compaction"], memberRule: "launch-chain",
+    unrecorded: ["claude-compaction"], memberRule: "launch-chain", claudeCloudFrom: meta?.claude_cloud_from ?? null,
     ...(meta?.zone_since && from < meta.zone_since ? { daysZone: { zone: meta.previous_zone ?? meta.zone, before: meta.zone_since } }
       : meta && meta.zone !== tz ? { daysZone: { zone: meta.zone, before: "9999-12-31" } } : {}),
     ...(dateRangeDays({ from: "2026-01-01", to: "2026-01-01" }, tz)[0]!.start % HOUR ? { roundedHourEdges: true } : {}) };

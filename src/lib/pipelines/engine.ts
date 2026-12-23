@@ -36,6 +36,7 @@ import { controllerClosedHosts, controllerPipelineKeys, controllerAttemptSelecte
 import { advanceProvisioningJob, type ProvisionClock } from "./provisioningJob";
 import { controllerJobRunning, handoffWaitDetail, forgetControllerCapacityWait, waitForControllerCapacity, controllerCapacityAvailable, startPipelineControllerJob, pipelineControllerJobLanes, reportProvisioningPhase, waitForPipelineControllerJob } from "./controllerJobs";
 import { performanceSpans } from "@/lib/performanceSpans";
+import { recordCloudSessionUsage } from "@/lib/activity/cloudUsage";
 import { assertOperationLease, awaitLeasedOperation, currentOperationLease, leasedOperationPorts, OperationLease, OperationLeaseExpiredError, operationPortIdentity, withoutOperationLease } from "@/lib/operationLease";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { pipelineRuntimeReads } from "./runtimeReads";
@@ -11399,6 +11400,9 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         const access = { taskId: cloud.taskId!, ...(cloud.thread ? { thread: structuredClone(cloud.thread) } : {}),
           environmentId: cloud.environmentId, branch: cloud.branch, headSha: cloud.headSha, account, signal: abort.signal, assertCurrent };
         const observed = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); return client.poll(access); }, abort.signal));
+        // The session has spent these whatever this job decides next.
+        if (observed.usage) await recordCloudSessionUsage({ pipeline, stageId: stage.id, role: attempt.effectiveRole.roleId ?? "agent",
+          accountId: account.accountId, sessionId: cloud.taskId! }, observed.usage, unixMs(ports.now()));
         assertCurrent();
         if (runtime === "codex-cloud") cloud.observed = { state: observed.state, at: ports.now() };
         cloud.model = observed.model ?? cloud.model;

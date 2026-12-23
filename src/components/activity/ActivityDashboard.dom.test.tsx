@@ -14,7 +14,7 @@ import { ACTIVITY_MEMBER_FORBIDDEN, ActivityMemberForbidden, activityResponse, t
 import { ActivityStore } from "@/lib/activity/store";
 import { activityTokensResponse } from "@/lib/activity/tokenReport";
 import { PRICE_TABLE_DATE } from "@/lib/activity/tokenPrices";
-import { commitUsage } from "@/lib/activity/tokenStore";
+import { commitUsage, maintainUsage } from "@/lib/activity/tokenStore";
 import type { TokenCounts } from "@/lib/activity/tokenUsage";
 import { setLocale, translate } from "@/lib/i18n";
 import { installActEnv } from "@/test-helpers/actEnv";
@@ -141,6 +141,15 @@ function seedTokens(id: string, project: string, role: string, engine: "claude" 
   } finally {
     store.close();
   }
+}
+/** The ingest pass that first notes when Claude Cloud counting began, and its undoing. */
+function startCloudCounting(at: number) {
+  const store = ActivityStore.open(tokenFile);
+  try { store.transaction(() => maintainUsage(store.db, at, "Europe/Kyiv")); } finally { store.close(); }
+}
+function forgetCloudCounting() {
+  const store = ActivityStore.open(tokenFile);
+  try { store.db.exec("UPDATE usage_meta SET claude_cloud_from=NULL"); } finally { store.close(); }
 }
 function markTokensRead() {
   const store = ActivityStore.open(tokenFile);
@@ -703,6 +712,33 @@ describe("the Tokens tab", () => {
     for (const peak of [1, 2, 3, 4, 9, 1e6]) {
       const labels = axisFractions(peak).map((fraction) => fraction === 0 ? "0" : compact(niceMax(peak) * fraction, "en"));
       expect(new Set(labels).size).toBe(labels.length);
+    }
+  });
+
+  test("a fully read range still names the cloud gap, in both languages, and never says everything was read", async () => {
+    /* Before counting began there is no date to name. */
+    await open("/activity?view=tokens&range=7d");
+    expect($("[data-token-cloud]")!.textContent).toBe(t("activity.tokens.coverage.cloudCodex"));
+    await unmount();
+    startCloudCounting(Date.parse("2026-09-21T12:00:00Z"));
+    try {
+      for (const [locale, line, ok] of [
+        ["en", "Codex Cloud is not counted. Claude Cloud is counted from 21 September.", "Local transcripts read"],
+        ["uk", "Codex Cloud не враховано. Claude Cloud враховано з 21 вересня.", "Локальні транскрипти прочитано"],
+      ] as const) {
+        setLocale(locale);
+        await open("/activity?view=tokens&range=7d");
+        expect($("[data-token-coverage]")!.getAttribute("data-token-coverage")).toBe("ok");
+        expect($("[data-token-cloud]")!.textContent).toBe(line);
+        expect($("[data-token-coverage]")!.getAttribute("aria-label")).toContain(ok);
+        await click($("[data-activity-how]"));
+        expect($("[data-token-drawer-lines]")!.textContent).toContain(line);
+        expect(dom.document.body.textContent).not.toMatch(/Everything read|Усе прочитано/);
+        await unmount();
+      }
+    } finally {
+      setLocale("en");
+      forgetCloudCounting();
     }
   });
 

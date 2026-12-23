@@ -14,7 +14,7 @@ import { ActivityScopeChip } from "./ActivityProjectPicker";
 import { MarkPatterns } from "./marks";
 import { writeRange, type PageRange } from "./pageParams";
 import {
-  BY_KEYS, chartBuckets, ColumnChart, compact, CoverageDot, entityName, exact, foldWeeks, inputTotal, KindMeter, Legend, money, namedKeys,
+  BY_KEYS, chartBuckets, cloudLine, ColumnChart, compact, CoverageDot, entityName, exact, foldWeeks, inputTotal, KindMeter, Legend, money, namedKeys,
   coverageLines, Optional, OWNER_BY, percent, RankedList, rangeCounted, TOKEN_BY, TOKEN_KINDS, tokenTotal, tokenTrust,
   type ListEntry, type TokenBy, type TokenCtx,
 } from "./tokenParts";
@@ -330,6 +330,7 @@ export function ActivityTokensBody({ answer, by, onBy, project, onProject, membe
           <div className="mt-4"><KindMeter counts={answer.totals} ctx={ctx} stacked={phone} /></div>
         </>
       )}
+      <p className="mt-3 text-[11.5px] text-muted" data-token-cloud="">{cloudLine(ctx)}</p>
     </div>
   );
   /* A range wholly before counting has nothing to draw: the card names the first counted day instead. */

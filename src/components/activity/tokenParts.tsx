@@ -236,6 +236,14 @@ export function trustKey(answer: ActivityTokensResponse): MessageKey {
   return answer.coverage.complete ? "activity.tokens.coverage.partial" : "activity.tokens.coverage.lower";
 }
 
+/** The gap the page always names: cloud work leaves no transcript to read. */
+export function cloudLine({ answer, locale, t }: TokenCtx): string {
+  const from = answer.coverage.claudeCloudFrom;
+  // An open tab can outlive a rollback to a server that does not send the date.
+  return !from ? t("activity.tokens.coverage.cloudCodex")
+    : t("activity.tokens.coverage.cloud", { date: zoned(from, locale, answer.params.tz, { day: "numeric", month: "long" }) });
+}
+
 /** The lines the coverage popover and the drawer both start with. */
 export function coverageLines(ctx: TokenCtx): string[] {
   const { answer, locale, t } = ctx;
@@ -243,6 +251,7 @@ export function coverageLines(ctx: TokenCtx): string[] {
   return [
     coverage.countedFrom !== null ? t("activity.tokens.coverage.from", { date: zoned(coverage.countedFrom, locale, answer.params.tz, { day: "numeric", month: "long" }) }) : null,
     !coverage.complete && coverage.pendingBytes > 0 ? t("activity.tokens.coverage.pending", { value: bytesText(coverage.pendingBytes, locale, t) }) : null,
+    cloudLine(ctx),
     t("activity.tokens.coverage.members"),
     t("activity.tokens.coverage.compaction"),
   ].filter((line): line is string => line !== null);

@@ -11,6 +11,8 @@ import { spawnSync } from "node:child_process";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { createClaudeCloudTaskProvider, createClaudeCloudStageClient } from "./cloudClaudeClient";
 import { fakeClaudeCloud } from "./claudeCloud.fixture";
+import { ActivityStore, activityStorePath } from "@/lib/activity/store";
+import { stateLockWaitsInFlight } from "@/lib/state/lockWait";
 import { resetProjectSettingsForTests, setClaudeCloudTaskFor, setClaudeCloudTasks } from "@/lib/projects/settings";
 import type { PipelineStageInput } from "./types";
 
@@ -502,4 +504,113 @@ test.each(["expired deadline", "changed task binding"])("interrupted custody rec
     expect(fake.sent).toHaveLength(3);
     expect(h.spawnInputs).toHaveLength(0);
   } finally { fake.stop(); }
+});
+
+/** A session's running totals in the Agent SDK's `ModelUsage` field names; invented figures.
+ * Each case names its own session: they share one Activity store, which keeps what it counted of each. */
+const sessionTotals = (n: number) => ({ "claude-opus-5-5": { inputTokens: 10 * n, outputTokens: 20 * n, thinkingTokens: 5 * n, cacheReadInputTokens: 80 * n,
+  cacheCreationInputTokens: 10 * n, cacheCreationEphemeral5mInputTokens: 6 * n, cacheCreationEphemeral1hInputTokens: 4 * n,
+  webSearchRequests: 0, costUSD: 0.01 * n, contextWindow: 200_000, maxOutputTokens: 32_000 } });
+/** What Activity holds for the current lane, read from the real store. */
+function laneUsage() {
+  const store = ActivityStore.open();
+  try {
+    return store.db.query("SELECT model, account, engine, project, role, stage, requests, input, cache_read, cache_write, cache_write_1h, output, reasoning FROM usage_hours WHERE pipeline = ?").all(lane().id);
+  } finally { store.close(); }
+}
+const laneTotals = (n: number) => [{ model: "claude-opus-5-5", account: "claude:account-a", engine: "claude", project: lane().project, role: "reviewer", stage: "review",
+  requests: 1, input: 10 * n, cache_read: 80 * n, cache_write: 10 * n, cache_write_1h: 4 * n, output: 20 * n, reasoning: 5 * n }];
+
+test("a finished Claude cloud stage is counted once from its session's totals, under its lane, role, account and model", async () => {
+  const { h, fake } = await fixture({ sessionId: "cse_counted0001", modelUsage: sessionTotals(1) });
+  try {
+    for (let i = 0; i < 10 && !attempt()?.verdict; i++) await step(h);
+    expect(attempt().verdict).toMatchObject({ status: "pass" });
+    expect(laneUsage()).toEqual(laneTotals(1));
+    const reads = fake.calls.length;
+    await step(h); await step(h);
+    expect(laneUsage()).toEqual(laneTotals(1));
+    /* Counting asked the provider nothing the lane had not already asked. */
+    expect(fake.calls.length).toBe(reads);
+  } finally { fake.stop(); }
+});
+
+test("a failed Claude cloud turn is counted before the stage moves on", async () => {
+  const { h, fake } = await fixture({ sessionId: "cse_failed0001", modelUsage: sessionTotals(2), onSend: (text, id) => {
+    if (!text.startsWith("Input part")) return null;
+    fake.push(id, { type: "user", uuid: "last", message: { role: "user", content: text } });
+    fake.endFailedTurn(id, "last", "tool exploded");
+    return { state: "queued" };
+  } });
+  try {
+    for (let i = 0; i < 8 && !h.spawnInputs.length; i++) await step(h);
+    expect(attempt().cloud?.fallback?.reason).toContain("tool exploded");
+    expect(laneUsage()).toEqual(laneTotals(2));
+  } finally { fake.stop(); }
+});
+
+test("a session that reports no totals is not counted, and no zero row stands for it", async () => {
+  const { h, fake } = await fixture({ sessionId: "cse_silent0001" });
+  try {
+    for (let i = 0; i < 10 && !attempt()?.verdict; i++) await step(h);
+    expect(attempt().verdict).toMatchObject({ status: "pass" });
+    expect(laneUsage()).toEqual([]);
+  } finally { fake.stop(); }
+});
+
+test("a retry that re-attaches to the session replaces its figure with the larger total", async () => {
+  const { h, fake } = await fixture({ sessionId: "cse_retried0001", modelUsage: sessionTotals(1), stages: [{ ...reviewer, model: "sonnet" }],
+    task: { enabled: true, job_config: { ccr: { session_context: { sources: [{ git_repository: { url: "https://github.com/sample/project" } }] } } } } });
+  try {
+    for (let i = 0; i < 8 && advancing(); i++) await step(h);
+    expect(attempt().error).toContain("differs from the explicit stage model");
+    expect(laneUsage()).toEqual(laneTotals(1));
+    fake.push(fake.sessionId, { type: "result", subtype: "success", is_error: false, result: "", modelUsage: sessionTotals(3) });
+    for (let retry = 0; retry < 2; retry++) {
+      expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+      for (let i = 0; i < 6 && advancing(); i++) { h.advanceWallClock(30_000); await step(h); }
+      expect(laneUsage()).toEqual(laneTotals(3));
+    }
+    expect(fake.runCalls()).toBe(1);
+  } finally { fake.stop(); }
+});
+
+test("a pause that lands while the totals wait for the store keeps the count and settles nothing", async () => {
+  const { h, fake } = await fixture({ sessionId: "cse_paused0001", modelUsage: sessionTotals(1) });
+  try {
+    for (let i = 0; i < 6 && attempt()?.cloud?.phase !== "polling"; i++) await step(h);
+    expect(attempt().cloud?.phase).toBe("polling");
+    const holder = ActivityStore.open();
+    holder.db.exec("BEGIN IMMEDIATE");
+    try {
+      await tickPipelines([], h.ports);
+      const waiting = () => stateLockWaitsInFlight().some(wait => wait.callSite.startsWith("activity."));
+      for (let i = 0; i < 10_000 && !waiting(); i++) await Bun.sleep(2);
+      expect(waiting()).toBe(true);
+      const record = lane();
+      record.pausedState = "running"; record.state = "paused";
+      savePipelines([record]);
+    } finally { holder.db.exec("COMMIT"); holder.close(); }
+    await settlePipelineControllerJobs();
+    expect(lane().state).toBe("paused");
+    expect(attempt().verdict).toBeFalsy();
+    expect(laneUsage()).toEqual(laneTotals(1));
+    expect((await patchPipeline(lane().id, { action: "resume" }, h.ports)).error).toBeUndefined();
+    for (let i = 0; i < 6 && !attempt()?.verdict; i++) { h.advanceWallClock(30_000); await step(h); }
+    expect(attempt().verdict).toMatchObject({ status: "pass" });
+    expect(laneUsage()).toEqual(laneTotals(1));
+  } finally { fake.stop(); }
+});
+
+test("an Activity store that cannot be written never holds up the stage", async () => {
+  const clear = () => { for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(`${activityStorePath()}${suffix}`, { recursive: true, force: true }); };
+  clear();
+  fs.mkdirSync(activityStorePath(), { recursive: true });
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  const { h, fake } = await fixture({ sessionId: "cse_unwritten0001", modelUsage: sessionTotals(1) });
+  try {
+    for (let i = 0; i < 10 && !attempt()?.verdict; i++) await step(h);
+    expect(attempt().verdict).toMatchObject({ status: "pass" });
+    expect(logged.mock.calls.flat().join("\n")).toContain("was not recorded");
+  } finally { logged.mockRestore(); clear(); fake.stop(); }
 });
