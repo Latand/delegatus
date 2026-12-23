@@ -87,7 +87,10 @@ and any ledger retry time. See [Attempt temp under disk pressure](attempt-temp-p
 
 The effective scratch cap is the smaller of its configured cap and half the
 sum of measured scratch allocation and available filesystem space, leaving at
-least the existing 20 GiB working reserve. With 80 GiB of scratch and 75 GiB
+least the existing 20 GiB working reserve and, where the size of the volume is
+known, the free space at which a disk-pressure episode ends (1.2 times its
+warning line). A disk that falls to its warning line therefore starts over-cap
+reclaim whatever the ledger holds, copies it cannot attribute included. With 80 GiB of scratch and 75 GiB
 free, the effective cap is 77.5 GiB. This cap and the working reserve are
 reported by the ordinary tick. A failed free-space observation preserves
 the configured cap.
