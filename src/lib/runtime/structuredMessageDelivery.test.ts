@@ -3302,7 +3302,7 @@ test("a held drain names the host's recovery on the send's record before awaitin
 test("an injection a switch overtook between preflight and its reservation is recorded before its ending waits for the lock, and ends failed or stays held without claiming acceptance, never typed", async () => {
   /* docs/design/delivery-progress-and-drain.md, P1/P5, A1, Note 2. */
   const { sqliteRegistryFixture, registryLockHolder } = await import("@/lib/agent/registryLockHolderFixture");
-  const overtaken = async (lockHeldMs: number, afterwards?: (context: { registry: AgentRegistry; conversationId: Parameters<AgentRegistry["rollbackConversationMigration"]>[0]; replay: () => ReturnType<typeof enqueueStructuredMessage> }) => Promise<void>) => {
+  const overtaken = async (lockHeldMs: number, afterwards?: (context: { registry: AgentRegistry; conversationId: Parameters<AgentRegistry["rollbackConversationMigration"]>[0]; replay: (text?: string) => ReturnType<typeof enqueueStructuredMessage> }) => Promise<void>) => {
     const made = sqliteRegistryFixture("llv-inject-switch-race", { sqliteWriterDeadlineMs: 150 });
     const holder = registryLockHolder(made.sqliteFilename);
     const registry = made.registry;
@@ -3329,8 +3329,8 @@ test("an injection a switch overtook between preflight and its reservation is re
         if (correlation.label === "delivery.terminalize" && correlation.operationId) duringEnding = progress.get(correlation.operationId);
         return originalWrite(correlation, write as never, correlate);
       }) as AgentRegistry["deliveryWrite"];
-      const send = () => enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id, clientMessageId: "overtaken-injection",
-        kind: "inject", text: "context the switch overtook" }, {
+      const send = (text = "context the switch overtook") => enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id, clientMessageId: "overtaken-injection",
+        kind: "inject", text }, {
         enabled: () => true, registry: () => registry, progress, kick: () => {}, requestMigrationTick: () => {},
         client: () => ({ readSession: sessionReader(async () => snapshot(conversation.id)),
           command: async () => { commands += 1; throw new Error("nothing may be commanded"); } }) as unknown as RuntimeHostClient,
@@ -3375,11 +3375,80 @@ test("an injection a switch overtook between preflight and its reservation is re
   expect(refused.reservation).toMatchObject({ state: "held" });
   expect(refused.commands).toBe(0);
 
-  const ended = await overtaken(0);
+  const ended = await overtaken(0, async ({ registry, replay }) => {
+    const before = Object.values(registry.snapshot().heldDeliveries);
+    expect(before).toMatchObject([{ state: "failed" }]);
+    const { operationId } = before[0]!.command;
+    expect(sendReceiptFor(registry.snapshot(), operationId)).toMatchObject({ state: "failed", duplicateRisk: false, resend: "safe" });
+    /* The switch is still pending, and the recorded failure is the answer. */
+    const again = await replay();
+    expect(again).toMatchObject({ ok: false, outcome: "failed", status: 409, operationId, error: before[0]!.error! });
+    expect(again).not.toHaveProperty("transportUncertain");
+    expect(again).not.toHaveProperty("admission");
+    /* New text under the failed key was never reserved. */
+    const changed = await replay("different context under the failed key");
+    expect(changed).toMatchObject({ ok: false, outcome: "failed", status: 409, admission: "refused" });
+    expect(changed).not.toHaveProperty("operationId");
+    expect(changed).not.toHaveProperty("transportUncertain");
+    expect(Object.values(registry.snapshot().heldDeliveries)).toEqual(before);
+  });
   expect(ended.result).toMatchObject({ ok: false, outcome: "failed", status: 409 });
   expect(ended.duringEnding).toMatchObject({ operationId: ended.operationId, waitReason: "switching-accounts", terminal: null });
   expect(ended.after).toMatchObject({ terminal: { state: "failed" } });
   expect(ended.commands).toBe(0);
+});
+
+test.each([
+  ["delivered", "settled during the resend"],
+  ["delivered", "compacted to its owner"],
+  ["failed", "settled during the resend"],
+] as const)("an injection resent during an account switch answers its %s ending when the reservation was %s", async (state, record) => {
+  const { registry, conversation } = registryWithConversation();
+  recordStructuredOwner(registry, conversation);
+  const text = "context already handed over";
+  const digest = structuredContentDigest({ text, images: [] });
+  const original = registry.holdDelivery(conversation.id, text, "settled-injection", "text", [], digest, { kind: "inject" });
+  registry.beginDeliveryAttempt(original.id, conversation.generations.at(-1)!.id);
+  const settle = () => registry.recordDeliveryOutcome(original.id, state, state === "failed" ? "the writer refused the context" : undefined);
+  if (record === "compacted to its owner") {
+    settle();
+    for (let index = 0; index < 100; index += 1) {
+      const newer = registry.holdDelivery(conversation.id, `newer ${index}`, `newer-${index}`);
+      registry.beginDeliveryAttempt(newer.id, conversation.generations.at(-1)!.id);
+      registry.recordDeliveryOutcome(newer.id, "delivered");
+    }
+    expect(registry.snapshot().heldDeliveries[original.id]).toBeUndefined();
+  }
+  registry.commitMigrationIntent({ engine: "codex", targetId: "b", origin: "manual", requestId: "settled-injection-switch",
+    expectedRevision: registry.engineRouting("codex").revision });
+  const originalWrite = registry.deliveryWrite.bind(registry);
+  let settledDuringResend = false;
+  registry.deliveryWrite = ((correlation: { label: string }, write: () => unknown, correlate?: never) => {
+    if (correlation.label === "migration.reseat-request" && record === "settled during the resend") {
+      settle();
+      settledDuringResend = true;
+    }
+    return originalWrite(correlation, write as never, correlate);
+  }) as AgentRegistry["deliveryWrite"];
+  let commands = 0;
+  try {
+    const again = await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
+      clientMessageId: "settled-injection", kind: "inject", text }, {
+      enabled: () => true, registry: () => registry, progress: new DeliveryProgressStore(null), kick: () => {}, requestMigrationTick: () => {},
+      client: () => ({ readSession: sessionReader(async () => snapshot(conversation.id)),
+        command: async () => { commands += 1; throw new Error("nothing may be commanded"); } }) as unknown as RuntimeHostClient,
+    } as never);
+    expect(settledDuringResend).toBe(record === "settled during the resend");
+    expect(again).toMatchObject(state === "delivered"
+      ? { ok: true, outcome: "delivered", operationId: original.command.operationId }
+      : { ok: false, outcome: "failed", status: 409, operationId: original.command.operationId, error: "the writer refused the context" });
+    expect(again).not.toHaveProperty("transportUncertain");
+    expect(commands).toBe(0);
+    expect(Object.values(registry.snapshot().heldDeliveries).filter(row => row.clientMessageId === "settled-injection"))
+      .toHaveLength(record === "compacted to its owner" ? 0 : 1);
+  } finally {
+    registry.close();
+  }
 });
 
 test("held delivery stays uncertain during a transient structured snapshot failure", async () => {
