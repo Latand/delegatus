@@ -5,9 +5,9 @@ import path from "node:path";
 
 import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import type { AttentionCallerAuthority } from "@/lib/attention/callerAuthority";
-import { answerAttentionRequest, awaitAttentionArrival, raiseAttentionRequest } from "@/lib/attention/service";
+import { answerAttentionRequest, raiseAttentionRequest } from "@/lib/attention/service";
 import { readAttentionFile } from "@/lib/attention/store";
-import type { AttentionRequestV1, FocusResolutionKind } from "@/lib/attention/types";
+import type { AttentionRequestV1 } from "@/lib/attention/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 import { resetPresenceForTest, upsertPresence } from "@/lib/view/presenceStore";
@@ -17,15 +17,10 @@ import { requestAttentionOperationKey, viewerMcpBindings } from "./bindings";
 import { createMcpToolService, MemoryMcpReceiptStore, type McpReceiptStore, type McpToolResult } from "./server";
 
 /*
- * #873 — the immediate, VERIFIED camera handoff.
- *
- * The production incident this closes: `request_attention` committed a
- * `pending` record, offered it to two devices, and returned success before the
- * active camera moved — the browser auto-followed on a later poll. The contract
- * under test here is the opposite shape: the call resolves exactly one
- * latest-interaction active view, the record never passes through an actionable
- * pending/offered state, and the successful MCP response exists only after the
- * chosen view actually arrived (or a bounded explicit failure closed it).
+ * An agent's request never moves the operator: not to another project, not
+ * inside the one they are in, not on a screen with no project open. The call
+ * records a notice the operator may press and answers at once, and the answer
+ * says that the request was raised and the view stayed where it was.
  */
 
 let sandbox = "";
@@ -59,10 +54,6 @@ const reviewerFile = {
 
 const ROOT_CALLER: AttentionCallerAuthority = { kind: "root", conversationId: "conversation_root" };
 
-/** Fast production wait: the real awaiter, on a clock a test can afford. */
-const fastArrival: typeof awaitAttentionArrival = (id, options = {}) =>
-  awaitAttentionArrival(id, { pollMs: 5, timeoutMs: 1_500, ...options });
-
 function bindingsOf(overrides: Record<string, unknown> = {}) {
   return viewerMcpBindings(undefined, undefined, {
     completedFileScan: async () => ({ snapshot: { files: [], projectCatalog: [], complete: true } }),
@@ -73,7 +64,6 @@ function bindingsOf(overrides: Record<string, unknown> = {}) {
     adoptRootSession: () => {},
     attentionAuthority: () => ROOT_CALLER,
     raiseAttentionRequest,
-    awaitAttentionArrival: fastArrival,
     ...overrides,
   } as never);
 }
@@ -110,120 +100,58 @@ function openView(overrides: Partial<PresencePayloadV1> = {}): PresencePayloadV1
   };
 }
 
-/** What the return point the stand-in browser reports looks like. */
+/** Where the operator was, on a record an earlier release already moved. */
 const BEFORE = {
   mode: "scheme" as const,
   camera: { x: 120, y: 340, zoom: 0.55 },
   focusedPath: "/tmp/what-i-was-reading.jsonl",
 };
 
-/**
- * The browser's half of the handoff, played against the REAL record: watch the
- * file for a request this device owns, and land it. `arrive` is legal only from
- * `accepted` by the acknowledger, so the stand-in also proves the record never
- * needed an offer or an accept from the device.
- */
-function browserStandIn(deviceId: string, resolution: FocusResolutionKind = "exact") {
-  const arrivals: string[] = [];
-  const timer = setInterval(() => {
-    try {
-      for (const request of readAttentionFile().requests) {
-        if (request.state !== "accepted" || request.acknowledgedBy !== deviceId) continue;
-        if (resolution === "lost") {
-          answerAttentionRequest(request.id, { kind: "abandon", deviceId });
-          arrivals.push(request.id);
-          continue;
-        }
-        const landed = answerAttentionRequest(request.id, {
-          kind: "arrive",
-          deviceId,
-          returnPoint: { deviceId, capturedAt: new Date().toISOString(), ...BEFORE },
-          resolution,
-        });
-        if (landed.ok) arrivals.push(request.id);
-      }
-    } catch {
-      /* mid-write read; the next tick sees the settled file */
-    }
-  }, 10);
-  return { arrivals, stop: () => clearInterval(timer) };
-}
-
-type HandoffResult = McpToolResult & {
+type Answer = McpToolResult & {
   attentionId?: string;
   request?: AttentionRequestV1;
   recovered?: boolean;
-  handoff?: { deviceId: string; viewSessionId?: string | null; state: string; resolution: string | null; arrivedAt: string };
+  delivered?: string;
+  viewMoved?: boolean;
+  handoff?: unknown;
 };
 
-test("accepted-only attention records the handoff without waiting for browser arrival", async () => {
-  upsertPresence(openView());
-  let waits = 0;
-  const result = await service({ awaitAttentionArrival: async () => {
-    waits += 1;
-    return { kind: "failed", code: "HANDOFF_TIMEOUT", request: null };
-  } }).callTool("request_attention", ask({ waitFor: "accepted" }));
-  expect(result.ok).toBe(true);
-  expect(waits).toBe(0);
-  expect(result).toMatchObject({ accepted: true, arrival: "pending", handoff: null });
-  expect(readAttentionFile().requests[0]!.state).toBe("accepted");
-  expect(readAttentionFile().requests[0]!.returnPoints).toEqual([]);
+const phoneView = { viewSessionId: "view-phone", deviceId: "device-phone", device: { kind: "mobile", browser: "safari" }, mode: "mobile-focus", viewport: { width: 390, height: 844, dpr: 3 } } as const;
+
+const SCREENS: [string, Partial<PresencePayloadV1>][] = [
+  ["the target's own project", {}],
+  ["another project", { project: "some-other-project" }],
+  ["a screen with no project", { project: null, mode: "overview" }],
+  ["a phone", phoneView],
+  ["a desktop window narrow enough to draw the phone layout", { viewport: { width: 700, height: 500, dpr: 2 } }],
+];
+
+test.each(SCREENS)("with the operator on %s the request is raised and no view is directed", async (_where, view) => {
+  upsertPresence(openView(view));
+
+  const result = await service().callTool("request_attention", ask()) as Answer;
+
+  expect(result).toMatchObject({ ok: true, delivered: "notice", viewMoved: false, handoff: null });
+  const stored = readAttentionFile().requests;
+  expect(stored).toHaveLength(1);
+  expect(stored[0]).toMatchObject({
+    state: "pending",
+    delivery: "notice",
+    offeredTo: [],
+    returnPoints: [],
+    target: { kind: "conversation", path: REVIEWER },
+    operationKey: requestAttentionOperationKey("handoff-1"),
+  });
+  /* No device and no browser session is named, so no view has a move to make. */
+  expect(stored[0]!.directedSessionId).toBeUndefined();
+  expect(stored[0]!.acknowledgedBy).toBeUndefined();
+  expect(result.attentionId).toBe(stored[0]!.id);
 });
 
-test("success is reported only after the chosen view arrived — never as a pending offer", async () => {
+test.each(["accepted", "arrived"])("waitFor %s changes nothing: there is no arrival to wait for", async (waitFor) => {
   upsertPresence(openView());
-  const browser = browserStandIn("device-desktop");
-  try {
-    const result = await service().callTool("request_attention", ask()) as HandoffResult;
-
-    expect(result.ok).toBe(true);
-    /* The durable postcondition: the record the response describes has already
-       LANDED. `following` is the state the arrival wrote, and the return point
-       captured before the move is on it. */
-    const stored = readAttentionFile().requests[0]!;
-    expect(stored.state).toBe("following");
-    expect(stored.acknowledgedBy).toBe("device-desktop");
-    expect(stored.acceptedVia).toBe("auto-follow");
-    expect(stored.returnPoints).toHaveLength(1);
-    expect(result.handoff).toMatchObject({ deviceId: "device-desktop", state: "following", resolution: "exact" });
-    expect(result.request!.state).toBe("following");
-  } finally {
-    browser.stop();
-  }
-});
-
-test("the record never passes through an actionable pending or offered state", async () => {
-  upsertPresence(openView());
-  /* A stand-in that would ANSWER an offer the way the old flow did. If the
-     record ever surfaces as pending/offered, these transitions succeed and the
-     test fails; under the immediate contract they are refused as
-     invalid-transition because the record was born accepted. */
-  const observed: string[] = [];
-  const timer = setInterval(() => {
-    try {
-      for (const request of readAttentionFile().requests) {
-        observed.push(request.state);
-        if (request.state === "pending" || request.state === "offered") continue;
-        if (request.state === "accepted" && request.acknowledgedBy === "device-desktop") {
-          answerAttentionRequest(request.id, {
-            kind: "arrive",
-            deviceId: "device-desktop",
-            returnPoint: { deviceId: "device-desktop", capturedAt: new Date().toISOString(), ...BEFORE },
-            resolution: "exact",
-          });
-        }
-      }
-    } catch { /* mid-write */ }
-  }, 5);
-  try {
-    const result = await service().callTool("request_attention", ask()) as HandoffResult;
-    expect(result.ok).toBe(true);
-  } finally {
-    clearInterval(timer);
-  }
-  observed.push(readAttentionFile().requests[0]!.state);
-  expect(observed).not.toContain("pending");
-  expect(observed).not.toContain("offered");
+  const result = await service().callTool("request_attention", ask({ waitFor })) as Answer;
+  expect(result).toMatchObject({ ok: true, delivered: "notice", viewMoved: false, handoff: null });
 });
 
 test("with no view open at all the call fails explicitly and asks nothing durable", async () => {
@@ -231,178 +159,65 @@ test("with no view open at all the call fails explicitly and asks nothing durabl
 
   expect(result.ok).toBe(false);
   expect((result as { details?: { code?: string } }).details?.code).toBe("NO_ACTIVE_VIEW");
-  /* No record: there is no device that could ever answer it, and a durable
-     pending ask would be exactly the silent state this contract removes. */
   expect(readAttentionFile().requests).toEqual([]);
 });
 
-/* docs/design/needs-attention.md §6: nobody at a desk and a phone open. The
-   phone is never moved; the request reaches it as a quiet notice, and the call
-   answers at once rather than waiting for an arrival that could only time out. */
-test("with only a phone open the request is a notice: recorded, directed nowhere, answered at once", async () => {
-  upsertPresence(openView({ viewSessionId: "view-phone", deviceId: "device-phone", device: { kind: "mobile", browser: "safari" }, mode: "mobile-focus", viewport: { width: 390, height: 844, dpr: 3 } }));
+test("a hidden phone is no view: the call is an explicit NO_ACTIVE_VIEW", async () => {
+  upsertPresence(openView({ ...phoneView, visibility: "hidden" }));
+  const result = await service().callTool("request_attention", ask()) as Answer;
+  expect(result.ok).toBe(false);
+  expect((result as { details?: { code?: string } }).details?.code).toBe("NO_ACTIVE_VIEW");
+  expect(readAttentionFile().requests).toHaveLength(0);
+});
 
-  /* "At once" is counted, not timed: the arrival awaiter is never entered. */
-  let arrivalWaits = 0;
-  const countedArrival: typeof awaitAttentionArrival = (id, options) => {
-    arrivalWaits += 1;
-    return fastArrival(id, options);
-  };
-  const result = await service({ awaitAttentionArrival: countedArrival }).callTool("request_attention", ask()) as HandoffResult & { delivered?: string };
+test("a replayed clientRequestId returns the committed receipt and records no second notice", async () => {
+  upsertPresence(openView());
+  const tools = service();
+  const first = await tools.callTool("request_attention", ask()) as Answer;
+  const again = await tools.callTool("request_attention", ask()) as Answer;
 
-  expect(result.ok).toBe(true);
-  expect(result.delivered).toBe("notice");
-  expect(result.handoff).toBeNull();
-  expect(arrivalWaits).toBe(0);
-  const stored = readAttentionFile().requests;
-  expect(stored).toHaveLength(1);
-  expect(stored[0]).toMatchObject({ delivery: "notice", state: "pending", offeredTo: [], operationKey: requestAttentionOperationKey("handoff-1") });
-  expect(stored[0]!.directedSessionId).toBeUndefined();
-  expect(stored[0]!.acknowledgedBy).toBeUndefined();
-
-  /* A replay of the same operation answers the same notice. */
-  const again = await service().callTool("request_attention", ask()) as HandoffResult & { delivered?: string };
-  expect(again).toMatchObject({ ok: true, delivered: "notice", attentionId: result.attentionId });
+  expect(first.ok).toBe(true);
+  expect(again.replayed).toBe(true);
+  expect(again.attentionId).toBe(first.attentionId!);
   expect(readAttentionFile().requests).toHaveLength(1);
 });
 
-test("a background device receives no competing offer; the active one is chosen", async () => {
-  upsertPresence(openView({ viewSessionId: "view-active", deviceId: "device-active" }));
-  upsertPresence(openView({ viewSessionId: "view-hidden", deviceId: "device-hidden", visibility: "hidden" }));
-  const browser = browserStandIn("device-active");
-  try {
-    const result = await service().callTool("request_attention", ask()) as HandoffResult;
+/* ── Finding 1: server-attributed authority gates the request ────────────── */
 
-    expect(result.ok).toBe(true);
-    const stored = readAttentionFile().requests[0]!;
-    expect(stored.acknowledgedBy).toBe("device-active");
-    /* Exactly one device on the record: the hidden one is named nowhere, so no
-       surface can ever render it a competing offer. */
-    expect(stored.offeredTo).toEqual(["device-active"]);
-  } finally {
-    browser.stop();
-  }
-});
-
-test("two active devices: the latest interaction wins, deterministically", async () => {
-  const t0 = Date.now() - 10_000;
-  upsertPresence(openView({ viewSessionId: "view-older", deviceId: "device-older" }), t0);
-  upsertPresence(openView({ viewSessionId: "view-newer", deviceId: "device-newer" }), t0 + 5_000);
-  const browser = browserStandIn("device-newer");
-  try {
-    const result = await service().callTool("request_attention", ask()) as HandoffResult;
-
-    expect(result.ok).toBe(true);
-    const stored = readAttentionFile().requests[0]!;
-    expect(stored.acknowledgedBy).toBe("device-newer");
-    expect(stored.offeredTo).toEqual(["device-newer"]);
-  } finally {
-    browser.stop();
-  }
-});
-
-test("a handoff nobody completes ends as a bounded explicit failure, not a lingering ask", async () => {
+test("a worker caller is refused with zero durable traces: no record, nothing to show", async () => {
   upsertPresence(openView());
-  /* No browser stand-in: the chosen view never lands. */
-  const tools = service({
-    awaitAttentionArrival: ((id, options) => awaitAttentionArrival(id, { ...options, pollMs: 5, timeoutMs: 60 })) as typeof awaitAttentionArrival,
-  });
-
-  const result = await tools.callTool("request_attention", ask()) as McpToolResult;
+  const result = await service({
+    attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_reviewer", role: "reviewer" }),
+    authorizedSeats: () => [],
+  }).callTool("request_attention", ask()) as Answer;
 
   expect(result.ok).toBe(false);
-  expect((result as { details?: { code?: string } }).details?.code).toBe("HANDOFF_TIMEOUT");
-  /* The record is CLOSED, not abandoned mid-flight: nothing is left for a later
-     poll to navigate, so the failure the agent was told is the whole truth. */
-  const stored = readAttentionFile().requests[0]!;
-  expect(stored.state).toBe("expired");
-  expect(stored.expiredCause).toBe("lost");
+  expect((result as { details?: { code?: string; refusedAs?: string } }).details?.code).toBe("ATTENTION_NOT_PERMITTED");
+  expect((result as { details?: { refusedAs?: string } }).details?.refusedAs).toBe("worker");
+  expect(readAttentionFile().requests).toHaveLength(0);
 });
 
-test("a target the view finds nowhere to land is an explicit lost-target failure", async () => {
-  upsertPresence(openView());
-  const browser = browserStandIn("device-desktop", "lost");
-  try {
-    const result = await service().callTool("request_attention", ask()) as McpToolResult;
-
-    expect(result.ok).toBe(false);
-    expect((result as { details?: { code?: string } }).details?.code).toBe("TARGET_LOST");
-    const stored = readAttentionFile().requests[0]!;
-    expect(stored.state).toBe("expired");
-    expect(stored.expiredCause).toBe("lost");
-  } finally {
-    browser.stop();
-  }
-});
-
-test("a replayed clientRequestId returns the committed arrival receipt and never navigates twice", async () => {
-  upsertPresence(openView());
-  const browser = browserStandIn("device-desktop");
-  const tools = service();
-  try {
-    const first = await tools.callTool("request_attention", ask()) as HandoffResult;
-    const again = await tools.callTool("request_attention", ask()) as HandoffResult;
-
-    expect(first.ok).toBe(true);
-    expect(again.replayed).toBe(true);
-    expect(again.attentionId).toBe(first.attentionId!);
-    expect(again.handoff).toEqual(first.handoff!);
-    /* One record and one landing: the retry re-read a receipt, it did not move
-       the operator's view a second time. */
-    expect(readAttentionFile().requests).toHaveLength(1);
-    expect(browser.arrivals).toEqual([first.attentionId!]);
-  } finally {
-    browser.stop();
-  }
-});
-
-/* ── Finding 1: server-attributed authority gates the handoff ────────────── */
-
-test("a worker caller is refused with zero durable traces: no record, nothing to navigate", async () => {
-  upsertPresence(openView());
-  const browser = browserStandIn("device-desktop");
-  try {
-    const result = await service({
-      attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_reviewer", role: "reviewer" }),
-      authorizedSeats: () => [],
-    }).callTool("request_attention", ask()) as HandoffResult;
-
-    expect(result.ok).toBe(false);
-    expect((result as { details?: { code?: string; refusedAs?: string } }).details?.code).toBe("ATTENTION_NOT_PERMITTED");
-    expect((result as { details?: { refusedAs?: string } }).details?.refusedAs).toBe("worker");
-    expect(readAttentionFile().requests).toHaveLength(0);
-    expect(browser.arrivals).toHaveLength(0);
-  } finally {
-    browser.stop();
-  }
-});
-
-test("an unidentified caller is refused: nothing durable could say who moved the screen", async () => {
+test("an unidentified caller is refused: nothing durable could say who asked", async () => {
   upsertPresence(openView());
   const result = await service({
     attentionAuthority: () => ({ kind: "unidentified" }),
     authorizedSeats: () => [],
-  }).callTool("request_attention", ask()) as HandoffResult;
+  }).callTool("request_attention", ask()) as Answer;
 
   expect(result.ok).toBe(false);
   expect((result as { details?: { refusedAs?: string } }).details?.refusedAs).toBe("unidentified");
   expect(readAttentionFile().requests).toHaveLength(0);
 });
 
-test("the validated orchestrator seat for the target's own project directs the handoff", async () => {
+test("the validated orchestrator seat for the target's own project raises the notice", async () => {
   upsertPresence(openView());
-  const browser = browserStandIn("device-desktop");
-  try {
-    const result = await service({
-      attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_manager", role: "orchestrator" }),
-      authorizedSeats: () => [{ conversationId: "conversation_manager", path: null, project: "live-log-viewer-next" }],
-    }).callTool("request_attention", ask()) as HandoffResult;
+  const result = await service({
+    attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_manager", role: "orchestrator" }),
+    authorizedSeats: () => [{ conversationId: "conversation_manager", path: null, project: "live-log-viewer-next" }],
+  }).callTool("request_attention", ask()) as Answer;
 
-    expect(result.ok).toBe(true);
-    expect(result.handoff?.state).toBe("following");
-  } finally {
-    browser.stop();
-  }
+  expect(result).toMatchObject({ ok: true, delivered: "notice", viewMoved: false });
+  expect(readAttentionFile().requests).toHaveLength(1);
 });
 
 test("an orchestrator seated in ANOTHER project is refused cross-project, before anything durable", async () => {
@@ -410,7 +225,7 @@ test("an orchestrator seated in ANOTHER project is refused cross-project, before
   const result = await service({
     attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_manager", role: "orchestrator" }),
     authorizedSeats: () => [{ conversationId: "conversation_manager", path: null, project: "some-other-project" }],
-  }).callTool("request_attention", ask()) as HandoffResult;
+  }).callTool("request_attention", ask()) as Answer;
 
   expect(result.ok).toBe(false);
   expect((result as { details?: { refusedAs?: string } }).details?.refusedAs).toBe("cross-project");
@@ -421,89 +236,21 @@ test("an orchestrator seated in ANOTHER project is refused cross-project, before
    `authorizedManagerSeats` fails closed on it (covered by managerAuthority
    tests) — so at this seam it is exactly the plain-worker refusal above. */
 
-/* ── Finding 2: the record names the ONE executing browser session ───────── */
-
-test("the record persists the selected viewSessionId, and two tabs on one device resolve to the latest-interaction one", async () => {
-  const early = Date.now() - 10_000;
-  upsertPresence(openView({ viewSessionId: "tab-idle", sequence: 1, inputSequence: 1 }), early);
-  upsertPresence(openView({ viewSessionId: "tab-active", sequence: 1, inputSequence: 1 }), Date.now());
-  const browser = browserStandIn("device-desktop");
-  try {
-    const result = await service().callTool("request_attention", ask()) as HandoffResult;
-
-    expect(result.ok).toBe(true);
-    const stored = readAttentionFile().requests[0]!;
-    /* Durable, down to the tab: only `tab-active` may execute this move, and a
-       restarted host can still read which tab that was. */
-    expect(stored.directedSessionId).toBe("tab-active");
-    expect(result.handoff?.viewSessionId).toBe("tab-active");
-    expect(stored.operationKey).toBe(requestAttentionOperationKey("handoff-1"));
-  } finally {
-    browser.stop();
-  }
-});
-
-/* ── Finding 6: the shared attention-capable predicate ───────────────────── */
-
-test("a phone-width desktop window cannot win selection while a real desktop is open", async () => {
-  const earlier = Date.now() - 5_000;
-  upsertPresence(openView({ viewSessionId: "wide", deviceId: "device-wide" }), earlier);
-  /* The narrow window interacted LAST — the tiebreak it would win if width
-     did not disqualify it. Its host renders the mobile layout, which never
-     mounts an executor, so directing it would move nothing. */
-  upsertPresence(openView({ viewSessionId: "narrow", deviceId: "device-narrow", viewport: { width: 600, height: 900, dpr: 2 } }), Date.now());
-  const browser = browserStandIn("device-wide");
-  try {
-    const result = await service().callTool("request_attention", ask()) as HandoffResult;
-
-    expect(result.ok).toBe(true);
-    expect(result.handoff?.deviceId).toBe("device-wide");
-    expect(readAttentionFile().requests[0]!.directedSessionId).toBe("wide");
-  } finally {
-    browser.stop();
-  }
-});
-
-test("a phone-width desktop window alone gets a notice, never a handoff nothing executes", async () => {
-  /* It draws the phone layout, so it is treated as the phone it looks like. */
-  upsertPresence(openView({ viewport: { width: 700, height: 500, dpr: 2 } }));
-  const result = await service().callTool("request_attention", ask()) as HandoffResult & { delivered?: string };
-
-  expect(result.ok).toBe(true);
-  expect(result.delivered).toBe("notice");
-  expect(readAttentionFile().requests[0]).toMatchObject({ delivery: "notice", offeredTo: [] });
-  expect(readAttentionFile().requests[0]!.directedSessionId).toBeUndefined();
-});
-
-test("a hidden phone is no view: the call is an explicit NO_ACTIVE_VIEW", async () => {
-  upsertPresence(openView({ viewSessionId: "view-phone", deviceId: "device-phone", device: { kind: "mobile", browser: "safari" }, visibility: "hidden" }));
-  const result = await service().callTool("request_attention", ask()) as HandoffResult;
-  expect(result.ok).toBe(false);
-  expect((result as { details?: { code?: string } }).details?.code).toBe("NO_ACTIVE_VIEW");
-  expect(readAttentionFile().requests).toHaveLength(0);
-});
-
 /* ── Finding 3: restart replay over the durable operation identity ───────── */
 
-test("a NEW process retrying the same operation adopts the existing record: one record, one navigation", async () => {
+test("a NEW process retrying the same operation adopts the existing record: one record, one notice", async () => {
   upsertPresence(openView());
-  const browser = browserStandIn("device-desktop");
-  try {
-    /* Two service instances with independent receipt stores — the shape of an
-       MCP server that died and restarted. The durable operation identity on
-       the record itself is what connects them. */
-    const first = await service().callTool("request_attention", ask()) as HandoffResult;
-    const retry = await service().callTool("request_attention", ask()) as HandoffResult;
+  /* Two service instances with independent receipt stores — the shape of an
+     MCP server that died and restarted. The durable operation identity on
+     the record itself is what connects them. */
+  const first = await service().callTool("request_attention", ask()) as Answer;
+  const retry = await service().callTool("request_attention", ask()) as Answer;
 
-    expect(first.ok).toBe(true);
-    expect(retry.ok).toBe(true);
-    expect(retry.recovered).toBe(true);
-    expect(retry.attentionId).toBe(first.attentionId!);
-    expect(readAttentionFile().requests).toHaveLength(1);
-    expect(browser.arrivals).toEqual([first.attentionId!]);
-  } finally {
-    browser.stop();
-  }
+  expect(first.ok).toBe(true);
+  expect(retry.ok).toBe(true);
+  expect(retry.recovered).toBe(true);
+  expect(retry.attentionId).toBe(first.attentionId!);
+  expect(readAttentionFile().requests).toHaveLength(1);
 });
 
 /** A receipt store holding an unsettled durable claim — what the previous
@@ -517,26 +264,22 @@ function interruptedReceipts() {
   return { store, completed };
 }
 
-test("restart BEFORE the record existed: the reconciled retry raises it once and lands it", async () => {
+test("restart BEFORE the record existed: the reconciled retry raises it once", async () => {
   upsertPresence(openView());
-  const browser = browserStandIn("device-desktop");
   const { store, completed } = interruptedReceipts();
-  try {
-    const result = await createMcpToolService(bindingsOf(), store).callTool("request_attention", ask()) as HandoffResult;
+  const result = await createMcpToolService(bindingsOf(), store).callTool("request_attention", ask()) as Answer;
 
-    expect(result.ok).toBe(true);
-    expect(readAttentionFile().requests).toHaveLength(1);
-    expect(browser.arrivals).toHaveLength(1);
-    /* The receipt is finally SETTLED, so the operation stops being a permanent
-       `call_interrupted` and replays deterministically from here on. */
-    expect(completed).toHaveLength(1);
-    expect(completed[0]!.ok).toBe(true);
-  } finally {
-    browser.stop();
-  }
+  expect(result.ok).toBe(true);
+  expect(readAttentionFile().requests).toHaveLength(1);
+  /* The receipt is finally SETTLED, so the operation stops being a permanent
+     `call_interrupted` and replays deterministically from here on. */
+  expect(completed).toHaveLength(1);
+  expect(completed[0]!.ok).toBe(true);
 });
 
-test("restart AFTER the movement, before the arrival report: the retry waits out the SAME record", async () => {
+/* Records an earlier release directed at a view are still in the store. A retry
+   that finds one reports what happened to it and starts nothing. */
+test("restart over a record an earlier release directed: the retry answers at once and moves nothing", async () => {
   upsertPresence(openView());
   raiseAttentionRequest({
     origin: "root-agent",
@@ -548,22 +291,15 @@ test("restart AFTER the movement, before the arrival report: the retry waits out
     directedAtSession: "view-1",
     operationKey: requestAttentionOperationKey("handoff-1"),
   });
-  const browser = browserStandIn("device-desktop");
   const { store, completed } = interruptedReceipts();
-  try {
-    const result = await createMcpToolService(bindingsOf(), store).callTool("request_attention", ask()) as HandoffResult;
+  const result = await createMcpToolService(bindingsOf(), store).callTool("request_attention", ask()) as Answer;
 
-    expect(result.ok).toBe(true);
-    expect(result.recovered).toBe(true);
-    expect(readAttentionFile().requests).toHaveLength(1);
-    expect(browser.arrivals).toHaveLength(1);
-    expect(completed[0]!.ok).toBe(true);
-  } finally {
-    browser.stop();
-  }
+  expect(result).toMatchObject({ ok: true, recovered: true, delivered: "notice", viewMoved: false, handoff: null });
+  expect(readAttentionFile().requests).toHaveLength(1);
+  expect(completed[0]!.ok).toBe(true);
 });
 
-test("restart AFTER the arrival: the retry reports the landed handoff without moving anything", async () => {
+test("restart over a record an earlier release already landed: the retry says the view had moved", async () => {
   upsertPresence(openView());
   const created = raiseAttentionRequest({
     origin: "root-agent",
@@ -583,12 +319,12 @@ test("restart AFTER the arrival: the retry reports the landed handoff without mo
   });
   const { store, completed } = interruptedReceipts();
 
-  const result = await createMcpToolService(bindingsOf(), store).callTool("request_attention", ask()) as HandoffResult;
+  const result = await createMcpToolService(bindingsOf(), store).callTool("request_attention", ask()) as Answer;
 
   expect(result.ok).toBe(true);
   expect(result.recovered).toBe(true);
   expect(result.attentionId).toBe(created.request.id);
-  expect(result.handoff?.state).toBe("following");
+  expect(result.viewMoved).toBe(true);
   expect(readAttentionFile().requests).toHaveLength(1);
   expect(completed[0]!.ok).toBe(true);
 });

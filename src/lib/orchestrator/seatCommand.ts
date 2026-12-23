@@ -8,6 +8,7 @@ import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
 import type { NextRequest } from "next/server";
 import fs from "node:fs";
 
+import type { AccountAdmissionCommit } from "@/lib/agent/spawnCommand";
 import { ACCOUNT_MUTATION_WAIT_MS, ACCOUNT_STORE_BUSY_MESSAGE, AccountAdmissionChangedError, AccountMutationBusyError, isAccountAdmissionRetryable, withAccountMutationLock, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import {
   ENGINE_NOT_CONNECTED,
@@ -48,7 +49,7 @@ import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { readTurboSettings } from "@/lib/monitor/seatTickSettings";
 import { turboActive } from "@/lib/monitor/turbo";
 import { saveSeatText } from "./seatText";
-import { automaticReplacementHold } from "./seatTurnFence";
+import { recoveredReplacementHold } from "./seatTurnFence";
 import { SEAT_LAUNCH_STRANDED_REASON, SEAT_LAUNCH_UNADMITTED_REASON, type SeatTransitionBlocker } from "./seatRecords";
 export type { SeatTransitionBlocker } from "./seatRecords";
 import { captureSeatQuotaBeforeReplacement, defaultSeatQuotaRecoveryPorts, prepareSeatReplacementCapacityCheck } from "@/lib/monitor/seatQuotaRecovery";
@@ -173,7 +174,7 @@ export interface SeatLaunchAdmission {
   assertReservation?(): void;
   /** Slow evidence collection runs before the spawn lease; only the returned
       commit runs inside its revalidated account admission guard. */
-  prepareAccount?(accountId: string): (() => void) | Promise<() => void>;
+  prepareAccount?(accountId: string): AccountAdmissionCommit | Promise<AccountAdmissionCommit>;
   /** Automatic rotation's fresh turn fence. Checked before handoff work and
    * after reconciliation, immediately before admitting a replacement. */
   replacementHold?(phase?: "activation"): SeatCommandResult | null | Promise<SeatCommandResult | null>;
@@ -399,7 +400,7 @@ async function deliverMandateInProcess(input: { conversationId: string; path: st
 }
 
 export const productionSeatCommandDependencies: SeatCommandDependencies = {
-  automaticReplacementHold: (conversationId) => automaticReplacementHold(conversationId, { registry: agentRegistry }),
+  automaticReplacementHold: (conversationId) => recoveredReplacementHold(conversationId, agentRegistry),
   spawn: postSpawnInProcess,
   deliver: deliverMandateInProcess,
   conversationTarget: (conversationId) => {
@@ -1663,7 +1664,15 @@ async function runOrchestratorSeatRequest(
     workspace: begun.seat.workspace && { ...begun.seat.workspace, ...(seatWorkspaceFromMessage(begun.seat) ? { fromMessage: true as const } : {}) }, prepareAccount: async (accountId) => {
     const commitCaller = await admission?.prepareAccount?.(accountId);
     const commitBaseline = await prepareOrchestratorSeatAuthCredentialBaseline(project, clientRequestId, begun.seat.seatEpoch, launchEngine, accountId);
-    return () => { commitCaller?.(); commitBaseline(); };
+    let baselineCommitted = false;
+    /* The spawn admission repeats this guard around the reservation. The
+       caller's guard runs every time; the baseline is one store write. */
+    return (pass) => {
+      commitCaller?.(pass);
+      if (baselineCommitted || pass?.guardOnly) return;
+      commitBaseline();
+      baselineCommitted = true;
+    };
   } };
   const autonomousSpawn = admission?.autonomous || begun.seat.triggeredBy?.kind === "agent";
   let spawned = await dependencies.spawn(spawnBody, autonomousSpawn, spawnAdmission);

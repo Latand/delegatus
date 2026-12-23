@@ -17,6 +17,9 @@ export const COMPANION_OVER = "[data-attention-toast],[data-sound-caption],[data
     column's head, the project rail. A companion opened on request over the page's work keeps off these while any
     other place is left. */
 export const COMPANION_HEAD = ".kb > .bar,.kb .tabs-nav,.kb .col-head,[data-project-rail]";
+/** Where the companion never stands, by default or by hand, gaps between the controls included: every header, the
+    lines under Legatus's head, the composer, and the column of forms and decisions. */
+export const COMPANION_KEEP_OFF = "header,.kb .tabs-nav,[data-legatus-lines],[data-composer-box],[data-decision-column]";
 /** Surfaces that fill with rows carrying their own controls: a conversation's feed. */
 export const COMPANION_ROWS = "[data-log-feed-scroller]";
 /* While the reader is away from a feed's end, the feed shows a strip under itself with the way back. */
