@@ -479,6 +479,16 @@ test("fallback placement keeps ongoing work while new launches return to a prima
   expect(selectProjectAccount({ ...input, accounts: ACCOUNTS })).toEqual({ kind: "available", accountId: RESERVED });
 });
 
+test("a Claude placement holds without room until the binding drops it; Codex still moves on lost room", () => {
+  const input = { project: ATLAS, observations: [observation(RESERVED, 100), observation(SPARE, 0)],
+    bindings: [binding(RESERVED), binding(SPARE)], now: NOW };
+  expect(placedAccountHolds({ ...input, engine: "claude", accountId: RESERVED })).toBe(true);
+  expect(placedAccountHolds({ ...input, engine: "claude", accountId: RESERVED, bindings: [binding(SPARE)] })).toBe(false);
+  expect(placedAccountHolds({ ...input, engine: "codex", accountId: RESERVED,
+    bindings: input.bindings.map(row => ({ ...row, engine: "codex" })),
+    observations: input.observations.map(row => ({ ...row, engine: "codex" })) })).toBe(false);
+});
+
 test("fallback covers blocked, limit-wait and credit-guarded primaries", () => {
   const input = { project: ATLAS, engine: "claude" as const, accounts: ACCOUNTS,
     bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }], now: NOW };
@@ -536,17 +546,20 @@ test("an automatic move onto a hidden account parks the work; placed work on it 
   expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations, bindings, now: NOW, inactiveIds: [] })).toBe(true);
 });
 
-test("placed work holds its account by the same rule with a binding and without one", () => {
+test("placed work holds its account by the same rule with a binding and without one; only Claude stays without room", () => {
   const reset = Math.floor(NOW / 1_000) + 3600;
-  for (const bindings of [[], [binding(RESERVED), binding(SPARE)]]) {
-    const holds = (row: ReturnType<typeof observation> | null, inactiveIds: string[] = []) => placedAccountHolds({
-      project: ATLAS, engine: "claude", accountId: SPARE, observations: row ? [row] : [], bindings, now: NOW, inactiveIds });
-    expect(holds(observation(SPARE, 40, reset))).toBe(true);
-    expect(holds(null)).toBe(true);
-    expect(holds(observation(SPARE, 100, reset))).toBe(false);
-    expect(holds({ ...observation(SPARE, 40, reset), authenticated: false })).toBe(false);
-    expect(holds(observation(SPARE, 40, reset), [SPARE])).toBe(false);
+  for (const engine of ["claude", "codex"] as const) {
+    for (const bindings of [[], [binding(RESERVED), binding(SPARE)].map((row) => ({ ...row, engine }))]) {
+      const holds = (row: ReturnType<typeof observation> | null, inactiveIds: string[] = []) => placedAccountHolds({
+        project: ATLAS, engine, accountId: SPARE, observations: row ? [{ ...row, engine }] : [], bindings, now: NOW, inactiveIds });
+      const keepsWithoutRoom = engine === "claude";
+      expect(holds(observation(SPARE, 40, reset))).toBe(true);
+      expect(holds(null)).toBe(true);
+      expect(holds(observation(SPARE, 100, reset))).toBe(keepsWithoutRoom);
+      expect(holds({ ...observation(SPARE, 40, reset), authenticated: false })).toBe(keepsWithoutRoom);
+      expect(holds(observation(SPARE, 40, reset), [SPARE])).toBe(false);
+    }
+    /* A pool that dropped the account no longer holds the work there. */
+    expect(placedAccountHolds({ project: ATLAS, engine, accountId: SPARE, observations: [], bindings: [{ ...binding(RESERVED), engine }], now: NOW, inactiveIds: [] })).toBe(false);
   }
-  /* A pool that dropped the account no longer holds the work there. */
-  expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations: [], bindings: [binding(RESERVED)], now: NOW, inactiveIds: [] })).toBe(false);
 });
