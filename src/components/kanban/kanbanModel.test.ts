@@ -15,7 +15,7 @@ import { createTaskWorkflowProjector, projectTaskWorkflows } from "@/components/
 import { buildPhoneKanban } from "@/components/mobile/phoneKanbanModel";
 
 import { conversationIdentity } from "@/lib/accounts/identity";
-import { buildKanbanModel, createKanbanModel, cardHasLiveWork, holdsOnlyDrafts, KANBAN_STATUSES, summarizePipeline, taskReasonFiltersOfCard, timelineGroup, workingStageConversations, type KanbanCard, type KanbanModelInput } from "./kanbanModel";
+import { buildKanbanModel, createKanbanModel, cardHasLiveWork, holdsOnlyDrafts, KANBAN_STATUSES, summarizePipeline, taskReasonFiltersOfCard, timelineGroup, workingStageConversations, type KanbanCard, type KanbanModel, type KanbanModelInput } from "./kanbanModel";
 import { pipelineProgress } from "./PipelineSection";
 import { translate, type TFunction } from "@/lib/i18n";
 
@@ -197,10 +197,11 @@ test("member clock reuse preserves attention and activity boundaries in both tim
 
 test("working candidate indexes follow fresh metadata, arrivals, removals and turn transitions outside visible bands", () => {
   const build = createKanbanModel(), project = createTaskWorkflowProjector();
-  const tasks: BoardTask[] = [], pipelines: Pipeline[] = [], flows: Flow[] = [];
-  const bands: KanbanModelInput["bands"] = [];
   const quiet = file(740), live = file(741, { activity: "live", proc: "running",
     lastTurn: { startedAt: NOW * 1000, endedAt: null } });
+  const tasks = [task("sorted", "assigned")], pipelines = [finishedLane(live)], flows: Flow[] = [];
+  /* The lane's conversation is a member of no band: only the index reads it. */
+  const bands = buildTaskBands(layout([]), { tasks, projection: projectTaskWorkflows(tasks, pipelines, flows, []), untitled: "Untitled" });
   const counts = [0, 1, 1, 1, 0, 0, 0, 0, 1];
   let index = 0;
   for (const files of [[quiet], [quiet, live], [live, quiet],
@@ -209,7 +210,7 @@ test("working candidate indexes follow fresh metadata, arrivals, removals and tu
     [{ ...live, proc: "killed" as const }, quiet], [quiet], [], [live]]) {
     const view = { tasks, pipelines, flows, bands, files, now: NOW, projection: project(tasks, pipelines, flows, files) };
     expect(build(view)).toEqual(buildKanbanModel(view));
-    expect(build(view).totals.working).toBe(counts[index++]);
+    expect(reworkOf(build(view))).toBe(counts[index++] === 1);
   }
 });
 
@@ -241,12 +242,12 @@ test("incremental cards retain unrelated work and agree with a full rebuild afte
 test("hidden file freshness reuses the model while working changes, clocks and failed launch payloads remain current", () => {
   const project = createTaskWorkflowProjector(), build = createKanbanModel();
   const visible = file(710), hidden = file(711, { activity: "stalled", proc: "running", mtime: NOW - 7201 });
-  const tasks = [task("t710", "assigned", [visible.path, hidden.path])], pipelines: Pipeline[] = [], flows: Flow[] = [];
+  const tasks = [task("sorted", "assigned", [visible.path, hidden.path])], pipelines = [finishedLane(hidden)], flows: Flow[] = [];
   const projection = project(tasks, pipelines, flows, [visible, hidden]);
   const bands = buildTaskBands(layout([visible]), { tasks, projection, untitled: "Untitled", deferDoneVisibility: true });
   const base: KanbanModelInput = { tasks, pipelines, flows, bands, projection, files: [visible, hidden], now: NOW };
   let previous = build(base);
-  expect(previous.totals.working).toBe(1);
+  expect(reworkOf(previous)).toBe(true);
   for (const update of [{ ...hidden, size: 200 }, { ...hidden, size: 300, mtime: NOW - 7202 }]) {
     const files = [visible, update], next = { ...base, files, projection: project(tasks, pipelines, flows, files) };
     const result = build(next);
@@ -259,15 +260,15 @@ test("hidden file freshness reuses the model while working changes, clocks and f
   const active = { ...base, files, projection: project(tasks, pipelines, flows, files) };
   expect(build(active)).toEqual(buildKanbanModel(active));
   expect(build(active)).not.toBe(previous);
-  expect(build(active).totals.working).toBe(0);
+  expect(reworkOf(build(active))).toBe(false);
   for (const now of [NOW + 299, NOW + 300, NOW + 301, NOW + 4 * 24 * 3600, 0]) {
     expect(build({ ...active, now })).toEqual(buildKanbanModel({ ...active, now }));
   }
   const failed = file(711, { path: "spawn:failed-launch", spawn: { state: "failed", error: "Launch refused" } as FileEntry["spawn"] });
   const failedTasks = [task("t711", "assigned", [], { assignments: [{ path: failed.path, conversationId: failed.conversationId, panePid: null, state: "failed", error: "Launch refused", at: iso(NOW) }] })];
-  const failedBands = buildTaskBands(layout([]), { tasks: failedTasks, projection: project(failedTasks, pipelines, flows, [failed]), untitled: "Untitled", deferDoneVisibility: true });
+  const failedBands = buildTaskBands(layout([]), { tasks: failedTasks, projection: project(failedTasks, [], flows, [failed]), untitled: "Untitled", deferDoneVisibility: true });
   for (const file of [failed, { ...failed, size: 22, mtime: NOW }]) {
-    const next = { ...base, bands: failedBands, tasks: failedTasks, files: [file], projection: project(failedTasks, pipelines, flows, [file]) };
+    const next = { ...base, pipelines: [], bands: failedBands, tasks: failedTasks, files: [file], projection: project(failedTasks, [], flows, [file]) };
     const actual = build(next);
     expect(actual).toEqual(buildKanbanModel(next));
     expect(actual.columns.assigned.cards[0].unstarted[0].failed?.file).toBe(file);
@@ -413,6 +414,15 @@ test("columns sort by agent work, ignore metadata, and put unknown work last wit
 });
 
 const iso = (seconds: number) => new Date(seconds * 1000).toISOString();
+
+/* A lane of the task «sorted» past its build stage, whose build conversation is
+   `entry`: that stage draws as rework while the conversation is working again. */
+function finishedLane(entry: FileEntry): Pipeline {
+  const lane = buildingLane("p-finished", "sorted", { conversationId: entry.conversationId, agentPath: entry.path, startedAt: iso(NOW - 3600) });
+  return { ...lane, cursor: { stageId: "review", state: "pending", input: null, activatedBy: null },
+    runs: [{ stageId: "build", attempts: [{ ...lane.runs[0]!.attempts[0]!, state: "passed", completedAt: iso(NOW - 1800) }] }] } as unknown as Pipeline;
+}
+const reworkOf = (board: KanbanModel) => board.columns.assigned.cards[0]!.pipelines[0]!.chips[0]!.rework;
 
 /* A lane with its build stage running, and the attempt that runs it. */
 function buildingLane(id: string, taskId: string, attempt: { conversationId?: string | null; agentPath?: string | null; startedAt: string }): Pipeline {
@@ -569,7 +579,7 @@ test("a paused lane's stage conversation counts as working only while its host i
     expect(card.working).toBe(0);
     expect(card.members.every((member) => !member.working)).toBe(true);
     expect(card.motion).toMatchObject({ key: "waiting", reason: "paused" });
-    expect(board.columns.assigned.working).toBe(0);
+    expect(board.columns.assigned.work.local).toBe(0);
     expect(["still", "waiting"]).toContain(glyph);
   }
 
@@ -1417,7 +1427,7 @@ test("the filter narrows exactly where search narrows, and no count moves with i
   expect(built.columns.assigned.cards.map((card) => card.task!.id)).toEqual(["busy", "quiet"]);
   expect(built.columns.assigned.shown.map((card) => card.task!.id)).toEqual(["busy"]);
   expect(built.totals.onBoard).toBe(2);
-  expect(built.columns.assigned.working).toBe(1);
+  expect(built.columns.assigned.work.local).toBe(1);
 });
 
 test("each card names its own project, so cards from several can share one column", () => {
@@ -1455,10 +1465,9 @@ test("seat conversations draw no band: a seat-only task is the seat panel's, and
   expect(board.totals.tasks).toBe(4);
   expect(board.columns.assigned.cards.length).toBe(2);
   expect(board.columns.done.cards.length).toBe(1);
-  /* The live seat is an agent working: the header counts it, as the sidebar
-     row does, and no column does, because it has no card. */
-  expect(board.totals.working).toBe(2);
-  expect(board.columns.assigned.working).toBe(1);
+  /* The figures count cards, and the live seat is on none. */
+  expect(board.totals.work.local).toBe(1);
+  expect(board.columns.assigned.work.local).toBe(1);
   expect(KANBAN_STATUSES.flatMap((status) => board.columns[status].cards).some((card) => card.members.some((member) => member.file.path === files[3]!.path))).toBe(false);
   /* The mixed band keeps its card and its product conversation, without the seat tile. */
   const mixed = board.columns.assigned.cards.find((card) => card.task?.id === "t7")!;
@@ -1468,7 +1477,7 @@ test("seat conversations draw no band: a seat-only task is the seat panel's, and
   /* A failed seat read passes no `previous`: the bands draw as before, seats included. */
   const unread = buildKanbanModel({ bands, tasks, pipelines: [], projection, files, seat: { conversationIds: seat.conversationIds, paths: seat.paths }, now: NOW });
   expect(KANBAN_STATUSES.reduce((sum, status) => sum + unread.columns[status].cards.length, 0)).toBe(7);
-  expect(unread.totals.working).toBe(2);
+  expect(unread.totals.work.local).toBe(2);
   expect(unread.seatTasks).toEqual([]);
 });
 
@@ -1665,8 +1674,8 @@ test("holds and provisioning use one motion in cards, headers and the Overview f
   /* A provisioning lane has no agent yet: its card moves as working, and the
      agent counts wait for the conversation it starts. */
   expect(board.columns.assigned.cards[0]!.motion.key).toBe("working");
-  expect(board.columns.assigned.working).toBe(0);
-  expect(board.totals.working).toBe(0);
+  expect(board.columns.assigned.work.local).toBe(0);
+  expect(board.totals.work.local).toBe(0);
   const live = [...board.columns.assigned.cards, ...board.columns.blocked.cards].filter(cardHasLiveWork);
   expect(live.map(card => card.task!.id).sort()).toEqual(["t901", "t902"]);
   expect(board.columns.blocked.cards.find(card => card.task!.id === "t903")?.motion.key).toBe("waiting");
@@ -1732,8 +1741,8 @@ test("zero-member in-flight and step work move as working and agree in header, c
     expect(board.columns.assigned.cards[0]!.members).toHaveLength(0);
     expect(board.columns.assigned.cards[0]!.motion.key).toBe("working");
     /* No transcript is loaded, so no agent is counted working anywhere. */
-    expect(board.totals.working).toBe(0);
-    expect(board.columns.assigned.working).toBe(0);
+    expect(board.totals.work.local).toBe(0);
+    expect(board.columns.assigned.work.local).toBe(0);
     expect(board.columns.assigned.shown).toHaveLength(1);
   }
 });
@@ -1760,8 +1769,8 @@ test("hidden provisioning work keeps its motion outside visible columns with zer
   expect(board.hiddenGroups).toHaveLength(1);
   expect(board.hiddenGroups[0]!.members).toHaveLength(0);
   expect(board.hiddenGroups[0]!.motion.key).toBe("working");
-  expect(board.totals.working).toBe(0);
-  expect(board.columns.assigned.working).toBe(0);
+  expect(board.totals.work.local).toBe(0);
+  expect(board.columns.assigned.work.local).toBe(0);
   expect(board.columns.assigned.shown).toHaveLength(0);
 });
 
@@ -1771,8 +1780,8 @@ test("a hidden group's working agent remains in the header but outside the visib
   const board = model([hidden], [agent]);
   expect(board.hiddenGroups).toHaveLength(1);
   expect(board.hiddenGroups[0]!.motion.key).toBe("working");
-  expect(board.totals.working).toBe(1);
-  expect(board.columns.assigned.working).toBe(0);
+  expect(board.totals.work.local).toBe(1);
+  expect(board.columns.assigned.work.local).toBe(0);
   expect(board.columns.assigned.shown).toHaveLength(0);
 });
 
@@ -1810,8 +1819,8 @@ test("terminal steps do not manufacture work while passed stages await publicati
     expect(card.pipelines[0]!.chips.map(chip => chip.state)).toEqual(["passed", "pending"]);
     expect(card.motion.key).toBe(state === "open" ? "working" : "done");
     /* A passed stage awaiting publication runs no agent turn. */
-    expect(board.totals.working).toBe(0);
-    expect(board.columns.done.working).toBe(0);
+    expect(board.totals.work.local).toBe(0);
+    expect(board.columns.done.work.local).toBe(0);
     expect(board.columns.done.shown).toHaveLength(state === "open" ? 1 : 0);
     expect(card.stepSummary).toMatchObject({ open: state === "open" ? 1 : 0, working: state === "open" ? 1 : 0 });
   }
@@ -1919,7 +1928,7 @@ test("finished lanes leave In progress and dead asks stop counting on desktop an
   expect(board.columns.assigned.cards).toHaveLength(0);
   expect(board.columns.inbox.cards).toHaveLength(1);
   expect(board.columns.inbox.cards[0]!.needsYou).toBe(false);
-  expect(board.columns.inbox.working).toBe(0);
+  expect(board.columns.inbox.work.local).toBe(0);
   const phone = buildPhoneKanban({ model: board, now: NOW });
   expect(phone.columns.assigned.count).toBe(0);
   expect(phone.columns.inbox.needsYou).toBe(0);
@@ -1934,10 +1943,10 @@ test("a warm unchanged host-gone row loses its working count at the grace deadli
   const projection = projectTaskWorkflows([owned], [], [], [dead]);
   const input = { files: [dead], tasks: [owned], pipelines: [], projection, bands: buildTaskBands(layout([dead]), { tasks: [owned], projection, untitled: "Work" }), now: NOW };
   const build = createKanbanModel();
-  expect(build(input).columns.assigned.working).toBe(1);
+  expect(build(input).columns.assigned.work.local).toBe(1);
   const later = { ...input, now: NOW + 60 };
   expect(build(later)).toEqual(buildKanbanModel(later));
-  expect(build(later).columns.assigned.working).toBe(0);
+  expect(build(later).columns.assigned.work.local).toBe(0);
 });
 
 test("the chart's group is the kanban's own working count, then the operator's queue, then the board's three-day span", () => {

@@ -18,7 +18,7 @@ import { deckKey } from "@/components/scheme/agentLinks";
 import type { TaskBand } from "@/components/scheme/taskBands";
 import { sameFileExceptSizeAndMtime, taskWorkflowMembershipKey, type TaskWorkflow, type TaskWorkflowProjection } from "@/components/tasks/taskWorkflowModel";
 import { workingSince } from "@/components/workingSince";
-import { isWorkingAgent, workingAgentCount } from "@/components/workingAgents";
+import { isWorkingAgent } from "@/components/workingAgents";
 import { turnIsRunning } from "@/components/turnDuration";
 import { DONE_TASK_BOARD_RETENTION_MS, taskShowsOnBoard } from "@/lib/tasks/boardVisibility";
 import { laneMovedAt } from "@/lib/pipelines/laneMovement";
@@ -29,6 +29,8 @@ import { pastAttempts, type PastAttempt, type WorkingConversations } from "./pip
 import { summarizePipeline, type KanbanLoop, type KanbanPipeline, type KanbanStageChip } from "./pipelineSummary";
 import { awaitsName, placeholderTitle } from "./placeholderTitle";
 import { reuseKanbanModel, structurallyEqual } from "./reuseKanbanModel";
+import { cloudStageRunning } from "./stageIdentity";
+import { workSplit, type WorkSplit } from "./workSplit";
 
 export { summarizePipeline };
 export type { KanbanLoop, KanbanPipeline, KanbanStageChip };
@@ -124,6 +126,8 @@ export interface KanbanCard {
   stepSummary: TaskStepsSummary | null;
   /** Its members working now, by the rule every «working» count uses (`isWorkingAgent`, less a paused lane's hostless stages). */
   working: number;
+  /** A lane's current stage is running in a provider's cloud (`cloudStageRunning`). */
+  cloud: boolean;
   /** Something on the card needs the operator: `reasons` is not empty. */
   needsYou: boolean;
   /** Why, oldest first: every member's flagged reason and every lane parked
@@ -206,8 +210,8 @@ export interface KanbanColumn {
   cards: KanbanCard[];
   /** The cards the current search keeps, in the same order. */
   shown: KanbanCard[];
-  /** Agents working on the column's cards (`isWorkingAgent`). */
-  working: number;
+  /** The column's cards working here and in the cloud. Inbox counts the Not on a task cards it draws. */
+  work: WorkSplit;
   needsYou: number;
   /** Stopped cards nobody worked on lately (`parkedCard`): the ones the
       column draws under its Stopped divider, counted once for the header and the divider. */
@@ -263,9 +267,9 @@ export interface KanbanModel {
   totals: {
     tasks: number;
     onBoard: number;
-    /** Agents working now in the files the board carries: the number the
-        sidebar row of the same project shows (`workingAgentCount`). */
-    working: number;
+    /** Every card of the board working here and in the cloud, hidden and
+        Not on a task ones included. The seat is no card. */
+    work: WorkSplit;
     needsYou: number;
   };
 }
@@ -462,14 +466,14 @@ export type TimelineGroup = "working" | "needs-you" | "still" | "still-long";
 
 /**
  * The chart's one grouping (docs/design/board-timeline-manager-view.md §4), first
- * match wins. «Working» is the kanban's own count (`card.working`, by
- * `isWorkingAgent`), so the chart's top and the green numbers agree. A task that
+ * match wins. «Working» is what the header's figures count (`workSplit`): work
+ * on this machine or in the cloud. A task that
  * needs the operator stays in his own group however long it is quiet. The rest
  * stand; those quiet for longer than the board's «recent» span (the one that
  * keeps a card above the Without-motion divider) are the tail of «Stopped».
  */
 export function timelineGroup(card: KanbanCard, nowMs: number): TimelineGroup {
-  if (card.working > 0) return "working";
+  if (card.working > 0 || card.cloud) return "working";
   if (card.motion.key === "needs-you") return "needs-you";
   return workedRecently(card, nowMs) ? "still" : "still-long";
 }
@@ -1040,6 +1044,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
         inFlight: inFlight.length > 0, pipelines: summaries.map(summary => summary.pipeline),
         steps: stepProjection.steps.map(step => ({ motion: step.motion, open: step.effectiveState === "open", hold: step.hold, since: step.since })) }, now * 1000),
       working,
+      cloud: summaries.some((summary) => cloudStageRunning(summary.pipeline)),
       needsYou,
       reasons,
       cleared,
@@ -1090,7 +1095,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       status,
       cards: inColumn,
       shown: inColumn.filter((card) => keeps(card)),
-      working: inColumn.reduce((sum, card) => sum + card.working, 0),
+      work: workSplit(status === "inbox" ? [...inColumn, ...unlinked] : inColumn),
       needsYou: inColumn.filter((card) => card.motion.key === "needs-you").length,
       stopped: status === "assigned" ? inColumn.filter((card) => parkedCard(card, now * 1000)).length : 0,
       parked: status === "assigned" ? inColumn.filter((card) => keeps(card) && parkedCard(card, now * 1000)).map((card) => card.id) : [],
@@ -1120,11 +1125,9 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     totals: {
       tasks: tasks.length - seatOnly.size,
       onBoard: recorded.length,
-      /* Every agent working in the project, the sidebar row's own selector over
-         the same files: a hidden group's agents and the seat keep working, and
-         the header says so. A decision the operator hid is not counted as
-         waiting on them. */
-      working: workingAgentCount(workingFiles, now),
+      /* A hidden group keeps working and the header says so. A decision the
+         operator hid is not counted as waiting on them. */
+      work: workSplit(cards),
       needsYou: cards.filter((card) => card.motion.key === "needs-you" && !card.hide.hidden).length,
     },
   };

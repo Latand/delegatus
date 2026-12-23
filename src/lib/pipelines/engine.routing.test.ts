@@ -651,8 +651,8 @@ test.each(["path-pending", "starting", "closed", "closed-pending"] as const)("ne
     const bands = buildTaskBands(layout, { tasks: [task], projection, untitled: "Task" });
     const board = buildKanbanModel({ bands, tasks: [task], pipelines, projection, files: [card], now: Date.now() / 1000 });
     expect(board.columns.done.cards.find((item) => item.task?.id === task.id)?.working).toBe(0);
-    expect(board.columns.done.working).toBe(0);
-    expect(board.totals.working).toBe(0);
+    expect(board.columns.done.work.local).toBe(0);
+    expect(board.totals.work.local).toBe(0);
     if (closed) return;
     const retried = await patchPipeline(records[0]!.id, { action: "retry-stage" }, f.h.ports);
     expect(retried.error).toBeUndefined();

@@ -838,13 +838,15 @@ test("no Tasks panel control in the row and no task panel on the board, even whe
 test("uk: the row's names and ⋯ read in Ukrainian, and who works is a number with its words in the tooltip", async () => {
   setLocale("uk");
   try {
-    const host = mount();
+    const host = mount([running(), betaOf()]);
     expect(await waitFor(() => host.querySelector("[data-kanban-board]") !== null)).toBe(true);
     await settle();
-    /* A dot and a number in the row; the sentence is the tooltip's and the accessible name. */
-    expect(text(bar(host).querySelector("[data-bar-working]"))).toBe("0");
-    expect(bar(host).querySelector("[data-bar-working]")!.getAttribute("aria-label")).toBe(translate("uk", "kanban.summaryWorking", { count: 0 }));
-    expect(bar(host).querySelector('[data-bar-group="status"]')!.getAttribute("title")).toBe(translate("uk", "kanban.summaryWorking", { count: 0 }));
+    /* A mark and a number in the row, named by its words; the sentence is the tooltip's. */
+    expect(text(bar(host).querySelector("[data-bar-working]"))).toBe("1");
+    expect(bar(host).querySelector("[data-bar-working]")!.getAttribute("aria-label")).toBe(translate("uk", "kanban.work.local", { count: 1 }));
+    expect(bar(host).querySelector('[data-bar-group="status"]')!.getAttribute("title")).toBe(translate("uk", "kanban.work.localTitle", { count: 1 }));
+    /* Nothing runs in the cloud, so that figure is left out. */
+    expect(bar(host).querySelector('[data-bar-work="cloud"]')).toBeNull();
     expect(bar(host).querySelector("[data-bar-recent-toggle]")!.getAttribute("title")).toBe(translate("uk", "dash.recentAgents"));
     expect(bar(host).querySelector("[data-bar-filter-toggle]")!.getAttribute("title")).toBe(translate("uk", "dash.filter"));
     expect(text(bar(host).querySelector("[data-orchestrator-toggle] [data-fit-label]"))).toBe(translate("uk", "orchPanel.title"));

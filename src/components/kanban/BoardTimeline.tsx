@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight, ChartGantt, ChevronLeft, ChevronRight, Flag, Minus, Plus } from "lucide-react";
+import { ArrowUpRight, ChartGantt, ChevronLeft, ChevronRight, Cloud, Flag, Minus, Plus } from "lucide-react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { BAR_CONTROL, BAR_OUTLINED, BAR_PRESSED } from "@/components/ProjectBar";
 import { useLocale } from "@/lib/i18n";
@@ -9,6 +9,7 @@ import { attemptWork, attemptWorkWindows, mergeWorkWindows } from "@/lib/board/a
 import { HOUR, anchorShift, attemptSegment, clipSpan, compareTimelineRows, dueMark, pageTo, startWords, timelineDuration, timelineWindow, type DueMark } from "@/lib/board/taskTimelineView";
 import { formatDue } from "@/lib/tasks/helpers";
 import { timelineGroup, type KanbanCard, type TimelineGroup } from "./kanbanModel";
+import { workFigures, type WorkSplit } from "./workSplit";
 import { DONE_TASK_BOARD_RETENTION_MS } from "@/lib/tasks/boardVisibility";
 import { roleNameById } from "@/components/builderCopy";
 import type { Pipeline, PipelineRoleId } from "@/lib/pipelines/types";
@@ -57,8 +58,10 @@ export function BoardTimelineToggle({ active, onToggle }: { active: boolean; onT
 /** What a stage row records of the conversation it ran in; the board's own open-conversation action takes it. */
 export interface AttemptConversation { conversationId: string | null; agentPath: string | null }
 
-export function BoardTimeline({ project, cards, pipelines, members, nowMs, preference, onPreference, phone = false, onOpenConversation, loadWork = loadAttemptWork }: {
+export function BoardTimeline({ project, cards, work, pipelines, members, nowMs, preference, onPreference, phone = false, onOpenConversation, loadWork = loadAttemptWork }: {
   project: string; cards: readonly KanbanCard[]; pipelines: readonly Pipeline[]; nowMs: number;
+  /** The board's own local and cloud figures. The chart's rows are what search and hiding leave and hold tasks only, so they are not counted from. */
+  work: WorkSplit;
   members?: readonly TimelineMember[];
   preference: TimelinePreference; onPreference: (patch: Partial<TimelinePreference>) => void; phone?: boolean;
   /** Opens the conversation of a stage row, the way a stage chip on a card does. A row without one is not a control. */
@@ -507,12 +510,13 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
   );
   const overdueNote = ({ count, lateMs }: { count: number; lateMs: number }, attribute: "data-timeline-group-overdue" | "data-timeline-head-overdue" = "data-timeline-group-overdue") => count > 0
     ? <span className="bt-overdue-note" {...{ [attribute]: "" }}>{t("timeline.group.overdue", { count, duration: timelineDuration(lateMs, locale, t) })}</span> : null;
-  const workingAgents = working.reduce((sum, row) => sum + row.card.working, 0);
 
   return <section ref={root} className="board-timeline" data-board-timeline="" data-phone={phone ? "1" : "0"} aria-label={t("timeline.title")}>
     <header className="bt-head">
-      <div><span className="bt-split text-ui font-semibold text-secondary" data-timeline-count="" data-working={workingAgents}>
-        <span className="bt-count"><i className="bt-dot" style={{ background: "var(--color-success)" }} aria-hidden />{t("kanban.columnWorking", { count: workingAgents })}</span>
+      <div><span className="bt-split text-ui font-semibold text-secondary" data-timeline-count="" data-working={work.local} data-cloud={work.cloud}>
+        {workFigures(t, work).map(figure => <span className="bt-count" key={figure.place} data-work={figure.place} title={figure.title}>
+          {figure.place === "local" ? <i className="bt-dot" style={{ background: "var(--color-success)" }} aria-hidden /> : <Cloud size={12} aria-hidden />}{figure.label}
+        </span>)}
         <span className="bt-count"><i className="bt-dot" style={{ background: "var(--color-warning)" }} aria-hidden />{t("timeline.needsCount", { count: needs.length })}</span>
         <span className="bt-count"><i className="bt-dot" style={{ background: "var(--color-muted)" }} aria-hidden />{t("timeline.stillCount", { count: still.length + stillLong.length })}</span>
         {overdueNote(overdueIn(rows), "data-timeline-head-overdue")}
