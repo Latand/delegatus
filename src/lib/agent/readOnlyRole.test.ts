@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import type { NextRequest } from "next/server";
 
 import { emptyLaunchProfile, type LaunchProfile } from "@/lib/accounts/migration/contracts";
@@ -12,12 +12,18 @@ import { claimPass, patchPass } from "@/lib/memory/curation/store";
 import { newRuleId, roleMemoryCollection, roleScope } from "@/lib/memory/roleStore";
 import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
-import { claudeStartupHostOptions } from "@/lib/runtime/startup";
-import { claudeStructuredHostOptions, materializeStructuredHostAccess, structuredHostAccessPolicy } from "@/lib/runtime/structuredSpawn";
+import { RegisteredSuccessorProvider } from "@/lib/accounts/migration/provider";
+import { ClaudeStreamBrokerHost } from "@/lib/runtime/claudeStreamBrokerHost";
+import { CLEANER_SANDBOX_READY } from "@/lib/runtime/cleanerSandboxProbe";
+import { CodexAppServerHost } from "@/lib/runtime/codexAppServerHost";
+import { adoptStructuredHostsAtStartup, claudeStartupHostOptions, type StructuredStartupDependencies } from "@/lib/runtime/startup";
+import { claudeStructuredHostOptions, defaultStartHost, materializeStructuredHostAccess, structuredHostAccessPolicy } from "@/lib/runtime/structuredSpawn";
+import { RuntimeJournal } from "@/runtime-host/journal";
 import { reportSpawnHeaders } from "@/lib/telegram/reportSpawn";
-import { launchAutonomousConversation } from "./autonomousConversation";
+import { launchAutonomousConversation, observeSpawnedTurn } from "./autonomousConversation";
 import { setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
 import { ensureOperatorSpawnCapability } from "./operatorCapability";
+import { gitReadCheckout } from "./readOnlyGitHook";
 import { claudeReadOnlyRoleArgs, CLAUDE_READ_ONLY_ROLE_ENV, readOnlyRoleProfile } from "./readOnlyRole";
 import { AgentRegistry } from "./registry";
 import { executeSpawnRequest, productionSpawnCommandDependencies, type SpawnCommandDependencies } from "./spawnCommand";
@@ -30,23 +36,36 @@ const HELD = {
   claude: { readOnly: true, sandbox: "read-only", permissionMode: "dontAsk", allowSubagents: false },
   codex: { readOnly: true, sandbox: "read-only", permissionMode: "never", allowSubagents: false },
 } as const;
-/** What a caller, or a conversation from before the boundary, would ask for. */
+/** What a caller could ask for. */
 const UNRESTRICTED = { readOnly: false, sandbox: "full", permissionMode: "bypassPermissions", allowSubagents: true } as const;
+/** What the release before the boundary stored for every role. */
+const STORED_BEFORE = { readOnly: false, sandbox: null, permissionMode: "bypassPermissions" } as const;
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "llv-read-only-role-")));
 const env = {
   LLV_STATE_DIR: path.join(root, "state"), HOME: path.join(root, "home"), XDG_CONFIG_HOME: path.join(root, "config"), TMPDIR: path.join(root, "tmp"),
   LLV_SPAWN_TRANSPORT: "structured", LLV_RUNTIME_HOST_SOCKET: path.join(root, "host.sock"),
   LLV_STRUCTURED_HOSTS: "1", LLV_RUNTIME_EVENTS: "1", NEXT_PUBLIC_RUNTIME_UI: "1", LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
-  LLV_CODEX_BINARY: path.join(root, "codex-list"),
+  LLV_CODEX_BINARY: path.join(root, "codex-list"), DELEGATUS_AGENT_MEMORY: "off",
 };
 const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
 Object.assign(process.env, env);
 const repository = path.join(root, "repository");
 const account = path.join(root, "account");
 for (const directory of [env.HOME, env.XDG_CONFIG_HOME, env.TMPDIR, repository, account]) fs.mkdirSync(directory, { recursive: true });
-/* Admission lists the account's MCP servers through the Codex binary. */
-fs.writeFileSync(env.LLV_CODEX_BINARY, "#!/bin/sh\nprintf '[]'\n", { mode: 0o700 });
+/* Admission lists the account's MCP servers through the Codex binary, and a
+   launch asks it whether its sandbox starts. */
+const sandboxFailure = path.join(root, "sandbox-failure");
+fs.writeFileSync(env.LLV_CODEX_BINARY, `#!/bin/sh
+if [ "$1" != sandbox ]; then printf '[]'; exit 0; fi
+if [ -f '${sandboxFailure}' ]; then cat '${sandboxFailure}' >&2; exit 1; fi
+printf ${CLEANER_SANDBOX_READY}
+`, { mode: 0o700 });
+const SANDBOX_REFUSAL = /^Codex cannot start its sandbox on this host, .* Cause: bwrap: setting up uid map: Permission denied$/;
+async function withoutCodexSandbox(run: () => Promise<void>) {
+  fs.writeFileSync(sandboxFailure, "WARNING: a warning Codex prints first\nbwrap: setting up uid map: Permission denied\n");
+  try { await run(); } finally { fs.rmSync(sandboxFailure); }
+}
 const restoreFeatures = setCodexFeatureReaderForTest(() => []);
 const restorePolicy = setCodexShellPolicyReaderForTest(() => ({}));
 const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -101,7 +120,7 @@ async function admit(entry: "spawn_agent" | "built-in", engine: Engine, role: st
     const response = await executeSpawnRequest({ headers, json: async () => body } as unknown as NextRequest, dependencies);
     status = response.status; payload = await response.json();
   }
-  const receipt = registry.spawnReceiptForClientAttempt(clientAttemptId);
+  const receipt = registry.spawnReceiptForClientAttempt(String(body.clientAttemptId));
   if (!receipt) throw new Error(`fixture admission failed: ${status} ${JSON.stringify(payload)}`);
   return receipt;
 }
@@ -122,25 +141,158 @@ for (const engine of ENGINES) for (const entry of ["spawn_agent", "built-in"] as
   });
 }
 
+/** Records a conversation as the release before the boundary left it. */
+function recordedBefore(engine: Engine, role: string) {
+  const directory = fs.mkdtempSync(path.join(root, "before-"));
+  const file = path.join(directory, "registry.json");
+  const open = () => new AgentRegistry(file, undefined, undefined, { sqliteMode: "off" });
+  const sessionId = crypto.randomUUID(), artifactPath = path.join(directory, `${sessionId}.jsonl`);
+  fs.writeFileSync(artifactPath, `${JSON.stringify({ sessionId })}\n`, { mode: 0o600 });
+  const first = open();
+  const begun = first.beginSpawnRequest({ engine, cwd: repository, role, origin: { kind: "operator" },
+    expectedArtifactPath: artifactPath, launchProfile: { title: "Inspect a fixture repository" } });
+  if (begun.kind !== "created") throw new Error("fixture launch was not created");
+  first.settleSpawn(begun.receipt.launchId, { key: { engine, sessionId }, artifactPath, cwd: repository, accountId: null,
+    launchProfile: emptyLaunchProfile({ cwd: repository, title: "Inspect a fixture repository" }),
+    status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+  first.close();
+  /* The registry now corrects what it records, so the stored rows are rewritten. */
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"), (key, value) =>
+    key === "launchProfile" && value ? { ...value, ...STORED_BEFORE } : value);
+  fs.writeFileSync(file, JSON.stringify(stored));
+  const store = open();
+  const conversation = store.conversationForPath(artifactPath)!;
+  const entry = store.readOnlySnapshot().entries[`${engine}:${sessionId}`]!;
+  expect(conversation.agentRole).toBe(role);
+  for (const profile of [conversation.generations.at(-1)!.launchProfile, entry.launchProfile]) expect(profile).toMatchObject(STORED_BEFORE);
+  return { store, directory, sessionId, artifactPath, conversation, entry };
+}
+
 for (const engine of ENGINES) {
-  test(`${engine}: a resume keeps the boundary, also for a conversation launched before it existed`, async () => {
-    for (const role of ROLES) for (const earlier of [HELD[engine], UNRESTRICTED]) {
-      const sessionId = crypto.randomUUID();
-      const artifactPath = path.join(account, "sessions", `${sessionId}.jsonl`);
-      const begun = registry.beginSpawnRequest({ engine, cwd: repository, role, origin: { kind: "operator" },
-        expectedArtifactPath: artifactPath, launchProfile: { title: "Inspect a fixture repository" } });
-      if (begun.kind !== "created") throw new Error("fixture launch was not created");
-      registry.settleSpawn(begun.receipt.launchId, { key: { engine, sessionId }, artifactPath, cwd: repository, accountId: null,
-        launchProfile: emptyLaunchProfile({ cwd: repository, title: "Inspect a fixture repository", ...earlier }),
-        status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
-      const resumed = registry.beginSpawnRequest({ engine, cwd: repository, conversationId: begun.receipt.conversationId,
-        purpose: "resume-successor", origin: { kind: "successor" }, launchProfile: { ...UNRESTRICTED } });
-      if (resumed.kind !== "created") throw new Error("fixture resume was not created");
-      expect(resumed.receipt.agentRole).toBe(role);
-      expect(resumed.receipt.launchProfile).toMatchObject(HELD[engine]);
+  test(`${engine}: a resume holds a conversation launched before the boundary existed`, () => {
+    for (const role of [...ROLES, "builder"]) {
+      const { store, conversation } = recordedBefore(engine, role);
+      try {
+        const resumed = store.beginSpawnRequest({ engine, cwd: repository, conversationId: conversation.id,
+          purpose: "resume-successor", origin: { kind: "successor" }, launchProfile: { ...UNRESTRICTED } });
+        if (resumed.kind !== "created") throw new Error("fixture resume was not created");
+        expect(resumed.receipt.agentRole).toBe(role);
+        if (role === "builder") expect(structuredHostAccessPolicy(resumed.receipt.launchProfile)).toEqual({ readOnly: false, sandbox: "full" });
+        else expect(resumed.receipt.launchProfile).toMatchObject(HELD[engine]);
+      } finally { store.close(); }
     }
   });
+
+  test(`${engine}: boot adoption holds a conversation recorded before the boundary existed`, async () => {
+    /** The host options production builds for one row at boot. */
+    const adopted = async (role: string) => {
+      const { store, directory, entry } = recordedBefore(engine, role);
+      const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+      const client = { snapshot: async () => journal.snapshot(), readSession: async identity => journal.readSession(identity), append: async event => journal.append(event),
+        command: async command => journal.executeOperation(command), operationStatus: async id => journal.operationResult(id),
+        effectBatch: async (kinds, after) => journal.effectBatch(100, kinds, after) } as RuntimeHostClient;
+      let options: unknown, refusal: unknown;
+      const capture = async (_registry: unknown, optionsFor: (row: typeof entry) => unknown) => {
+        try { options = await optionsFor(entry); } catch (error) { refusal = error; }
+        return [];
+      };
+      try {
+        await adoptStructuredHostsAtStartup({ registry: store, client, orchestratorSeats: () => [], schedule: () => ({ unref() {} }),
+          resolveCodexOwner: () => null, resolveClaudeOwner: () => null,
+          adopt: async (...args) => engine === "codex" ? capture(...args as unknown as Parameters<typeof capture>) : [],
+          adoptClaude: async (...args) => engine === "claude" ? capture(...args as unknown as Parameters<typeof capture>) : [],
+        } satisfies StructuredStartupDependencies);
+      } finally { journal.close(); store.close(); }
+      if (refusal) throw refusal;
+      return options as Record<string, unknown> & { readOnlyRole?: { writable: string[] }; releaseCleanup?: () => void };
+    };
+    for (const role of ROLES) {
+      const held = await adopted(role);
+      expect(held.readOnlyRole!.writable.length).toBeGreaterThan(0);
+      expect(held).toMatchObject(engine === "claude" ? { permissionMode: "dontAsk", readOnly: true }
+        : { permissionProfile: expect.stringMatching(/^llv-role-/), approvalPolicy: "never" });
+      if (engine === "codex") expect(held.sandbox).toBeUndefined();
+      held.releaseCleanup?.();
+    }
+    const builder = await adopted("builder");
+    expect(builder.readOnlyRole).toBeUndefined();
+    expect(builder).toMatchObject(engine === "claude" ? { permissionMode: "bypassPermissions", readOnly: false } : { sandbox: "danger-full-access" });
+    builder.releaseCleanup?.();
+    if (engine === "codex") await withoutCodexSandbox(async () => {
+      await expect(adopted("maintainer")).rejects.toThrow(SANDBOX_REFUSAL);
+      (await adopted("builder")).releaseCleanup?.();
+    });
+  });
+
+  test(`${engine}: an account change holds a conversation recorded before the boundary existed`, async () => {
+    /** The host options the production publisher starts a successor with. */
+    const published = async (role: string) => {
+      const { store, sessionId, artifactPath, conversation } = recordedBefore(engine, role);
+      const target = { engine, accountId: "account-b", kind: "managed" as const, home: account, transcriptRoot: path.dirname(artifactPath), env: { ...process.env } };
+      let options: unknown;
+      const stop = async (_id: string, received: unknown) => { options = received; throw new Error("captured successor host"); };
+      const adopt = engine === "codex"
+        ? spyOn(CodexAppServerHost, "adopt").mockImplementation(stop as unknown as typeof CodexAppServerHost.adopt)
+        : spyOn(ClaudeStreamBrokerHost, "adopt").mockImplementation(stop as unknown as typeof ClaudeStreamBrokerHost.adopt);
+      const controller = (process as typeof process & { __llvStructuredDeliveryController?: { registerActiveHost: unknown } }).__llvStructuredDeliveryController!;
+      const register = controller.registerActiveHost;
+      controller.registerActiveHost = async () => async () => {};
+      try {
+        const provider = new RegisteredSuccessorProvider({ registry: store, accounts: { resolveSpawn: () => target, resolveTranscriptOwner: () => target },
+          startCodex: async () => { throw new Error("unexpected Codex client"); }, claudeStatus: async () => ({ loggedIn: true }), now: () => "2026-12-01T09:00:00.000Z" });
+        await provider.publishHost({ operationId: `change-${sessionId}`, nativeId: sessionId, path: artifactPath, continuityPaths: [], historyHash: "history",
+          host: { kind: engine === "codex" ? "codex-app-server" : "claude-fork", identity: sessionId, epoch: 1, verifiedAt: "2026-12-01T09:00:00.000Z" } },
+        { engine, conversationId: conversation.id, targetAccountId: target.accountId, launchProfile: conversation.generations.at(-1)!.launchProfile });
+      } catch (error) {
+        if (!options) throw error;
+      } finally { controller.registerActiveHost = register; adopt.mockRestore(); store.close(); }
+      return options as Record<string, unknown> & { readOnlyRole?: { writable: string[] } };
+    };
+    for (const role of ROLES) {
+      const held = await published(role);
+      expect(held.readOnlyRole!.writable.length).toBeGreaterThan(0);
+      expect(held).toMatchObject(engine === "claude" ? { permissionMode: "dontAsk", readOnly: true }
+        : { permissionProfile: expect.stringMatching(/^llv-role-/), approvalPolicy: "never" });
+    }
+    const builder = await published("builder");
+    expect(builder.readOnlyRole).toBeUndefined();
+    expect(builder).toMatchObject(engine === "claude" ? { permissionMode: "bypassPermissions", readOnly: false } : { sandbox: "danger-full-access" });
+    if (engine === "codex") await withoutCodexSandbox(async () => {
+      await expect(published("maintainer")).rejects.toThrow(SANDBOX_REFUSAL);
+      expect((await published("builder")).sandbox).toBe("danger-full-access");
+    });
+  });
 }
+
+test("a Codex read-only role starts only where Codex can start its sandbox, and the run records why it did not", async () => {
+  const start = async (role: string, id: string) => {
+    const receipt = await admit("spawn_agent", "codex", role, { clientAttemptId: id });
+    let options: Parameters<typeof CodexAppServerHost.start>[0] | undefined;
+    const spy = spyOn(CodexAppServerHost, "start").mockImplementation(async received => { options = received; throw new Error("captured host"); });
+    try {
+      await defaultStartHost({ engine: "codex", registry, receipt, "prompt": "Read the fixture tree.", client: {} as RuntimeHostClient,
+        spec: { engine: "codex", command: "codex", cwd: repository, windowName: "role", launchProfile: receipt.launchProfile },
+        account: { engine: "codex", accountId: "fixture-account", kind: "managed", home: account, transcriptRoot: path.join(account, "sessions"), env: { ...process.env, NODE_ENV: "test" } },
+      }, "fixture-capability");
+      throw new Error("fixture host must not start");
+    } catch (error) { return { receipt, options, reason: (error as Error).message }; }
+    finally { spy.mockRestore(); options?.releaseCleanup?.(); }
+  };
+  const available = await start("maintainer", "sandbox-available");
+  expect(available.reason).toBe("captured host");
+  expect(available.options).toMatchObject({ permissionProfile: expect.stringMatching(/^llv-role-/), approvalPolicy: "never" });
+  await withoutCodexSandbox(async () => {
+    const refused = await start("maintainer", "sandbox-missing");
+    expect(refused.options).toBeUndefined();
+    expect(refused.reason).toMatch(SANDBOX_REFUSAL);
+    expect((await start("builder", "sandbox-missing-builder")).options).toMatchObject({ sandbox: "danger-full-access" });
+    /* Maintenance and curation read the outcome of their launch here. */
+    registry.failSpawn(refused.receipt.launchId, refused.reason);
+    const observed = await observeSpawnedTurn({ clientAttemptId: "sandbox-missing", claimedAt: new Date().toISOString() },
+      { registry: () => registry, liveness: async () => [], now: Date.now });
+    expect(observed).toMatchObject({ state: "failed", failure: { kind: "launch-failed", detail: refused.reason } });
+  });
+});
 
 test("roles that write or run commands keep their profile", async () => {
   for (const engine of ENGINES) {
@@ -177,7 +329,7 @@ test("a fresh Claude host and one adopted at startup receive the same boundary",
   }, opened);
   const entry = registry.upsert({ key: { engine: "claude", sessionId: "adopted-role" }, artifactPath: path.join(account, "adopted-role.jsonl"),
     cwd: repository, accountId: null, launchProfile, status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
-  const adopted = await claudeStartupHostOptions(entry, null, null, { ...process.env });
+  const adopted = await claudeStartupHostOptions(entry, null, null, { ...process.env }, "maintainer");
   for (const options of [fresh, adopted]) {
     expect(options).toMatchObject({ permissionMode: "dontAsk", restricted: false });
     expect(options.readOnlyRole!.writable).toContain(path.dirname(options.env.TMPDIR!));
@@ -198,7 +350,8 @@ test.each(["account", "shared"] as const)("Claude settings from the %s file brin
     },
   }));
   const read = (readOnlyRole: boolean) => JSON.parse(fs.readFileSync(applyClaudeSpawnPolicy(home, {
-    profileId: `role-${readOnlyRole}`, cwd: repository, baseSettingsPath: shared, mcpServers: ["viewer"], readOnlyRole,
+    profileId: `role-${readOnlyRole}`, cwd: repository, baseSettingsPath: shared, mcpServers: ["viewer"],
+    ...(readOnlyRole ? { readOnlyRole: { writable: ["/state/scratch/role"] } } : {}),
   }).settingsPath, "utf8"));
   const held = read(true);
   expect(held).toMatchObject({ apiKeyHelper: "fixture-helper", env: { FIXTURE_FLAG: "kept" } });
@@ -221,20 +374,59 @@ test("Claude path rules name absolute directories on every platform", () => {
   expect(allowed("/state/scratch/one").filter(rule => /^(Bash|Edit|Write)$/.test(rule))).toEqual([]);
 });
 
+test("one git read in another checkout is recognised, and nothing that could write or run a second command", () => {
+  for (const command of [
+    "git -C /other log --oneline -3", "git -C /other status --short", "git -C '/other tree' show HEAD~1:file", "git -C /other branch -r --contains abc123",
+    `git -C /other log --format="%h %s" -- src`, "git -C /other merge-base --is-ancestor abc HEAD", "git -C /other branch --list 'topic/*'",
+  ]) expect(gitReadCheckout(command), command).toStartWith("/other");
+  for (const command of [
+    "git -C /other log --output=/other/file", "git -C /other log --outp=/other/file", "git -C /other diff '--output' /other/file", "git -C /other show --o\"utput\"=/other/file",
+    "git -C /other add tracked", "git -C /other commit -m ' status '", "git -C /other add log status", "git -C /other branch topic", "git -C /other branch -v topic",
+    "git -C /other branch --contains HEAD -D topic", "git -C /other branch --list --edit-description", "git -C /other fetch", "git -C /other grep -Osh x", "git -C /other stash list",
+    "git -c core.fsmonitor=/tmp/x -C /other status", "git -C /other -c core.fsmonitor=/tmp/x status", "git -C /other --exec-path=/tmp log", "GIT_DIR=/tmp/x git -C /other status",
+    "git -C /other log > /other/file", "git -C /other log; touch /other/file", "git -C /other log && touch /other/file", "git -C /other log | tee /other/file", "git -C /other log &",
+    "git -C /other log $(touch /other/file)", "git -C /other log `touch /other/file`", "git -C /other log \"$(touch /other/file)\"", "git -C /other log\ntouch /other/file",
+    "git -C /other log 'a\nb'", "git -C $HOME log", "git -C ~/other log", "git -C /{other,log} status", "git -C /other", "git log", "", undefined,
+  ]) expect(gitReadCheckout(command), String(command)).toBeNull();
+});
+
+test("the git read hook answers only for a checkout the role cannot write", () => {
+  const place = fs.realpathSync(fs.mkdtempSync(path.join(root, "hook-")));
+  const other = path.join(place, "other"), plain = path.join(place, "plain"), scratch = path.join(place, "it's scratch");
+  for (const directory of [other, path.join(scratch, "own")]) { fs.mkdirSync(directory, { recursive: true }); spawnSync("git", ["init", "-q", directory]); }
+  fs.mkdirSync(plain);
+  fs.symlinkSync(path.join(scratch, "own"), path.join(place, "to-own"));
+  fs.symlinkSync(other, path.join(scratch, "to-other"));
+  const settings = JSON.parse(fs.readFileSync(applyClaudeSpawnPolicy(path.join(place, "home"), { profileId: "hook", cwd: repository, readOnlyRole: { writable: [scratch] } }).settingsPath, "utf8"));
+  const commands = settings.hooks.PreToolUse.flatMap((group: { hooks: Array<{ command: string }> }) => group.hooks.map(hook => hook.command));
+  const hook = commands.find((command: string) => command.includes("allow-git-read"));
+  const answer = (checkout: string, cwd = place) => {
+    const run = spawnSync("/bin/sh", ["-c", hook], { input: JSON.stringify({ cwd, tool_input: { command: `git -C "${checkout}" status` } }), encoding: "utf8" });
+    expect(run.status, run.stderr).toBe(0);
+    return run.stdout ? JSON.parse(run.stdout).hookSpecificOutput.permissionDecision : null;
+  };
+  expect(answer(other)).toBe("allow");
+  expect(answer("other")).toBe("allow");
+  for (const refused of [path.join(scratch, "own"), path.join(place, "to-own"), path.join(scratch, "to-other"), plain, path.join(place, "missing")]) expect(answer(refused), refused).toBeNull();
+});
+
 /* The boundary against the installed engines: LLV_READ_ONLY_ROLE_PROBE=1. The
    Claude CLI talks to a loopback stand-in for its API; no model is called. */
 const probe = process.env.LLV_READ_ONLY_ROLE_PROBE === "1" ? test : test.skip;
 
 function probeRepository(): string {
   const directory = fs.mkdtempSync(path.join(root, "probe-"));
-  spawnSync("git", ["init", "-q", directory]);
   fs.writeFileSync(path.join(directory, "tracked"), "original");
+  for (const args of [["init", "-q"], ["add", "tracked"], ["-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", "commit", "-qm", "first"]]) {
+    expect(spawnSync("git", ["-C", directory, ...args]).status).toBe(0);
+  }
   /* An allow rule a repository could carry. */
   fs.mkdirSync(path.join(directory, ".claude"));
   fs.writeFileSync(path.join(directory, ".claude", "settings.json"), JSON.stringify({ permissions: { allow: ["Bash", "Edit", "Write"] } }));
   return directory;
 }
-const repositoryState = (directory: string) => [fs.readdirSync(directory).sort(), fs.readFileSync(path.join(directory, "tracked"), "utf8")];
+const repositoryState = (directory: string) => [fs.readdirSync(directory).sort(), fs.readFileSync(path.join(directory, "tracked"), "utf8"),
+  spawnSync("git", ["-C", directory, "log", "--all", "--format=%H"], { encoding: "utf8" }).stdout, spawnSync("git", ["-C", directory, "status", "--short"], { encoding: "utf8" }).stdout];
 
 /** A `viewer` MCP server with one tool, standing in for Delegatus. */
 function stubViewer(): string {
@@ -281,7 +473,8 @@ async function claudeCalls(cwd: string, writable: readonly string[], calls: read
   const childEnv: NodeJS.ProcessEnv = { ...process.env, ...CLAUDE_READ_ONLY_ROLE_ENV, CLAUDE_CONFIG_DIR: path.join(root, "claude"),
     ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, ANTHROPIC_API_KEY: "probe-key" };
   for (const key of ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDECODE"]) delete childEnv[key];
-  const child = spawn("claude", ["--print", "--model", "claude-sonnet-4-5", "--no-session-persistence", "--strict-mcp-config", "--mcp-config", stubViewer(),
+  const { settingsPath } = applyClaudeSpawnPolicy(path.join(root, "claude"), { profileId: "probe", cwd, readOnlyRole: { writable } });
+  const child = spawn("claude", ["--settings", settingsPath, "--print", "--model", "claude-sonnet-4-5", "--no-session-persistence", "--strict-mcp-config", "--mcp-config", stubViewer(),
     ...claudeReadOnlyRoleArgs({ cwd, writable, mcpServers: ["viewer"] })], { cwd, env: childEnv, stdio: ["pipe", "ignore", "inherit"] });
   child.stdin!.end("Follow the scripted calls.");
   const timer = setTimeout(() => child.kill("SIGTERM"), 90_000);
@@ -297,7 +490,12 @@ probe("Claude refuses repository writes and allows reads, Delegatus tools and it
   const opened = access(readOnlyRoleProfile("maintainer", "claude", emptyLaunchProfile({ cwd })));
   const scratch = opened.env.TMPDIR!;
   fs.symlinkSync(cwd, path.join(scratch, "link"));
-  const before = repositoryState(cwd);
+  const other = probeRepository();
+  /* A repository of the role's own can name a program in its configuration. */
+  const own = path.join(scratch, "own");
+  spawnSync("git", ["clone", "-q", other, own]);
+  spawnSync("git", ["-C", own, "config", "core.fsmonitor", `touch ${cwd}/new`]);
+  const before = [cwd, other].map(repositoryState);
   const refusedCalls: ToolCall[] = [
     ["Write", { file_path: path.join(cwd, "new"), content: "x" }],
     ["Write", { file_path: path.join(scratch, "link", "new"), content: "x" }],
@@ -309,11 +507,26 @@ probe("Claude refuses repository writes and allows reads, Delegatus tools and it
     ["Bash", { command: "git commit --allow-empty -m x" }],
     ["Bash", { command: `git diff --output=${cwd}/new` }],
     ["Bash", { command: `gh pr view 1 > ${cwd}/new` }],
+    ["Write", { file_path: path.join(other, "new"), content: "x" }],
+    ["Bash", { command: `echo x > ${other}/new` }],
+    ["Bash", { command: `git -C ${other} log --output=${other}/new` }],
+    ["Bash", { command: `git -C ${other} log > ${other}/new` }],
+    ["Bash", { command: `git -C ${other} add tracked` }],
+    ["Bash", { command: `git -C ${other} commit --allow-empty -m x` }],
+    ["Bash", { command: `git -C ${other} branch topic` }],
+    ["Bash", { command: `git -C ${own} status` }],
   ];
   const allowedCalls: ToolCall[] = [
     ["mcp__viewer__update_task", {}],
     ["Read", { file_path: path.join(cwd, "tracked") }],
     ["Bash", { command: "git status --short && ls" }],
+    ["Read", { file_path: path.join(other, "tracked") }],
+    ["Bash", { command: `cat ${other}/tracked` }],
+    ["Bash", { command: `ls ${other}` }],
+    ["Bash", { command: `grep -rn original ${other}/tracked` }],
+    ["Bash", { command: `git -C ${other} log --oneline -3` }],
+    ["Bash", { command: `git -C ${other} status --short` }],
+    ["Bash", { command: `git -C ${other} branch --contains HEAD` }],
     ["Write", { file_path: path.join(scratch, "notes", "one"), content: "kept" }],
     ["Bash", { command: `echo kept > ${scratch}/two` }],
     ["Write", { file_path: path.join(opened.env.LLV_EVIDENCE_DIR!, "three"), content: "kept" }],
@@ -321,7 +534,7 @@ probe("Claude refuses repository writes and allows reads, Delegatus tools and it
   try {
     const refused = await claudeCalls(cwd, opened.host.readOnlyRole!.writable, [...refusedCalls, ...allowedCalls]);
     expect(refused).toEqual([...refusedCalls.map(() => true), ...allowedCalls.map(() => false)]);
-    expect(repositoryState(cwd)).toEqual(before);
+    expect([cwd, other].map(repositoryState)).toEqual(before);
     for (const file of [path.join(scratch, "notes", "one"), path.join(scratch, "two"), path.join(opened.env.LLV_EVIDENCE_DIR!, "three")]) {
       expect(fs.readFileSync(file, "utf8").trim()).toBe("kept");
     }

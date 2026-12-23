@@ -16,6 +16,7 @@ import { viewerMcpStateContext } from "../../../bin/mcp-state-paths.mjs";
 import type { AgentEngine } from "./cli";
 import { grantedMcpServers } from "./mcpAllowlist";
 import { operatorTelegramClaudeEntry } from "@/lib/runtime/telegramConnectorEnv";
+import { installReadOnlyGitHook } from "./readOnlyGitHook";
 import { installProcessCleanupHook, PROCESS_CLEANUP_HOOK_PREFIX } from "./processCleanupPolicy";
 
 type JsonObject = Record<string, unknown>;
@@ -461,8 +462,9 @@ export function applyClaudeSpawnPolicy(
     viewerTransport?: ViewerMcpTransport;
     /** A read-only role reads no settings file. It keeps how the account signs
         in, and nothing that could allow a tool call: no permission rules, no
-        inherited hook that answers for one. */
-    readOnlyRole?: boolean;
+        inherited hook that answers for one. Git reads in other checkouts are
+        allowed by a hook of its own, except where the role may write. */
+    readOnlyRole?: { writable: readonly string[] };
   } = {},
 ): ClaudeSpawnPolicyResult {
   const publicationIdentity = agentPublicationIdentityEnv(options.publicationEnv ?? process.env);
@@ -501,6 +503,7 @@ export function applyClaudeSpawnPolicy(
 
   const preToolUse = withoutManagedHandlers(hooks.PreToolUse);
   preToolUse.push({ matcher: "Bash", hooks: [{ type: "command", command: installProcessCleanupHook(home) }] });
+  if (options.readOnlyRole) preToolUse.push({ matcher: "Bash", hooks: [{ type: "command", command: installReadOnlyGitHook(home, options.readOnlyRole.writable) }] });
   let memoryHook: ReturnType<typeof installMemoryHook> = null;
   try { if (!options.cleanMemory) memoryHook = installMemoryHook(home, options.publicationEnv ?? process.env, options.memoryQueuePath ?? null); } catch { /* optional memory must never stop a launch */ }
   const promptHooks = Array.isArray(hooks.UserPromptSubmit) ? hooks.UserPromptSubmit : [];

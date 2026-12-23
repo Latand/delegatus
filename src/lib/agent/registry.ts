@@ -9923,8 +9923,8 @@ export class AgentRegistry {
         parentConversationId,
       });
       const currentProfile = existingConversation?.generations.at(-1)?.launchProfile;
-      /* The one place a role's read-only boundary is decided: every launch and
-         every resume is recorded here before a host reads its profile. */
+      /* A role's read-only boundary is recorded with every launch and every
+         resume, before a host reads the profile. */
       const profile = readOnlyRoleProfile(existingConversation?.agentRole ?? role, input.engine,
         input.purpose === "resume-successor" && currentProfile
           ? mergeResumeLaunchProfile(currentProfile, requestedProfile)

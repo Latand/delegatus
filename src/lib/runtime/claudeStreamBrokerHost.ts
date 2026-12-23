@@ -1558,7 +1558,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           mcpServers: telegram.mcpServers,
           mcpStatePath: options.mcpStatePath,
           viewerTransport: viewerMcpTransportForLaunch(env),
-          readOnlyRole: Boolean(options.readOnlyRole),
+          readOnlyRole: options.readOnlyRole,
         });
       } catch (error) { relay?.close(); options.releaseCleanup?.(); throw error; }
       args.push(

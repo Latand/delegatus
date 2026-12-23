@@ -33,7 +33,8 @@ import { CodexAppServerHost } from "@/lib/runtime/codexAppServerHost";
 import { StructuredHostAdoptionCleanupError } from "@/lib/runtime/engineHost";
 import { hasStructuredDeliveryHost, publishStructuredDeliveryHost, releaseStructuredDeliveryHost, requireStructuredDeliveryControllerPublication } from "@/lib/runtime/structuredDeliveryController";
 import { bindClaudeHostPersistence, bindCodexHostPersistence, structuredHostsEnabled } from "@/lib/runtime/registry";
-import { claudeHostLaunchPaths, materializeStructuredHostAccess, materializeOwnedStructuredHostAccess, tempOwnerForConversation, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost } from "@/lib/runtime/structuredSpawn";
+import { readOnlyRoleProfile } from "@/lib/agent/readOnlyRole";
+import { claudeHostLaunchPaths, materializeStructuredHostAccess, materializeOwnedStructuredHostAccess, tempOwnerForConversation, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost, assertReadOnlyRoleSandbox } from "@/lib/runtime/structuredSpawn";
 import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH } from "@/lib/runtime/telegramConnectorEnv";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 
@@ -564,6 +565,8 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
       await prepareDiskCleanerHost({ engine: "codex", receipt: cleanerReceipt, spec: { cwd: input.profile.cwd, launchProfile: input.profile }, registry: input.registry }, access, options, cleanerReceipt);
       assertAdoptionCurrent();
     }
+    await assertReadOnlyRoleSandbox(access, options);
+    assertAdoptionCurrent();
     host = await CodexAppServerHost.adopt(input.receipt.nativeId, options);
     assertAdoptionCurrent();
     stopPersistence = await bindCodexHostPersistence(
@@ -1726,13 +1729,13 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
         : null;
       const seatProject = seatMembership?.containerId ?? null;
       const memoryProject = seatProject ?? conversation?.projectOwnership?.project ?? input.launchProfile.project;
-      const profile = roleMemoryProfileForIdentity(
+      const profile = readOnlyRoleProfile(conversation?.agentRole, input.engine, roleMemoryProfileForIdentity(
         input.launchProfile,
         memoryRole,
         memoryProject,
         Boolean(seatMembership && seatMembership.containerId === memoryProject),
         storedOperatorRoot(conversation, conversation ? registry.readOnlySnapshot().memberships[conversation.id] : undefined),
-      ) ?? input.launchProfile;
+      ) ?? input.launchProfile);
       const publicationInput = {
         receipt,
         target,

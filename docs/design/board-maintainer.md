@@ -323,6 +323,8 @@ design takes.
    (§7). **Since then:** `src/lib/agent/readOnlyRole.ts` enforces it at launch
    admission for the maintainer, the curator and the issue reporter, on Claude
    and Codex, with `gh` and the Delegatus tools still available.
+   Where Codex cannot start its sandbox, the launch is refused and the
+   maintenance or curation run records the reason.
 5. **The role registry is `src/lib/roles/`**, and `pipelines/roles.ts` is the
    stage adapter (§1.4). The maintainer joins `ROLE_IDS` and stays out of
    `PIPELINE_ROLE_IDS`, which is what "no pipeline" needs.

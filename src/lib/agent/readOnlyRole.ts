@@ -1,13 +1,14 @@
 import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
-import type { LaunchProfile } from "@/lib/accounts/migration/contracts";
+import { emptyLaunchProfile, type LaunchProfile } from "@/lib/accounts/migration/contracts";
 
 /**
  * Whether a role that declares itself read-only is held to it by its engine,
  * and what that means for each engine. A pipeline stage has its settlement to
  * refuse repository writes; a launch outside a pipeline has only this.
  *
- * The registry applies {@link readOnlyRoleProfile} where it records a launch,
- * so every way to start or resume a conversation gets the same answer.
+ * The registry applies {@link readOnlyRoleProfile} where it records a launch or
+ * a resume. Boot adoption and an account change start a host from the stored
+ * profile, which can predate the boundary, so they apply it again.
  */
 
 /** Read-only roles whose work is running commands: test suites, browser
@@ -24,10 +25,10 @@ const HELD_ROLES: ReadonlySet<string> = new Set(ROLE_DEFAULTS
 
 /** The profile a launch of `role` is recorded with. Only Claude and Codex can
     hold the boundary; other engines and other roles keep what they asked for. */
-export function readOnlyRoleProfile(role: string | null | undefined, engine: string, profile: LaunchProfile): LaunchProfile {
+export function readOnlyRoleProfile<P extends LaunchProfile | null | undefined>(role: string | null | undefined, engine: string, profile: P): P | LaunchProfile {
   if (!role || !HELD_ROLES.has(role) || (engine !== "claude" && engine !== "codex")) return profile;
   return {
-    ...profile,
+    ...(profile ?? emptyLaunchProfile()),
     readOnly: true,
     sandbox: "read-only",
     permissionMode: engine === "claude" ? "dontAsk" : "never",
@@ -54,7 +55,9 @@ function claudePathRule(directory: string): string {
 
 /**
  * The boundary as Claude's own permission rules. `dontAsk` refuses every call
- * no rule allows, so writes reach `writable` only. The settings files are left
+ * no rule allows, so writes reach `writable` only. `Read(//**)` lets `cat`,
+ * `ls` and `grep` reach files outside the launch directory; git reads there
+ * have readOnlyGitHook.ts. The settings files are left
  * out because an allow rule in an account's or a repository's file would add
  * to these.
  */
@@ -65,7 +68,7 @@ export function claudeReadOnlyRoleArgs(options: { cwd: string; writable: readonl
     "--tools", CLAUDE_TOOLS.join(","),
     "--add-dir", options.cwd, ...options.writable,
     "--allowedTools", [
-      "Read", "Glob", "Grep", "WebSearch", "WebFetch", "ToolSearch",
+      "Read", "Read(//**)", "Glob", "Grep", "WebSearch", "WebFetch", "ToolSearch",
       ...options.writable.map(claudePathRule),
       ...FORGE_READS.map(command => `Bash(gh ${command} *)`),
       ...options.mcpServers.map(name => `mcp__${name}`),

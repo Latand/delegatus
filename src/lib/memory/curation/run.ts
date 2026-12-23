@@ -7,6 +7,7 @@ import { repoDirForProject, type SeatTickSources } from "@/lib/monitor/seatTickS
 import type { SeatTickCheckInput } from "@/lib/monitor/types";
 import type { ReportSpawnResult } from "@/lib/telegram/reportSpawn";
 import { effectiveCurationSetting } from "@/lib/monitor/seatTickSettings";
+import { redactMonitorText } from "@/lib/monitor/redact";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { roleMemoryEnabled } from "../settings";
 import { curatableImportId } from "../importSync";
@@ -153,7 +154,10 @@ export async function reconcileCuration(project: string, ports: CurationPorts, s
   if (ineligibleAfterObserve) return settle(pass, ports, `abandoned: ${ineligibleAfterObserve}`);
   if (observed.conversationId) pass = patchPass(pass.id, { conversationId: observed.conversationId, launchId: observed.launchId ?? pass.launchId, transcriptPath: observed.path ?? pass.transcriptPath })!;
   if (curationTimedOut(pass, ports.sources.now())) return settle(pass, ports, "timed-out");
-  if (observed.state === "failed") return settle(pass, ports, observed.failure?.kind ?? "launch-failed");
+  if (observed.state === "failed") {
+    const { kind, detail } = observed.failure ?? { kind: "launch-failed", detail: "" };
+    return settle(pass, ports, detail ? `${kind}: ${redactMonitorText(detail).replace(/\s+/g, " ").slice(0, 300)}` : kind);
+  }
   if (observed.state === "ended") return settle(pass, ports, observed.turnError ? "turn-error" : null, observed.finalText);
   if (pass.state === "launching" && !pass.conversationId) return launch(pass, ports, sweepIsCurrent);
   return null;

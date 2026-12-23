@@ -424,6 +424,23 @@ export function structuredHostWorkingDirectory(
   return cwd;
 }
 
+const codexProbeEnv = (options: CodexAppServerHostOptions): NodeJS.ProcessEnv =>
+  ({ ...(options.env ?? process.env), ...(options.codexHome ? { CODEX_HOME: options.codexHome } : {}) });
+
+/** Refuses a read-only role on a host where Codex cannot start its sandbox.
+    There every shell command of the role would fail, reads included, and the
+    run would only show it by finding nothing. */
+export async function assertReadOnlyRoleSandbox(access: StructuredHostAccessMaterialization, options: CodexAppServerHostOptions): Promise<void> {
+  if (!access.host.readOnlyRole) return;
+  try {
+    await assertCleanerSandboxAvailable({ ...options, env: codexProbeEnv(options) }, "read-only role");
+  } catch (error) {
+    // Codex prints its warnings first and the cause last.
+    const cause = (error instanceof Error ? error.message : String(error)).split("\n").at(-1)!;
+    throw new Error(`Codex cannot start its sandbox on this host, so this read-only role was not started. Run the role on Claude, or let Codex start its sandbox. Cause: ${hardenedRedact(cause).slice(0, 200)}`);
+  }
+}
+
 /** Applies the cleaner boundary whenever a new Codex process is made, including
     startup adoption and account-migration successors. */
 export async function prepareDiskCleanerHost(
@@ -440,8 +457,7 @@ export async function prepareDiskCleanerHost(
   if (!expectedReceipt) throw new Error("disk cleaner launch receipt is unavailable for sandbox observation");
   let observation: CleanerSandboxObservation = { mode: "restricted", reason: null };
   try {
-    const probeEnv = { ...(options.env ?? process.env), ...(options.codexHome ? { CODEX_HOME: options.codexHome } : {}) };
-    await assertCleanerSandboxAvailable({ ...options, env: probeEnv });
+    await assertCleanerSandboxAvailable({ ...options, env: codexProbeEnv(options) });
   } catch (error) {
     observation = { mode: "unsandboxed", reason: hardenedRedact(error instanceof Error ? error.message : String(error)).slice(0, 4096) };
   }
@@ -2865,6 +2881,7 @@ export async function defaultStartHost(
     };
     try {
       await prepareDiskCleanerHost(input, access, options, input.receipt);
+      await assertReadOnlyRoleSandbox(access, options);
       assertMemoryPreparedStartCurrent(input);
     } catch (error) { access.cleanup(); throw error; }
     await input.authorize?.();
