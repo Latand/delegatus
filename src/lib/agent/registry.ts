@@ -160,6 +160,8 @@ import { assertStructuredTextEnvelope, parseStructuredImageRefs, structuredConte
 import { admitRecoveredLaunch, admitReservedLaunch, productionLaunchMembershipPorts, settleFailedLaunch } from "@/lib/tasks/launchMembership";
 import { proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
 import { loadTasksByIds } from "@/lib/tasks/store";
+import type { JournaledDeliveries } from "@/lib/lifecycle/journal";
+import type { LifecycleDelivery } from "@/lib/lifecycle/projector";
 import type { LaunchFailureReporting } from "@/lib/tasks/launchFailureReporting";
 
 export type AgentHostStatus = "starting" | "live" | "idle" | "handoff" | "unhosted" | "dead";
@@ -7689,6 +7691,50 @@ export class AgentRegistry {
       : project(this.readOnlySnapshot());
   }
 
+  /** What the lifecycle journal still has to learn: holds it has no event for,
+      the outcome of every hold it left open, read by key, and the newest rows.
+      Work follows the holds; settled history is never enumerated. */
+  lifecycleDeliveries(journaled: JournaledDeliveries): LifecycleDelivery[] {
+    const limit = 20, holdPage = 256;
+    return this.readKeyed(file => {
+      const held = new Set<string>(), unrecorded: string[] = [];
+      for (let after = ""; unrecorded.length < holdPage;) {
+        const page = registryCollectionPage(file, "heldDeliveries", after, holdPage, { field: "state", value: "held" });
+        for (const key of page) {
+          held.add(key);
+          if (!journaled.recorded(key)) unrecorded.push(key);
+        }
+        if (page.length < holdPage) break;
+        after = page.at(-1)!;
+      }
+      const recent = this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
+        ? this.sqliteStore.recentDeliveryKeys(limit)
+        : Object.keys(file.heldDeliveries).slice(-limit);
+      const rows = new Map<string, LifecycleDelivery>();
+      for (const { id, conversationId } of journaled.open) {
+        if (held.has(id)) continue;
+        const row = file.heldDeliveries[id];
+        if (row) { if (row.state !== "held") rows.set(id, row); continue; }
+        /* The operation owner keeps the outcome of a compacted row. The bounded
+           selection seeks the deliveryId index of the current rows, archived
+           ones included; the archive itself has none. Its limit is all the
+           settled owners a recipient retains, so no retry is cut off. */
+        const owners = registryKeysMatchingBounded(file, "deliveryOperationOwners", [
+          { field: "deliveryId", value: id }, { field: "custodyState", value: "terminal" },
+        ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => file.deliveryOperationOwners[key]!);
+        const owner = owners.find(item => item.terminalState === "delivered") ?? owners[0];
+        const at = owner?.settledAt ?? now();
+        rows.set(id, {
+          id, conversationId: (owner?.conversationId ?? conversationId) as ViewerConversationId,
+          state: owner?.terminalState ?? "failed", createdAt: at, assignedAt: null, deliveredAt: null, ...(owner ? {} : { lost: true }),
+        });
+      }
+      for (const key of [...unrecorded, ...recent]) rows.set(key, file.heldDeliveries[key]!);
+      return [...rows.values()].map(({ id, conversationId, state, attempts, createdAt, assignedAt, deliveredAt, lost }) =>
+        ({ id, conversationId, state, attempts, createdAt, assignedAt, deliveredAt, lost }));
+    }, { skipColdKeyInitialization: true });
+  }
+
   /** Ordered controller discovery, with predicates applied before payloads are
       decoded. Terminal delivery history stays available for keyed receipts. */
   migrationWorkPage<C extends "heldDeliveries" | "conversations" | "pendingSuccessorCleanups" | "migrationIntents">(
@@ -10417,7 +10463,7 @@ export class AgentRegistry {
       }
       retainSetupProcess(receipt.hostSetup, native, true);
     }));
-    if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody");
+    if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody", this.writerHolderDetail());
   }
 
   /** Retain a native waiter before granting the engine exec permit. Its death
@@ -10437,7 +10483,7 @@ export class AgentRegistry {
       } else if (receipt.state !== "starting") throw new Error("structured setup is no longer admitted");
       retainSetupProcess(receipt.hostSetup, waiter, false);
     }));
-    if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody");
+    if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody", this.writerHolderDetail());
   }
 
   /** Save evidence from the launch owner even if a process may still run. */
