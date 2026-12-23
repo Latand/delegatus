@@ -2672,6 +2672,11 @@ export class SqliteStateCollection<T> {
     return tail;
   }
 
+  pipelineAttemptCount(key: string): number {
+    return sharedStateReadonlyDatabase(this.filename).query<{ total: number }, [string]>(
+      "SELECT COUNT(*) AS total FROM pipeline_attempt_refs WHERE row_key=?").get(key)!.total;
+  }
+
   pipelineOtherTerminalHosts(key: string, selected: readonly number[]): boolean {
     return Boolean(sharedStateReadonlyDatabase(this.filename).query(`SELECT 1 FROM pipeline_attempt_refs WHERE row_key=? AND terminal=1 AND firstHost=1
       AND position NOT IN (SELECT value FROM json_each(?)) LIMIT 1`).get(key,JSON.stringify(selected)));
