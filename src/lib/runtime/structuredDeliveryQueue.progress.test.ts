@@ -1231,6 +1231,25 @@ test.each([
   } finally { queue.retire(); progress.close(); }
 });
 
+test("a seat's message held on an unverified engine version names that version", async () => {
+  const time = clock();
+  const journal = fakeJournal(); journal.admit("operator-to-seat", "seat", "queue");
+  const progress = new DeliveryProgressStore(null, time.now);
+  const target = fakeHost(delivered, () => idleState("seat-turn"));
+  Object.assign(target.engine, { supportsSteer: false, coalescesQueuedInput: true, sendWaitsForRunningTurn: true,
+    supportsQueuedSend: false, acceptsInputDuringTurn: true,
+    midTurnInputUnavailable: "Claude Code 2.1.999 is not verified to take a message during a turn" });
+  const queue = queueFor(journal.port({ progress, coalescesConversation: () => true, bindDeliveryBatch: async () => true }),
+    { seat: target.engine }, { now: time.now });
+  try {
+    await queue.drain();
+    expect(progress.get("operator-to-seat")).toMatchObject({ waitReason: "awaiting-turn",
+      detail: "waits for running turn seat-turn to end: a seat takes its inbox together when its turn ends; "
+        + "Claude Code 2.1.999 is not verified to take a message during a turn; an interrupt ends the turn sooner" });
+    expect(target.inputs).toEqual([]);
+  } finally { queue.retire(); progress.close(); }
+});
+
 test("a live turn renews its boundary deadline without inventing a lost wake, then dispatches once", async () => {
   const time = clock();
   const journal = fakeJournal(); journal.admit("long-followup", "working");
