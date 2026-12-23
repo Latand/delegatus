@@ -3833,6 +3833,7 @@ describe("a stage the controller moved off Codex says who moved it and why", () 
         const cause = translate(lang, "kanban.graph.edit.cause.codex-cybersecurity-refusal");
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=codex-refusal-move`, { width, height: 1000 }, theme, lang, "reduce", false);
         try {
+          await page.locator(`${card("t-codex-refusal")} [data-technical-toggle]`).click();
           const line = page.locator(`${card("t-codex-refusal")} .graph-edit`);
           await line.waitFor({ timeout: 10_000 });
           await line.scrollIntoViewIfNeeded();
