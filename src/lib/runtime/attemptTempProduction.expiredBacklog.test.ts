@@ -159,3 +159,56 @@ test.skipIf(process.platform !== "linux")("an expired backlog clears a full page
     } finally { refused.mockRestore(); }
   });
 }, process.env.LLV_ATTEMPT_TEMP_WORK_BENCHMARK === "1" ? 1_800_000 : 280_000);
+
+/** One expired root and two running lanes, `a` read before `b`. A directory
+ * appears in `b` at every process scan of the removal, and a link to the root
+ * appears in `a` while the sweep reads the `turn`-th of them. */
+async function linkDuringRemoval(turn: number) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "retention-late-link-"))), previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  const clock = spyOn(Date, "now").mockReturnValue(WORK_TICK), log = spyOn(console, "log").mockImplementation(() => {});
+  let store: AttemptTempStore | undefined;
+  const list = fs.readdirSync;
+  let reads: { mockRestore(): void } | undefined;
+  try {
+    const repository = path.join(root, "repo"); fs.mkdirSync(path.join(repository, ".git"), { recursive: true });
+    const finished = finishedLane(repository, new Date(WORK_TICK - 3 * 24 * HOUR).toISOString());
+    const open = ["lane-a", "lane-b"].map(id => ({ ...finished, ...pipelineIdentity(id, finished.task, repository), id, state: "running" as const, closedAt: null,
+      pausedState: null, checkoutVerified: true as const, cursor: { stageId: "build", state: "pending" as const, input: null, activatedBy: null } }));
+    for (const lane of open) fs.mkdirSync(path.join(lane.worktreeDir!, ".git"), { recursive: true });
+    savePipelines([finished, ...open]);
+    const [a, b] = open.map(lane => fs.realpathSync(lane.worktreeDir!)) as [string, string];
+    const scratch = statePath("scratch"), directory = path.join(scratch, "llv-stage-000001"), payload = path.join(directory, "payload");
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 }); fs.writeFileSync(payload, "fixture");
+    store = new AttemptTempStore();
+    store.register({ directory, pipelineId: finished.id, launchId: "fixture-launch", retainUntilClose: true, createdAt: WORK_TICK - 10 * 24 * HOUR });
+    store.measure(directory, 8192, WORK_TICK);
+    store.retainRoot(directory, Date.parse(finished.closedAt!) + ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS);
+    const quarantined = () => (list(scratch) as string[]).some(name => name.startsWith(".delegatus-trash-"));
+    let made = 0, read = 0, linked = false;
+    reads = spyOn(fs, "readdirSync").mockImplementation(((target: string, options: never) => {
+      if (String(target).startsWith(path.join(b, "package-")) && ++read === turn) { linked = true; fs.symlinkSync(directory, path.join(a, "cache")); }
+      return list(target, options);
+    }) as never);
+    const report = await runAttemptTempSweep({ availableBytes: () => 412e9,
+      scan: () => { if (quarantined()) fs.mkdirSync(path.join(b, `package-${made++}`)); return { ownNamespace: null, processes: [] }; },
+      references: (original, current, scan) => attemptReferencesClear(original, current, scan, async () => true),
+    }, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on", LLV_ATTEMPT_TEMP_CAP_BYTES: "1e12" });
+    return { linked, removed: report!.removed, payload: fs.existsSync(payload), registered: store.has(directory) };
+  } finally {
+    reads?.mockRestore(); clock.mockRestore(); log.mockRestore(); store?.close(); closeAgentRegistryForTests();
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test.skipIf(process.platform !== "linux")("a link made in one checkout while another is read keeps the root at every step of its removal", async () => {
+  const kept: Awaited<ReturnType<typeof linkDuringRemoval>>[] = [];
+  let last = await linkDuringRemoval(1);
+  for (let turn = 2; last.linked && turn <= 20; turn++) { kept.push(last); last = await linkDuringRemoval(turn); }
+  expect(kept).toEqual(kept.map(() => ({ linked: true, removed: 0, payload: true, registered: true })));
+  // The last run made no link in time: every step was covered, the final
+  // dispatch included, and the same root goes when nothing holds it.
+  expect(kept.length).toBeGreaterThanOrEqual(3);
+  expect(last).toEqual({ linked: false, removed: 1, payload: false, registered: false });
+}, 120_000);

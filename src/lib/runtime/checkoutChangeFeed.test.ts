@@ -121,6 +121,44 @@ linux("proving a checkout unchanged costs the same whatever its size", async () 
   expect(await cost(600)).toEqual(await cost(6));
 });
 
+linux.each(["new link", "replaced checkout", "ordinary file"] as const)("a %s in an earlier checkout while a later one is read reaches the last check", async kind => {
+  const f = fixture(), held = path.join(f.scratch, "held"), later = path.join(f.root, "later");
+  fs.mkdirSync(held); fs.mkdirSync(path.join(later, ".git"), { recursive: true });
+  await f.inventory.targets(f.checkout); await f.inventory.targets(later);
+  f.inventory.mutationDirectories();
+  expect(f.inventory.unchangedAll(undefined, [held])).toBeTrue();
+  fs.mkdirSync(path.join(later, "installed"));
+  // The earlier checkout was already checked when the later one lists its new directory.
+  let changed = false;
+  const list = fs.readdirSync, spy = spyOn(fs, "readdirSync").mockImplementation(((directory: string, options: never) => {
+    if (!changed && directory === path.join(later, "installed")) {
+      changed = true;
+      if (kind === "ordinary file") fs.writeFileSync(path.join(f.checkout, "src/file"), "");
+      else {
+        if (kind === "replaced checkout") { fs.renameSync(f.checkout, path.join(f.root, "old")); fs.mkdirSync(f.checkout); }
+        fs.symlinkSync(held, path.join(f.checkout, "cache"));
+      }
+    }
+    return list(directory, options);
+  }) as never);
+  try { expect(f.inventory.feedCurrent([held])).toBe(kind === "ordinary file"); }
+  finally { spy.mockRestore(); }
+  expect(changed).toBeTrue();
+});
+
+linux("a link made after the fence chose its watches is resolved again at the last check", async () => {
+  const f = fixture(), held = path.join(f.scratch, "held"), alias = path.join(f.root, "alias");
+  fs.mkdirSync(held); fs.symlinkSync(f.root, alias);
+  await f.inventory.targets(f.checkout);
+  f.inventory.mutationDirectories();
+  fs.symlinkSync(alias, path.join(f.checkout, "cache"));
+  expect(f.inventory.unchangedAll(undefined, [held])).toBeTrue();
+  expect(f.inventory.feedCurrent([held])).toBeTrue();
+  // The alias is outside every checkout, and the fence was never told of it.
+  fs.rmSync(alias); fs.symlinkSync(held, alias);
+  expect(f.inventory.feedCurrent([held])).toBeFalse();
+});
+
 linux("lost events repeat the walk", async () => {
   const f = fixture(), held = path.join(f.scratch, "held");
   await f.inventory.targets(f.checkout);

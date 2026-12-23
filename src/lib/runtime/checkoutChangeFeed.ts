@@ -13,6 +13,8 @@ const gone = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS
 const ENTRY_EVENTS = 0x40 | 0x80 | 0x100 | 0x200;
 const MOVED_FROM = 0x40, QUEUE_OVERFLOW = 0x4000, WATCH_ENDED = 0x8000, IS_DIRECTORY = 0x40000000;
 const MOVED_DIRECTORY = MOVED_FROM | IS_DIRECTORY;
+/** Reported by the moved directory itself; a checkout root has no watched parent. */
+const MOVE_SELF = 0x800;
 const ONLY_DIRECTORY = 0x1000000, DONT_FOLLOW = 0x2000000;
 
 /** File systems whose every change on this machine passes through this kernel
@@ -84,6 +86,8 @@ export class FedCheckout {
     this.links.set(link, this.targetOf(link, value));
     this.revision++;
   }
+  /** Whether every change drained so far has been applied. */
+  get settled() { return !this.broken && this.pending.size === 0; }
   targets(): string[] { return [...new Set(this.links.values())]; }
   /** Applies every change queued so far. False when the checkout must be read
    * again. A caller that asks about many checkouts drains the queue once. */
@@ -157,7 +161,7 @@ export class CheckoutChangeFeed {
   }
   watch(checkout: FedCheckout, directory: string): boolean {
     const wd = this.queue.library.symbols.inotify_add_watch(this.queue.fd, Buffer.from(directory + "\0"),
-      ENTRY_EVENTS | ONLY_DIRECTORY | DONT_FOLLOW);
+      ENTRY_EVENTS | MOVE_SELF | ONLY_DIRECTORY | DONT_FOLLOW);
     if (wd < 0) {
       const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
       if (!stat?.isDirectory()) {
@@ -193,8 +197,8 @@ export class CheckoutChangeFeed {
         if (mask & QUEUE_OVERFLOW) this.breakAll();
         else {
           const directory = this.watched.get(wd);
-          if (directory !== undefined && mask & WATCH_ENDED) {
-            this.watched.delete(wd);
+          if (directory !== undefined && mask & (WATCH_ENDED | MOVE_SELF)) {
+            if (mask & WATCH_ENDED) this.watched.delete(wd);
             const root = this.checkouts.get(directory);
             if (root) root.broken = true;
           } else if (directory !== undefined && mask & ENTRY_EVENTS) {

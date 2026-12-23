@@ -71,7 +71,9 @@ type RepositoryLinkRead = { at: number; targets: Promise<string[]>; directories?
   /** Set for a read the change feed keeps current. It lists no directories. */
   fed?: FedCheckout;
   /** The fed link revision {@link RepositoryLinkInventory.unchangedAll} last admitted. */
-  clearedRevision?: number };
+  clearedRevision?: number;
+  /** The fed link revision whose destinations the mutation fence watches. */
+  watchedRevision?: number };
 type RepositoryDiscovery = { repository: string | null; signature: string };
 /** Completed checkout reads that outlive one tick, keyed by checkout. Each is
  * used again only while every directory it lists still validates. */
@@ -535,17 +537,26 @@ export class RepositoryLinkInventory {
   }
   /** Closes a mutation fence over the fed checkouts, whose directories the
    * fence itself does not watch: applies what the kernel queued while the
-   * other proofs ran. */
+   * other proofs ran. All checkouts share one queue, so reading a change of
+   * one can queue a change for another that was already checked. Only a round
+   * that ends with nothing left to read, in any of them, answers true. */
   feedCurrent(roots?: readonly string[]) {
     const feed = this.options.feed;
     if (!feed) return true;
-    feed.drain();
-    for (const [repository, read] of this.reads) {
-      if (!read.fed || this.released(repository)) continue;
-      if (!read.fed.current(true)) return false;
-      if (read.fed.revision !== read.clearedRevision && !this.targetsClear(read, roots)) return false;
+    for (;;) {
+      checkAttemptTempDeadline();
+      feed.drain();
+      const fed: FedCheckout[] = [];
+      for (const [repository, read] of this.reads) {
+        if (!read.fed || this.released(repository)) continue;
+        if (!read.fed.current(true)) return false;
+        const { revision } = read.fed;
+        if ((revision !== read.clearedRevision || revision !== read.watchedRevision) && !this.targetsClear(read, roots)) return false;
+        fed.push(read.fed);
+      }
+      feed.drain();
+      if (fed.every(checkout => checkout.settled)) return true;
     }
-    return true;
   }
   /** Last synchronous fence for every checkout observed during this sweep.
    * `roots` names the trees about to be removed. */
@@ -590,6 +601,7 @@ export class RepositoryLinkInventory {
     const paths: AttemptMutationWatch[] = [];
     for (const read of this.reads.values()) {
       for (const directory of read.directories ?? []) paths.push({ directory: directory.path, content: false });
+      read.watchedRevision = read.fed?.revision;
       paths.push(...attemptPathWatches([...(this.lexicalOf(read) ?? []), ...(read.physicalTargets ?? [])]));
     }
     for (const [cwd, observed] of this.repositoriesOf) {

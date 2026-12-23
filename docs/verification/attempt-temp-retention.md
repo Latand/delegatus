@@ -107,9 +107,12 @@ a watched checkout costs one event. A created, moved or replaced name is
 inspected, and only a link that points into the root being removed, or an entry
 that cannot be read, refuses that removal. A queue overflow, a changed mount
 table, a moved ancestor or a replaced checkout discards that checkout's read
-and it is taken again. A filesystem whose events do not cover other writers
-(network and overlay mounts), a refused watch and any other platform fall back
-to validating every directory, and there a changed directory still refuses.
+and it is taken again. The checkouts share one queue, so the last check before a
+removal repeats until no checkout has an unread change. A filesystem whose
+events do not cover other writers (network and FUSE mounts), a refused watch
+and any other platform fall back to validating every directory, and there a
+changed directory still refuses. An overlay mount reports the changes made
+through it and uses the feed.
 An argument path this user may not inspect is left out when the process itself
 could be inspected. For a process that could not, it still holds the root.
 
