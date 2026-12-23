@@ -115,14 +115,14 @@ export function gateToolFiles(root: string): string[] {
 
 /** Per-executor paths and launch settings that do not change check inputs. */
 const ROOTS = new Set(["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR", "LLV_STATE_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR",
-  "GEMINI_CLI_HOME", "LLV_CODEX_HOME", "LLV_CLAUDE_HOME", "NODE_ENV", "LLV_VIEWER_CONTROL_URL", "BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "GOMODCACHE"]);
+  "GEMINI_CLI_HOME", "LLV_CODEX_HOME", "LLV_CLAUDE_HOME", "NODE_ENV", "LLV_VIEWER_CONTROL_URL", "BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "PIP_CACHE_DIR", "GOMODCACHE", "GOCACHE"]);
 const BOOKKEEPING = new Set(["PWD", "OLDPWD", "SHLVL", "_", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "MANAGERPID",
   // The native entry proves each worker's supervisor. The recorder collects
   // its queue timing separately. Those bindings belong to one execution.
   "LLV_CHECK_ENTRY_SUPERVISOR", "LLV_RECORDED_CHECK_WAIT_ROOT",
   "TERM", "COLORTERM", "PAGER", "GIT_PAGER", "GH_PAGER", "NO_COLOR", "FORCE_COLOR"]);
 /** What a check may read, so its value is part of the key. */
-const KEYED = /^(?:PATH|LANG|LANGUAGE|LC_[A-Z]+|TZ|USER|LOGNAME|SHELL|NODE_OPTIONS|BUN_[A-Z0-9_]+|CI|CHROME_BIN|PLAYWRIGHT_BROWSERS_PATH|GIT_CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM)|LLV_GATE_(?:BUN|CHECK_ENV|CHECKPOINT_CLEANUP|TEST_RUNNERS))$/;
+const KEYED = /^(?:GOTOOLCHAIN|PATH|LANG|LANGUAGE|LC_[A-Z]+|TZ|USER|LOGNAME|SHELL|NODE_OPTIONS|BUN_[A-Z0-9_]+|CI|CHROME_BIN|PLAYWRIGHT_BROWSERS_PATH|GIT_CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM)|LLV_GATE_(?:BUN|CHECK_ENV|CHECKPOINT_CLEANUP|TEST_RUNNERS))$/;
 /** A commit identity that reaches a check is keyed by presence. Pre-push
  * checks receive none: the Viewer publishing a lane need not carry one, and
  * hosted CI has none either. */
@@ -130,6 +130,9 @@ const IDENTITY = /^GIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL)$/;
 /** Admission, placement and the signal boundary decide where and when a check
  * runs, never what it checks. The boundary's host epoch is keyed instead. */
 const TRANSPORT = /^(?:LLV_SIGNAL_SANDBOX|LLV_CHECK_(?:BROKER|ADMISSION_FILE)|LLV_(?:GATE|CPU|OWNED)_[A-Z0-9_]+|DELEGATUS_(?:GATE_CPU_HEADROOM|CHECK_(?:ADMISSION_OWNER|BROKER))|(?:LLV|DELEGATUS)_(?:AGENT_CPU|CPU_PRESSURE[A-Z0-9_]*|WORK_(?:SCOPE_)?CPU_QUOTA)|LLV_DOCKER_NSENTER_SHIMS|DBUS_SESSION_BUS_ADDRESS|(?:HTTPS?|NO|ALL)_PROXY|(?:https?|no|all)_proxy|SSL_CERT_(?:FILE|DIR)|NODE_EXTRA_CA_CERTS)$/;
+/** Go reads an unset selector as "auto". Publication pins that value and an
+ * earlier stage launch may not, so both name one input. */
+const defaultInput = (name: string, value: string | undefined) => name === "GOTOOLCHAIN" && value === "auto";
 const declaredInputs = (env: Partial<NodeJS.ProcessEnv>) => new Set((env.LLV_GATE_CHECK_ENV ?? "").split(",").map(name => name.trim()).filter(Boolean));
 
 /** One environment for every reusable check, whoever starts the hook: a stage
@@ -158,7 +161,7 @@ export function checkInputEnvironment(source: Partial<NodeJS.ProcessEnv>): Recor
   // The installed admission launcher stands for the interpreter it recorded.
   const env = withoutGateAdmissionLauncher(source);
   const declared = declaredInputs(env);
-  const names = new Set([...Object.keys(env).filter(name => KEYED.test(name) && name !== "PATH"), ...declared]);
+  const names = new Set([...Object.keys(env).filter(name => KEYED.test(name) && name !== "PATH" && !defaultInput(name, env[name])), ...declared]);
   return Object.fromEntries([...names].filter(name => !ROOTS.has(name)).sort()
     .map(name => [name, Object.hasOwn(env, name) ? env[name] ?? null : null]));
 }
@@ -189,7 +192,7 @@ export function environmentFingerprint(source: Partial<NodeJS.ProcessEnv>): stri
   const inputs = Object.entries(env).filter(([name, value]) => {
     if (value === undefined || ROOTS.has(name) || name === "LLV_SIGNAL_SANDBOX" || name.startsWith("LLV_GATE_PUBLICATION_")
       || /^(?:GIT_CONFIG(?:_COUNT|_PARAMETERS)?|GIT_CONFIG_(?:KEY|VALUE)_\d+)$/.test(name)) return false;
-    return declared.has(name) || (!BOOKKEEPING.has(name) && !IDENTITY.test(name) && !/^LLV_PRIVACY_[A-Z0-9_]+$/.test(name)
+    return declared.has(name) || (!BOOKKEEPING.has(name) && !defaultInput(name, value) && !IDENTITY.test(name) && !/^LLV_PRIVACY_[A-Z0-9_]+$/.test(name)
       && (KEYED.test(name) || !TRANSPORT.test(name)));
   })
     .map(([name, value]) => [name, name === "PATH" ? checkEnvironment({ PATH: value, LLV_AGENT_FORGE_DIR: env.LLV_AGENT_FORGE_DIR }).PATH : value])

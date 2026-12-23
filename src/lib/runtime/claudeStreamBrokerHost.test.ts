@@ -5,6 +5,7 @@ import { splitAttemptTime } from "@/lib/pipelines/accounting";
 import { readHostExit, withHostStopOrigin } from "./hostExit";
 import { SOURCE_STATES, chooseSource, sourceTurnsEnginesOff } from "@/lib/memory/fixtures/source";
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
+import { packageCacheDefaults } from "@/lib/packageCacheEnv";
 import { fakeAgentMemory, fakeHostMemory } from "./fixtures/agentMemory";
 import { EventEmitter } from "node:events";
 import crypto from "node:crypto";
@@ -213,6 +214,8 @@ function agentSandboxEnv(home?: string): Record<string, string> {
     XDG_CONFIG_HOME: config,
     LLV_STATE_DIR: path.join(config, "agent-log-viewer", "state"),
     GH_CONFIG_DIR: path.join(os.homedir(), ".config", "gh"),
+    // These launches name no cache and no HOME, so the machine's defaults apply.
+    ...packageCacheDefaults({ NODE_ENV: "test" }),
   };
 }
 

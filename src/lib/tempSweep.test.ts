@@ -20,6 +20,7 @@ import {
   runTempSweepInHelper,
   discoverSweepRoots,
   scanProcesses,
+  requestAttemptTempSweep,
   startTempSweep,
   stopTempSweep,
   sweepRoots,
@@ -41,8 +42,8 @@ import {
   provenanceIdentity,
   strayTempPolicy,
   type TempProvenanceRow,
-  seedRetainedLinks,
 } from "./tempSweep";
+import { openTempSweepProgress } from "./tempSweepProgress";
 import { removeTreeWithinAttemptBudget } from "./runtime/attemptTempRemoval";
 import { attemptProcessReferencesClear, attemptReferencesClear, RepositoryLinkInventory, warmCheckoutInventory } from "./runtime/attemptTempFilesystem";
 import { runAttemptTempSweep } from "./runtime/attemptTempProduction";
@@ -127,11 +128,10 @@ const realSweep = (options: TempSweepOptions) => productionSweep({ containerMoun
 
 // Legacy fixtures use utimes; the stat port dates their ctimes equally.
 // New freshness cases below call realSweep with actual kernel timestamps.
-const sweepStaleTempDirs = (options: TempSweepOptions) => realSweep({
-  inspect: (directory, settings) => inspectTree(directory, { ...settings, threshold: Infinity, stat: file => {
-    const stat = fs.lstatSync(file); stat.ctimeMs = stat.mtimeMs; return stat;
-  } }), ...options,
-});
+const inspectByMtime: typeof inspectTree = (directory, settings) => inspectTree(directory, { ...settings, threshold: Infinity, stat: file => {
+  const stat = fs.lstatSync(file); stat.ctimeMs = stat.mtimeMs; return stat;
+} });
+const sweepStaleTempDirs = (options: TempSweepOptions) => realSweep({ inspect: inspectByMtime, ...options });
 
 async function started(child: ChildProcess): Promise<ChildProcess> {
   children.push(child);
@@ -879,6 +879,38 @@ test("the sweep clock starts once, waits for boot, and re-arms only after a swee
   finish();
   await Bun.sleep(0);
   expect(scheduled.map((entry) => entry.delayMs)).toEqual([300_000, HOUR]);
+});
+
+test("stage releases coalesce and a release during cleanup gets the next pass", async () => {
+  stopTempSweep();
+  const worker = await import("./pipelines/worktreeSweepWorker");
+  const mode = process.env.LLV_TEMP_SWEEP;
+  process.env.LLV_TEMP_SWEEP = "on";
+  const first = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>(), second = Promise.withResolvers<void>();
+  const run = spyOn(worker, "runAttemptTempSweepOffThread").mockImplementationOnce(async () => {
+    first.resolve();
+    await finish.promise;
+    return null;
+  }).mockImplementation(async () => { second.resolve(); return null; });
+  try {
+    startTempSweep();
+    requestAttemptTempSweep();
+    requestAttemptTempSweep();
+    await first.promise;
+    requestAttemptTempSweep();
+    requestAttemptTempSweep();
+    expect(run).toHaveBeenCalledTimes(1);
+    finish.resolve();
+    await second.promise;
+    stopTempSweep();
+    requestAttemptTempSweep();
+    expect(run).toHaveBeenCalledTimes(2);
+  } finally {
+    finish.resolve();
+    stopTempSweep();
+    run.mockRestore();
+    if (mode === undefined) delete process.env.LLV_TEMP_SWEEP; else process.env.LLV_TEMP_SWEEP = mode;
+  }
 });
 
 test("the real minute scheduler logs the attempt failure message and command cause", async () => {
@@ -2408,37 +2440,102 @@ test("a temp sweep asked to pause inside its walk removes nothing on partial evi
   expect(fs.existsSync(path.join(candidate, "node_modules/pkg/index.js"))).toBeTrue();
 });
 
-test("retained-link seeding walks each physical checkout once with its own visited set and keeps only hard links", async () => {
-  // One shared visited set across every retained checkout held millions of
-  // identities and crossed the helper's memory cap; only link identities may
-  // outlive a walk.
-  const root = tempRoot(), first = path.join(root, "first"), second = path.join(root, "second"), alias = path.join(root, "alias");
-  fs.mkdirSync(first); fs.mkdirSync(second); fs.symlinkSync(first, alias);
-  for (let index = 0; index < 64; index++) fs.writeFileSync(path.join(first, `plain-${index}`), "plain");
-  fs.writeFileSync(path.join(first, "shared"), "shared"); fs.linkSync(path.join(first, "shared"), path.join(second, "shared"));
-  const sharedStat = fs.statSync(path.join(first, "shared"));
-  const walks: { directory: string; seenAtStart: number }[] = [];
-  let peakSeen = 0;
-  const measure = async (directory: string, seen: Set<string>, _includeRoot: boolean, _excluded: readonly string[], links: Set<string>) => {
-    walks.push({ directory, seenAtStart: seen.size });
-    for (const name of fs.readdirSync(directory)) {
-      const stat = fs.lstatSync(path.join(directory, name)), identity = `${stat.dev}:${stat.ino}`;
-      seen.add(identity);
-      if (stat.isFile() && stat.nlink > 1) links.add(identity);
-    }
-    peakSeen = Math.max(peakSeen, seen.size);
-    return 0;
+test("a tree's bytes are what its removal frees: a file another tree still links counts nowhere, one linked only inside counts once", async () => {
+  const root = tempRoot(), outside = tempRoot(), directory = path.join(root, "llv-export-linked");
+  fs.mkdirSync(path.join(directory, "nested"), { recursive: true });
+  const size = 512 * 1024;
+  fs.writeFileSync(path.join(outside, "package.bin"), Buffer.alloc(size, 1));
+  fs.linkSync(path.join(outside, "package.bin"), path.join(directory, "package.bin"));
+  fs.writeFileSync(path.join(directory, "own.bin"), Buffer.alloc(size, 1));
+  fs.linkSync(path.join(directory, "own.bin"), path.join(directory, "nested", "own-again.bin"));
+  const report = await sweepStaleTempDirs({ maxAgeMs: DAY, roots: [{ path: root, via: "" }], scan: { ownNamespace: null, processes: [] },
+    now: () => Date.now() + 2 * DAY });
+  expect(report.removed.map(row => path.basename(row.path))).toEqual(["llv-export-linked"]);
+  expect(report.removedBytes).toBeGreaterThanOrEqual(size);
+  expect(report.removedBytes).toBeLessThan(size * 1.5);
+  expect(fs.readFileSync(path.join(outside, "package.bin"))).toHaveLength(size);
+});
+
+const progressFile = (state: string) => path.join(state, "maintenance", "temp-progress.jsonl");
+
+test("a slice that used its turn is continued by the next helper, and the pass reports every candidate once", async () => {
+  const root = tempRoot(), state = tempRoot(), scan: ProcessScan = { ownNamespace: null, processes: [] };
+  for (const name of ["llv-a", "llv-b", "llv-c"]) aged(root, name, 2 * DAY);
+  aged(root, "llv-young", HOUR);
+  const pinned = aged(root, "llv-pinned", 2 * DAY);
+  fs.writeFileSync(path.join(pinned, ".delegatus-keep"), "");
+  const now = Date.now(), decided: string[] = [];
+  let report: Awaited<ReturnType<typeof sweepStaleTempDirs>>, slices = 0;
+  do {
+    const progress = openTempSweepProgress(progressFile(state), "on", now + slices * 60_000);
+    report = await sweepStaleTempDirs({ maxAgeMs: DAY, roots: [{ path: root, via: "" }], scan, progress, sliceMs: 0,
+      inspect: (directory, options) => { if (!options?.ignoreRootCtime && !decided.includes(directory)) decided.push(directory); return inspectByMtime(directory, options); } });
+    if (report.paused) { expect(report.continues).toBeTrue(); progress.recorded(); } else progress.clear();
+  } while (report.paused && ++slices < 10);
+  expect(slices).toBe(4);
+  expect(decided).toHaveLength(5);
+  expect(report.removed.map(row => path.basename(row.path)).sort()).toEqual(["llv-a", "llv-b", "llv-c"]);
+  expect(report.kept).toMatchObject({ young: 1, worktree: 1, deferred: 0 });
+  expect(report.held).toEqual([expect.objectContaining({ reason: "pinned" })]);
+  expect(fs.readdirSync(root).sort()).toEqual(["llv-pinned", "llv-young"]);
+  expect(fs.existsSync(progressFile(state))).toBeFalse();
+});
+
+test("helpers killed on one tree resume after what they finished, then leave that tree for the next pass", async () => {
+  const root = tempRoot(), state = tempRoot(), file = progressFile(state);
+  for (const name of ["llv-a", "llv-b", "llv-c"]) aged(root, name, 2 * DAY);
+  const script = path.join(state, "slice.ts");
+  fs.writeFileSync(script, `import { sweepStaleTempDirs, inspectTree } from ${JSON.stringify(path.join(import.meta.dir, "tempSweep.ts"))};
+    import { openTempSweepProgress } from ${JSON.stringify(path.join(import.meta.dir, "tempSweepProgress.ts"))};
+    const progress = openTempSweepProgress(${JSON.stringify(file)}, "on", Date.now());
+    const report = await sweepStaleTempDirs({ maxAgeMs: ${DAY}, roots: [{ path: ${JSON.stringify(root)}, via: "" }], scan: { ownNamespace: null, processes: [] }, progress,
+      containerMounts: async () => [], now: () => Date.now() + ${2 * DAY},
+      inspect: (directory, options) => { console.error("inspect " + directory); if (directory.endsWith("llv-b")) process.kill(process.pid, "SIGKILL"); return inspectTree(directory, options); } });
+    console.log(JSON.stringify({ removed: report.removed.map(row => row.path), unrecorded: progress.unrecorded.map(row => row.path), kept: report.kept }));`);
+  const slice = async () => {
+    const child = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "pipe", env: { ...process.env } });
+    const [out, error] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    return { code: await child.exited, out, inspected: (name: string) => error.includes(`inspect ${path.join(root, name)}`) };
   };
-  const roots = [{ via: "", anchor: { pid: process.pid, namespace: "fixture" }, path: "/" }];
-  const linked = new Set<string>();
-  expect(await seedRetainedLinks(roots, [first, alias, second, path.join(root, "absent")], measure, linked)).toBe(2);
-  expect(walks.map(walk => walk.directory)).toEqual([first, second]);
-  expect(walks.every(walk => walk.seenAtStart === 0)).toBe(true);
-  expect(peakSeen).toBe(65);
-  expect([...linked]).toEqual([`${sharedStat.dev}:${sharedStat.ino}`]);
-  const hidden = new Set<string>();
-  await seedRetainedLinks(roots, [first], measure, hidden, () => false);
-  expect(hidden.size).toBe(0);
+  const first = await slice(), second = await slice(), third = await slice();
+  expect([first.code === 0, second.code === 0, third.code]).toEqual([false, false, 0]);
+  expect(fs.readdirSync(root)).toEqual(["llv-b"]);
+  // What the first helper removed is neither walked nor lost by the next ones.
+  expect([second.inspected("llv-a"), third.inspected("llv-b"), third.inspected("llv-c")]).toEqual([false, false, true]);
+  const report = JSON.parse(third.out.trim().split("\n").at(-1)!);
+  expect(report.removed.map((entry: string) => path.basename(entry))).toEqual(["llv-a", "llv-c"]);
+  expect(report.unrecorded.map((entry: string) => path.basename(entry))).toEqual(["llv-a"]);
+  expect(report.kept).toMatchObject({ deferred: 1 });
+}, 60_000);
+
+test("a sweep's saved position is dropped when it is hours old, belongs to another policy or is torn", () => {
+  const state = tempRoot(), file = progressFile(state), now = Date.now();
+  const share = { removed: [], removedBytes: 0, kept: { young: 1 }, keptBytes: {}, held: [], errors: [] } as never;
+  const open = (policy = "on", at = now) => openTempSweepProgress(file, policy, at);
+  open().finish("1:1", share);
+  fs.appendFileSync(file, '{"done":"1:2","sha');
+  expect([...open().done.keys()]).toEqual(["1:1"]);
+  open().finish("1:3", share);
+  expect([...open().done.keys()]).toEqual(["1:1", "1:3"]);
+  expect(open("dry-run").done.size).toBe(0);
+  open().finish("1:4", share);
+  expect(open("on", now + 7 * HOUR).done.size).toBe(0);
+  fs.writeFileSync(file, "not a header\n");
+  expect(open().done.size).toBe(0);
+});
+
+test("a paused, failed or budgeted sweep goes on within minutes and a finished one waits its hour", async () => {
+  stopTempSweep();
+  const kept = { young: 0, inUse: 0, worktree: 0, deferred: 0 };
+  const replies = [async () => ({ paused: true, removed: [], kept }), async () => { throw new Error("temp sweep exceeded its 768 MiB memory cap"); },
+    async () => ({ removed: [{}], kept: { ...kept, deferred: 4 } }), async () => ({ removed: [], kept: { ...kept, deferred: 4 } }), async () => ({ removed: [{}], kept })];
+  const callbacks: (() => void)[] = [], delays: number[] = [];
+  let call = 0;
+  startTempSweep({ firstDelayMs: 1, intervalMs: HOUR, sweep: () => replies[call++]!(),
+    schedule: (callback, delay) => { callbacks.push(callback); delays.push(delay); return { unref() {} } as ReturnType<typeof setTimeout>; } });
+  for (let index = 0; index < replies.length; index++) { callbacks[index]!(); await new Promise(resolve => setImmediate(resolve)); }
+  stopTempSweep();
+  expect(delays).toEqual([1, 5_000, 60_000, 300_000, HOUR, HOUR]);
 });
 
 test("an installation-sized temp sweep over hundreds of hard-linked retained checkouts finishes in successive slices under the helper's memory cap", async () => {

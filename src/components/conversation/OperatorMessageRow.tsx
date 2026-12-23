@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type ComponentProps } from "react";
-import { CircleAlert, Clock3, Hourglass, Pencil, RefreshCw, SkipForward, CircleHelp, RotateCcw, Undo2, X } from "lucide-react";
+import { Pencil, RefreshCw, SkipForward, RotateCcw, Undo2, X } from "lucide-react";
 import { Trash2 } from "@/components/icons";
 import { useMessageProvenance } from "@/components/feed/messageProvenance";
 import { MessageDeliveryPresentation, useOperatorMessage } from "@/hooks/useDeliveryProgress";
@@ -42,7 +42,6 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
     : null;
   const [interrupting, setInterrupting] = useState(false);
   const waiting = delivery.state === "accepted" && delivery.wait === "awaiting-turn";
-  const Icon = waiting ? Hourglass : delivery.state === "lost" ? CircleAlert : delivery.state === "unknown" ? CircleHelp : Clock3;
   // The composer's counter counts exactly the bubbles that read unconfirmed.
   useReportUnconfirmedRow(menuScope, key, (projected || localRetry) && !readOnly && delivery.state === "unknown" ? entry?.at ?? 0 : null);
   /* Only the oldest waiting message is the one the next turn takes; the
@@ -97,14 +96,15 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
     note: handover ? t("composer.deliveryDiscardHandover") : undefined,
     attrs: { "data-outbox-discard": key }, onSelect: () => actions.onDiscard?.(entry) });
   /* A delivered message is drawn like every other delivered row (see
-     `UserMessageRow`): no indicator, and its status only for a screen reader. */
+     `UserMessageRow`): no status line, and its state only for a screen reader. */
   const controls = (text: string) => delivery.state === "confirmed" ? (
     <span data-operator-delivery="confirmed" role="status" className="sr-only">
       <strong data-outbox-status>{label}</strong>{detail && <span data-delivery-evidence> · {detail}</span>}
     </span>
   ) : (
-    <MessageDeliveryMenu scope={menuScope} messageKey={key} text={text} icon={Icon} state={delivery.state}
-      iconClassName={waiting ? "text-accent" : delivery.state === "lost" ? "text-danger" : delivery.state === "unknown" ? "text-warning" : ""}
+    <MessageDeliveryMenu scope={menuScope} messageKey={key} text={text} state={delivery.state} at={entry?.at ?? null}
+      tone={delivery.state === "lost" ? "danger" : delivery.state === "unknown" ? "warning" : undefined}
+      words={waiting ? copy.detail : undefined}
       indicatorAttrs={{ "data-waiting-turn": waiting ? "" : undefined }}
       label={label} detail={detail} actions={actionsList} />
   );
