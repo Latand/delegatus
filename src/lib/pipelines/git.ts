@@ -2108,8 +2108,9 @@ export function pipelinePublicationInFlight(pipeline: Pipeline, reacquired = fal
 }
 
 /** A publication tick gets one remote read bounded by the portable executor.
-    The engine tick owns retries; this adapter never waits between attempts. */
-async function readRemotePipelineBranch(
+    The engine tick owns retries; this adapter never waits between attempts.
+    Answers "" when the remote has no such branch. */
+export async function readRemotePipelineBranch(
   pipeline: Pipeline,
   exec: ExecPort,
   step: string,

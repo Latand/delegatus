@@ -25,7 +25,7 @@ import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSe
 import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff, type PreparedCloudDiff } from "./cloudStagePatch";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
-import { continuationPublicationUnsettled, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, unacceptedPublishedHeads } from "./headContinuation";
+import { continuationPublicationUnsettled, headContinuationsOf, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads, unconfirmedContinuationBefore } from "./headContinuation";
 import { restoreMissingLaneWorktree } from "./missingWorktree";
 import { projectSetupRecipe } from "@/lib/projects/setupRecipe";
 import { ensureStagePullRequest, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
@@ -156,7 +156,7 @@ import { EXACT_SKIP_CAPABILITY, servingControllerSupports } from "./controllerCa
 import { BACKGROUND_TASK_WAIT_DETAIL_PREFIX, describeBackgroundTasks, liveBackgroundTasks, stepBackgroundWait } from "./backgroundTasks";
 import { durableStageTurnEvidence, stageTurnEvidenceCurrent, type StageTurnEvidence } from "./durableEvidence";
 import { defaultStageFailEdge, FAIL_EDGE_BUDGET_SPENT_DETAIL, advanceFailEdgeBudgetSpent, failEdgeBudgetSpent, failEdgeExhaustion, failEdgeMaxRounds, failEdgeRoundsUsed, terminalAdvanceHandoff, terminalReviewBudgetSpent, terminalReviewPark, terminalReviewPendingFromAttempt } from "./failEdgeBudget";
-import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration } from "./git";
+import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, readRemotePipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration } from "./git";
 import {
   DEFAULT_FAIL_EDGE_ROUNDS,
   MAX_FAIL_EDGE_ROUNDS,
@@ -5914,17 +5914,30 @@ function failedStageContinuationAttempt(pipeline: Pipeline): PipelineStageAttemp
 }
 
 /** Why the head of a parked stage cannot be published while its attempt still
-    owns the Cloud execution, and what collects that work first. */
+    owns the Cloud execution, and the way on. The way has to match what
+    retry-stage does next: it collects the work only on the runtime that owns
+    it, and gives it up on another one. */
 function cloudCustodyPublicationRefusal(pipeline: Pipeline): string | null {
   const stage = currentStage(pipeline);
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
   if (!stage || !attempt?.cloud || pipeline.state !== "needs_decision" || !continuesFailedHead(stage) || !ownsCloudExecution(attempt)) return null;
-  const { taskId, headSha } = attempt.cloud, runtime = attemptCloudRuntime(stage, attempt), label = cloudLabel(runtime);
+  const { taskId, headSha, submissionRecovery } = attempt.cloud, runtime = attemptCloudRuntime(stage, attempt), label = cloudLabel(runtime);
   const held = `the parked attempt still holds ${taskId ? `its ${label} task` : `a ${label} submission whose outcome is unknown`}, bound to ${headSha}`;
-  const uncollectable = cloudDiffRefusal(attempt.cloud);
-  if (taskId && uncollectable) return `${held}, and retry-stage cannot collect it: ${uncollectable}. To give the task up, move the stage to another runtime with override-stage, then run retry-stage`;
-  return `${held}; publishing another head would leave its result impossible to collect. Run retry-stage first, so the original task is collected; the lane worktree must sit on ${headSha} for that, so keep the new commit on another branch until then${
-    !taskId && runtime === "claude-cloud" ? ". If the outcome stays unknown, resolve-decision gives the submission up" : ""}`;
+  // Codex Cloud has no lookup for a submission that returned no task id.
+  if (!taskId && runtime === "codex-cloud") return `${held}. No task id was recorded, so its result cannot be collected and retry-stage refuses it on every runtime. Look in Codex Cloud for a task started from that commit and commit any work you need from it in the lane worktree. Then skip-stage accepts the worktree's committed head without a verdict and leaves this stage, or close ends the lane`;
+  const work = taskId ? "task" : "submission";
+  const uncollectable = taskId ? cloudDiffRefusal(attempt.cloud) : submissionRecovery ? "its one lookup is already spent" : null;
+  // retry-stage abandons a known task on any other runtime, an unknown submission only on local.
+  const moved = taskId ? (stage.runtime ?? "local") !== runtime : stage.runtime === "local";
+  const target = isCloudRuntime(stage.runtime) ? cloudLabel(stage.runtime) : "the local runtime";
+  if (uncollectable) return `${held}, and retry-stage cannot collect it: ${uncollectable}. ${
+    moved ? `To give the ${work} up, run retry-stage: it starts a new attempt on ${target}`
+      : taskId ? "To give the task up, move the stage to another runtime with override-stage, then run retry-stage"
+        : "resolve-decision gives the submission up"}`;
+  const onHead = `the lane worktree must sit on ${headSha} for that, so keep the new commit on another branch until then`;
+  if (moved) return `${held}, and the stage has moved to ${target}: retry-stage would now give the ${work} up, ignore its result and start a new attempt on ${target}. To collect it, first return the stage to ${label} with override-stage, then run retry-stage; ${onHead}`;
+  return `${held}; publishing another head would leave its result impossible to collect. Run retry-stage first, so the original task is collected; ${onHead}${
+    taskId ? "" : ". If the outcome stays unknown, resolve-decision gives the submission up"}`;
 }
 
 function continuesFailedHead(stage: PipelineStage): boolean {
@@ -5932,23 +5945,22 @@ function continuesFailedHead(stage: PipelineStage): boolean {
 }
 
 const READ_ONLY_HEAD_WAY = "This stage is read-only and settles only on the accepted head, so a commit made on top of it cannot be published for a retry. Move the lane worktree back to the accepted head before retrying, and make the change in a read-write stage.";
+const FAILED_HEAD_PUBLISHER_REFUSAL = "only the pipeline creator conversation, the project's current designated seat, or a direct user action can publish the head of a stage that did not pass";
 const CONTINUATION_PUBLICATION_UNSETTLED = "the failed stage's head is still being published for its retry; wait for that publication to settle, then retry";
 const FAILED_HEAD_CONTINUATION_WAY = "To continue a failed stage's committed work in Cloud, publish its clean worktree HEAD with pipeline_action publish and acceptedSha set to that commit (the lane's creator, its project's seat or the operator), wait for the publication to settle, then retry-stage.";
 
-/** The accepted-head start a new Cloud attempt takes: the head an authorized
+/** The accepted-head start a new Cloud attempt takes: a head an authorized
     requester published for this stage after a failed attempt, while the lane
     still holds the accepted head it was built on and the worktree sits on it.
+    A later request the remote refused does not hide an earlier published head;
+    the preflight still requires the remote to hold the one the worktree is on.
     Anything else starts from the accepted head as before. */
 function cloudContinuationOf(pipeline: Pipeline, stage: PipelineStage, currentHead: string | null): NonNullable<CloudStageAttempt["continuedFrom"]> | null {
   if (!continuesFailedHead(stage)) return null;
-  const attempts = runFor(pipeline, stage.id)?.attempts ?? [];
-  for (let index = attempts.length - 1; index >= 0; index--) {
-    const continuation = attempts[index]!.headContinuation;
-    if (!continuation) continue;
-    if (continuation.parentSha !== pipeline.lastPassedCommit || continuation.sha === pipeline.lastPassedCommit) return null;
-    return currentHead === continuation.sha ? { sha: continuation.sha, parentSha: continuation.parentSha, attempt: attempts[index]!.n } : null;
-  }
-  return null;
+  if (!currentHead || currentHead === pipeline.lastPassedCommit) return null;
+  const source = runFor(pipeline, stage.id)?.attempts.findLast((attempt) => headContinuationsOf(attempt)
+    .some((item) => item.sha === currentHead && item.parentSha === pipeline.lastPassedCommit));
+  return source ? { sha: currentHead, parentSha: pipeline.lastPassedCommit, attempt: source.n } : null;
 }
 
 /** The head the lane branch already holds on the remote for a failed attempt,
@@ -18961,6 +18973,7 @@ async function applyPipelinePatch(
     // start of a Cloud retry, never accepted as passed or reviewed.
     const failedContinuation = moved && req.acceptedSha !== undefined && !custodyAcceptance
       ? failedStageContinuationAttempt(pipeline) : null;
+    let continuationRemoteSha = pipeline.publishedCommit;
     if (moved || custodyAcceptance) {
       if (!custodyAcceptance && !failedContinuation && (!awaitingPassedPublication(pipeline) || pipeline.state !== "needs_decision")) {
         return { error: cloudCustodyPublicationRefusal(pipeline) ?? `accepting a moved head requires a parked passed stage in committing. ${
@@ -18970,7 +18983,7 @@ async function applyPipelinePatch(
         return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can accept a head whose commit custody was refused", status: 403 };
       }
       if (failedContinuation && !mayAnswerPipelineDecision(pipeline, actor, "decision")) {
-        return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can publish the head of a stage that did not pass", status: 403 };
+        return { error: FAILED_HEAD_PUBLISHER_REFUSAL, status: 403 };
       }
       if (!/^[0-9a-f]{40}$/i.test(accepted)) return { error: "publication requires an exact accepted SHA", status: 400 };
       const head = await currentPipelineBranchHead(pipeline, ports.exec);
@@ -18990,6 +19003,13 @@ async function applyPipelinePatch(
       if (failedContinuation) {
         const abandoned = await abandonedPublishedHead(pipeline, accepted, ports.exec);
         if (abandoned) return { error: abandonedHeadWay(abandoned), status: 409 };
+        const unconfirmed = unconfirmedContinuationBefore(pipeline, failedContinuation, accepted);
+        if (unconfirmed) {
+          const remote = await readRemotePipelineBranch(pipeline, ports.exec, "reading the remote lane branch");
+          if (!remote.ok) return { error: `cannot confirm whether ${unconfirmed}, requested for this attempt before, reached the remote lane branch, so nothing was published: ${
+            redactBounded(remote.error, 1000)}. Repeat publish when the remote answers`, status: 409 };
+          continuationRemoteSha = remote.sha;
+        }
       }
     }
     if (moved && !custodyAcceptance && !failedContinuation) {
@@ -19018,18 +19038,23 @@ async function applyPipelinePatch(
       const ownerError = current.delivery && deliveryOwnerError(current, pipelineDeliveryLookup({ ...current.delivery.target, active: true }));
       if (ownerError) return { error: ownerError, status: 409 };
       if (failedContinuation) {
+        // The lane's creator or seat can change while git verifies the head.
+        if (!mayAnswerPipelineDecision(current, actor, "decision")) return { error: FAILED_HEAD_PUBLISHER_REFUSAL, status: 403 };
         const stageAttempt = failedStageContinuationAttempt(current);
         if (!stageAttempt || stageAttempt.n !== failedContinuation.n || stageAttempt.launchId !== failedContinuation.launchId
-          || current.lastPassedCommit !== pipeline.lastPassedCommit || !current.delivery) {
+          || current.lastPassedCommit !== pipeline.lastPassedCommit || !current.delivery
+          // An earlier push that settled meanwhile can have landed after the remote was read.
+          || current.delivery.operation?.state !== pipeline.delivery?.operation?.state) {
           return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
         }
         if (current.delivery.operation?.state === "pending") return { error: "another publication is already reserved for this lane; wait for it to settle", status: 409 };
         // Custody of the head, not acceptance: the verdict, lastPassedCommit
         // and the parked state stay as they are, and the provenance is recorded.
         const parkedReason = parkedReasonBeforeContinuation(current, stageAttempt);
+        const published = publishedContinuationBefore(stageAttempt, accepted, continuationRemoteSha);
         stageAttempt.headContinuation = { sha: accepted, parentSha: current.lastPassedCommit, at: ports.now(),
           by: actor?.kind === "agent" ? "agent" : "operator", ...(actor?.kind === "agent" && actor.conversationId ? { conversationId: actor.conversationId } : {}),
-          ...(parkedReason ? { parkedReason } : {}) };
+          ...(parkedReason ? { parkedReason } : {}), ...(published ? { published } : {}) };
         current.stateDetail = PUBLICATION_PENDING_DETAIL;
         deliveryJournal(current, "recovery", `publishing the head ${accepted} of stage attempt ${stageAttempt.n} that did not pass, as the start of a Cloud retry; it is not accepted or reviewed and the accepted head stays ${current.lastPassedCommit}`,
           actor?.kind === "agent" ? actor.conversationId : null);

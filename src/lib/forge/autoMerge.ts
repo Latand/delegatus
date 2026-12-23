@@ -23,6 +23,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import { ForgeAppWriteRefused, ForgeAppTokenSource, mintForgeAppToken, forgeAppWriter, forgeWriter, type ForgeAppWriter } from "./appWrite";
 import { failEdgeExhaustion, passedBudgetFix } from "@/lib/pipelines/failEdgeBudget";
+import { headContinuationsOf } from "@/lib/pipelines/headContinuation";
 import { isReviewGate } from "@/lib/roles/sizing";
 import { hasLaterArchivedDeliveryOwner, loadArchivedPipelinesForOwnership, loadPipelinesForList, loadPipelinesForListAsync, loadPipelinesForTasks, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
 import { openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
@@ -698,7 +699,7 @@ function publishedHeadAccepted(pipeline: Pipeline): boolean {
   if (!published) return false;
   if (published === pipeline.lastPassedCommit || published === headBeforeLocalOutput(pipeline)) return true;
   return pipeline.state === "completed" && (published === reviewedHead(pipeline)
-    || !pipeline.runs.some((run) => run.attempts.some((attempt) => attempt.headContinuation?.sha === published)));
+    || !pipeline.runs.some((run) => run.attempts.some((attempt) => headContinuationsOf(attempt).some((item) => item.sha === published))));
 }
 
 /** A terminal declared-output commit can remain local. The same proof admits

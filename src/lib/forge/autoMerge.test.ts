@@ -2069,13 +2069,15 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
   });
 
   test.each([
-    ["nothing accepted it", null, true],
-    ["a passed review judged it", HEAD_X, false],
-  ] as const)("a completed lane still on a failed attempt's published head: %s", async (_name, reviewed, draft) => {
+    ["nothing accepted it", null, true, false],
+    ["a passed review judged it", HEAD_X, false, false],
+    ["the remote refused a later one", null, true, true],
+  ] as const)("a completed lane still on a failed attempt's published head: %s", async (_name, reviewed, draft, superseded) => {
     const record = lane("completed-failed-head");
     record.baseBranch = "main";
     record.delivery = completedDelivery(record);
-    record.runs[0]!.attempts[0]!.headContinuation = { sha: HEAD_X, parentSha: HEAD_A, at: iso(T0), by: "operator" };
+    const published = { sha: HEAD_X, parentSha: HEAD_A, at: iso(T0), by: "operator" as const };
+    record.runs[0]!.attempts[0]!.headContinuation = superseded ? { ...published, sha: "9".repeat(40), published } : published;
     if (reviewed) record.runs[1]!.attempts[0]!.reviewHeadSha = reviewed;
     // A later stage moved the accepted head, so the parent no longer matches.
     record.lastPassedCommit = HEAD_B;

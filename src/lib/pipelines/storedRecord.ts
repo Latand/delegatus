@@ -223,8 +223,9 @@ function isSuspensionHold(value: unknown): boolean {
     && (hold.observedAt === null || typeof hold.observedAt === "string" && Number.isFinite(Date.parse(hold.observedAt)));
 }
 
-/** The continuation custody a failed attempt records when its head is published. */
-function isHeadContinuation(value: unknown): boolean {
+/** The continuation custody a failed attempt records when its head is published,
+    with the head published before it when there was one. */
+function isHeadContinuation(value: unknown, nested = false): boolean {
   if (value === undefined) return true;
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
@@ -232,7 +233,8 @@ function isHeadContinuation(value: unknown): boolean {
     && typeof row.at === "string" && Number.isFinite(Date.parse(row.at))
     && (row.by === "operator" || row.by === "agent")
     && (row.conversationId === undefined || typeof row.conversationId === "string")
-    && (row.parkedReason === undefined || typeof row.parkedReason === "string");
+    && (row.parkedReason === undefined || typeof row.parkedReason === "string")
+    && (row.published === undefined || !nested && isHeadContinuation(row.published, true));
 }
 
 /** New optional cleanup checkpoints keep legacy repair rows readable. */

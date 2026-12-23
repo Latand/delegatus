@@ -216,10 +216,26 @@ committed work. The supported route is explicit:
    its Cloud execution (a task that was not collected, for example after the time
    limit, or a submission whose outcome is unknown) the request answers 409: that
    work is bound to the head it started from and can no longer be collected once
-   the remote branch moves. Run `retry-stage` first, with the lane worktree on
-   that head, so the original task is collected. When `retry-stage` itself says
-   that the task cannot be collected, give it up with `override-stage` to another
-   runtime and then `retry-stage`.
+   the remote branch moves. The refusal names the way on, which depends on what
+   `retry-stage` would do next:
+   - A task on the runtime that owns it: run `retry-stage` first, with the lane
+     worktree on that head, so the original task is collected. When it cannot be
+     collected any more, give it up with `override-stage` to another runtime and
+     then `retry-stage`.
+   - A task whose stage was moved to another runtime: `retry-stage` now abandons
+     the task, ignores its result and starts a new attempt there. To collect it,
+     return the stage to its original runtime with `override-stage` first.
+   - A Codex Cloud submission that returned no task id: Delegatus cannot look it
+     up, and `retry-stage` refuses it on every runtime. Look in Codex Cloud for a
+     task started from that head and commit any work needed from it in the lane
+     worktree. Then `skip-stage` accepts the committed head without a verdict and
+     leaves the stage, or `close` ends the lane.
+   - A Claude Cloud submission with an unknown outcome gets one lookup. While it
+     is unspent, `retry-stage` makes it. Afterwards `resolve-decision` gives the
+     submission up; so does `retry-stage` once the stage was moved to local.
+
+   The requester's right to publish is checked again when the request is
+   recorded, so a creator replaced during the Git checks publishes nothing.
 3. When the publication has settled, call `retry-stage`. Until then
    `retry-stage` and `resolve-decision` answer 409, because replacing the parked
    attempt would cancel the push. Call `override-stage` before `publish` or after
@@ -230,7 +246,14 @@ committed work. The supported route is explicit:
 The publication changes custody of a head and nothing else. `lastPassedCommit`,
 the attempt's fail verdict and the parked state stay as they were, and the head
 is recorded on that attempt as `headContinuation` (SHA, the accepted head it was
-built on, time, requester kind and the reason the stage was parked). While the
+built on, time, requester kind and the reason the stage was parked). A second
+request for the same attempt keeps the head the remote already holds under
+`published`: when the remote refuses the new one, resetting the lane worktree to
+the published head and `retry-stage` still continue from it. A push can land and
+still be recorded as failed because its reply was lost, so a request that follows
+an unconfirmed one reads the remote branch first and keeps the head found there.
+When the remote cannot be read, that request answers 409 and changes nothing;
+repeat it when the remote answers. While the
 push runs the lane says so; when it settles, also after a Viewer restart, the
 lane shows its own reason again, and a push that did not land names its cause
 first. Asking again retries it. When another lane takes the branch over before

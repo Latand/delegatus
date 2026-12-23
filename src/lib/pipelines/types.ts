@@ -558,7 +558,10 @@ export type PipelineStageAttempt = {
       stays at `parentSha`, and nothing here counts as reviewed. */
   headContinuation?: { sha: string; parentSha: string; at: string; by: "operator" | "agent"; conversationId?: string;
     /** Why the stage was parked, restored to `stateDetail` once the publication settles. */
-    parkedReason?: string };
+    parkedReason?: string;
+    /** The head of this attempt the remote lane branch already held when this
+        one was requested. It stays a start for a retry if this one never lands. */
+    published?: Omit<NonNullable<PipelineStageAttempt["headContinuation"]>, "published"> };
   /** Automatic retries of a publication the stage cannot have caused to fail:
       a refusal of an unchanged head, or a push interrupted before it landed.
       Each failed operation is counted once; `exhausted` waits for an explicit
