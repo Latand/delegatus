@@ -4669,9 +4669,10 @@ function awaitingTurnDetail(effect: DeliveryEffect, host: EngineHost, health: Ho
   /* A send this host would read at its next tool boundary, had it the
      capability, also names what keeps the host from it: a stage can stay in
      one turn for hours, and its sender reads this on the receipt. Waits the
-     route itself explains (an answer, an explicit next turn, a seat inbox, a
-     relay hold) keep their own reason alone. */
-  const hostHold = health.status !== "attention" && !route.seatInbox && !route.relay
+     route itself explains (an answer, an explicit next turn, a relay hold) keep
+     their own reason alone. A seat inbox waits only while the host has no such
+     capability, so its receipt names the cause too. */
+  const hostHold = health.status !== "attention" && !route.relay
     && effect.kind === "send" && effect.turnId !== null && effect.policy !== "context-or-queue" && !effect.onlyIfIdle
     && host.sendWaitsForRunningTurn === true && typeof host.midTurnInputUnavailable === "string" && host.midTurnInputUnavailable
     ? `; ${host.midTurnInputUnavailable}` : "";

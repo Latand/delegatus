@@ -212,7 +212,7 @@ hook's `types`, `eslint`, `touched tests`, `Linux tests`, `Linux backend` and
 (`scripts/dg-run-step.ts`, §8.15) and never fall back here.
 The privacy scan of the SSH client runs on the capture first, and its refusal
 sends nothing. Each launch passes dg-run an explicit `--queue-timeout` sized
-from the runner's reported queue depth (10 to 45 minutes) and a `--timeout`
+from the runner's reported queue depth (10 to 90 minutes) and a `--timeout`
 from what is left of the publication deadline. The queue wait is credited to
 the CPU wait ledgers like a CPU admission wait, so it never shortens the run.
 Without a remote verdict a step ends with `gate-runner: no
@@ -452,6 +452,13 @@ an issue adds a case to it:
 The committed `evidence/**/*.json` files are the record and stay, including the
 ones whose driver is gone. Do not name a new file after your issue number; a
 driver whose only caller is the issue that wrote it is dead the day it merges.
+
+A frame reaches a public pull request only when a driver recorded taking it
+from a fixture (`docs/design/pull-request-frames.md`). Keep `LLV_EVIDENCE_DIR`
+set while a driver runs, list its files unchanged, launch browsers through the
+harness's `caseChromium`, and pass `outsideData: true` to
+`serveEvidenceFixture` when a case fills the fixture from a file outside the
+repository. New drivers are listed in `scripts/capture-drivers.json`.
 
 A visual critic frames product screens through the kanban board driver
 (`src/components/kanban/kanbanBoard.browser.test.tsx`), the conversation-window

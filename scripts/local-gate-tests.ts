@@ -11,6 +11,7 @@ import { cacheDirectory, checkInputEnvironment, environmentFingerprint, fileFing
 import { decisiveRefusal } from "../src/lib/pipelines/publication";
 import { registrationFingerprints } from "./test-registration-evidence";
 import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
+import { OWNED_PROCESS_REPORT } from "../src/lib/testing/ownedProcessReport";
 import { ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
 import { claimDescendantTestSlots, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, effectiveTestRunnerCap, TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 
@@ -863,6 +864,10 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
       const cause = error instanceof Error ? error.message : String(error);
       if (cleanupFailure) {
         options.log(singleTestLine(`touched-tests: ${label}: ${file}: ${cleanupFailure}`));
+        // The refusal carries PIDs only. Name what they were, while the log
+        // of the run that owned them still exists.
+        const named = new Set(normalizePaths(`${runner}\n${output}`, workingRoot).split("\n").filter(line => line.startsWith(OWNED_PROCESS_REPORT)));
+        for (const line of [...named].slice(0, 20)) options.log(singleTestLine(`touched-tests: ${label}: ${file}: ${line}`));
         throw new Error(`${label}: ${singleTestLine(file)}: owned cleanup refused\nNEW ${singleTestLine(file)}: <ownership error> ${singleTestLine(cleanupFailure)}`);
       }
       failures.push({ file, suite: "", kind: "error", name: `${RUNNER_ERROR}runner did not finish (${result.signalCode ?? exitCode}): ${normalizePaths(cause, workingRoot)}`

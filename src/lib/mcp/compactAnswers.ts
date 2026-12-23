@@ -260,6 +260,10 @@ export function pipelineStageRead(pipeline: Pipeline, stageId: string, attempt?:
       findings: verdict?.findings ?? [],
       summary: cloud ? cloud.summary : clampChars(selected.report?.summary ?? null, SUMMARY_CHARS),
       result: cloud ? cloud.result : result !== null && result.length > 160 ? clampChars(result, 159) : result,
+      ...(cloud?.resultUnsettled ? { resultUnsettled: true } : {}),
+      ...(cloud?.diffSaved ? { diffSaved: true } : {}),
+      ...(cloud?.remoteTurn ? { remoteTurn: cloud.remoteTurn } : {}),
+      ...(cloud?.custodyReleased ? { custodyReleased: cloud.custodyReleased } : {}),
       decisionRequested: selected.decisionRequested === true,
       /* Findings handed to the fix stage after the budget was spent and never
          re-reviewed (#1868). */
