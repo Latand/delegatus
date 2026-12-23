@@ -12,7 +12,7 @@ test.each([100, 50_000])("due selection seeks past the cursor without statistics
     db.exec(`CREATE TABLE state_rows (
       collection TEXT, row_key TEXT, row_order INTEGER, row_revision INTEGER, value_json TEXT
     );
-    CREATE TABLE pipeline_controller_work (row_key TEXT);`);
+    CREATE TABLE pipeline_controller_work (kind TEXT, row_key TEXT);`);
     installPipelineControllerSchedule(db, process.env.TMPDIR!);
     const insert = db.query("INSERT INTO pipeline_tick_work VALUES (?, ?, 1, ?, ?, 0)");
     db.transaction(() => {
@@ -61,7 +61,7 @@ test("the handoff index restores capped, ordered waits from existing rows and fo
     db.exec(`CREATE TABLE state_rows (
       collection TEXT, row_key TEXT, row_order INTEGER, row_revision INTEGER, value_json TEXT
     );
-    CREATE TABLE pipeline_controller_work (row_key TEXT);`);
+    CREATE TABLE pipeline_controller_work (kind TEXT, row_key TEXT);`);
     const insert = db.query("INSERT INTO state_rows VALUES ('pipelines', ?, 1, 1, ?)");
     const row = (since: string) => ({ state: "running", cursor: { state: "committing" }, stateDetail: prefix + since });
     insert.run("younger", JSON.stringify(row(younger)));
@@ -167,9 +167,12 @@ test("provisioning priority is capped per pass and skips parked, excluded, hidde
     const first = fixture.store.pipelineTickWork(base, ["p-excluded"], 4);
     expect(first.slice(0, 2).map(row => row.row_key)).toEqual(["p-due-1", "p-due-2"]);
     expect(first.slice(0, 2).every(row => row.priority === "provisioning")).toBe(true);
+    // The lane whose first stage already runs is due as a running lane.
+    expect(first[2]).toMatchObject({ row_key: "p-started", priority: "running" });
     // The ordinary walk keeps the rest of the pass, so the backlog still moves.
-    expect(first.slice(2).map(row => row.row_key).every(key => key.startsWith("done-"))).toBe(true);
-    expect(first.slice(2).some(row => row.priority)).toBe(false);
+    expect(first).toHaveLength(4);
+    expect(first[3]!.row_key).toStartWith("done-");
+    expect(first[3]!.priority).toBeUndefined();
     for (const row of first) await fixture.store.recordPipelineTickSelection(row, base);
     for (const row of first.slice(0, 2)) await fixture.store.acknowledgePipelineTick(row, -1, base + 5_000);
     const second = fixture.store.pipelineTickWork(base, ["p-excluded"], 4);
@@ -181,5 +184,55 @@ test("provisioning priority is capped per pass and skips parked, excluded, hidde
       expect(fixture.store.pipelineTickWork(now, ["p-excluded"], 4)
         .filter(row => row.priority === "provisioning" && never.includes(row.row_key))).toEqual([]);
     }
+  } finally { fixture.cleanup(); }
+});
+
+test("a running lane whose check is due is served in the next pass behind an overdue backlog, from a reopened store", async () => {
+  const base = 1_800_000_000_000;
+  const lanes: ProvisioningLane[] = [1, 2].map(n => ({ id: `zz-running-${n}`, createdAt: "2026-12-18T00:00:01.000Z", state: "running", runs: [] }));
+  const fixture = await provisioningBacklog(lanes, 300, base);
+  try {
+    const store = new SqliteStateCollection<ProvisioningLane>(fixture.filename, { collection: "pipelines", schemaVersion: 1,
+      busyMessage: "busy", key: row => row.id, decode: raw => raw as ProvisioningLane, clone: row => structuredClone(row) });
+    const served = new Map<string, number[]>(lanes.map(lane => [lane.id, []]));
+    const backlog = new Set<string>();
+    for (let now = base; now < base + 120_000; now += 1_000) {
+      const pass = store.pipelineTickWork(now, [], 4);
+      expect(pass.filter(row => row.priority === "running").length).toBeLessThanOrEqual(1);
+      for (const work of pass) {
+        const before = work.priority === "running" ? fixture.cursors() : null;
+        await store.recordPipelineTickSelection(work, now);
+        if (before) expect(fixture.cursors()).toEqual(before);
+        served.get(work.row_key)?.push(now);
+        if (work.row_key.startsWith("done-")) backlog.add(work.row_key);
+        await store.acknowledgePipelineTick(work, -1, now + 30_000);
+      }
+    }
+    for (const times of served.values()) {
+      expect(times.length).toBeGreaterThan(0);
+      expect(times[0]! - base).toBeLessThanOrEqual(1_000);
+      // Due again thirty seconds later, and served then instead of after the whole walk.
+      for (const [index, time] of times.slice(1).entries()) expect(time - times[index]!).toBeLessThanOrEqual(32_000);
+    }
+    expect(backlog.size).toBeGreaterThan(200);
+  } finally { fixture.cleanup(); }
+});
+
+test("a running lane that never finishes its pass lets its running peers through", async () => {
+  const base = 1_800_000_000_000;
+  const lanes: ProvisioningLane[] = ["stuck", "peer-1", "peer-2"].map(id => ({ id, createdAt: "2026-12-18T00:00:01.000Z", state: "running", runs: [] }));
+  const fixture = await provisioningBacklog(lanes, 20, base);
+  try {
+    const picks: string[] = [];
+    for (let now = base; now < base + 4_000; now += 1_000) {
+      const [work] = fixture.store.pipelineTickWork(now, [], 4);
+      expect(work!.priority).toBe("running");
+      picks.push(work!.row_key);
+      await fixture.store.recordPipelineTickSelection(work!, now);
+      if (work!.row_key !== "stuck") await fixture.store.acknowledgePipelineTick(work!, -1, now + 30_000);
+    }
+    expect(new Set(picks.slice(0, 3))).toEqual(new Set(["stuck", "peer-1", "peer-2"]));
+    expect(picks[3]).toBe("stuck");
+    expect(fixture.store.pipelineTickWork(base + 5_000, ["stuck"], 4).some(row => row.priority)).toBe(false);
   } finally { fixture.cleanup(); }
 });

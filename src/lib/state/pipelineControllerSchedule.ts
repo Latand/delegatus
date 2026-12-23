@@ -90,7 +90,7 @@ export function installPipelineControllerSchedule(db: Database, directory: strin
 /** `priority` marks a row selected ahead of the walks; its selection leaves
  * the walk cursors where they were. */
 export type PipelineTickWork = { row_key: string; row_order: number; generation: number; attempt_cursor: number; dirty: number; due_at: number;
-  priority?: "provisioning" };
+  priority?: "provisioning" | "running" };
 
 /** Provisioning lanes whose job retry or step deadline has come, served
  * ahead of the walks. A lane before its first attempt bounds each wait by its
@@ -112,6 +112,21 @@ function dueProvisioningWork(db: Database, now: number, excluded: readonly strin
     .map(row => ({ ...row, priority: "provisioning" as const }));
 }
 
+/** The longest-overdue running lane, served ahead of the walks. Only these
+ * lanes have a stage whose finished turn or expired wait is still unread, and
+ * the due walk serves them in turn with every finished lane awaiting archive,
+ * so a large backlog delays a settlement by the whole walk. One per pass, and
+ * selecting it moves it behind its running peers, so a lane that keeps losing
+ * its pass deadline holds none of them back. Dirty lanes have their own walk. */
+function dueRunningWork(db: Database, now: number, excluded: readonly string[]): PipelineTickWork[] {
+  return db.query<PipelineTickWork, [number, string]>(`SELECT w.* FROM pipeline_controller_work r
+    JOIN pipeline_tick_work w ON w.row_key=r.row_key
+    WHERE r.kind='running' AND w.dirty=0 AND w.due_at<=?
+      AND w.row_key NOT IN (SELECT value FROM json_each(?))
+    ORDER BY w.due_at,w.row_order,w.row_key LIMIT 1`).all(now, JSON.stringify(excluded))
+    .map(row => ({ ...row, priority: "running" as const }));
+}
+
 /** Reserve capacity for the fair walk even under continuous dirty writes.
  * It also covers runtime/account events that do not write a pipeline row. */
 export function selectPipelineTickWork(db: Database, now: number, excluded: readonly string[], limit: number, preferred: readonly string[] = []): PipelineTickWork[] {
@@ -123,10 +138,9 @@ export function selectPipelineTickWork(db: Database, now: number, excluded: read
     return [...ready, ...selectPipelineTickWork(db, now, [...excluded, ...ready.map(row => row.row_key)], limit - ready.length)];
   }
   const provisioning = dueProvisioningWork(db, now, excluded, Math.min(PROVISIONING_PRIORITY_PER_PASS, limit - 1));
-  if (provisioning.length) {
-    return [...provisioning, ...selectPipelineWalk(db, now, [...excluded, ...provisioning.map(row => row.row_key)], limit - provisioning.length)];
-  }
-  return selectPipelineWalk(db, now, excluded, limit);
+  const priority = [...provisioning, ...(limit - provisioning.length > 1
+    ? dueRunningWork(db, now, [...excluded, ...provisioning.map(row => row.row_key)]) : [])];
+  return [...priority, ...selectPipelineWalk(db, now, [...excluded, ...priority.map(row => row.row_key)], limit - priority.length)];
 }
 
 function selectPipelineWalk(db: Database, now: number, excluded: readonly string[], limit: number): PipelineTickWork[] {

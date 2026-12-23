@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,7 @@ const { createPipelineFromRequest, reportStageCompletion, tickPipelines } = awai
 const { durableStageTurnEvidence } = await import("./durableEvidence");
 const { loadPipelines, savePipelines } = await import("./store");
 const { registerPipelineTick } = await import("./controllerSignal");
+const { tickPipelinesController } = await import("./controllerPass");
 type PipelinePorts = import("./engine").PipelinePorts;
 
 /* A tick this suite did not ask for must never reach the real ports. */
@@ -464,10 +466,156 @@ test("an idle agent after a recorded task completion says it waits for the next 
   h.advance(2_000);
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.stateDetail).toBe("waiting: background work has ended; waiting for the agent's next turn and stage_report");
+  expect(loadPipelines()[0]!.stateDetail).toStartWith("waiting: background work has ended; waiting for the agent's next turn and stage_report");
   expect(attempt().verdictRecovery).toBeUndefined();
-  expect(attempt().backgroundWait).toBeUndefined();
+  expect(attempt().backgroundWait?.tasks).toEqual([]);
   expect(h.requests).toEqual([]);
+});
+
+test("an agent that takes no turn after its background work ended parks the lane, and its later report still settles", async () => {
+  const h = harness();
+  await runningStage(h);
+  append(records.backgroundStart(h.now() + 2_000), records.endTurn(h.now() + 3_000, "Waiting."));
+  h.advance(10_000);
+  await tickPipelines([], h.ports);
+  append(records.notification(h.now() + 1_000, TASK_ID, "completed"));
+  await tickAcross(h, 59 * 60_000, 60_000);
+  expect(loadPipelines()[0]!.state).toBe("running");
+  await tickAcross(h, 3 * 60_000, 60_000);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
+  expect(attempt().completedAt ?? null).toBeNull();
+  expect(h.stops).toEqual([]);
+
+  h.setHead(STAGE_HEAD);
+  expect((await reportStageCompletion({ verdict: "pass", summary: "The check finished." }, agent, h.ports)).report?.verdict.status).toBe("pass");
+  append(records.endTurn(h.now() + 1_000, "The check finished."));
+  h.advance(2_000);
+  await tickPipelines([], h.ports);
+  expect(attempt().verdict?.status).toBe("pass");
+});
+
+/** The incident's shape: two commands in the background, the first notice as
+    an ordinary prompt, a compaction, then the second notice queued into the
+    turn that files the report. */
+function compactedWait(now: number) {
+  const second = "bqx7task2";
+  const queued = records.notification(now + 60_000, second, "completed", "toolu_bg_start_2")[2] as { message: { content: string } };
+  return {
+    open: [records.backgroundStart(now + 1_000), records.backgroundStart(now + 2_000, second, "toolu_bg_start_2"),
+      records.endTurn(now + 3_000, "Both checks are running.")],
+    firstNotice: [records.notification(now + 30_000, TASK_ID, "completed"),
+      { type: "system", subtype: "compact_boundary", timestamp: iso(now + 40_000), content: "Conversation compacted", compactMetadata: { trigger: "auto", preTokens: 150_000 } },
+      { type: "user", timestamp: iso(now + 40_001), isCompactSummary: true, isVisibleInTranscriptOnly: true,
+        message: { role: "user", content: `The first check passed; ${second} is still running.` } },
+      records.toolUse(now + 50_000, "toolu_read", "Read", { file_path: "notes.md" }),
+      records.toolResult(now + 50_100, "toolu_read", "notes", {})],
+    finish: [{ type: "queue-operation", operation: "enqueue", timestamp: iso(now + 60_000), content: queued.message.content },
+      { type: "queue-operation", operation: "remove", timestamp: iso(now + 60_100) },
+      { type: "attachment", timestamp: iso(now + 60_100), attachment: { type: "queued_command", prompt: queued.message.content, commandMode: "task-notification" } },
+      records.toolUse(now + 61_000, "toolu_report", "mcp__viewer__stage_report", { verdict: "pass" })],
+    end: [records.toolResult(now + 63_000, "toolu_report", "recorded", {}), records.endTurn(now + 64_000, "Both checks passed.")],
+  };
+}
+
+test.each([["before", 60_000], ["long after", 90 * 60_000]] as const)(
+  "a stage whose compacted transcript heard both tasks end settles on its report when the lane is next read %s the wait's deadline", async (_when, late) => {
+    const h = harness();
+    await runningStage(h);
+    const shape = compactedWait(h.now());
+    append(...shape.open);
+    h.advance(10_000);
+    await tickPipelines([], h.ports);
+    expect(attempt().backgroundWait?.tasks).toHaveLength(2);
+    append(...shape.firstNotice);
+    h.advance(45_000);
+    await tickPipelines([], h.ports);
+    expect(attempt().state).toBe("running");
+    append(...shape.finish);
+    h.advance(7_000);
+    h.setHead(STAGE_HEAD);
+    expect((await reportStageCompletion({ verdict: "pass", summary: "Both checks passed." }, agent, h.ports)).report?.verdict.status).toBe("pass");
+    append(...shape.end);
+    // No pass has looked at the lane since the wait was written.
+    h.advance(late);
+    await tickPipelines([], h.ports);
+    expect(attempt().verdict?.status).toBe("pass");
+    expect(attempt().backgroundWait).toBeUndefined();
+  });
+
+test.each(["unreadable transcript", "stale open-turn scan"] as const)("an expired wait moves the lane past an %s", async (obstacle) => {
+  const h = harness();
+  await runningStage(h);
+  append(records.backgroundStart(h.now() + 2_000), records.endTurn(h.now() + 3_000, "Waiting for the check."));
+  h.advance(10_000);
+  await tickPipelines([], h.ports);
+  const scan = obstacle === "stale open-turn scan"
+    ? [{ path: transcript, root: "claude-projects", name: path.basename(transcript), project: "viewer", title: "stage", engine: "claude", kind: "session",
+        fmt: "claude", parent: null, mtime: 1, size: 1, activity: "live", activityReason: "jsonl_turn_open", proc: null, pid: null, model: null,
+        pendingQuestion: null, waitingInput: null } as never]
+    : [];
+  if (obstacle === "unreadable transcript") h.ports.durableTurnEvidence = async () => null;
+  h.advance(30 * 60_000);
+  await tickPipelines(scan, h.ports);
+  expect(loadPipelines()[0]!.state).toBe("running");
+  h.advance(31 * 60_000);
+  await tickPipelines(scan, h.ports);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
+  expect(attempt().completedAt ?? null).toBeNull();
+  expect(h.stops).toEqual([]);
+
+  /* The same agent can still finish: its report reopens the attempt. */
+  h.ports.durableTurnEvidence = durableStageTurnEvidence;
+  append(records.notification(h.now() + 1_000, TASK_ID, "completed"));
+  h.advance(2_000);
+  expect((await reportStageCompletion({ verdict: "pass", summary: "Finished." }, agent, h.ports)).report?.verdict.status).toBe("pass");
+  expect(attempt().state).toBe("running");
+});
+
+test("the controller's next visit to a waiting lane is its wait's deadline, and that visit parks it", async () => {
+  const h = harness();
+  await runningStage(h);
+  append(records.backgroundStart(h.now() + 2_000), records.endTurn(h.now() + 3_000, "Waiting."));
+  h.advance(10_000);
+  await tickPipelinesController([], h.ports);
+  const until = Date.parse(attempt().backgroundWait!.until);
+  h.advance(until - h.now() - 5_000);
+  await tickPipelinesController([], h.ports);
+  const db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"), { readonly: true });
+  try { expect(db.query("SELECT due_at,dirty FROM pipeline_tick_work").all()).toEqual([{ due_at: until, dirty: 0 }]); }
+  finally { db.close(); }
+  h.advance(5_000);
+  await tickPipelinesController([], h.ports);
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
+});
+
+test("one unreadable read at an expired wait does not park work a second read can see", async () => {
+  const h = harness();
+  await runningStage(h);
+  append(records.backgroundStart(h.now() + 2_000), records.endTurn(h.now() + 3_000, "Waiting."));
+  h.advance(10_000);
+  await tickPipelines([], h.ports);
+  append(records.notification(h.now() + 1_000, TASK_ID, "completed"), records.toolUse(h.now() + 3_000, "toolu_next", "Read", { file_path: "notes.md" }));
+  let reads = 0;
+  h.ports.durableTurnEvidence = async (...args) => ++reads === 1 ? null : durableStageTurnEvidence(...args);
+  h.advance(61 * 60_000);
+  await tickPipelines([], h.ports);
+  expect(reads).toBeGreaterThan(1);
+  expect(loadPipelines()[0]!.state).toBe("running");
+});
+
+test("an expired wait never settles or parks an agent the scan and transcript both show at work", async () => {
+  const h = harness();
+  await runningStage(h);
+  append(records.backgroundStart(h.now() + 2_000), records.endTurn(h.now() + 3_000, "Waiting."));
+  h.advance(10_000);
+  await tickPipelines([], h.ports);
+  h.advance(61 * 60_000);
+  append(records.notification(h.now() - 20_000, TASK_ID, "completed"),
+    records.endTurn(h.now() - 15_000, fenced("pass")), records.prompt(h.now() - 10_000, "One more check"),
+    records.toolUse(h.now() - 5_000, "toolu_next", "Read", { file_path: "notes.md" }));
+  await tickPipelines([], h.ports);
+  expect(attempt()).toMatchObject({ state: "running" });
+  expect(attempt().verdict ?? null).toBeNull();
 });
 
 test("the generation is checked again after resolving the parked report under the mutation lease", async () => {
