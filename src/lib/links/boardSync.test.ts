@@ -1263,9 +1263,9 @@ test("an in-flight placeholder repair keeps the source's concurrent title and de
 
   await request(source, "/test/hold-sync?side=task-response");
   const inFlight = fetch(`${receiver}/api/links/peers/${peerId}`, { method: "POST" });
-  for (let attempt = 0; attempt < 100; attempt++) {
+  // On a busy machine the first page takes seconds: its worker starts first.
+  for (const deadline = Date.now() + 20_000; Date.now() < deadline; await Bun.sleep(10)) {
     if ((await request(source, "/test/sync-held")).body.held) break;
-    await new Promise((resolve) => setTimeout(resolve, 10));
   }
   expect((await request(source, "/test/sync-held")).body.held).toBe(true);
   expect((await patchOn(source, task.id, { text: "Newer source title", details: "Newer source details" })).status).toBe(200);
