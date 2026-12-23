@@ -552,14 +552,29 @@ no live installation is exercised. This change claims no performance gain.
 ## Side parents of an own merge (2026-12-23)
 
 A stage may merge another published branch. Settlement accepts such a parent
-only when the merge itself has a creation receipt and the parent is the exact
-tip of a branch other than main and the delivery branch, read from the delivery
-fetch URL during settlement. A failed read defers settlement.
+only when the merge itself has a creation receipt and a branch other than main
+and the delivery branch contains the parent. The branch tips are read from the
+delivery fetch URL during settlement and fetched by exact hash, at most 32 for
+one parent. A branch that advanced after the merge therefore still vouches for
+it. A failed read or fetch defers settlement.
 
 The launch hook also records, in `merged/<parent>`, which `refs/remotes/origin/*`
-names pointed at the parent when it was merged. Settlement compares every
-recorded name with the remote. A disagreement withdraws the acceptance above,
-and each commit then needs a creation receipt or ancestry in remote main. The
-record grants nothing: a lane that points `origin/main` at a foreign commit and
-merges it is refused even when some other remote branch publishes that commit.
-A parent merged without any origin name is judged by the remote tips alone.
+names pointed at the parent when it was merged. Settlement compares the
+recorded names with the remote, and they can only withdraw the acceptance above:
+
+- a recorded name that exists on the remote must contain the parent, so a lane
+  that points `origin/main` at a foreign commit and merges it is refused even
+  when some other remote branch publishes that commit;
+- a recorded name the remote no longer has says nothing either way;
+- at least one recorded branch other than main and the delivery branch must
+  confirm the parent.
+
+Without that acceptance each commit needs a creation receipt or ancestry in
+remote main. A parent merged without any origin name is judged by the remote
+tips alone. A branch replaced or deleted after the merge no longer proves it.
+
+The lane can edit its Git configuration, so every remote read first resolves
+the URL Git will use, with remote aliases and `insteadOf` rewrites applied, and
+settlement refuses when it names another repository than the persisted one. A
+rewrite that keeps the repository, such as https to ssh, still settles. An
+`uploadpack` or `vcs` program configured for the delivery URL is refused too.

@@ -615,6 +615,52 @@ test("resolve-decision retains the earlier attempt's merge of a published PR bra
   }
 });
 
+test.each(["advanced", "advanced and merged again", "stale sibling name"] as const)(
+  "resolve-decision retains the earlier attempt's merge of a branch that changed while it waited (%s)", async shape => {
+    const { fixture, NOW } = await import("./stageAttemptPush.fixture");
+    const { prepareStageGitGuard, stageGitReceiptDirectory } = await import("@/lib/git/stageAttemptGuard");
+    const { realExec } = await import("@/lib/workflows/provision");
+    const { settleStageAttemptPush } = await import("./stageAttemptPush");
+    const f = await fixture();
+    const launch = `stage-proof-decision-${shape.replaceAll(" ", "-")}`;
+    const advance = async (label: string, ...branches: string[]) => {
+      await f.git(f.foreign, "commit", "--allow-empty", "-m", label);
+      await f.git(f.foreign, "push", "origin", ...branches.map(branch => `HEAD:refs/heads/${branch}`));
+    };
+    try {
+      await advance("other branch tip", "other", ...(shape === "stale sibling name" ? ["renamed-away"] : []));
+      await f.own("fetch", "origin");
+      await f.commit("first attempt output");
+      await f.own("merge", "--no-ff", "-m", "integrate other branch", "origin/other");
+
+      const h = await parked();
+      expect((await patchPipeline(h.id, h.request, h.ports, manager)).error).toBeUndefined();
+      await tickPipelines([], h.ports);
+      const resumed = current();
+      const run = resumed.runs.find(item => item.stageId === "build")!;
+      const [parent, child] = run.attempts;
+      expect(child.decisionAnswerId).toBe(h.request.clientRequestId);
+      Object.assign(parent, f.attempt, { completedAt: "2026-10-16T09:30:00.000Z" });
+      Object.assign(child, { launchId: launch, startedAt: "2026-10-16T10:00:00.000Z" });
+      f.pipeline.runs = [run];
+      f.pipeline.decisionAnswers = resumed.decisionAnswers;
+      if (shape === "stale sibling name") await f.git(f.foreign, "push", "origin", "--delete", "renamed-away");
+      else await advance("other branch moves on", "other");
+      Object.assign(f.env, await prepareStageGitGuard(launch, f.lane, realExec, child.startedAt!, async () => {}));
+      if (shape === "advanced and merged again") {
+        await f.own("fetch", "origin");
+        await f.own("merge", "--no-ff", "-m", "integrate other branch again", "origin/other");
+      }
+      const head = await f.commit("second attempt output");
+      expect(await settleStageAttemptPush(f.pipeline, child, realExec, NOW)).toBeNull();
+      await f.push();
+      expect(await settleStageAttemptPush(f.pipeline, child, realExec, NOW)).toEqual({ ok: true, sha: head });
+    } finally {
+      fs.rmSync(stageGitReceiptDirectory(launch), { recursive: true, force: true });
+      await f.close();
+    }
+  });
+
 test.each(["own", "foreign"] as const)("resolve-decision proves an earlier attempt's %s commit by its receipt alone", async origin => {
   const { fixture, NOW } = await import("./stageAttemptPush.fixture");
   const { prepareStageGitGuard, stageGitReceiptDirectory } = await import("@/lib/git/stageAttemptGuard");

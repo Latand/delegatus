@@ -144,6 +144,172 @@ test.each(["merge", "no-commit"] as const)("an own merge of a published branch s
   } finally { await f.close(); }
 });
 
+const sideCommit = async (f: Awaited<ReturnType<typeof fixture>>, branch: string) => {
+  await f.git(f.foreign, "commit", "--allow-empty", "-m", `${branch} advances`);
+  await f.git(f.foreign, "push", "origin", `HEAD:refs/heads/${branch}`);
+  return await f.git(f.foreign, "rev-parse", "HEAD");
+};
+
+// The lane owns its Git configuration, so the names in it cannot decide which
+// repository answers for the delivery remote.
+test.each((["main", "other"] as const).flatMap(name => (["common", "worktree"] as const).flatMap(scope =>
+  (["rewrite", "rewrite after push", "rewrite then alias", "upload-pack program", "rewrite between reads"] as const).map(shape => ({ name, scope, shape })))))(
+  "a private copy publishing $name cannot answer for the remote ($shape, $scope config)", async ({ name, scope, shape }) => {
+    const f = await fixture();
+    try {
+      await f.git(f.foreign, "commit", "--allow-empty", "-m", "foreign work");
+      const foreign = await f.git(f.foreign, "rev-parse", "HEAD");
+      const copy = path.join(f.root, "copy.git");
+      await f.git(f.root, "clone", "--bare", f.remote, copy);
+      await f.git(f.foreign, "push", copy, `HEAD:refs/heads/${name}`);
+      await f.own("fetch", f.foreign, "HEAD");
+      await f.commit("lane output");
+      await f.own("merge", "--no-ff", "-m", "own merge", foreign);
+      const head = await f.own("rev-parse", "HEAD");
+      const pushed = shape === "rewrite after push" || shape === "rewrite between reads";
+      if (pushed) {
+        await f.push();
+        await f.git(f.foreign, "fetch", "origin", "pipeline/proof");
+        await f.git(f.foreign, "push", copy, "FETCH_HEAD:refs/heads/pipeline/proof");
+      }
+      await f.own("config", "extensions.worktreeConfig", "true");
+      const config = async (key: string, value: string) => await f.own("config", scope === "worktree" ? "--worktree" : "--local", key, value);
+      const redirect = async () => {
+        if (shape === "upload-pack program") {
+          const program = path.join(f.root, "serve-copy");
+          await fs.writeFile(program, `#!/bin/sh\nexec git upload-pack '${copy}'\n`, { mode: 0o700 });
+          // Git reads no remote section named by a bare path, only by a URL.
+          f.pipeline.delivery!.target.remote = `file://${f.remote}`;
+          await config(`remote.file://${f.remote}.uploadpack`, program);
+        } else if (shape === "rewrite then alias") {
+          await config(`url.file://${f.remote}.insteadOf`, f.remote);
+          await config(`remote.file://${f.remote}.url`, copy);
+        } else {
+          await config(`url.${copy}.insteadOf`, f.remote);
+          await config(`url.${f.remote}.pushInsteadOf`, f.remote);
+        }
+      };
+      if (shape !== "rewrite between reads") await redirect();
+      // The redirection answers with the foreign commit: the refusal below is the guard's.
+      const served = async () => await f.own("ls-remote", shape === "rewrite then alias" || shape === "upload-pack program" ? `file://${f.remote}` : f.remote, `refs/heads/${name}`);
+      if (shape !== "rewrite between reads") expect(await served()).toContain(foreign);
+      let reads = 0;
+      const exec: typeof realExec = async (command, args, cwd, env, options) => {
+        const result = await realExec(command, args, cwd, env, options);
+        if (args[0] === "ls-remote" && ++reads === 1 && shape === "rewrite between reads") await redirect();
+        return result;
+      };
+      expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW)).toMatchObject({ ok: false,
+        error: expect.stringMatching(/delivery fetch URL does not match the persisted repository.*both tips are preserved/) });
+      if (shape === "rewrite between reads") expect(await served()).toContain(foreign);
+      expect(await f.own("rev-parse", "HEAD")).toBe(head);
+      if (pushed) expect(await f.git(f.remote, "rev-parse", "refs/heads/pipeline/proof")).toBe(head);
+    } finally { await f.close(); }
+  });
+
+test.each((["common", "worktree"] as const).flatMap(scope => (["main", "other"] as const).map(name => ({ scope, name }))))(
+  "a rewrite to the same repository still settles a merge of $name ($scope config)", async ({ scope, name }) => {
+    const f = await fixture();
+    try {
+      await f.own("config", "extensions.worktreeConfig", "true");
+      await f.own("config", scope === "worktree" ? "--worktree" : "--local", `url.file://${f.remote}.insteadOf`, f.remote);
+      await sideCommit(f, name);
+      await f.own("fetch", "origin");
+      await f.commit("lane output");
+      await f.own("merge", "--no-ff", "-m", "own merge", `origin/${name}`);
+      const head = await f.own("rev-parse", "HEAD");
+      expect(await f.settle()).toBeNull();
+      await f.push();
+      expect(await fs.readFile(path.join(f.receipt, "pushes", head), "utf8")).toBe(`refs/heads/pipeline/proof\nfile://${f.remote}\n`);
+      expect(await f.settle()).toEqual({ ok: true, sha: head });
+    } finally { await f.close(); }
+  });
+
+test.each(["advanced", "advanced and merged again", "merged by hash", "stale sibling name", "advanced with a stale sibling name"] as const)(
+  "an own merge of a published branch settles after the branch moved on (%s)", async shape => {
+    const f = await fixture();
+    try {
+      const side = await sideCommit(f, "other");
+      const stale = shape.includes("stale sibling name");
+      if (stale) await f.git(f.foreign, "push", "origin", "HEAD:refs/heads/renamed-away");
+      if (shape === "merged by hash") await f.own("fetch", f.remote, "refs/heads/other");
+      else await f.own("fetch", "origin");
+      if (stale) {
+        await f.git(f.foreign, "push", "origin", "--delete", "renamed-away");
+        await f.own("fetch", "origin");
+        expect(await f.own("rev-parse", "refs/remotes/origin/renamed-away")).toBe(side);
+      }
+      await f.commit("lane output");
+      await f.own("merge", "--no-ff", "-m", "own merge", side);
+      expect(await fs.readFile(path.join(f.receipt, "merged", side), "utf8")).toBe(shape === "merged by hash" ? ""
+        : `refs/remotes/origin/other\n${stale ? "refs/remotes/origin/renamed-away\n" : ""}`);
+      if (shape !== "stale sibling name") await sideCommit(f, "other");
+      if (shape === "advanced and merged again") {
+        await f.own("fetch", "origin");
+        await f.own("merge", "--no-ff", "-m", "second own merge", "origin/other");
+      }
+      const head = await f.own("rev-parse", "HEAD");
+      expect(await f.settle()).toBeNull();
+      await f.push();
+      expect(await f.settle()).toEqual({ ok: true, sha: head });
+    } finally { await f.close(); }
+  });
+
+test.each(["forged main", "replaced branch", "deleted branch", "delivery branch only"] as const)(
+  "a later tip cannot vouch for a merge parent whose recorded name disagrees (%s)", async shape => {
+    const f = await fixture();
+    try {
+      const side = await sideCommit(f, shape === "delivery branch only" ? "pipeline/proof" : "other");
+      await f.own("fetch", "origin");
+      if (shape === "forged main") await f.own("update-ref", "refs/remotes/origin/main", side);
+      await f.commit("lane output");
+      await f.own("merge", "--no-ff", "-m", "own merge", side);
+      const head = await f.own("rev-parse", "HEAD");
+      if (shape === "replaced branch") await f.git(f.foreign, "push", "--force", "origin", `${side}^:refs/heads/other`);
+      else if (shape === "deleted branch") await f.git(f.foreign, "push", "origin", "--delete", "other");
+      else await sideCommit(f, shape === "delivery branch only" ? "pipeline/proof" : "other");
+      // A branch this parent was never merged under does not settle a recorded name.
+      if (shape === "replaced branch" || shape === "deleted branch") await sideCommit(f, "unrelated");
+      const refusal = { ok: false, error: expect.stringMatching(new RegExp(`commit ${side} was not created.*both tips are preserved`)) };
+      expect(await settleStageAttemptPush(f.pipeline, f.attempt, realExec, NOW, { acceptedHead: f.pipeline.baseRef })).toMatchObject(refusal);
+      if (shape !== "delivery branch only") {
+        await f.push();
+        expect(await f.settle()).toMatchObject(refusal);
+      }
+      expect(await f.own("rev-parse", "HEAD")).toBe(head);
+    } finally { await f.close(); }
+  });
+
+test.each(["fetch timeout", "within the bound", "beyond the bound"] as const)("a parent merged by hash bounds the branch tips it fetches (%s)", async shape => {
+  const f = await fixture();
+  try {
+    const side = await sideCommit(f, "other");
+    await f.own("fetch", f.remote, "refs/heads/other");
+    await f.commit("lane output");
+    await f.own("merge", "--no-ff", "-m", "own merge", side);
+    await sideCommit(f, "other");
+    const others = shape === "beyond the bound" ? 32 : 31;
+    const tree = await f.git(f.foreign, "rev-parse", "HEAD^{tree}");
+    const refs: string[] = [];
+    for (let n = 0; n < others; n++) refs.push(`${await f.git(f.foreign, "commit-tree", "-m", `unrelated ${n}`, tree)}:refs/heads/unrelated/${n}`);
+    await f.git(f.foreign, "push", "origin", ...refs);
+    const fetched: number[] = [];
+    const exec: typeof realExec = async (command, args, cwd, env, options) => {
+      if (args[0] === "fetch" && args.length > 4) {
+        fetched.push(args.length - 3);
+        expect(options?.timeoutMs).toBe(10000);
+        if (shape === "fetch timeout") return { code: 124, stdout: "", stderr: "fixture timeout" };
+      }
+      return await realExec(command, args, cwd, env, options);
+    };
+    const settled = await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW);
+    if (shape === "within the bound") expect(settled).toBeNull();
+    else if (shape === "fetch timeout") expect(settled).toEqual({ ok: false, deferred: true, error: "stage push verification is waiting for the delivery remote" });
+    else expect(settled).toMatchObject({ ok: false, error: expect.stringContaining(`commit ${side} was not created`) });
+    expect(fetched).toEqual(shape === "beyond the bound" ? [] : [32]);
+  } finally { await f.close(); }
+});
+
 test.each(["main", "other"] as const)("a merge parent with more tracking names than a receipt holds needs base proof (%s)", async name => {
   const f = await fixture();
   try {
