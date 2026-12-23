@@ -92,12 +92,13 @@ export function admitAgentInput<T extends MessageOrigin | undefined>(lookup: Con
   return marked;
 }
 
-/** Whether a teammate's input must stay out of Codex's own queue. Codex sends
- * a retained entry itself after a restart, when no check can stop it, and that
- * restart may hold the connector. Delegatus keeps the input until idle. */
-export function teammateInputHeldFromNativeQueue(lookup: ConversationLookup, conversationId: string, origin: MessageOrigin | undefined): boolean {
-  return telegramGranted(lookup, conversationId)
-    && isTeammateInput(lookup, origin) && telegramWithheld(lookup, conversationId, true);
+/** Whether an input must stay out of Codex's own queue. Codex starts a retained
+ * entry itself, after a turn or a restart, with no Delegatus write that could
+ * record or check whose turn it is. Delegatus therefore keeps every teammate's
+ * input until the conversation is idle and opens its turn. The grant and the
+ * seat do not matter: either can change while an entry waits. */
+export function teammateInputHeldFromNativeQueue(lookup: ConversationLookup, origin: MessageOrigin | undefined): boolean {
+  return isTeammateInput(lookup, origin);
 }
 
 function telegramGranted(lookup: ConversationLookup, conversationId: string): boolean {

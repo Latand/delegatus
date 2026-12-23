@@ -9,6 +9,8 @@ import { captureProcessIdentity } from "@/lib/processIdentity";
 import { deliveryProgressStore } from "./deliveryProgress";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
+import { personMessageOrigin } from "@/lib/team/authorship";
+import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 
 // Installed CLIs, credential-free local providers, real admission/socket/journal/
 // controller/host/engine. Explicit opt-in also lets a clean checkout run without CLIs.
@@ -130,6 +132,46 @@ native("Codex hands a follow-up to turn/steer while the incumbent provider respo
   } finally {
     restoreSteer();
     if (runtime) { while (runtime.provider.completeNext()) {} await runtime.close(); }
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 60_000);
+
+for (const policy of ["queue", "steer-or-queue"] as const) native(`a teammate's message stays out of Codex's queue and runs as theirs after the owner stops the turn and writes (${policy})`, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "held-turn-"));
+  let runtime: NativeCodexRuntime | null = null;
+  try {
+    runtime = await startNativeCodexRuntime(directory, codexBinary!, { writerClaimOwner: "held-turn" });
+    const r = runtime, id = r.conversationId;
+    resetTeamStoreForTests();
+    for (const role of ["owner", "member"] as const) teamStore().insertMember({ id: `m_${role}`, name: role, role, status: "active", color: "teal",
+      telegram: null, createdAt: "2026-01-01T00:00:00.000Z", createdBy: "claim", revokedAt: null });
+    const write = async (role: "owner" | "member", operationId: string, via: "queue" | "steer-or-queue" = "queue") => {
+      teamStore().admitConversationMember(id, `m_${role}`);
+      r.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId, conversationId: id, text: `TEXT-${operationId}`, policy: via,
+        origin: personMessageOrigin({ kind: "member", memberId: `m_${role}` }) } as never);
+      await kickStructuredDeliveryQueue();
+    };
+    const asked = () => r.provider.requests.at(-1)?.texts.join(" ").match(/TEXT-[\w-]+/g)?.at(-1);
+    const reaches = (text: string) => until(async () => { await kickStructuredDeliveryQueue(); return asked() === text; });
+    await write("owner", "first");
+    await reaches("TEXT-first");
+    await write("member", "mate");
+    expect((await r.host().nativeQueue!.queue.refresh()).items).toEqual([]);
+    r.journal.executeOperation({ kind: "interrupt", operationId: "stop", idempotencyKey: "stop", conversationId: id, origin: { kind: "operator" } } as never);
+    await write("owner", "second", policy);
+    await reaches("TEXT-mate");
+    expect(teamStore().turnTeammate(id)).toBe("m_member");
+    r.provider.completeNext();
+    while (r.provider.open() > 1) r.provider.completeNext();
+    await until(async () => { await kickStructuredDeliveryQueue(); r.provider.completeNext(); return asked() === "TEXT-second" && r.provider.open() === 0 && r.host().agentControlState().idle; });
+    await write("owner", "own");
+    await reaches("TEXT-own");
+    expect(teamStore().turnTeammate(id)).toBeNull();
+    expect(r.rpc.filter(call => call.method === "thread/queue/add" && JSON.stringify(call.params).includes("TEXT-mate"))).toEqual([]);
+    expect(r.rpc.filter(call => call.method === "turn/start" && JSON.stringify(call.params).includes("TEXT-mate"))).toHaveLength(1);
+  } finally {
+    if (runtime) { while (runtime.provider.completeNext()) {} await runtime.close(); }
+    resetTeamStoreForTests();
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }, 60_000);

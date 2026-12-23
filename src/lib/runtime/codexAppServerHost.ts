@@ -2095,6 +2095,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         }, this.requestTimeoutMs, true);
         const turnId = turnIdFromResult(result, expectedTurnId === null ? "turn/start" : "turn/steer");
         if (expectedTurnId !== null && turnId !== expectedTurnId) throw new Error("native steer returned a different turn identity");
+        /* As in `send`: the next input must see this turn before Codex
+           announces it, or it would count as opening a turn of its own. */
+        if (expectedTurnId === null && !this.turnBoundaries.some(event => event.kind === "turn-ended" && event.turnId === turnId)) {
+          this.activeTurnId = turnId;
+          this.selectModel(this.currentImageModel());
+          this.notifyStateListeners();
+        }
         return { turnId };
       },
     };

@@ -1086,7 +1086,8 @@ export async function bindStructuredDeliveryQueue(
     requiresDispatchGuard: (conversationId, origin) => (origin?.role === "legatus" && !!origin.project)
       || pipelineRequiresReaderUpgrade(conversationId, registry)
       || proactiveTasksRequireDispatchGuard(proactiveConversationTaskIds([conversationId], registry))
-      || teammateInputHeldFromNativeQueue(lookup, conversationId, origin),
+      || teammateInputHeldFromNativeQueue(lookup, origin),
+    holdsAdd: origin => teammateInputHeldFromNativeQueue(lookup, origin),
     authorizeDispatch: (conversationId, operationId, origin) => {
       const verdict = seatRecipient(conversationId);
       if (verdict.kind === "revoked") throw new StructuredSendRefusedError(verdict.reason);
@@ -1339,8 +1340,9 @@ export async function bindStructuredDeliveryQueue(
       },
       nativeQueueExecute: (command, refusalReason, note, step, settled) => nativeQueueExecutor.execute(command,
         // An edit would put the teammate's words into an entry Codex already holds.
-        refusalReason ?? (command.action === "update" && teammateInputHeldFromNativeQueue(lookup, command.conversationId, command.origin)
+        refusalReason ?? (command.action === "update" && teammateInputHeldFromNativeQueue(lookup, command.origin)
           ? TEAMMATE_EDIT_HELD : undefined), note, step, settled),
+      holdsNativeAdd: origin => teammateInputHeldFromNativeQueue(lookup, origin),
       nativeQueueReconcile: async () => {
         if (!client.nativeQueueRead) return;
         const readyHosts = nativeHostPage.next().filter(([key, host]) => {

@@ -1038,10 +1038,19 @@ the authority is a teammate's, or cannot be read, the message counts as the team
 own: `admitAgentInput` records it on the recipient before a host is started and
 marks the message or answer, so the next agent down the chain inherits it. Every message
 delivery and Codex queue entry passes that admission, and the delivery fence
-resolves the sender again at dispatch. While a conversation's grant includes
-Telegram, a teammate's input stays in Delegatus until the agent is idle and never
-enters Codex's own queue, because Codex sends a retained entry itself after a
-restart. A teammate's edit of an entry Codex already holds is refused.
+resolves the sender again at dispatch.
+
+A teammate's input never enters Codex's own queue, whether or not the agent holds
+the Telegram grant. Codex starts a retained entry itself, after a turn or a
+restart, with no Delegatus write that could record whose turn it is. Delegatus
+keeps the input until the conversation is idle and then opens the teammate's own
+turn with it, once and in order. Until then the queue panel and the receipt say
+that it waits for the current turn to end. The owner can still steer, interrupt
+or replace that turn, while messages that would open a turn wait behind the held
+one. If the agent's host is gone, after a Delegatus restart for example, the held
+input brings it back as an ordinary send does. An account switch carries it to
+the successor. Stopping the agent, or a host that cannot be recovered, ends it
+with a reason. A teammate's edit of an entry Codex already holds is refused.
 
 A continuation carries the authority of the turn it resumes. Who wrote last does
 not say whose turn is running, because the owner can steer into a teammate's.

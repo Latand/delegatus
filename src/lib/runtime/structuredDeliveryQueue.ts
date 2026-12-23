@@ -15,6 +15,7 @@ import { hedgedRead } from "./hedgedRead";
 import { isRuntimeHostTransportFailure } from "./client";
 import { REGISTRY_WRITER_BUSY } from "@/lib/agent/registry";
 import type { NativeQueueCommand } from "./nativeQueueContracts";
+import type { NativeQueueExecution } from "./nativeQueueExecutor";
 import { parseRuntimeCommand, parseRuntimeIdleKillFence, parseRuntimeKillTargets, parseRuntimeProviderRecoveryRef, parseRuntimeSendSettings } from "./commands";
 import { withConversationActuation, type ActuationLease } from "@/lib/deliveryActuation";
 import { parseSelectedContextRef, type SelectedContextRef } from "@/lib/selection/selectedContext";
@@ -98,7 +99,10 @@ export interface StructuredDeliveryQueuePort {
     step?: <T>(detail: string, wait: () => Promise<T>) => Promise<T>,
     /** The durable settlement fence an add's first actuation must pass. */
     settled?: () => Promise<Evidence<boolean>>,
-  ): Promise<void | false>;
+  ): Promise<NativeQueueExecution>;
+  /** Whether an add stays in this queue until the conversation is idle, and
+      then opens its own turn, instead of entering Codex's queue. */
+  holdsNativeAdd?(origin?: MessageOrigin): boolean;
   nativeQueueReconcile?(): Promise<void>;
   /** Startup owns recovery for hosts it has not registered yet. Leave their
    * original operations pending while already registered hosts keep serving. */
@@ -218,7 +222,7 @@ export interface StructuredDeliveryQueueTiming {
 /** A teammate's input that met an engine started with the owner's Telegram and
     could not wait for a restart. Nothing was written to the engine. */
 export const TELEGRAM_HELD_FOR_OWNER = "this agent is running with the owner's Telegram, so a teammate's input was not delivered; send it as a new message";
-export const TEAMMATE_EDIT_HELD = "Codex may send this queued message while the agent holds the owner's Telegram, so a teammate cannot edit it; send a new message";
+export const TEAMMATE_EDIT_HELD = "Codex already holds this queued message and starts it itself, so a teammate cannot edit it; send a new message";
 
 /** An interrupt that found the host running no turn: nothing was written to the engine. */
 export const NO_RUNNING_TURN_REASON = "no-running-turn";
@@ -1977,7 +1981,7 @@ export class StructuredDeliveryQueue {
   /** Native execution has its own target budget: a parked pick or a successful
       send elsewhere must not reset a failed journal read. Keep the original
       effect/receipt in custody, and let controls reach their own drain. */
-  private async executeNative(effect: Extract<DeliveryEffect, { kind: "native-queue" }>, reason?: string, lane?: DeliveryLane): Promise<boolean> {
+  private async executeNative(effect: Extract<DeliveryEffect, { kind: "native-queue" }>, reason?: string, lane?: DeliveryLane): Promise<boolean | "host-gone"> {
     const retry = this.nativeExecutionRetries.get(effect.conversationId) ?? new RetryBackoff();
     this.nativeExecutionRetries.set(effect.conversationId, retry);
     if (!retry.ready()) { this.retrySoon(); return false; }
@@ -1998,12 +2002,13 @@ export class StructuredDeliveryQueue {
         const retired = await readEvidence(() => !!this.port.conversationRetired?.(effect.conversationId), "runtime switch retirement is unavailable");
         return !retired.readable || retired.value ? retired : this.readSettled(effect.operationId);
       });
-      if (await this.port.nativeQueueExecute(effect, reason, note, step, settled) === false) {
+      const execution = await this.port.nativeQueueExecute(effect, reason, note, step, settled);
+      if (execution === false) {
         this.retrySoon();
         return false;
       }
       this.nativeExecutionRetries.delete(effect.conversationId);
-      return true;
+      return execution ?? true;
     } catch (error) {
       retry.fail();
       this.retrySoon();
@@ -2014,6 +2019,9 @@ export class StructuredDeliveryQueue {
   private async drainTarget(effects: DeliveryEffect[], lane?: DeliveryLane, guardedLease?: ActuationLease,
     killedGenerations = new Set<string>()): Promise<boolean> {
     let updateHeld = false;
+    /* An add this queue holds for the end of the running turn. Later effects
+       may still join, end or replace that turn; none may open one before it. */
+    let turnOwed = false;
     const waitAll = (reason: DeliveryWaitReason, wake: "retry" | "event" = "event", detail?: string | null) => {
       for (const effect of effects) this.noteWait(effect, reason, { wake, ...(detail !== undefined ? { detail } : {}) });
     };
@@ -2302,6 +2310,12 @@ export class StructuredDeliveryQueue {
       }
       return settle(await receive());
     });
+    const operatorReplacementAfter = (index: number) => effects.slice(index + 1).some(later => {
+      const status = durableStatuses.get(later.operationId)?.status;
+      return later.kind === "send" && later.conversationId === effects[index]!.conversationId
+        && later.policy === "interrupt-active" && later.origin?.kind === "operator"
+        && (status === "queued" || status === "pending");
+    });
     try {
     for (const [index, effect] of effects.entries()) {
       const priorityRuntimeCanJoin = effect.kind === "send" && effect.policy === "interrupt-active" && effect.origin?.kind === "operator"
@@ -2517,8 +2531,28 @@ export class StructuredDeliveryQueue {
           continue;
         }
         const boundary = this.successfulKillBoundaries.get(effect.conversationId);
-        if (!await this.executeNative(effect, boundary && effect.eventSeq <= boundary.eventSeq
-          ? "conversation was intentionally terminated" : undefined, lane)) return true;
+        const killed = boundary && effect.eventSeq <= boundary.eventSeq ? "conversation was intentionally terminated" : undefined;
+        if (effect.action === "add" && turnOwed) {
+          this.noteWait(effect, "awaiting-turn");
+          continue;
+        }
+        const held = !killed && effect.action === "add" && this.port.holdsNativeAdd?.(effect.origin) === true;
+        const heldHost = held ? this.resolveHost(effect.conversationId) : null;
+        const facts = heldHost ? await this.checking(lane, effect, "reading the host state", () => this.readHealth(heldHost)) : null;
+        const behindReplacement = held && operatorReplacementAfter(index);
+        if (behindReplacement) { this.noteWait(effect, "awaiting-turn"); this.retrySoon(); }
+        const executed = behindReplacement ? false : await this.executeNative(effect, killed, lane);
+        if (executed === "host-gone") {
+          // Codex never had this input, so only this queue can bring its host back.
+          if (this.awaitingContendedRecovery(effect.operationId)) this.noteWait(effect, "recovery-contended", { wake: "retry" });
+          else await this.recoverUnavailableHost(effect, admission);
+          blockRest("awaiting-host");
+          return true;
+        }
+        if (!executed) {
+          if (!behindReplacement && !(facts?.readable && facts.value.turnId)) return true;
+          turnOwed = true;
+        }
         continue;
       }
       const killBoundary = this.successfulKillBoundaries.get(effect.conversationId);
@@ -2755,6 +2789,11 @@ export class StructuredDeliveryQueue {
         && (effect.turnId === undefined || effect.turnId === health.turnId)
         && !this.interruptAcknowledged.has(effect.operationId);
       const steersIntoTurn = maySteer && !steerByInterrupt;
+      if (turnOwed && !steersIntoTurn && !replacesTurn) {
+        this.noteWait(effect, "awaiting-turn");
+        if (health.turnId) this.renewTurnBoundary([effect]);
+        continue;
+      }
       /* An engine without steer (Copilot) reports a message that interrupted
          the running turn as interrupt-then-turn-started. The route is written
          with the `delivering` transition that precedes the interrupt, so it is
@@ -2805,12 +2844,7 @@ export class StructuredDeliveryQueue {
         await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "stale-turn" });
         continue;
       }
-      const laterOperatorReplacement = effects.slice(index + 1).some(later => {
-        const status = durableStatuses.get(later.operationId)?.status;
-        return later.kind === "send" && later.conversationId === effect.conversationId
-          && later.policy === "interrupt-active" && later.origin?.kind === "operator"
-          && (status === "queued" || status === "pending");
-      });
+      const laterOperatorReplacement = operatorReplacementAfter(index);
       if (effect.kind === "send" && (effect.policy === "queue" || steerOrQueue)
         && !steersIntoTurn && !queuesDuringTurn
         && laterOperatorReplacement && !canCoalesce(effect)) {
@@ -3150,7 +3184,7 @@ export class StructuredDeliveryQueue {
       }
       if (await this.settleSendOutcome(effect, host, sent, settlement) === "stop") return true;
     }
-    return await flushBatch() || Boolean(switchDeferred) || nativeReceiptUnavailable || updateHeld;
+    return await flushBatch() || Boolean(switchDeferred) || nativeReceiptUnavailable || updateHeld || turnOwed;
     } finally {
       // A failed/unknown check while gathering can never dispatch a partial run.
       if (pendingBatch.length) await releaseBatch("inbox preparation deferred");
@@ -4219,6 +4253,9 @@ export class StructuredDeliveryQueue {
    */
   private async recoverUnavailableHost(effect: DeliveryEffect & { origin?: MessageOrigin }, status?: StructuredOperationStatus | null): Promise<void> {
     if (!this.recoverHost) return;
+    // A native entry ends through its own journal, or it would stay open there.
+    const fail = (reason: string, options?: Parameters<StructuredDeliveryQueue["transitionUnlessSettled"]>[3]) => effect.kind === "native-queue"
+      ? this.executeNative(effect, reason) : this.transitionUnlessSettled(effect.operationId, "failed", { reason }, options);
     // The progress ledger survives executor replacement. The local map below
     // controls spacing; it cannot grant a fresh budget after a Viewer restart.
     const recordedAttempts = this.port.progress?.get(effect.operationId)?.attempt ?? 0;
@@ -4257,14 +4294,11 @@ export class StructuredDeliveryQueue {
         this.retrySoon();
         return;
       }
-      await this.transitionUnlessSettled(effect.operationId, "failed", {
-        reason: "structured host recovery did not start; retry the operation",
-      });
+      await fail("structured host recovery did not start; retry the operation");
     } catch (error) {
       if (error instanceof StructuredStageHostGoneError || error instanceof StageAttemptSettledError) {
         try {
-          await this.transitionUnlessSettled(effect.operationId, "failed", {
-            reason: error instanceof StageAttemptSettledError ? error.refusal : error.message },
+          await fail(error instanceof StageAttemptSettledError ? error.refusal : error.message,
             { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
         } catch {
           // Recovery awaited; the earlier receipt may have been overtaken by
@@ -4314,7 +4348,7 @@ export class StructuredDeliveryQueue {
         reason = `structured host recovery failed after ${attempts} contended attempts: ${failureReason(error)}`;
       }
       this.contendedRecoveries.delete(effect.operationId);
-      await this.transitionUnlessSettled(effect.operationId, "failed", { reason: reason.slice(0, 240) });
+      await fail(reason.slice(0, 240));
     }
   }
 
