@@ -13,6 +13,7 @@ import { staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import type { ExecPort, ExecResult } from "@/lib/workflows/provision";
 import { pipelinePublicationTextSafe } from "./git";
+import { withoutFrameSection } from "./pullRequestFrames";
 import { pipelineArtifactsDir } from "./store";
 import { settledPublicationForHead } from "./publicationEvidence";
 import type { Pipeline, PipelineStageAttempt } from "./types";
@@ -534,7 +535,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         number = recovered.number;
         if (number === null) return { ok: false, error: written.code === 0
           ? "the forge answered without a linked delivery pull request" : "the delivery pull request could not be opened" };
-        if (writeRefresh && recovered.body !== body)
+        if (writeRefresh && withoutFrameSection(recovered.body) !== withoutFrameSection(body))
           return { ok: false, error: "the delivery pull request body refresh could not be verified; the stage cannot pass without it" };
       } finally { await fs.rm(directory, { recursive: true, force: true }); }
     }

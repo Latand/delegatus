@@ -7,6 +7,7 @@ import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 import { Database } from "bun:sqlite";
 import { drainFile, writeDrain, releaseDrain } from "@/lib/selfUpdate/drain";
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import type { SpawnCommandDependencies } from "./spawnCommand";
 import type { SpawnReceipt } from "./registry";
@@ -27,6 +28,13 @@ const { statePath } = await import("@/lib/configDir");
 const { agentRegistry } = await import("./registry");
 const { executeSpawnRequest } = await import("./spawnCommand");
 const { measureContention } = await import("@/lib/accounts/accountMutation.contention.fixture");
+const { projectInfoFromCwd } = await import("@/lib/scanner/describe");
+/** The key the product derives from a folder; a seat request is refused for a name that identifies no project. */
+function folderProject(folder: string): string {
+  const info = projectInfoFromCwd(folder);
+  if (!info) throw new Error("project folder has no identity");
+  return info.project;
+}
 beforeEach(() => {
   process.env.LLV_SPAWN_TRANSPORT = "structured";
   process.env.LLV_STRUCTURED_HOSTS = "1";
@@ -553,6 +561,7 @@ test("seat credential capture leaves neighboring spawn, resume and send admissio
   const { trackAccountLeases } = await import("@/lib/accounts/accountMutation.contention.fixture");
   const cwd = statePath("seat-credential-cwd");
   fs.mkdirSync(cwd, { recursive: true });
+  const project = folderProject(cwd);
   const original = { ...productionSpawnCommandDependencies };
   Object.assign(productionSpawnCommandDependencies, structuredRouteDependencies(cwd), { defer: () => {}, engineReadiness: () => "connected" });
   const leases = trackAccountLeases();
@@ -602,14 +611,17 @@ test("seat credential capture leaves neighboring spawn, resume and send admissio
     return stamp;
   });
   try {
-    const result = await executeOrchestratorSeatRequest({ project: "seat-credential-contention", cwd, mandate: "Own the fixture board", engine: "claude", model: "sonnet", clientRequestId: `seat_${crypto.randomUUID()}` }, {
+    const result = await executeOrchestratorSeatRequest({ project, cwd, mandate: "Own the fixture board", engine: "claude", model: "sonnet", clientRequestId: `seat_${crypto.randomUUID()}` }, {
       ...productionSeatCommandDependencies, engineReadiness: () => "connected", startBoardReport: () => {}, stampRegistryIdentity: () => {},
     });
     expect(result.status).toBe(202);
-    expect(orchestratorSeatFor("seat-credential-contention").active?.authCredentialBaseline).toMatchObject({ engine: "claude", accountId: "claude-test", stamp });
-    expect(neighbors).toEqual({ exitCode: 0, stderr: "", results: [
+    expect(orchestratorSeatFor(project).active?.authCredentialBaseline).toMatchObject({ engine: "claude", accountId: "claude-test", stamp });
+    /* The three admissions share one state writer, so on a loaded machine the
+       child may log a successful wait; a refusal or any other line fails. */
+    assertStateChildSuccess(neighbors!.exitCode, neighbors!.stderr);
+    expect(neighbors!.results).toEqual([
       { status: "fulfilled", kind: "created" }, { status: "fulfilled", kind: "created" }, { status: "fulfilled", kind: "delivery" },
-    ] });
+    ]);
     expect(observations).toEqual([false]);
     expect(commitHeld).toEqual([true]);
     expect(leases.holds.length).toBeGreaterThan(0);
@@ -693,7 +705,7 @@ test.each(["catalog", "credentials"] as const)("seat spawn revalidates %s change
   fs.mkdirSync(path.join(cwd, "account"), { recursive: true });
   const original = { ...productionSpawnCommandDependencies };
   Object.assign(productionSpawnCommandDependencies, structuredRouteDependencies(cwd), { defer: () => {}, engineReadiness: () => "connected" });
-  const project = `seat-${change}-race`;
+  const project = folderProject(cwd);
   const clientRequestId = `seat_${crypto.randomUUID()}`;
   let captures = 0;
   const capture = spyOn(auth, "seatAuthCredentialStampAsync").mockImplementation(async () => {
