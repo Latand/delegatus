@@ -183,7 +183,7 @@ const refusals: Record<string, { change: (pipeline: Pipeline, current: PipelineS
   } },
   "is behind the lane's cursor": { reason: "the lane has moved on", change: pipeline => { pipeline.cursor!.stageId = "build"; } },
   "lost its launch to a retry": { reason: "its launch was released to a replacement", change: (_pipeline, current, f) => {
-    f.h.ports.spawnReceipt = launchId => ({ state: "completed", launchId, conversationId: current.conversationId, sessionId: "session-1",
+    f.h.ports.spawnReceipt = launchId => ({ state: "completed", launchId, conversationId: actor.conversationId, sessionId: "session-1",
       "transcript": TRANSCRIPT, paneId: null, accountId: null, retryClaimId: "retry" });
   } },
   "has no session left in the registry": { reason: "its conversation has no current session", change: (_pipeline, _current, f) => { f.h.ports.conversationGeneration = () => null; } },
