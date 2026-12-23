@@ -43,7 +43,7 @@ import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
 import { finishedLaneWorkDismissed, laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
 import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
-import type { DurableQuotaObservation, HeldDelivery } from "@/lib/accounts/migration/contracts";
+import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
 import path from "node:path";
 import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
@@ -65,8 +65,8 @@ import { sessionKeyFromTranscript, sessionKeyId, type SessionKey } from "@/lib/a
 import { statePath } from "@/lib/configDir";
 import { readAuto, type AutoState } from "@/lib/selfUpdate/auto";
 import { readJsonCache } from "@/lib/state/durableJson";
-import { pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
-import { refreshLifecycleJournal } from "@/lib/lifecycle/projector";
+import { journaledDeliveries, pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
+import { refreshLifecycleJournal, type LifecycleDelivery } from "@/lib/lifecycle/projector";
 import { scopedReportId } from "@/lib/bridge/store";
 import { recordDeploySnapshots } from "@/lib/bridge/taskChanges";
 import type { SeatTickReportLog } from "./seatTickReports";
@@ -935,9 +935,9 @@ export function defaultSeatTickSources(): SeatTickSources {
       return withdrawn.acquired ? withdrawn.value : "unknown";
     },
     refreshLifecycle: (pipelines, deployments) => {
-      let deliveries: HeldDelivery[] = [];
+      let deliveries: LifecycleDelivery[] = [];
       try {
-        deliveries = agentRegistry().lifecycleDeliveries();
+        deliveries = agentRegistry().lifecycleDeliveries(journaledDeliveries());
       } catch (error) {
         console.error("[seat tick] lifecycle deliveries unavailable", error instanceof Error ? error.name : "unknown");
       }
