@@ -429,6 +429,7 @@ test.each([
 });
 
 test.each(["ENGINE_NOT_CONNECTED", "project_account_refused"])("curator selected engine refusal releases its pass: %s", async code => {
+  const { defaultModelFor } = await import("@/lib/agent/models");
   fixture();
   const f = hostingFixture(); f.seat();
   const ports = { ...f.ports,
@@ -441,12 +442,13 @@ test.each(["ENGINE_NOT_CONNECTED", "project_account_refused"])("curator selected
   };
   expect(await productionCurationController(f.sources, ports).launchIfDue(f.tick)).toContain("failed, no-account");
   expect(f.bodies).toHaveLength(1);
-  expect(f.bodies[0]).toMatchObject({ engine: "claude", model: "opus", effort: "high" });
+  expect(f.bodies[0]).toMatchObject({ engine: "claude", model: defaultModelFor("claude"), effort: "high" });
   expect(readPass(String(f.bodies[0].clientAttemptId))).toMatchObject({ state: "failed", failure: "no-account", endedAt: at() });
   expect(machinePass()).toBeNull();
 });
 
 test("curator recovery replays its persisted engine after connection changes", async () => {
+  const { defaultModelFor } = await import("@/lib/agent/models");
   fixture();
   const f = hostingFixture(); f.seat();
   const firstPorts = { ...f.ports,
@@ -455,7 +457,7 @@ test("curator recovery replays its persisted engine after connection changes", a
   };
   expect(await productionCurationController(f.sources, firstPorts).launchIfDue(f.tick)).toContain("held for the automatic update");
   const saved = machinePass()!;
-  expect(saved.launchBody).toMatchObject({ engine: "claude", model: "opus", effort: "high" });
+  expect(saved.launchBody).toMatchObject({ engine: "claude", model: defaultModelFor("claude"), effort: "high" });
   const code = `import {readPassAuthority} from ${JSON.stringify(path.join(import.meta.dir, "store.ts"))}; console.log(JSON.stringify(readPassAuthority(${JSON.stringify(saved.id)}).launchBody));`;
   const child = Bun.spawn([process.execPath, "--eval", code], { env: process.env, stdout: "pipe", stderr: "pipe" });
   const [output, errors, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);

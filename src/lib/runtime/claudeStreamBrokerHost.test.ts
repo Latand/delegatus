@@ -554,7 +554,8 @@ test("Claude refuses fresh and adopted launches with missing or empty Viewer too
       const store = new MemoryEventStore();
       const options: ClaudeStreamBrokerHostOptions = { cwd: home, claudeConfigDir: home, eventStore: store,
         deliveryLedger: new RecordingDeliveryLedger(), readTranscript: () => [],
-        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }), spawnProcess: fakeSpawn(child, {}) };
+        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }), spawnProcess: fakeSpawn(child, {}),
+        viewerMcpRetryMs: 20 };
       let host: ClaudeStreamBrokerHost | null = null;
       const error = await (resume ? ClaudeStreamBrokerHost.adopt("00000000-0000-0000-0000-000000000000", options)
         : ClaudeStreamBrokerHost.start({ ...options, sessionId: "00000000-0000-0000-0000-000000000000" }))
@@ -566,6 +567,63 @@ test("Claude refuses fresh and adopted launches with missing or empty Viewer too
       } finally { if (host) await (host as ClaudeStreamBrokerHost).release(); }
     }
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+/* A Viewer too busy to answer within the CLI's 5 s version probe. The fake
+   behaves as Claude Code 2.1.354 does with the settings file it was handed:
+   with the probe on, a probe timeout followed by a refused `initialize` is
+   reported as the probe's; with it off, `initialize` waits and the CLI reports
+   what the server did, `failed` included while it is still retrying. The last
+   status repeats. A launch that must end before a bound has that bound at
+   60 s, past the test's own limit. */
+const viewerRefusal = "Error POSTing to endpoint: The Viewer MCP tool service is not available yet; retry the call.";
+const viewerPending = { name: "viewer", status: "pending" };
+const viewerRefused = { name: "viewer", status: "failed", error: viewerRefusal };
+const viewerConnected = { name: "viewer", status: "connected", tools: [{ name: "stage_report" }] };
+test.each([
+  { viewer: "answers late", statuses: [viewerPending, viewerPending, viewerConnected], retryMs: 60_000, deadlineMs: 60_000, failure: null, asks: 3 },
+  { viewer: "refuses once, then connects", statuses: [viewerRefused, viewerConnected], retryMs: 60_000, deadlineMs: 60_000, failure: null, asks: 2 },
+  { viewer: "keeps refusing", statuses: [viewerRefused], retryMs: 300, deadlineMs: 60_000, failure: viewerRefusal, asks: null },
+  { viewer: "refuses until the launch deadline", statuses: [viewerRefused], retryMs: 60_000, deadlineMs: 1_500, failure: viewerRefusal, asks: null },
+  { viewer: "refuses, then stays pending", statuses: [viewerRefused, viewerPending], retryMs: 300, deadlineMs: 1_500, failure: viewerRefusal, asks: null },
+  { viewer: "never answers", statuses: [viewerPending], retryMs: 60_000, deadlineMs: 1_500, failure: /tool discovery timed out/, asks: null },
+  { viewer: "needs authentication", statuses: [{ name: "viewer", status: "needs-auth" }], retryMs: 60_000, deadlineMs: 60_000, failure: "viewer server is needs-auth", asks: 1 },
+])("a Claude launch against a Viewer that $viewer starts one CLI and reports the Viewer's own outcome", async ({ statuses, retryMs, deadlineMs, failure, asks }) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-mcp-slow-"));
+  const child = new FakeClaude(new RecordingDeliveryLedger());
+  const captured: { args?: string[] } = {};
+  let spawns = 0, asked = 0;
+  child.stdin.prependListener("data", chunk => {
+    if (JSON.parse(String(chunk)).request?.subtype !== "mcp_status") return;
+    const settings = JSON.parse(fs.readFileSync(captured.args![captured.args!.indexOf("--settings") + 1]!, "utf8"));
+    const probes = settings.env.MCP_PROTOCOL_NEGOTIATION !== "legacy";
+    child.viewerStatus = probes ? [{ name: "viewer", status: "failed", error: "Version negotiation probe timed out after 5000ms" }]
+      : [statuses[Math.min(asked++, statuses.length - 1)]];
+  });
+  const spawn = fakeSpawn(child, captured);
+  let host: ClaudeStreamBrokerHost | null = null;
+  try {
+    const launch = ClaudeStreamBrokerHost.start({ cwd: home, claudeConfigDir: home, sessionId: "00000000-0000-0000-0000-000000000000",
+      signalProcess: (_pid, signal) => { child.kill(signal as NodeJS.Signals); }, env: { NODE_ENV: "test" },
+      eventStore: new MemoryEventStore(), deliveryLedger: new RecordingDeliveryLedger(), readTranscript: () => [],
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      requestTimeoutMs: deadlineMs, viewerMcpRetryMs: retryMs,
+      spawnProcess: (...args) => { spawns++; return spawn(...args); } });
+    if (failure) {
+      await expect(launch).rejects.toThrow(failure);
+      expect(child.signals).toContain("SIGTERM");
+    } else {
+      host = await launch;
+      expect((await host.health()).status).toBe("idle");
+    }
+    expect(spawns).toBe(1);
+    if (asks) expect(asked).toBe(asks);
+    else expect(asked).toBeGreaterThan(1);
+    expect(child.inputs.some(input => input.type === "user")).toBe(false);
+  } finally {
+    await (host as ClaudeStreamBrokerHost | null)?.release();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("ledger replay retains the first UUID allocation and accepts its legacy upgrade and a later distinct echo", () => {
@@ -5259,7 +5317,9 @@ describe("ClaudeStreamBrokerHost", () => {
       });
       const settingsArg = captured.args![captured.args!.indexOf("--settings") + 1]!;
       const settings = JSON.parse(accountSettings ? fs.readFileSync(settingsArg, "utf8") : settingsArg);
-      expect(settings.env).toEqual(agentPublicationIdentityEnv({ LLV_PUBLICATION_NAME: "Build Agent", LLV_PUBLICATION_EMAIL: email }));
+      expect(settings.env).toEqual({ ...agentPublicationIdentityEnv({ LLV_PUBLICATION_NAME: "Build Agent", LLV_PUBLICATION_EMAIL: email }),
+        // Only a launch with a settings file is given MCP servers.
+        ...(accountSettings ? { MCP_PROTOCOL_NEGOTIATION: "legacy" } : {}) });
     } finally { await host.release(); fs.rmSync(configDir, { recursive: true, force: true }); }
   });
 
@@ -5615,7 +5675,7 @@ describe("ClaudeStreamBrokerHost", () => {
     const adoptedMcpPath = adoptedCapture.args![adoptedCapture.args!.indexOf("--mcp-config") + 1]!;
     const adoptedMcp = JSON.parse(fs.readFileSync(adoptedMcpPath, "utf8"));
     expect(freshSettings.theme).toBe("shared-dark");
-    expect(freshSettings.env).toEqual({ SHARED_SETTING: "kept", ...agentPublicationIdentityEnv({}) });
+    expect(freshSettings.env).toEqual({ SHARED_SETTING: "kept", MCP_PROTOCOL_NEGOTIATION: "legacy", ...agentPublicationIdentityEnv({}) });
     expect(freshSettings.hooks.PreToolUse.map((group) => group.matcher)).toEqual(["Read", "Bash", "Task|Agent|Workflow|TeamCreate|TeamDelete|SendMessage"]);
     // Each hosted generation has its own FIFO hook receipt queue. Native
     // settings and policy remain identical across fresh/adopted launches.
@@ -10144,9 +10204,12 @@ describe("native evidence with admission contained", () => {
     { option: true, setting: "invalid", version: "2.1.325", enabled: false },
     { option: undefined, setting: undefined, version: "2.1.334", enabled: true },
     { option: true, setting: "0", version: "2.1.334", enabled: false },
+    { option: undefined, setting: undefined, version: "2.1.354", enabled: true },
     { option: true, setting: "1", version: "2.1.332", enabled: false },
     { option: true, setting: "1", version: "2.1.335", enabled: false },
     { option: true, setting: "1", version: "2.1.337", enabled: false },
+    { option: true, setting: "1", version: "2.1.353", enabled: false },
+    { option: true, setting: "1", version: "2.1.355", enabled: false },
     { option: true, setting: "1", version: "2.1.324", enabled: false },
     { option: true, setting: "1", version: undefined, enabled: false },
   ])("native admission uses the verified version and fail-closed kill switch: %j", async ({ option, setting, version, enabled }) => {
