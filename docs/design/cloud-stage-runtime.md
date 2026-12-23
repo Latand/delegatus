@@ -217,7 +217,9 @@ committed work. The supported route is explicit:
    limit, or a submission whose outcome is unknown) the request answers 409: that
    work is bound to the head it started from and can no longer be collected once
    the remote branch moves. Run `retry-stage` first, with the lane worktree on
-   that head, so the original task is collected.
+   that head, so the original task is collected. When `retry-stage` itself says
+   that the task cannot be collected, give it up with `override-stage` to another
+   runtime and then `retry-stage`.
 3. When the publication has settled, call `retry-stage`. Until then
    `retry-stage` and `resolve-decision` answer 409, because replacing the parked
    attempt would cancel the push. Call `override-stage` before `publish` or after

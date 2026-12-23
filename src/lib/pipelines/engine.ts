@@ -5920,7 +5920,10 @@ function cloudCustodyPublicationRefusal(pipeline: Pipeline): string | null {
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
   if (!stage || !attempt?.cloud || pipeline.state !== "needs_decision" || !continuesFailedHead(stage) || !ownsCloudExecution(attempt)) return null;
   const { taskId, headSha } = attempt.cloud, runtime = attemptCloudRuntime(stage, attempt), label = cloudLabel(runtime);
-  return `the parked attempt still holds ${taskId ? `its ${label} task` : `a ${label} submission whose outcome is unknown`}, bound to ${headSha}; publishing another head would leave its result impossible to collect. Run retry-stage first, so the original task is collected; the lane worktree must sit on ${headSha} for that, so keep the new commit on another branch until then${
+  const held = `the parked attempt still holds ${taskId ? `its ${label} task` : `a ${label} submission whose outcome is unknown`}, bound to ${headSha}`;
+  const uncollectable = cloudDiffRefusal(attempt.cloud);
+  if (taskId && uncollectable) return `${held}, and retry-stage cannot collect it: ${uncollectable}. To give the task up, move the stage to another runtime with override-stage, then run retry-stage`;
+  return `${held}; publishing another head would leave its result impossible to collect. Run retry-stage first, so the original task is collected; the lane worktree must sit on ${headSha} for that, so keep the new commit on another branch until then${
     !taskId && runtime === "claude-cloud" ? ". If the outcome stays unknown, resolve-decision gives the submission up" : ""}`;
 }
 

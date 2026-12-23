@@ -586,8 +586,13 @@ test.each(["pass", "fail"] as const)("an attempt parked on the time limit keeps 
     expect(refused.error).toContain("still holds its Codex Cloud task");
     expect(refused.error).toContain("Run retry-stage first, so the original task is collected");
     expect(refused.error).toContain(`must sit on ${base}`);
-    await f.settle(h);
+    // The refusal wrote nothing. Later passes only keep watching the held task.
     expect(JSON.stringify(lane())).toBe(parked);
+    const operation = lane().delivery?.operation;
+    await f.settle(h);
+    expect(lane().delivery?.operation).toEqual(operation);
+    expect(attempt().headContinuation).toBeUndefined();
+    expect(lane().lastPassedCommit).toBe(base);
     expect(await f.remoteHead()).toBe(base);
 
     // The remote task finished meanwhile. Following the refusal collects it.
@@ -614,6 +619,36 @@ test.each(["pass", "fail"] as const)("an attempt parked on the time limit keeps 
     await f.settle(h);
     expect(await f.remoteHead()).toBe(collected);
     expect(lane().lastPassedCommit).toBe(base);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test("a held task that retry-stage cannot collect names the way to give it up", async () => {
+  const f = await cloudBuilder("continuation-uncollectable", [builder]);
+  try {
+    const { h, submits } = f;
+    h.ports.cloudClient!.poll = async () => ({ state: "pending", model: "gpt-6.1-sol" });
+    await submitted(h);
+    h.advanceWallClock(Date.parse(attempt().cloud!.deadlineAt) - Date.parse(h.ports.now()));
+    await f.park();
+    const record = lane(), ended = "Codex Cloud reviewed head changed during export";
+    record.runs[0]!.attempts.at(-1)!.cloud!.save = { failures: 1, nextAt: h.ports.now(), headChanged: true, ended };
+    savePipelines([record]);
+    const base = lane().lastPassedCommit;
+    const head = await seatCommit(f);
+    expect(await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).toMatchObject({ status: 409, error: ended });
+    const refused = await f.publish(head);
+    expect(refused.status).toBe(409);
+    expect(refused.error).toContain(`retry-stage cannot collect it: ${ended}`);
+    expect(refused.error).not.toContain("Run retry-stage first");
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(base);
+    // Following it gives the task up and starts another attempt.
+    expect((await patchPipeline(lane().id, { action: "override-stage", stageId: "build", runtime: "local" }, h.ports)).error).toBeUndefined();
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await f.settle(h);
+    expect(lane().runs[0]!.attempts).toHaveLength(2);
+    expect(lane().runs[0]!.attempts[0]!.cloud?.submissionAbandoned?.reason).toContain(taskId);
+    expect(submits).toHaveLength(1);
   } finally { await f.cleanup(); }
 }, 90_000);
 
