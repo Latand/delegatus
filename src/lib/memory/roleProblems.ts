@@ -69,9 +69,20 @@ function problemRows(): RoleMemoryRow[] {
   const collection = roleMemoryCollection();
   return collection ? roleProblemRowKeys().flatMap(key => { const row = collection.get(key); return row ? [row] : []; }) : [];
 }
+/** The rule that holds alone while the operator has not answered, if one was named. */
+function heldAlone(row: RoleMemoryRule): string | undefined {
+  if (row.holdsOver?.some(id => row.conflictsWith?.includes(id))) return row.id;
+  return row.conflictsWith?.find(id => { const other = roleMemoryCollection()?.get(`r:${id}`); return other?.kind === "rule" && other.state === "active" && !!other.holdsOver?.includes(row.id); });
+}
+/** Two operator rules a curator left in force for a person to settle. The
+    report ends by itself once either of them leaves. */
+function conflictStands(row: RoleMemoryRule): boolean {
+  const collection = roleMemoryCollection();
+  return row.state === "active" && !!row.conflictsWith?.some(id => { const other = collection?.get(`r:${id}`); return other?.kind === "rule" && other.state === "active"; });
+}
 function reportedProblem(row: RoleMemoryRow): row is (LessonRequestRow | RoleMemoryRule) & { problem: ProblemInput } {
   return row.kind !== "scope" && !!row.problem
-    && (row.kind === "request" || !row.versionOf && row.state === "archived" && row.reason === "problem");
+    && (row.kind === "request" || !row.versionOf && (row.state === "archived" && row.reason === "problem" || conflictStands(row)));
 }
 function pendingProblem(row: RoleMemoryRow): row is (LessonRequestRow | RoleMemoryRule) & { problem: ProblemInput } {
   return reportedProblem(row) && !row.problemDeliveredAt;
@@ -87,6 +98,9 @@ function problemId(row: LessonRequestRow | RoleMemoryRule): string {
 }
 function problemSignal(row: (LessonRequestRow | RoleMemoryRule) & { problem: ProblemInput }): SeatTickSignalInput {
   const id = problemId(row);
+  const alone = row.kind === "rule" && row.state === "active" ? heldAlone(row) : undefined;
+  if (row.kind === "rule" && row.state === "active") return { id, actionable: true, episode: problemEpisode(row),
+    label: redactBounded(`Conflicting operator rules ${[row.id, ...row.conflictsWith ?? []].join(" and ")}: ${row.problem.statement} ${alone ? `Until the operator answers, ${alone} holds alone.` : "Both stay in force."} Ask the operator which one holds, then call leave_lesson with replace {id, replaces} and operatorQuote. Full report: seat_tick_settings verbose:true problemId=${id}. Evidence: ${row.problem.evidence}`, 1600) };
   return { id,
     actionable: true,
     episode: problemEpisode(row),

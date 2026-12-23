@@ -125,6 +125,12 @@ test("MCP schema keeps read and apply fields separate and requires widening note
   const scopes = [{ scope: "role:fixture:builder", revision: 1, order: [] }];
   expect(schema.safeParse({ clientRequestId: "fixture", action: "apply", scopes, move: [{ id: "rule-one", to: "role:*:builder" }] }).success).toBe(false);
   expect(schema.safeParse({ clientRequestId: "fixture", action: "apply", scopes, move: [{ id: "rule-one", to: "role:*:builder", note: "Builders in every project use this." }] }).success).toBe(true);
+  const note = "The two rules were read side by side.", ids = ["rule-one", "rule-two"];
+  const accepts = (edits: object) => schema.safeParse({ clientRequestId: "fixture", action: "apply", scopes, ...edits }).success;
+  for (const edits of [{ conflict: [{ ids, note }] }, { conflict: [{ ids, note, statement: "Opposite.", evidence: "Both are from forms.", stricter: "rule-one" }] },
+    { link: [{ ids, note }] }, { temporary: [{ id: "rule-one", until: "2026-12-31T00:00:00Z", covers: ["rule-two"], note }] }]) expect(accepts(edits)).toBe(true);
+  for (const edits of [{ conflict: [{ ids: ["rule-one"], note }] }, { link: [{ ids }] }, { temporary: [{ id: "rule-one", until: "soon", note }] }]) expect(accepts(edits)).toBe(false);
+  expect(schema.safeParse({ clientRequestId: "fixture", action: "read", conflict: [{ ids, note }] }).success).toBe(false);
 });
 
 test("the real import binding refreshes known values through the worker and operator Undo is durable and replayable", async () => {
