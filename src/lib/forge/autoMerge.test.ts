@@ -3298,16 +3298,3 @@ describe("merge withdrawal", () => {
       if (change === "replaced-receipt") expect(h.merge("withdrawn")).toMatchObject({ state: "merging", updatedAt: iso(h.now() + 1_000) });
     });
 });
-
-test("idle discovery reads phase indexes without asking for the full board", async () => {
-  const h = harness({ lanes: [], prs: [] });
-  const selected: string[] = [];
-  const ports = {
-    ...h.ports,
-    selectPipelines: async (kind: string) => { selected.push(kind); return []; },
-    loadPipelines: () => { throw new Error("unexpected full list"); },
-  };
-  await sweepAutoMerge(ports);
-  await sweepTaskFinishes(ports);
-  expect(selected).toEqual(["admission", "queue", "finishes"]);
-});

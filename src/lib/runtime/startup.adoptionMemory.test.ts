@@ -23,8 +23,6 @@ const { AgentRegistry } = await import("@/lib/agent/registry");
 const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
 const { structuredStartupAdoptionFilter } = await import(process.env.STARTUP_ADOPTION_MINIFIED_MODULE ?? "./startup") as typeof import("./startup");
 
-const MINIFIED_FIXTURE_BUDGET_MS = 120_000;
-
 test("completed adoption predicates release the preparation snapshot and retain pending-work decisions", async () => {
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const artifactPath = path.join(directory, "memory-session.jsonl");
@@ -68,7 +66,6 @@ test("completed adoption predicates release the preparation snapshot and retain 
 
 test.skipIf(Boolean(process.env.STARTUP_ADOPTION_MINIFIED_MODULE))(
   "production minification preserves the adoption snapshot lifetime boundary", async () => {
-    const started = performance.now();
     const { loadBindings, transform, minify } = await import("next/dist/build/swc");
     await loadBindings();
     const sourceFile = path.join(import.meta.dir, "startup.ts");
@@ -92,7 +89,7 @@ test.skipIf(Boolean(process.env.STARTUP_ADOPTION_MINIFIED_MODULE))(
     });
     const compiled = path.join(directory, "startup.min.mjs");
     fs.writeFileSync(compiled, result.code);
-    const child = spawn(process.execPath, ["test", "--timeout=60000", import.meta.path,
+    const child = spawn(process.execPath, ["test", import.meta.path,
       path.join(import.meta.dir, "startup.quarantine.test.ts"), "--test-name-pattern",
       "completed adoption predicates|scheduled row retry releases"], {
       cwd: path.resolve(import.meta.dir, "../../.."),
@@ -103,17 +100,12 @@ test.skipIf(Boolean(process.env.STARTUP_ADOPTION_MINIFIED_MODULE))(
     for (const stream of [child.stdout, child.stderr]) stream.on("data", (part: Buffer) => {
       output = (output + part.toString()).slice(-8_000);
     });
-    // Loading and running the compiler shares this budget. On a busy runner it
-    // can take longer than the child itself. Stop the child, and let its own
-    // guardian release the pipes, before the runner's test timeout can fire
-    // with the child still alive.
-    const deadline = setTimeout(() => child.kill("SIGKILL"),
-      Math.max(1_000, MINIFIED_FIXTURE_BUDGET_MS - (performance.now() - started)));
+    const deadline = setTimeout(() => child.kill("SIGKILL"), 15_000);
     const exitCode = await new Promise<number | null>((resolve, reject) => {
       child.once("error", reject);
       child.once("close", resolve);
     }).finally(() => clearTimeout(deadline));
     if (exitCode !== 0) throw new Error(`Minified lifetime fixture exited ${exitCode}:\n${output}`);
     expect(exitCode).toBe(0);
-  }, MINIFIED_FIXTURE_BUDGET_MS + 30_000,
+  }, 30_000,
 );

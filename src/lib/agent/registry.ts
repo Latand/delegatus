@@ -164,7 +164,7 @@ import type { LaunchFailureReporting } from "@/lib/tasks/launchFailureReporting"
 
 export type AgentHostStatus = "starting" | "live" | "idle" | "handoff" | "unhosted" | "dead";
 
-const STRUCTURED_CLAIM_REFUSALS = ["missing-entry", "adoption-pending", "missing-host", "work-settled",
+const STRUCTURED_CLAIM_REFUSALS = ["missing-entry", "adoption-pending", "missing-host",
   "termination-survivors", "signal-domain", "agent-scope", "unhosted", "live-native", "writer-owned", "archived-writer"] as const;
 export type StructuredHostClaimRefusal = typeof STRUCTURED_CLAIM_REFUSALS[number];
 
@@ -12116,8 +12116,6 @@ export class AgentRegistry {
       setupHost?: StructuredHostColumns;
       setupEntry?: Pick<AgentRegistryEntry, "artifactPath" | "cwd" | "accountId" | "launchProfile">;
       decision?: StructuredHostClaimDecision;
-      /** Startup selected this generation solely because a send was open. */
-      requiredDelivery?: ViewerConversationId;
     } = {},
   ): AgentRegistryEntry | null {
     invalidateAgentState(this.filename, key);
@@ -12134,16 +12132,6 @@ export class AgentRegistry {
           claimEpoch: 0, claimOwner: null, pendingAction: "resume" as const, updatedAt: now() }
         : null);
       if (!entry) return refuse("missing-entry");
-      if (options.requiredDelivery) {
-        const conversation = file.conversations[options.requiredDelivery];
-        const canonical = resolveConversationAlias(file, options.requiredDelivery);
-        if (!conversation || conversation.supersededBy || conversation.engine !== key.engine
-          || conversation.generations.at(-1)?.id !== key.sessionId
-          || !conversationIdsResolvingTo(file, canonical).some(id =>
-            registryOpenDeliveryKeys(file, id, ["held", "assigned", "delivery-uncertain"], "", 1).length)) {
-          return refuse("work-settled");
-        }
-      }
       if (entry.structuredWriterRetired) return refuse("archived-writer");
       // Every claimant (boot, resume and retry) must retain the predecessor's
       // writer epoch until native setup has confirmed cleanup.

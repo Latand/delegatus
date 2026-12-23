@@ -37,7 +37,7 @@ test("state reopens with every declared index and preserves all table data", () 
     open();
     const fixture = new Database(filename);
     try {
-      fixture.exec("INSERT INTO pipeline_tick_work(row_key,row_order,generation,dirty,due_at,attempt_cursor) VALUES ('fixture',4,9,0,424242,7)");
+      fixture.exec("INSERT INTO pipeline_tick_work VALUES ('fixture',4,9,0,424242,7)");
       fixture.exec("UPDATE pipeline_tick_cursor SET row_order=4,row_key='fixture'");
       fixture.exec("INSERT INTO pipeline_ref_inputs VALUES ('pipelines','fixture','{}')");
       fixture.exec("INSERT INTO pipeline_attempt_refs VALUES ('fixture',1,'build',1,0,0,0,1,1)");
@@ -573,7 +573,7 @@ test.skipIf(process.env.LLV_INDEX_REPAIR_BENCHMARK !== "1")("index repair startu
         INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
         SELECT 'tasks',printf('task-%06d',i),json_object('id',printf('task-%06d',i),'project','repo-fixture','text',printf('%02048d',i),'status','inbox'),i,1,1 FROM n`);
       db.exec(`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<53298)
-        INSERT INTO pipeline_tick_work(row_key,row_order,generation,dirty,due_at,attempt_cursor) SELECT printf('pipeline-%06d',i),i,1,i%2,i*1000,i%8 FROM n`);
+        INSERT INTO pipeline_tick_work SELECT printf('pipeline-%06d',i),i,1,i%2,i*1000,i%8 FROM n`);
       db.exec("INSERT INTO pipeline_controller_work SELECT 'publication',row_key,row_order FROM pipeline_tick_work");
       db.exec("INSERT INTO pipeline_ref_inputs SELECT 'pipelines',row_key,'{}' FROM pipeline_tick_work");
       db.exec("INSERT INTO pipeline_attempt_refs SELECT row_key,1,'build',1,0,0,0,1,1 FROM pipeline_tick_work");

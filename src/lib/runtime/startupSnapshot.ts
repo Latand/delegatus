@@ -5,7 +5,7 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { conversationIdsResolvingTo, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type RegistryFile } from "@/lib/agent/registry";
 import type { SessionKey } from "@/lib/agent/sessionKey";
-import { hotRegistryKeys, registryConversationsForPath, registryHotKeysMatching, registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
+import { registryConversationsForPath, registryHotKeysMatching, registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 
 const scope = new AsyncLocalStorage<{ registry: AgentRegistry; keys: ReadonlySet<string> } | null>();
 
@@ -80,21 +80,10 @@ export function* startupStructuredHostKeys(snapshot: RegistryFile, work: Readonl
 export async function startupStructuredHostEntries(snapshot: RegistryFile, assertActive: () => void = () => {}): Promise<AgentRegistryEntry[]> {
   const rows: AgentRegistryEntry[] = [];
   const selected = (function* () {
-    const work = new Set(startupWork.getStore());
-    let skipped = 0;
-    for (const key of hotRegistryKeys(snapshot, "entries")) {
-      work.delete(key);
-      const entry = snapshot.entries[key];
-      if (!structuredKinds.includes(entry?.structuredHost?.kind ?? "")) {
-        if (++skipped % 64 === 0) yield null;
-        continue;
-      }
-      yield performanceSpans.sync("runtime.startup.select", () => JSON.parse(JSON.stringify(entry)) as AgentRegistryEntry);
-    }
-    for (const key of work) {
+    for (const key of startupStructuredHostKeys(snapshot)) {
       yield performanceSpans.sync("runtime.startup.select", () => {
         const entry = snapshot.entries[key];
-        return structuredKinds.includes(entry?.structuredHost?.kind ?? "") ? JSON.parse(JSON.stringify(entry)) as AgentRegistryEntry : null;
+        return entry ? JSON.parse(JSON.stringify(entry)) as AgentRegistryEntry : null;
       });
     }
   })();

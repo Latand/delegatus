@@ -1,7 +1,6 @@
 import { declaredIndexes } from "./declaredIndexes";
 import { pipelineControllerObligationSql } from "./pipelineControllerIndex";
 import type { Database } from "bun:sqlite";
-import type { PipelineDelivery } from "../pipelines/types";
 import { mayRunStateStartupMutation } from "@/lib/stateOwnership";
 
 export const pipelineControllerScheduleIndexes = declaredIndexes([
@@ -11,60 +10,6 @@ export const pipelineControllerScheduleIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS pipeline_tick_order ON pipeline_tick_work(row_order, row_key)",
   "CREATE INDEX IF NOT EXISTS pipeline_controller_work_key ON pipeline_controller_work(row_key)",
 ]);
-
-// These partial indexes contain headers only. Keep the queue separate from
-// initial admission, since admission itself can create or withdraw queue rows.
-const queue = "json_extract(value_json,'$.merge') IS NOT NULL OR json_extract(value_json,'$.refreshOf') IS NOT NULL";
-const forgePredicates = {
-  admission: `(${queue} OR json_extract(value_json,'$.state')='completed'
-    OR json_extract(value_json,'$.delivery.pendingPullRequestRefresh') IS NOT NULL
-    OR (json_extract(value_json,'$.delivery.target.pr') IS NOT NULL
-      AND json_extract(value_json,'$.delivery.active')=1 AND json_extract(value_json,'$.delivery.publish')='enabled'))`,
-  queue: `(${queue})`,
-  finishes: "(json_array_length(value_json,'$.finishesTaskIds')>0 OR json_array_length(value_json,'$.taskFinishWaits')>0)",
-  recovery: "json_extract(value_json,'$.merge.state')='merged' AND json_extract(value_json,'$.merge.postMergeWatch') IS NOT NULL",
-};
-export type ForgeSelection = keyof typeof forgePredicates;
-const forgeWhere = (kind: ForgeSelection) => `collection='pipelines' AND json_valid(value_json) AND ${forgePredicates[kind]}`;
-export const pipelineObservationIndexes = declaredIndexes([
-  "CREATE INDEX IF NOT EXISTS pipeline_tick_fair ON pipeline_tick_work(row_order, row_key) WHERE parked=0 OR dirty=1",
-  `CREATE INDEX IF NOT EXISTS pipeline_forge_pr ON state_rows(
-    json_extract(value_json,'$.delivery.target.repository'), json_extract(value_json,'$.delivery.target.pr'),
-    json_extract(value_json,'$.delivery.epoch') DESC) WHERE collection='pipelines' AND json_valid(value_json)`,
-  ...Object.keys(forgePredicates).map(kind => `CREATE INDEX IF NOT EXISTS pipeline_forge_${kind}
-    ON state_rows(row_order,row_key,row_revision) WHERE ${forgeWhere(kind as ForgeSelection)}`),
-]);
-
-type ForgeHeader = { row_key: string; row_order: number; row_revision: number };
-
-/** A later owner need not be mergeable or even have a PR. Mirror
- * deliverySuccessor's targets. The admission index already includes every
- * merge, so its independent merge-PR lookup needs no extra candidates. */
-export function forgeSuccessors(db: Database, { target, epoch }: PipelineDelivery): ForgeHeader[] {
-  const match = `collection='pipelines' AND json_valid(value_json)
-    AND json_extract(value_json,'$.delivery.target.repository')=?
-    AND json_extract(value_json,'$.delivery.disposition')='owner'
-    AND json_extract(value_json,'$.delivery.ownerId')=row_key`;
-  const newer = `AND json_extract(value_json,'$.delivery.epoch')>?
-    ORDER BY json_extract(value_json,'$.delivery.epoch') DESC LIMIT 1`;
-  const branch = db.query<ForgeHeader, [string, string, number]>(`SELECT row_key,row_order,row_revision
-    FROM state_rows INDEXED BY pipeline_delivery_history WHERE ${match}
-    AND collection IN ('pipelines','pipelines_archive') AND json_extract(value_json,'$.delivery.target.branch')=?
-    ${target.pr == null ? "" : "AND json_extract(value_json,'$.delivery.target.pr') IS NULL"} ${newer}`)
-    .all(target.repository, target.branch, epoch);
-  if (target.pr == null) return branch;
-  const pr = db.query<ForgeHeader, [string, number, number]>(`SELECT row_key,row_order,row_revision
-    FROM state_rows INDEXED BY pipeline_forge_pr WHERE ${match}
-    AND json_extract(value_json,'$.delivery.target.pr')=? ${newer}`).all(target.repository, target.pr, epoch);
-  return [...branch, ...pr];
-}
-
-export function forgeSelectionPage(db: Database, kind: ForgeSelection, order: number, key: string) {
-  return db.query<ForgeHeader, [number, string]>(`
-    SELECT row_key,row_order,row_revision FROM state_rows INDEXED BY pipeline_forge_${kind}
-    WHERE ${forgeWhere(kind)} AND (row_order,row_key)>(?,?) ORDER BY row_order,row_key LIMIT 16
-  `).all(order, key);
-}
 
 const handoffDetail = "json_extract(value_json,'$.stateDetail')";
 const handoffPredicate = `collection='pipelines' AND json_valid(value_json)
@@ -101,17 +46,10 @@ function installPriorityCursors(db: Database): void {
 export function installPipelineControllerSchedule(db: Database, directory: string, refresh = false): void {
   const objects = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master").all().map(row => row.name));
   if (!pipelineHandoffWaitIndex.ready(objects) && mayRunStateStartupMutation(directory)) pipelineHandoffWaitIndex.install(db, directory);
-  if (objects.has("pipeline_tick_work") && !objects.has("pipeline_tick_fair") && mayRunStateStartupMutation(directory)
-    && !db.query("SELECT 1 FROM pragma_table_info('pipeline_tick_work') WHERE name='parked'").get()) {
-    // Existing work gets one ordinary observation. Its generation-checked
-    // acknowledgment classifies it without changing queue position or due time.
-    db.exec("ALTER TABLE pipeline_tick_work ADD COLUMN parked INTEGER NOT NULL DEFAULT 0");
-  }
   if (!refresh && objects.has("pipeline_tick_delete")) {
     if (!pipelineControllerScheduleIndexes.ready(objects) && mayRunStateStartupMutation(directory)) {
       pipelineControllerScheduleIndexes.install(db, directory);
     }
-    if (!pipelineObservationIndexes.ready(objects) && mayRunStateStartupMutation(directory)) pipelineObservationIndexes.install(db, directory);
     if (!objects.has("pipeline_tick_priority_cursor") && mayRunStateStartupMutation(directory)) installPriorityCursors(db);
     return;
   }
@@ -119,11 +57,9 @@ export function installPipelineControllerSchedule(db: Database, directory: strin
   if (refresh) for (const name of ["pipeline_tick_insert", "pipeline_tick_update", "pipeline_tick_delete"]) db.exec(`DROP TRIGGER IF EXISTS ${name}`);
   db.exec(`CREATE TABLE IF NOT EXISTS pipeline_tick_work (
     row_key TEXT PRIMARY KEY, row_order INTEGER NOT NULL, generation INTEGER NOT NULL,
-    dirty INTEGER NOT NULL DEFAULT 1, due_at INTEGER NOT NULL DEFAULT 0, attempt_cursor INTEGER NOT NULL DEFAULT 0,
-    parked INTEGER NOT NULL DEFAULT 0
+    dirty INTEGER NOT NULL DEFAULT 1, due_at INTEGER NOT NULL DEFAULT 0, attempt_cursor INTEGER NOT NULL DEFAULT 0
   )`);
   pipelineControllerScheduleIndexes.install(db, directory);
-  pipelineObservationIndexes.install(db, directory);
   db.exec("CREATE TABLE IF NOT EXISTS pipeline_tick_cursor (id INTEGER PRIMARY KEY CHECK(id=1), row_order INTEGER NOT NULL, row_key TEXT NOT NULL)");
   db.exec("INSERT OR IGNORE INTO pipeline_tick_cursor VALUES (1,-1,'')");
   installPriorityCursors(db);
@@ -228,11 +164,8 @@ function selectPipelineWalk(db: Database, now: number, excluded: readonly string
   if (due.length < dueLimit) due.push(...duePage(false, dueLimit - due.length));
   dirty.splice(limit - due.length);
   const fairSkip = JSON.stringify([...excluded,...dirty.map(row=>row.row_key),...due.map(row=>row.row_key)]);
-  // A parked lane still wakes at its deadline, on any write (including a
-  // legacy writer), or through an explicit capacity grant. Clean parked
-  // history occupies no positions in this index, even before LIMIT.
-  const fairPage = (after: boolean, count: number) => db.query<PipelineTickWork, [number, string, string, number]>(`SELECT * FROM pipeline_tick_work INDEXED BY pipeline_tick_fair
-    WHERE (parked=0 OR dirty=1) AND (row_order,row_key) ${after ? ">" : "<="} (?,?) AND row_key NOT IN (SELECT value FROM json_each(?))
+  const fairPage = (after: boolean, count: number) => db.query<PipelineTickWork, [number, string, string, number]>(`SELECT * FROM pipeline_tick_work
+    WHERE (row_order,row_key) ${after ? ">" : "<="} (?,?) AND row_key NOT IN (SELECT value FROM json_each(?))
     ORDER BY row_order,row_key LIMIT ?`).all(cursor.row_order, cursor.row_key, fairSkip, count);
   const fairLimit = limit - dirty.length - due.length;
   const fair = fairLimit ? fairPage(true, fairLimit) : [];

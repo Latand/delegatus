@@ -181,11 +181,6 @@ export async function selectControllerPipelines(kind: import("@/lib/state/pipeli
   return pipelineStore().pipelineControllerSelection(kind, throughOrder, controllerPipelineKeys());
 }
 
-export function selectForgePipelines(kind: import("@/lib/state/pipelineControllerSchedule").ForgeSelection) {
-  return withViewerOperation("forge.auto-merge", () => waitForStateLock("pipelines.controller-read", () =>
-    pipelineStore().forgeSelection(kind, lane => lane.delivery)));
-}
-
 export async function selectProvisioningSlice(throughOrder: number, now: number): Promise<Pipeline[]> {
   return pipelineStore().pipelineControllerSelection("provisioning", throughOrder, controllerPipelineKeys(), { now, limit: 4 });
 }
@@ -281,8 +276,8 @@ export async function deferPipelineControllerWork(work: import("@/lib/state/pipe
 export async function pipelineControllerReady(now: number, excluded: readonly string[]) {
   return waitForStateLock("pipelines.controller-schedule", () => stateLockAttempt("pipelines.controller-schedule", () => pipelineStore().pipelineTickReady(now, excluded)));
 }
-export async function acknowledgePipelineControllerWork(work: import("@/lib/state/pipelineControllerSchedule").PipelineTickWork, cursor: number, dueAt: number, parked = false) {
-  return (await waitForStateLock("pipelines.controller-schedule", pipelineStore)).acknowledgePipelineTick(work, cursor, dueAt, parked);
+export async function acknowledgePipelineControllerWork(work: import("@/lib/state/pipelineControllerSchedule").PipelineTickWork, cursor: number, dueAt: number) {
+  return (await waitForStateLock("pipelines.controller-schedule", pipelineStore)).acknowledgePipelineTick(work, cursor, dueAt);
 }
 
 export type PipelineStartupOwnership = { id: string; attempts: Array<{ conversationId: string | null; agentPath: string | null; sessionId: string | null; state: string; suspended?: true }>;
