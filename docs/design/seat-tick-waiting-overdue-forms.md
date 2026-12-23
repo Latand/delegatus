@@ -336,8 +336,15 @@ then id.
   at the configured project interval. Each visible line records its own last
   delivery to prevent early repeats. Other events cannot reset these clocks.
   For older delivered lines without a timestamp the last wake provides a
-  one-time upper bound. Fresh outcomes and stalls precede repeat decisions,
-  which precede routine child status.
+  one-time upper bound.
+- An ask line keeps a place on the item page, so `worker-ask` wakes name what
+  they are about and delivery resets the repeat clock. Due repeats stand where
+  a new decision would, ahead of lane and signal lines, longest unshown first
+  and in at most half the page; further repeats follow the fresh items and
+  take a later interval when the page is full. With no repeat due, the first
+  new ask keeps its place. Forms take the slots that remain. A seat-owned
+  lane ask is already named by the lane roster, and its repeat follows the
+  project wake interval even while a child has a shorter one.
 - Each wake renders due rows in order, at most **10 rows and 1,800
   characters**; a row that does not fit is left whole for the next page.
 - Each rendered row joins the commit plan's `itemsShown` and `itemLines`

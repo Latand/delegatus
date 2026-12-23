@@ -41,7 +41,7 @@ import { handoffQueue } from "./handoffQueueStore";
 import { blockingHostActivityFlags } from "./hostActivityFlags";
 import { runtimeIdleKillMatches } from "./contracts";
 import { settleNativeQueueEntry } from "./nativeQueueSettlement";
-import { conversationActorRunning, recordObservedWait, recordWait, restoreMissingRecordsAsync } from "./recordWait";
+import { conversationActorRunning, recordObservedWait, recordWait, restoreMissingRecordsThrough } from "./recordWait";
 
 /** How many times a failed switch's hold is asked for before it is given up
     and logged; each attempt waits up to the registry's lock deadline. */
@@ -3000,11 +3000,11 @@ export async function bindStructuredDeliveryQueue(
         };
         try {
           const deadline = performance.now() + 30_000;
-          const complete = await restoreMissingRecordsAsync(registry, progressStore, sweptAt, active, deadline);
+          const through = await restoreMissingRecordsThrough(registry, progressStore, sweptAt, active, deadline);
           active();
           await mirrorSettledReceiptsAsync(registry, progressStore, sweptAt, active, deadline);
           active();
-          if (complete) progressStore.checkpoint(sweptAt - sweepMs);
+          if (through !== null) progressStore.checkpoint(through - sweepMs);
         } catch (error) {
           if (!stopped && state.activeQueue === queue) controllerDiagnosticError("[structured delivery] progress restoration failed", { error: error instanceof Error ? error.message : String(error) });
         }
