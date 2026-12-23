@@ -111,7 +111,9 @@ function PlaceName({ place, pipeline, name, onOpenStage }: { place: ChainPlace; 
   const runs = identityTitle(t, model);
   const works = place.at === "here" && LIVE.has(state) && !stageHeld(pipeline, state);
   const held = stageHeld(pipeline, state);
-  const motion: GlyphMotion = works ? place.chip.motion : place.at === "ahead" || held ? "waiting" : "still";
+  /* A stage behind the lane still turns when its agent is at work again; the one that has just finished does not. */
+  const again = place.at === "past" && pipeline.cursor?.stageId !== stage.id;
+  const motion: GlyphMotion = place.at === "ahead" || held ? "waiting" : works || again ? place.chip.motion : "still";
   /* The place's own node says the state, so a model with no mark of its own gets none. */
   const mark = modelGlyphKind(model.engine, model.model) && <StageGlyph state={place.at === "ahead" || held ? "pending" : state} model={model} fallback="mark" badge={false} motion={motion} />;
   /* A stage opens the conversation of its latest attempt, or its first message while it has none; one still starting has neither. */

@@ -5407,7 +5407,8 @@ const MOTION_STILL_LIVE = ["t-idle:build", "t-commit:design"];
 
 /** Every glyph on the page, keyed by its card and stage, with its running animations. */
 function readMotionGlyphs() {
-  return [...document.querySelectorAll<HTMLElement>(".mglyph")].map((glyph) => {
+  /* A closed card folds the stages behind and ahead: their marks take no room and are read where they show. */
+  return [...document.querySelectorAll<HTMLElement>(".mglyph")].filter((glyph) => glyph.checkVisibility()).map((glyph) => {
     const stage = glyph.closest<HTMLElement>("[data-stage]")?.dataset.stage ?? glyph.closest<HTMLElement>("[data-stage-open]")?.dataset.stageOpen ?? null;
     const card = glyph.closest<HTMLElement>("[data-kanban-card], [data-phone-card]");
     const sheet = glyph.closest<HTMLElement>("[data-stages-sheet]");
@@ -5436,7 +5437,8 @@ function readMotionGlyphs() {
 
 /** Text that overlaps a glyph's box: every text range on the page against every glyph. */
 function readGlyphTextOverlaps() {
-  const glyphs = [...document.querySelectorAll<HTMLElement>(".mglyph")].map((glyph) => ({ glyph, box: glyph.getBoundingClientRect(), stage: glyph.closest<HTMLElement>("[data-stage], [data-stage-open]")?.getAttribute("data-stage") ?? "?" }));
+  /* An open sheet covers the board, so only its own glyphs can stand under words. */
+  const glyphs = [...(document.querySelector("[data-stages-sheet]") ?? document).querySelectorAll<HTMLElement>(".mglyph")].map((glyph) => ({ glyph, box: glyph.getBoundingClientRect(), stage: glyph.closest<HTMLElement>("[data-stage], [data-stage-open]")?.getAttribute("data-stage") ?? "?" }));
   /* Text counts only where it is drawn on top: a sheet's glyph over board text
      the sheet itself covers hides nothing. */
   const shown = (text: Element, glyph: HTMLElement, x: number, y: number) => {
@@ -5592,8 +5594,9 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
     }
     /* The board draws a lane waiting for a CPU slot as its queue line, without
        stage pills, so its queued stage has no glyph there; the mapping itself
-       is pinned in kanbanModel.test.ts. */
-    for (const key of [...[...expectOf].filter(([, expected]) => expected.active).map(([key]) => key), ...MOTION_WAITING.filter((key) => key !== "t-cpu:review"), ...MOTION_STILL_LIVE]) {
+       is pinned in kanbanModel.test.ts. A closed desktop card stands at «Paused»
+       and folds the paused stage into the words beside it. */
+    for (const key of [...[...expectOf].filter(([, expected]) => expected.active).map(([key]) => key), ...MOTION_WAITING.filter((key) => key !== "t-cpu:review" && (phone || key !== "t-paused:build")), ...MOTION_STILL_LIVE]) {
       if (!glyphs.some((glyph) => glyph.key === key)) fail(name, `${key} is not drawn`);
     }
     /* A stage before its agent exists, or paused, drains; a live stage whose agent is idle or committing keeps its colour. */
@@ -5603,11 +5606,11 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
     for (const key of MOTION_STILL_LIVE) for (const glyph of glyphs.filter((entry) => entry.key === key)) {
       if (glyph.reading !== "running" || glyph.filter !== "none") fail(name, `${key}@${glyph.place} reads ${glyph.reading} (${glyph.filter}), wants full colour`);
     }
-    /* The preparing card keeps the product's own provisioning words. */
+    /* The preparing card says so: a place of its own in the chain. */
     const card = phone ? '[data-phone-card="task:t-provision"]' : '[data-kanban-card="task:t-provision"]';
     /* textContent: a card below the fold is not rendered, and its innerText is empty. */
     const said = ((await page.locator(card).first().textContent().catch(() => "")) ?? "").replace(/\s+/g, " ");
-    const words = translate(lang, "pipelineState.provisioning");
+    const words = translate(lang, "boardCard.halt.preparing");
     if (!phone && !said.includes(words)) fail(name, `the preparing card does not say «${words}»: «${said.slice(0, 160)}»`);
     const overlaps = await page.evaluate(readGlyphTextOverlaps);
     for (const overlap of overlaps) fail(name, `glyph under text: ${overlap}`);
@@ -5627,7 +5630,8 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
       await page.screenshot({ path: path.join(out, "frames", `${name}.png`), fullPage: true, scale: phone ? "device" : "css" });
       /* The Stages sheet of the opened card: its stages' conversation headers. */
       if (!phone && width === widths[0]) {
-        await page.locator('[data-open-stages="p-t-rework"]').first().click();
+        await page.locator('[data-menu="task:t-rework"]').first().click();
+        await page.locator('[data-group-menu="card"] [data-menu-row="stages"]').click();
         await page.locator('[data-stages-sheet="p-t-rework"] .pane-head .mglyph').first().waitFor({ timeout: 15_000 });
         await page.waitForTimeout(400);
         const sheet = await checkPage(`${name}-sheet`, page, lang, "no-preference", pageErrors);

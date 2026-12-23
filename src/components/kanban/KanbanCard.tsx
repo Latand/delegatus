@@ -10,6 +10,7 @@ import { isSeatTickNotice } from "@/components/orchestrator/openSeatTick";
 import { useTaskChipAttached, useTaskChipsFull, type TaskChip } from "@/components/orchestrator/taskChips";
 import { conversationDraftLane, DraftStartButton, DraftStartNote } from "@/components/pipelines/DraftStageControls";
 import type { ConversationDrafts } from "@/components/pipelines/conversationDraftClient";
+import { laneQuestion } from "@/components/pipelines/laneQuestion";
 import { LaneAnswerDeliveryLine } from "@/components/pipelines/LaneQuestionForm";
 import { AnswerReport, PipelineCreationBlock, UnreviewedNote } from "@/components/pipelines/PipelineBlock";
 import { pipelineAnswers, pipelineEnded } from "@/components/pipelines/pipelineBlockModel";
@@ -318,8 +319,10 @@ function OpenedCard({ title, face, words, plain, dot, capsule, answer, asked, re
   const pipelines = card.pipelines.map((summary) => summary.pipeline);
   const lead = face.lane;
   const ended = (lane: LaneFace) => pipelineEnded(lane.summary.pipeline);
+  /* The answer form under the chain asks the question in full, so the line above it only says whose turn it is. */
+  const asks = (lane: LaneFace): LaneFace => (laneQuestion(lane.summary.pipeline) && laneState(lane.summary.pipeline).owner === "you" ? { ...lane, line: t("cardState.you.plain") } : lane);
   const lanes = card.pipelines
-    .map((summary) => (summary === lead?.summary ? lead : laneFace(words, summary)))
+    .map((summary) => asks(summary === lead?.summary ? lead : laneFace(words, summary)))
     .sort((a, b) => Number(ended(a)) - Number(ended(b)));
   const entries = taskChronology({ taskCreatedAt: task?.createdAt ?? null, pipelines, past: card.past, cleared: card.cleared, seatConversationIds: props.seatConversationIds ?? [] });
   /* A note the state line already says is no news. */

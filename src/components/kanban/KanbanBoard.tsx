@@ -1623,21 +1623,21 @@ export function KanbanBoard(props: KanbanBoardProps) {
     const existing = card.pipelines.find((entry) => entry.pipeline.state === "draft" && entry.pipeline.conversationSource?.conversationId === menuSource.conversationId);
     if (existing) {
       /* The Builder's first message opens and takes focus. */
-      return [{ ...base, keepFocus: true, lines: lines(fileTitle, existing.pipeline.conversationSource!.branch), onSelect: () => openConversationDraft(card.id, existing.pipeline) }];
+      return [{ ...base, keepFocus: true, lines: [fileTitle], branch: existing.pipeline.conversationSource!.branch, onSelect: () => openConversationDraft(card.id, existing.pipeline) }];
     }
     const state = sourcePreview.state;
     /* A request on its way, or one that may have landed, keeps its own source:
        the row names it and never posts under a new key. */
     const attempt = conversationDrafts.attempt(task.id);
     /* The conversation's name on one line and its branch on the next, as frame 3a draws them. */
-    const pending = attempt ? lines(cleanTitle(attempt.source.title, 90) || fileTitle, attempt.source.branch) : [fileTitle];
+    const pending = attempt ? { lines: [cleanTitle(attempt.source.title, 90) || fileTitle], branch: attempt.source.branch } : { lines: [fileTitle] };
     if (attempt?.phase === "creating" || attempt?.phase === "checking") {
-      return [{ ...base, lines: pending, disabled: true }];
+      return [{ ...base, ...pending, disabled: true }];
     }
     if (attempt?.phase === "unknown") {
       /* The resend opens the card the same way the first send did, so its
          preparing notice and any refusal are drawn where the operator looks. */
-      return [{ ...base, lines: [...pending, t("kanban.fromConversation.unknownRow")], onSelect: () => {
+      return [{ ...base, ...pending, lines: [...pending.lines, t("kanban.fromConversation.unknownRow")], onSelect: () => {
         setCardFolds((current) => withCardOpen(current, card.id, true));
         void conversationDrafts.retry(task.id);
       } }];
@@ -1653,11 +1653,11 @@ export function KanbanBoard(props: KanbanBoardProps) {
       } }];
     }
     const source = state.source;
-    const named = lines(cleanTitle(source.title, 90) || fileTitle, source.branch);
-    if (!source.canCreate) return [{ ...base, lines: lines(...named, conversationRefusalText(t, source.refusal ?? null)), disabled: true }];
+    const named = { lines: [cleanTitle(source.title, 90) || fileTitle], branch: source.branch };
+    if (!source.canCreate) return [{ ...base, ...named, lines: lines(...named.lines, conversationRefusalText(t, source.refusal ?? null)), disabled: true }];
     return [{
       ...base,
-      lines: named,
+      ...named,
       onSelect: () => {
         setCardFolds((current) => withCardOpen(current, card.id, true));
         void conversationDrafts.create(task.id, source);
@@ -3535,7 +3535,7 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
       role={mode === "tabs" ? "tabpanel" : "region"}
     >
       <ColumnHeader status={status} label={statusLabel(t, status)} count={filtering ? t("kanban.columnCount", { shown: column.shown.length, total: column.cards.length }) : String(column.cards.length)}
-        cards={column.shown} empty={strip} nowMs={nowMs} onMenu={onColumnMenu} />
+        cards={column.cards} empty={strip} nowMs={nowMs} onMenu={onColumnMenu} />
       <div ref={body} className="col-body" data-status={status}>
         {newTask}
         {empty ? (

@@ -36,6 +36,8 @@ export interface MenuRow {
   why?: string | null;
   /** Lines under the label, only where the choice cannot be read without them. */
   lines?: readonly string[];
+  /** A branch, drawn under the first line and broken only after a slash. */
+  branch?: string | null;
   /** The row moves focus itself: closing the menu hands none back. */
   keepFocus?: boolean;
   inside?: readonly MenuRow[];
