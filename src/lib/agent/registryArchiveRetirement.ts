@@ -10,6 +10,9 @@ export const RETIREMENT_GRACE_MS = 60 * 60_000;
 export const RETIREMENT_OBSERVE_IDS = 2_000;
 export const RETIREMENT_BATCH = 250;
 export const RETIREMENT_CYCLE_BATCHES = 4;
+/** Gap between the approval command's writer transactions. A waiting store
+ * writer asks again about every 5 ms, so each gap has room for several. */
+export const RETIREMENT_PAGE_PAUSE_MS = 25;
 
 /** Retained: every reachable reservation, owner, receipt, custody/journal
  * receipt, unresolved switch, pending send, uncertain delivery, compatibility
@@ -120,7 +123,8 @@ export function retirementApproval(db: Database): RetirementApproval | null {
 }
 
 /** Stage unreachable rows in short transactions. Only the final compare and
- * swap can expose them. An interrupted or losing command cannot resume itself. */
+ * swap can expose them. An interrupted or losing command cannot resume itself.
+ * Runs in the command's own process: it sleeps synchronously between pages. */
 export function publishRetirement(db: Database, reviewed: string | null, now = Date.now(), batchSize = RETIREMENT_BATCH,
   identity = databaseFileIdentity(db.filename)) {
   return prepareRetirementDecision(db,reviewed,now,batchSize,identity)();
@@ -148,7 +152,12 @@ export function prepareRetirementDecision(db: Database, reviewed: string | null,
     const insert = db.query("INSERT INTO registry_archive_members(generation,id,fingerprint,bytes) VALUES (?,?,?,?)");
     for (const row of members.slice(start,start+RETIREMENT_BATCH)) insert.run(generation,row.id,row.fingerprint,row.bytes);
   });
-  for (let start=0;start<members.length;start+=RETIREMENT_BATCH) stage.immediate(start);
+  // Without a gap the next page retakes the writer lock at once, and the
+  // serving process waits through many pages for its turn.
+  for (let start=0;start<members.length;start+=RETIREMENT_BATCH) {
+    stage.immediate(start);
+    Bun.sleepSync(RETIREMENT_PAGE_PAUSE_MS);
+  }
   const grant: RetirementApproval = { generation,digest: reviewed ?? "",batchSize,databaseIdentity: identity,active: report !== null };
   // Capture only generations already present before the CAS. A successful
   // decision fences all of their producers. Never sweep a later publisher's
@@ -181,7 +190,8 @@ export function prepareRetirementDecision(db: Database, reviewed: string | null,
         return page.length;
       });
       for (const old of obsolete) {
-        while (prune.immediate(old) === RETIREMENT_BATCH) { /* release between pages */ }
+        do Bun.sleepSync(RETIREMENT_PAGE_PAUSE_MS);
+        while (prune.immediate(old) === RETIREMENT_BATCH);
       }
     } catch (error) {
       // The decision is durable. Interrupted bookkeeping is unreachable and
@@ -322,7 +332,7 @@ export function archiveRetirementReport(db: Database, databaseIdentity: string |
       AND julianday(json_extract(value_json,'$.settledAt'))<julianday(?)`).get(cutoff);
     const pragma = (name: string) => Object.values(db.query(`PRAGMA ${name}`).get() as Record<string,number>)[0]!;
     const report = { predecessor: previous, category: "A", scope: "listed-versions", ranges, graceMs: RETIREMENT_GRACE_MS, batchSize, cycleBatches: RETIREMENT_CYCLE_BATCHES,
-      collections, observed, retired: totals, B1, B2, catchUpDigest: catchUp.digest("hex"),
+      activeDigest: active?.digest ?? null, collections, observed, retired: totals, B1, B2, catchUpDigest: catchUp.digest("hex"),
       pages: { pageSize: pragma("page_size"), allocated: pragma("page_count"), free: pragma("freelist_count") },
       backup: "Hourly backup is a full VACUUM INTO; no incremental backup is implemented. Payload bytes are not backup write bytes." };
     return { ...report, digest: approvalDigest({ databaseIdentity,...report }) };

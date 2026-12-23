@@ -29,7 +29,7 @@ export function registryArchiveRetirement(args: string[]) {
       : archiveRetirementReport(db,identity);
     if (databaseFileIdentity(filename) !== identity) throw new Error("registry changed files; request a fresh dry run");
     if (revoke) return { revoked: true,approved: false };
-    return { ...report, approved: Boolean(approve), productionDeletion: approve ? "Enabled for listed category A versions only through the reaper after the grace period" : "Dry run does not enable or disable retirement; existing approval remains authoritative" };
+    return { ...report, activeDigest: approve ?? report?.activeDigest, approved: Boolean(approve), productionDeletion: approve ? "Enabled for listed category A versions only through the reaper after the grace period" : "Dry run does not enable or disable retirement; activeDigest names the approval in force, null when there is none" };
   } finally { db.close(); }
 }
 

@@ -19,8 +19,8 @@ function fixture() {
   for (const name of ["home","config","tmp"]) fs.mkdirSync(path.join(root,name));
   return { root,filename };
 }
-async function run(root: string, args: string[], explicit = true, now = RETIREMENT_NOW) {
-  const env = { ...process.env,RETIREMENT_FIXTURE_TIME: String(now),HOME: path.join(root,"home"),XDG_CONFIG_HOME: path.join(root,"config"),
+async function run(root: string, args: string[], explicit = true, now = RETIREMENT_NOW, kill?: string) {
+  const env = { ...process.env,RETIREMENT_FIXTURE_TIME: String(now),RETIREMENT_KILL: kill,HOME: path.join(root,"home"),XDG_CONFIG_HOME: path.join(root,"config"),
     LLV_STATE_DIR: root,TMPDIR: path.join(root,"tmp"),LLV_STATE_OWNER: undefined,LLV_AGENT_REGISTRY_SQLITE: explicit ? "sqlite" : undefined,DELEGATUS_AGENT_REGISTRY_SQLITE: undefined,
     LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:9" };
   const probe = new Database(":memory:");
@@ -198,6 +198,40 @@ test("approval succeeds while another process keeps writing to the registry", as
       .toEqual({ n: reviewed.collections.reduce((sum: number,row: { eligibleRows: number }) => sum+row.eligibleRows,0) });
   } finally { writer.close(); }
 },30_000);
+
+for (const [point,stands] of [["after-marker",false],["after-commit",true]] as const) {
+  test(`a dry run tells whether an approval killed ${point} is in force, and withdrawal restores no version`, async () => {
+    const { root,filename } = fixture();
+    const dry = async () => JSON.parse((await run(root,["--dry-run"])).out);
+    const reviewed = await dry();
+    expect(reviewed.activeDigest).toBeNull();
+    const killed = await run(root,["--approve",reviewed.digest],true,RETIREMENT_NOW,point);
+    expect(killed.code).not.toBe(0);
+    expect(killed.out).toBe("");
+    const checked = await dry();
+    expect(checked).toMatchObject({ approved:false,activeDigest: stands ? reviewed.digest : null });
+    expect(active(filename)?.digest ?? null).toBe(checked.activeDigest);
+    if (!stands) {
+      const accepted = await run(root,["--approve",checked.digest]);
+      expect(accepted.code,accepted.error).toBe(0);
+      expect(JSON.parse(accepted.out).activeDigest).toBe(checked.digest);
+    }
+
+    const store = new SqliteAgentRegistryStore(filename,{ normalize: normalizeRegistry,initialSnapshot: () => { throw new Error("already imported"); } });
+    const db = new Database(filename);
+    try {
+      const versions = () => db.query<{ n:number },[]>("SELECT COUNT(*) AS n FROM registry_archive").get()!.n;
+      const before = versions();
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),RETIREMENT_NOW)).toBe(0);
+      const retired = store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS);
+      expect(retired).toBeGreaterThan(0);
+      const withdrawn = await run(root,["--revoke"]);
+      expect(JSON.parse(withdrawn.out)).toEqual({ revoked:true,approved:false });
+      expect((await dry()).activeDigest).toBeNull();
+      expect(versions()).toBe(before-retired);
+    } finally { db.close(); store.close(); }
+  },30_000);
+}
 
 test("invalid arguments and missing databases fail without creating an approval", async () => {
   const { root,filename } = fixture();

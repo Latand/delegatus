@@ -10,7 +10,7 @@ import { databaseFileIdentity, DatabaseReplacedError } from "@/lib/state/current
 import { backupsDue, runBackupPass } from "@/lib/state/durability";
 import { minimumSqliteLibrary } from "@/lib/state/minimumSqlite.fixture";
 import { pinnedPathsFor } from "@/lib/scanner";
-import { archiveRetirementReport, GUARDED_ARCHIVE_DELETE, installArchiveRetirement, observeSupersededArchive, prepareRetirementDecision, publishRetirement, recordRetirementSample, retirementDiagnostics, retirementSampleSequence, RETIREMENT_GRACE_MS, retirementApproval, retirementApprovalFile, SUPERSEDED_ARCHIVE } from "./registryArchiveRetirement";
+import { archiveRetirementReport, GUARDED_ARCHIVE_DELETE, installArchiveRetirement, observeSupersededArchive, prepareRetirementDecision, publishRetirement, recordRetirementSample, retirementDiagnostics, retirementSampleSequence, RETIREMENT_GRACE_MS, RETIREMENT_PAGE_PAUSE_MS, retirementApproval, retirementApprovalFile, SUPERSEDED_ARCHIVE } from "./registryArchiveRetirement";
 import { approveFixture, preservation, replayAnswers, RETIREMENT_NOW, retirementFixture } from "./registryArchiveRetirement.fixture";
 
 const roots: string[] = [];
@@ -173,6 +173,31 @@ for (const cause of ["mapping","high-water mark"] as const) {
     expect(survivors()).toEqual([{id:802}]);
   },30_000);
 }
+
+test("another writer gets a turn after every staging page and before every cleanup page", () => {
+  const { filename,db } = fixture(8);
+  db.run(`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<599)
+    INSERT INTO registry_archive(collection,row_key,value_json,row_order) SELECT 'receipts','old-'||i,'{}',0 FROM n`);
+  const listed = eligible(db).rows;
+  expect(Math.ceil(listed/250)).toBe(3);
+  const peer = new Database(filename); handles.push(peer);
+  peer.run("PRAGMA busy_timeout=0"); // One attempt: a page still holding the lock fails the case.
+  const turns: number[] = [];
+  const sleep = spyOn(Bun,"sleepSync").mockImplementation((ms) => {
+    expect(ms).toBe(RETIREMENT_PAGE_PAUSE_MS);
+    peer.transaction(() => {
+      peer.run("INSERT OR REPLACE INTO registry_archive_retirement_state VALUES ('peer',?)",[turns.length]);
+      turns.push(peer.query<{ n:number },[]>("SELECT COUNT(*) AS n FROM registry_archive_members").get()!.n);
+    }).immediate();
+  });
+  try {
+    approveFixture(filename);
+    expect(turns.splice(0)).toEqual([250,500,listed]);
+    approveFixture(filename); // Replaces the first list, then removes it.
+    expect(turns).toEqual([listed+250,listed+500,2*listed,2*listed,2*listed-250,2*listed-500]);
+  } finally { sleep.mockRestore(); }
+  expect(db.query("SELECT COUNT(*) AS n FROM registry_archive_members").get()).toEqual({ n:listed });
+});
 
 test("grace, immutable mapped versions, high-water marks and atomic rollback are enforced", () => {
   const { filename,db,store } = fixture(); approveFixture(filename);
