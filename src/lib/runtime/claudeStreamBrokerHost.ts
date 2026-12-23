@@ -532,6 +532,8 @@ export interface ClaudeStreamBrokerHostOptions {
   forwardGitHubConfig?: boolean;
   releaseCleanup?: () => void;
   requestTimeoutMs?: number;
+  /** How long startup waits for the CLI's own retries once it reports the Viewer failed. */
+  viewerMcpRetryMs?: number;
   shutdownGraceMs?: number;
   /** How long an unattributed startup stream waits for the assistant frame that names its input. */
   heldStreamMs?: number;
@@ -576,6 +578,11 @@ const CHILD_ENV_ALLOWLIST = [
   "LLV_STATE_DIR", "LLV_VIEWER_DEPLOY_TARGET", "LLV_VIEWER_PORT",
 ] as const;
 const DEFAULT_TIMEOUT_MS = 30_000;
+/** Claude Code 2.1.354 reports an MCP server as `failed` between its own
+    connection attempts, which start 0.5, 2 and 6 s after the first refusal.
+    The window leaves the last one 4 s to answer. The status names no end of
+    the retries, so a permanent refusal waits it out too. */
+const DEFAULT_VIEWER_MCP_RETRY_MS = 10_000;
 // A queued native send needs the result's member list, which arrives at a
 // turn boundary. Give it the delivery settlement window instead of the
 // short budget for an idle-origin input's replay echo.
@@ -1172,6 +1179,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private readonly readImage: (ref: StructuredImageRef) => Buffer;
   private readonly compactEvidenceTimeoutMs: number;
   private readonly requestTimeoutMs: number;
+  private readonly viewerMcpRetryMs: number;
   private readonly shutdownGraceMs: number;
   private readonly heldStreamMs: number;
   private readonly onEventCursorRecovery: RuntimeEventCursorRecoveryReporter | undefined;
@@ -1337,6 +1345,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.readImage = options.readImage ?? ((ref) => runtimeImageStore().read(ref));
     this.compactEvidenceTimeoutMs = options.compactEvidenceTimeoutMs ?? DEFAULT_COMPACT_EVIDENCE_TIMEOUT_MS;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.viewerMcpRetryMs = options.viewerMcpRetryMs ?? DEFAULT_VIEWER_MCP_RETRY_MS;
     this.shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
     this.heldStreamMs = options.heldStreamMs ?? HELD_STREAM_MS;
     this.onEventCursorRecovery = options.onEventCursorRecovery;
@@ -1640,12 +1649,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
 
   private async verifyViewerMcp(): Promise<void> {
     const deadline = Date.now() + this.requestTimeoutMs;
+    let refused: { error: Error; until: number } | null = null;
     const request = (subtype: string) => new Promise<JsonObject>((resolve, reject) => {
       if (this.unavailable()) return reject(new Error("Viewer MCP launch failed: Claude closed during startup"));
       const requestId = crypto.randomUUID();
       const timer = setTimeout(() => {
         this.pendingControls.delete(requestId);
-        reject(new Error("Viewer MCP launch failed: Claude tool discovery timed out"));
+        reject(refused?.error ?? new Error("Viewer MCP launch failed: Claude tool discovery timed out"));
       }, Math.max(1, deadline - Date.now()));
       this.pendingControls.set(requestId, { resolve: value => resolve(value ?? {}), reject, timer, interruptTurnId: null });
       this.write({ type: "control_request", request_id: requestId, request: { subtype } });
@@ -1658,12 +1668,21 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         const status = await request("mcp_status");
         const viewer = Array.isArray(status.mcpServers)
           ? status.mcpServers.find(entry => stringField(entry, "name") === "viewer") : null;
-        if (stringField(viewer, "status") !== "pending") {
-          assertViewerMcpTools(status.mcpServers, structuredHostStamp());
-          return;
+        const viewerStatus = stringField(viewer, "status");
+        let until = deadline;
+        try {
+          if (viewerStatus !== "pending") {
+            assertViewerMcpTools(status.mcpServers, structuredHostStamp());
+            return;
+          }
+        } catch (error) {
+          // The CLI may still be retrying a failed server. Nothing else recovers.
+          if (viewerStatus !== "failed") throw error;
+          until = refused?.until ?? Math.min(deadline, Date.now() + this.viewerMcpRetryMs);
+          refused = { error: error as Error, until };
         }
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) throw new Error("Claude Viewer tool discovery timed out while pending");
+        const remaining = until - Date.now();
+        if (remaining <= 0) throw refused?.error ?? new Error("Claude Viewer tool discovery timed out while pending");
         await new Promise<void>(resolve => setTimeout(resolve, Math.min(250, remaining)));
       }
     } catch (error) {
