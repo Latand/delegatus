@@ -116,12 +116,16 @@ export function Closed({ task, layout, tokens }: { task: Task; layout: Layout; t
   const wide = layout === "wide";
   const open = lanes.filter((lane) => lane.chain.doing !== "done");
   const loose = newestFirst(atWork(talks).filter((entry) => entry.lane === null));
-  const over = { lanes: lanes.length - open.length, talks: talks.filter((entry) => entry.lane === null && entry.to !== null).length };
+  const past = talks.filter((entry) => entry.lane === null && entry.to !== null);
+  const failed = past.filter((entry) => entry.state === "fail").length;
+  const over = { lanes: lanes.length - open.length, talks: past.length - failed };
   const chains = open.slice(0, DRAWN);
   const now = loose.slice(0, DRAWN - chains.length);
   const more = open.length + loose.length - chains.length - now.length;
   const words = [over.lanes ? lanesOf(over.lanes) : "", over.talks ? talksOf(over.talks) : ""].filter(Boolean).join(text(" і ", " and "));
-  const counts = [more ? text(`Ще ${more} не завершено`, `${more} more not finished`) : "", words ? text(`Завершено: ${words}`, `Finished: ${words}`) : ""].filter(Boolean).join(". ");
+  /* A conversation that ended without finishing is over, and it is never counted as finished. */
+  const ended = words ? text(`Завершено: ${words}`, `Finished: ${words}`) + (failed ? text(`, ${failed} не завершено`, `, ${failed} not finished`) : "") : failed ? text(`Не завершено: ${talksOf(failed)}`, `Not finished: ${talksOf(failed)}`) : "";
+  const counts = [more ? text(`Ще ${more} не завершено`, `${more} more not finished`) : "", ended].filter(Boolean).join(". ");
   const chain = (lane: Lane) => wide ? <LongChain task={lane.chain} /> : <TallChain task={lane.chain} tokens={null} wide />;
   return (
     <div className="oc-closed" data-layout={layout}>

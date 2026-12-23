@@ -17,6 +17,7 @@ import type { Task } from "../prototype/data";
 import { useWholeLines } from "../prototype/parts";
 import { say, text } from "../prototype/say";
 import { WORK, clock, lengthOf, newestFirst, oldestFirst, roleOf, roundOf, STATE_WORDS, type Talk } from "./data";
+import { holdBack } from "./edge";
 import { Open, Who, type StripProps, type WorkProps } from "./parts";
 
 /** The order ‹ › walk in: the variant's own order of rows. */
@@ -69,8 +70,8 @@ export function TalkWindow({ task, talk, variant, phone, Work, Strip, onShow, on
   const frame = useRef<HTMLElement>(null);
   const beside = useRef<HTMLDivElement>(null);
   const below = useRef<HTMLDivElement>(null);
-  useWholeLines(beside, talk.id);
-  useWholeLines(below, String(sheet));
+  useWholeLines(beside, talk.id, holdBack);
+  useWholeLines(below, String(sheet), holdBack);
   const order = orderOf(task, variant);
   const here = order.findIndex((entry) => entry.id === talk.id);
   const [before, after] = [order[here - 1], order[here + 1]];

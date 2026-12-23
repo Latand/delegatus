@@ -11,7 +11,7 @@ import { useRef, type ComponentType, type ReactNode, type RefObject } from "reac
 import { COLUMN_NAMES, TASKS, links, type ColumnId, type Doing, type Link, type Task } from "./data";
 import { Attached, ColumnMore, Fold, Links, Strip, Summary, menuBeside, usePhoneColumns, type Layout } from "./frame";
 import { chainMenu } from "./menus";
-import { Answer, Capsule, Dot, FloatMenu, ModelMark, More, Node, Sheet, Title, Tokens, noPrice, toWindow, tokensOf, totals, usdOf, useBoard, useCard, useInView, useModelName, useWholeLines, type Board, type Groups } from "./parts";
+import { Answer, Capsule, Dot, FloatMenu, ModelMark, More, Node, Sheet, Title, Tokens, noPrice, toWindow, tokensOf, totals, usdOf, useBoard, useCard, useInView, useModelName, useWholeLines, type Board, type Edging, type Groups } from "./parts";
 import { Scene } from "./scenes";
 import { say, shotsOf, stagesOf, text } from "./say";
 
@@ -166,12 +166,12 @@ function ShareBar({ id }: { id: ColumnId }) {
   );
 }
 
-/** The board takes the card and its menu from the caller, so ../open-card draws both on the same columns. */
-export interface BoardParts { card?: ComponentType<CardProps>; menu?: (task: Task) => Groups }
+/** The board takes the card, its menu and the way a column ends from the caller, so ../open-card draws them on the same columns. */
+export interface BoardParts { card?: ComponentType<CardProps>; menu?: (task: Task) => Groups; edging?: Edging }
 
-function Column({ id, board, layout, card: One = Card }: { id: ColumnId; board: Board; layout: Layout } & BoardParts) {
+function Column({ id, board, layout, card: One = Card, edging }: { id: ColumnId; board: Board; layout: Layout } & BoardParts) {
   const body = useRef<HTMLDivElement>(null);
-  useWholeLines(body, `${board.opened}:${board.spend}`);
+  useWholeLines(body, `${board.opened}:${board.spend}`, edging);
   return (
     <section className="v1-column" data-column={id} aria-label={say(COLUMN_NAMES[id])}>
       <header className="v1-header"><h2>{say(COLUMN_NAMES[id])}</h2><span>{TASKS[id].length}</span><ColumnMore id={id} /><ShareBar id={id} /></header>
@@ -180,12 +180,12 @@ function Column({ id, board, layout, card: One = Card }: { id: ColumnId; board: 
   );
 }
 
-export function Desktop1({ root, card, menu = chainMenu }: { root: RefObject<HTMLDivElement | null> } & BoardParts) {
+export function Desktop1({ root, card, menu = chainMenu, edging }: { root: RefObject<HTMLDivElement | null> } & BoardParts) {
   const board = useBoard();
   return (
     <div className="v1-board" data-spending={board.spend ? "" : undefined}>
       <Column id="inbox" board={board} layout="narrow" card={card} />
-      <Column id="work" board={board} layout="wide" card={card} />
+      <Column id="work" board={board} layout="wide" card={card} edging={edging} />
       <Strip id="waiting" />
       <Column id="done" board={board} layout="narrow" card={card} />
       {board.menu ? <FloatMenu key={board.menu.task.id} label={say(board.menu.task.title)} groups={menu(board.menu.task)} place={menuBeside(root, board.menu.anchor)} onClose={() => board.setMenu(null)} /> : null}
@@ -193,12 +193,12 @@ export function Desktop1({ root, card, menu = chainMenu }: { root: RefObject<HTM
   );
 }
 
-export function Phone1({ card: One = Card, menu = chainMenu }: BoardParts) {
+export function Phone1({ card: One = Card, menu = chainMenu, edging }: BoardParts) {
   const board = useBoard();
   const columns = usePhoneColumns({
     meta: (id) => <ShareBar id={id} />,
     card: (task) => <One key={task.id} task={task} board={board} layout="phone" />,
-    board,
+    board, edging,
   });
   return <>{columns}{board.menu ? <Sheet title={say(board.menu.task.title)} groups={menu(board.menu.task)} onClose={() => board.setMenu(null)} /> : null}</>;
 }

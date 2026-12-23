@@ -8,7 +8,7 @@ import { useRef, useState, type ReactNode, type RefObject } from "react";
 
 import { COLUMN_NAMES, COLUMN_ORDER, TASKS, type ColumnId, type Task } from "./data";
 import { columnMenu } from "./menus";
-import { FloatMenu, toWindow, useWholeLines, type Board, type MenuPlace } from "./parts";
+import { FloatMenu, toWindow, useWholeLines, type Board, type Edging, type MenuPlace } from "./parts";
 import { Scene } from "./scenes";
 import { count, say, shotsOf, talksOf, text } from "./say";
 
@@ -92,10 +92,10 @@ export function Fold({ task }: { task: Task }) {
 /* ── The phone ─────────────────────────────────────────────────────────── */
 
 /** Four columns and the timeline, all five in view, each one press away; the page under them is one column. */
-export function usePhoneColumns({ meta, card, board }: { /** The tab's one signal, on a line of its own under the name and the total. */ meta: (id: ColumnId) => ReactNode; card: (task: Task) => ReactNode; board: Board }): ReactNode {
+export function usePhoneColumns({ meta, card, board, edging }: { /** The tab's one signal, on a line of its own under the name and the total. */ meta: (id: ColumnId) => ReactNode; card: (task: Task) => ReactNode; board: Board; edging?: Edging }): ReactNode {
   const [tab, setTab] = useState<ColumnId>("work");
   const page = useRef<HTMLDivElement>(null);
-  useWholeLines(page, `${tab}:${board.opened}:${board.spend}`);
+  useWholeLines(page, `${tab}:${board.opened}:${board.spend}`, edging);
   return (
     <div className="br-phone">
       <div className="br-tabs" role="tablist" aria-label={text("Колонки", "Columns")}>

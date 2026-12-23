@@ -25,6 +25,7 @@ import { Scene } from "../prototype/scenes";
 import { say, shotsOf, text } from "../prototype/say";
 import { Card, Desktop1, Phone1, type CardProps } from "../prototype/variant1";
 import { WORK, type Talk } from "./data";
+import { holdBack } from "./edge";
 import { Closed, Open, workMenu } from "./parts";
 import { Work1 } from "./variant1";
 import { Work2 } from "./variant2";
@@ -74,7 +75,7 @@ function Stage({ phone, children }: { phone: boolean; children: ReactNode }) {
 
 function Desktop() {
   const root = useRef<HTMLDivElement>(null);
-  return <Stage phone={false}><div ref={root} className="br br-desktop"><Desktop1 root={root} card={WorkCard} menu={workMenu} /></div></Stage>;
+  return <Stage phone={false}><div ref={root} className="br br-desktop"><Desktop1 root={root} card={WorkCard} menu={workMenu} edging={holdBack} /></div></Stage>;
 }
 
 function mount(parent: Element, phone: boolean) {
@@ -82,7 +83,7 @@ function mount(parent: Element, phone: boolean) {
   host.className = "kb-viewer br-host";
   host.dataset.brBoard = phone ? "phone" : "desktop";
   parent.append(host);
-  createRoot(host).render(phone ? <Stage phone><div className="br br-mobile"><Phone1 card={WorkCard} menu={workMenu} /></div></Stage> : <Desktop />);
+  createRoot(host).render(phone ? <Stage phone><div className="br br-mobile"><Phone1 card={WorkCard} menu={workMenu} edging={holdBack} /></div></Stage> : <Desktop />);
 }
 
 const tag = document.createElement("div");

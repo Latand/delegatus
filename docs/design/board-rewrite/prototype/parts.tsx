@@ -204,25 +204,29 @@ export function below(y: number, lines: Edge[]): number {
   }
 }
 
+/** Another way to end a column (../open-card/edge.ts); true when it has done so. While the column moves it shows everything. */
+export type Edging = (column: HTMLElement, moving: boolean) => boolean;
+
 /** A column that has more than it can show ends between two lines, so its last row is whole, wherever a scroll comes to rest. */
-export function useWholeLines(ref: RefObject<HTMLElement | null>, key: string) {
+export function useWholeLines(ref: RefObject<HTMLElement | null>, key: string, edging?: Edging) {
   useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return;
     const fit = () => {
       element.style.maxHeight = "";
+      if (edging?.(element, false)) return;
       if (element.scrollHeight - element.scrollTop <= element.clientHeight + 1) return;
       const box = element.getBoundingClientRect();
       element.style.maxHeight = `${Math.floor(above(box.bottom, ink(element).filter((line) => line.bottom > box.top)) - box.top)}px`;
     };
     fit();
     let rest: ReturnType<typeof setTimeout> | null = null;
-    const free = () => { element.style.maxHeight = ""; if (rest) clearTimeout(rest); rest = setTimeout(fit, 160); };
+    const free = () => { element.style.maxHeight = ""; edging?.(element, true); if (rest) clearTimeout(rest); rest = setTimeout(fit, 160); };
     const watch = new ResizeObserver(fit);
     if (element.parentElement) watch.observe(element.parentElement);
     element.addEventListener("scroll", free, { passive: true });
     return () => { if (rest) clearTimeout(rest); watch.disconnect(); element.removeEventListener("scroll", free); };
-  }, [ref, key]);
+  }, [ref, key, edging]);
 }
 
 /** A spend that opens low in its column is brought into view whole. */

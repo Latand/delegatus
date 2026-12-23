@@ -57128,7 +57128,8 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
             const style = getComputedStyle(at);
             const edge = at.getBoundingClientRect();
             const head = at.classList.contains("br-body") ? Math.max(edge.top, at.previousElementSibling?.getBoundingClientRect().bottom ?? 0) : edge.top;
-            return (style.overflowY !== "visible" && (box.top >= edge.bottom - 2 || box.bottom <= head + 2)) || hidden(at.parentElement);
+            /* A line held back at a column's edge is not on the page yet. */
+            return style.opacity === "0" || (style.overflowY !== "visible" && (box.top >= edge.bottom - 2 || box.bottom <= head + 2)) || hidden(at.parentElement);
           };
           if (hidden(holder)) continue;
           lines.push({ words: words.slice(0, 40), box, holder });
@@ -57484,6 +57485,7 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
         if (!phone && !name.includes("point")) await page.mouse.move(700, 58);
         await settle(page);
         for (const [what, list] of Object.entries(await page.evaluate(read)) as [string, string[]][]) for (const line of new Set(list)) failures.push(`${label} ${what} · ${line}`);
+        for (const line of await page.evaluate(ending)) failures.push(`${label} edge · ${line}`);
         const tag = await page.locator(".br-tag").evaluate((at) => {
           const words = document.createRange();
           words.selectNodeContents(at);
@@ -57551,6 +57553,56 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       for (const step of all(".oc-step")) if (step.getBoundingClientRect().height > 20) out.push(`a state broken inside: ${step.textContent}`);
       /* A paused pipeline names the stage it stands at. */
       for (const now of all(".oc1-name > span, .oc2-head > span:not(.oc2-rails), .oc3-now")) if (/паузі|aused/.test(now.textContent!) && !now.textContent!.includes("Build")) out.push(`paused where: ${now.textContent}`);
+      return out;
+    };
+    /*
+     * Runs in the page: how a column with an opened card or a list ends. The card and its rails go on to the edge,
+     * everything still painted there is whole with space under it, and no heading stands last.
+     */
+    const ending = (): string[] => {
+      const out: string[] = [];
+      const windowed = document.querySelector("[data-oc-window]");
+      for (const body of document.querySelectorAll<HTMLElement>(".br-body:has(.oc-work)")) {
+        if (windowed && !windowed.contains(body)) continue;
+        const edge = body.getBoundingClientRect();
+        const last = body.scrollHeight - body.scrollTop <= body.clientHeight + 1;
+        const field = windowed ? null : [...document.querySelectorAll("textarea, button, [data-placeholder], span, p")].find((at) => /^(Скажіть оркестратору|Tell the orchestrator)/.test(at.getAttribute("placeholder") ?? at.textContent!));
+        const floor = body.closest(".br-phone, .v1-column, .ocw-list, .br-sheet")!.getBoundingClientRect().bottom;
+        if (!last && floor - edge.bottom > 16) out.push(`a hole of ${Math.round(floor - edge.bottom)} px under the card`);
+        if (innerWidth < 600 && !windowed && (!field || field.getBoundingClientRect().top - edge.bottom > 40)) out.push(`the field stands ${field ? Math.round(field.getBoundingClientRect().top - edge.bottom) : "nowhere"} px under the card`);
+        if (last) continue;
+        const painted = (at: Element) => at.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+        /* Every painted line on this side of the edge, from the top down. */
+        const lines: { words: string; box: DOMRect; holder: HTMLElement }[] = [];
+        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+          const holder = walker.currentNode.parentElement!;
+          if (!walker.currentNode.textContent!.trim() || holder.closest("svg") || !painted(holder)) continue;
+          const range = document.createRange();
+          range.selectNodeContents(walker.currentNode);
+          for (const box of range.getClientRects()) if (box.width > 1 && box.top < edge.bottom && box.bottom > edge.top) lines.push({ words: walker.currentNode.textContent!.trim().slice(0, 40), box, holder });
+        }
+        for (const line of lines) if (line.box.bottom > edge.bottom - 5) out.push(`no room under: ${line.words}`);
+        for (const mark of body.querySelectorAll("svg, .oc-dot, .br-dot, .oc3-track > b, .br-shot")) {
+          const box = mark.getBoundingClientRect();
+          if (painted(mark) && box.top < edge.bottom && box.bottom > edge.bottom - 4) out.push(`a mark on the edge: ${mark.closest("[data-oc-talk], .br-links, .oc1-head, .oc2-head, .oc3-head")?.textContent ?? mark.getAttribute("class")}`);
+        }
+        for (const row of body.querySelectorAll<HTMLElement>("[data-oc-talk]")) {
+          const shown = [...row.querySelectorAll<HTMLElement>(".oc-who b, .oc-about, time, .oc-result")].filter((at) => at.textContent && at.getClientRects().length).map((at) => painted(at) && (() => { const words = document.createRange(); words.selectNodeContents(at); return words.getBoundingClientRect().bottom <= edge.bottom; })());
+          if (shown.some(Boolean) && !shown.every(Boolean)) out.push(`half a row: ${row.dataset.ocTalk}`);
+        }
+        const foot = lines.reduce<(typeof lines)[number] | null>((low, line) => !low || line.box.bottom > low.box.bottom ? line : low, null);
+        if (foot?.holder.closest(".oc1-head[aria-expanded=true], .oc2-day, .oc3-head[aria-expanded=true], .oc3-loose, .oc-columns, .oc3-scale, dt, .oc-closed-name")) out.push(`a heading stands last: ${foot.words}`);
+        /* The rails that pass the last whole row reach the edge. */
+        for (const list of body.querySelectorAll<HTMLElement>(".oc2-list")) {
+          const rows = [...list.querySelectorAll<HTMLElement>("[data-oc-talk]")];
+          const passing = rows.findLast((row) => { const box = row.getBoundingClientRect(); return box.top < edge.bottom && row.querySelector(".oc-about") !== null; });
+          if (!passing || passing.getBoundingClientRect().bottom < edge.bottom) continue;
+          const [here, before] = [passing, rows[rows.indexOf(passing) - 1]].map((row) => row ? [...row.querySelectorAll<HTMLElement>(".oc2-rails > i:not([data-part=to])")].map((rail) => rail.style.left) : []);
+          const drawn = [...passing.querySelectorAll<HTMLElement>(".oc2-rails > i")].filter((rail) => painted(rail) && rail.getBoundingClientRect().bottom >= edge.bottom - 1).map((rail) => rail.style.left);
+          if (!passing.querySelector(".oc-about")!.checkVisibility({ checkOpacity: true }) && before!.some((left) => !drawn.includes(left))) out.push(`a rail stops short: ${before!.join(" ")} against ${here!.join(" ")}`);
+        }
+      }
       return out;
     };
     const tidy = async (page: Page, note: (holds: boolean, message: string) => void, scope: string) => { for (const line of await page.evaluate(orderly, scope)) note(false, line); };
@@ -57682,7 +57734,7 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
         const card = document.querySelector(`[data-br-card=${id}]`)!;
         return [id, [card.querySelectorAll(".oc-closed-lane .v1-long").length, card.querySelectorAll(".oc-now").length, card.querySelector(".oc-over")?.textContent ?? "", card.getBoundingClientRect().bottom <= innerHeight]];
       })));
-      note(JSON.stringify(seen) === JSON.stringify({ parts: [2, 1, "Завершено: 1 конвеєр і 1 розмова", true], receipt: [0, 2, "Завершено: 7 розмов", true], night: [2, 0, "", true] }), `closed ${JSON.stringify(seen)}`);
+      note(JSON.stringify(seen) === JSON.stringify({ parts: [2, 1, "Завершено: 1 конвеєр і 1 розмова", true], receipt: [0, 2, "Завершено: 6 розмов, 1 не завершено", true], night: [2, 0, "", true] }), `closed ${JSON.stringify(seen)}`);
     };
     /** On the phone the closed card's chain and its conversations share one text edge. */
     const edges = async (page: Page, note: (holds: boolean, message: string) => void) => {
@@ -57734,6 +57786,17 @@ describe("board rewrite prototype (docs/design/board-rewrite)", () => {
       await page.locator("[data-oc-fold=refund] .oc3-now").evaluate((now) => { now.textContent = "На паузі з 14:02"; });
       expect((await page.evaluate(orderly, "[data-br-card=parts]")).map((line) => line.split(":")[0])).toEqual(["heading floats", "axis", "paused where"]);
       await context.close();
+      /* And the edge's: a row that is not held back, a heading left alone, a column that stops above the field. */
+      const { context: phone, page: held } = await openFixture(browser, `${base}?variant=2&first=receipt#p=atlas`, { width: P.w, height: P.h }, "dark", "uk", "reduce", true, 2, now);
+      await open("receipt")(held, () => {});
+      expect(await held.evaluate(ending)).toEqual([]);
+      await held.addStyleTag({ content: "[data-held].oc2-day{opacity:1!important}" });
+      expect((await held.evaluate(ending)).map((line) => line.split(":")[0])).toEqual(["a heading stands last"]);
+      await held.addStyleTag({ content: "[data-held] > *{opacity:1!important}" });
+      expect((await held.evaluate(ending)).some((line) => line.startsWith("no room under"))).toBe(true);
+      await held.locator(".br-page").evaluate((page) => { page.style.maxHeight = `${page.clientHeight - 50}px`; });
+      expect((await held.evaluate(ending)).some((line) => line.startsWith("a hole of"))).toBe(true);
+      await phone.close();
     } finally { await stop(); }
   }, 360_000);
 });

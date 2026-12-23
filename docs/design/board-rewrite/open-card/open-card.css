@@ -7,6 +7,21 @@
 .v1-column .br-body { margin-top: -8px; padding-top: 15px; scroll-padding-top: 15px; }
 .br-mobile .br-page { padding-top: 16px; scroll-padding-top: 16px; }
 
+/* What does not fit whole at a column's lower edge waits for the scroll (edge.ts). The card's surface, its borders and the
+   lines that join its rows go on to the edge; a line over nothing goes with what it opened. */
+[data-held] { pointer-events: none; }
+.br :is(.oc-row, .oc3-row)[data-held] { background: none !important; box-shadow: none; }
+[data-held]::after { display: none; }
+[data-held]:not(:focus-within):not(:has(> .oc2-rails)):not(:is(.oc1-chain, .v1-tall) > *),
+[data-held]:not(:focus-within):is(:has(> .oc2-rails), :is(.oc1-chain, .v1-tall) > *) > :not(.oc2-rails),
+[data-held]:not(:focus-within) > .oc2-rails > :is(span, i[data-part="from"]) { opacity: 0; }
+[data-held] > .oc2-rails > i[data-part="to"] { bottom: 0; }
+.oc1-chain > [data-held]:not(:focus-within) { color: transparent; }
+.br .oc1-chain > [data-held]::before { content: ""; position: absolute; left: 5px; top: 0; bottom: -6px; width: 2px; background: var(--border-strong); }
+.br .v1-tall > [data-held]::before { top: 0; }
+:is(.oc-work, .oc1-fold, .oc3-lane, .v1-facts):has(> [data-held]:first-child, > div:first-child > [data-held]:first-child) { border-top-color: transparent; }
+:is(.oc-row, .oc3-row) { scroll-margin-bottom: 12px; }
+
 /* ── One conversation ───────────────────────────────────────────────────── */
 
 .oc-node { position: relative; z-index: 1; display: flex; align-items: center; justify-content: center; width: 12px; height: 18px; }
@@ -80,7 +95,7 @@
 .oc1-chain > .oc-row:not(:last-child)::before { content: ""; position: absolute; left: 5px; top: 22px; bottom: -4px; width: 2px; border-radius: 1px; background: var(--border-strong); }
 .oc1-chain > .oc-rest > .oc-node { position: absolute; left: 0; top: 13px; }
 .oc1-chain > .oc-rest:not(:last-child)::before { content: ""; position: absolute; left: 5px; top: 31px; bottom: -6px; width: 2px; border-radius: 1px; background: var(--border-strong); }
-.oc1-ahead { display: grid; grid-template-columns: 12px minmax(0, 1fr); column-gap: 8px; padding-top: 4px; color: var(--color-muted); }
+.oc1-ahead { position: relative; display: grid; grid-template-columns: 12px minmax(0, 1fr); column-gap: 8px; padding-top: 4px; color: var(--color-muted); }
 
 /* ══ Variant 2: chronology ══════════════════════════════════════════════ */
 

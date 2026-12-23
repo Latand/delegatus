@@ -43,7 +43,11 @@ The same in all three:
   did not finish. The result says it in words.
 - **The closed card** draws what is not over: each pipeline as its own chain under
   its name, then the conversations at work with their length so far. At most three
-  stand there; the rest and what is finished are one line of counts.
+  stand there; the rest and what is over are one line of counts, where a
+  conversation that did not finish is counted apart from the finished ones.
+- **The lower edge** of a column with an opened card, and of a list in the window,
+  shows a row, a heading with its first row, or the card's action whole, or leaves
+  it for the scroll. The card's surface, its sides and the rails go on to the edge.
 - **The menu** of a task with several pipelines names each one that is not over,
   and its actions open under the name.
 
@@ -67,7 +71,7 @@ lead nowhere here.
 
 The kanban driver has a case for this page. It draws the frames, reads each one for
 cut, overlapping or pale text and for marks over words, checks the order inside every
-group, the space around headings and the printed hours and days, opens every fold and counts
+group, the space around headings, the printed hours and days and how each column ends, opens every fold and counts
 the conversations, follows a row into the window and back, and writes the frames
 to `$LLV_EVIDENCE_DIR/board-rewrite-open-card/`:
 
@@ -102,5 +106,5 @@ Beyond the nine:
 `board.fixture.tsx` is the entry: `?variant=1|2|3&first=parts|receipt|night#p=atlas`
 picks the variant and the card at the top of its column. `boot.ts` adds the agents
 at work, `data.ts` holds the scenes, `parts.tsx` the row, the closed card and the
-menu, `window.tsx` the large window, and `variant1.tsx` to `variant3.tsx` one answer
+menu, `edge.ts` how a column ends, `window.tsx` the large window, and `variant1.tsx` to `variant3.tsx` one answer
 each.
