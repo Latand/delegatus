@@ -103,7 +103,7 @@ function installPriorityCursors(db: Database): void {
  * so an upgrade never puts live lanes behind a wave of dirty finished ones. */
 export function installPipelineControllerSchedule(db: Database, directory: string, refresh = false, keepClocks = false): void {
   const objects = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master").all().map(row => row.name));
-  if (!reportScheduleReady(objects) && mayRunStateStartupMutation(directory)) installReportSchedule(db);
+  if (!reportScheduleReady(objects) && mayRunStateStartupMutation(directory)) installReportSchedule(db, directory, objects);
   if (!pipelineHandoffWaitIndex.ready(objects) && mayRunStateStartupMutation(directory)) pipelineHandoffWaitIndex.install(db, directory);
   if (objects.has("pipeline_tick_work") && !objects.has("pipeline_tick_fair") && mayRunStateStartupMutation(directory)
     && !db.query("SELECT 1 FROM pragma_table_info('pipeline_tick_work') WHERE name='parked'").get()) {

@@ -279,6 +279,33 @@ test("forge indexes page tied orders, include hidden custody and drop withdrawn 
   } finally { db.close(); }
 });
 
+test("report deadlines survive an index repair and a malformed peer, and a lost trigger rebuilds them", () => {
+  const db = new Database(":memory:");
+  const install = () => installPipelineControllerSchedule(db, process.env.TMPDIR!);
+  const waits = () => db.query("SELECT row_key,due_at FROM pipeline_report_wait").all();
+  try {
+    db.exec(`CREATE TABLE state_rows(collection TEXT, row_key TEXT, row_order INTEGER, row_revision INTEGER, value_json TEXT);
+      CREATE TABLE pipeline_controller_work(row_key TEXT)`);
+    install();
+    const insert = db.query("INSERT INTO state_rows VALUES ('pipelines', ?, 1, 1, ?)");
+    insert.run("reported", JSON.stringify({ state: "running", cursor: { stageId: "build" },
+      runs: [{ stageId: "build", attempts: [{ state: "running", conversationId: "worker", report: { seq: 1 } }] }] }));
+    insert.run("malformed", "{");
+    db.exec("UPDATE pipeline_report_wait SET due_at=777");
+    for (const name of ["pipeline_report_due", "pipeline_report_conversation"]) {
+      db.exec(`DROP INDEX ${name}`);
+      install();
+      expect(db.query("SELECT name FROM sqlite_master WHERE type='index' AND name=?").get(name)).toEqual({ name });
+      expect(waits()).toEqual([{ row_key: "reported", due_at: 777 }]);
+    }
+    db.exec("DROP TRIGGER pipeline_report_update");
+    install();
+    expect(waits()).toEqual([{ row_key: "reported", due_at: 0 }]);
+    db.exec("UPDATE state_rows SET value_json=json_set(value_json,'$.runs[0].attempts[0].verdict',json_object('status','pass')) WHERE row_key='reported'");
+    expect(waits()).toEqual([]);
+  } finally { db.close(); }
+});
+
 test("settled lanes leave the next due pass to a live wait and return only for fresh work", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "retirement-schedule-"));
   const filename = path.join(dir, "state.sqlite");

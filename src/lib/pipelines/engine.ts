@@ -15797,34 +15797,34 @@ export async function recoverPipelineProviderTurn(id: string, ports?: PipelinePo
   }
 }
 
-function needsGitRetirement(pipeline: Pipeline, attempt: PipelineStageAttempt) {
-  return attempt.gitRetiredLaunchId !== attempt.launchId
-    && (pipeline.state === "closed" || pipeline.state === "completed" || ["passed", "failed", "skipped"].includes(attempt.state));
-}
-
-/** Read the receipt outside the mutation lease. A crash before the checkpoint
- * leaves the same idempotent retirement indexed for the next attempt window. */
+/** Records that a finished lane's stage bindings are retired, which is its last
+ * Git obligation. An open lane stays queued without the record, and writing one
+ * would move the revision a parked decision is answered against. The receipt is
+ * read outside the mutation lease. A crash before the checkpoint leaves the same
+ * idempotent retirement indexed for the next attempt window. */
 async function reconcileStageGitRetirements() {
   let changed = false;
+  const finished = (pipeline: Pipeline) => pipeline.state === "closed" || pipeline.state === "completed";
   lanes: for (const snapshot of await selectControllerPipelines("stage-git-retirement")) {
     const lane = await findControllerPipeline(snapshot.id);
-    if (!lane) continue;
+    if (!lane || (!finished(lane) && controllerPipelineKeys())) continue;
     const version = controllerPipelineVersionNow(lane.id);
     const retired = new Set<string>();
     for (const run of controllerRuns(lane)) for (const attempt of run.attempts) {
-      if (!controllerAttemptSelected(lane.id, run.stageId, attempt.n) || !attempt.launchId || !needsGitRetirement(lane, attempt)) continue;
+      if (!controllerAttemptSelected(lane.id, run.stageId, attempt.n) || !attempt.launchId || attempt.gitRetiredLaunchId === attempt.launchId
+        || (!finished(lane) && !["passed", "failed", "skipped"].includes(attempt.state))) continue;
       await retireStageGitGuard(attempt.launchId);
       if (controllerPipelineVersionNow(lane.id) !== version) continue lanes;
       retired.add(attempt.launchId);
     }
-    if (!retired.size) continue;
+    if (!retired.size || !finished(lane)) continue;
     await withDeliveryMutationAsync(tx => {
       const current = tx.get(snapshot.id);
-      if (!current) return;
+      if (!current || !finished(current)) return;
       let updated = false;
       for (const run of controllerRuns(current)) for (const attempt of run.attempts) {
         if (!controllerAttemptSelected(current.id, run.stageId, attempt.n) || !attempt.launchId
-          || !retired.has(attempt.launchId) || !needsGitRetirement(current, attempt)) continue;
+          || !retired.has(attempt.launchId) || attempt.gitRetiredLaunchId === attempt.launchId) continue;
         attempt.gitRetiredLaunchId = attempt.launchId;
         updated = true;
       }

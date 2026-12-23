@@ -18,11 +18,6 @@ import { tickPipelinesController } from "./controllerPass";
 const retryLane = () => loadPipelines()[0]!;
 const retryAttempt = () => retryLane().runs[0]!.attempts.at(-1)!;
 
-function expectRetiredPredecessor(old: ReturnType<typeof retryAttempt>) {
-  if (!old.launchId) throw new Error("expected a launched predecessor");
-  expect(retryLane().runs[0]!.attempts[0]).toEqual({ ...old, gitRetiredLaunchId: old.launchId });
-}
-
 async function retainedRetryCheck() {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR!, "completed-retry-check-"));
   fs.writeFileSync(path.join(root, "source.ts"), "export const check = true;\n");
@@ -256,7 +251,7 @@ test.each([
     expect(retryLane().stageReports).toEqual(lane.stageReports);
     expect(retryLane().srcConversationId).toBe(lane.srcConversationId);
     expect(retryLane().runs[0]!.attempts).toHaveLength(2);
-    expectRetiredPredecessor(f.old);
+    expect(retryLane().runs[0]!.attempts[0]).toEqual(f.old);
     expect(retryAttempt()).toMatchObject({ n: 2, state: "running", definition: { prompt: "Run the corrected build check" } });
     expect(f.h.spawnInputs[1]!.prompt).toContain("Run the corrected build check");
     expect(fs.readFileSync(f.old.agentPath!, "utf8")).toBe(f.transcript);
@@ -288,7 +283,7 @@ test.each(["unpublished", "uncertain", "delivered"] as const)
     expect(result.isError, result.raw).toBe(false);
     for (let i = 0; i < 3; i++) await tickPipelines([], f.h.ports);
     expect(f.h.spawnInputs).toHaveLength(2);
-    expectRetiredPredecessor(f.old);
+    expect(retryLane().runs[0]!.attempts[0]).toEqual(f.old);
     expect(f.receipt).toEqual(receipt);
   } finally { await f.close(); }
 });
@@ -503,7 +498,7 @@ test("completed fail's confirmed stop survives shutdown bookkeeping and controll
     const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
     expect({ code, stderr }).toMatchObject({ code: 0 });
     expect(retryLane().runs[0]!.attempts).toHaveLength(2);
-    expectRetiredPredecessor(f.old);
+    expect(retryLane().runs[0]!.attempts[0]).toEqual(f.old);
     expect(f.receipt.state).toBe("path-pending");
   } finally { await f.close(); }
 });

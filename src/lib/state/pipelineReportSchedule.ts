@@ -1,15 +1,21 @@
 import type { Database } from "bun:sqlite";
+import { declaredIndexes } from "./declaredIndexes";
 
 // Keep the report deadline separate from the ordinary generation ack. A
 // pass already reading the transcript must never clear a later terminal wake.
-const reportObjects = ["pipeline_report_wait", "pipeline_report_due", "pipeline_report_conversation",
-  "pipeline_report_insert", "pipeline_report_update", "pipeline_report_delete"];
+const reportObjects = ["pipeline_report_wait", "pipeline_report_insert", "pipeline_report_update", "pipeline_report_delete"];
+const reportIndexes = declaredIndexes([
+  "CREATE INDEX IF NOT EXISTS pipeline_report_conversation ON pipeline_report_wait(conversation)",
+  "CREATE INDEX IF NOT EXISTS pipeline_report_due ON pipeline_report_wait(due_at,row_key)",
+]);
 
-export function reportScheduleReady(objects: Set<string>) {
-  return reportObjects.every(name => objects.has(name));
+export function reportScheduleReady(objects: ReadonlySet<string>) {
+  return reportObjects.every(name => objects.has(name)) && reportIndexes.ready(objects);
 }
 
-export function installReportSchedule(db: Database) {
+export function installReportSchedule(db: Database, directory: string, objects: ReadonlySet<string>) {
+  // A missing index is repaired in place and keeps the recorded deadlines.
+  if (reportObjects.every(name => objects.has(name))) return reportIndexes.install(db, directory);
   // A partial installation is rebuildable from the lane records.
   db.exec(`DROP TRIGGER IF EXISTS pipeline_report_insert;
     DROP TRIGGER IF EXISTS pipeline_report_update;
@@ -18,9 +24,8 @@ export function installReportSchedule(db: Database) {
     CREATE TABLE pipeline_report_wait (
       row_key TEXT PRIMARY KEY, conversation TEXT NOT NULL, report_seq INTEGER NOT NULL,
       due_at INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX pipeline_report_conversation ON pipeline_report_wait(conversation);
-    CREATE INDEX pipeline_report_due ON pipeline_report_wait(due_at,row_key);`);
+    )`);
+  reportIndexes.install(db, directory);
   const source = (key?: string) => `INSERT INTO pipeline_report_wait(row_key,conversation,report_seq)
     SELECT p.row_key, json_extract(a.value,'$.conversationId'), json_extract(a.value,'$.report.seq')
     FROM state_rows p, json_each(p.value_json,'$.runs') r,
