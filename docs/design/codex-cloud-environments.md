@@ -89,28 +89,42 @@ The provider reports a version as ready (`latest_ready_version_id` equals
 an install script can already read ready before any approval. For a
 configuration Delegatus created, readiness therefore needs the receipt to
 record an approval operation that reported `SUCCEEDED` for the exact generated
-script, followed by a read-back that shows that script on a ready version
-(`approvedScriptHash`). A ready version that carries the script without such a
-record starts one verification per script (`approvalRequired`) and stays
-unpublished until its approval succeeds. Retries belong to that verification
-and keep its failure budget, deadline and cooldown. A failed approval keeps
-`approval_failed`; an approval that never finishes within the window ends as
-`setup_unverified`, which says that the pinned toolchain is unproven. Rows
-published before this record existed count as proven when their own completed
-approval operation produced the current script.
+script, followed by a read-back that shows that script on a ready version. A
+ready version that carries the script without such a record stays unpublished
+until its approval succeeds. A failed approval keeps `approval_failed`; an
+approval that never finishes within the window ends as `setup_unverified`, which
+says that the pinned toolchain is unproven.
+
+Three stored facts decide this, and none is inferred from another:
+
+| Field | What it proves |
+| --- | --- |
+| `setup.approval` | The request this release sent: script, draft, draft revision, then the operation that answered it, then `succeeded`. The only evidence of a run, and only for its own script and configuration. |
+| `setup.approvalRequired` | A ready version was seen without that evidence. It is recorded even while an operation runs, and changes nothing but the reason an expired window reports. |
+| `retries`, `deadlineAt` | One retry window. It belongs to the row, not to a draft, a script or an operation. |
+
+A window opens with the row, with a changed sign-in or choice, when the
+configuration is retired, after a cooldown, and when a published row stops being
+ready. A failed approval, a lost reply, a replaced draft, a changed script and a
+version that turns ready all continue the open window.
 
 One rule identifies an approval: the generated script, the draft that carries
-it and that draft's revision. The receipt records all three before
-`approve/begin` leaves, and the idempotency key changes exactly when one of them
-changes or the provider reports the previous attempt `FAILED`. A lost reply
-therefore reuses its key, also across a restart. A changed script gets its own
-key whether or not the version still reads ready, and so does a script changed
-back to an earlier one, because its draft has a new revision. An operation begun
-for one script is never evidence for another. A draft that answers 404 is
-replaced within the same attempt when no operation is recorded; when its
-operation succeeded but can no longer be completed, that attempt counts as one
-failure and the next one uses a replacement. Replacing a draft moves neither the
-failure budget nor the deadline.
+it and that draft's revision. `setup.approval` records all three before
+`approve/begin` leaves. A request without an answer is sent again with the same
+idempotency key, also across a restart. The key changes when one of the three
+changes or when the earlier request was answered. A script changed back to an
+earlier one gets its own key too, because its draft has a new revision. An
+operation begun for one script is never evidence for another. A draft that
+answers 404 is replaced within the same attempt when no operation is recorded;
+when its operation succeeded but can no longer be completed, that attempt counts
+as one failure and the next one uses a replacement.
+
+Receipts of releases before `setup.approval` stay readable and prove nothing.
+Such a release could begin an operation for one script and keep the hash of
+another, or send one key for two scripts, and a row it published by the ready
+flag looks the same as a proven one. For a configuration Delegatus created, the
+upgrade therefore withdraws readiness, drops the recorded operation and runs one
+new approval, under a new key and without spending a failure.
 
 A version that reads ready while its script reads null ends in
 `setup_script_unavailable`, whether or not Delegatus has seen an approval, and
@@ -122,16 +136,18 @@ script either. Preparation therefore writes nothing and retries under the
 ordinary budget and cooldown, and goes on to the approval once the script can
 be read.
 
-The row schema is strict, so a release from before `approvedScriptHash`,
-`approvalRequired` and `setup_unverified` refuses, after a rollback, to read any
-row that carries one of them.
+The row schema is strict, so a release from before `setup.approval`,
+`setup.approvalRequired` and `setup_unverified` refuses, after a rollback, to
+read any row that carries one of them.
 
 Not observable through the provider interface: the setup log, the filesystem a
 task receives, the user and `PATH` a task runs with, and whether a task starts
 from a container cached before the approved version. An explicit environment
 selection and a configuration Delegatus adopted rather than created carry only
 the provider's own ready flag, because Delegatus cannot run their approval. A
-task-start probe that runs the generated version tests is deferred.
+task-start probe that runs the generated version tests is deferred. A receipt
+in which an older release repaired a changed script no longer says that
+Delegatus created the configuration, so it reads as adopted.
 
 ### Preparation callers
 

@@ -52,6 +52,7 @@ function providerFailure(value: unknown): EnvironmentFailureCode | null {
 export interface EnvironmentSetupReceipt {
   intent: string;
   scriptHash?: string;
+  approval?: { scriptHash: string; draftId: string; draftRevision: number; operationId?: string; succeeded: boolean };
   approvedScriptHash?: string;
   approvalRequired?: boolean;
   configId?: string;
