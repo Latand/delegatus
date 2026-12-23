@@ -81,13 +81,13 @@ export function MemoryLine({ host }: { host: HTMLElement | null }) {
         aria-expanded={open !== null}
         title={[...warnings, load === null ? null : t("nav.processorHint"), stale].filter(Boolean).join(". ")}
         onClick={() => setOpen((value) => (value ? null : "sessions"))}
-        className={`flex min-h-5 w-full items-center gap-3 rounded-[6px] px-2 text-left text-ui leading-4 hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${tone ?? "text-secondary"} ${stale ? "opacity-60" : ""}`}
+        className={`flex min-h-5 w-full flex-wrap items-center gap-x-3 rounded-[6px] px-2 text-left text-ui leading-4 hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${tone ?? "text-secondary"} ${stale ? "opacity-60" : ""}`}
       >
         <span className="sr-only">{t("nav.openMemory")}. </span>
         {system ? (
-          <span className="flex-1">{t("nav.memory")} <span className={`tabular-nums ${tone ? "font-semibold" : "text-primary"}`}>{t("nav.memoryOf", { used: amount(system.ramTotal - system.ramAvailable), total: amount(system.ramTotal) })}</span></span>
+          <span className="flex-1 whitespace-nowrap">{t("nav.memory")} <span className={`tabular-nums ${tone ? "font-semibold" : "text-primary"}`}>{t("nav.memoryOf", { used: amount(system.ramTotal - system.ramAvailable), total: amount(system.ramTotal) })}</span></span>
         ) : <span className="flex-1">{t("resources.title")} <span className="tabular-nums text-primary">{sessions.length}</span></span>}
-        {load === null ? null : <span>{t("nav.processor")} <span className={`tabular-nums ${tone ? "" : "text-primary"}`}>{t("nav.percent", { n: load })}</span></span>}
+        {load === null ? null : <span className="whitespace-nowrap">{t("nav.processor")} <span className={`tabular-nums ${tone ? "" : "text-primary"}`}>{t("nav.percent", { n: load })}</span></span>}
       </button>
       {/* The warning in words, for the reader the colour says nothing to. */}
       <span role="status" className="sr-only">{warnings.join(". ")}</span>

@@ -48,8 +48,8 @@ Legatus; the project list with its filter; the system block.
 - **Order.** Projects with an open question to the operator first, then the
   pinned ones, then the rest by latest work. A line divides the first two groups
   from the rest.
-- **A row** at rest is a dot, a name of up to two lines and at most one number:
-  the agents working in it. `⋯` takes the number's place under the pointer or
+- **A row** at rest is a dot, the name in full (a long one takes the lines it
+  needs) and at most one number: the agents working in it. `⋯` takes the number's place under the pointer or
   the keyboard's focus. It and a right click open the project's menu
   (`ProjectRowMenu`), Archive and Delete last.
 - **The dot** is 8 px and differs in shape as well as colour: ringed for a
