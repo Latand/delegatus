@@ -8,7 +8,7 @@ const root = path.resolve(import.meta.dir, "..");
 const roots: string[] = [];
 afterEach(() => { for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-const CLEAN = "export const value = 2;\n", VIOLATION = "export const value: any = 2;\n";
+const CLEAN = "export const value = 2;\n", VIOLATION = "export const value = 2; \n";
 /** Two separate hunks: `git commit -p` offers the first and the last line on their own. */
 const lines = (first: string, last: string) => [first, ...Array.from({ length: 18 }, (_, index) => `// line ${index}`), last, ""].join("\n");
 
@@ -60,11 +60,10 @@ exit $status
 
 for (const checkout of ["main", "linked"] as const) {
   test(`every way to commit is judged by the tree it commits (${checkout} checkout)`, () => {
-    const { git, write, commit } = commitFixture(checkout, true);
+    const { git, write, commit } = commitFixture(checkout, false);
     const refused = (args: string[], file: string) => {
       const result = commit(args);
-      expect(result.output).toContain(`${file}:1:`);
-      expect(result.output).toContain("1 errors introduced by this change");
+      expect(result.output).toContain(`${file}:1: trailing whitespace.`);
       expect(result.committed).toBeFalse();
       return result;
     };
@@ -90,43 +89,17 @@ for (const checkout of ["main", "linked"] as const) {
     expect(git("diff", "--name-only")).toBe("example.ts");
   }, 180_000);
 
-  test(`a partly staged file is linted as committed (${checkout} checkout)`, () => {
-    const { dir, git, write, commit } = commitFixture(checkout, true);
-    const violation = "export const last: any = 2;";
-    write("hunks.ts", lines("export const first = 2;", violation));
-    const picked = commit(["-p"], { input: "y\nn\n" });
-    expect(picked.committed, picked.output).toBeTrue();
-    expect(git("show", "HEAD:hunks.ts")).toContain("export const last = 1;");
-    write("hunks.ts", lines("export const first = 3;", violation));
-    const refused = commit(["-p"], { input: "n\ny\n" });
-    expect(refused.committed, refused.output).toBeFalse();
-    expect(refused.output).toContain("hunks.ts:20:");
-    // A later edit, or removing the file, hides nothing that is staged.
-    git("add", "hunks.ts");
-    write("hunks.ts", lines("export const first = 3;", "export const last = 2;"));
-    for (const removed of [false, true]) {
-      if (removed) rmSync(path.join(dir, "hunks.ts"));
-      const hidden = commit([]);
-      expect(hidden.committed, hidden.output).toBeFalse();
-      expect(hidden.output).toContain("hunks.ts:20:");
-    }
-  }, 180_000);
-
   test(`only the staged reads see Git's index (${checkout} checkout)`, () => {
     const { f, dir, git, write, commit } = commitFixture(checkout, false);
-    // Git names a relative index in a main checkout; the hook runs at its top.
+    // A plain commit in a main checkout names a relative index, from its top.
     mkdirSync(path.join(dir, "nested"));
-    write("example.ts", CLEAN);
-    const nested = commit(["-a"], { cwd: path.join(dir, "nested") });
+    write("example.ts", CLEAN); git("add", "example.ts");
+    const nested = commit([], { cwd: path.join(dir, "nested") });
     expect(nested.committed, nested.output).toBeTrue();
-    expect(path.isAbsolute(nested.index)).toBe(checkout === "linked");
-    write("example.ts", "export const value = 3; \n");
-    const whitespace = commit(["-a"]);
-    expect(whitespace.committed, whitespace.output).toBeFalse();
-    expect(whitespace.output).toContain("example.ts:1: trailing whitespace.");
+    if (checkout === "main") expect(nested.index).toBe(".git/index");
     // An index the caller named is judged too, and the default one is not.
     git("read-tree", "--index-output=alternate.index", "HEAD");
-    git("add", "example.ts");
+    write("example.ts", VIOLATION); git("add", "example.ts");
     const alternate = { GIT_INDEX_FILE: "alternate.index" };
     write("other.ts", CLEAN);
     execFileSync("git", ["add", "other.ts"], { cwd: dir, env: { ...f.env, ...alternate } });
@@ -140,3 +113,32 @@ for (const checkout of ["main", "linked"] as const) {
     for (const call of calls) expect(call.names.filter(name => /^GIT_(?:DIR|INDEX_FILE|WORK_TREE|COMMON_DIR|PREFIX)$|COMMIT_INDEX/.test(name))).toEqual([]);
   }, 180_000);
 }
+
+// Which index a checkout names is covered above; the lint needs one checkout.
+test("lint judges the text being committed", () => {
+  const { dir, git, write, commit } = commitFixture("main", true);
+  write("example.ts", "export const value: any = 2;\n");
+  const all = commit(["-a"]);
+  expect(all.committed, all.output).toBeFalse();
+  expect(all.output).toContain("example.ts:1:");
+  expect(all.output).toContain("1 errors introduced by this change");
+  git("checkout", "example.ts");
+  const violation = "export const last: any = 2;";
+  write("hunks.ts", lines("export const first = 2;", violation));
+  const picked = commit(["-p"], { input: "y\nn\n" });
+  expect(picked.committed, picked.output).toBeTrue();
+  expect(git("show", "HEAD:hunks.ts")).toContain("export const last = 1;");
+  write("hunks.ts", lines("export const first = 3;", violation));
+  const refused = commit(["-p"], { input: "n\ny\n" });
+  expect(refused.committed, refused.output).toBeFalse();
+  expect(refused.output).toContain("hunks.ts:20:");
+  // A later edit, or removing the file, hides nothing that is staged.
+  git("add", "hunks.ts");
+  write("hunks.ts", lines("export const first = 3;", "export const last = 2;"));
+  for (const removed of [false, true]) {
+    if (removed) rmSync(path.join(dir, "hunks.ts"));
+    const hidden = commit([]);
+    expect(hidden.committed, hidden.output).toBeFalse();
+    expect(hidden.output).toContain("hunks.ts:20:");
+  }
+}, 180_000);
