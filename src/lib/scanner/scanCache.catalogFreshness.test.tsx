@@ -259,6 +259,45 @@ test("production list_conversations answers a query in one attempt while a scan 
   }
 }, 20_000);
 
+test("production list_conversations without a query retries until a scan that outlasts one attempt ends", async () => {
+  const known = writeSession("long-list-known");
+  await currentFileScan();
+  const scan = Promise.withResolvers<void>();
+  setFileScanRunnerForTests(async (...args) => { await scan.promise; return runFileCatalogScan(...args); });
+  const fresh = writeSession("long-list-new");
+  clock += 10_000;
+  const deadlines: Array<string | null> = [];
+  const originalControlUrl = process.env.LLV_VIEWER_CONTROL_URL;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 60,
+    fetch: request => {
+      deadlines.push(request.headers.get("x-llv-read-deadline"));
+      // The scan ends only once the first 15-second attempt has given up.
+      if (deadlines.length === 2) scan.resolve();
+      return conversationsGet(request);
+    },
+  });
+  process.env.LLV_VIEWER_CONTROL_URL = server.url.origin;
+  Date.now = realNow;
+  try {
+    const listed = await viewerMcpBindings().list_conversations(
+      { project: projectForCwd(projectDir)!, limit: 100 },
+      { deadlineAt: Date.now() + 30_000 },
+    ) as { conversations: Array<{ transcriptPath: string }>; catalogRefreshing?: true };
+    expect(listed.conversations.map(entry => entry.transcriptPath).toSorted()).toEqual([known, fresh].toSorted());
+    expect(listed.catalogRefreshing).toBeUndefined();
+    expect(deadlines).toEqual([null, null]);
+  } finally {
+    scan.resolve();
+    await completedFileScan().catch(() => undefined);
+    if (originalControlUrl === undefined) delete process.env.LLV_VIEWER_CONTROL_URL;
+    else process.env.LLV_VIEWER_CONTROL_URL = originalControlUrl;
+    await server.stop(true);
+  }
+}, 40_000);
+
 for (const busy of [false, true]) {
   test(`scan rate: ${busy ? "busy appends and revisions" : "idle polls"}`, async () => {
     const transcript = writeSession("rate-seat");

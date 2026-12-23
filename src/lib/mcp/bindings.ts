@@ -518,8 +518,9 @@ async function requestViewerControl(
     try {
       const headers = controlRequestHeaders(init.headers, token);
       if (pathname === "/api/attention/needs-you") headers.set("x-llv-read-deadline", String(Math.min(expiresAt - 300, now + 3500)));
-      // The catalog read answers with what it has before this attempt gives up.
-      if (pathname.startsWith("/api/conversations?")) headers.set("x-llv-read-deadline", String(Date.now() + Math.min(CONTROL_ATTEMPT_TIMEOUT_MS, remainingMs)));
+      // A conversation search answers with what it has before this attempt gives
+      // up. A plain list waits for the scan and retries.
+      if (pathname.startsWith("/api/conversations?") && new URLSearchParams(pathname.slice(pathname.indexOf("?"))).has("q")) headers.set("x-llv-read-deadline", String(Date.now() + Math.min(CONTROL_ATTEMPT_TIMEOUT_MS, remainingMs)));
       if (init.method === "POST") {
         headers.set("origin", baseUrl);
         headers.set("sec-fetch-site", "same-origin");

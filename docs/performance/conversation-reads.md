@@ -203,16 +203,20 @@ included. If time runs out it returns the matches found with `partial: true`
 and a cursor, even for an empty page. The cursor keeps the paths still to be
 read; each continuation examines at least one batch once its turn comes, under
 the permissions and catalog of that moment. The control client sends the end of
-its attempt in `x-llv-read-deadline`, which shortens both limits and also
-bounds a list without a query. A browser list without a query sends no deadline
-and waits as before. `projectTotal` replaces the validation read.
+its attempt in `x-llv-read-deadline` with a query only, which shortens both
+limits. `projectTotal` replaces the validation read.
+
+A list without a query is unchanged, over MCP and in the browser: it waits for
+the refresh, and the control client retries once inside its 30 seconds. A scan
+that ends within that budget yields the complete list. A longer wait still
+fails as before; the 8,000-conversation fixture above, where conversations keep
+starting, failed after 29.75 seconds.
 
 | MCP call, conversations keep starting | Before | After |
 | --- | ---: | ---: |
 | Query, 8,000 conversations | 29.75 s, failed | 3.31–3.89 s |
 | Query, 30,000 conversations | 29.75 s, failed | 3.35–3.88 s |
-| Project list without a query, 8,000 | 29.75–29.76 s, failed | 13.54–13.67 s |
 
-The query rows cover an idle event loop and one blocked 40% of the time, over
+The rows cover an idle event loop and one blocked 40% of the time, over
 the same corpus and scan length. Every failed call used two attempts; every
 answer after the change used one.

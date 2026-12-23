@@ -615,13 +615,18 @@ test("a scan that outlasts the read serves the last completed catalog, says so, 
     await completedFileScan();
     replaceConversationCatalog([known!]);
     membership = "second";
-    for (const query of ["q=orchard", "project=large-project"]) {
-      expect(await read(query, outOfTime())).toMatchObject({ catalogRefreshing: true, items: [{ path: known!.path }] });
-    }
+    expect(await read("q=orchard", outOfTime())).toMatchObject({ catalogRefreshing: true, items: [{ path: known!.path }] });
     // Without a caller deadline a search still bounds its own wait.
     expect(await read("q=orchard")).toMatchObject({ catalogRefreshing: true, items: [{ path: known!.path }] });
+    // A list waits for the scan, even from a caller that sends a deadline.
+    let listed = false;
+    const list = read("project=large-project", outOfTime()).then((page) => { listed = true; return page; });
+    await read("q=orchard");
+    expect(listed).toBe(false);
     scan.resolve();
-    await completedFileScan();
+    const complete = await list;
+    expect(complete.catalogRefreshing).toBeUndefined();
+    expect(complete.items.map((item) => item.path)).toEqual([fresh!.path, known!.path]);
     const current = await read("q=orchard");
     expect(current.catalogRefreshing).toBeUndefined();
     expect(current.items.map((item) => item.path)).toEqual([fresh!.path, known!.path]);

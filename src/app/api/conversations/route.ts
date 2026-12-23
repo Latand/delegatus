@@ -26,7 +26,7 @@ const SEARCH_BUDGET_MS = 6_000;
 /** Kept back from the caller's deadline for the page itself and a busy loop. */
 const ANSWER_RESERVE_MS = 2_500;
 
-/** Time left for waiting and searching. Only a caller that gives up at a known
+/** Time a search has left for waiting and matching. Only a caller that gives up at a known
  * moment (the MCP control client) sends one; it can shorten a wait, never extend it. */
 function readBudget(request: Request): () => number | undefined {
   const deadlineAt = Number(request.headers.get("x-llv-read-deadline"));
@@ -53,7 +53,8 @@ async function firstCatalogReady(waitMs: number | undefined): Promise<boolean> {
 async function workspaceGET(request: Request): Promise<Response> {
   const url = new URL(request.url);
   const query = url.searchParams.get("q")?.trim() || undefined;
-  const budget = readBudget(request);
+  // Only a search is bounded. A list waits for the complete catalog.
+  const budget = query ? readBudget(request) : () => undefined;
   if (!await firstCatalogReady(budget())) {
     return Response.json({
       error: "the conversation catalog is still being read after a start; retry in a few seconds",
@@ -62,8 +63,9 @@ async function workspaceGET(request: Request): Promise<Response> {
   }
   // Cursor pages keep their frozen ordering. New reads reconcile membership
   // before selecting a page, without paying a full scan for transcript appends.
-  const waitMs = query ? Math.min(SEARCH_REFRESH_WAIT_MS, budget() ?? Infinity) : budget();
-  const catalogRefreshing = !url.searchParams.get("cursor") && !await refreshFileCatalogMembership({ waitMs });
+  const waitMs = query ? Math.min(SEARCH_REFRESH_WAIT_MS, budget() ?? Infinity) : undefined;
+  const covered = Boolean(url.searchParams.get("cursor")) || await refreshFileCatalogMembership({ waitMs });
+  const catalogRefreshing = Boolean(query) && !covered;
   /* The orchestrator's parallel selves leave nothing in the conversation lists
      (docs/design/ghost-seat.md §5): each is a fork of the seat in the seat's
      own project, so the catalog holds one row per ask. They stay readable by
