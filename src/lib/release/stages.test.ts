@@ -75,4 +75,8 @@ test.each([true, false])("publish lane validates at the merged main commit (ask=
   expect(stages.map(stage => stage.id)).toEqual(["review", "publish"]);
   expect(stages[0].next).toBe("publish");
   expect(stages[1].role).toEqual({ roleId: "deployer", params: { sha: "b".repeat(40), mode: "release" } });
+  expect(stages[1].prompt).toContain(
+    `gh workflow run prepare-npm-inventory.yml --ref main -f revision=${"b".repeat(40)}`,
+  );
+  expect(stages[1].prompt).toContain(`Prepare npm inventory ${"b".repeat(40)}`);
 });

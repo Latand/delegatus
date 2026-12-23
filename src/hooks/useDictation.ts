@@ -222,6 +222,7 @@ export interface UseDictationResult {
   /** True while recording continues through a lost connection that is being
       re-established; the audio is kept and resent, so nothing is stopped. */
   reconnecting: boolean;
+  recognizing?: boolean;
   /** True once a long outage filled the memory buffer: recording continues into
       this browser's storage, and its text is transcribed after Stop. */
   offline: boolean;
@@ -278,6 +279,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
   const [liveText, setLiveText] = useState("");
   const [capStopped, setCapStopped] = useState(false);
   const [srMessage, setSrMessage] = useState("");
+  const [recognizing, setRecognizing] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [offline, setOffline] = useState(false);
   const [storedList, setStoredListState] = useState<StoredDictation[]>([]);
@@ -727,6 +729,12 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
           if (active) setSrMessage(t("dictation.offline"));
         },
         busy: () => { stopTimer(); stopMeter(); if (mountedRef.current) setPhase("busy"); },
+        recognizing: active => {
+          if (!mountedRef.current || captureRef.current !== capture) return;
+          setRecognizing(active);
+          const notice = t("mic.recognizing");
+          setSrMessage(previous => active ? notice : previous === notice ? "" : previous);
+        },
         reconnecting: active => {
           if (!mountedRef.current || captureRef.current !== capture) return;
           if (active && shownRef.current) holdRef.current = shownRef.current;
@@ -747,7 +755,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
           const waiters = stopWaitersRef.current.splice(0);
           const shown = shownRef.current.trim();
           shownRef.current = ""; holdRef.current = null;
-          if (mountedRef.current) { setLiveText(""); setPhase("idle"); setReconnecting(false); setOffline(false); }
+          if (mountedRef.current) { setLiveText(""); setPhase("idle"); setReconnecting(false); setRecognizing(false); setOffline(false); }
           /* Only this hook's own end decides about the stored copy; an unmount already kept it. */
           const owned = store !== null && recordingRef.current === recording;
           if (owned) recordingRef.current = null;
@@ -791,6 +799,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
       setCapStopped(false);
       setSrMessage("");
       setReconnecting(false);
+      setRecognizing(false);
       setOffline(false);
       elapsedRef.current = 0;
       setElapsed(0);
@@ -883,6 +892,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
     maxSeconds: MAX_SECONDS,
     remaining: remainingSeconds(elapsed, MAX_SECONDS),
     reconnecting,
+    recognizing,
     offline,
     stored: storedList[0] ?? null,
     retrying,

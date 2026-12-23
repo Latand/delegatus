@@ -51,6 +51,10 @@ test("package cache locations reach checks without changing their reusable input
   const local = checkEnvironment({ ...caches, GOTOOLCHAIN: "local" });
   expect(checkInputEnvironment(local)).toEqual({ GOTOOLCHAIN: "local" });
   expect(environmentFingerprint(local)).not.toBe(environmentFingerprint(checkEnvironment(caches)));
+  // Unset means "auto" to Go, so a pin of the default keeps an unpinned pass.
+  const pinned = checkEnvironment({ ...caches, GOTOOLCHAIN: "auto" });
+  expect(checkInputEnvironment(pinned)).toEqual({});
+  expect(environmentFingerprint(pinned)).toBe(environmentFingerprint(checkEnvironment(caches)));
 });
 
 test("pre-push isolation preserves the public CPU headroom setting", () => {

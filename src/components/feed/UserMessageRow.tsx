@@ -36,7 +36,8 @@ import { tr } from "./parse";
  * width, opacity, padding, type size, markdown, the long-message disclosure
  * and the action gutter are written once.
  *
- * The row is a column: the message line, which is identical in every state,
+ * Projected messages keep their actions in the bubble. For other rows,
+ * the row is a column: the message line, which is identical in every state,
  * and an optional slot under it that only a proven failure fills. The action
  * gutter is a fixed-size box — the copy control's own geometry — so swapping
  * the pending affordance for the copy control moves nothing. The row places
@@ -57,6 +58,7 @@ export function UserMessageRow({
   rowAttributes,
   sender,
   tone,
+  unfolded,
 }: {
   text: string;
   /** What the copy control puts on the clipboard; defaults to {@link text}. */
@@ -74,12 +76,17 @@ export function UserMessageRow({
   /** `context` marks a message that was added to the agent's context rather
       than sent to it: a dashed bubble and a chip, colour and border only. */
   tone?: "context";
+  /** A long message opens unfolded: one still on its way is read in full. */
+  unfolded?: boolean;
 }) {
   const isMobile = useIsMobile();
   const delivery = useContext(MessageDeliveryPresentation);
+  /* A delivered message carries no status line: it is drawn like every other
+     delivered row, the copy control beside it; only its marker stays. */
+  const indicated = !!delivery && delivery.state !== "confirmed";
   if (delivery) {
     action = undefined;
-    below = delivery.below;
+    below = undefined;
     sender = delivery.sender ?? sender;
     rowAttributes = {
       ...rowAttributes,
@@ -102,7 +109,7 @@ export function UserMessageRow({
   const long = !attachment && text.length > LONG_MESSAGE;
   const gutter = action ?? <CopyButton text={copyText ?? body} label={tr("feed.copyMd")} className={MESSAGE_ACTION} />;
   return (
-    <div className="my-3 flex flex-col items-end" {...rowAttributes}>
+    <div className="my-3 flex flex-col items-end" data-message-row-root="" {...rowAttributes}>
       {sender ? <SenderLine sender={sender} mobile={isMobile} /> : null}
       {tone === "context" ? (
         <span data-message-context-chip className="mb-0.5 inline-flex items-center gap-1 text-caption font-semibold text-info">
@@ -114,11 +121,12 @@ export function UserMessageRow({
         className="group/msg flex w-full items-start justify-end gap-1.5"
         data-mobile-message={isMobile ? "user" : undefined}
       >
-        {isMobile ? null : <span className="mt-2 flex shrink-0">{gutter}</span>}
+        {isMobile || indicated ? null : <span className="mt-2 flex shrink-0">{gutter}</span>}
         {/* Mobile v2 (#1439, lane 4): the user keeps the bubble, at 86% and
             15 px on the phone (README §2.6). */}
         <div
           data-user-bubble
+          style={delivery ? { position: "relative" } : undefined}
           className={`${isMobile
             ? "max-w-[86%] whitespace-pre-wrap break-words rounded-surface bg-user px-3 py-[9px] text-title leading-[1.45]"
             : `${BUBBLE_MEASURE} whitespace-pre-wrap break-words rounded-surface bg-user px-4 py-2.5`}${tone === "context" ? " border border-dashed border-info/45" : ""}`}
@@ -130,7 +138,7 @@ export function UserMessageRow({
           {/* The tasks the operator attached as chips: what the message was about. */}
           {tasks?.length ? <TaskChipBadges tasks={tasks} project={selectedContext?.project} className="mb-1.5" /> : null}
           {long ? (
-            <details className="group/usr">
+            <details className="group/usr" open={unfolded}>
               <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden">
                 <span className="group-open/usr:hidden">
                   {text.slice(0, 180)}… <span className="font-semibold text-accent">({tr("common.chars", { n: text.length })})</span>
@@ -166,11 +174,15 @@ export function UserMessageRow({
               </a>
             </span>
           ) : bubbleFooter}
+          {delivery?.controls(copyText ?? body)}
         </div>
       </div>
+      {/* The room the open menu stands in when nothing beside its indicator is
+          clear (`MessageDeliveryMenu`); empty otherwise. */}
+      {indicated && !isMobile ? <div data-message-menu-room="" aria-hidden className="w-full shrink-0" /> : null}
       {/* The 44 px target keeps its size; the negative margins hand the part
           of it past the text back to the gaps around the row. */}
-      {isMobile ? <div data-mobile-message-actions className="-mr-3 -my-1.5 flex h-11 items-center">{gutter}</div> : null}
+      {isMobile && !indicated ? <div data-mobile-message-actions className="-mr-3 -my-1.5 flex h-11 items-center">{gutter}</div> : null}
       {below}
     </div>
   );

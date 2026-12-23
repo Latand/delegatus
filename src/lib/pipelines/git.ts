@@ -1125,14 +1125,14 @@ export async function commitPipelineStage(
       if (add.code !== 0) return stagingFailure(add);
     }
   } else {
-    const tracked = await exec("git", ["add", "-u", "--", ...changedOutputPaths.map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
-    if (tracked.code !== 0) return stagingFailure(tracked);
-    const untracked = await exec("git", ["ls-files", "--others", "--exclude-standard", "-z", "--", ...declaredOutputs], pipeline.worktreeDir);
-    if (untracked.code !== 0) return stagingFailure(untracked);
-    const outputPaths = new Set(changedOutputPaths);
-    const eligibleUntracked = untracked.stdout.split("\0").filter((candidate) => candidate && outputPaths.has(candidate));
-    for (let start = 0; start < eligibleUntracked.length; start += 100) {
-      const add = await exec("git", ["add", "--", ...eligibleUntracked.slice(start, start + 100).map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
+    // Git 2.56 rejects new files passed to add -u and paths already
+    // removed from the index. Stage only outputs still needing an update.
+    const pending = await exec("git", ["ls-files", "--modified", "--others", "--exclude-standard", "-z", "--", ...declaredOutputs], pipeline.worktreeDir);
+    if (pending.code !== 0) return stagingFailure(pending);
+    const pendingPaths = new Set(pending.stdout.split("\0"));
+    const outputs = changedOutputPaths.filter(file => pendingPaths.has(file));
+    for (let start = 0; start < outputs.length; start += 100) {
+      const add = await exec("git", ["add", "--", ...outputs.slice(start, start + 100).map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
       if (add.code !== 0) return stagingFailure(add);
     }
   }

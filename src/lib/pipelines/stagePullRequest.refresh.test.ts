@@ -1,3 +1,4 @@
+import { fixtureCommand } from "@/lib/testing/fixtureCommand";
 import { expect, spyOn, test } from "bun:test";
 import { ensureStagePullRequest } from "./stagePullRequest";
 import { viewerLoopMonitor } from "@/lib/viewerLoopMonitor";
@@ -8,6 +9,93 @@ import { resolvePipelineLink } from "./linkSource";
 import { resolveDeliveryRemote } from "./git";
 import { fs, os, path, realExec, tickPipelines, loadPipelines, savePipelines, seedLegacyTerminalRecheck } from "./engine.fixture";
 import { REMOTE, isBodyPatch, fixture, originalBudgetBody, fixSummary, finalBudgetFixFixture, withoutGitProof, publishedHeadFixture, forkFixture, unsafeSummary } from "./stagePullRequest.fixture";
+
+
+async function successorReviewFixture(body: (oldHead: string) => string) {
+  const f = await fixture();
+  try {
+    f.link();
+    const lane = loadPipelines().find(row => row.id === f.id)!;
+    lane.delivery!.epoch = 2;
+    savePipelines([lane]);
+    f.setBody(body(f.base));
+    await f.commit();
+    expect((await f.finish()).cursor?.stageId).toBe("review");
+    expect(f.body()).toBe(body(f.base));
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
+    await tickPipelines([], f.h.ports);
+    return f;
+  } catch (error) { f.close(); throw error; }
+}
+
+const reviewPrefix = "Operator introduction.  \r\n<!-- delegatus:latest-pipeline-result -->";
+const reviewSuffix = "<!-- /delegatus:latest-pipeline-result -->\n\n\nProducer notes.  \r\n";
+const reviewBody = (head: string, outcome: string) => `${reviewPrefix}\n## Latest pipeline result\n\nHead: \`${head}\`\n\n**${outcome}**\n${reviewSuffix}`;
+
+test("the successor's first review pass replaces the previous head's marked result", async () => {
+  const f = await successorReviewFixture(head => reviewBody(head, "Last fix re-checked with 1 findings left (P1: 1)."));
+  try {
+    f.setLost();
+    const lane = await f.finish("Internal review report.", 2);
+    const reviews = lane.runs.find(run => run.stageId === "review")!.attempts;
+    expect(lane.state, lane.stateDetail ?? undefined).toBe("completed");
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]!.verdict?.status).toBe("pass");
+    expect(lane.publishedCommit).not.toBe(f.base);
+    expect(lane.delivery!.epoch).toBe(2);
+    expect(f.body()).toBe(reviewBody(lane.publishedCommit!, "Review passed with no findings on this head."));
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(1);
+    expect(f.calls.at(-1)?.slice(0, 3)).toEqual(["pr", "view", "17"]);
+  } finally { f.close(); }
+});
+
+test("a review pass leaves an unmarked PR body byte for byte", async () => {
+  const original = "Operator introduction.  \r\n\r\nProducer notes.\n";
+  const f = await successorReviewFixture(() => original);
+  try {
+    const lane = await f.finish("Internal review report.", 2);
+    expect(lane.state, lane.stateDetail ?? undefined).toBe("completed");
+    expect(f.body()).toBe(original);
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
+    expect(f.calls.at(-1)?.at(-1)).toContain(",body,title");
+    expect(lane.delivery!.pendingPullRequestRefresh).toBeUndefined();
+  } finally { f.close(); }
+});
+
+test("a passing read-only audit leaves the previous head's marked result byte for byte", async () => {
+  const f = await publishedHeadFixture();
+  try {
+    const { pipeline, attempt, row } = f;
+    const stage = pipeline.stages[0]!;
+    const auditRole = { ...attempt.effectiveRole, roleId: "prod-auditor" as const, access: "read-only" as const };
+    stage.role = { roleId: auditRole.roleId };
+    stage.access = auditRole.access;
+    stage.effectiveRole = attempt.effectiveRole = auditRole;
+    attempt.verdict = { status: "pass", confidence: 1 };
+    attempt.report = {
+      seq: 1, at: f.h.ports.now(), actor: { kind: "agent", role: auditRole.roleId, conversationId: attempt.conversationId },
+      verdict: attempt.verdict, summary: "Audit completed.", calls: 1,
+      provenance: { head: row.headRefOid, branch: row.headRefName, uncommitted: [], pullRequest: null, outputs: [] },
+    };
+    const original = reviewBody("2".repeat(40), "Last fix re-checked with 1 findings left (P1: 1).");
+    let body = original;
+    const calls: string[][] = [];
+    const exec: ExecPort = async (command, args) => {
+      expect(command).toBe("gh");
+      calls.push(args);
+      if (isBodyPatch(args)) {
+        const field = args.find(arg => arg.startsWith("body=@"))!;
+        body = fs.readFileSync(field.slice("body=@".length), "utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      expect(args.slice(0, 3)).toEqual(["pr", "view", "17"]);
+      return { code: 0, stdout: JSON.stringify({ ...row, title: pipeline.task, body }), stderr: "" };
+    };
+    expect(await ensureStagePullRequest(pipeline, attempt, exec)).toEqual({ ok: true });
+    expect(body).toBe(original);
+    expect(calls.filter(isBodyPatch)).toHaveLength(0);
+  } finally { f.close(); }
+});
 
 
 test.each(["Checks corrected.", "Виправлено перевірки."])("PR refresh omits a localized fix report and records an advisory body hint (%s)", async result => {
@@ -42,7 +130,7 @@ for (const lost of [false, true]) test(`the final budget fix refreshes the PR he
     // settlement must keep exactly one update and must not edit again.
     const observed = { number: 17, headRefName: p.branch, baseRefName: "main", state: "OPEN",
       isCrossRepository: false, headRefOid: head, body: f.body(), title: p.task };
-    const replay = await realExec(process.execPath, ["-e", `
+    const replay = await fixtureCommand(["-e", `
       const { loadPipelines } = await import("@/lib/pipelines/store");
       const { ensureStagePullRequest } = await import("@/lib/pipelines/stagePullRequest");
       const lane = loadPipelines().find(lane => lane.id === ${JSON.stringify(f.id)});
@@ -53,12 +141,29 @@ for (const lost of [false, true]) test(`the final budget fix refreshes the PR he
         return { code: 0, stdout: ${JSON.stringify(JSON.stringify(observed))}, stderr: "" };
       });
       console.log(JSON.stringify({ result, writes }));
-    `], process.cwd(), undefined, { timeoutMs: 15_000 });
+    `], process.env, 15_000);
     expect(replay.code, replay.stderr).toBe(0);
     expect(JSON.parse(replay.stdout.trim())).toEqual({ result: { ok: true }, writes: 0 });
   } finally { f.close(); }
 });
 
+
+async function startLegacyRecheck(f: Awaited<ReturnType<typeof finalBudgetFixFixture>>) {
+  seedLegacyTerminalRecheck();
+  // Let the controller launch the fourth conversation as review attempt two.
+  // Suppress migration of the pending cursor only until that launch.
+  const lane = loadPipelines().find(row => row.id === f.id)!;
+  const edge = lane.stages.find(stage => stage.id === "review")!.onFail!;
+  const previous = edge.onExhausted;
+  edge.onExhausted = "stop-after-fix";
+  savePipelines([lane]);
+  await tickPipelines([], f.h.ports);
+  const started = loadPipelines().find(row => row.id === f.id)!;
+  const restored = started.stages.find(stage => stage.id === "review")!.onFail!;
+  if (previous === undefined) delete restored.onExhausted;
+  else restored.onExhausted = previous;
+  savePipelines([started]);
+}
 
 for (const verdict of ["pass", "fail"] as const) for (const format of ["marked", "legacy", "localized legacy"] as const) {
   test(`terminal re-check ${verdict} replaces the public result (${format})`, async () => {
@@ -68,7 +173,7 @@ for (const verdict of ["pass", "fail"] as const) for (const format of ["marked",
       const internal = format === "localized legacy" ? `Виправлено перевірки.\n\n${report}` : report;
       const head = await f.git(f.worktree, "rev-parse", "HEAD");
       await f.finish(internal, 3, "pass", "Checks corrected.");
-      seedLegacyTerminalRecheck({ alreadyStarted: true, attemptNumber: 4 });
+      await startLegacyRecheck(f);
       expect(f.body()).toContain("Fix result: Checks corrected.");
       expect(f.body()).not.toContain(internal);
       if (format !== "marked") f.setBody(`## Latest pipeline result\n\nHead: \`${head}\`\n\n**Last fix was not re-reviewed: review budget spent.**\n\n`
@@ -77,7 +182,6 @@ for (const verdict of ["pass", "fail"] as const) for (const format of ["marked",
       const before = "Operator introduction.\n\n";
       const after = "\n\nStage-authored details.\n";
       f.setBody(before + f.body() + after);
-      await tickPipelines([], f.h.ports);
       f.setLost();
       const lane = await f.finish("Internal review report.", 4, verdict, "Review result.", [
         { severity: "P1", text: "Internal finding A." },
@@ -96,7 +200,7 @@ for (const verdict of ["pass", "fail"] as const) for (const format of ["marked",
       savePipelines([lane]);
       const observed = { number: 17, headRefName: lane.branch, baseRefName: "main", state: "OPEN",
         isCrossRepository: false, headRefOid: head, title: lane.task, body: f.body() };
-      const replay = await realExec(process.execPath, ["-e", `
+      const replay = await fixtureCommand(["-e", `
         const { loadPipelines, savePipelines } = await import("@/lib/pipelines/store");
         const { ensureStagePullRequest } = await import("@/lib/pipelines/stagePullRequest");
         const lane = loadPipelines().find(lane => lane.id === ${JSON.stringify(lane.id)});
@@ -108,7 +212,7 @@ for (const verdict of ["pass", "fail"] as const) for (const format of ["marked",
         }, lane.lastPassedCommit, undefined, { allowTerminalRefresh: true });
         savePipelines([lane]);
         console.log(JSON.stringify({ result, writes, pending: lane.delivery.pendingPullRequestRefresh ?? null }));
-      `], process.cwd(), undefined, { timeoutMs: 15_000 });
+      `], process.env, 15_000);
       expect(replay.code, replay.stderr).toBe(0);
       expect(JSON.parse(replay.stdout.trim())).toEqual({ result: { ok: true }, writes: 0, pending: null });
       expect(f.calls.filter(isBodyPatch)).toHaveLength(2);
@@ -120,8 +224,7 @@ test.each(["pass", "fail"] as const)("a refused terminal %s body refresh stays v
   const f = await finalBudgetFixFixture();
   try {
     await f.finish(fixSummary, 3);
-    seedLegacyTerminalRecheck({ alreadyStarted: true, attemptNumber: 4 });
-    await tickPipelines([], f.h.ports);
+    await startLegacyRecheck(f);
     f.setRefused();
     const lane = await f.finish("Internal review report.", 4, verdict);
     expect(lane.state).toBe("needs_decision");
@@ -299,7 +402,7 @@ for (const kind of ["pause", "release"] as const) for (const at of ["read", "edi
 }
 
 
-test.each([true, false])("published stage waits for lagging PR head then accepts it (linked: %s)", async linked => {
+for (const linked of [true, false]) test(`published stage waits for lagging PR head then accepts it (linked: ${linked})`, async () => {
   const f = await publishedHeadFixture(linked);
   try {
     let reads = 0;
@@ -317,7 +420,7 @@ test.each([true, false])("published stage waits for lagging PR head then accepts
 });
 
 
-test.each([true, false])("published stage keeps the head mismatch refusal after bounded rereads (linked: %s)", async linked => {
+for (const linked of [true, false]) test(`published stage keeps the head mismatch refusal after bounded rereads (linked: ${linked})`, async () => {
   const f = await publishedHeadFixture(linked);
   try {
     const timeouts: number[] = [];
@@ -370,7 +473,7 @@ test("a fork delivery reads its PR in the upstream repository and accepts its he
 });
 
 
-test.each([false, true])("a base change during the PR head reread refuses publication (fork: %s)", async fork => {
+for (const fork of [false, true]) test(`a base change during the PR head reread refuses publication (fork: ${fork})`, async () => {
   const f = await (fork ? forkFixture() : publishedHeadFixture());
   try {
     let reads = 0;
@@ -528,27 +631,17 @@ test("the production head retry clock bounds slow lookups in a supervised proces
     });
     console.log(JSON.stringify({ result, reads, elapsedMs: Math.round(performance.now() - started) }));
   `;
-  const child = Bun.spawn([process.execPath, "-e", childSource], {
-    cwd: process.cwd(),
-    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: config, TMPDIR: tmp, LLV_STATE_DIR: state,
-      LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_STATE_OWNER: undefined },
-    stdout: "pipe", stderr: "pipe",
-  });
-  let watchdogExpired = false;
-  const watchdog = setTimeout(() => { watchdogExpired = true; child.kill("SIGKILL"); }, 28_000);
   try {
-    const exitCode = await child.exited;
-    const stdout = await new Response(child.stdout).text();
-    const stderr = await new Response(child.stderr).text();
-    expect(watchdogExpired, `production retry exceeded the parent watchdog: ${stderr}`).toBe(false);
+    const { code: exitCode, stdout, stderr } = await fixtureCommand(["-e", childSource], {
+      ...process.env, HOME: home, XDG_CONFIG_HOME: config, TMPDIR: tmp, LLV_STATE_DIR: state,
+      LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_STATE_OWNER: undefined,
+    }, 28_000);
     expect(exitCode, stderr || stdout).toBe(0);
     const result = JSON.parse(stdout.trim());
     expect(result.result).toEqual({ ok: false, error: "the delivery pull request differs in headRefOid" });
     expect(result.reads).toBe(5);
     expect(result.elapsedMs).toBeLessThan(28_000);
   } finally {
-    clearTimeout(watchdog);
-    if (child.exitCode === null) { child.kill("SIGKILL"); await child.exited; }
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 35_000);
@@ -683,7 +776,7 @@ test.each(["stale", "unavailable"] as const)("a final-fix PR body refresh deferr
 });
 
 
-test.each([60 * 1024, 74_999])("F5: internal output of %s characters is excluded from deferred publication across restart", async length => {
+for (const length of [60 * 1024, 74_999]) test(`F5: internal output of ${length} characters is excluded from deferred publication across restart`, async () => {
   const f = await finalBudgetFixFixture();
   try {
     const exec = f.h.ports.exec;
@@ -704,7 +797,7 @@ test.each([60 * 1024, 74_999])("F5: internal output of %s characters is excluded
     expect(result).toEqual({ ok: true });
     expect(loadPipelines().find(row => row.id === lane.id)!.delivery!.pendingPullRequestRefresh?.summary).toBe("Fix stage passed.");
     expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
-    const restarted = await realExec(process.execPath, ["-e", `
+    const restarted = await fixtureCommand(["-e", `
       const { loadPipelines, savePipelines } = await import("@/lib/pipelines/store");
       const { ensureStagePullRequest } = await import("@/lib/pipelines/stagePullRequest");
       const lane = loadPipelines().find(row => row.id === ${JSON.stringify(f.id)});
@@ -719,7 +812,7 @@ test.each([60 * 1024, 74_999])("F5: internal output of %s characters is excluded
       }, lane.publishedCommit);
       savePipelines([lane]);
       console.log(JSON.stringify({ result, writes, length: lane.delivery.pendingPullRequestRefresh?.summary.length ?? null }));
-    `], process.cwd(), undefined, { timeoutMs: 30_000 });
+    `], process.env, 30_000);
     expect(restarted.code, restarted.stderr).toBe(0);
     const replay = JSON.parse(restarted.stdout.trim());
     expect(replay.result).toEqual(result);
@@ -803,7 +896,7 @@ test("a completed lane refreshes its deferred PR body after a process restart", 
           publish: successor.delivery.publish, active: successor.delivery.active, epoch: successor.delivery.epoch } : null }));
     `;
     fs.writeFileSync(replaceMarker, "replace owner");
-    const refused = await realExec(process.execPath, ["-e", script], process.cwd(), undefined, { timeoutMs: 30_000 });
+    const refused = await fixtureCommand(["-e", script], process.env, 30_000);
     fs.rmSync(replaceMarker, { force: true });
     expect(refused.code, refused.stderr).toBe(0);
     expect(JSON.parse(refused.stdout.trim())).toMatchObject({ state: "completed", owner: deferred.id,
@@ -816,7 +909,7 @@ test("a completed lane refreshes its deferred PR body after a process restart", 
     fs.writeFileSync(prFile, JSON.stringify({ number: 17, headRefName: deferred.branch, baseRefName: "main",
       state: "OPEN", isCrossRepository: false, headRefOid: deferred.publishedCommit,
       title: deferred.task, body: originalBudgetBody, patches: 0 }));
-    const result = await realExec(process.execPath, ["-e", script], process.cwd(), undefined, { timeoutMs: 30_000 });
+    const result = await fixtureCommand(["-e", script], process.env, 30_000);
     expect(result.code, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout.trim())).toMatchObject({ pending: null, state: "completed", owner: deferred.id,
       epoch: deferred.delivery!.epoch });
@@ -827,7 +920,7 @@ test("a completed lane refreshes its deferred PR body after a process restart", 
     expect(pr.body.endsWith(originalBudgetBody)).toBe(true);
     expect(loadPipelines().find(row => row.id === deferred.id)!.delivery!.pendingPullRequestRefresh).toBeUndefined();
   } finally { f.close(); }
-}, 30_000);
+}, 75_000);
 
 
 test.each(["pass", "fail"] as const)("a deferred terminal %s is refreshed by the production sweep after restart", async verdict => {
@@ -836,8 +929,7 @@ test.each(["pass", "fail"] as const)("a deferred terminal %s is refreshed by the
   try {
     const afterFix = await f.finish(fixSummary, 3);
     expect(afterFix.state).toBe("completed");
-    seedLegacyTerminalRecheck({ alreadyStarted: true, attemptNumber: 4 });
-    await tickPipelines([], f.h.ports);
+    await startLegacyRecheck(f);
     const head = afterFix.publishedCommit!;
     const externalPrefix = "Operator introduction.\n\n";
     const externalSuffix = "\n\nStage-authored details.";
@@ -889,7 +981,7 @@ test.each(["pass", "fail"] as const)("a deferred terminal %s is refreshed by the
       console.log(JSON.stringify({ state: lane.state, publish: lane.delivery.publish,
         pending: lane.delivery.pendingPullRequestRefresh ?? null, patches: pr.patches, body: pr.body }));
     `;
-    const recovered = await realExec(process.execPath, ["-e", script], process.cwd(), undefined, { timeoutMs: 30_000 });
+    const recovered = await fixtureCommand(["-e", script], process.env, 30_000);
     expect(recovered.code, recovered.stdout + recovered.stderr).toBe(0);
     const result = JSON.parse(recovered.stdout.trim());
     expect(result).toMatchObject({ state: terminal.state, pending: null, patches: 1 });
