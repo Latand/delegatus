@@ -329,23 +329,28 @@ test("opening a version two controller rebuilds both projections and replaces ol
     migrationId: "upgrade", key: (row: { id: string }) => row.id, loadRecords: () => [{
       id: "done", state: "completed", terminalReap: { settledAt: "2026-12-18T00:00:00.000Z" },
       runs: [{ stageId: "stage", attempts: [{ n: 1, state: "passed", launchId: "stage", gitRetiredLaunchId: "stage" }] }],
-    }] }]);
+    }, { id: "owing", state: "completed", merge: { state: "queued" }, terminalReap: { settledAt: "2026-12-18T00:00:00.000Z" }, runs: [] },
+    { id: "live", state: "running", runs: [] }] }]);
   try {
     open();
     const db = new Database(filename);
     try {
       db.exec(`UPDATE pipeline_controller_work_meta SET version=2;
+        DELETE FROM pipeline_tick_work WHERE row_key='owing';
+        UPDATE pipeline_tick_work SET dirty=0,due_at=500 WHERE row_key='live';
         INSERT INTO pipeline_controller_work VALUES ('stage-git-retirement','done',0);
         INSERT INTO pipeline_tick_work VALUES ('done',0,1,0,1,0,0);
         DROP TRIGGER pipeline_tick_update;
         CREATE TRIGGER pipeline_tick_update AFTER UPDATE ON state_rows BEGIN SELECT 1; END`);
       open();
-      const work = () => db.query("SELECT row_key FROM pipeline_tick_work").all();
-      expect(work()).toEqual([]);
-      expect(db.query("SELECT row_key FROM pipeline_controller_work").all()).toEqual([]);
-      db.exec("UPDATE state_rows SET value_json=json_remove(value_json,'$.runs[0].attempts[0].gitRetiredLaunchId') WHERE collection='pipelines'");
+      // The upgrade changes membership only. A lane that stays keeps its place.
+      expect(db.query("SELECT row_key,dirty,due_at FROM pipeline_tick_work ORDER BY row_key").all())
+        .toEqual([{ row_key: "live", dirty: 0, due_at: 500 }, { row_key: "owing", dirty: 1, due_at: 0 }]);
+      const work = () => db.query("SELECT row_key FROM pipeline_tick_work WHERE row_key='done'").all();
+      expect(db.query("SELECT kind FROM pipeline_controller_work WHERE row_key='done'").all()).toEqual([]);
+      db.exec("UPDATE state_rows SET value_json=json_remove(value_json,'$.runs[0].attempts[0].gitRetiredLaunchId') WHERE collection='pipelines' AND row_key='done'");
       expect(work()).toEqual([{ row_key: "done" }]);
-      expect(db.query("SELECT kind FROM pipeline_controller_work").all()).toEqual([{ kind: "stage-git-retirement" }]);
+      expect(db.query("SELECT kind FROM pipeline_controller_work WHERE row_key='done'").all()).toEqual([{ kind: "stage-git-retirement" }]);
     } finally { db.close(); }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

@@ -98,8 +98,10 @@ function installPriorityCursors(db: Database): void {
 }
 
 /** Headers only. Triggers keep old writers and raw SQL in the same queue;
- * acknowledgment is conditional on the revision that was actually observed. */
-export function installPipelineControllerSchedule(db: Database, directory: string, refresh = false): void {
+ * acknowledgment is conditional on the revision that was actually observed.
+ * `keepClocks` refreshes membership alone: a lane that stays keeps its due time,
+ * so an upgrade never puts live lanes behind a wave of dirty finished ones. */
+export function installPipelineControllerSchedule(db: Database, directory: string, refresh = false, keepClocks = false): void {
   const objects = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master").all().map(row => row.name));
   if (!reportScheduleReady(objects) && mayRunStateStartupMutation(directory)) installReportSchedule(db);
   if (!pipelineHandoffWaitIndex.ready(objects) && mayRunStateStartupMutation(directory)) pipelineHandoffWaitIndex.install(db, directory);
@@ -154,7 +156,7 @@ export function installPipelineControllerSchedule(db: Database, directory: strin
   db.exec(`INSERT INTO pipeline_tick_work(row_key,row_order,generation)
     SELECT row_key,row_order,row_revision FROM state_rows r WHERE collection='pipelines'
       AND (${pipelineControllerObligationSql("r.value_json")})
-    ON CONFLICT(row_key) DO UPDATE SET dirty=1,due_at=0`);
+    ON CONFLICT(row_key) DO ${keepClocks ? "NOTHING" : "UPDATE SET dirty=1,due_at=0"}`);
 }
 
 /** `priority` marks a row selected ahead of the walks; its selection leaves

@@ -40,6 +40,11 @@ const predicates = (value: string) => {
     cleanup: `json_array_length(${value}, '$.pendingReviewFlowCleanup') > 0`,
     remote: `${at("remoteAction.state")} = 'pending'`,
     provenance: attempt(`json_extract(attempt.value, '$.report.provenance.state') = 'pending'`),
+    // The merge runner and the pull request refresh select through their own
+    // forge indexes. Their finished lanes stay observed until the effect lands.
+    "finished-delivery": `${at("state")} IN ('completed','closed') AND (${at("merge.effectUncertain")} = 1
+      OR ${at("merge.state")} IN ('refreshing','queued','checking','waiting-checks','updating','merging')
+      OR ${at("delivery.pendingPullRequestRefresh")} IS NOT NULL)`,
   };
 };
 export function pipelineControllerObligationSql(value: string): string {
@@ -48,6 +53,7 @@ export function pipelineControllerObligationSql(value: string): string {
   return `CASE WHEN NOT json_valid(${value}) THEN 1 ELSE COALESCE((
     json_extract(${value},'$.state') NOT IN ('closed','completed')
     OR json_array_length(${value},'$.unconfirmedHosts')>0
+    OR json_array_length(${value},'$.closeReport.stillRunning')>0
     OR json_extract(${value},'$.provisioningJob') IS NOT NULL
     OR (json_extract(${value},'$.state') IN ('completed','closed') AND json_extract(${value},'$.closeTeardown') IS NULL
       AND json_extract(${value},'$.terminalReap.settledAt') IS NULL

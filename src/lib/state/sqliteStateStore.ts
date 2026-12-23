@@ -1058,8 +1058,10 @@ function openRawDatabase(filename: string): Database {
         const provisioningUpgrade = installProvisioningWaitIndex(db, path.dirname(filename));
         installProvisioningSlotIndex(db, path.dirname(filename));
         // Only a policy upgrade resets the scheduler. Missing indexes repair
-        // in place without changing existing queue clocks or cursors.
-        installPipelineControllerSchedule(db, path.dirname(filename), controllerUpgrade || provisioningUpgrade || !pipelineControllerReferencesCurrent(db));
+        // in place without changing existing queue clocks or cursors, and new
+        // obligations change which lanes are queued without touching clocks.
+        const resetSchedule = provisioningUpgrade || !pipelineControllerReferencesCurrent(db);
+        installPipelineControllerSchedule(db, path.dirname(filename), controllerUpgrade || resetSchedule, !resetSchedule);
         installPipelineControllerReferences(db, path.dirname(filename));
         installPipelineEvidenceIndex(db, path.dirname(filename));
         installPipelineTaskMembership(db, names);
