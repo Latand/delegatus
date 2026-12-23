@@ -543,8 +543,7 @@ export function RulesWindow({ project, focusRule, projectNames = {}, onClose }: 
         {/* The kill switch keeps its banner; the engines position names the Settings row that pauses the rules (memory-source-switch.md §3.4). */}
         {view && !view.enabled ? <p data-rules-window-off={view.pausedBy ?? "override"} className="m-0 border-b border-border bg-warning-soft px-4 py-1.5 text-[12px] text-primary">{t(view.pausedBy === "memorySource" ? "roleMemory.pausedBySource" : "roleMemory.off")}</p> : null}
         {view ? <details data-curation-history="" onToggle={event => { if (event.currentTarget.open) setPassPages(held => held || 1); }} className="shrink-0 border-b border-border px-4 py-1.5 text-[11.5px] leading-4 text-secondary">
-          <summary className="cursor-pointer"><RoleMark role="curator" />{t("roleMemory.curator")} · {t("roleMemory.lastRun", { at: view.curation.lastAt ? new Date(view.curation.lastAt).toLocaleString(locale === "uk" ? "uk-UA" : "en-US") : t("roleMemory.never") })} {view.enabled && view.curation.nextAt === undefined ? null : <>· {view.enabled ? t("roleMemory.nextRun", { at: view.curation.nextAt ? new Date(view.curation.nextAt).toLocaleString(locale === "uk" ? "uk-UA" : "en-US") : t("roleMemory.noActive") }) : t(view.pausedBy === "memorySource" ? "roleMemory.paused" : "roleMemory.off")}</>}</summary>
-          {failed.has("schedule") ? <ReadFailed text={t("roleMemory.failed.schedule")} onRetry={() => retry("schedule")} /> : null}
+          <summary className="cursor-pointer"><RoleMark role="curator" />{t("roleMemory.curator")} · {t("roleMemory.lastRun", { at: view.curation.lastAt ? new Date(view.curation.lastAt).toLocaleString(locale === "uk" ? "uk-UA" : "en-US") : t("roleMemory.never") })} · {view.enabled ? t("roleMemory.nextRun", { at: view.curation.nextAt === undefined ? "…" : view.curation.nextAt ? new Date(view.curation.nextAt).toLocaleString(locale === "uk" ? "uk-UA" : "en-US") : t("roleMemory.noActive") }) : t(view.pausedBy === "memorySource" ? "roleMemory.paused" : "roleMemory.off")}</summary>
           <ol className="m-0 max-h-32 list-none overflow-y-auto p-0">{view.curation.passes.items.map(pass => <li key={pass.id} data-curation-pass={pass.id} className="border-t border-border py-1">
             <div className="flex flex-wrap items-center gap-x-2">
               <span className="min-w-0"><RoleMark role="curator" />{t("roleMemory.curator")} · {new Date(pass.claimedAt).toLocaleString(locale === "uk" ? "uk-UA" : "en-US")} · {t(`roleMemory.pass.${pass.state}`)}{pass.failure ? ` · ${failures[pass.failure] ?? pass.failure}` : ""} · {t("roleMemory.pass.counts", pass.counts)}</span>
@@ -555,6 +554,7 @@ export function RulesWindow({ project, focusRule, projectNames = {}, onClose }: 
             {passPages && (view.curation.passes.more || failed.has("passes")) ? <li><RowsEnd pages={view.curation.passes.pages} failed={failed.has("passes") ? t("roleMemory.failed.passes") : null}
               onSeen={() => setPassPages(view.curation.passes.pages + 1)} onRetry={() => retry("passes")} className="py-1" /></li> : null}</ol>
         </details> : null}
+        {view && failed.has("schedule") ? <ReadFailed text={t("roleMemory.failed.schedule")} onRetry={() => retry("schedule")} className="shrink-0 border-b border-border px-4 py-1.5" /> : null}
         <div className="flex min-h-0 flex-1">
           {mobile ? (open ? pane : list) : <>{list}{pane ?? <div className="min-w-0 flex-1" />}</>}
         </div>

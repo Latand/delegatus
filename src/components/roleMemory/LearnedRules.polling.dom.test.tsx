@@ -287,7 +287,8 @@ test("a removed-rules list, a topic and a link that cannot be read name themselv
     screen.server.refuse = read => read.panel === "left" || read.panel === "rule" || read.panel === "schedule";
     await screen.show(open("others-fail", "r_kept"));
     expect(document.body.textContent).toContain(en("roleMemory.failed.linked"));
-    expect(document.body.textContent).toContain(en("roleMemory.failed.schedule"));
+    /* Said in view, whether the curator's list is open or not. */
+    expect([...document.querySelectorAll("[data-rules-read-failed]")].filter(line => !line.closest("details")).map(line => line.firstElementChild!.textContent)).toContain(en("roleMemory.failed.schedule"));
     expect(screen.ids()).toEqual(["b2", "b1", "b0"]);
     await screen.press("[data-rules-history]");
     expect(screen.text("[data-level-pane] [role=alert]")).toContain(en("roleMemory.failed.left"));
@@ -320,7 +321,7 @@ test("a rule that changes between two pages is followed without an error or a ga
 test("the time of the next curator pass gives way to a level the reader opens", () => withServer(rules("yielding"), async (screen) => {
   screen.server.hold = read => read.panel === "schedule";
   await screen.show(open("yielding"));
-  expect(screen.text("[data-curation-history] summary")).not.toContain("1/2/2026");
+  expect(screen.text("[data-curation-history] summary")).toContain(en("roleMemory.nextRun", { at: "…" }));
   const schedule = screen.open()[0]!;
   expect(schedule.panel).toBe("schedule");
   await screen.press(levelRow("project:yielding"));
