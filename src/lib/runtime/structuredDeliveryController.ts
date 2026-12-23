@@ -72,9 +72,9 @@ import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapabi
 import { readConfirmedSendEvidence } from "./confirmedSend";
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
-import { StructuredDeliveryQueue, TELEGRAM_HELD_FOR_OWNER, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
+import { StructuredDeliveryQueue, TEAMMATE_EDIT_HELD, TELEGRAM_HELD_FOR_OWNER, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
 import type { MessageOrigin } from "./messageOrigin";
-import { telegramWithheld } from "./telegramAuthority";
+import { isTeammateInput, teammateInputHeldFromNativeQueue, telegramWithheld } from "./telegramAuthority";
 import { deliveryProgressStore, type DeliveryProgressSink, type DeliveryProgressStore } from "./deliveryProgress";
 import { cancelDeliveryWakeForKick, DeliveryHostPage, DeliveryWake } from "./deliveryWake";
 import { DeliveryEffectPages } from "./deliveryEffectPages";
@@ -1059,14 +1059,14 @@ export async function bindStructuredDeliveryQueue(
       throw new StructuredSendRefusedError("Codex paid-credit guard reached; continue on an allowed account with capacity");
     }
   };
-  /* A teammate's turn never runs on an engine that holds the owner's Telegram.
-     Asked before a hand-over, where the queue can restart the host, and again
+  const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
+  /* A teammate's turn, or their agent's, never runs on an engine that holds the
+     owner's Telegram. Asked before a hand-over, where the queue can restart the host, and again
      at the write, where the answer may have changed. */
   const telegramFence = (conversationId: string, origin?: MessageOrigin): "restart" | "refused" | null => {
     if (!hostResolver(registry, hosts)(conversationId)?.telegramConnector) return null;
-    const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
     if (telegramWithheld(lookup, conversationId)) return "restart";
-    return origin?.teammate && telegramWithheld(lookup, conversationId, true) ? "refused" : null;
+    return isTeammateInput(lookup, origin) && telegramWithheld(lookup, conversationId, true) ? "refused" : null;
   };
   const assertTelegramFence = (conversationId: string, origin?: MessageOrigin) => {
     const fence = telegramFence(conversationId, origin);
@@ -1080,7 +1080,8 @@ export async function bindStructuredDeliveryQueue(
     writerClaim: currentHostClaim,
     requiresDispatchGuard: (conversationId, origin) => (origin?.role === "legatus" && !!origin.project)
       || pipelineRequiresReaderUpgrade(conversationId, registry)
-      || proactiveTasksRequireDispatchGuard(proactiveConversationTaskIds([conversationId], registry)),
+      || proactiveTasksRequireDispatchGuard(proactiveConversationTaskIds([conversationId], registry))
+      || teammateInputHeldFromNativeQueue(lookup, conversationId, origin),
     authorizeDispatch: (conversationId, operationId, origin) => {
       const verdict = seatRecipient(conversationId);
       if (verdict.kind === "revoked") throw new StructuredSendRefusedError(verdict.reason);
@@ -1330,7 +1331,10 @@ export async function bindStructuredDeliveryQueue(
         if (bound === null) throw new Error(REGISTRY_WRITER_BUSY);
         return bound;
       },
-      nativeQueueExecute: (command, refusalReason, note, step, settled) => nativeQueueExecutor.execute(command, refusalReason, note, step, settled),
+      nativeQueueExecute: (command, refusalReason, note, step, settled) => nativeQueueExecutor.execute(command,
+        // An edit would put the teammate's words into an entry Codex already holds.
+        refusalReason ?? (command.action === "update" && teammateInputHeldFromNativeQueue(lookup, command.conversationId, command.origin)
+          ? TEAMMATE_EDIT_HELD : undefined), note, step, settled),
       nativeQueueReconcile: async () => {
         if (!client.nativeQueueRead) return;
         const readyHosts = nativeHostPage.next().filter(([key, host]) => {

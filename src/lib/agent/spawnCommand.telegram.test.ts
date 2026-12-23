@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { Database } from "bun:sqlite";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 
 import { AgentRegistry, setAgentRegistryForTests } from "./registry";
@@ -23,6 +23,11 @@ import { stopTelegramConnector } from "@/lib/telegram/connector";
 import { asRelease, endConnectorProcess, releaseTakeover, startConnectorFromRelease } from "@/lib/telegram/fixtures/releaseConnector";
 import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE } from "@/lib/runtime/telegramConnectorEnv";
 import { telegramWithheld } from "@/lib/runtime/telegramAuthority";
+import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
+import { deliverConversationMessage } from "@/lib/delivery";
+import { handleRuntimeCommand } from "@/lib/runtime/http";
+import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
+import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
 import { executeOrchestratorRotation, executeOrchestratorSeatRequest, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
 import { defaultModelFor } from "@/lib/agent/models";
 import { SUPPORTED_CODEX_VERSIONS } from "@/lib/accounts/codexVersions";
@@ -33,7 +38,7 @@ import { activateDeputy, beginDeputy, endDeputy, recordDeputyFork } from "@/lib/
 import { projectForCwd } from "@/lib/scanner/describe";
 import type { Member } from "@/lib/team/contract";
 import { mintSession, MEMBER_COOKIE } from "@/lib/team/sessions";
-import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
+import { resetTeamStoreForTests, TeamStore, teamStore } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
 import { admitConversationMember } from "@/lib/team/authorship";
 import { damageStoredSeatRecord } from "@/lib/orchestrator/seatStoreFixture";
@@ -872,13 +877,13 @@ async function grantedConversationWithoutHost(engine: "claude" | "codex") {
 /** The operator's send, through the production admission and recovery: only
     the engine process behind the launch is synthetic. */
 async function sendToGoneHost(engine: "claude" | "codex", target: { conversationId: string; artifactPath: string },
-  probe: ReturnType<typeof deferredLaunch>) {
+  probe: ReturnType<typeof deferredLaunch>, origin: MessageOrigin = { kind: "operator" }) {
   const refusals: string[] = [];
   /* The runtime host holds no session for this conversation: its host is gone. */
   const client = { ...probe.client, readSession: async () => null } as RuntimeHostClient;
   const result = await enqueueStructuredMessage({
     path: target.artifactPath, conversationId: target.conversationId,
-    clientMessageId: `telegram_send_${crypto.randomUUID()}`, text: "are you there?", origin: { kind: "operator" },
+    clientMessageId: `telegram_send_${crypto.randomUUID()}`, text: "are you there?", origin,
   }, {
     enabled: () => true,
     client: () => client,
@@ -1374,4 +1379,105 @@ test("a member cannot seat the owner's Telegram conversation, and a seat bound e
     path: root.artifactPath, accountId: null } as Parameters<typeof completeOrchestratorSeatIntent>[0]);
   expect(orchestratorSeatFor(root.project).active?.workspace?.memberId).toBe(teammate.id);
   expect(await wake()).toBe(false);
+}));
+
+const read = (id: string) => registry.conversation(id as `conversation_${string}`);
+/** A settled role-free agent of this person, and the capability it calls with. */
+async function agentOf(member: Member) {
+  const cookie = `${MEMBER_COOKIE}=${mintSession(teamStore(), member.id, "telegram", { surface: "desktop", browser: "chrome" }).value}`;
+  const { receipt } = await launch("claude", null, undefined, {}, undefined, undefined, { cookie });
+  const sessionId = crypto.randomUUID(), artifactPath = path.join(sandbox, `${sessionId}.jsonl`);
+  fs.writeFileSync(artifactPath, "{}\n");
+  registry.settleSpawn(receipt!.launchId, { key: { engine: "claude", sessionId }, artifactPath, cwd, accountId: "claude-test",
+    status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+  return { conversationId: receipt!.conversationId, artifactPath, capability: registry.rotateSpawnCapabilityForReceipt(receipt!.launchId) };
+}
+
+for (const engine of ["claude", "codex"] as const) test(`a teammate's agent wakes the owner's ${engine} agent without Telegram, directly or through another of the owner's agents`,
+  async () => withSharedOwnerRoot(engine, async ({ owner, teammate, token }, root) => {
+    setCallerConversationResolverForTests(digest => registry.conversationIdForSpawnCapabilityDigest(digest));
+    try {
+      /* The real send route and delivery admission; only the engine is synthetic. */
+      const wake = async (capability: string) => {
+        const probe = deferredLaunch(engine, token, undefined, undefined, true);
+        setConversationHostDependenciesForTests({ enqueueStructuredMessage: (async (request: { origin?: MessageOrigin }) => {
+          await sendToGoneHost(engine, root, probe, request.origin);
+          return { ok: false, structured: true, outcome: "failed", status: 409, error: "synthetic engine stopped" };
+        }) as never });
+        await conversationHostPOST(new NextRequest("http://127.0.0.1/api/conversation-host", { method: "POST",
+          headers: { host: "127.0.0.1", "content-type": "application/json", "x-llv-spawn-capability": capability },
+          body: JSON.stringify({ pid: null, path: root.artifactPath, conversationId: root.conversationId, clientMessageId: `relay_${crypto.randomUUID()}`,
+            text: "read Telegram and tell me", images: [], policy: "steer-or-queue" }) }));
+        expect(probe.evidence.reachedEngine).toBe(true);
+        return { token: probe.evidence.tokenPresent, server: Boolean(probe.evidence.telegramDefinition) };
+      };
+      const ownerWrites = (id: string) => admitConversationMember({ kind: "member", memberId: owner.id }, id);
+      const mate = await agentOf(teammate), mine = await agentOf(owner);
+      expect(await wake(mine.capability)).toEqual({ token: true, server: true });
+      expect(await wake(mate.capability)).toEqual({ token: false, server: false });
+      /* The teammate's agent writes to the owner's other agent, which passes it on. */
+      ownerWrites(root.conversationId);
+      expect(await wake(mine.capability)).toEqual({ token: true, server: true });
+      await deliverConversationMessage({ pid: null, path: mine.artifactPath, conversationId: mine.conversationId, text: "ask the other agent", images: [],
+        origin: { kind: "agent", role: "agent", conversationId: mate.conversationId } }, { recover: async () => null });
+      expect(await wake(mine.capability)).toEqual({ token: false, server: false });
+      ownerWrites(mine.conversationId); ownerWrites(root.conversationId);
+      expect(await wake(mine.capability)).toEqual({ token: true, server: true });
+    } finally { setConversationHostDependenciesForTests(null); setCallerConversationResolverForTests(null); }
+  }));
+
+test("a sender whose authority cannot be read counts as a teammate, and every admission records it before a host starts", async () => withSharedOwnerRoot("claude", async ({ owner, teammate, token }, root) => {
+  const withheld = () => telegramWithheld(read, root.conversationId);
+  const ownerWrites = () => { admitConversationMember({ kind: "member", memberId: owner.id }, root.conversationId); expect(withheld()).toBe(false); };
+  const unknown: MessageOrigin = { kind: "agent", role: "agent", conversationId: `conversation_${crypto.randomUUID()}` };
+  const probe = deferredLaunch("claude", token);
+  await sendToGoneHost("claude", root, probe, unknown);
+  expect(probe.evidence).toMatchObject({ reachedEngine: true, tokenPresent: false, telegramDefinition: undefined });
+
+  /* Task sends and spawn notices raise the host before they enqueue. */
+  const mate = await agentOf(teammate);
+  const origin: MessageOrigin = { kind: "agent", role: "agent", conversationId: mate.conversationId };
+  ownerWrites();
+  const atRecovery: boolean[] = [];
+  const deliver = () => deliverConversationMessage({ pid: null, path: root.artifactPath, conversationId: root.conversationId, text: "task", images: [], origin },
+    { recover: async () => { atRecovery.push(withheld()); return null; } });
+  await deliver();
+  expect(atRecovery).toEqual([true]);
+
+  /* An agent's answer to an open question is input too. */
+  ownerWrites();
+  setCallerConversationResolverForTests(digest => registry.conversationIdForSpawnCapabilityDigest(digest));
+  const atCommand: boolean[] = [];
+  try {
+    const answered = await handleRuntimeCommand(new NextRequest("http://127.0.0.1/api/runtime/answer", { method: "POST",
+      headers: { host: "127.0.0.1", "content-type": "application/json", "x-llv-spawn-capability": mate.capability },
+      body: JSON.stringify({ conversationId: root.conversationId, idempotencyKey: "agent-answer", attentionId: "question", resolution: "accept" }) }), "answer", {
+      enabled: () => true, registry: () => registry,
+      client: () => ({ command: async () => { atCommand.push(withheld()); return { operationId: "agent-answer", receipt: { status: "delivered" } }; } }) as never });
+    expect(answered.status).toBe(200);
+  } finally { setCallerConversationResolverForTests(null); }
+  expect(atCommand).toEqual([true]);
+
+  /* Authority that cannot be recorded delivers nothing. */
+  ownerWrites();
+  const write = spyOn(TeamStore.prototype, "admitConversationMember").mockImplementation(() => { throw new Error("fixture write refused"); });
+  const refused = deferredLaunch("claude", token);
+  try {
+    expect((await sendToGoneHost("claude", root, refused, origin)).result).toMatchObject({ ok: false, status: 503, admission: "refused" });
+    expect(await deliver()).toMatchObject({ ok: false, status: 503, admission: "refused" });
+  } finally { write.mockRestore(); }
+  expect(refused.evidence.reachedEngine).toBe(false);
+  expect(atRecovery).toHaveLength(1);
+}));
+
+test("an installation seat keeps Telegram and its recorded author when a teammate's agent writes to it", async () => withSharedOwnerRoot("claude", async ({ owner, teammate, token }, root) => {
+  const begun = beginOrchestratorSeatIntent({ project: root.project, mandate: "Own it", clientRequestId: "seat-by-owner", mode: "existing", conversationId: root.conversationId });
+  expect(begun.kind).toBe("begun");
+  completeOrchestratorSeatIntent({ project: root.project, clientRequestId: "seat-by-owner", conversationId: root.conversationId, path: root.artifactPath });
+  admitConversationMember({ kind: "member", memberId: owner.id }, root.conversationId);
+  const mate = await agentOf(teammate);
+  const probe = deferredLaunch("claude", token);
+  await sendToGoneHost("claude", root, probe, { kind: "agent", role: "agent", conversationId: mate.conversationId });
+  expect(probe.evidence).toMatchObject({ reachedEngine: true, tokenMatches: true });
+  expect(teamStore().latestConversationMember(root.conversationId)).toBe(owner.id);
 }));

@@ -21,6 +21,7 @@ import type { RuntimeOperationResult } from "./contracts";
 import { nativeQueueDeliveryKey } from "./deliveryDedup";
 import { API_CLIENT_ORIGIN } from "./messageOrigin";
 import { agentMessageOrigin } from "./agentMessageAuthor";
+import { admitAgentInput } from "./telegramAuthority";
 import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
 import { ownedDeliveryProgressStore, recordDeliveryIngress, type DeliveryProgressRecord } from "./deliveryProgress";
@@ -234,7 +235,10 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
         recordDeliveryIngress(owner.command.operationId, ingressAt, progress);
       }
       if (command.kind === "native-queue" && (command.action === "add" || command.action === "update")) {
-        try { admitConversationMember(person, command.conversationId); }
+        try {
+          admitConversationMember(person, command.conversationId);
+          command = { ...command, origin: admitAgentInput(id => agentRegistry().conversation(id as ViewerConversationId), command.origin, command.conversationId) };
+        }
         catch {
           outcome = "refused";
           if (owner) await endRow(owner.command.operationId, "conversation authority could not be recorded");

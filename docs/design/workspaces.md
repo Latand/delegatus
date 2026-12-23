@@ -1018,6 +1018,16 @@ is restarted without it. A teammate's answer to its open question is refused,
 and so is a teammate's queued message the owner has written after. A member
 cannot designate a conversation that holds the connector as their seat.
 
+An agent's message carries the authority of the conversation that wrote it. When
+that is a teammate's, or cannot be read, the message counts as the teammate's
+own: `admitAgentInput` records it on the recipient before a host is started and
+marks the message, so the next agent down the chain inherits it. Every message
+delivery and Codex queue entry passes that admission, and the delivery fence
+resolves the sender again at dispatch. While a conversation's grant includes
+Telegram, a teammate's input stays in Delegatus until the agent is idle and never
+enters Codex's own queue, because Codex sends a retained entry itself after a
+restart. A teammate's edit of an entry Codex already holds is refused.
+
 `publish_prototype_review` and `read_prototype_review` also pass through their
 HTTP workspace fence. Taskless form routes resolve their project from the
 authenticated current seat. A current seat's exact keyed replay reads its

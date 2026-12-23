@@ -21,6 +21,7 @@ import { admitConversationMember, personMessageOrigin } from "@/lib/team/authors
 import { limitedImageReach } from "@/lib/team/workspaceRoute";
 import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
 import { agentMessageOrigin } from "./agentMessageAuthor";
+import { admitAgentInput } from "./telegramAuthority";
 import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
@@ -356,6 +357,11 @@ async function dispatchRuntimeCommand(
   try {
     if (["send", "steer", "inject", "answer"].includes(command.kind)) {
       admitConversationMember(person, command.conversationId);
+    }
+    // An answer carries no origin and is not enqueued, so its author is admitted here.
+    if (command.kind === "answer" && person.kind === "agent") {
+      const registry = (dependencies.registry ?? agentRegistry)();
+      admitAgentInput(id => registry.conversation(id as `conversation_${string}`), { kind: "agent", conversationId: person.conversationId }, command.conversationId);
     }
   } catch {
     attachments.outcome = "refused";

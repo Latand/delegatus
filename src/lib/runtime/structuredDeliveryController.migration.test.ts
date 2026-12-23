@@ -21,7 +21,9 @@ import { interruptionObligationDirectory, interruptionObligationStore } from "./
 import { accountManager } from "@/lib/accounts/manager";
 import { personMessageOrigin } from "@/lib/team/authorship";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
-import { TELEGRAM_HELD_FOR_OWNER } from "./structuredDeliveryQueue";
+import { TEAMMATE_EDIT_HELD, TELEGRAM_HELD_FOR_OWNER } from "./structuredDeliveryQueue";
+import { admitAgentInput, telegramWithheld } from "./telegramAuthority";
+import type { MessageOrigin } from "./messageOrigin";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -843,3 +845,112 @@ test("a teammate's turn never runs on a host that holds the owner's Telegram", a
     if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
   }
 });
+
+/** The fixture conversation as the owner's Telegram agent, and one settled agent of the owner and of a member. */
+async function withTeamAgents(run: (f: ReturnType<typeof fixture>, agents: { owner: string; member: string }) => Promise<void>, grant = true) {
+  const f = fixture();
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(f.root, "team-agents-state");
+  resetTeamStoreForTests();
+  for (const role of ["owner", "member"] as const) teamStore().insertMember({ id: `m_${role}`, name: role, role, status: "active",
+    color: "teal", telegram: null, createdAt: "2026-01-01T00:00:00.000Z", createdBy: "claim", revokedAt: null });
+  const agent = (role: "owner" | "member") => {
+    const artifact = path.join(f.root, `${role}-agent.jsonl`);
+    fs.writeFileSync(artifact, "{}\n");
+    const { id } = f.registry.ensureConversation("codex", artifact, "account-a");
+    teamStore().admitConversationMember(id, `m_${role}`);
+    return id as string;
+  };
+  const conversation = f.registry.conversation.bind(f.registry);
+  const granted = spyOn(f.registry, "conversation").mockImplementation((id, options) => {
+    const row = conversation(id, options);
+    if (row?.id === f.conversation.id && grant) row.generations.at(-1)!.launchProfile.mcpServers = ["viewer", "telegram"];
+    return row;
+  });
+  try { await run(f, { owner: agent("owner"), member: agent("member") }); }
+  finally {
+    await f.cleanup(); granted.mockRestore(); resetTeamStoreForTests();
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+  }
+}
+
+test("a teammate's agent never writes to a live host that holds the owner's Telegram", async () => withTeamAgents(async (f, agents) => {
+  let released = 0;
+  const connected = Object.assign(f.host, { telegramConnector: true });
+  f.host.release = async () => { released += 1; };
+  const restarted = Object.assign(new FakeEngineHost(), { onStateChange: () => () => {}, telegramConnector: false });
+  const written = (host: FakeEngineHost) => host.ledger.writes.map(entry => entry.id);
+  const send = (id: string, origin: MessageOrigin) => f.journal.executeOperation({ kind: "send", operationId: id, idempotencyKey: id,
+    conversationId: f.conversation.id, text: id, policy: "queue", origin });
+  const from = (conversationId: string): MessageOrigin => ({ kind: "agent", role: "agent", conversationId });
+  const lookup = (id: string) => f.registry.conversation(id as never);
+  await bindStructuredDeliveryQueue([{ key: f.key, host: connected }], { registry: f.registry, client: f.client,
+    hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0, recover: async () => {
+      await publishStructuredDeliveryHost({ key: f.key, host: restarted });
+      return { target: null, path: f.conversation.generations[0]!.path, conversationId: f.conversation.id, spawned: true };
+    } });
+  teamStore().admitConversationMember(f.conversation.id, "m_owner");
+  /* Entries that never passed admission: queued by an earlier build, or by a sender nothing can read. */
+  send("mine", from(agents.owner)); send("mate-unadmitted", from(agents.member)); send("unknown", from("conversation_unknown"));
+  for (let pass = 0; pass < 5; pass += 1) await kickStructuredDeliveryQueue();
+  expect([written(connected), released]).toEqual([["mine"], 0]);
+  for (const id of ["mate-unadmitted", "unknown"]) expect(f.journal.operationResult(id)?.receipt).toMatchObject({ status: "failed", reason: TELEGRAM_HELD_FOR_OWNER });
+  /* The mark outlives the sender: the owner takes that agent over before the entry runs. */
+  const marked = admitAgentInput(lookup, from(agents.member), null);
+  teamStore().admitConversationMember(agents.member, "m_owner");
+  send("mate-marked", marked);
+  for (let pass = 0; pass < 5; pass += 1) await kickStructuredDeliveryQueue();
+  expect(f.journal.operationResult("mate-marked")?.receipt).toMatchObject({ status: "failed", reason: TELEGRAM_HELD_FOR_OWNER });
+  /* Admission records the sender on the target, so the host restarts without the connector first. */
+  teamStore().admitConversationMember(agents.member, "m_member");
+  send("mate-admitted", admitAgentInput(lookup, from(agents.member), f.conversation.id));
+  for (let pass = 0; pass < 20 && !written(restarted).length; pass += 1) await kickStructuredDeliveryQueue();
+  expect([released, written(connected), written(restarted)]).toEqual([1, ["mine"], ["mate-admitted"]]);
+}));
+
+test.each([["person", true], ["agent", true], ["person", false], ["agent", false]] as const)("a teammate's %s input reaches Codex's own queue only without a Telegram grant (granted: %s)", async (who, grant) => withTeamAgents(async (f, agents) => {
+  const binding = { threadId: f.key.sessionId, accountId: "account-a" }, calls: string[] = [], started: string[] = [];
+  const nativeHost = (host: FakeEngineHost, connector: boolean, turn: () => string | null) => {
+    const health = host.health.bind(host);
+    host.health = async () => ({ ...await health(), status: turn() ? "active" : "idle", activeTurnRef: turn(), activeFlags: ["native-queue"] });
+    return Object.assign(host, { telegramConnector: connector, onStateChange: () => () => {}, nativeQueue: {
+      queue: new NativeCodexQueue({ rpc: async (method, params) => {
+        if (method === "thread/queue/list") return { data: [], nextCursor: null };
+        calls.push(method);
+        return { queuedSubmission: { id: `native-${calls.length}`, clientUserMessageId: params.clientUserMessageId, input: params.input } };
+      } }, binding.threadId),
+      prepare: async (_entry: unknown, version: { text: string }) => [{ type: "text" as const, text: version.text }], evidence: async () => null,
+      sendWithdrawn: async (entry: { entryId: string }) => { started.push(`${connector ? "connected" : "plain"}:${entry.entryId}`); return { turnId: `turn-${entry.entryId}` }; },
+    } }) as unknown as typeof f.host;
+  };
+  f.client.nativeQueueRead = async id => f.journal.nativeQueueRead(id);
+  f.client.nativeQueueTransition = async (id, change) => f.journal.nativeQueueTransition(id, change);
+  const lookup = (id: string) => f.registry.conversation(id as never);
+  const mateOrigin = who === "person" ? personMessageOrigin({ kind: "member", memberId: "m_member" })
+    : { kind: "agent" as const, role: "agent", conversationId: agents.member };
+  const native = (action: "add" | "update", operationId: string, origin: MessageOrigin, entry?: { entryId: string; expectedRevision: number }) =>
+    f.journal.executeOperation({ kind: "native-queue", action, binding, operationId, idempotencyKey: operationId, conversationId: f.conversation.id, text: operationId, origin, ...entry } as never);
+  const settle = async () => { for (let pass = 0; pass < 4; pass += 1) await kickStructuredDeliveryQueue(); };
+  await bindStructuredDeliveryQueue([{ key: f.key, host: nativeHost(f.host, false, () => "running") }], { registry: f.registry, client: f.client,
+    hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+  /* The owner's own entry goes to Codex as before. */
+  native("add", "mine", { kind: "operator" });
+  await settle();
+  expect(calls).toEqual(["thread/queue/add"]);
+  if (who === "person") teamStore().admitConversationMember(f.conversation.id, "m_member"); else admitAgentInput(lookup, mateOrigin, f.conversation.id);
+  native("update", "mate-edit", mateOrigin, { entryId: "mine", expectedRevision: 1 });
+  await settle();
+  native("add", "mate", mateOrigin);
+  await settle();
+  if (!grant) { expect(calls).toEqual(["thread/queue/add", "thread/queue/update", "thread/queue/add"]); return; }
+  expect(calls).toEqual(["thread/queue/add"]);
+  expect(f.journal.operationResult("mate-edit")?.receipt).toMatchObject({ status: "failed", reason: TEAMMATE_EDIT_HELD });
+  expect(f.journal.nativeQueueRead(f.conversation.id).find(entry => entry.entryId === "mate")).toMatchObject({ state: "admitted", nativeSubmissionId: null });
+  /* The owner writes, and the conversation is re-hosted with the connector. */
+  teamStore().admitConversationMember(f.conversation.id, "m_owner");
+  expect(telegramWithheld(lookup, f.conversation.id)).toBe(false);
+  await publishStructuredDeliveryHost({ key: f.key, host: nativeHost(new FakeEngineHost(), true, () => null) });
+  await settle();
+  expect([calls, started]).toEqual([["thread/queue/add"], []]);
+  expect(f.journal.operationResult("mate")?.receipt).toMatchObject({ status: "failed", reason: TELEGRAM_HELD_FOR_OWNER });
+}, grant));

@@ -218,6 +218,7 @@ export interface StructuredDeliveryQueueTiming {
 /** A teammate's input that met an engine started with the owner's Telegram and
     could not wait for a restart. Nothing was written to the engine. */
 export const TELEGRAM_HELD_FOR_OWNER = "this agent is running with the owner's Telegram, so a teammate's input was not delivered; send it as a new message";
+export const TEAMMATE_EDIT_HELD = "Codex may send this queued message while the agent holds the owner's Telegram, so a teammate cannot edit it; send a new message";
 
 /** An interrupt that found the host running no turn: nothing was written to the engine. */
 export const NO_RUNNING_TURN_REASON = "no-running-turn";

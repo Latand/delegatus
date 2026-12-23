@@ -137,7 +137,8 @@ test("an agent queued version keeps its server author across admission", async (
     journal, undefined, { [VIEWER_SPAWN_CAPABILITY_HEADER]: "a".repeat(43) });
   expect(response.status).toBe(202);
   expect(journal.nativeQueueRead(conversationId)[0]?.versions[0]?.origin).toMatchObject({
-    kind: "agent", role: "agent", conversationId: "conversation_agent",
+    /* This fixture's registry holds no such sender, so it counts as a teammate. */
+    kind: "agent", role: "agent", conversationId: "conversation_agent", teammate: true,
   });
 });
 
