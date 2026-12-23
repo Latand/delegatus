@@ -58,6 +58,7 @@ export function UserMessageRow({
   rowAttributes,
   sender,
   tone,
+  unfolded,
 }: {
   text: string;
   /** What the copy control puts on the clipboard; defaults to {@link text}. */
@@ -75,10 +76,12 @@ export function UserMessageRow({
   /** `context` marks a message that was added to the agent's context rather
       than sent to it: a dashed bubble and a chip, colour and border only. */
   tone?: "context";
+  /** A long message opens unfolded: one still on its way is read in full. */
+  unfolded?: boolean;
 }) {
   const isMobile = useIsMobile();
   const delivery = useContext(MessageDeliveryPresentation);
-  /* A delivered message carries no indicator: it is drawn like every other
+  /* A delivered message carries no status line: it is drawn like every other
      delivered row, the copy control beside it; only its marker stays. */
   const indicated = !!delivery && delivery.state !== "confirmed";
   if (delivery) {
@@ -123,8 +126,7 @@ export function UserMessageRow({
             15 px on the phone (README §2.6). */}
         <div
           data-user-bubble
-          style={indicated ? { position: "relative", paddingRight: isMobile ? 44 : 36, minHeight: isMobile ? 44 : 36 }
-            : delivery ? { position: "relative" } : undefined}
+          style={delivery ? { position: "relative" } : undefined}
           className={`${isMobile
             ? "max-w-[86%] whitespace-pre-wrap break-words rounded-surface bg-user px-3 py-[9px] text-title leading-[1.45]"
             : `${BUBBLE_MEASURE} whitespace-pre-wrap break-words rounded-surface bg-user px-4 py-2.5`}${tone === "context" ? " border border-dashed border-info/45" : ""}`}
@@ -136,7 +138,7 @@ export function UserMessageRow({
           {/* The tasks the operator attached as chips: what the message was about. */}
           {tasks?.length ? <TaskChipBadges tasks={tasks} project={selectedContext?.project} className="mb-1.5" /> : null}
           {long ? (
-            <details className="group/usr">
+            <details className="group/usr" open={unfolded}>
               <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden">
                 <span className="group-open/usr:hidden">
                   {text.slice(0, 180)}… <span className="font-semibold text-accent">({tr("common.chars", { n: text.length })})</span>

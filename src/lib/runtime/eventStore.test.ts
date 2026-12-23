@@ -948,3 +948,52 @@ test("a pinned ledger with no append in the quiet period is proven from its stat
     digest.mockRestore();
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
+
+test("only streamed text and usage snapshots are appended without their own disk sync", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-runtime-sync-"));
+  const store = new FileRuntimeEventStore(directory);
+  const synced = spyOn(fs, "fsyncSync");
+  try {
+    const appended = (event: RuntimeEvent) => {
+      const before = synced.mock.calls.length;
+      store.append("thread", event);
+      return synced.mock.calls.length - before;
+    };
+    const receipt = { wallAt: 1, elapsedAt: 1, bootEpoch: null };
+    const events: RuntimeEvent[] = [
+      { kind: "session-status", status: "active", seq: 1 },
+      { kind: "turn-started", turnId: "turn", seq: 2 },
+      { kind: "delta", turnId: "turn", text: "streamed", seq: 3 },
+      { kind: "limits", snapshot: {}, seq: 4 },
+      { kind: "delta", turnId: "turn", text: "evidence", codexSilence: receipt, seq: 5 },
+      { kind: "item", turnId: "turn", phase: "completed", item: {}, seq: 6 },
+      { kind: "attention", id: "ask", method: "ask", attention: {}, seq: 7 },
+      { kind: "attention-resolved", id: "ask", resolution: "answered", seq: 8 },
+      { kind: "realtime-delivery-progress", deliveryId: "delivery", digest: "digest", responseIndex: 0, offset: 1, seq: 9 },
+      { kind: "realtime-delivery-acknowledged", deliveryId: "delivery", digest: "digest", seq: 10 },
+      { kind: "native-queue-changed", threadId: "thread", seq: 11 },
+      { kind: "voice-transcript", segmentId: "segment", role: "user", text: "said", final: true, realtimeSessionId: "voice", seq: 12 } as RuntimeEvent,
+      { kind: "turn-ended", turnId: "turn", status: "completed", seq: 13 },
+    ];
+    expect(events.map(appended)).toEqual([1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+    expect(new FileRuntimeEventStore(directory).load("thread")).toEqual(events);
+  } finally { synced.mockRestore(); }
+});
+
+test("a power loss that drops unsynced text resumes from the last synced record", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-runtime-power-loss-"));
+  const store = new FileRuntimeEventStore(directory);
+  store.append("thread", { kind: "turn-started", turnId: "turn", seq: 1 });
+  const durable = fs.statSync(path.join(directory, "thread.jsonl")).size;
+  store.append("thread", { kind: "delta", turnId: "turn", text: "first", seq: 2 });
+  store.append("thread", { kind: "delta", turnId: "turn", text: "second", seq: 3 });
+  // The kernel had written part of the unsynced suffix when power was lost.
+  fs.truncateSync(path.join(directory, "thread.jsonl"), durable + 20);
+
+  const restarted = new FileRuntimeEventStore(directory);
+  const tail = restarted.load("thread").at(-1)!.seq;
+  const cursor = reconcileRuntimeEventCursor("thread", tail, 3, () => {});
+  expect(cursor).toBe(1);
+  restarted.append("thread", { kind: "session-status", status: "dead", seq: cursor + 1 });
+  expect(restarted.load("thread").map(event => event.kind)).toEqual(["turn-started", "session-status"]);
+});
