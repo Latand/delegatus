@@ -380,10 +380,18 @@ test("the queue budget grows with the runner's queue depth within a floor and a 
   expect(queueBudget(load(4, 4, 6), false).ms).toBe(24 * 60_000);
   // Very deep: the ceiling bounds it.
   expect(queueBudget(load(4, 4, 40), false).ms).toBe(QUEUE_CEILING_MS);
-  expect(QUEUE_CEILING_MS).toBe(45 * 60_000);
-  // Light slots use their own length; a short queue still gets the floor.
+  expect(QUEUE_CEILING_MS).toBe(90 * 60_000);
+  // Light slots use their own length; a free one still gets the floor.
   expect(queueBudget(load(6, 6, 12), true)).toEqual({ ms: 4 * TYPICAL_JOB_MS.light, basis: "light 6/6 running, 12 queued" });
-  expect(queueBudget(load(6, 6, 0), true).ms).toBe(QUEUE_FLOOR_MS);
+  expect(queueBudget(load(6, 6, 0), true).ms).toBe(2 * TYPICAL_JOB_MS.light);
+  expect(queueBudget(load(5, 6, 0), true).ms).toBe(QUEUE_FLOOR_MS);
+  // Measured on 2026-12-23: behind 39 light jobs a request moved 18 places in
+  // 1354 s, so its turn comes after about 49 minutes. The budget covers that
+  // pace with a quarter to spare, and the ceiling does not cut it.
+  const measured = queueBudget(load(6, 6, 39), true);
+  expect(measured).toEqual({ ms: 64 * 60_000, basis: "light 6/6 running, 39 queued" });
+  expect(measured.ms).toBeGreaterThan(1.25 * 39 * (1_354_000 / 18));
+  expect(measured.ms).toBeLessThan(QUEUE_CEILING_MS);
   expect(queueBudget(undefined, true)).toEqual({ ms: QUEUE_UNKNOWN_MS, basis: "light queue depth unknown" });
 
   // The load comes from dg-run's status record, per slot class; a record

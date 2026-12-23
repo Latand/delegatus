@@ -26,7 +26,7 @@
  * Every launch passes dg-run an explicit `--queue-timeout` and `--timeout`.
  * The queue budget comes from the runner's own account of its slot class just
  * before the launch (`dg-run -p NAME status`): one typical job length for each
- * wave of jobs ahead of this one plus one more, at least 10 and at most 45
+ * wave of jobs ahead of this one plus one more, at least 10 and at most 90
  * minutes (20 when the status cannot be read). Lane publications and hand
  * pushes take the same budget, so a later request keeps its place in the
  * runner's first-come queue instead of giving it up after a few minutes.
@@ -107,10 +107,11 @@ export const EXECUTION_LIMIT_MS = 60 * 60_000;
 /** Queue budgets (dg-run's own default is three hours, or one for --light).
     A typical job in each slot class, from the steps that fill it: the
     compiler and the larger test selections take about five to eight minutes
-    on a regular slot, lint and small selections a few on a light one. */
-export const TYPICAL_JOB_MS: Readonly<Record<SlotClass, number>> = { regular: 8 * 60_000, light: 3 * 60_000 };
+    on a regular slot. On 2026-12-23 a light queue moved about 18 places in 23
+    minutes over six slots, near eight minutes a job. */
+export const TYPICAL_JOB_MS: Readonly<Record<SlotClass, number>> = { regular: 8 * 60_000, light: 8 * 60_000 };
 export const QUEUE_FLOOR_MS = 10 * 60_000;
-export const QUEUE_CEILING_MS = 45 * 60_000;
+export const QUEUE_CEILING_MS = 90 * 60_000;
 /** When the runner's status cannot be read before the launch. */
 export const QUEUE_UNKNOWN_MS = 20 * 60_000;
 /** A run needs at least this much of the deadline to be launched. */
