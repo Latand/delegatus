@@ -614,3 +614,43 @@ test("resolve-decision retains the earlier attempt's merge of a published PR bra
     await f.close();
   }
 });
+
+test.each(["own", "foreign"] as const)("resolve-decision proves an earlier attempt's %s commit by its receipt alone", async origin => {
+  const { fixture, NOW } = await import("./stageAttemptPush.fixture");
+  const { prepareStageGitGuard, stageGitReceiptDirectory } = await import("@/lib/git/stageAttemptGuard");
+  const { realExec } = await import("@/lib/workflows/provision");
+  const { settleStageAttemptPush } = await import("./stageAttemptPush");
+  const f = await fixture();
+  const launch = `stage-proof-decision-${origin}`;
+  try {
+    let earlier: string;
+    if (origin === "own") earlier = await f.commit("first attempt output");
+    else {
+      await f.git(f.foreign, "commit", "--allow-empty", "-m", "foreign output");
+      earlier = await f.git(f.foreign, "rev-parse", "HEAD");
+      await f.own("fetch", f.foreign, "HEAD");
+      await f.own("merge", "--ff-only", "FETCH_HEAD");
+    }
+    const h = await parked();
+    expect((await patchPipeline(h.id, h.request, h.ports, manager)).error).toBeUndefined();
+    await tickPipelines([], h.ports);
+    const resumed = current();
+    const run = resumed.runs.find(item => item.stageId === "build")!;
+    const [parent, child] = run.attempts;
+    expect(child.decisionAnswerId).toBe(h.request.clientRequestId);
+    Object.assign(parent, f.attempt, { completedAt: "2026-10-16T09:30:00.000Z" });
+    Object.assign(child, { launchId: launch, startedAt: "2026-10-16T10:00:00.000Z" });
+    f.pipeline.runs = [run];
+    f.pipeline.decisionAnswers = resumed.decisionAnswers;
+    Object.assign(f.env, await prepareStageGitGuard(launch, f.lane, realExec, child.startedAt!, async () => {}));
+    const head = await f.commit("second attempt output");
+    await f.push();
+    expect(await settleStageAttemptPush(f.pipeline, child, realExec, NOW)).toMatchObject(origin === "own" ? { ok: true, sha: head }
+      : { ok: false, error: expect.stringContaining(`commit ${earlier} was not created in the attempt worktree`) });
+    expect(await f.own("rev-parse", "HEAD")).toBe(head);
+    expect(await f.git(f.remote, "rev-parse", "refs/heads/pipeline/proof")).toBe(head);
+  } finally {
+    fs.rmSync(stageGitReceiptDirectory(launch), { recursive: true, force: true });
+    await f.close();
+  }
+});

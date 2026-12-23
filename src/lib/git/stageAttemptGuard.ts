@@ -324,6 +324,9 @@ if [ "$hook" = post-commit ] || [ "$hook" = post-merge ] || [ "$hook" = post-app
           if [ -n "$merge_file" ] && [ -f "$merge_file" ]; then
             while read -r merged; do
               merges=$merges-$merged
+              # Keep the origin names this parent carried when it was merged.
+              # Settlement checks them against the remote; they prove nothing.
+              mkdir -p "$receipt/merged" && git for-each-ref --points-at="$merged" --format='%(refname)' refs/remotes/origin/ > "$receipt/merged/$merged" || exit 1
               [ -z "$parent" ] || ! git merge-base --is-ancestor "$parent" "$merged" 2>/dev/null || subsumed=true
             done < "$merge_file"
           fi

@@ -548,3 +548,18 @@ foreign parents. On the starting revision the pushed case incorrectly passes:
 the delivery branch can attest its own foreign suffix. The corrected proof
 refuses it and preserves both tips. All test repositories and state are private;
 no live installation is exercised. This change claims no performance gain.
+
+## Side parents of an own merge (2026-12-23)
+
+A stage may merge another published branch. Settlement accepts such a parent
+only when the merge itself has a creation receipt and the parent is the exact
+tip of a branch other than main and the delivery branch, read from the delivery
+fetch URL during settlement. A failed read defers settlement.
+
+The launch hook also records, in `merged/<parent>`, which `refs/remotes/origin/*`
+names pointed at the parent when it was merged. Settlement compares every
+recorded name with the remote. A disagreement withdraws the acceptance above,
+and each commit then needs a creation receipt or ancestry in remote main. The
+record grants nothing: a lane that points `origin/main` at a foreign commit and
+merges it is refused even when some other remote branch publishes that commit.
+A parent merged without any origin name is judged by the remote tips alone.

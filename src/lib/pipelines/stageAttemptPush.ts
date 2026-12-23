@@ -402,23 +402,35 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       if (fetched.code !== 0) throw new StagePushRemoteUnavailable();
       return baseTip = sha;
     };
-    let publishedSides: Set<string> | undefined;
+    let remoteHeads: Map<string, string> | undefined;
     const publishedSide = async (parent: string): Promise<boolean> => {
-      if (!publishedSides) {
+      if (!remoteHeads) {
         // Only an independent branch on the verified fetch repository can
         // attest a merge parent. Local tracking refs can be written by the lane.
         const heads = await exec("git", ["ls-remote", "--refs", deliveryUrl, "refs/heads/*"],
           pipeline.worktreeDir, undefined, { timeoutMs: 5000 });
         if (heads.code !== 0) throw new StagePushRemoteUnavailable();
-        publishedSides = new Set();
+        const found = new Map<string, string>();
         for (const row of heads.stdout.split("\n")) {
           if (!row) continue;
           const match = /^([0-9a-f]{40})\t(refs\/heads\/\S+)$/.exec(row);
           if (!match) throw new Error("malformed remote branch evidence");
-          if (match[2] !== ref && match[2] !== `refs/heads/${DEFAULT_PIPELINE_BASE_BRANCH}`) publishedSides.add(match[1]);
+          found.set(match[2], match[1]);
+        }
+        remoteHeads = found;
+      }
+      // The names the parent carried at its merge can only withdraw acceptance:
+      // a parent merged as origin/main is no side branch unless the remote agrees.
+      for (const receipts of directories) {
+        // An unreadable or oversized list withdraws acceptance too.
+        const names = await smallFile(path.join(receipts, "merged", parent)).catch(() => "unreadable");
+        for (const name of names?.split("\n") ?? []) {
+          if (!name || name === "refs/remotes/origin/HEAD") continue;
+          if (remoteHeads.get(name.replace("refs/remotes/origin/", "refs/heads/")) !== parent) return false;
         }
       }
-      return publishedSides.has(parent);
+      return [...remoteHeads].some(([name, sha]) => sha === parent
+        && name !== ref && name !== `refs/heads/${DEFAULT_PIPELINE_BASE_BRANCH}`);
     };
     const verifiedSuffix = async (target: string, from = repair?.acceptedHead ?? anchor): Promise<string | null> => {
       if (target === from) return null;

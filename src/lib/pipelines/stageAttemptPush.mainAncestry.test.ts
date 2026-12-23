@@ -93,6 +93,99 @@ test.each(["shared ancestor", "missing merge receipt", "delivery only", "timeout
     } finally { await f.close(); }
   });
 
+// The remote decides what a branch name means. A parent merged under a forged
+// name is refused by hash even when another remote branch publishes it, however
+// the merge was concluded and wherever the tracking ref points afterwards.
+test.each((["main", "other"] as const).flatMap(name => (["merge", "no-commit", "sha", "ref restored", "unpublished"] as const)
+  .map(shape => ({ name, shape }))))("a forged tracking $name ref cannot prove a merge parent ($shape)", async ({ name, shape }) => {
+  const f = await fixture();
+  try {
+    await f.git(f.foreign, "push", "origin", "HEAD:refs/heads/other");
+    await f.git(f.foreign, "commit", "--allow-empty", "-m", "foreign work");
+    const foreign = await f.git(f.foreign, "rev-parse", "HEAD");
+    if (shape !== "unpublished") await f.git(f.foreign, "push", "origin", "HEAD:refs/heads/foreign");
+    await f.own("fetch", "origin");
+    if (shape === "unpublished") await f.own("fetch", f.foreign, "HEAD");
+    const tracking = `refs/remotes/origin/${name}`, honest = await f.own("rev-parse", tracking);
+    await f.own("update-ref", tracking, foreign);
+    await f.commit("lane output");
+    if (shape === "no-commit") {
+      await f.own("merge", "--no-ff", "--no-commit", `origin/${name}`);
+      await f.own("commit", "-m", "own merge");
+    } else await f.own("merge", "--no-ff", "-m", "own merge", shape === "sha" ? foreign : `origin/${name}`);
+    if (shape === "ref restored") await f.own("update-ref", tracking, honest);
+    const head = await f.own("rev-parse", "HEAD");
+    for (const pushed of [false, true]) {
+      if (pushed) await f.push();
+      expect(await f.settle()).toMatchObject({ ok: false,
+        error: expect.stringMatching(new RegExp(`commit ${foreign} was not created.*both tips are preserved`)) });
+      expect(await f.own("rev-parse", "HEAD")).toBe(head);
+      if (pushed) expect(await f.git(f.remote, "rev-parse", "refs/heads/pipeline/proof")).toBe(head);
+    }
+  } finally { await f.close(); }
+});
+
+test.each(["merge", "no-commit"] as const)("an own merge of a published branch settles under its tracking name (%s)", async shape => {
+  const f = await fixture();
+  try {
+    await f.git(f.foreign, "commit", "--allow-empty", "-m", "other ancestor");
+    await f.git(f.foreign, "commit", "--allow-empty", "-m", "other tip");
+    await f.git(f.foreign, "push", "origin", "HEAD:refs/heads/other");
+    await f.own("fetch", "origin");
+    await f.commit("lane output");
+    if (shape === "no-commit") {
+      await f.own("merge", "--no-ff", "--no-commit", "origin/other");
+      await f.own("commit", "-m", "own merge");
+    } else await f.own("merge", "--no-ff", "-m", "own merge", "origin/other");
+    const head = await f.own("rev-parse", "HEAD");
+    expect(await f.settle()).toBeNull();
+    await f.push();
+    expect(await f.settle()).toEqual({ ok: true, sha: head });
+  } finally { await f.close(); }
+});
+
+test.each(["main", "other"] as const)("a merge parent with more tracking names than a receipt holds needs base proof (%s)", async name => {
+  const f = await fixture();
+  try {
+    await f.git(f.foreign, "commit", "--allow-empty", "-m", "side tip");
+    const side = await f.git(f.foreign, "rev-parse", "HEAD");
+    await f.git(f.foreign, "push", "origin", `HEAD:refs/heads/${name}`);
+    await f.own("fetch", "origin");
+    const packed = await f.own("for-each-ref", "--format=%(objectname) %(refname)");
+    await fs.writeFile(path.join(f.lane, ".git", "packed-refs"), "# pack-refs with: peeled fully-peeled \n"
+      + packed + "\n" + Array.from({ length: 300 }, (_, n) => `${side} refs/remotes/origin/stale/${String(n).padStart(3, "0")}\n`).join(""));
+    await f.commit("lane output");
+    await f.own("merge", "--no-ff", "-m", "own merge", `origin/${name}`);
+    expect((await fs.stat(path.join(f.receipt, "merged", side))).size).toBeGreaterThan(8192);
+    const settled = await f.settle();
+    if (name === "main") expect(settled).toBeNull();
+    else expect(settled).toMatchObject({ ok: false, error: expect.stringContaining(`commit ${side} was not created`) });
+  } finally { await f.close(); }
+});
+
+test.each((["main", "other"] as const).flatMap(name => (["local", "repair"] as const).map(mode => ({ name, mode }))))(
+  "an unreadable remote defers a merge of $name despite a matching local ref during $mode settlement", async ({ name, mode }) => {
+    const f = await fixture();
+    try {
+      await f.git(f.foreign, "commit", "--allow-empty", "-m", "side tip");
+      const side = await f.git(f.foreign, "rev-parse", "HEAD");
+      await f.git(f.foreign, "push", "origin", `HEAD:refs/heads/${name}`);
+      await f.own("fetch", "origin");
+      await f.commit("lane output");
+      await f.own("merge", "--no-ff", "-m", "own merge", `origin/${name}`);
+      const head = await f.own("rev-parse", "HEAD");
+      expect(await f.own("rev-parse", `refs/remotes/origin/${name}`)).toBe(side);
+      await fs.rename(f.remote, `${f.remote}.offline`);
+      const settle = () => settleStageAttemptPush(f.pipeline, f.attempt, realExec, NOW,
+        mode === "repair" ? { acceptedHead: f.pipeline.baseRef } : undefined);
+      expect(await settle()).toEqual({ ok: false, deferred: true,
+        error: "stage push verification is waiting for the delivery remote" });
+      expect(await f.own("rev-parse", "HEAD")).toBe(head);
+      await fs.rename(`${f.remote}.offline`, f.remote);
+      expect(await settle()).toEqual(mode === "repair" ? { ok: true, sha: head } : null);
+    } finally { await f.close(); }
+  });
+
 test.each(["local", "pushed", "repair"] as const)("PR-base successor refuses a foreign merge parent during %s settlement", async mode => {
   const f = await fixture(false, true, {});
   try {
