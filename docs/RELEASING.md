@@ -97,6 +97,8 @@ the older retained generation, so retention remains bounded to one.
 
 A deployment waits for a local copy of `state.sqlite` and `agent-registry.sqlite`, taken after the candidate passes its health check and while the current release still serves. A copy from the last hour counts. When a copy cannot be made, for example because free space is below twice the database, the deployment fails before the switch, the candidate is retired and the deployment's error names the reason. Free the space and deploy again.
 
+An update applied with the command from the Update dialog follows the same rule when the command runs. Run it once while Delegatus still serves: it takes the copies and asks you to stop the launcher. Stop it and run the command again within the hour; the update then starts at once. If the launcher is already stopped and the copies are older than an hour, the command takes them first, which can add several minutes on a large installation. If a copy cannot be made, it starts the previous release again and prints the reason.
+
 Between deployments the two databases are copied every six hours when they changed. To change that, write `state-backup-settings.json` in the state directory with a number of hours from 0.25 to 24:
 
 ```json

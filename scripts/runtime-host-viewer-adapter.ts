@@ -2260,11 +2260,19 @@ async function main(): Promise<unknown> {
     });
   }
   if (action === "copy-state") {
+    /* A resumed promotion may already have fenced the old release or published
+       its own target. Nothing serves then, and a copy would only prolong that. */
+    const candidate = input.candidate === undefined ? null : release(input.candidate);
+    const switching = () => candidate !== null
+      && (readHotStateAuthority(stateDir)?.mode === "fencing" || targetMatches(readCurrentRelease(), candidate));
+    if (switching()) return { switching: true };
     reportAdapterPhase(action, "copying the state databases before the switch");
     const { DeploymentCopyRefusal, ensureDeploymentCopiesInWorker } = await import("../src/lib/state/durability");
     try { await ensureDeploymentCopiesInWorker(stateDir); }
     catch (error) {
       if (!(error instanceof DeploymentCopyRefusal)) throw error;
+      // The interrupted promotion's own adapter process can still be running.
+      if (switching()) return { switching: true };
       return { copyRefused: error.message, retry: retryCandidate("candidate-rehearsal") };
     }
     return { copied: true };

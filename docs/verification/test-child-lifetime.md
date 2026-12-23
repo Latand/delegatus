@@ -310,7 +310,7 @@ readiness report to establish ownership. Disposition **synchronous**: the
 caller waits for the command; the runner contains any descendants if the
 synchronous call or its parent is interrupted.
 
-The recorded census contains 921 files: 650 with asynchronous primitives and
+The recorded census contains 922 files: 651 with asynchronous primitives and
 271 with only synchronous primitives. These dispositions describe the verified
 Linux path.
 
@@ -524,6 +524,7 @@ repeated for this inventory correction.
 | `bin/cli.loginService.integration.test.ts` | 18 | owned |
 | `bin/cli.selfUpdate.deadline.integration.test.ts` | 47, 61, 96, 135, 147, 193, 339, 534 | owned |
 | `bin/cli.selfUpdate.terminal.integration.test.ts` | 113, 117, 142, 153, 201, 230, 311, 330, 339, 417, 454, 565, 568, 577, 620, 828, 847, 926, 999, 1037, 1154, 1209 | owned |
+| `bin/cli.selfUpdate.terminalCopies.integration.test.ts` | 53 | owned; the terminal command is awaited, and the launcher it leaves running is recorded for the file's cleanup |
 | `bin/cli.selfUpdate.webRestart.integration.test.ts` | 497 | owned |
 | `bin/doctor.test.ts` | 65, 363, 431 | owned |
 | `bin/forge-app-connect.test.ts` | 104, 115, 121, 128 | owned |

@@ -204,6 +204,11 @@ test("state copies the adapter refused or did not confirm stop the caller", asyn
     .rejects.toMatchObject({ message: "1 bytes are free", retry });
   await expect(answering({}).copyState()).rejects.toThrow("did not confirm the state copies");
   await expect(answering({ copied: "yes" }).copyState()).rejects.toThrow("did not confirm the state copies");
+  /* Only a resumed promotion can already be switching. */
+  await expect(answering({ switching: true }).copyState()).rejects.toThrow("did not confirm the state copies");
+  const release = { image: "viewer:abc", container: "candidate-abc", endpoint: "http://127.0.0.1:18001", revision: "a".repeat(40) };
+  await answering({ switching: true }).copyState(release);
+  await expect(answering({ copyRefused: "1 bytes are free", retry }).copyState(release)).rejects.toMatchObject({ message: "1 bytes are free", retry });
 });
 
 /* #1412: the adapter repeats `complete-host-handoff` after the successor's

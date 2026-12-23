@@ -1153,16 +1153,17 @@ export function runBackupPass(
     if (outcome.state === "failed") recordBackupFailure(stateDirectory, backupDirectory, database.name, outcome.detail, options.now ?? new Date());
     outcomes.set(database.name, outcome);
   }
+  applyRetention(backupDirectory, databases, options.now ?? new Date(), options.budgetBytes);
+  return outcomes;
+}
+
+function applyRetention(backupDirectory: string, databases: readonly StateDatabase[], now: Date, budgetBytes?: number): void {
   try {
-    pruneBackups(backupDirectory, databases, {
-      ...(options.now ? { now: options.now } : {}),
-      ...(options.budgetBytes !== undefined ? { budgetBytes: options.budgetBytes } : {}),
-    });
-    sweepStalePartials(backupDirectory, (options.now ?? new Date()).getTime());
+    pruneBackups(backupDirectory, databases, { now, ...(budgetBytes !== undefined ? { budgetBytes } : {}) });
+    sweepStalePartials(backupDirectory, now.getTime());
   } catch (error) {
     console.error(`[state durability] backup retention failed: ${errorText(error)}`);
   }
-  return outcomes;
 }
 
 /** The databases due for a copy that changed since this process last copied
@@ -1194,9 +1195,11 @@ export function databasesWithoutFreshCopy(stateDirectory: string, names: readonl
   });
 }
 
-/** Copy each of `names` that has no fresh copy, whatever the interval says,
-    then apply the retention. The first copy that cannot be made ends the pass:
-    its outcome is the last one in the answer, and the caller stops. */
+/** Copy each of `names` that has no fresh copy, whatever the interval says.
+    Retention runs before each copy, so what the last one superseded makes room
+    for the next, and again when the pass ends, also after a failure. The first
+    copy that cannot be made ends the pass: its outcome is the last one in the
+    answer, and the caller stops. */
 export function ensureFreshCopies(
   stateDirectory: string,
   names: readonly string[] = LARGE_STORES,
@@ -1206,7 +1209,11 @@ export function ensureFreshCopies(
   const now = options.now ?? new Date();
   const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
   const outcomes = new Map<string, BackupOutcome>();
-  for (const database of databasesWithoutFreshCopy(stateDirectory, names, now)) {
+  const missing = databasesWithoutFreshCopy(stateDirectory, names, now);
+  if (!missing.length) return outcomes;
+  const retain = () => applyRetention(backupDirectory, stateDatabases(stateDirectory), now, options.budgetBytes);
+  for (const database of missing) {
+    retain();
     let outcome: BackupOutcome;
     try {
       outcome = backupDatabase({ ...database, backup: { ...database.backup!, intervalMs: -Infinity } }, {
@@ -1217,16 +1224,9 @@ export function ensureFreshCopies(
     }
     if (outcome.state === "failed") recordBackupFailure(stateDirectory, backupDirectory, database.name, outcome.detail, now);
     outcomes.set(database.name, outcome);
-    if (outcome.state !== "taken") return outcomes;
+    if (outcome.state !== "taken") break;
   }
-  if (outcomes.size) {
-    try {
-      pruneBackups(backupDirectory, stateDatabases(stateDirectory), { now, ...(options.budgetBytes !== undefined ? { budgetBytes: options.budgetBytes } : {}) });
-      sweepStalePartials(backupDirectory, now.getTime());
-    } catch (error) {
-      console.error(`[state durability] backup retention failed: ${errorText(error)}`);
-    }
-  }
+  retain();
   return outcomes;
 }
 
@@ -1289,6 +1289,9 @@ export interface BackupWorkerResponse {
   outcomes: [string, BackupOutcome][];
   incidents?: StorageIncident[];
   recoveryFailure?: string;
+  /** `fresh-copies`: why the copies are not all there. The launcher's terminal
+      command reads it, having no rules of its own for the outcomes. */
+  copyFailure?: string;
   worktreeRecoveryFinished?: true;
   worktreeRecovery?: { folded: number; leftAlone: number };
   waitingFormRefsFinished?: true;
@@ -1306,10 +1309,12 @@ export function answerBackupWorkerRequest(request: BackupWorkerRequest, onDataba
       throw error;
     }
   }
-  const outcomes = request.operation === "fresh-copies"
-    ? ensureFreshCopies(request.stateDirectory, request.databases)
-    : runBackupPass(request.stateDirectory, new Map(request.lastRevisions));
-  return { outcomes: [...outcomes] };
+  if (request.operation === "fresh-copies") {
+    const outcomes = ensureFreshCopies(request.stateDirectory, request.databases);
+    const copyFailure = freshCopyFailure(outcomes);
+    return { outcomes: [...outcomes], ...(copyFailure === null ? {} : { copyFailure }) };
+  }
+  return { outcomes: [...runBackupPass(request.stateDirectory, new Map(request.lastRevisions))] };
 }
 
 const BACKUP_WORKER_TIMEOUT_MS = 15 * MINUTE;

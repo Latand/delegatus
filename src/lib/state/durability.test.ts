@@ -503,6 +503,42 @@ test("a copy before a deployment applies the retention and keeps two generations
   for (const name of LARGE_STORES) expect(copies(directory, name)).toEqual(["2026-09-19T10:00:00.000Z", now.toISOString()]);
 });
 
+test("attempts whose second store is refused never pile up copies of the first", () => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const backups = backupDirectory(directory);
+  const start = Date.parse("2026-09-19T12:00:00Z");
+  for (const name of LARGE_STORES) for (const hours of [6, 12]) fakeBackup(backups, name, new Date(start - hours * HOUR), 5000);
+  const registry = copies(directory, "agent-registry.sqlite");
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const now = new Date(start + attempt * 61 * 60_000);
+    let asked = 0;
+    const outcomes = ensureFreshCopies(directory, LARGE_STORES, { now, budgetBytes: 1, freeBytes: () => (asked++ === 0 ? 1e12 : 1) });
+    expect([...outcomes].map(([name, outcome]) => [name, outcome.state])).toEqual([["state.sqlite", "taken"], ["agent-registry.sqlite", "skipped-low-space"]]);
+    expect(copies(directory, "state.sqlite")).toHaveLength(2);
+    expect(copies(directory, "state.sqlite").at(-1)).toBe(now.toISOString());
+    expect(copies(directory, "agent-registry.sqlite")).toEqual(registry);
+  }
+});
+
+test.each([["state.sqlite", [6, 12, 18]], ["agent-registry.sqlite", [6, 12]]] as const)("the room a superseded copy of state.sqlite holds is freed before %s is copied", (last, ages) => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const backups = backupDirectory(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  const size = (name: string) => fs.statSync(path.join(directory, name)).size;
+  for (const hours of ages) fakeBackup(backups, "state.sqlite", new Date(now.getTime() - hours * HOUR), size("state.sqlite"));
+  for (const hours of [6, 12]) fakeBackup(backups, "agent-registry.sqlite", new Date(now.getTime() - hours * HOUR), size("agent-registry.sqlite"));
+  const used = () => LARGE_STORES.flatMap((name) => listBackups(backups, name)).reduce((sum, copy) => sum + copy.bytes, 0);
+  const names = LARGE_STORES.slice(0, LARGE_STORES.indexOf(last) + 1);
+  /* A byte short for the last copy unless the superseded one goes first: it is
+     there from the start, or this pass's own copy of state.sqlite makes it. */
+  const capacity = used() + 2 * size(last) - 1 + (last === "state.sqlite" ? 0 : size("state.sqlite"));
+  const outcomes = ensureFreshCopies(directory, names, { now, budgetBytes: 1, freeBytes: () => capacity - used() });
+  expect([...outcomes].map(([name, outcome]) => [name, outcome.state])).toEqual(names.map((name) => [name, "taken"]));
+  for (const name of names) expect(copies(directory, name)).toHaveLength(2);
+});
+
 test("a copy that cannot be made ends the pass with its reason", () => {
   const directory = sandbox();
   touchLargeStores(directory);

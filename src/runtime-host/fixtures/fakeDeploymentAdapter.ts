@@ -137,8 +137,8 @@ export class FakeDeploymentAdapter implements ViewerDeploymentAdapter {
       },
     };
   }
-  async copyState(): Promise<void> {
-    this.calls.push("copy-state");
+  async copyState(resumed?: ViewerReleaseIdentity): Promise<void> {
+    this.calls.push(resumed ? `copy-state:${resumed.container}` : "copy-state");
     if (this.copyFailure) throw this.copyFailure;
   }
   async promote(candidate: ViewerReleaseIdentity): Promise<ViewerMcpRuntimePublicationEvidence> {

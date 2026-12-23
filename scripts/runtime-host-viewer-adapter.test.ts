@@ -2239,6 +2239,27 @@ test("copy-state copies both large stores once an hour and names what stopped it
   } finally { fs.rmSync(first.sandbox, { recursive: true, force: true }); }
 }, 60_000);
 
+test.each(["serving", "fenced", "published"] as const)("copy-state for a resumed promotion whose old release is %s", async (stage) => {
+  const candidate = { ...release, container: "viewer-candidate", revision: "b".repeat(40) };
+  const result = await runAction({
+    action: "copy-state",
+    input: { candidate },
+    dockerScript: "#!/bin/sh\nexit 1\n",
+    setupState: (state) => {
+      const db = new Database(path.join(state, "state.sqlite"), { create: true });
+      try { db.exec("CREATE TABLE fixture(id)"); } finally { db.close(); }
+      fs.writeFileSync(path.join(state, "viewer-release.json"), JSON.stringify(stage === "published" ? candidate : release));
+      publishHotStateAuthority(state, stage === "fenced" ? "fencing" : "sqlite", stage === "published" ? candidate.revision : release.revision);
+    },
+    preserveSandbox: true,
+  });
+  try {
+    expectAdapterSuccess(result);
+    expect(JSON.parse(result.stdout)).toEqual(stage === "serving" ? { copied: true } : { switching: true });
+    expect(fs.existsSync(path.join(result.sandbox, "state", "backups"))).toBe(stage === "serving");
+  } finally { fs.rmSync(result.sandbox, { recursive: true, force: true }); }
+}, 60_000);
+
 test("a candidate that dies before readiness carries its container's own account into the evidence", async () => {
   const candidate = { ...release, container: "viewer-candidate" };
   const result = await runAction({

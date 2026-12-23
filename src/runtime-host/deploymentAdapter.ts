@@ -817,8 +817,9 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
     return evidence(await this.run("verify-candidate", { candidate }), { candidate });
   }
 
-  async copyState(): Promise<void> {
-    const result = object(await this.run("copy-state", {}));
+  async copyState(resumed?: ViewerReleaseIdentity): Promise<void> {
+    const result = object(await this.run("copy-state", resumed ? { candidate: resumed } : {}));
+    if (resumed && result.switching === true) return;
     if (typeof result.copyRefused === "string") throw new CandidateBuildRefusal(result.copyRefused, candidateRetry(result.retry));
     if (result.copied !== true) throw new Error("deployment adapter did not confirm the state copies");
   }
