@@ -337,7 +337,7 @@ test("groups longer than a page continue in bounded same-project passes without 
 
 test.each(["none", "rewrite"] as const)("GET /api/memory/source tells an undone import (%s later edit) as undone or partly undone, counts only", async later => {
   const { GET } = await import("@/app/api/memory/source/route");
-  const read = async () => (await GET()).json();
+  const read = async () => (await GET(new Request("http://localhost/api/memory/source"))).json();
   const candidate = importCandidate(1); await seedImport([candidate]);
   expect((await read()).import.undo).toBeUndefined();
   const p = pass(); const id = await adoptOne(candidate, p);

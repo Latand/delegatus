@@ -1,5 +1,5 @@
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { readMemorySourceFile } from "./source";
+import { projectMemoryTrial, readMemorySourceFile } from "./source";
 import { importCollection, readImportRecord } from "./importStore";
 import type { ImportRecord } from "./importTypes";
 import { canonicalProject } from "@/lib/projects/aliases";
@@ -7,11 +7,11 @@ import type { SeatTickSignalInput } from "@/lib/monitor/types";
 import { memorySyncStatus } from "./importSync";
 
 /** Counts only: native paths and candidate bodies never reach a setting read. */
-export function memoryImportStatus() {
-  return withViewerOperation("memory.import.status", readImportStatus);
+export function memoryImportStatus(project?: string) {
+  return withViewerOperation("memory.import.status", () => readImportStatus(project));
 }
-function readImportStatus() {
-  const source = readMemorySourceFile();
+function readImportStatus(project?: string) {
+  const source = readMemorySourceFile(project);
   const record = source?.importId ? readImportRecord(source.importId) : null;
   return record ? { counts: record.progress ?? null, remainingGenerations: record.remainingGenerations?.length ?? 0,
     hold: record.reason ?? null } : null;
@@ -19,9 +19,15 @@ function readImportStatus() {
 /** A first import that failed puts the switch back where it was (§4.2), so
     the Settings row names the newest failure made after the current choice.
     Import records are one per press; the page bound keeps the read small. */
-export function memoryImportFailure(): { reason: NonNullable<ImportRecord["reason"]>; at: string } | null {
+export function memoryImportFailure(project?: string): { reason: NonNullable<ImportRecord["reason"]>; at: string } | null {
   return withViewerOperation("memory.import.status", () => {
-    const source = readMemorySourceFile();
+    if (project) {
+      const trial = projectMemoryTrial(project);
+      if (!trial?.failed) return null;
+      const record = readImportRecord(trial.source.importId!);
+      return { reason: record?.reason ?? "failed", at: record?.at ?? trial.source.changedAt };
+    }
+    const source = readMemorySourceFile(project);
     if (source?.source === "delegatus") return null;
     const since = source ? Date.parse(source.changedAt) : -Infinity;
     let rows: ReturnType<NonNullable<ReturnType<typeof importCollection>>["keyRangeEntries"]>;
@@ -30,6 +36,7 @@ export function memoryImportFailure(): { reason: NonNullable<ImportRecord["reaso
     let newest: { reason: NonNullable<ImportRecord["reason"]>; at: string } | null = null;
     for (const { value } of rows) {
       if (value?.kind !== "import" || value.state !== "failed" || !(Date.parse(value.at) >= since)) continue;
+      if (value.project) continue;
       if (!newest || Date.parse(value.at) > Date.parse(newest.at)) newest = { reason: value.reason ?? "failed", at: value.at };
     }
     return newest;
@@ -46,7 +53,7 @@ export function memoryImportDrainSignal(project: string, now = Date.now()): Seat
   return withViewerOperation("memory.import.status", () => drainSignal(project, now));
 }
 function drainSignal(project: string, now: number): SeatTickSignalInput[] {
-  const source = readMemorySourceFile();
+  const source = readMemorySourceFile(project);
   if (source?.source !== "delegatus" || source.phase !== "draining" || !source.importId || !source.flippedAt || now - Date.parse(source.flippedAt) < 24 * 60 * 60_000) return [];
   const record = readImportRecord(source.importId);
   if (!record?.remainingGenerations?.length || !record.hostProject || canonicalProject(record.hostProject) !== canonicalProject(project)) return [];

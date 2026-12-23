@@ -3363,9 +3363,9 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
     /* The operator's own root conversation, in Delegatus mode only: proven by
        the registry, never by an argument (memory-source-switch.md §3.3). */
     const operator = () => {
-      if (!caller.conversationId || caller.role || !operatorMemoryEnabled()) return null;
+      if (!caller.conversationId || caller.role) return null;
       const found = (dependencies.operatorConversation ?? productionOperatorConversation)(caller.conversationId);
-      return found ? { project: found.project, conversationId: caller.conversationId } : null;
+      return found && operatorMemoryEnabled(found.project) ? { project: found.project, conversationId: caller.conversationId } : null;
     };
     if (caller.kind === "manager" && !seat) throw new RoleMemoryRefusal("LESSON_NOT_A_SEAT", "this caller has no active project designation");
     if (caller.kind === "gateway" && !seat) {

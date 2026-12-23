@@ -15,6 +15,7 @@ import type { AccountContext, AccountManager } from "@/lib/accounts/contracts";
 import { CodexAppServerClient, CodexAppServerError } from "@/lib/accounts/codexAppServer";
 import { realClaudeLoginPorts } from "@/lib/accounts/claudeLogin";
 import { resumeCwd } from "@/lib/agent/cli";
+import { memoryLaunchProject } from "@/lib/memory/source";
 import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import { normalizeClaudeLaunchModel } from "@/lib/agent/models";
 import { agentRegistry, type AgentRegistry, type TmuxHostEvidence } from "@/lib/agent/registry";
@@ -45,6 +46,7 @@ interface StructuredHostPublicationInput {
   receipt: ProviderReceipt;
   target: AccountContext;
   profile: LaunchProfile;
+  memoryProject?: string | null;
   registry: AgentRegistry;
   ownsOperation?: () => Promise<boolean>;
   assertCurrent?: () => void;
@@ -529,9 +531,10 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
     // A migration successor never widens native delegation, regardless of the
     // source profile, so its memories feature follows that denied policy.
     assertAdoptionCurrent();
-    const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.target.home, false, input.profile.cleanMemory === true);
+    const project = memoryLaunchProject(input.memoryProject ?? input.profile.learnedRules?.project, input.profile.cwd);
+    const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.target.home, false, input.profile.cleanMemory === true, project);
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
-    const developerInstructions = await learnedRulesForLaunchProfile(input.profile, { engine: "codex", ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, home: input.target.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; });
+    const developerInstructions = await learnedRulesForLaunchProfile(input.profile, { engine: "codex", ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, project, home: input.target.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; });
     if (input.ownsOperation && !await input.ownsOperation()
       || !input.registry.ownsStructuredHostClaim(key, claimed.claimOwner, claimed.claimEpoch)) throw Error("successor ownership changed during memory preparation");
     assertAdoptionCurrent();
@@ -540,6 +543,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
       cwd: input.profile.cwd,
       codexHome: input.target.home,
       cleanMemory: input.profile.cleanMemory === true,
+      project,
       nativeMemoryEnabled,
       omitSkillsInstructions: input.profile.omitSkillsInstructions === true || sessionOriginFor(
         input.conversationId ? input.registry.conversation(input.conversationId as ViewerConversationId) ?? {} : {},
@@ -706,14 +710,16 @@ async function publishClaudeSuccessorHost(
       () => tempOwnerForConversation(input.registry, input.conversationId, input.receipt.nativeId, guard.LLV_STAGE_GIT_RECEIPT),
     );
     const launchPaths = claudeHostLaunchPaths(input.target);
+    const project = memoryLaunchProject(input.memoryProject ?? input.profile.learnedRules?.project, input.profile.cwd);
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
-    const appendSystemPrompt = await learnedRulesForLaunchProfile(input.profile, { engine: "claude", ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, home: input.target.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.target.claudeProvider) }, receipt => { memoryDelivery = receipt; });
+    const appendSystemPrompt = await learnedRulesForLaunchProfile(input.profile, { engine: "claude", ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, project, home: input.target.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.target.claudeProvider) }, receipt => { memoryDelivery = receipt; });
     if (input.ownsOperation && !await input.ownsOperation()
       || !input.registry.ownsStructuredHostClaim(key, claimed.claimOwner, claimed.claimEpoch)) throw Error("successor ownership changed during memory preparation");
     host = await ClaudeStreamBrokerHost.adopt(input.receipt.nativeId, {
       cwd: input.profile.cwd,
       claudeProjectsDir: input.target.transcriptRoot,
       cleanMemory: input.profile.cleanMemory === true,
+      project,
       appendSystemPrompt,
       /* The successor is a re-host like any other, so it carries the grant the
          row already holds, the same way boot adoption and a fresh spawn do
@@ -1726,17 +1732,22 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
         : null;
       const seatProject = seatMembership?.containerId ?? null;
       const memoryProject = seatProject ?? conversation?.projectOwnership?.project ?? input.launchProfile.project;
-      const profile = roleMemoryProfileForIdentity(
+      const identityProfile = roleMemoryProfileForIdentity(
         input.launchProfile,
         memoryRole,
         memoryProject,
         Boolean(seatMembership && seatMembership.containerId === memoryProject),
         storedOperatorRoot(conversation, conversation ? registry.readOnlySnapshot().memberships[conversation.id] : undefined),
       ) ?? input.launchProfile;
+      const marker = identityProfile.learnedRules;
+      const profile = marker && memoryProject && marker.project !== memoryProject
+        ? { ...identityProfile, learnedRules: { ...marker, project: memoryProject } }
+        : identityProfile;
       const publicationInput = {
         receipt,
         target,
         profile,
+        memoryProject,
         registry,
         ownsOperation: input.ownsOperation,
         assertCurrent: input.assertCurrent,

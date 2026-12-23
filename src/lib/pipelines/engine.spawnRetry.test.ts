@@ -13,7 +13,7 @@ import { Database } from "bun:sqlite";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { fixtureReport, ownFixtureTree, stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { expect, test, crypto, AgentRegistry, fs, path, setAgentRegistryForTests, loadPipelines, savePipelines,
-  patchPipeline, tickPipelines, reserveActivationOnly, spyOn, defaultPipelinePorts, harness, create, failedReceipt } from "./engine.fixture";
+  patchPipeline, tickPipelines, reserveActivationOnly, spyOn, defaultPipelinePorts, ProjectAccountRefusedError, SPARE_ACCOUNT, LIMITED_ACCOUNT, harness, create, failedReceipt } from "./engine.fixture";
 
 async function unreservedPark(replacement = true, engine?: "codex" | "claude") {
   const h = await reserveActivationOnly(engine ? [
@@ -756,6 +756,41 @@ test.each([0, 1])("retry-stage durably binds an uncertain original receipt from 
     expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.launchId).toBe(receipt.launchId);
     expect(f.h.spawnInputs).toHaveLength(0);
   } finally { f.close(); }
+});
+
+test.each([false, true])("a project account refusal records no-start proof only with no reservation (reserved=%s)", async reserved => {
+  const h = await reserveActivationOnly();
+  const now = h.ports.now();
+  h.ports.now = () => now;
+  const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, "refused-reservation.json"));
+  setAgentRegistryForTests(registry);
+  h.ports.spawnReceipt = defaultPipelinePorts().spawnReceipt;
+  let launchId: string | null = null;
+  h.ports.spawnAgent = async input => {
+    if (reserved) {
+      const begun = beginLegacySpawnFixture(registry, { engine: input.role.engine, cwd: input.cwd, transport: "structured",
+        clientAttemptId: input.clientAttemptId, memberships: [input.membership] });
+      expect(begun.kind).toBe("created");
+      launchId = begun.receipt.launchId;
+    }
+    throw new ProjectAccountRefusedError({ kind: "not_allowed", accountId: SPARE_ACCOUNT, allowedAccountIds: [LIMITED_ACCOUNT] },
+      input.role.engine, input.project);
+  };
+  try {
+    await tickPipelines([], h.ports);
+    const lane = loadPipelines()[0]!;
+    const attempt = lane.runs[0]!.attempts[0]!;
+    expect(attempt.startedAt).toBeTruthy();
+    expect(attempt).toMatchObject({ state: "needs_decision", launchId });
+    expect(attempt.preLaunchAdmissionRefused).toBe(reserved ? undefined : true);
+    if (reserved) expect(launchId).toBeTruthy();
+    const { windowReport } = await import("@/lib/memory/weeklyMetrics");
+    const to = new Date(Date.parse(attempt.startedAt!) + 60_000).toISOString();
+    const report = windowReport({ pipelines: [lane], deliveries: [], memory: [], imports: [] },
+      { from: attempt.startedAt!, to }, undefined, lane.project);
+    expect(report.load.attemptsStarted).toBe(1);
+    expect(report.unverified).toEqual(reserved ? ["delivery-ledger-incomplete"] : []);
+  } finally { registry.close(); setAgentRegistryForTests(null); }
 });
 
 test.each([false, true])("an admission interruption binds the receipt before the callback (uncertain=%s)", async uncertain => {

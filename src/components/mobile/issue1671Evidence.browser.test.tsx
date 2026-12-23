@@ -15228,7 +15228,7 @@ describe("memory source settings", () => {
     let failReads = false;
     const server = await serveEvidenceFixture(path.join(FRAMES, "bundle-root"), undefined, {
       "/api/memory/source": async (request: Request) => {
-        if (request.method !== "PUT") return failReads ? Response.json({ error: "read_failed" }, { status: 500 }) : GET();
+        if (request.method !== "PUT") return failReads ? Response.json({ error: "read_failed" }, { status: 500 }) : GET(request);
         writes.push(await request.json());
         await new Promise<void>((resolve) => { releaseWrite = resolve; });
         return Response.json({ error: "write_failed" }, { status: 500 });
@@ -15250,7 +15250,7 @@ describe("memory source settings", () => {
           for (const state of MEMORY_SOURCE_FRAME_STATES) {
             const key = `memory-source-${state}-${lang}-${theme}-${width}`;
             try {
-              await seedMemorySourceState(state);
+              await seedMemorySourceState(state, undefined, "atlas");
               failReads = state === "read-failed";
               await page.goto(`${server.base}?scenario=keys&header=1`);
               await page.locator('[data-mobile2-open="menu"]').first().click();
@@ -15260,10 +15260,10 @@ describe("memory source settings", () => {
               await row.waitFor();
               const first = state === "pressed" ? "unchosen" : state === "refused" ? "active" : MEMORY_SOURCE_FRAME_ROW[state];
               await page.waitForFunction((want) => document.querySelector("[data-header-menu-memory-source]")?.getAttribute("data-memory-source-state") === want, first);
-              if (state === "pressed" || state === "refused") {
-                await row.locator("[data-memory-source-switch]").click();
-                await page.waitForFunction((want) => document.querySelector("[data-header-menu-memory-source]")?.getAttribute("data-memory-source-state") === want, state === "pressed" ? "preparing" : "engines");
-                if (state === "refused") {
+              if (state === "pressed" || state === "refused" || state === "inherited-refused") {
+                await row.locator(state === "inherited-refused" ? "[data-memory-source-reverse-installation]" : "[data-memory-source-switch]").click();
+                if (state !== "inherited-refused") await page.waitForFunction((want) => document.querySelector("[data-header-menu-memory-source]")?.getAttribute("data-memory-source-state") === want, state === "pressed" ? "preparing" : "engines");
+                if (state !== "pressed") {
                   for (let wait = 0; wait < 100 && !releaseWrite; wait++) await page.waitForTimeout(20);
                   (releaseWrite as (() => void) | null)?.(); releaseWrite = null;
                   await row.locator("[data-memory-source-failed]").waitFor();
@@ -15276,7 +15276,8 @@ describe("memory source settings", () => {
                 const host = document.querySelector<HTMLElement>("[data-header-menu-memory-source]")!;
                 const line = host.querySelector<HTMLElement>("[data-memory-source-line]")!;
                 const title = host.querySelector<HTMLElement>("[data-memory-source-title]")!;
-                const control = host.querySelector<HTMLElement>("[data-memory-source-switch]")!;
+                const action = host.querySelector<HTMLElement>("[data-memory-source-reverse-installation]");
+                const control = action ?? host.querySelector<HTMLElement>("[data-memory-source-switch]")!;
                 /* The sheet's own scroller bounds what shows; the window bounds everything. */
                 let clip = sheet.getBoundingClientRect();
                 for (let node: HTMLElement | null = host.parentElement; node && node !== sheet.parentElement; node = node.parentElement) {
@@ -15294,14 +15295,16 @@ describe("memory source settings", () => {
                   }
                   return out;
                 };
-                const lineRects = rects(line), titleRects = rects(title);
-                const cut = [...lineRects, ...titleRects].filter((rect) => rect.top < bounds.top - 0.5 || rect.bottom > bounds.bottom + 0.5 || rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5).length;
+                const lineRects = rects(line), titleRects = rects(title), actionRects = action ? rects(action) : [];
+                const cut = [...lineRects, ...titleRects, ...actionRects].filter((rect) => rect.top < bounds.top - 0.5 || rect.bottom > bounds.bottom + 0.5 || rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5).length;
                 const s = control.getBoundingClientRect();
                 const overlaps = [...lineRects, ...titleRects].filter((rect) => rect.left < s.right && rect.right > s.left && rect.top < s.bottom && rect.bottom > s.top).length;
                 const lineTops = [...new Set(lineRects.map((rect) => Math.round(rect.top)))];
                 const colour = getComputedStyle(line.querySelector("span:last-child") ?? line).color;
                 return {
                   rowState: host.getAttribute("data-memory-source-state"), checked: control.getAttribute("aria-checked"),
+                  action: action?.textContent ?? null, actionEnabled: action?.matches(":not([disabled])") ?? false,
+                  ...(action ? { textRanges: { title: titleRects.map(r => r.toJSON()), line: lineRects.map(r => r.toJSON()), action: actionRects.map(r => r.toJSON()) } } : {}),
                   line: line.textContent ?? "", title: title.textContent ?? "", lines: lineTops.length, cut, overlaps,
                   lineClipped: line.scrollWidth > line.clientWidth + 1 || line.scrollHeight > line.clientHeight + 1,
                   switchBox: { width: Math.round(s.width), height: Math.round(s.height) }, switchInside: s.left >= bounds.left - 0.5 && s.right <= bounds.right + 0.5 && s.top >= bounds.top - 0.5 && s.bottom <= bounds.bottom + 0.5,
@@ -15310,15 +15313,19 @@ describe("memory source settings", () => {
               });
               await page.screenshot({ path: path.join(FRAMES, `${key}.png`) });
               const t = (name: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(lang, name, params);
-              const view = state === "read-failed" ? null : await (await GET()).json();
+              const view = state === "read-failed" ? null : await (await GET(new Request(`${server.base}api/memory/source?project=atlas`))).json();
               const words = state === "read-failed" ? memorySourceLine(null, true, t, lang)
-                : memorySourceLine(state === "pressed" ? { choice: "delegatus", phase: "importing", import: { counts: null, remainingGenerations: 0, hold: null } } : view, false, t, lang);
-              const expected = state === "refused" ? `${t("memorySource.saveFailed")} ${words}` : words;
+                : memorySourceLine(state === "pressed" ? { choice: "delegatus", phase: "importing", import: { counts: null, remainingGenerations: 0, hold: null } } : view, false, t, lang, undefined, true);
+              const expected = state === "inherited-refused" ? `${t("memorySource.restoreInstallationFailed")} ${words}`
+                : state === "refused" ? `${t("memorySource.saveFailed")} ${words}` : words;
               readings.push({ key, state, lang, theme, width, file: `${key}.png`, expected, pageErrors: [...pageErrors], ...geometry });
               if (geometry.rowState !== MEMORY_SOURCE_FRAME_ROW[state]) failures.push(`${key}: row reads ${geometry.rowState}`);
               if (geometry.line !== expected) failures.push(`${key}: line «${geometry.line}» is not «${expected}»`);
               if (geometry.title !== t("memorySource.title")) failures.push(`${key}: title «${geometry.title}»`);
-              if (geometry.checked !== String(MEMORY_SOURCE_FRAME_ON[state])) failures.push(`${key}: switch reads ${geometry.checked}`);
+              const checked = MEMORY_SOURCE_FRAME_ON[state];
+              if (geometry.checked !== (checked === null ? null : String(checked))) failures.push(`${key}: switch reads ${geometry.checked}`);
+              if (checked === null && (!geometry.actionEnabled || geometry.action !== t("memorySource.restoreInstallation") || !geometry.textRanges?.action.length))
+                failures.push(`${key}: installation reversal is missing or unreadable`);
               if (geometry.cut) failures.push(`${key}: ${geometry.cut} text lines cut by an edge`);
               if (geometry.lineClipped) failures.push(`${key}: the state line is clipped inside its box`);
               if (geometry.overlaps) failures.push(`${key}: the switch covers ${geometry.overlaps} text lines`);
@@ -15333,8 +15340,11 @@ describe("memory source settings", () => {
           }
         } finally { await context.close(); }
       }
-      /* Each frame pressed once: the held press and the refused one. */
-      if (writes.length !== 2 * 2 * 3 * 2 || writes.some((body) => JSON.stringify(body) !== JSON.stringify({ source: "delegatus" }) && JSON.stringify(body) !== JSON.stringify({ source: "engines" }))) failures.push(`writes ${JSON.stringify(writes.slice(0, 4))} (${writes.length})`);
+      for (const expected of [{ project: "atlas", source: "delegatus" }, { project: "atlas", undo: "frame-refused" }, { source: "engines" }]) {
+        const count = writes.filter(body => JSON.stringify(body) === JSON.stringify(expected)).length;
+        if (count !== 2 * 2 * 3) failures.push(`expected 12 presses with ${JSON.stringify(expected)}, got ${count}`);
+      }
+      if (writes.length !== 2 * 2 * 3 * 3) failures.push(`unexpected total writes: ${writes.length}`);
     } finally {
       await browser.close(); server.stop();
       if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;

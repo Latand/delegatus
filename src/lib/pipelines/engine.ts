@@ -9711,6 +9711,7 @@ async function spawnCorrelatedRunStage(
         delete attempt.activation.replay;
       }
       // Checkpoint the admission clock with its call identity before invoking the adapter.
+      delete attempt.preLaunchAdmissionRefused;
       attempt.spawnAdmissionBudget!.inFlightSince = ports.now();
       delete attempt.spawnAdmissionBudget!.inFlightKind;
       await persist();
@@ -9769,6 +9770,15 @@ async function spawnCorrelatedRunStage(
             return;
           }
           if (receipt) { bindStageReservation(attempt, receipt); await persist(); }
+        }
+        if ((error instanceof ProjectAccountRefusedError || error instanceof AccountAuthenticationRequiredError
+          || error instanceof CodexServiceTierUnavailableError)
+          && !attempt.launchId && !attempt.conversationId && !attempt.sessionId && !attempt.agentPath && !attempt.paneId
+          && !attempt.retiredLaunches?.length) {
+          // A retry can have earlier reservations under other request keys.
+          try {
+            if (!agentRegistry().pipelineSpawnHistory(spawnInput.clientAttemptId).length) attempt.preLaunchAdmissionRefused = true;
+          } catch { /* Without registry proof the report still requires a receipt. */ }
         }
         const message = error instanceof Error ? error.message : String(error);
         const expired = error instanceof SpawnAdmissionBudgetExhausted;
@@ -12046,6 +12056,7 @@ async function tickRunStage(
     const bound = attemptStage(stage, attempt);
     attempt.state = "spawning";
     attempt.startedAt = activationNow;
+    delete attempt.preLaunchAdmissionRefused;
     if (attempt.accounting) attempt.accounting.startedAt ??= activationNow;
     setCursorState(pipeline, stage.id, "spawning");
     spawnsThisProcess.add(attemptKey(pipeline, stage, attempt));

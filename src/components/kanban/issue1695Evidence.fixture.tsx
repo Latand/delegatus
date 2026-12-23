@@ -4996,8 +4996,27 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (SCENARIO === "service-tier" && url.pathname === "/api/roles") return json({ roles: ROLE_DEFAULTS.map(role => ({ ...role, promptPreview: role.promptScaffold, config: { ...role.config, ...(role.id === "reviewer" ? { serviceTier: "ultrafast" } : {}) }, shipped: { config: role.config } })) });
   if (SCENARIO === "memory-settings" && ["/api/telemetry", "/api/memory/settings"].includes(url.pathname)) return serverFetch(url.pathname + url.search, init);
   if (HEADER_MENU && HEADER_ROUTES.includes(url.pathname)) return serverFetch(url.pathname + url.search, init);
-  /* The installation's memory source (memory-source-switch.md §3.4): not chosen, unless the driver answers it under `&header=1`. */
-  if (url.pathname === "/api/memory/source") return json({ choice: null, phase: null });
+  if (url.pathname === "/api/memory/source") {
+    const scene = params.get("settings");
+    if (!scene?.startsWith("memory-project-")) return json({ choice: null, phase: null });
+    const trial = { id: "fixture-trial", startedAt: "2026-10-18T00:00:00.000Z", previousChoice: null };
+    const base = { project: PROJECT, choice: null, phase: null, orchestrator: true };
+    if (method === "PUT") {
+      const body = JSON.parse(String(init?.body));
+      if (scene === "memory-project-inherited-refused" && body.source === "engines" && Object.keys(body).length === 1) return json({ error: "write_failed" }, 409);
+      if (body.project !== PROJECT || body.undo !== trial.id) return json({ error: "wrong project or trial" }, 400);
+      return scene === "memory-project-refused" ? json({ error: "write_failed" }, 409)
+        : json({ ...base, trial: { ...trial, undo: { at: "2026-10-26T00:00:00.000Z", by: "operator" } } });
+    }
+    if (url.searchParams.get("project") !== PROJECT) return json({ error: "wrong project" }, 400);
+    if (scene === "memory-project-default") return json(base);
+    if (scene === "memory-project-inherited" || scene === "memory-project-inherited-refused") return json({ ...base, choice: "delegatus", phase: "active" });
+    if (scene === "memory-project-importing") return json({ ...base, choice: "delegatus", phase: "importing", trial, import: {
+      counts: { files: 566, parts: 575, pendingFiles: 446, pendingParts: 455, pendingLoadedParts: 231, adopted: 80, dropped: 40 },
+      remainingGenerations: 0, hold: null,
+    } });
+    return json({ ...base, choice: "delegatus", phase: "active", trial });
+  }
   /* «Keys» (docs/design/keys-settings.md): the driver answers the section's routes, or hands them to the real ones. */
   if ((HEADER_MENU || SCENARIO === "memory-settings" || SCENARIO === "keys") && url.pathname.startsWith("/api/keys")) return serverFetch(url.pathname + url.search, init);
   if (SCENARIO === "keys" && url.pathname === "/api/transcribe/backend") return serverFetch(url.pathname + url.search, init);

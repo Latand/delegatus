@@ -8,8 +8,9 @@ let advanceMemoryImportWork: typeof import("./importLifecycle").advanceMemoryImp
 let legacyMemoryGenerations: typeof import("./importLifecycle").legacyMemoryGenerations;
 let importTrialExcludes: typeof import("./importLifecycle").importTrialExcludes;
 import { readImportCandidates, readImportRecord } from "./importStore";
+import { selectImportBatch } from "./importCuration";
 let candidateState: typeof import("./importCuration").candidateState;
-import { readMemorySourceFile, setMemorySource } from "./source";
+import { engineMemoryOff, readMemorySourceFile, selectProjectMemorySource, setMemorySource } from "./source";
 import { claimPass, patchPass } from "./curation/store";
 import { readCuration } from "./curation/read";
 import { applyCuration, revertCuratorPass } from "./curation/apply";
@@ -64,6 +65,42 @@ async function dispose(options: { room?: boolean; one?: boolean; id?: string } =
   patchPass(p.id, { state: "succeeded", endedAt: at(1) }); return p;
 }
 async function manifest() { return JSON.parse(await fs.readFile(path.join(readImportRecord(ID)!.backup, "manifest.json"), "utf8")) as ImportManifest; }
+
+test("a project import offers its own notes and advances only after their curator dispositions", async () => {
+  await fs.unlink(path.join(process.env.LLV_STATE_DIR!, "memory-source.json"));
+  const foreign = path.join(roots.claudeHomes[0], "projects", "foreign", "memory");
+  await fs.mkdir(foreign, { recursive: true });
+  const note = "---\ntype: user\n---\nCheck the project’s queue before reserving work.\n";
+  await fs.writeFile(path.join(memory, "topic.md"), note);
+  await fs.writeFile(path.join(memory, "MEMORY.md"), "- [Topic](topic.md)\n");
+  await fs.writeFile(path.join(foreign, "topic.md"), "A separate project’s note.\n");
+  expect(await selectProjectMemorySource(PROJECT, null, () => true, AT)).toBeNull();
+  const importId = readMemorySourceFile(PROJECT)!.importId!;
+  const work = { ...request(10), importId, project: PROJECT };
+  const fixture = { ...ports(), projectForSlug: (slug: string) => slug === "fixture" ? PROJECT : "foreign", legacy: async () => [] };
+  const record = await advanceMemoryImportWork(work, fixture);
+  expect(record).toMatchObject({ hostProject: PROJECT, project: PROJECT, files: 2, progress: { pendingLoadedParts: 1 } });
+  expect(readMemorySourceFile(PROJECT)?.phase).toBe("importing");
+  expect(selectImportBatch("foreign")).toBeNull();
+  const rows = readImportCandidates(importId).candidates;
+  expect(rows).toHaveLength(1);
+  const [candidate] = rows;
+  expect(candidate).toMatchObject({ suggestedScope: `project:${PROJECT}`, curationProject: PROJECT, body: note });
+  const pass = claimPass({ project: PROJECT, repoDir: null, now: NOW })!;
+  expect(pass.importBatch).toMatchObject({ importId, candidates: [candidate.id] });
+  expect(pass.scopes).toContain(`project:${PROJECT}`);
+  expect(pass.scopes).not.toContain("machine");
+  await readCuration(pass, "imports");
+  applyCuration(pass, { scopes: [{ scope: `project:${PROJECT}`, revision: 0, order: [] }],
+    drop: [{ candidate: candidate.id, occurrences: candidate.occurrences.map(row => row.id), reason: "task-specific", note: "The rule belongs to a completed task." }] }, AT);
+  patchPass(pass.id, { state: "succeeded", endedAt: at(1) });
+  await advanceMemoryImportWork({ ...work, at: at(20) }, fixture);
+  expect(readMemorySourceFile(PROJECT)).toMatchObject({ phase: "active", drainedAt: at(20) });
+  expect(engineMemoryOff({ project: PROJECT })).toBe(true);
+  expect(engineMemoryOff({ project: "foreign" })).toBe(false);
+  expect(await fs.readFile(path.join(memory, "topic.md"), "utf8")).toBe(note);
+  expect(await fs.readFile(path.join(foreign, "topic.md"), "utf8")).toBe("A separate project’s note.\n");
+});
 
 test.each(["configured", "manifest"] as const)("seatless folders join the installation project from its %s remote outside a checkout", async mode => {
   const { viewerRepositoryProjects } = await import("@/lib/projects/viewerRepository");

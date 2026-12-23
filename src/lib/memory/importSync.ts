@@ -53,18 +53,18 @@ export function setMemorySyncInterval(hours: number, now = new Date().toISOStrin
 /** The import whose pending candidates the curator may take now, or null.
     Delegatus mode: the switch's import. The engines position: the same import
     while the sync is on. The emergency switch stops both. */
-export function curatableImportId(): string | null {
+export function curatableImportId(project?: string): string | null {
   if (!roleMemorySelectorEnabled()) return null;
-  const source = readMemorySourceFile();
+  const source = readMemorySourceFile(project);
   if (!source?.importId) return null;
   if (source.source === "delegatus") return source.importId;
   return memorySyncIntervalHours() > 0 ? source.importId : null;
 }
 
 /** A curator pass admitted outside Delegatus mode: an import batch of the synced import. */
-export function syncCurationOpen(importId: string | null | undefined): boolean {
-  const source = readMemorySourceFile();
-  return !!importId && source?.source === "engines" && curatableImportId() === importId;
+export function syncCurationOpen(importId: string | null | undefined, project?: string): boolean {
+  const source = readMemorySourceFile(project);
+  return !!importId && source?.source === "engines" && curatableImportId(project) === importId;
 }
 
 /** When the next sync may run, from the durable record alone. */

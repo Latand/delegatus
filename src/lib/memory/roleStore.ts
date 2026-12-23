@@ -18,9 +18,9 @@ import { initializeStateCollections, SqliteStateCollection, stateCollectionsInit
 import { appendRule as appendWithPolicy, archivedRule, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
-import { engineMemoryOff } from "./source";
-import { curationRevision, curationView, machinePassAuthority, passIsLive } from "./curation/store";
-import { holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite, revertedCuratorRewrites } from "./roleViewSource";
+import { engineMemoryOff, projectMemoryTrialOpen } from "./source";
+import { curationRevision, curationView, machinePassAuthority, passForConversationAuthority, passIsLive, projectOnlyCuration } from "./curation/store";
+import { holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleScopeRowKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite, revertedCuratorRewrites } from "./roleViewSource";
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeKind, scopeProject, scopeRole } from "./roleScopes";
 import type { ProfileRulesView } from "./profile";
 import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
@@ -152,7 +152,7 @@ function scopeResolver(): (scope: string) => string {
 
 /** Local scopes plus the receiving role's public swarm scope, in render order. */
 export function readableScopes(project: string, roleId: string | null): string[] {
-  return [...(roleId ? [roleScope(project, roleId), crossProjectRoleScope(roleId), ...(swarmRulesEnabled() && SWARM_ROLE_IDS.some(role => role === roleId) ? [swarmScope(roleId)] : [])] : []), projectScope(project), MACHINE_SCOPE];
+  return [...(roleId ? [roleScope(project, roleId), crossProjectRoleScope(roleId), ...(swarmRulesEnabled(project) && SWARM_ROLE_IDS.some(role => role === roleId) ? [swarmScope(roleId)] : [])] : []), projectScope(project), MACHINE_SCOPE];
 }
 
 export class RoleMemoryRefusal extends Error {
@@ -167,6 +167,13 @@ export const isRoleMemoryDeferralReason = (reason: string | null | undefined): b
 /** Opaque token carried with a staged first message to its final dispatcher. */
 export function roleMemoryRevisionToken(): string {
   return crypto.createHash("sha256").update(storedLessonRevision()).digest("hex");
+}
+
+export function movedScopeKeysForProject(project: string): string[] {
+  const canonical = canonicalProject(project);
+  return projectAliasKeys(canonical).filter(alias => alias !== canonical).flatMap(alias => [
+    `project:${alias}`, ...roleScopeRowKeys(`s:role:${alias}:`).map(key => key.slice(2)),
+  ]);
 }
 
 /** Joins every scope row stored under a project key that has since moved
@@ -269,7 +276,7 @@ export function learnedRulesSnapshot(project: string, roleId: string | null, max
       ? [{ scope: row.scope, revision: row.revision, revisionScope: row.revisionScope ?? row.scope }] : []);
     return { scope, revisions, rules: leavingOrder(active).reverse() };
   });
-  const rendered = renderLearnedRulesSelection(scopes, maxBytes, { ...(reader ? { reader } : {}), engineMemoryOff: engineMemoryOff() });
+  const rendered = renderLearnedRulesSelection(scopes, maxBytes, { ...(reader ? { reader } : {}), engineMemoryOff: engineMemoryOff({ project }) });
   return { block: rendered.block, scopes: scopes.map(({ scope, revisions }) => ({ scope, revisions })),
     rules: rendered.rules.map(rule => ({ id: rule.id, hash: crypto.createHash("sha256").update(rule.rule).digest("hex") })),
     entries: rendered.rules.map(rule => [scopes.findIndex(scope => scope.scope === resolve(rule.scope)), rule.id, crypto.createHash("sha256").update(rule.rule).digest("hex")] as [number, string, string]),
@@ -479,15 +486,34 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
   const project = canonicalProject(input.source.project);
   if (project === "*" || Number(input.lessons.length > 0) + Number(input.rewrite !== undefined) + Number(input.none !== null) + Number(input.problem !== undefined) !== 1
     || input.lessons.length > MAX_LESSONS_PER_ATTEMPT || input.lessons.some(lesson => !["role", "project", "machine"].includes(lesson.scope))) throw new RoleMemoryRefusal("LESSON_INVALID", "give exactly one of none, rewrite, lesson or problem for a concrete project");
-  joinMovedScopes(now);
   const lessonScope = (lesson: LessonInput) => lesson.scope === "machine" ? MACHINE_SCOPE
     : lesson.scope === "project" ? projectScope(project)
     : roleScope(project, lesson.role ?? input.source.roleId!);
+  const curatorCorrection = input.correction && input.source.roleId === "curator";
+  const restrictedProject = () => {
+    const conversationId = "conversationId" in input.source && typeof input.source.conversationId === "string" ? input.source.conversationId : null;
+    const pass = curatorCorrection && conversationId ? passForConversationAuthority(conversationId) : null;
+    if (pass && projectOnlyCuration(pass)) return canonicalProject(pass.project);
+    return projectMemoryTrialOpen(project) ? project : null;
+  };
+  const checkLessonScopes = (rewriteTarget: RoleMemoryRow | null) => {
+    const owner = restrictedProject();
+    if (owner && (owner !== project || input.lessons.some(lesson => scopeProject(lessonScope(lesson)) !== owner)
+      || (rewriteTarget?.kind === "rule" && scopeProject(canonicalScope(rewriteTarget.scope)) !== owner))) {
+      throw new RoleMemoryRefusal("LESSON_WRONG_LEVEL", curatorCorrection ? "this curator can write only this project's rules" : "this trial allows writes only to this project's rules");
+    }
+    return owner;
+  };
+  const rewriteKey = input.rewrite ? `r:${input.rewrite.id}` : null;
+  const owner = checkLessonScopes(rewriteKey ? roleMemoryCollection()?.get(rewriteKey) ?? null : null);
+  joinMovedScopes(now, owner || curatorCorrection ? () => movedScopeKeysForProject(project) : undefined);
   const rewriteScopes = readableScopes(project, input.source.roleId);
   const legatusScope = crossProjectRoleScope("legatus");
   const policyScopes = input.source.origin === "operator" ? [...rewriteScopes, legatusScope] : rewriteScopes;
-  const basePolicy = retentionPolicy(project, input.rewrite ? policyScopes : input.lessons.map(lessonScope));
+  const basePolicy = retentionPolicy(project, input.rewrite
+    ? policyScopes.filter(scope => !owner || scopeProject(scope) === owner) : input.lessons.map(lessonScope));
   const result = roleMemoryCollection(true)!.boundedPatch(4096, (tx) => {
+    checkLessonScopes(rewriteKey ? tx.get(rewriteKey) : null);
     const requested = input.request ? tx.get(requestKey(input.request.pipelineId, input.request.stageId, input.request.attempt)) : null;
     const request = requested?.kind === "request" ? requested : null;
     if (input.request && !request) throw new RoleMemoryRefusal("LESSON_NOT_REQUESTED", "this stage attempt was not asked for a lesson");
@@ -858,7 +884,7 @@ export function projectProfileView(project: string, now = Date.now()): ProfileRu
     projectScope(context.canonical), MACHINE_SCOPE];
   const basis = activeProfileBasis(wanted);
   const scopes: ProfileRulesView["scopes"] = wanted.map(scope => ({ scope, kind: scopeKind(scope), roleId: scopeRole(scope), active: basis.get(scope)! }));
-  if (swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
+  if (swarmRulesEnabled(context.canonical)) for (const role of SWARM_ROLE_IDS) {
     scopes.push({ scope: swarmScope(role), kind: "swarm", roleId: role,
       active: swarmRulesForRole(role).map(({ id, changedAt }) => ({ id, changedAt })) });
   }
@@ -876,14 +902,14 @@ export function projectProfileView(project: string, now = Date.now()): ProfileRu
 }
 
 /** Production readers yield between bounded history slices on cold and revised views. */
-export async function projectViewAsync(project: string, now = Date.now()): Promise<RoleMemoryProjectView> {
-  return withViewerOperation("role-memory.view", () => projectViewAsyncMemo(project, now));
+export async function projectViewAsync(project: string, now = Date.now(), projectOnly = false): Promise<RoleMemoryProjectView> {
+  return withViewerOperation("role-memory.view", () => projectViewAsyncMemo(project, now, undefined, undefined, projectOnly));
 }
 
 /** A curator needs the rule evidence and scope revision independently of the
  * operator panel's retained passes, sweep counts and scheduling state. */
-export async function curatorScopeViews(project: string, scope: string | null, now: number, signal?: AbortSignal): Promise<ScopeView[]> {
-  return (await projectViewAsyncMemo(project, now, scope, signal)).scopes;
+export async function curatorScopeViews(project: string, scope: string | null, now: number, signal?: AbortSignal, projectOnly = false): Promise<ScopeView[]> {
+  return (await projectViewAsyncMemo(project, now, scope, signal, projectOnly)).scopes;
 }
 
 type ProfileBasisMemo = { stamp: string; bytes: number; value: ProfileRulesView };
@@ -925,19 +951,17 @@ function projectViewContext(project: string, now: number, allowCachedView = true
   // File settings can change independently of SQLite.
   // A relocated settings store has its own SQLite authority.
   const settingsDatabase = path.join(path.dirname(settingsFile), "state.sqlite");
-  const swarm = swarmRulesEnabled();
-  const guard = `${roleViewVersion()}:${settingsDatabase === file ? "" : stateDatabaseSignature(settingsDatabase)}:${[projectStoreSignature("project-aliases.json", path.dirname(file)), ...[path.join(path.dirname(file), "memory-source.json"), settingsFile].map(fileStamp)].join("|")}:${process.env.LLV_ROLE_MEMORY}:${swarm}`;
+  const swarm = swarmRulesEnabled(canonical);
+  const enabled = roleMemoryEnabled(canonical);
+  const guard = `${roleViewVersion()}:${settingsDatabase === file ? "" : stateDatabaseSignature(settingsDatabase)}:${[projectStoreSignature("project-aliases.json", path.dirname(file)), fileStamp(settingsFile)].join("|")}:${process.env.LLV_ROLE_MEMORY}:${swarm}:${enabled}`;
   const memo = allowCachedView ? projectViews.get(memoKey) : undefined;
   if (memo?.guard === guard && now >= memo.from && now < memo.until) {
     projectViews.delete(memoKey); projectViews.set(memoKey, memo);
-    return { canonical, file, memoKey, guard, enabled: roleMemoryEnabled(), version: () => ({ stamp: "", other: "", memoryRevision: undefined }), hit: timedProjectView(memo.value, now) };
+    return { canonical, file, memoKey, guard, enabled, version: () => ({ stamp: "", other: "", memoryRevision: undefined }), hit: timedProjectView(memo.value, now) };
   }
-  const enabled = roleMemoryEnabled();
-  // The selector tells the kill switch from the engines position, which the view names apart.
-  const selector = roleMemorySelectorEnabled();
   const version = (): ProjectViewVersion => {
     const memoryRevision = roleMemoryCollection()?.revision();
-    const ruleInputs = `${databaseFileIdentity(file)}:${enabled}:${selector}:${swarmRulesEnabled()}:${JSON.stringify(projectAliasSnapshot().aliases)}`;
+    const ruleInputs = `${databaseFileIdentity(file)}:${roleMemoryEnabled(canonical)}:${roleMemorySelectorEnabled()}:${swarmRulesEnabled(canonical)}:${JSON.stringify(projectAliasSnapshot().aliases)}`;
     const other = curatorScope === undefined
       ? `${ruleInputs}:${curationRevision()}:${JSON.stringify(effectiveCurationSetting(readSeatTickSettings(canonical)))}` : ruleInputs;
     return { memoryRevision, other, stamp: `${other}|memory:${memoryRevision}` };
@@ -960,12 +984,13 @@ function projectViewMemo(project: string, now: number): RoleMemoryProjectView {
   return buildProjectView(context, now, buildRevision, all);
 }
 
-async function projectViewAsyncMemo(project: string, now: number, curatorScope?: string | null, signal?: AbortSignal): Promise<RoleMemoryProjectView> {
+async function projectViewAsyncMemo(project: string, now: number, curatorScope?: string | null, signal?: AbortSignal, projectOnly = false): Promise<RoleMemoryProjectView> {
   signal?.throwIfAborted();
   const context = projectViewContext(project, now, true, curatorScope);
   if (context.hit) return context.hit;
-  if (curatorScope === undefined) joinMovedScopes();
-  else await waitForStateLock("memory.curation-scope-succession", joinMovedScopes, { signal });
+  const join = () => joinMovedScopes(undefined, projectOnly ? () => movedScopeKeysForProject(context.canonical) : undefined);
+  if (curatorScope === undefined) join();
+  else await waitForStateLock("memory.curation-scope-succession", join, { signal });
   const buildRevision = context.version();
   const all = await projectViewRowsCooperatively(context.canonical, curatorScope, signal);
   return performanceSpans.sync("memory.project-view", () => buildProjectView(context, now, buildRevision, all, curatorScope));
@@ -1011,7 +1036,7 @@ function buildProjectView(context: ReturnType<typeof projectViewContext>, now: n
       active: active.map(render), left: left.map(render),
     };
   });
-  if (curatorScope === undefined && swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
+  if (curatorScope === undefined && swarmRulesEnabled(canonical)) for (const role of SWARM_ROLE_IDS) {
     const active = swarmRulesForRole(role);
     scopes.push({ scope: swarmScope(role), kind: "swarm", roleId: role, revision: 0, chars: scopeChars(active), bound: SWARM_ROLE_BOUND, addedToday: 0,
       active: active.map(row => ({ ...view(row, now, rulesById, 0), fresh: false, awaitingCuration: false })), left: [] });
