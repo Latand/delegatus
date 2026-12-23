@@ -20,6 +20,10 @@ import path from "node:path";
  * with the case that must NOT change — a project whose pool allows the target,
  * and a migration that NAMES its target, which is a control and is carried out.
  *
+ * A message moves nothing by itself while the conversation's own account has
+ * room, with a binding or without one. An engine-wide switch the operator made
+ * reaches inactive conversations through its own record.
+ *
  * Account and project names here are invented.
  */
 
@@ -253,6 +257,7 @@ test("the lazy active-account migration draws the same boundary as the engine dr
      forbidden on simply stays where it is, still running, still sendable. */
   const { store, ids } = registryWith([ATLAS, ORION]);
   store.setEngineRouting("codex", TARGET);
+  quota(store, ORIGIN_ACCOUNT, 100);
   bind([{ project: ORION, accountId: "carrier-south" }]);
 
   store.requestConversationMigrationToActiveAccount(ids.get(ATLAS)! as never);
@@ -282,17 +287,100 @@ test("the lazy active-account migration refuses a damaged record instead of read
   expect(queuedTargets(store, ids)).toEqual({ [ATLAS]: null });
 });
 
-test("a project with no binding migrates exactly as it always did, on both paths", () => {
-  /* The record is absent, which is the state every project is in until someone
-     configures one, and both paths must be byte for byte what they were. */
+test("an automatic engine drain moves every project with no binding", () => {
   const drained = registryWith([ATLAS, ORION]);
   drain(drained.store, "auto");
   expect(queuedTargets(drained.store, drained.ids)).toEqual({ [ATLAS]: TARGET, [ORION]: TARGET });
+});
 
-  const lazy = registryWith([ATLAS]);
-  lazy.store.setEngineRouting("codex", TARGET);
-  lazy.store.requestConversationMigrationToActiveAccount(lazy.ids.get(ATLAS)! as never);
-  expect(queuedTargets(lazy.store, lazy.ids)).toEqual({ [ATLAS]: TARGET });
+/** One send per conversation, as message admission asks. */
+function sendToEach(store: Registry, ids: Map<string, string>): void {
+  for (const id of ids.values()) store.requestConversationMigrationToActiveAccount(id as never);
+}
+
+for (const binding of ["unbound", "bound"] as const) {
+  test(`${binding}: a message leaves a conversation on its account until that account is confirmed full`, () => {
+    const { store, ids } = registryWith([ATLAS]);
+    if (binding === "bound") bind([ORIGIN_ACCOUNT, TARGET].map((accountId) => ({ project: ATLAS, accountId })));
+    store.setEngineRouting("codex", TARGET);
+    /* An account nobody has sampled is not confirmed full. */
+    sendToEach(store, ids);
+    expect(queuedTargets(store, ids)).toEqual({ [ATLAS]: null });
+    quota(store, ORIGIN_ACCOUNT, 60);
+    sendToEach(store, ids);
+    expect(queuedTargets(store, ids)).toEqual({ [ATLAS]: null });
+    expect(store.readOnlySnapshot().migrationIntents).toEqual({});
+
+    const full = registryWith([ATLAS]);
+    full.store.setEngineRouting("codex", TARGET);
+    quota(full.store, ORIGIN_ACCOUNT, 100);
+    sendToEach(full.store, full.ids);
+    expect(queuedTargets(full.store, full.ids)).toEqual({ [ATLAS]: TARGET });
+  });
+}
+
+function operatorSwitch(store: Registry, targetId = TARGET, scope: "active" | "all" = "active") {
+  return store.commitMigrationIntent({ engine: "codex", targetId, origin: "manual", scope,
+    requestId: `switch-${crypto.randomUUID()}`, expectedRevision: store.engineRouting("codex").revision });
+}
+
+for (const mode of ["off", "sqlite"] as const) {
+  test(`${mode}: an engine-wide switch reaches hosted conversations at once and inactive ones with their next message`, () => {
+    const filename = path.join(SANDBOX, `switch-${crypto.randomUUID()}.json`);
+    const store = new AgentRegistry(filename, undefined, undefined, { sqliteMode: mode });
+    const inactive = observation(ATLAS, ORIGIN_ACCOUNT);
+    const busy = { ...observation(ORION, ORIGIN_ACCOUNT), turn: { state: "busy" as const, source: "empty" as const, terminalAt: null } };
+    const hosted = observation("project-vega", ORIGIN_ACCOUNT);
+    store.reconcileConversations([inactive, busy, hosted]);
+    store.upsert({ key: { engine: "codex", sessionId: "hosted-session" }, artifactPath: hosted.path, cwd: "/checkouts/vega",
+      accountId: ORIGIN_ACCOUNT, status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+    const idOf = (row: { path: string }) => store.conversationForPath(row.path)!.id;
+
+    operatorSwitch(store);
+    expect(store.conversation(idOf(busy))?.migration).toMatchObject({ targetId: TARGET, phase: "waiting-turn" });
+    expect(store.conversation(idOf(hosted))?.migration).toMatchObject({ targetId: TARGET, phase: "requested" });
+    expect(store.conversation(idOf(inactive))?.migration).toBeNull();
+
+    /* A conversation that starts after the switch was placed by room, so the
+       switch says nothing about it. */
+    const later = observation("project-lyra", ORIGIN_ACCOUNT);
+    store.reconcileConversations([later]);
+
+    /* The record outlives the process that wrote it. */
+    const reopened = new AgentRegistry(filename, undefined, undefined, { sqliteMode: mode });
+    expect(reopened.requestConversationMigrationToActiveAccount(idOf(later)).migration).toBeNull();
+    expect(reopened.requestConversationMigrationToActiveAccount(idOf(inactive)).migration)
+      .toMatchObject({ targetId: TARGET, phase: "requested" });
+  });
+}
+
+test("a conversation that changed account after the switch stays on the account it was given", () => {
+  const { store, ids } = registryWith([ATLAS]);
+  operatorSwitch(store);
+  const pathname = store.conversation(ids.get(ATLAS)! as never)!.generations.at(-1)!.path;
+  store.reconcileConversations([{ ...observation(ATLAS, "carrier-south"), path: pathname }]);
+  sendToEach(store, ids);
+  expect(queuedTargets(store, ids)).toEqual({ [ATLAS]: null });
+});
+
+test("a stopped engine-wide switch moves no inactive conversation", async () => {
+  const { store, ids } = registryWith([ATLAS]);
+  const intent = operatorSwitch(store);
+  await store.stopMigrationIntent(intent.id);
+  sendToEach(store, ids);
+  expect(queuedTargets(store, ids)).toEqual({ [ATLAS]: null });
+});
+
+test("choosing another default account ends a switch still waiting for messages", () => {
+  const { store, ids } = registryWith([ATLAS]);
+  operatorSwitch(store);
+  /* Choosing the same default again changes nothing. */
+  store.setEngineRouting("codex", TARGET);
+  expect(store.engineRouting("codex").switchOnMessage).toBeDefined();
+  store.setEngineRouting("codex", "carrier-south");
+  store.setEngineRouting("codex", TARGET);
+  sendToEach(store, ids);
+  expect(queuedTargets(store, ids)).toEqual({ [ATLAS]: null });
 });
 
 /**
