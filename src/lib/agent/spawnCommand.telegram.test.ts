@@ -9,7 +9,7 @@ import { Database } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
 import { NextRequest } from "next/server";
 
-import { AgentRegistry } from "./registry";
+import { AgentRegistry, setAgentRegistryForTests } from "./registry";
 import { beginLegacySpawnFixture } from "./registryTestFixtures";
 import { executeSpawnRequest, type SpawnCommandDependencies } from "./spawnCommand";
 import { clearTelegramConnection, deleteTelegramSession, readTelegramSession, saveTelegramSession, writeTelegramConnection, TELEGRAM_CONNECTOR_TOKEN_ENV, type StoredTelegramConnection } from "@/lib/telegram/sessionStore";
@@ -22,6 +22,7 @@ import { telegramMcpUrl } from "@/lib/telegram/packaging";
 import { stopTelegramConnector } from "@/lib/telegram/connector";
 import { asRelease, endConnectorProcess, releaseTakeover, startConnectorFromRelease } from "@/lib/telegram/fixtures/releaseConnector";
 import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE } from "@/lib/runtime/telegramConnectorEnv";
+import { telegramWithheld } from "@/lib/runtime/telegramAuthority";
 import { executeOrchestratorRotation, executeOrchestratorSeatRequest, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
 import { defaultModelFor } from "@/lib/agent/models";
 import { SUPPORTED_CODEX_VERSIONS } from "@/lib/accounts/codexVersions";
@@ -34,6 +35,8 @@ import type { Member } from "@/lib/team/contract";
 import { mintSession, MEMBER_COOKIE } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
+import { admitConversationMember } from "@/lib/team/authorship";
+import { damageStoredSeatRecord } from "@/lib/orchestrator/seatStoreFixture";
 import { ensureOperatorSpawnCapability } from "./operatorCapability";
 import { internalServiceHeaders, setCallerConversationResolverForTests } from "./operatorAuthority";
 
@@ -1271,3 +1274,104 @@ for (const state of ROTATION_STATES) for (const engine of ["claude", "codex"] as
     expect(registry.spawnReceiptForClientAttempt(attempt)?.error ?? "").not.toContain("elegram");
     connected();
   }));
+
+type Team = { owner: Member; teammate: Member; token: string };
+/** The owner's root in a project a teammate shares; its host is gone. */
+async function withSharedOwnerRoot(engine: "claude" | "codex",
+  run: (team: Team, root: { conversationId: string; artifactPath: string; project: string }) => Promise<void>): Promise<void> {
+  const originalState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(sandbox, `shared-${crypto.randomUUID()}`);
+  resetTeamStoreForTests();
+  try {
+    await withRegistryMode("sqlite", async () => {
+      setAgentRegistryForTests(registry);
+      const token = connected();
+      const store = teamStore();
+      const at = "2026-01-01T00:00:00.000Z";
+      const person = (id: string, role: Member["role"]): Member => {
+        const member: Member = { id, name: id, role, status: "active", color: "teal", telegram: null, createdAt: at, createdBy: "claim", revokedAt: null };
+        store.insertMember(member);
+        return member;
+      };
+      const owner = person("m_owner", "owner"), teammate = person("m_teammate", "member");
+      const project = projectForCwd(cwd)!;
+      const { workspace } = createWorkspace(store, owner, { id: `w_${"e".repeat(32)}`, name: "Project", projects: [project] });
+      store.putWorkspaceMember(workspace.id, teammate.id, "member", owner.id, at);
+      const cookie = `${MEMBER_COOKIE}=${mintSession(store, owner.id, "telegram", { surface: "desktop", browser: "chrome" }).value}`;
+      const { receipt } = await launch(engine, null, undefined, {}, undefined, undefined, { cookie });
+      const sessionId = crypto.randomUUID(), artifactPath = path.join(sandbox, `${sessionId}.jsonl`);
+      fs.writeFileSync(artifactPath, "{}\n");
+      expect(registry.settleSpawn(receipt!.launchId, { key: { engine, sessionId }, artifactPath, cwd, accountId: `${engine}-test`,
+        status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null }).kind).toBe("settled");
+      expect(storedServers(receipt!.conversationId)).toEqual(["viewer", "telegram"]);
+      await run({ owner, teammate, token }, { conversationId: receipt!.conversationId, artifactPath, project });
+    });
+  } finally {
+    setAgentRegistryForTests(null);
+    resetTeamStoreForTests();
+    process.env.LLV_STATE_DIR = originalState;
+  }
+}
+const storedServers = (id: string) => registry.conversation(id as `conversation_${string}`)!.generations.at(-1)!.launchProfile.mcpServers;
+
+for (const engine of ["claude", "codex"] as const) test(`a teammate's message wakes the owner's ${engine} agent without Telegram, and the owner's next one brings it back`,
+  async () => withSharedOwnerRoot(engine, async ({ owner, teammate, token }, root) => {
+    const wake = async (member: Member) => {
+      admitConversationMember({ kind: "member", memberId: member.id }, root.conversationId);
+      const probe = deferredLaunch(engine, token, undefined, undefined, true);
+      await sendToGoneHost(engine, root, probe);
+      expect(probe.evidence.reachedEngine).toBe(true);
+      expect(storedServers(root.conversationId)).toEqual(["viewer", "telegram"]);
+      return { token: probe.evidence.tokenPresent, server: Boolean(probe.evidence.telegramDefinition) };
+    };
+    expect(await wake(teammate)).toEqual({ token: false, server: false });
+    expect(await wake(owner)).toEqual({ token: true, server: true });
+    /* Every start asks this question; an unreadable seat record withholds. */
+    const withheld = () => telegramWithheld(id => registry.conversation(id as `conversation_${string}`), root.conversationId);
+    expect(withheld()).toBe(false);
+    damageStoredSeatRecord();
+    expect(withheld()).toBe(true);
+  }));
+
+test("an unreadable team store starts the owner's agent without Telegram", async () => withSharedOwnerRoot("claude", async ({ token }, root) => {
+  resetTeamStoreForTests();
+  const directory = path.join(process.env.LLV_STATE_DIR!, "team");
+  for (const file of fs.readdirSync(directory)) fs.writeFileSync(path.join(directory, file), "not a database");
+  const probe = deferredLaunch("claude", token);
+  await sendToGoneHost("claude", root, probe);
+  expect(probe.evidence).toMatchObject({ reachedEngine: true, tokenPresent: false, telegramDefinition: undefined });
+}));
+
+test("a member cannot seat the owner's Telegram conversation, and a seat bound earlier starts without it", async () => withSharedOwnerRoot("claude", async ({ owner, teammate, token }, root) => {
+  const mandates: string[] = [];
+  const deps = { ...seatLaunchDependencies("claude", deferredLaunch("claude", null)),
+    resolveProject: (project: string) => ({ project, displayName: project }),
+    deliver: async (message: { conversationId: string }) => { mandates.push(message.conversationId); return { ok: true as const, outcome: "delivered" as const }; },
+    conversationTarget: () => ({ kind: "eligible", conversationId: root.conversationId, path: root.artifactPath, cwd, project: root.project,
+      engine: "claude", model: defaultModelFor("claude") }) } as unknown as SeatCommandDependencies;
+  const designate = (member: Member, clientRequestId: string) => executeOrchestratorSeatRequest(
+    { project: root.project, clientRequestId, mandate: "Own it", conversationId: root.conversationId }, deps, null, { workspaceMemberId: member.id });
+  expect(await designate(teammate, "adopt-by-member")).toMatchObject({ status: 409, body: { code: "telegram_owner_required" } });
+  expect(mandates).toEqual([]);
+  expect(orchestratorSeatFor(root.project).active).toBeNull();
+
+  expect((await designate(owner, "adopt-by-owner")).status).toBe(200);
+  expect(mandates).toEqual([root.conversationId]);
+  const wake = async () => {
+    admitConversationMember({ kind: "member", memberId: owner.id }, root.conversationId);
+    const probe = deferredLaunch("claude", token);
+    await sendToGoneHost("claude", root, probe);
+    expect(probe.evidence.reachedEngine).toBe(true);
+    return probe.evidence.tokenPresent;
+  };
+  expect(await wake()).toBe(true);
+  /* A designation recorded before members were refused keeps its binding. */
+  const bound = beginOrchestratorSeatIntent({ project: root.project, mandate: "Own it", clientRequestId: "adopt-before-refusal", mode: "existing",
+    conversationId: root.conversationId, engine: "claude", model: defaultModelFor("claude"), promptVersion: null,
+    workspace: { memberId: teammate.id, workspaceId: `w_${"e".repeat(32)}` } });
+  expect(bound.kind).toBe("begun");
+  completeOrchestratorSeatIntent({ project: root.project, clientRequestId: "adopt-before-refusal", conversationId: root.conversationId,
+    path: root.artifactPath, accountId: null } as Parameters<typeof completeOrchestratorSeatIntent>[0]);
+  expect(orchestratorSeatFor(root.project).active?.workspace?.memberId).toBe(teammate.id);
+  expect(await wake()).toBe(false);
+}));

@@ -69,6 +69,7 @@ import { CodexAppServerHost } from "./codexAppServerHost";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { orphanWriterTree } from "./fixtures/orphanWriterTree";
 import { setTelegramLaunchRepairForTests } from "@/lib/telegram/launchReadiness";
+import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { clearTelegramConnection, deleteTelegramSession, saveTelegramSession, writeTelegramConnection, TELEGRAM_CONNECTOR_TOKEN_ENV } from "@/lib/telegram/sessionStore";
 
 class ObservedDeliveryHost extends FakeEngineHost {
@@ -6667,10 +6668,11 @@ test("a host raised at start reads its Telegram grant again before the token is 
   expect(startupTelegramGrantCheck(registry, { key, launchProfile: { mcpServers: ["viewer"] } } as never)).toBeUndefined();
 });
 
-for (const engine of ["claude", "codex"] as const) test(`a ${engine} host raised at start is refused when its Telegram grant is withdrawn while Telegram reconnects`, async () => {
+for (const engine of ["claude", "codex"] as const) for (const change of ["the grant is withdrawn", "a teammate writes", "the owner writes"] as const) test(`a ${engine} host raised at start re-reads who may use Telegram: ${change} while it reconnects`, async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-runtime-startup-telegram-"));
   const previousStateDirectory = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(directory, "state");
+  resetTeamStoreForTests();
   const registryPath = path.join(directory, "agent-registry.json");
   const registry = new AgentRegistry(registryPath, undefined, undefined, { sqliteMode: "off" });
   const home = path.join(directory, "account");
@@ -6706,7 +6708,16 @@ for (const engine of ["claude", "codex"] as const) test(`a ${engine} host raised
   record("error");
   const repair = { checks: 0 };
   setTelegramLaunchRepairForTests({
-    healthCheck: async () => { repair.checks += 1; withdraw(); record("connected"); },
+    healthCheck: async () => {
+      repair.checks += 1;
+      if (change === "the grant is withdrawn") withdraw();
+      else {
+        for (const role of ["owner", "member"] as const) teamStore().insertMember({ id: `m_${role}`, name: role, role, status: "active",
+          color: "teal", telegram: null, createdAt: "2026-01-01T00:00:00.000Z", createdBy: "claim", revokedAt: null });
+        teamStore().admitConversationMember(begun.receipt.conversationId, change === "a teammate writes" ? "m_member" : "m_owner");
+      }
+      record("connected");
+    },
     waitMs: 2_000,
     cooldownMs: 0,
   });
@@ -6745,14 +6756,20 @@ for (const engine of ["claude", "codex"] as const) test(`a ${engine} host raised
     setTelegramLaunchRepairForTests(null);
     deleteTelegramSession();
     clearTelegramConnection();
+    resetTeamStoreForTests();
     if (previousStateDirectory === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = previousStateDirectory;
     registry.close();
     fs.rmSync(directory, { recursive: true, force: true });
   }
   expect(repair.checks).toBe(1);
-  expect(refusal).toBe(TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH);
-  expect(reached).toEqual({ engine: false, tokenPresent: false });
+  if (change === "the grant is withdrawn") {
+    expect(refusal).toBe(TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH);
+    expect(reached).toEqual({ engine: false, tokenPresent: false });
+  } else {
+    expect(refusal).toBe("synthetic engine stopped after launch capture");
+    expect(reached).toEqual({ engine: true, tokenPresent: change === "the owner writes" });
+  }
 });
 
 /* docs/design/delivery-progress-and-drain.md, P19 and B2: startup's

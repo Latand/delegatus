@@ -143,6 +143,11 @@ export interface StructuredDeliveryQueuePort {
   settled?(operationId: string): boolean | Promise<boolean>;
   /** Synchronous live cutoff at the engine call, after all journal/health waits. */
   authorizeDispatch?(operationId: string, conversationId: string, origin?: MessageOrigin): void;
+  /** Whether this input may run on the host's current Telegram connector:
+      `restart` needs a host started without it, `refused` ends the input. */
+  telegramFence?(conversationId: string, origin?: MessageOrigin): "restart" | "refused" | null;
+  /** Release exactly this idle host, so the next pass starts another. */
+  releaseHost?(conversationId: string, host: EngineHost): Promise<void>;
   /** Durable caller attribution for background queue diagnostics. */
   diagnosticError?(...args: unknown[]): void;
   /** The writer claim that currently owns this conversation's structured host —
@@ -209,6 +214,10 @@ export interface StructuredDeliveryQueueTiming {
   readHedgeMs: number;
   now: () => number;
 }
+
+/** A teammate's input that met an engine started with the owner's Telegram and
+    could not wait for a restart. Nothing was written to the engine. */
+export const TELEGRAM_HELD_FOR_OWNER = "this agent is running with the owner's Telegram, so a teammate's input was not delivered; send it as a new message";
 
 /** An interrupt that found the host running no turn: nothing was written to the engine. */
 export const NO_RUNNING_TURN_REASON = "no-running-turn";
@@ -2466,6 +2475,35 @@ export class StructuredDeliveryQueue {
         }
         return true;
       }
+      const fencedHost = this.resolveHost(effect.conversationId);
+      const telegram = fencedHost && durableStatuses.get(effect.operationId)?.status !== "delivering"
+        && !(effect.kind === "native-queue" && (effect.action === "delete" || effect.action === "reorder"))
+        ? this.port.telegramFence?.(effect.conversationId, effect.origin) : null;
+      if (fencedHost && telegram === "refused") {
+        if (effect.kind === "native-queue") {
+          if (!await this.executeNative(effect, TELEGRAM_HELD_FOR_OWNER, lane)) return true;
+        } else await this.transitionUnlessSettled(effect.operationId, "failed", { reason: TELEGRAM_HELD_FOR_OWNER });
+        continue;
+      }
+      if (fencedHost && telegram === "restart") {
+        await releaseBatch("the host restarts without the owner's Telegram");
+        const facts = await this.checking(lane, effect, "reading the host state", () => this.readHealth(fencedHost));
+        const ended = facts.readable && (facts.value.status === "dead" || facts.value.status === "unhosted");
+        if (!facts.readable || !ended && !facts.value.idle) {
+          // The running turn is the owner's; the restart waits for its end.
+          this.noteWait(effect, "awaiting-turn", { wake: facts.readable ? "event" : "retry" });
+          blockRest("awaiting-turn");
+          if (facts.readable) this.renewTurnBoundary(effects.slice(index)); else this.retrySoon();
+          return true;
+        }
+        if (!ended) {
+          this.noteWait(effect, "recovering-host", { lane, detail: "the host restarts without the owner's Telegram" });
+          blockRest("awaiting-host");
+          await this.port.releaseHost?.(effect.conversationId, fencedHost);
+          this.retrySoon();
+          return true;
+        }
+      }
       if (effect.kind === "native-queue") {
         const admission = durableStatuses.get(effect.operationId);
         const startsWork = effect.action === "add" || effect.action === "start" || effect.action === "send-now";
@@ -4598,6 +4636,7 @@ export class StructuredDeliveryQueue {
         throw new StructuredAnswerError("attention changed before dispatch", "unavailable");
       }
       if (effect.kind === "answer") {
+        if (this.port.telegramFence?.(effect.conversationId)) throw new StructuredSendRefusedError(TELEGRAM_HELD_FOR_OWNER);
         hostCallStarted = true;
         await host.answer(effect.attentionId!, effect.resolution);
         await this.transitionUnlessSettled(effect.operationId, "answered");

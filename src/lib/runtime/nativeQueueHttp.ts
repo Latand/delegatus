@@ -9,7 +9,7 @@ import { agentRegistry, DeliveryReservationConflictError, type AgentRegistry, ty
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, refuseAnonymous, settleMessageAuthor, teamActor } from "@/lib/team";
-import { admitConversationMember } from "@/lib/team/authorship";
+import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
 import type { TeamActor } from "@/lib/team/contract";
 import { limitedImageReach } from "@/lib/team/workspaceRoute";
 import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
@@ -104,7 +104,7 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
       try { agentOrigin = agentMessageOrigin(agentRegistry().readOnlySnapshot(), person.conversationId); }
       catch { agentOrigin = { kind: "agent", role: "agent", conversationId: person.conversationId }; }
     }
-    body = { ...payload, origin: operatorBrowserRequest(request) ? { kind: "operator" } : agentOrigin };
+    body = { ...payload, origin: operatorBrowserRequest(request) ? personMessageOrigin(person) : agentOrigin };
     if (Array.isArray(payload.images) && payload.images.some((image) => image && typeof image === "object" && "base64" in image)) {
       const admitted = dependencies.admitImages(payload.images);
       if (admitted.error) return NextResponse.json({ error: admitted.error.error }, { status: admitted.error.status });

@@ -47,7 +47,7 @@ import {
 } from "./dependencies";
 import { recordDeliveryIngress } from "@/lib/runtime/deliveryProgress";
 import { noteConversationImages } from "@/lib/runtime/imageProjects";
-import { admitConversationMember } from "@/lib/team/authorship";
+import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
 import { recordedLegatusDelivery, type PrototypeRoundRef } from "@/lib/prototypeReview/legatusDelivery";
 import { currentSeat } from "@/lib/orchestrator/seatChannel";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
@@ -485,7 +485,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
     : sender.kind === "service" ? service.claim === "valid"
       ? requestedOrigin ?? { kind: "agent" as const, role: service.service }
       : API_CLIENT_ORIGIN
-    : { kind: "operator" as const });
+    : personMessageOrigin(sender));
   const operatorTarget = { pid, hasPid, filePath, conversationId };
   /* Stamped before the message is accepted, so the compare-and-clear below
      retires the set that was standing when the operator pressed send and

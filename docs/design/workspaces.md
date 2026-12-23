@@ -1007,6 +1007,17 @@ leaves the seat map, its launch marker (`workspace.fromMessage`) restores
 ordinary message-authority resolution. Ordinary conversations continue to use
 their launch binding or latest admitted member, including revocation checks.
 
+The owner's Telegram connector (the `telegram` MCP server and its token) follows
+the same authority at every host start: launch, message wake, boot re-host and
+account migration (`src/lib/runtime/telegramAuthority.ts`). A conversation whose
+current authority is a teammate, or cannot be read, starts without the server
+and the token. Its durable grant stays, so the next start the owner causes has
+both. An installation-owned seat keeps the connector whoever writes. An engine
+that already runs with the connector never takes a teammate's turn: once idle it
+is restarted without it. A teammate's answer to its open question is refused,
+and so is a teammate's queued message the owner has written after. A member
+cannot designate a conversation that holds the connector as their seat.
+
 `publish_prototype_review` and `read_prototype_review` also pass through their
 HTTP workspace fence. Taskless form routes resolve their project from the
 authenticated current seat. A current seat's exact keyed replay reads its

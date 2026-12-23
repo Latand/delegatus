@@ -73,7 +73,7 @@ import { assertViewerMcpTools } from "./viewerMcpLaunch";
 import { pendingPermissionFrom, pendingQuestionFrom, pendingToolUseFrom, type PendingPermissionRequest, type PendingQuestionRequest } from "./permissionRequests";
 import { NATIVE_MULTI_AGENT_DENY_FLAG } from "./hostActivityFlags";
 import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, runtimeImageStore } from "./runtimeImageStore";
-import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramLaunchGrant } from "./telegramConnectorEnv";
+import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramGrantCheck, type TelegramLaunchGrant } from "./telegramConnectorEnv";
 import {
   STRUCTURED_IMAGE_CAPABILITY,
   structuredContent,
@@ -513,7 +513,7 @@ export interface ClaudeStreamBrokerHostOptions {
   cleanMemory?: boolean;
   appendSystemPrompt?: string;
   mcpServers?: string[];
-  validateTelegramGrant?: () => void;
+  validateTelegramGrant?: TelegramGrantCheck;
   mcpStatePath?: string;
   readOnly?: boolean;
   /** Confine tools and network to Claude's engine-owned restricted boundary. */
@@ -1315,6 +1315,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private resolveReaped!: () => void;
   private readonly launchFlags: readonly string[];
 
+  telegramConnector = false;
+
   private constructor(
     child: ChildProcessWithoutNullStreams,
     identity: ClaudeSessionIdentity,
@@ -1608,6 +1610,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const host = new ClaudeStreamBrokerHost(child, { sessionId }, auth, {
       ...options, releaseCleanup: () => { relay?.close(); options.releaseCleanup?.(); },
     });
+    host.telegramConnector = telegram.mcpServers?.includes("telegram") === true;
     try {
       // The CLI can report background work while discovery is pending. Read the
       // earlier generations' ledger and the stored deliveries first, so the

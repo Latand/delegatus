@@ -1415,9 +1415,16 @@ async function runOrchestratorSeatRequest(
        binding. Otherwise a member's message stays message authority, and the
        adopted conversation is fenced by it before the mandate reaches it, so
        the fence also holds once it leaves the seat. */
-    const adoptedBinding = agentRegistry().conversation(target.conversationId as `conversation_${string}`)?.generations.at(-1)?.launchProfile?.workspace;
+    const adoptedProfile = agentRegistry().conversation(target.conversationId as `conversation_${string}`)?.generations.at(-1)?.launchProfile;
+    const adoptedBinding = adoptedProfile?.workspace;
     const inherited = seatWorkspace(project, admission, triggeredBy, null);
     const adopted = adoptedBinding && !adoptedBinding.fromMessage ? { ...inherited, fromMessage: false } : inherited;
+    /* The conversation was started with the owner's Telegram. A seat for
+       someone else starts its own agent, before anything is recorded here. */
+    if (adopted.principal && adoptedProfile?.mcpServers.includes("telegram")) {
+      return { status: 409, body: { error: "this conversation holds the installation owner's Telegram; start a new agent for this seat",
+        code: "telegram_owner_required", admission: "refused" } };
+    }
     if (adopted.principal && adopted.fromMessage) existingTeamStore()?.admitConversationMember(target.conversationId, adopted.principal.memberId);
     const begun = beginOrchestratorSeatIntent({
       assertOwner: admission?.assertOwner,

@@ -68,7 +68,7 @@ import { LIVE_CONTEXT_PLACEMENT_UNAVAILABLE } from "./injectionReasons";
 import { NATIVE_INJECT_CAPABILITY, NATIVE_QUEUE_CAPABILITY, NATIVE_TURN_PROFILE_CAPABILITY } from "./codexCapabilityFlags";
 import { withAgentConfigSandbox } from "./agentConfigSandbox";
 import { assertViewerMcpTools } from "./viewerMcpLaunch";
-import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramLaunchGrant } from "./telegramConnectorEnv";
+import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramGrantCheck, type TelegramLaunchGrant } from "./telegramConnectorEnv";
 import {
   normalizeVoiceDeliveries,
   streamingVoiceDelivery,
@@ -266,7 +266,7 @@ export interface CodexAppServerHostOptions {
   /** Enforce returned cwd identity for the cleaner's disposable workspace. */
   cleanerDiskWorkspace?: boolean;
   mcpServers?: string[];
-  validateTelegramGrant?: () => void;
+  validateTelegramGrant?: TelegramGrantCheck;
   /** Codex plugins granted to this session (issue #687). Empty or absent
       denies the plugin subsystem, which is the default for every session. */
   plugins?: readonly string[];
@@ -1472,6 +1472,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private activeFlags: string[] = [];
   /** The launch kept the Video Understanding app (codexVideoAppArgs). */
   private videoAppLaunched = false;
+  telegramConnector = false;
   /** Whether `codex_apps` lists `video_understanding.video_view`; read once, on the first video. */
   private videoToolPresence: Promise<boolean> | null = null;
   /** Image capability learned from `model/list`. An RPC fault leaves the
@@ -1721,6 +1722,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
     const provisional = new CodexAppServerHost(child, { threadId: threadId ?? "pending", path: null }, options);
     provisional.videoAppLaunched = videoApp;
+    // A reconnected process keeps the environment it was started with, which
+    // the durable grant bounds and this run's check cannot change.
+    provisional.telegramConnector = (options.socketOwner ? options.mcpServers : telegram.mcpServers)?.includes("telegram") === true;
     provisional.gateCheckRoot = child instanceof CodexSocketTransport
       ? socketGateCheckRoot({ endpoint: child.endpoint, process: { pid: child.pid,
         startIdentity: child.startIdentity, bootEpoch: child.bootEpoch } }, options.socketOwner ? undefined : gateCheckLaunchBinding)

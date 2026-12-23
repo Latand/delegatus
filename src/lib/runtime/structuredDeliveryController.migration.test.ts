@@ -19,6 +19,9 @@ import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { interruptionObligationDirectory, interruptionObligationStore } from "./interruptionObligations";
 import { accountManager } from "@/lib/accounts/manager";
+import { personMessageOrigin } from "@/lib/team/authorship";
+import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
+import { TELEGRAM_HELD_FOR_OWNER } from "./structuredDeliveryQueue";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -789,3 +792,54 @@ test("production applying switch bounds unreadable host checks while other sends
     expect(f.journal.operationResult("replacement")?.receipt.status).toBe("failed");
   } finally { await f.cleanup(); await silent.close(); }
 }, 20_000);
+
+test("a teammate's turn never runs on a host that holds the owner's Telegram", async () => {
+  const f = fixture();
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(f.root, "telegram-fence-state");
+  resetTeamStoreForTests();
+  const person = (role: "owner" | "member") => ({ kind: "member" as const, memberId: `m_${role}` });
+  for (const role of ["owner", "member"] as const) teamStore().insertMember({ id: `m_${role}`, name: role, role, status: "active",
+    color: "teal", telegram: null, createdAt: "2026-01-01T00:00:00.000Z", createdBy: "claim", revokedAt: null });
+  let turn: string | null = "owner-turn", released = 0;
+  const health = f.host.health.bind(f.host);
+  const connected = Object.assign(f.host, { telegramConnector: true });
+  f.host.health = async () => ({ ...await health(), status: turn ? "active" : "idle", activeTurnRef: turn });
+  f.host.release = async () => { released += 1; };
+  const restarted = Object.assign(new FakeEngineHost(), { onStateChange: () => () => {}, telegramConnector: false });
+  const write = (role: "owner" | "member", id: string) => {
+    teamStore().admitConversationMember(f.conversation.id, `m_${role}`);
+    f.journal.executeOperation({ kind: "send", operationId: id, idempotencyKey: id, conversationId: f.conversation.id,
+      text: id, policy: "queue", origin: personMessageOrigin(person(role)) });
+  };
+  const written = (host: FakeEngineHost) => host.ledger.writes.map(entry => entry.id);
+  const recover = async () => {
+    await publishStructuredDeliveryHost({ key: f.key, host: restarted });
+    return { target: null, path: f.conversation.generations[0]!.path, conversationId: f.conversation.id, spawned: true };
+  };
+  try {
+    await bindStructuredDeliveryQueue([{ key: f.key, host: connected }], { registry: f.registry, client: f.client,
+      hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0, recover });
+    /* The owner's turn is running: the teammate waits and nothing is stopped. */
+    write("member", "teammate-waits");
+    await kickStructuredDeliveryQueue();
+    expect([written(connected), released]).toEqual([[], 0]);
+    /* The owner writes before that turn ends. The host stays the owner's, and
+       the teammate's words end with a reason instead of running on it. */
+    write("owner", "owner-next");
+    turn = null;
+    await kickStructuredDeliveryQueue();
+    expect([written(connected), released]).toEqual([["owner-next"], 0]);
+    expect(f.journal.operationResult("teammate-waits")?.receipt).toMatchObject({ status: "failed", reason: TELEGRAM_HELD_FOR_OWNER });
+    /* A teammate's message to the idle host restarts it first. */
+    write("member", "teammate-restarts");
+    for (let pass = 0; pass < 20 && !written(restarted).length; pass += 1) await kickStructuredDeliveryQueue();
+    expect(released).toBe(1);
+    expect(written(connected)).toEqual(["owner-next"]);
+    expect(written(restarted)).toEqual(["teammate-restarts"]);
+  } finally {
+    await f.cleanup();
+    resetTeamStoreForTests();
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+  }
+});

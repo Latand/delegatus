@@ -72,7 +72,9 @@ import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapabi
 import { readConfirmedSendEvidence } from "./confirmedSend";
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
-import { StructuredDeliveryQueue, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
+import { StructuredDeliveryQueue, TELEGRAM_HELD_FOR_OWNER, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
+import type { MessageOrigin } from "./messageOrigin";
+import { telegramWithheld } from "./telegramAuthority";
 import { deliveryProgressStore, type DeliveryProgressSink, type DeliveryProgressStore } from "./deliveryProgress";
 import { cancelDeliveryWakeForKick, DeliveryHostPage, DeliveryWake } from "./deliveryWake";
 import { DeliveryEffectPages } from "./deliveryEffectPages";
@@ -1057,6 +1059,20 @@ export async function bindStructuredDeliveryQueue(
       throw new StructuredSendRefusedError("Codex paid-credit guard reached; continue on an allowed account with capacity");
     }
   };
+  /* A teammate's turn never runs on an engine that holds the owner's Telegram.
+     Asked before a hand-over, where the queue can restart the host, and again
+     at the write, where the answer may have changed. */
+  const telegramFence = (conversationId: string, origin?: MessageOrigin): "restart" | "refused" | null => {
+    if (!hostResolver(registry, hosts)(conversationId)?.telegramConnector) return null;
+    const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
+    if (telegramWithheld(lookup, conversationId)) return "restart";
+    return origin?.teammate && telegramWithheld(lookup, conversationId, true) ? "refused" : null;
+  };
+  const assertTelegramFence = (conversationId: string, origin?: MessageOrigin) => {
+    const fence = telegramFence(conversationId, origin);
+    if (fence === "refused") throw new StructuredSendRefusedError(TELEGRAM_HELD_FOR_OWNER);
+    if (fence) throw new StructuredDispatchDeferredError("the host restarts without the owner's Telegram first");
+  };
   setSeatChannelNativeWithdrawal((conversationId, operationId) => withdrawNativeSeatMessage(conversationId, operationId, client, nativeQueueExecutor));
   const currentHostClaim = structuredHostClaim(registry);
   const nativeQueueExecutor = new NativeQueueExecutor({
@@ -1070,6 +1086,7 @@ export async function bindStructuredDeliveryQueue(
       if (verdict.kind === "revoked") throw new StructuredSendRefusedError(verdict.reason);
       if (verdict.kind === "unknown") throw new StructuredDispatchDeferredError(verdict.reason);
       if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) throw new StructuredSendRefusedError(LEGATUS_ACCESS_CHANGED);
+      assertTelegramFence(conversationId, origin);
       authorizeAccountDispatch(conversationId, operationId);
     },
     dispatchRefused: async (conversationId, operationId, reason) => {
@@ -1402,7 +1419,14 @@ export async function bindStructuredDeliveryQueue(
           || sendFailureWarningSuppressed(registry, operationId);
       },
       diagnosticError: (...args: unknown[]) => spawnDiagnosticErrorForRegistry(registry, ...args),
+      telegramFence,
+      releaseHost: async (conversationId, host) => {
+        const generation = registry.conversation(conversationId as ViewerConversationId)?.generations.at(-1);
+        const engine = registry.conversation(conversationId as ViewerConversationId)?.engine;
+        if (engine && generation) await releaseStructuredDeliveryHost({ engine, sessionId: generation.id }, host);
+      },
       authorizeDispatch: (operationId: string, conversationId: string, origin) => {
+        assertTelegramFence(conversationId, origin);
         if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) {
           const recipient = seatRecipient(conversationId);
           if (recipient.kind === "unknown") throw new StructuredDispatchDeferredError(recipient.reason);
