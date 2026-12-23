@@ -47607,6 +47607,8 @@ describe("start a pipeline from a conversation", () => {
       /* ⌘/Ctrl+Enter and Esc are told where a keyboard is: on the board, never on the phone. */
       const keysHint = page.locator('[data-draft-message="p-export:builder"] .draft-acts .hint.keys').first();
       expect(await keysHint.isVisible()).toBe(!phone(combo));
+      /* On the desktop the note stands on the card behind the agent window: its column scrolls to it before it is measured. */
+      if (!phone(combo)) await page.locator('[data-draft-start-note="blocked"]').first().evaluate((element) => element.scrollIntoView({ block: "center" }));
       await shot("editing", ['[data-draft-save="p-export:builder"]', '[data-draft-start-note="blocked"]'], ['[data-draft-save="p-export:builder"]', '[data-draft-cancel="p-export:builder"]']);
       /* 5. Another client changed the message first: the conflict says so. */
       await page.evaluate((prompt) => { (window as unknown as { evidence: { changeStageBeforeNextPatch: unknown } }).evidence.changeStageBeforeNextPatch = { pipelineId: "p-export", stageId: "builder", prompt }; }, `{{task}}\n\n${THEIRS[combo.locale]}`);
