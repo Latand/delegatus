@@ -5,7 +5,7 @@
  */
 import { NextRequest, NextResponse } from "next/server";
 
-import { LinkError, projectLinkStates } from "@/lib/links/client";
+import { LinkError, linkErrorDetail, projectLinkStates } from "@/lib/links/client";
 import { cancelProposal, listProposals, proposalView, startLinkProposal } from "@/lib/links/linkProposals";
 import { peerRows } from "@/lib/links/protocol";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
@@ -40,7 +40,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const proposal = await startLinkProposal({ url: body.url, name: body.name, projects: projects as string[], source: { kind: "operator" } });
     return answer({ proposal: proposalView(proposal) });
   } catch (error) {
-    return answer({ error: error instanceof LinkError ? error.code : "unreachable", ...(error instanceof LinkError && error.detail ? { detail: error.detail } : {}) }, 409);
+    return answer({ error: error instanceof LinkError ? error.code : "unreachable", ...linkErrorDetail(error) }, 409);
   }
 }
 

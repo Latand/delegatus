@@ -160,7 +160,7 @@ export async function agentLinksPOST(request: NextRequest, source: AgentLinksWor
   } catch (error) {
     if (error instanceof PrototypeError && error.status === 403) error = new Refusal("not_permitted", 403);
     const code = error instanceof Refusal || error instanceof LinkError ? error.code : "links_unavailable";
-    return NextResponse.json({ error: (error instanceof LinkError ? labelRefusalText(code, error.detail) : null) ?? MESSAGES[code] ?? "Linked installs are unavailable.", code },
+    return NextResponse.json({ error: (error instanceof LinkError ? labelRefusalText(code, error.detail, error.ownLabel) : null) ?? MESSAGES[code] ?? "Linked installs are unavailable.", code },
       { status: error instanceof Refusal ? error.status : error instanceof LinkError ? 409 : 503 });
   }
 }

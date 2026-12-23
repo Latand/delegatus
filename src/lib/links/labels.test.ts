@@ -8,7 +8,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-link-labels-"));
 const previous = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = root;
 const { labelHolder, labelKey, labelRefusalText, settleLabel } = await import("./labels");
-const { machineName } = await import("./handoff");
+const { machineName, PARENTHESES } = await import("./handoff");
 const { atomicWrite, readGrants, readPeers, writeGrants, writePeers } = await import("./state");
 const { refreshGrantLabel, refreshPeerLabel } = await import("./protocol");
 
@@ -57,6 +57,21 @@ test("a label keeps an id in parentheses only when it is the machine's own", () 
   expect(settleLabel({ install: PEER, label: "Harbor (cccccccc)" }, undefined)).toEqual({ label: "Harbor" });
 });
 
+test("every character that reads as a parenthesis counts as one", () => {
+  const like = (wanted: string) => Array.from({ length: 0x110000 }, (_, code) => code).filter((code) => code < 0xd800 || code > 0xdfff)
+    .map((code) => String.fromCodePoint(code)).filter((char) => char.normalize("NFKC") === wanted);
+  const [open, close] = [like("("), like(")")];
+  expect([open, close].map((forms) => forms.includes("\ufe59") || forms.includes("\ufe5a"))).toEqual([true, true]);
+  expect([...PARENTHESES].sort()).toEqual([...open, ...close].sort());
+  for (const [index, left] of open.entries()) {
+    const right = close[index]!, forged = `Harbor ${left}cccccccc${right}`;
+    expect([left, machineName(forged, PEER)]).toEqual([left, "Harbor"]);
+    // Without the id it is the plain name, and clashes as that name does.
+    expect([left, settleLabel({ install: OTHER, label: "Quarry" }, `Harbor ${left}aaaaaaaa${right}`)]).toEqual([left, { label: "Harbor (cccccccc)", labelClash: { reported: "Harbor", holder: "Harbor (bbbbbbbb)" } }]);
+    expect(machineName(`Office ${left}2nd floor${right}`, PEER)).toBe(`Office ${left}2nd floor${right}`);
+  }
+});
+
 test("a clash names the other machine: this one, a peer or a grant, never the machine itself", () => {
   expect(labelHolder(" DEPOT ", PEER)).toBe("depot (aaaaaaaa)");
   expect(labelHolder("harbor", OTHER)).toBe("Harbor (bbbbbbbb)");
@@ -68,6 +83,7 @@ test("a clash names the other machine: this one, a peer or a grant, never the ma
   writePeers({ v: 1, peers: [{ ...peer(PEER, "Harbor"), state: "revoked" }] });
   expect(labelHolder("harbor", OTHER)).toBeNull();
   expect(labelRefusalText("label-taken", "depot (aaaaaaaa)")).toContain("depot (aaaaaaaa)");
+  expect(labelRefusalText("own-label-taken", "work.example.test", "depot")).toContain("This machine's name, depot, is already used by work.example.test");
   expect(labelRefusalText("unreachable", undefined)).toBeNull();
 });
 

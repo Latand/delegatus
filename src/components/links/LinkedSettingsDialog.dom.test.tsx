@@ -683,3 +683,41 @@ for (const where of ["propose", "failed proposal", "code"] as const) test(`a ref
   expect(own()).toBeNull();
   expect(document.querySelector("[data-linked-renamed]")!.textContent).toBe(en("links.ownNameSaved", { name: "Quarry" }));
 });
+
+for (const locale of ["en", "uk"] as const) for (const where of ["propose", "failed proposal", "code"] as const) test(`a machine with no saved name is shown the name that was refused (${where}, ${locale})`, async () => {
+  setLocale(locale);
+  const taken = { error: "own-label-taken", detail: "work.example.test", ownLabel: "DEPOT" };
+  serve({ status: 200, body: {} }, { links: { ...view("ok", false, null), self: null }, connect: { status: 409, body: taken } });
+  const waiting = { id: "proposal-1", url: "https://work.example.test", host: "work.example.test", match: "ABCD-EFGH", status: "waiting", expiresAt: 0, projects: [], source: "operator", confirmUrl: "https://work.example.test/links/authorize" };
+  const answered = globalThis.fetch;
+  let proposals: object[] = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input), method = init?.method ?? "GET";
+    if (!url.startsWith("/api/links/connect")) return answered(input as never, init);
+    if (method === "GET") return Response.json({ proposals });
+    if (method === "DELETE") { proposals = [{ ...waiting, status: "failed", confirmUrl: undefined, ...taken }]; return Response.json({ removed: false }); }
+    if (where !== "failed proposal") return Response.json(taken, { status: 409 });
+    proposals = [waiting];
+    return Response.json({ proposal: waiting });
+  }) as typeof fetch;
+  (dom as unknown as { open: () => unknown }).open = () => null;
+  await mount();
+  const form = where === "code" ? document.querySelector('[data-linked-code="connect"] form')! : panel("connect").querySelector("form")!;
+  const inputs = form.querySelectorAll("input");
+  await type(inputs[0]!, "https://work.example.test");
+  if (where === "code") await type(inputs[1]!, "AAAA");
+  await act(async () => { form.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event); });
+  await settle();
+  // The link failed while the operator still saw it waiting; the next read brings that.
+  if (where === "failed proposal") await click(document.querySelector("[data-linked-propose-cancel]")!);
+  const alert = document.querySelector(where === "propose" ? "[data-linked-propose-error]" : where === "code" ? "[data-linked-connect-error]" : '[data-linked-proposal="failed"]')!;
+  expect(alert.textContent).toContain(translate(locale, "links.error.ownLabelTaken", { own: "DEPOT", name: "work.example.test" }));
+  const own = document.querySelector("[data-linked-own-name]")!;
+  expect(own.querySelector("input")!.value).toBe("DEPOT");
+  expect(own.querySelector("button")!.disabled).toBe(false);
+  // Clearing the field to type another name leaves it clear.
+  await type(own.querySelector("input")!, "");
+  await settle();
+  expect(own.querySelector("input")!.value).toBe("");
+  setLocale("en");
+});

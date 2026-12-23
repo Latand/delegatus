@@ -21,7 +21,11 @@ import { acceptSeatMessages, drainSeatMessages, messagesPending, seatMessagesPar
 import { linkStoreBusy, linkStoreStep, SYNC_BODY_BYTES, SYNC_LIMIT_HEADER, syncCause, syncDetail } from "./syncFailure";
 
 /** `detail` names the limit, field or cause behind `code`. */
-export class LinkError extends Error { constructor(readonly code: string, readonly detail?: string) { super(code); } }
+/** `ownLabel` is this machine's name, when the other one refused it. */
+export class LinkError extends Error { constructor(readonly code: string, readonly detail?: string, readonly ownLabel?: string) { super(code); } }
+/** What a refusal tells beside its code. */
+export const linkErrorDetail = (error: unknown): { detail?: string; ownLabel?: string } => error instanceof LinkError
+  ? { ...(error.detail ? { detail: error.detail } : {}), ...(error.ownLabel ? { ownLabel: error.ownLabel } : {}) } : {};
 /** Shared-list pages, task pages both ways and scans, bounded per sync. A sync
     that is still moving rows there ends and the next one continues. */
 const MAX_SYNC_CALLS = 1_000;
@@ -119,7 +123,7 @@ export async function connectPeer(input: { url: string; code: string; name?: str
     } catch (error) { if (error instanceof LinkError && error.code === "peer-open") throw error; }
   }
   const answer = await call(target, "/api/peer/v1/pair", "POST", { code: input.code, install: self.installId, label: self.label });
-  if (answer.status === 409 && answer.body.error === "label-taken") throw new LinkError("own-label-taken", target.url.host);
+  if (answer.status === 409 && answer.body.error === "label-taken") throw new LinkError("own-label-taken", target.url.host, self.label);
   if (answer.status !== 200) throw new LinkError(typeof answer.body.error === "string" ? answer.body.error : "not-delegatus");
   const remote = answer.body.install as { id?: unknown; label?: unknown } | undefined;
   const grant = answer.body.grant as { id?: unknown; token?: unknown; scopes?: unknown } | undefined;

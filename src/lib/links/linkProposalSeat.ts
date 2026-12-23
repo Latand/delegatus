@@ -85,7 +85,7 @@ export function linkProposalNotice(row: LinkProposal): string {
     : row.status === "refused" ? "the operator refused it on that machine."
       : row.status === "expired" ? "nobody confirmed in time. Call link_propose again to ask again."
         : row.status === "cancelled" ? "withdrawn."
-          : `failed (${row.error ?? "unknown"}).${labelRefusalText(row.error, row.detail)?.replace(/^/, " ") ?? ""}`;
+          : `failed (${row.error ?? "unknown"}).${labelRefusalText(row.error, row.detail, row.ownLabel)?.replace(/^/, " ") ?? ""}`;
   return `Link with ${host}: ${outcome}`;
 }
 

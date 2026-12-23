@@ -3,6 +3,7 @@ import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { agentRegistry } from "@/lib/agent/registry";
 import { deliverConversationMessage } from "@/lib/delivery";
 import { resolveOrchestratorRelay } from "@/lib/orchestrator/relay";
+import { PARENTHESES } from "@/lib/links/handoff";
 import { linkedSeatRelayMessageText } from "@/lib/orchestrator/relayText";
 import type { LinkedSeatOrigin } from "@/lib/runtime/messageOrigin";
 import { sendReceiptFor } from "@/lib/runtime/sendSettlement";
@@ -15,6 +16,7 @@ export function linkedSeatMessageLabel(label: string, fallback: string): string 
     .trim().replace(/^[/\\]+/, "").trim().slice(0, 120).trim() || fallback;
 }
 
+const ANY_PARENTHESIS = new RegExp(`[${PARENTHESES}]`, "g");
 /** The sender name every consumer reads (origin.project, the feed chip) must
  * name the source installation: its label and the first 8 characters of its
  * id, since two labels can read alike. The id is the only parenthesis: one in
@@ -23,7 +25,7 @@ export function linkedSeatMessageLabel(label: string, fallback: string): string 
  * name first. */
 export function linkedSeatAuthor(display: string, installationLabel: string, install: string): string {
   const id = ` (${install.slice(0, 8)})`;
-  const suffix = ` on ${installationLabel.replace(id, "").replace(/[()（）]/g, " ")}${id}`;
+  const suffix = ` on ${installationLabel.replace(id, "").replace(ANY_PARENTHESIS, " ")}${id}`;
   const project = linkedSeatMessageLabel(display, "Shared project").slice(0, Math.max(1, 120 - suffix.length)).trim() || "Shared project";
   return linkedSeatMessageLabel(`${project}${suffix}`, "Shared project on linked machine");
 }

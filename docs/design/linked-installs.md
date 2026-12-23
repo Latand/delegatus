@@ -2666,7 +2666,8 @@ letter case could not agree which of them should do a job.
 - **A label holds only what a reader can see.** Control characters, line
   separators, zero-width and other format characters go when a name is saved,
   read or received. "(8 hex characters)" is how this product writes an
-  authenticated id, so a label keeps that form only for its own machine's id.
+  authenticated id, so a label keeps that form only for its own machine's id,
+  whichever of the characters NFKC reads as parentheses it is written with.
 - **Labels are unique**, ignoring letter case, spaces and how a character is
   encoded, over this machine, its
   live links and its grants. A revoked link holds no name, so a reinstalled
@@ -2675,8 +2676,9 @@ letter case could not agree which of them should do a job.
 - **Where someone can answer, a clash is refused** and the refusal names the
   machine: saving this machine's name, proposing a link, connecting with a code
   and confirming a request. The connecting side answers with a name for the peer
-  (`label-taken`) or a new name for itself (`own-label-taken`), and the settings
-  window puts the field for that name under the refusal. The name typed while
+  (`label-taken`) or a new name for itself (`own-label-taken`, with the refused
+  name in `ownLabel`, since a machine that never saved one is named by its host),
+  and the settings window puts the field for that name under the refusal. The name typed while
   linking stays only while the peer's own name is taken here.
 - **A sync never fails on a clash.** The link takes the reported name with the
   first 8 characters of the installation id, and `labelClash` on the row records

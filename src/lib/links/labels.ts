@@ -53,8 +53,8 @@ export function settleLabel(row: { install: string; label: string; labelClash?: 
 }
 
 /** The English sentence for a refused label, for an agent; null for any other code. */
-export function labelRefusalText(code: string | undefined, detail: string | undefined): string | null {
+export function labelRefusalText(code: string | undefined, detail: string | undefined, ownLabel?: string): string | null {
   if (code === "label-taken") return `The other machine's name is already used here by ${detail ?? "another machine"}. Propose the link again with a different name for it.`;
-  if (code === "own-label-taken") return `This machine's name is already used by ${detail ?? "the other machine"} or a machine linked to it. Give this machine a different name in Linked installs, then propose the link again.`;
+  if (code === "own-label-taken") return `This machine's name${ownLabel ? `, ${ownLabel},` : ""} is already used by ${detail ?? "the other machine"} or a machine linked to it. Give this machine a different name in Linked installs, then propose the link again.`;
   return null;
 }

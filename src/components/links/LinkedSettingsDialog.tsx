@@ -29,6 +29,8 @@ type State = {
 type SharedState = { shared: { v: 1; all: boolean; projects: string[] }; known: { key: string; name: string }[]; states: { id: string; label: string; projects: { key: string; name: string; state: string }[] }[] };
 type PeerState = { peers: { id: string; label: string; url: string; state: string; error: string | null; detail?: string | null; lastCall: number | null }[] };
 type GrantState = { grants: { id: string; label: string; created: number; requests: number; today: number; sevenDays: number; lastUsed: number | null; lastCall?: number | null; state?: string; error?: string | null; detail?: string | null }[] };
+/** What a refusal of a name tells: whose it clashes with, and this machine's own when that is the one refused. */
+type Refusal = { detail?: string; ownLabel?: string };
 type Role = "accept" | "connect";
 type CodeState = { id: string; expiresAt: number; wrongAttempts: number; used: boolean; burned: boolean };
 
@@ -79,7 +81,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
   const { t } = useLocale();
   const [value, setValue] = useState<State | null>(null);
   const [address, setAddress] = useState("");
-  const [label, setLabel] = useState("");
+  const [typedLabel, setLabel] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // One error per source, so each answer shows where the action was taken.
   const [loadError, setLoadError] = useState(false);
@@ -87,10 +89,10 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
   const [selfError, setSelfError] = useState<string | null>(null);
   // The machine a refused name clashes with, per form.
   const [selfDetail, setSelfDetail] = useState<string | null>(null);
-  const [proposeDetail, setProposeDetail] = useState<string | null>(null);
+  const [proposeRefusal, setProposeRefusal] = useState<Refusal>({});
   const [renamed, setRenamed] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
-  const [connectDetail, setConnectDetail] = useState<{ detail: string | null; name: string }>({ detail: null, name: "" });
+  const [connectDetail, setConnectDetail] = useState<Refusal & { name: string }>({ name: "" });
   const [linkError, setLinkError] = useState<string | null>(null);
   const [codeError, setCodeError] = useState<string | null>(null);
   const [connectedTo, setConnectedTo] = useState<string | null>(null);
@@ -105,6 +107,9 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
   const [checking, setChecking] = useState(false);
   const [proposals, setProposals] = useState<ProposalView[]>([]);
   const [proposeError, setProposeError] = useState<string | null>(null);
+  // The first link attempt names a machine that had no saved name, so the
+  // refusal brings the name its field starts from.
+  const label = typedLabel ?? proposeRefusal.ownLabel ?? connectDetail.ownLabel ?? proposals.find((row) => row.ownLabel)?.ownLabel ?? "";
   const grantsAtMint = useRef<Set<string>>(new Set());
   const [now, setNow] = useState(() => Date.now());
   // Cached successes continue to age even when link metadata cannot be read.
@@ -155,7 +160,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
       if (!active) return;
       setValue(state);
       setAddress(state.self?.publicUrl ?? "");
-      setLabel(state.self?.label ?? "");
+      setLabel(state.self?.label ?? null);
       // The address is checked on opening; an answer from a while ago says nothing about today's proxy.
       const at = Date.parse(state.self?.check?.at ?? "");
       if (!state.self?.publicUrl || !state.keyOn || Date.now() - at < CHECK_STALE_MS) return;
@@ -189,8 +194,8 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
     setBusy(true); setProposeError(null); setNotice(null); setRenamed(false);
     try {
       const response = await fetch("/api/links/connect", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url: input.url, ...(input.name ? { name: input.name } : {}) }) });
-      const result = await response.json() as { proposal?: ProposalView; error?: string; detail?: string };
-      if (!response.ok || !result.proposal) { setProposeDetail(result.detail ?? null); setProposeError(result.error ?? "unavailable"); return null; }
+      const result = await response.json() as Refusal & { proposal?: ProposalView; error?: string };
+      if (!response.ok || !result.proposal) { setProposeRefusal(result); setProposeError(result.error ?? "unavailable"); return null; }
       const proposal = result.proposal;
       setProposals((rows) => [...rows.filter((row) => row.id !== proposal.id && row.url !== proposal.url), proposal]);
       return proposal.confirmUrl ?? null;
@@ -242,8 +247,8 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
     setBusy(true); setConnectError(null); setConnectedTo(null); setLinkError(null); setNotice(null); setRenamed(false);
     try {
       const response = await fetch("/api/links/peers", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) });
-      const result = await response.json() as { peer?: { label?: string }; error?: string; detail?: string };
-      if (!response.ok) { setConnectError(result.error ?? "unavailable"); setConnectDetail({ detail: result.detail ?? null, name: input.name || input.url }); await refresh().catch(() => {}); return; }
+      const result = await response.json() as Refusal & { peer?: { label?: string }; error?: string };
+      if (!response.ok) { setConnectError(result.error ?? "unavailable"); setConnectDetail({ detail: result.detail, ownLabel: result.ownLabel, name: input.name || input.url }); await refresh().catch(() => {}); return; }
       setConnectedTo(result.peer?.label ?? input.name ?? input.url);
       await refresh().catch(() => {});
     } catch { setConnectError("unavailable"); }
@@ -459,7 +464,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
             <section className="space-y-2" aria-label={t("links.propose.title")}>
               <h4 className="text-body font-semibold text-primary">{t("links.propose.title")}</h4>
               <p className="text-ui text-muted">{t("links.propose.body")}</p>
-              <LinkProposeForm busy={busy} error={proposeError} detail={proposeDetail} ownName={ownName} proposals={proposals} onPropose={propose} onCancel={(id) => void withdraw(id)} />
+              <LinkProposeForm busy={busy} error={proposeError} detail={proposeRefusal.detail} ownLabel={proposeRefusal.ownLabel} ownName={ownName} proposals={proposals} onPropose={propose} onCancel={(id) => void withdraw(id)} />
             </section>
             <details className="mt-5 space-y-4 border-t border-border pt-3" data-linked-code="connect" open={connectError !== null || connectedTo !== null || undefined}>
               <summary className="flex min-h-11 cursor-pointer items-center text-ui font-semibold text-secondary">{t("links.codeFallback")}</summary>
@@ -471,7 +476,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
               <LinkStep n={2} title={t("links.connectStep.step2")}>
                 <p className="text-ui text-muted">{t("links.connectStep.step2Body")}</p>
                 <LinkConnectForm busy={busy} onConnect={(input) => void connect(input)} />
-                {connectError ? <p role="alert" data-linked-connect-error={connectError} className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{SYNC_ERRORS.has(connectError) ? peerErrorMessage(t, connectError, connectDetail.name, connectDetail.detail) : connectErrorMessage(t, connectError, connectDetail.detail)}</p> : null}
+                {connectError ? <p role="alert" data-linked-connect-error={connectError} className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{SYNC_ERRORS.has(connectError) ? peerErrorMessage(t, connectError, connectDetail.name, connectDetail.detail) : connectErrorMessage(t, connectError, connectDetail.detail, connectDetail.ownLabel)}</p> : null}
                 {connectError === "own-label-taken" ? ownName : null}
               </LinkStep>
               <LinkStep n={3} title={t("links.connectStep.step3")} waiting={!connectedTo}>

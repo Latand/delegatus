@@ -793,7 +793,7 @@ export const en = {
   "links.error.unreachable": "Could not open that address from this machine. It must open from here: try it in this machine’s browser.",
   "links.error.version": "That install runs an older Delegatus without linked boards. Update Delegatus there, then make a new code.",
   "links.error.labelTaken": "The other machine’s name is already used here by {name}. Enter a different name for it and link again.",
-  "links.error.ownLabelTaken": "This machine’s name is already used by {name} or a machine linked to it. Save a different one below, then link again.",
+  "links.error.ownLabelTaken": "This machine is called {own}, and that name is already used by {name} or a machine linked to it. Save a different one below, then link again.",
   "links.ownName": "This machine’s name",
   "links.ownNameSave": "Save this name",
   "links.ownNameSaved": "This machine is now called {name}. Link again.",

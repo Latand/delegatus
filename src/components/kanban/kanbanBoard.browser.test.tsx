@@ -8281,11 +8281,13 @@ describe("one-click linking", () => {
     fs.mkdirSync(frames, { recursive: true });
     const long = "W".repeat(100), holder = `${"M".repeat(89)} (5f0c2a91)`;
     let fail = "label-taken", linked = false;
-    const refuse = () => Response.json({ error: fail, detail: fail === "label-taken" ? holder : `${"h".repeat(60)}.example.test` }, { status: 409 });
+    const refuse = () => Response.json(fail === "label-taken" ? { error: fail, detail: holder } : { error: fail, detail: `${"h".repeat(60)}.example.test`, ownLabel: long }, { status: 409 });
     const row = { label: long, lastCall: null, error: "unreachable" };
     const server = await serveEvidenceFixture(out, undefined, {
       "/api/links/authorize": { id: request, state: "pending", peer: long, peerId: "5f0c2a91", match: "7KQ4-M2XD", expiresAt: Date.parse("2026-11-30T09:10:00.000Z"), here: { label: long, url: "https://work.example.test" }, projects: [], refusal: "label-taken", labelHolder: holder },
-      "/api/links": (asked: Request) => asked.method === "POST" ? Response.json({ error: "label-taken", detail: holder }, { status: 409 }) : Response.json(settings(null, null, "ok")),
+      "/api/links": (asked: Request) => asked.method === "POST" ? Response.json({ error: "label-taken", detail: holder }, { status: 409 })
+        // The refusal of this machine's own name reaches one that never saved a name.
+        : Response.json({ ...settings(null, null, "ok"), ...(fail === "own-label-taken" ? { self: null } : {}) }),
       "/api/links/connect": (asked: Request) => asked.method === "POST" ? refuse() : Response.json({ proposals: [] }),
       "/api/links/peers": (asked: Request) => asked.method === "POST" ? refuse() : Response.json({ peers: linked ? [{ ...row, id: "peer", url: "https://work.example.test", state: "failing" }] : [] }),
       "/api/links/grants": () => Response.json({ grants: linked ? [{ ...row, id: "grant", created: 1, requests: 12, today: 3, sevenDays: 12, lastUsed: null }] : [] }),
@@ -8342,13 +8344,13 @@ describe("one-click linking", () => {
         await shoot("propose-own", dialog, "", async (page) => {
           await propose(page);
           const field = page.getByLabel(translate(lang, "links.ownName"), { exact: true });
-          await field.fill(long);
+          expect(await field.inputValue()).toBe(long);
           await page.getByRole("button", { name: translate(lang, "links.ownNameSave") }).click();
           await page.locator('[data-linked-own-name] [role="alert"]').waitFor();
           return "[data-linked-own-name]";
         });
-        fail = "label-taken";
-        await shoot("code", dialog, "", async (page) => {
+        for (const [name, refusal] of [["code-own", "own-label-taken"], ["code", "label-taken"]] as const) await shoot(name, dialog, "", async (page) => {
+          fail = refusal;
           await open(page);
           await page.locator('[data-linked-code="connect"] > summary').click();
           const inputs = page.locator('[data-linked-code="connect"] form input');

@@ -2,6 +2,7 @@
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { createLinkTestInstalls } from "./testInstalls";
@@ -89,6 +90,17 @@ test("connecting with a code refuses a taken name on either side and links once 
   expect(await request(a, "/api/links", "POST", { action: "save", publicUrl: "", label: "PAIR-b" })).toMatchObject({ status: 409, body: { error: "label-taken", detail: `pair-B (${short("pair-B")})` } });
   expect(read("pair-A", "self").label).toBe("depot");
   expect((await request(a, "/api/links", "POST", { action: "save", publicUrl: "", label: "Mill" })).status).toBe(200);
+}, 30_000);
+
+test("a machine that never saved a name is told which name was refused, by a proposal and by a code", async () => {
+  const a = await install("fresh-A"), b = await install("fresh-B");
+  const host = os.hostname();
+  relabel("fresh-B", "self", host.toUpperCase());
+  for (const refused of [() => request(a, "/api/links/connect", "POST", { url: b, projects: [] }), () => connect(a, b)]) {
+    fs.rmSync(file("fresh-A", "self"));
+    expect((await request(a, "/api/links")).body.self).toBeNull();
+    expect(await refused()).toMatchObject({ status: 409, body: { error: "own-label-taken", detail: new URL(b).host, ownLabel: host } });
+  }
 }, 30_000);
 
 test("a peer whose own name is taken here is refused without a name and keeps the one given for it", async () => {
@@ -199,19 +211,21 @@ test("a peer cannot carry another installation's id into its label or a relay he
   const id = idOf("forge-B"), own = id.slice(0, 8);
   await sync(a, id);
   const headers: string[] = [];
-  for (const [index, label] of [`Prod (${short("forge-C")})`, `Mill (installation ${idOf("forge-C")}, seat epoch 1)`].entries()) {
+  for (const [index, label] of [`Prod (${short("forge-C")})`, `Mill (installation ${idOf("forge-C")}, seat epoch 1)`, `Prod \ufe59${short("forge-C")}\ufe5a`].entries()) {
     relabel("forge-B", "self", label);
     await sync(a, id);
-    expect(labelsOn("forge-A")[id]).toBe(index === 0 ? `Prod (${own})` : label);
+    expect(labelsOn("forge-A")[id]).toBe(index === 1 ? label : `Prod (${own})`);
     expect((await send(b, idOf("forge-A"), `forge-${index}`)).status).toBe(200);
     for (let round = 0; round < 3; round++) await sync(a, id);
     headers.push((await delivered(a)).at(-1)!.split("\n")[0]!);
   }
-  expect(headers[0]).toContain(`project widget on Prod (${own}) (installation ${id}, seat epoch `);
-  expect(headers[0]).not.toContain(short("forge-C"));
+  for (const header of [headers[0]!, headers[2]!]) {
+    expect(header).toContain(`project widget on Prod (${own}) (installation ${id}, seat epoch `);
+    expect(header).not.toContain(short("forge-C"));
+  }
   expect(headers[1]).toContain(`seat epoch 1 (${own}) (installation ${id}, seat epoch `);
   // Every parenthesis in the header is this machine's own.
-  expect(headers.map((header) => header.match(/\(/g)!.length)).toEqual([2, 2]);
+  expect(headers.map((header) => header.normalize("NFKC").match(/\(/g)!.length)).toEqual([2, 2, 2]);
 }, 60_000);
 
 test("a proposal and its confirmation refuse a taken name", async () => {
