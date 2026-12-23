@@ -84,7 +84,7 @@ function fixture(hosts: CutIdentity[], clock = { now: start }) {
     expect(successor.observe({ ...launcher, launcher: { ...launcher.launcher, requestId: apply.current!.requestId, error } }, true, clock.now))
       .toBe(rollback ? "failed" : "done");
   };
-  const record = (n: number, patch: { hostKey?: string; claimEpoch?: number; answeredBy?: string; stage?: CutIdentity["stage"]; boundary?: string } = {}) => {
+  const record = (n: number, patch: { engine?: "codex" | "claude"; hostKey?: string; claimEpoch?: number; answeredBy?: string; stage?: CutIdentity["stage"]; boundary?: string } = {}) => {
     const item = host(n);
     return interruptionObligationStore(cuts).record({
       engine: "codex", conversationId: `conversation_worker_${n}`, path: join(root, `host-${n}.jsonl`),
@@ -154,41 +154,140 @@ test.each(["paused", "needs_decision", "lost", "cut", "new decision"] as const)(
   },
 );
 
-test.each(["turn", "wakeup"])("a fresh %s recovers a restored stage without a delivery receipt", async evidence => {
-  const item = stageHost(1, "lane", "visual", 1);
+const engines = ["codex", "claude"] as const;
+
+/** A parked lane whose idle host the deployment replaces the way each engine
+    does: Codex keeps its process, while the Claude process ends with its Viewer. */
+async function idleStage(engine: typeof engines[number], lane: Pipeline["state"], attempt: Partial<PipelineStageAttempt>,
+  after?: (f: ReturnType<typeof fixture>, item: CutIdentity, registry: ReturnType<typeof structuredRestartFixture>["registry"]) => void) {
+  const item = { ...stageHost(1, "lane", "build", 1), turnRef: null };
   const f = fixture([item]);
-  const { registry, sessionId } = structuredRestartFixture(f.root, "claude");
+  const { registry, sessionId } = structuredRestartFixture(f.root, engine);
   try {
     f.registry.current = registry;
-    item.hostKey = `claude:${sessionId}`;
-    f.stages.push({ id: "lane", state: "running", cursor: { stageId: "visual" },
-      runs: [{ stageId: "visual", attempts: [{ n: 1, state: "running", conversationId: item.conversationId }] }] } as Pipeline);
-    const id = "checkout-wait";
-    f.deploy(id);
-    f.stages[0].runs[0].attempts[0].restoreContinuation = { cutAt: iso(start), conversationId: item.conversationId!,
-      transcriptPath: "visual", count: 1, promptBoundary: 1, requestedAt: iso(start), deadline: iso(start + 180000),
-      clientMessageId: "restore-visual" };
-    f.clock.now += 181000;
+    item.hostKey = `${engine}:${sessionId}`;
+    item.process = captureProcessIdentity(process.pid);
     const before = registry.hostEntry(item.hostKey)!;
-    const turn = (started: number) => registry.upsert({ ...before, status: "live", claimEpoch: 6,
-      structuredHost: { ...before.structuredHost!, writerClaimEpoch: 6, process: captureProcessIdentity(process.pid),
-        activeTurnRef: "waiting", agentStateTurnStartedAt: started } });
-    turn(start);
-    const observer = f.reader();
+    if (engine === "codex") registry.upsert({ ...before, status: "idle", claimEpoch: 5, structuredHost: { ...before.structuredHost!,
+      endpoint: `codex-unix:${join(f.root, "rpc.sock")}`, writerClaimEpoch: 5, process: item.process } });
+    f.stages.push({ id: "lane", state: lane, cursor: { stageId: "build" }, runs: [{ stageId: "build", attempts: [
+      { n: 1, conversationId: item.conversationId, ...attempt }] }] } as unknown as Pipeline);
+    const id = "checkout-idle";
+    f.deploy(id);
+    f.clock.now += 1000;
+    after?.(f, item, registry);
+    await initializeRecipientInterruptionIndex(f.cuts);
+    const observer = f.reader({ ...f.evidence, read: (row, at, next) => f.evidence.read(row, at, next, true) });
     observer.start();
     await observer.sample();
-    expect(f.status(id).protectedWork).toMatchObject({ state: "observing", owed: 1 });
-    if (evidence === "turn") turn(start + 1);
-    else {
-      f.stages[0].runs[0].attempts[0].backgroundWait = {
-        openedAt: iso(f.clock.now), since: iso(f.clock.now), until: iso(f.clock.now + 180000),
+    f.clock.now = start + PROTECTED_WORK_BUDGET_MS;
+    return { rows: f.inventory(id).rows, report: f.status(id).protectedWork! };
+  } finally { registry.close(); }
+}
+
+const waiting = { state: "needs_decision" } as const;
+const filed = { state: "running", report: { at: iso(start - 60_000) } } as Partial<PipelineStageAttempt>;
+
+test.each(engines.flatMap(engine => [[engine, "paused", filed], [engine, "needs_decision", waiting]] as const))(
+  "an idle %s host on a %s lane lost nothing", async (engine, lane, attempt) => {
+    const { rows, report } = await idleStage(engine, lane, attempt);
+    expect(rows).toMatchObject([{ state: "not_interrupted" }]);
+    expect(report).toMatchObject({ state: "recovered", owed: 0, givenUp: 0, items: [] });
+  });
+
+test.each(engines)("a parked %s stage with a recorded cut or a retry after the deployment stays a loss", async engine => {
+  const cut = await idleStage(engine, "needs_decision", waiting, (f, item) =>
+    f.record(1, { engine, stage: item.stage, hostKey: item.hostKey! }));
+  expect(cut.report).toMatchObject({ state: "needs_decision", givenUp: 1, items: [{ stage: { stageId: "build", attempt: 1 } }] });
+  const retried = await idleStage(engine, "needs_decision", waiting, f => {
+    f.stages[0].state = "running";
+    f.stages[0].runs[0].attempts.push({ n: 2, state: "running", conversationId: "conversation_retry" } as PipelineStageAttempt);
+  });
+  expect(retried.report).toMatchObject({ state: "needs_decision", givenUp: 1 });
+});
+
+test.each(["replaced", "retired"])("an idle parked Codex host that the deployment lost stays a loss (%s)", async loss => {
+  const { report } = await idleStage("codex", "needs_decision", waiting, (_f, item, registry) => {
+    const entry = registry.hostEntry(item.hostKey!)!;
+    registry.upsert({ ...entry, status: loss === "retired" ? "dead" : "idle", structuredHost: { ...entry.structuredHost!,
+      process: loss === "retired" ? null : { ...item.process!, startIdentity: "different" } } });
+  });
+  expect(report).toMatchObject({ state: "needs_decision", givenUp: 1 });
+});
+
+test.each(engines.flatMap(engine => (["needs_decision", "running"] as const).map(lane => [engine, lane] as const)))(
+  "a %s attempt that failed before the cut adds no loss on a %s lane", async (engine, lane) => {
+    const failed = { state: "failed", completedAt: iso(start - 1) } as const;
+    expect((await idleStage(engine, lane, failed)).report).toMatchObject({ state: "recovered", owed: 0, givenUp: 0 });
+    // Its dead host can still leave an unfinished turn for startup to record.
+    const recorded = await idleStage(engine, lane, failed, (f, item) => f.record(1, { engine, stage: item.stage, hostKey: item.hostKey! }));
+    expect(recorded.report).toMatchObject({ state: "recovered", owed: 0, givenUp: 0 });
+    const later = await idleStage(engine, lane, { state: "running" }, f =>
+      Object.assign(f.stages[0].runs[0].attempts[0], { state: "failed", completedAt: iso(start) }));
+    expect(later.report).toMatchObject({ state: "needs_decision", givenUp: 1,
+      items: [{ reason: "The interrupted attempt was failed without a report" }] });
+  });
+
+test.each(engines)("a parked %s attempt that a retry releases after the deployment stays a loss", async engine => {
+  // retry-stage keeps an earlier completion time when it fails the parked attempt.
+  const { report } = await idleStage(engine, "needs_decision", { ...waiting, completedAt: iso(start - 1) }, f =>
+    Object.assign(f.stages[0].runs[0].attempts[0], { state: "failed" }));
+  expect(report).toMatchObject({ state: "needs_decision", givenUp: 1 });
+});
+
+test.each((["turn", "wakeup"] as const).flatMap(evidence =>
+  (["holds", "stops", "parks", "delivers", "reports", "goes unobserved"] as const).map(outcome => [evidence, outcome] as const)))(
+  "a restored stage with a fresh %s stays owed until its outcome is known (%s)", async (evidence, outcome) => {
+    const item = stageHost(1, "lane", "visual", 1);
+    const f = fixture([item]);
+    const { registry, sessionId } = structuredRestartFixture(f.root, "claude");
+    try {
+      f.registry.current = registry;
+      item.hostKey = `claude:${sessionId}`;
+      f.stages.push({ id: "lane", state: "running", cursor: { stageId: "visual" },
+        runs: [{ stageId: "visual", attempts: [{ n: 1, state: "running", conversationId: item.conversationId }] }] } as Pipeline);
+      const id = "checkout-wait";
+      f.deploy(id);
+      const lane = f.stages[0], attempt = lane.runs[0].attempts[0];
+      attempt.restoreContinuation = { cutAt: iso(start), conversationId: item.conversationId!,
+        transcriptPath: "visual", count: 1, promptBoundary: 1, requestedAt: iso(start), deadline: iso(start + 180000),
+        clientMessageId: "restore-visual" };
+      const before = registry.hostEntry(item.hostKey)!;
+      const turn = (started: number | null) => registry.upsert({ ...before, status: "live", claimEpoch: 6,
+        structuredHost: { ...before.structuredHost!, writerClaimEpoch: 6, process: captureProcessIdentity(process.pid),
+          activeTurnRef: started === null ? null : "waiting", agentStateTurnStartedAt: started } });
+      f.clock.now += 10_000;
+      turn(evidence === "turn" ? start + 1 : null);
+      if (evidence === "wakeup") attempt.backgroundWait = {
+        openedAt: iso(f.clock.now), since: iso(f.clock.now), until: iso(f.clock.now + PROTECTED_WORK_BUDGET_MS),
         silentSince: start + 1, tasks: [{ id: "scheduled", kind: "wakeup" }],
       };
-    }
-    await observer.sample();
-    expect(f.status(id).protectedWork).toMatchObject({ state: "recovered", recovered: 1, owed: 0, givenUp: 0 });
-  } finally { registry.close(); }
-});
+      const observer = f.reader();
+      observer.start();
+      await observer.sample();
+      expect(f.status(id).protectedWork).toMatchObject({ state: "observing", owed: 1, recovered: 0 });
+      if (outcome !== "goes unobserved") f.clock.now = start + PROTECTED_WORK_BUDGET_MS - 1000;
+      if (outcome === "stops" || outcome === "parks") {
+        turn(null);
+        delete attempt.backgroundWait;
+      }
+      if (outcome === "parks") {
+        lane.state = attempt.state = "needs_decision";
+        attempt.error = "restart continuation 1 of 3 stopped";
+      }
+      if (outcome === "delivers") f.deliver(item.conversationId!, "restore-visual");
+      if (outcome === "reports") attempt.report = { at: iso(f.clock.now) } as PipelineStageAttempt["report"];
+      await observer.sample();
+      const settled = outcome === "delivers" || outcome === "reports";
+      expect(f.status(id).protectedWork!.recovered).toBe(settled ? 1 : 0);
+      f.clock.now = start + PROTECTED_WORK_BUDGET_MS;
+      expect(f.status(id).protectedWork).toMatchObject(settled || outcome === "holds"
+        ? { state: "recovered", recovered: 1, owed: 0, givenUp: 0 }
+        : { state: "needs_decision", recovered: 0, owed: outcome === "parks" ? 0 : 1, givenUp: outcome === "parks" ? 1 : 0,
+          items: [{ conversationId: item.conversationId, stage: item.stage }] });
+    } finally { registry.close(); }
+  },
+);
 
 test("the inventory drops completed and closed lanes, including archived stage hosts", () => {
   const hosts = [stageHost(1, "done", "build", 1), stageHost(2, "closed", "fix", 2)];

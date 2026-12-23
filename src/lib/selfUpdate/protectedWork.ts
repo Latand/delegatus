@@ -10,10 +10,9 @@ import { fileToken } from "@/lib/state/cachedJsonFile";
 import { withFileTransactionAttempt } from "@/lib/state/fileTransaction";
 import { compactFile, handoffDirectory, mergeHandoff, pendingFile, pendingIds, readCompact,
   readPending, saveObservation, workAtDeadline } from "./protectedWorkStore";
-import { PROTECTED_WORK_BUDGET_MS, inventoryName, prepareWorkInventory, readInventory, summarizeInventory,
+import { PROTECTED_WORK_BUDGET_MS, SAMPLE_MS, inventoryName, prepareWorkInventory, readInventory, summarizeInventory,
   type CutIdentity, type WorkCutMode, type WorkInventory, type WorkRow } from "./protectedWorkInventory";
 
-const SAMPLE_MS = 10_000;
 const processState = process as typeof process & { __llvCheckoutWorkGeneration?: string };
 const generation = processState.__llvCheckoutWorkGeneration ??= randomUUID();
 export interface WorkEvidence {
@@ -25,7 +24,7 @@ export interface WorkEvidence {
   cutsFinal?(): boolean;
 }
 
-export type WorkObservation = Partial<Pick<WorkRow, "obligationId" | "watching" | "stage" | "owner" | "state" | "reason">>;
+export type WorkObservation = Partial<Pick<WorkRow, "obligationId" | "watching" | "stage" | "owner" | "state" | "reason">> & { working?: true };
 
 /** The dispatching process records demotion. Its first successor records
     startup recognition when the native launcher stopped the old Viewer directly. */
@@ -214,7 +213,7 @@ export class CheckoutWorkObserver {
       for (const id of pendingIds(this.dir)) {
         try {
           const remaining = await this.observe(id);
-          if (remaining !== null) delay = Math.min(delay, Math.max(1, remaining), SAMPLE_MS);
+          if (remaining !== null) delay = Math.min(delay, Math.max(1, remaining > 1000 ? remaining - 1000 : remaining), SAMPLE_MS);
         } catch (error) {
           delay = Math.min(delay, SAMPLE_MS);
           console.error("[protected work] observation deferred", { deploymentId: id, error });
@@ -247,8 +246,8 @@ export class CheckoutWorkObserver {
         if (this.now() >= deadline) return expire();
         if (row.state !== "owed") continue;
         try {
-          const evidence = this.evidence.read(row, cutAt, nextCutAt ?? Infinity, report.generation !== generation);
-          Object.assign(row, evidence);
+          const { working, ...evidence } = this.evidence.read(row, cutAt, nextCutAt ?? Infinity, report.generation !== generation);
+          Object.assign(row, evidence, { workingAt: working && this.now() });
         } catch { row.reason = "Recovery evidence is unavailable"; }
       }
       if (!report.discoveryOpen && report.rows.every(row => row.state !== "owed") && (this.evidence.cutsFinal?.() ?? true)) report.settledAt = new Date(this.now()).toISOString();
