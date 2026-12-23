@@ -36,10 +36,16 @@ const children = (pid: number): number[] => {
   } catch (error) { if (!gone(error)) throw error; }
   return [...result];
 };
+// Bytes after the last line break. The test process may still be writing
+// that line, so it waits here for its line break.
+let unfinished: Buffer = Buffer.alloc(0);
 const read = () => {
   // The writer appends each captured identity once. Retain the file position
   // so completed history cannot repopulate the live ownership set each tick.
-  for (const line of fs.readFileSync(input, "utf8").split("\n").filter(Boolean)) remember(JSON.parse(line));
+  const added = Buffer.concat([unfinished, fs.readFileSync(input)]);
+  const end = added.lastIndexOf("\n") + 1;
+  unfinished = added.subarray(end);
+  for (const line of added.toString("utf8", 0, end).split("\n").filter(Boolean)) remember(JSON.parse(line));
   if (!owned.size) return;
   const parents = process.platform === "linux" ? null : procBackend.ppidMap();
   // Only an identity already recorded from spawn can start a tree walk.
@@ -79,6 +85,13 @@ try {
     await Bun.sleep(100);
   }
   read();
+  // An identity that lacks only its line break is whole: own its process like
+  // any other. A shorter one names nothing that can be verified or ended.
+  if (unfinished.length) {
+    let whole: ProcessIdentity | undefined;
+    try { whole = JSON.parse(unfinished.toString("utf8")) as ProcessIdentity; } catch { /* Reported below. */ }
+    if (whole) { remember(whole); read(); }
+  }
   // A recorded process may still be leaving when its owner finishes: acting
   // on a teardown signal, or ending because it saw its owner go. Judge it
   // after the same bounded drain the cgroup check uses; a stop or deadline
@@ -113,11 +126,18 @@ try {
     while (!(interrupted && signal === "SIGTERM") && Date.now() < deadline && [...owned.values()].some(identity => processIdentityMayRun(identity))) await Bun.sleep(20);
     read();
   }
+  // The tests are over, so nobody will complete this line. Its process could
+  // still be running, and this guardian cannot say.
+  if (unfinished.length) {
+    const pid = /^\{"pid":(\d+),/.exec(unfinished.toString("utf8"))?.[1];
+    console.error(`owned test child guardian: ledger ends with an unfinished line (${unfinished.length} bytes, ${pid ? `pid ${pid}` : "no pid"}); a process it recorded may have survived`);
+  }
   if ([...owned.values()].some(identity => processIdentityMayRun(identity))) throw new Error("owned test child guardian could not end an owned process");
   if (recorded) {
+    if (unfinished.length) throw new Error("recorded child cleanup has an unfinished ledger line");
     if ([...owned.values()].some(identity => processIdentityMayRun(identity)))
       throw new Error("recorded child cleanup has an unverified identity");
     writeEnvelope(`${ledger}.cleanup.json`, { owner, complete: true, cancellation });
   }
-  process.exitCode = expired || (survivors.length && !stoppedAtLimit) ? 1 : 0;
+  process.exitCode = expired || unfinished.length || (survivors.length && !stoppedAtLimit) ? 1 : 0;
 } finally { stopTimer(); fs.closeSync(input); }

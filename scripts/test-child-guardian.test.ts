@@ -10,6 +10,9 @@ import { checkEnvironment } from "./gate-cache";
 import { isolatedEnvironment } from "./local-gate";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 import { portableFixture } from "./owned-runner.integration.fixture";
+import { buildManifest, custodyClock, descriptorDigest, identitySchema, physical, writeEnvelope } from "../src/lib/recordedChecks/wire";
+import { cpuOwnerIdentity } from "../src/lib/runtime/signalSandboxContext";
+import { ownedTestCleanupRefusal } from "./touched-test-output";
 
 const guardian = path.join(import.meta.dir, "test-child-guardian.ts");
 async function until(check: () => boolean) {
@@ -374,3 +377,83 @@ fs.readFileSync = function(file, ...args) {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+/** Starts a real guardian over a ledger that already ends mid-line. `cut`
+ * bytes of the worker's record are written; the caller adds the rest. */
+async function halfWritten(cut: (line: string) => number, env: Record<string, string> = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-half-line-"));
+  const ledger = path.join(root, "children.jsonl");
+  const worker = spawn("/bin/sleep", ["300"], { stdio: "ignore" }), bystander = spawn("/bin/sleep", ["300"], { stdio: "ignore" });
+  const identity = captureProcessIdentity(worker.pid!), other = captureProcessIdentity(bystander.pid!);
+  const line = JSON.stringify(identity) + "\n";
+  fs.writeFileSync(ledger, line.slice(0, cut(line)));
+  const monitor = spawn(process.execPath, [guardian, ledger, JSON.stringify(captureProcessIdentity(process.pid))], { env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+  let diagnostic = "", ready = false;
+  monitor.stderr!.on("data", value => { diagnostic += String(value); }); monitor.stdout!.on("data", () => { ready = true; });
+  const closed = new Promise<number | null>(resolve => monitor.once("close", resolve));
+  return {
+    ledger, worker, identity, other, rest: line.slice(cut(line)),
+    /** The guardian has read the ledger once, or it is gone. */
+    passed: () => until(() => ready || monitor.exitCode !== null),
+    finish: async () => { fs.writeFileSync(`${ledger}.done`, "done"); const code = await closed; return { code, diagnostic }; },
+    release: async () => {
+      await stopFixtureProcess(monitor); await stopFixtureProcess(worker); await stopFixtureProcess(bystander);
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+const half = (line: string) => Math.floor(line.length / 2);
+
+for (const leaves of [true, false]) test.skipIf(process.platform !== "linux")(`a ledger line completed after the guardian read half of it is one record (its process ${leaves ? "has left" : "stays"})`, async () => {
+  const f = await halfWritten(half);
+  try {
+    await f.passed();
+    fs.appendFileSync(f.ledger, f.rest);
+    if (leaves) await stopFixtureProcess(f.worker);
+    const { code, diagnostic } = await f.finish();
+    expect(code, diagnostic).toBe(leaves ? 0 : 1);
+    expect(diagnostic).not.toContain("SyntaxError");
+    expect(diagnostic).not.toContain("unfinished line");
+    // Completing the line loses nothing: a real leftover is named and ended.
+    expect(diagnostic.includes(`surviving owned processes: ${f.identity.pid}`), diagnostic).toBe(!leaves);
+    expect(processIdentityStatus(f.identity)).toBe("dead");
+    expect(processIdentityStatus(f.other)).toBe("alive");
+  } finally { await f.release(); }
+}, 15_000);
+
+for (const [kind, cut] of [["half", half], ["its line break missing", (line: string) => line.length - 1], ["no pid yet", () => 5]] as const) test.skipIf(process.platform !== "linux")(`a ledger that still ends with an unfinished line after the tests is reported (${kind})`, async () => {
+  const f = await halfWritten(cut);
+  try {
+    await f.passed();
+    const { code, diagnostic } = await f.finish();
+    expect(code, diagnostic).toBe(1);
+    expect(diagnostic).not.toContain("SyntaxError");
+    const refusal = ownedTestCleanupRefusal(diagnostic.split("\n").filter(line => line.includes("unfinished line")).join("\n"));
+    expect(refusal, diagnostic).toContain(kind === "no pid yet" ? "no pid" : `pid ${f.identity.pid})`);
+    // Only a whole identity proves which process the run started. A pid alone
+    // could belong to anyone by now, so that process is named and left alone.
+    expect(processIdentityStatus(f.identity)).toBe(kind === "its line break missing" ? "dead" : "alive");
+    expect(processIdentityStatus(f.other)).toBe("alive");
+  } finally { await f.release(); }
+}, 15_000);
+
+for (const completed of [true, false]) test.skipIf(process.platform !== "linux")(`a recorded run ${completed ? "confirms" : "never confirms"} cleanup from a ledger whose last line was ${completed ? "completed" : "left unfinished"}`, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-recorded-"));
+  fs.writeFileSync(path.join(directory, "source.ts"), "export {};\n");
+  const recorder = identitySchema.parse(cpuOwnerIdentity(process.pid));
+  const manifest = await buildManifest({ executionEnvironment: {}, cwd: directory, deadline: Date.now() + 600_000, executionMs: 600_000,
+    selection: ["source.ts"], configurationDigest: "a".repeat(64), roots: [{ directory, purpose: "evidence" }],
+    inputs: [{ root: directory, file: "source.ts" }], outputs: [{ root: directory, file: "result.txt" }], completion: { root: directory, file: "complete.json" } });
+  const immutable = { version: 1 as const, runId: "b".repeat(64), manifest, argv: ["bun", "test", "source.ts"], recorder,
+    directoryIdentity: physical(directory), startedAt: Date.now(), startedUptimeMs: custodyClock(), deadlineUptimeMs: manifest.deadlineUptimeMs };
+  writeEnvelope(path.join(directory, "descriptor.json"), { ...immutable, wrapper: null, descriptorDigest: descriptorDigest(immutable) });
+  const f = await halfWritten(half, { LLV_RECORDED_CHECK_DIRECTORY: directory, LLV_RECORDED_CHECK_ID: immutable.runId });
+  try {
+    await f.passed();
+    if (completed) { fs.appendFileSync(f.ledger, f.rest); await stopFixtureProcess(f.worker); }
+    const { code, diagnostic } = await f.finish();
+    expect(code, diagnostic).toBe(completed ? 0 : 1);
+    if (!completed) expect(diagnostic).toContain("ledger ends with an unfinished line");
+    expect(fs.existsSync(`${f.ledger}.cleanup.json`)).toBe(completed);
+  } finally { await f.release(); fs.rmSync(directory, { recursive: true, force: true }); }
+}, 15_000);
