@@ -1,6 +1,6 @@
 "use client";
 
-import { useWorkspaceMember } from "@/components/team/teamClient";
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -49,7 +49,7 @@ export const DRAIN_DECISION_EVENT = "llv:auto-drain-decision";
 /** `work: false` leaves out the work in progress, which only the dialog
     shows: a background reader then never starts the reading of it. */
 export function useSelfUpdateFeed(readOnly = false, work = true): Feed {
-  const member = useWorkspaceMember();
+  const member = useOwnerReadsWithheld();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [live, setLive] = useState<Live>("connecting");
   const [offline, setOffline] = useState(false);

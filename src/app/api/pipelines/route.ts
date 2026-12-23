@@ -1,8 +1,8 @@
-import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { briefWarningAnswer } from "@/lib/pipelines/briefWarnings";
 import { conversationWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { teamActor } from "@/lib/team/actor";
-import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { workspaceRoute } from "@/lib/team/workspaceRoute";
+import { workspaceRecords, type WorkspaceRecords } from "@/lib/team/workspaceRecords";
 import { NextRequest, NextResponse } from "next/server";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
@@ -59,8 +59,9 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<PipelinesRes
 }
 
 /** Backpressure keeps only the current encoded row while the client reads. */
-function pipelineListResponse(pipelines: readonly Pipeline[]): NextResponse<PipelinesResponse> {
+function pipelineListResponse(records: WorkspaceRecords, rows: readonly Pipeline[]): NextResponse<PipelinesResponse> {
   const encoder = new TextEncoder();
+  let pipelines = records.lanes(rows);
   let index = -1;
   let slice = performance.now();
   let cancelled = false;
@@ -75,7 +76,7 @@ function pipelineListResponse(pipelines: readonly Pipeline[]): NextResponse<Pipe
         if (index === -1) { index = 0; controller.enqueue(encoder.encode('{"pipelines":[')); }
         else if (index < pipelines.length) {
           controller.enqueue(withViewerOperation("pipelines.get", () =>
-            encoder.encode(`${index ? "," : ""}${JSON.stringify(publicProvisioningPipeline(pipelines[index++]!))}`)));
+            encoder.encode(`${index ? "," : ""}${JSON.stringify(records.lane(pipelines[index++]!))}`)));
         } else {
           pipelines = [];
           controller.enqueue(encoder.encode("]}"));
@@ -97,7 +98,7 @@ async function getPipelineList(req: NextRequest): Promise<NextResponse<Pipelines
     }, { status: 400 });
   }
   try {
-    if (params.size === 0) return pipelineListResponse(filterWorkspaceRows(requestWorkspaceScope(req), loadPipelinesForList()));
+    if (params.size === 0) return pipelineListResponse(workspaceRecords(req), loadPipelinesForList());
     const includeClosed = params.get("includeClosed") === "true" || params.get("includeClosed") === "1";
     const limit = params.has("limit") ? Number(params.get("limit")) : null;
     const pipelines = await loadPipelineListRecords({
@@ -106,7 +107,7 @@ async function getPipelineList(req: NextRequest): Promise<NextResponse<Pipelines
       includeClosed,
       limit: Number.isFinite(limit) ? limit : null,
     });
-    return await pipelineListResponse(filterWorkspaceRows(requestWorkspaceScope(req), pipelines));
+    return pipelineListResponse(workspaceRecords(req), pipelines);
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "pipeline registry unreadable" }, { status: 500 });
   }
@@ -201,7 +202,7 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
        release's controller; 202 says the record is not stored yet. */
     return NextResponse.json({
       ok: true,
-      pipeline: publicProvisioningPipeline(result.pipeline),
+      pipeline: workspaceRecords(req).lane(result.pipeline),
       ...(result.repositoryInitialization ? { repositoryInitialization: result.repositoryInitialization } : {}),
       ...(result.queued ? { queued: result.queued } : {}),
       ...(result.warnings?.length ? { warnings: result.warnings } : {}),

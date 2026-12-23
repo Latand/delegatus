@@ -96,7 +96,7 @@ test("filtered events keep a member connected without sending the withheld paylo
   const client = {
     waitEvents: async (cursor: number) => ({ reset: false, floorSeq: 0, events: [event(cursor + 1)] }),
   } as unknown as RuntimeHostClient;
-  const reader = runtimeEventStream(client, 0, new AbortController().signal, () => row => row.seq === 2).getReader();
+  const reader = runtimeEventStream(client, 0, new AbortController().signal, () => row => row.seq === 2 ? row : null).getReader();
   try {
     expect(new TextDecoder().decode((await reader.read()).value)).toBe("event: heartbeat\ndata: {}\n\n");
     expect(new TextDecoder().decode((await reader.read()).value)).toContain("id: 2\n");
@@ -154,7 +154,7 @@ test("SSE omits refused events while advancing the replay cursor past them", asy
     },
   } as unknown as RuntimeHostClient;
   const abort = new AbortController();
-  const reader = runtimeEventStream(client, 0, abort.signal, () => row => row.seq !== 2).getReader();
+  const reader = runtimeEventStream(client, 0, abort.signal, () => row => row.seq !== 2 ? row : null).getReader();
   try {
     const first = new TextDecoder().decode((await reader.read()).value);
     expect(first).toContain("id: 1\n");
@@ -177,7 +177,7 @@ test("SSE verifies authority once per replay batch after the host wait", async (
     if (waits === 2) live = false;
     return { reset: false, floorSeq: 0, events: [event(waits * 2 - 1), event(waits * 2)] };
   } } as unknown as RuntimeHostClient;
-  const reader = runtimeEventStream(client, 0, abort.signal, () => { scopes++; const admitted = live; return () => admitted; }).getReader();
+  const reader = runtimeEventStream(client, 0, abort.signal, () => { scopes++; const admitted = live; return row => admitted ? row : null; }).getReader();
   try {
     const first = new TextDecoder().decode((await reader.read()).value);
     const second = new TextDecoder().decode((await reader.read()).value);

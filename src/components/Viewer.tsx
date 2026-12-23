@@ -102,7 +102,7 @@ import { workingAgentCounts } from "./workingAgents";
 import { ProjectRail, RAIL_HIDDEN_STORAGE_KEY } from "./ProjectRail";
 import { writeProjectPresentation } from "./projectActions/presentationClient";
 import type { ProjectRowActions } from "./projectActions/rights";
-import { useTeamView, useViewerReady, workspaceMember } from "./team/teamClient";
+import { holdOwnerReads, lastReadByMember, useOwnerReadsWithheld, useTeamLoaded, useTeamView, workspaceMember } from "./team/teamClient";
 import { WorkspaceDot, type WorkspaceRailState } from "./team/WorkspaceSwitch";
 import { ALL_WORKSPACES, effectiveWorkspace, followSelection, workspaceScope } from "./team/workspaceFilter";
 import { placeProject, useStoredWorkspace, useWorkspaces } from "./team/workspacesClient";
@@ -218,6 +218,16 @@ const LINK_PENDING_NOTICE_MS = 1_000;
     put lands the tab back on the silent default view this fix exists to kill. */
 const UNKNOWN_FRAGMENT_NOTICE_MS = 6_000;
 
+const noSubscription = () => () => {};
+
+/* Client-mount gate for everything that reads the browser (#2071, D1). The
+   server and the hydration render agree on `false` and draw the boot shell;
+   the client re-renders with `true` right after hydrating and mounts the app,
+   whose state then starts from the hash and storage instead of from a guess. */
+function useMounted(): boolean {
+  return useSyncExternalStore(noSubscription, () => true, () => false);
+}
+
 /** The storage the first frame reads, or null in private mode. */
 function readStored(key: string): string | null {
   try {
@@ -229,7 +239,8 @@ function readStored(key: string): string | null {
 
 
 export function Viewer() {
-  return useViewerReady() ? <ViewerApp /> : <BootShell />;
+  useTeamLoaded();
+  return useMounted() ? <ViewerApp /> : <BootShell />;
 }
 
 function ViewerApp() {
@@ -242,8 +253,11 @@ function ViewerApp() {
   /* The one presence publisher for the whole app: it reads the shared view bus
      that the board/scheme/mobile components report into and ships an ephemeral
      per-tab snapshot to the server. Renders nothing. */
+  /* Before any child draws or reads: the board does not wait to learn who
+     reads it, and what only the owner may read does. */
+  useState(holdOwnerReads);
   const teamView = useTeamView({ load: false });
-  const member = workspaceMember(teamView);
+  const member = useOwnerReadsWithheld();
   const reloadTo = useViewPresence(!member);
   /* The interface language is the operator's, and agents write reports and
      board task text in it, so the server learns it from here once per load
@@ -252,7 +266,19 @@ function ViewerApp() {
   /* This tree only ever renders in the browser (the server draws the boot
      shell), so the first frame already stands on the hash or the stored
      project: no Overview frame before the project, no restore effect. */
-  const [project, setProject] = useState<string>(() => initialProjectFromState(location.hash, member ? null : readStored(PROJECT_KEY)));
+  const [project, setProject] = useState<string>(() => initialProjectFromState(location.hash, lastReadByMember() ? null : readStored(PROJECT_KEY)));
+  /* A stored project may be one another reader of this browser left behind.
+     A member starts on the Overview, also when the page learns only now that
+     a member is reading it. */
+  const restoredProject = useRef(project);
+  useEffect(() => {
+    if (!teamView) return;
+    const restored = restoredProject.current;
+    restoredProject.current = OVERVIEW;
+    if (workspaceMember(teamView) && restored !== OVERVIEW && parseConversationHash(location.hash).project !== restored) {
+      setProject(current => current === restored ? OVERVIEW : current);
+    }
+  }, [teamView]);
   /* The Legatus screen (docs/design/legatus/build-plan.md, slice 4) stands
      where the Overview is drawn: opening it puts the page on the Overview's
      key, so a phone conversation opened from it stacks over it as one opened

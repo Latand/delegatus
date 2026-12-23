@@ -1,4 +1,5 @@
-import { workspaceRoute } from "@/lib/team/workspaceRoute";
+import { workspaceConversationProject, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { requestAccounts } from "@/lib/team/workspaceRecords";
 import { NextRequest, NextResponse } from "next/server";
 
 import { resumeSpecFor, resumeSpecForSession, type AgentEngine } from "@/lib/agent/cli";
@@ -109,6 +110,18 @@ function resolveLaunchPath(launchId: string, files: FileEntry[]): NextResponse<A
  * dead-host conversations alike (the dead-host escape hatch, §5/§6).
  */
 async function workspaceGET(req: NextRequest): Promise<NextResponse<AttachCommand | ApiError>> {
+  const response = await attachAnswer(req);
+  const command = response.ok ? await response.clone().json() as AttachCommand : null;
+  const path = req.nextUrl.searchParams.get("path") ?? "";
+  const seen = command ? requestAccounts(req, await workspaceConversationProject(path)) : null;
+  /* A member reads the command, and the account's name only where the
+     project's list holds it. */
+  return command && seen && !seen.shows(command.engine, command.accountId)
+    ? NextResponse.json({ ...command, accountId: "", accountLabel: command.engine }, { headers: { "Cache-Control": "no-store" } })
+    : response;
+}
+
+async function attachAnswer(req: NextRequest): Promise<NextResponse<AttachCommand | ApiError>> {
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
 

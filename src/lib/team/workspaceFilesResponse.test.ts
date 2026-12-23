@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
+import { bindAccountToProject, unbindAccountFromProject } from "@/lib/accounts/projectBindings";
 import type { FilesResponse } from "@/lib/types";
 import type { workspaceScope } from "./workspaceAccess";
 import { createWorkspaceFilesResponder } from "./workspaceFilesResponse";
@@ -185,4 +189,29 @@ test("a scanner cap warning and its stale status reach 200 and 304 answers, then
   const recovered = await respond(request(etag), scope, after);
   expect(recovered.headers.get("x-llv-files-warning")).toBeNull();
   expect(recovered.headers.get("x-llv-files-cache")).toBeNull();
+});
+
+test("a member's board follows a changed account list while its source stands", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "files-accounts-"));
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = root;
+  try {
+    const scope = scopeFor(["alpha"]);
+    const flow = { id: "f1", project: "alpha", roles: { reviewer: { engine: "claude", accountId: "acct-one" } } };
+    const respond = createWorkspaceFilesResponder(async request => request.headers.get("if-none-match") === '"same"'
+      ? new Response(null, { status: 304, headers: { etag: '"same"' } })
+      : Response.json({ ...board, flows: [flow] }, { headers: { etag: '"same"' } }), () => scope);
+    const ask = (etag?: string) => respond(new Request("http://localhost/api/files", { headers: etag ? { "if-none-match": etag } : {} }), scope, after);
+    const first = await ask();
+    expect(await first.text()).not.toContain("acct-one");
+    expect(bindAccountToProject("claude", "acct-one", "alpha").ok).toBe(true);
+    const listed = await ask(first.headers.get("etag")!);
+    expect(listed.status).toBe(200);
+    expect(await listed.text()).toContain("acct-one");
+    expect(unbindAccountFromProject("claude", "acct-one", "alpha").ok).toBe(true);
+    expect(await (await ask(listed.headers.get("etag")!)).text()).not.toContain("acct-one");
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

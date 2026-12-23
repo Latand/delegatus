@@ -640,7 +640,8 @@ describe("workspace authority", () => {
     try {
       seed();
       const before = await settings(owner);
-      expect(await settings(member)).toEqual(before);
+      // The project has no account list, so a member reads no account's readiness.
+      expect(await settings(member)).toEqual({ ...before, claudeCloudReadiness: [] });
       for (const actor of [member, outsider]) {
         for (const change of [{ mergeOnReview: true }, { bridgeReports: false }, { reportTelegram: null }, { mergeOnReview: true, bridgeReports: false, reportTelegram: null }]) {
           const denied = await settingsPUT(request("/api/projects/settings", actor, "PUT", { project: "repo-alpha", ...change }));

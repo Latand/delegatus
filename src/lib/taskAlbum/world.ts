@@ -3,6 +3,9 @@ import { loadFlow } from "@/lib/flows/store";
 import { loadPipelinesForTask } from "@/lib/pipelines/store";
 import { pathAllowedWithRoots, scanRootEntries } from "@/lib/scanner/roots";
 import { loadTasksByIds } from "@/lib/tasks/store";
+import type { BoardTask } from "@/lib/tasks/types";
+
+import { workspaceRecords } from "@/lib/team/workspaceRecords";
 
 import type { TaskAlbumDeps } from "./album";
 import { albumSeenStore } from "./seen";
@@ -42,4 +45,27 @@ export function productionAlbumWorld(): TaskAlbumWorld {
 
 export function productionAlbumDeps(): TaskAlbumDeps {
   return { world: productionAlbumWorld(), seen: albumSeenStore() };
+}
+
+/** The same album for a reader who does not reach every project: a lane of
+    another project can carry the task, and its conversations, which the task
+    also holds as assignments, are no part of what this reader sees. */
+export function readableAlbumDeps(deps: TaskAlbumDeps, reads: (project: string | null | undefined) => boolean): TaskAlbumDeps {
+  const { world } = deps;
+  const outside = (taskId: string) => new Set(world.pipelines(taskId).filter(lane => !reads(lane.project))
+    .flatMap(lane => lane.runs.flatMap(run => run.attempts.flatMap(attempt => [attempt.conversationId, attempt.agentPath]))));
+  return { ...deps, world: { ...world,
+    pipelines: taskId => world.pipelines(taskId).filter(lane => reads(lane.project)),
+    task(taskId): BoardTask | null {
+      const task = world.task(taskId);
+      if (!task?.assignments.length) return task;
+      const hidden = outside(taskId);
+      return hidden.size ? { ...task, assignments: task.assignments.filter(row => !(row.conversationId && hidden.has(row.conversationId)) && !(row.path && hidden.has(row.path))) } : task;
+    },
+  } };
+}
+
+/** The album as the caller of this request reads it. */
+export function requestAlbumDeps(request: Request, deps: TaskAlbumDeps): TaskAlbumDeps {
+  return readableAlbumDeps(deps, workspaceRecords(request).reads);
 }

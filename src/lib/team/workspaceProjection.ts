@@ -1,15 +1,33 @@
-import type { FilesResponse } from "@/lib/types";
+import type { FileEntry, FilesResponse } from "@/lib/types";
 import type { RuntimeEvent, RuntimeSnapshot } from "@/lib/runtime/contracts";
-import { workspaceConversationProject, workspaceConversationResolver } from "./workspaceRoute";
+import { workspaceRecordsFor } from "./workspaceRecords";
+import { workspaceConversationResolver } from "./workspaceRoute";
 import type { workspaceScope } from "./workspaceAccess";
 
 type Scope = ReturnType<typeof workspaceScope>;
+
+/** The fields of a conversation row that name an account, projected for the
+ * member; every other field of the row is the conversation's own. */
+export function memberFile(row: FileEntry, accounts: MemberAccounts): FileEntry {
+  const { spawn, launch, rateLimit, switchHold, migration, predecessorLabel } = row;
+  if (!spawn && !launch && !rateLimit && !switchHold && !migration && !predecessorLabel) return row;
+  const shown = { ...row, ...accounts.project({ spawn, launch, rateLimit, switchHold, migration }, row.engine) };
+  // These labels are account ids.
+  if (predecessorLabel && !accounts.shows(row.engine, predecessorLabel)) delete shown.predecessorLabel;
+  if (shown.migration) {
+    const { targetLabel, sourceLabel } = shown.migration;
+    if (targetLabel && !accounts.shows(row.engine, targetLabel)) delete shown.migration.targetLabel;
+    if (sourceLabel && !accounts.shows(row.engine, sourceLabel)) delete shown.migration.sourceLabel;
+  }
+  return shown;
+}
 
 /** Explicit fields keep incidental installation metadata out of a member's board. */
 export function workspaceFiles(scope: Scope, source: FilesResponse): FilesResponse {
   if (scope.owner) return source;
   const allowed = (project: string | null | undefined) => scope.access(project) !== "none";
-  const files = source.files.filter(row => allowed(row.project));
+  const records = workspaceRecordsFor(scope, { tasks: () => source.tasks, lanes: () => source.pipelines });
+  const files = source.files.filter(row => allowed(row.project)).map(row => memberFile(row, records.accounts(row.project)));
   const paths = new Set(files.map(row => row.path));
   const ids = new Set(files.flatMap(row => row.conversationId ? [row.conversationId] : []));
   const keyed = <T>(rows: Record<string, T> | undefined) => Object.fromEntries(Object.entries(rows ?? {}).filter(([project]) => allowed(project)));
@@ -25,14 +43,14 @@ export function workspaceFiles(scope: Scope, source: FilesResponse): FilesRespon
       }
     }
   }
-  const tasks = source.tasks.filter(row => allowed(row.project));
+  const tasks = records.tasks(source.tasks).map(records.task);
   const taskIds = new Set(tasks.map(row => row.id));
   return {
     files,
     tasks,
-    flows: source.flows.filter(row => allowed(row.project)),
-    pipelines: source.pipelines.filter(row => allowed(row.project)),
-    workflows: source.workflows.filter(row => allowed(row.project)),
+    flows: source.flows.filter(row => allowed(row.project)).map(row => records.answer(row.project, row)),
+    pipelines: records.lanes(source.pipelines).map(records.lane),
+    workflows: source.workflows.filter(row => allowed(row.project)).map(row => records.answer(row.project, row)),
     projectCatalog,
     projectCwds: keyed(source.projectCwds),
     projectDisplayNames: keyed(source.projectDisplayNames),
@@ -59,24 +77,41 @@ export async function workspaceRuntime(scope: Scope, snapshot: RuntimeSnapshot, 
   const latest = refresh ? refresh() : scope;
   for (const [id, project] of projects) if (latest?.access(project) !== "none" && latest) admitted.add(id);
   scope = latest ?? { ...scope, access: () => "none" };
+  const records = workspaceRecordsFor(scope);
+  const seen = <T extends { conversationId: string }>(rows: readonly T[]): T[] => rows.filter(row => admitted.has(row.conversationId))
+    .map(row => records.answer(projects.get(row.conversationId), row));
   return {
     ...snapshot,
-    sessions: snapshot.sessions.filter(row => admitted.has(row.conversationId)),
-    attentions: snapshot.attentions.filter(row => admitted.has(row.conversationId)),
-    recentOperations: snapshot.recentOperations.filter(row => admitted.has(row.conversationId)),
+    sessions: seen(snapshot.sessions),
+    attentions: seen(snapshot.attentions),
+    recentOperations: seen(snapshot.recentOperations),
     edges: [],
-    tasks: snapshot.tasks.filter(row => scope.access(row.value.project) !== "none"),
-    flows: snapshot.flows.filter(row => scope.access(row.value.project) !== "none"),
-    workflows: snapshot.workflows.filter(row => scope.access(row.value.project) !== "none"),
+    tasks: snapshot.tasks.filter(row => records.reads(row.value.project)).map(row => ({ ...row, value: records.task(row.value) })),
+    flows: snapshot.flows.filter(row => records.reads(row.value.project)).map(row => records.answer(row.value.project, row)),
+    workflows: snapshot.workflows.filter(row => records.reads(row.value.project)).map(row => records.answer(row.value.project, row)),
     deployments: [],
   };
 }
 
+/** Reads one batch of live events for a caller: the event as they may see it,
+ * or null for one they may not. One reader serves one batch, so a membership or
+ * a list that changed is read again with the next. */
+export function workspaceEventReader(scope: Scope | null, resolve: (conversation: string) => string | null): (event: RuntimeEvent) => RuntimeEvent | null {
+  if (!scope) return () => null;
+  if (scope.owner) return event => event;
+  const records = workspaceRecordsFor(scope);
+  return event => {
+    // Events about system, accounts and deploys have installation-wide
+    // payloads, and a limits event carries an account's windows.
+    if (event.scope.type !== "session" || event.kind === "limits") return null;
+    const project = resolve(event.scope.id);
+    // A payload may name an account without its engine; the host kind does.
+    const engine = /^(?:claude|codex|copilot|antigravity)/.exec(event.producer.kind)?.[0] ?? null;
+    return records.reads(project) ? records.accounts(project).project(event, engine) : null;
+  };
+}
+
 export async function workspaceRuntimeEvent(scope: Scope, event: RuntimeEvent, refresh?: () => Scope | null): Promise<boolean> {
-  // Events about system, accounts and deploys have installation-wide payloads.
-  if (scope.owner) return true;
-  if (event.scope.type !== "session") return false;
-  const project = await workspaceConversationProject(event.scope.id);
-  const latest = refresh ? refresh() : scope;
-  return Boolean(latest && latest.access(project) !== "none");
+  const resolve = await workspaceConversationResolver();
+  return workspaceEventReader(refresh ? refresh() : scope, resolve)(event) !== null;
 }

@@ -8,7 +8,7 @@ import { PIPELINES_CHANGED_EVENT, PIPELINES_PATCHED_EVENT } from "@/components/p
 import { SESSION_TITLES_CHANGED_EVENT } from "@/components/session/sessionTitleApi";
 import { TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
 import { OVERVIEW } from "@/components/projectModel";
-import { readTeamAuthority, subscribeTeamAuthority, useWorkspaceMember } from "@/components/team/teamClient";
+import { readTeamAuthority, subscribeTeamAuthority, useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { readConfirmedWorkspaces, subscribeConfirmedWorkspaces } from "@/components/team/workspacesClient";
 import { FILES_BUILT_HEADER, filesBuiltBefore, filesBuiltSuperseded, parseFilesBuilt, type FilesBuilt } from "@/lib/filesBuilt";
 import { applyBoardDelta, BOARD_PROTOCOL_HEADER, BOARD_SCOPE_HEADER, type BoardDelta } from "@/lib/boardDelta";
@@ -106,6 +106,7 @@ export interface FilesData {
       and only a certified payload may make scope-specific claims such as
       "the pinned transcript is not in the feed". */
   scopeCertified: boolean;
+  /** The pinned transcript is out of this reader's reach; asking again cannot change it. */
   workspaceDenied?: boolean;
   /** Consecutive `/api/files` failures since the last success (issue #696).
       Non-zero means everything above is unconfirmed: an empty catalog is a
@@ -1117,7 +1118,10 @@ export function createFilesClientCache(
       serverTasks = [];
       // Discard all prior rows before switching back from an inaccessible
       // deep link. The unpinned collection must earn its own fresh answer.
-      snapshot = refusal?.code === "workspace_forbidden" ? { ...EMPTY, requestScope: url, workspaceDenied: true } : { ...EMPTY };
+      // The refusal is final for a pinned transcript only. The board's own
+      // read is also refused when a placement lands while it is answered, so
+      // it drops its rows and keeps asking at its ordinary cadence.
+      snapshot = pinnedPath && refusal?.code === "workspace_forbidden" ? { ...EMPTY, requestScope: url, workspaceDenied: true } : { ...EMPTY };
       cancelCompletionRetry(url);
       shownBuilt = undefined;
       representations.clear();
@@ -1778,7 +1782,7 @@ export function boardPresenceUrl(project: string): string {
 }
 
 export function useFiles(project?: string | null, pinnedPath?: string | null): FilesData {
-  const member = useWorkspaceMember();
+  const member = useOwnerReadsWithheld();
   // Catalog requests remain global. Presence has its own cheap HEAD heartbeat
   // because a quiet live runtime stream performs no recurring catalog GET.
   useEffect(() => {

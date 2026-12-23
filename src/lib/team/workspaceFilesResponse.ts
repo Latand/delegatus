@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 
+import { memberAccountsRevision } from "./memberAccounts";
 import type { workspaceScope } from "./workspaceAccess";
 import { workspaceFiles } from "./workspaceProjection";
 import { workspaceDenied } from "./workspaceRoute";
 
 type Scope = ReturnType<typeof workspaceScope>;
 type AfterResponse = (work: () => Promise<void>) => void;
-type Entry = { sourceEtag: string; etag: string; bytes: Uint8Array };
+/** `accounts`: the account lists the bytes were projected with. */
+type Entry = { sourceEtag: string; accounts: string; etag: string; bytes: Uint8Array };
 const MAX_ENTRIES = 16;
 const MAX_BYTES = 32 * 1024 * 1024;
 
@@ -27,7 +29,10 @@ export function createWorkspaceFilesResponder(
   return async (request: Request, scope: Scope, after: AfterResponse): Promise<Response> => {
     const authority = signature(scope);
     const key = JSON.stringify([request.url, authority]);
-    const cached = cache.get(key);
+    const accountLists = () => memberAccountsRevision(scope.workspaces.map(workspace => workspace.id));
+    const held = cache.get(key);
+    // A changed account list changes this answer while its source stands.
+    const cached = held?.accounts === accountLists() ? held : undefined;
     if (cached) { cache.delete(key); cache.set(key, cached); }
     const headers = new Headers(request.headers);
     // Operator deltas and board encodings cannot be projected as member JSON.
@@ -45,8 +50,9 @@ export function createWorkspaceFilesResponder(
         const data = await source.json();
         const latest = refresh(request);
         if (!latest || signature(latest) !== authority) return workspaceDenied();
+        const accounts = accountLists();
         const bytes = new TextEncoder().encode(JSON.stringify(workspaceFiles(latest, data)));
-        entry = { sourceEtag, bytes, etag: `"${createHash("sha256").update(authority).update(bytes).digest("hex")}"` };
+        entry = { sourceEtag, accounts, bytes, etag: `"${createHash("sha256").update(authority).update(bytes).digest("hex")}"` };
         // Another request may have replaced or evicted our starting entry
         // while the source read was pending. Account only for what is held now.
         const previous = cache.get(key);

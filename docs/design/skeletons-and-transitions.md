@@ -245,6 +245,14 @@ read the hash and `localStorage` synchronously
 and the restore effect at `Viewer.tsx:288-296` goes away. The phone overview no
 longer appears for a frame before the project.
 
+The mount does not wait for `/api/team`. The browser remembers who last read
+the board (`llvTeamRole`: `member`, or `whole` for the owner and a solo
+install). A browser last read by `whole` starts every stream and poll at once.
+Any other board stands as soon and keeps back only the streams and polls a
+member may not read, until the server names the reader; a late or failed
+answer is asked for again (`holdOwnerReads` in `team/teamClient.ts`). The
+answer also corrects a role that changed since.
+
 Nothing of value is lost by not server-rendering the real tree: today's server
 frame has the wrong layout on phones and the wrong content everywhere.
 

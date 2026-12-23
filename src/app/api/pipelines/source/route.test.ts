@@ -12,8 +12,10 @@ import * as repository from "@/lib/pipelines/initializeRepository";
 import type { PipelineLinkPorts } from "@/lib/pipelines/linkSource";
 import type { PipelineRepoPreflight } from "@/lib/pipelines/types";
 import * as pipelineStore from "@/lib/pipelines/store";
+import { buildPipeline } from "@/lib/pipelines/store";
 import { projectForCwd } from "@/lib/scanner/describe";
 import * as taskStore from "@/lib/tasks/store";
+import type { BoardTask } from "@/lib/tasks/types";
 import type { Member } from "@/lib/team/contract";
 import { teamGate } from "@/lib/team/gate";
 import { MEMBER_COOKIE, sha256Hex } from "@/lib/team/sessions";
@@ -186,6 +188,23 @@ describe("the exported source route's workspace authorization", () => {
     expect(await response.json()).toMatchObject({ ok: true, repoDir: permitted, source: { number: 5, tasks: [] } });
     expect(deps.seen).toEqual({ preflight: [permitted], gh: 1 });
     expect(reads).toEqual({ cache: 1, tasks: 1, pipelines: 0 });
+  });
+
+  test("a link that only a lane out of reach carries names no task to a member", async () => {
+    const at = new Date(now).toISOString();
+    const lane = (project: string) => Object.assign(buildPipeline({ id: "lane", project, task: "lane", repoDir: root, taskIds: ["t1"], srcPath: null, srcConversationId: null, now: at, stages: [] }), {
+      workLinks: [{ kind: "pr", repository: "owner/project", number: 5, addedAt: at }],
+    });
+    const task = { id: "t1", project: projectForCwd(permitted), text: "t1", status: "assigned", placement: "unplaced", assignments: [], createdAt: at, updatedAt: at } as unknown as BoardTask;
+    spyOn(taskStore, "loadTasks").mockReturnValue([task]);
+    const linked = async (project: string) => {
+      spyOn(pipelineStore, "loadPipelinesForList").mockReturnValue([lane(project)]);
+      const response = await POST(memberRequest(permitted));
+      expect(response.status).toBe(200);
+      return (await response.json() as { source: { tasks: { id: string }[] } }).source.tasks.map(row => row.id);
+    };
+    expect(await linked(projectForCwd(permitted))).toEqual(["t1"]);
+    expect(await linked(projectForCwd(forbidden))).toEqual([]);
   });
 
   test("a foreign checkout is refused before repository, forge or task reads", async () => {

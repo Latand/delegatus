@@ -819,6 +819,21 @@ exist and are enforced. What is missing is the member's view of them.
 - Whether a provider's plan allows several people to work through one login
   is the owner's check. Provider terms were not examined here.
 
+What a member's records say. A task and a lane hold ids of each other and may
+belong to different projects, so filtering the rows of an answer leaves what
+was joined into them. `src/lib/team/workspaceRecords.ts` decides both for one
+request: a route that reads the installation's tasks or lanes passes them
+through it before joining, and passes the record it answers through `task` or
+`lane`. A lane or a task the reader cannot reach contributes no link, id or
+conversation. The same reader applies the account list
+(`src/lib/team/memberAccounts.ts`): an account id, its label, its hold and its
+reset time appear in a lane, a flow, a conversation row, a runtime session or
+event, the seat's status, the attach command and the project's cloud accounts
+only when the project's list holds the account; a project with no list shows a
+member none. The owner, a solo install and an unrestricted agent read every
+record as stored. Two things stay: a waiting lane's own next try
+(`resumeAt`), and the path of a transcript the member may open.
+
 What W1 built, and where it goes past the list above. The read is
 `GET /api/team/project-accounts?project=<key>` (`src/lib/team/projectAccounts.ts`).
 It answers 401 without a session, 409 on a solo install, 400 for a missing

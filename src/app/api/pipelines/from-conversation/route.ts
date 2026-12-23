@@ -1,4 +1,3 @@
-import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { NextRequest, NextResponse } from "next/server";
 
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
@@ -7,6 +6,7 @@ import { createConversationDraft, previewConversationDraft, validateConversation
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { workspaceRoute, WorkspaceRefusal } from "@/lib/team/workspaceRoute";
+import { workspaceRecords } from "@/lib/team/workspaceRecords";
 import { readBoundedJson, ViewValidationError } from "@/lib/view/validation";
 
 export const runtime = "nodejs";
@@ -27,7 +27,7 @@ async function handle(req: NextRequest): Promise<NextResponse> {
     const result = await createConversationDraft(req, input);
     if (!result.pipeline) return NextResponse.json({ ...result, code: result.code ?? "PIPELINE_REFUSED" }, { status: result.status });
     recordOperatorRequest(req, { kind: "pipeline", idempotencyKey: `pipeline-create:${result.pipeline.id}`, project: result.pipeline.project });
-    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(result.pipeline) }, { status: result.status });
+    return NextResponse.json({ ok: true, pipeline: workspaceRecords(req).lane(result.pipeline) }, { status: result.status });
   } catch (error) {
     if (error instanceof ConversationDraftRefusal || error instanceof ViewValidationError) return NextResponse.json({
       error: error.message, code: error.code, ...(error instanceof ConversationDraftRefusal && error.retryable ? { retryable: true } : {}),

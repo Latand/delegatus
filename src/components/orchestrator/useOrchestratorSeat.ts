@@ -1,6 +1,6 @@
 "use client";
 
-import { useWorkspaceMember } from "@/components/team/teamClient";
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 
 import { useCallback, useEffect, useState } from "react";
 
@@ -286,7 +286,7 @@ export function useOrchestratorSeat(project: string | null, cwd?: string): Orche
  * the result is null, and a null answer hides nothing anywhere.
  */
 export function useSeatConversations(enabled: boolean): SeatRefs | null {
-  const member = useWorkspaceMember();
+  const member = useOwnerReadsWithheld();
   const [refs, setRefs] = useState<SeatRefs | null>(() => seatConversations);
   useEffect(() => {
     if (member || !enabled) return;

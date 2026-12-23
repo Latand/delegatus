@@ -1,6 +1,7 @@
 import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
 import { operatorTimeZone } from "@/lib/operator/settings";
-import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute, assertWorkspaceProject, limitedImageReach } from "@/lib/team/workspaceRoute";
+import { workspaceRoute, assertWorkspaceProject, limitedImageReach } from "@/lib/team/workspaceRoute";
+import { workspaceRecords } from "@/lib/team/workspaceRecords";
 import fs from "node:fs";
 
 import { NextRequest, NextResponse } from "next/server";
@@ -57,9 +58,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: Tas
        the projection below copies each task it returns and only reads the
        pipelines. */
     const rows = ids.size ? loadTasksByIds(ids) : loadTasksForList();
-    const tasks = filterWorkspaceRows(requestWorkspaceScope(req), rows).filter((task) => (projects.size === 0 || projects.has(task.project))
+    const records = workspaceRecords(req);
+    const tasks = records.tasks(rows).filter((task) => (projects.size === 0 || projects.has(task.project))
       && (statuses.size === 0 || statuses.has(task.status)));
-    const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, loadPipelinesForList()));
+    const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks.map(records.task), records.lanes(loadPipelinesForList())));
     // Agents read prototype contents through the project-scoped review tool.
     if (req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) for (const task of projected) delete task.prototypeReview;
     return NextResponse.json({ tasks: projected });

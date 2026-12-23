@@ -1,5 +1,6 @@
 import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
 import { workspaceRoute, assertWorkspaceProject } from "@/lib/team/workspaceRoute";
+import { workspaceRecords } from "@/lib/team/workspaceRecords";
 import { NextRequest, NextResponse } from "next/server";
 
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
@@ -57,13 +58,14 @@ async function workspacePATCH(
   if (anonymous) return anonymous;
 
   const { id } = await ctx.params;
+  const records = workspaceRecords(req);
   const before: { status: string | null } = { status: null };
   const result = mutateTasks((tasks) => {
     assertWorkspaceProject(req, readMutationTask(tasks, id)?.project);
     before.status = readMutationTask(tasks, id)?.status ?? null;
     /* The dashboard is the operator; a group hide is refused for the task
        holding the project's orchestrator seat. */
-    const outcome = patchTask(tasks, id, body, undefined, { actor: "operator", statusActor: OPERATOR_PAUSE_RESUME_ACTOR, seatHolding: taskSeatHoldingSnapshot(), workLinks: taskWorkLinkContext(loadPipelines), explicit: true });
+    const outcome = patchTask(tasks, id, body, undefined, { actor: "operator", statusActor: OPERATOR_PAUSE_RESUME_ACTOR, seatHolding: taskSeatHoldingSnapshot(), workLinks: taskWorkLinkContext(() => records.lanes(loadPipelines())), explicit: true });
     return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
   });
   /* The refusal's code and field travel with it, as they do over MCP, so a
@@ -95,7 +97,7 @@ async function workspacePATCH(
     });
   }
   /* #2059: the card redraws its links from this answer, not the next poll. */
-  const links = Object.hasOwn(body, "attachLinks") || Object.hasOwn(body, "detachLinks") ? taskWorkLinks(result.task, loadPipelines()) : null;
+  const links = Object.hasOwn(body, "attachLinks") || Object.hasOwn(body, "detachLinks") ? taskWorkLinks(result.task, records.lanes(loadPipelines())) : null;
   const extras = { ...(links ? { workLinks: links } : {}), ...(result.notes ? { notes: result.notes } : {}) };
   if (LINE_EDIT_KEYS.some((key) => Object.hasOwn(body, key))) {
     return NextResponse.json({ ok: true, taskId: result.task.id, revision: taskRevision(result.task), detailsLength: result.task.details?.length ?? 0, updatedAt: result.task.updatedAt, ...extras });
