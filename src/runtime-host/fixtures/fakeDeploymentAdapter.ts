@@ -49,6 +49,7 @@ export class FakeDeploymentAdapter implements ViewerDeploymentAdapter {
   stageHostFailure: Error | null = null;
   verifyHostFailure: Error | null = null;
   promoteFailure: Error | null = null;
+  copyFailure: Error | null = null;
   hotStateHandOver: string | null = null;
   candidateOutput = ["startup failed before hot-state activation"];
   servingProgress(): string | null { return "waiting for serving readiness; HTTP rejection pending"; }
@@ -135,6 +136,10 @@ export class FakeDeploymentAdapter implements ViewerDeploymentAdapter {
         ok: true,
       },
     };
+  }
+  async copyState(): Promise<void> {
+    this.calls.push("copy-state");
+    if (this.copyFailure) throw this.copyFailure;
   }
   async promote(candidate: ViewerReleaseIdentity): Promise<ViewerMcpRuntimePublicationEvidence> {
     this.calls.push(`promote:${candidate.container}`);

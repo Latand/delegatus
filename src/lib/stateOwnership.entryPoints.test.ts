@@ -151,6 +151,22 @@ for (const appDir of APP_DIRS) describe(`an entry point that owns the operator's
     expect(fs.existsSync(OTHER_APP_DIR)).toBe(false);
   });
 
+  test("the copy before a checkout switch is taken in the operator's state directory", () => {
+    const db = new Database(path.join(STATE_DIRECTORY, "agent-registry.sqlite"));
+    db.exec("CREATE TABLE fixture(id)");
+    db.close();
+    const result = runEntryPoint(["scripts/pre-deployment-copy.ts"]);
+    expectNoRefusal(result);
+    expect(JSON.parse(result.stdout)).toEqual({ copied: true });
+    expect(fs.readdirSync(path.join(STATE_DIRECTORY, "backups", "sqlite"))).toHaveLength(1);
+
+    fs.rmSync(path.join(STATE_DIRECTORY, "backups"), { recursive: true });
+    fs.writeFileSync(path.join(STATE_DIRECTORY, "agent-registry.sqlite"), Buffer.alloc(8192));
+    const refused = runEntryPoint(["scripts/pre-deployment-copy.ts"]);
+    expect(JSON.parse(refused.stdout)).toEqual({ refused: expect.stringContaining("agent-registry.sqlite") });
+    expect(refused.stdout).not.toContain(OPERATOR_HOME);
+  });
+
   test("the standalone App token command records its mint in the installation's state", () => {
     const root = temporaryRoot();
     const credential = path.join(root, "credential.json");
@@ -230,6 +246,7 @@ for (const appDir of APP_DIRS) describe(`an entry point that owns the operator's
     ["scripts/export-human-input.ts", [], "--host is required"],
     ["scripts/rebuild-http.ts", [], "Deployment HTTP request failed"],
     ["scripts/codex-update.ts", [], "Usage: codex-update.ts check <loopback check URL> | rollback <absolute CLI link>"],
+    ["scripts/pre-deployment-copy.ts", [], '{"copied":true}'],
     ["scripts/attempt-temp-approved.ts", [], "usage: bun scripts/attempt-temp-approved.ts"],
   ] as const) {
     test(`${script} reaches its own body`, () => {

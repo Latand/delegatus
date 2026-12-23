@@ -139,6 +139,7 @@ test.each(["drain", "early-switch-off", "host-fallback"] as const)("a stage comp
     meta: { branch: "main", remote: "https://github.com/example/project", checkout: null, pollMinutes: 15, serverTime: new Date(now).toISOString() } });
   const deps = { dir, now: () => now, env: {}, remote: "https://github.com/example/project", branch: "main", pollMinutes: 15, mode: async () => ({ mode: "checkout", record }),
     green: { read: async () => ({ state: "green" }) }, quiet: { runtimeSnapshot: async () => ({ sessions: [] }), pipelines: loadPipelines, presence: () => [] },
+    stateCopies: { due: () => false, take: async () => {} },
     prune: async () => {}, findDeploymentByIdempotencyKey: async () => null,
     web: { pid: 101, port: 0, startedAt: "" }, processAlive: () => true, hostHealth: async () => ({ pid: 102 }),
     describe: async (_repo: string, sha: string) => rev(sha), buildEnv: () => ({}),

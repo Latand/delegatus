@@ -514,6 +514,29 @@ class AdapterContracts(unittest.TestCase):
         self.assertNotIn("FAL_KEY", environment)
         self.assertNotIn("SSH_AUTH_SOCK", environment)
 
+    def state_copy(self, body, timeout=20):
+        """The helper this procedure runs, replaced by a synthetic one."""
+        with tempfile.TemporaryDirectory(prefix="state-copy-") as root:
+            directory = pathlib.Path(root)
+            (directory / "scripts").mkdir()
+            (directory / "scripts/pre-deployment-copy.ts").write_text(body)
+            with patch.object(deploy, "__file__", str(directory / "scripts/deploy-checkout.py")):
+                deploy.copy_state_before_switch(CENSUS_BUN, "/fixture/state", timeout)
+
+    def test_state_copy_must_be_confirmed_before_a_switch(self):
+        self.assertIsNotNone(CENSUS_BUN, "state copy tests require Bun")
+        with patch.dict(os.environ, {"LLV_TOKEN": "fixture", "LLV_STATE_OWNER": "viewer"}):
+            self.state_copy("if (process.env.LLV_STATE_DIR !== '/fixture/state' || process.env.LLV_TOKEN) process.exit(1);"
+                            " console.log(JSON.stringify({ copied: true }));")
+        with self.assertRaisesRegex(deploy.SwitchRefused, "^only 1 byte is free$"):
+            self.state_copy("console.log(JSON.stringify({ refused: 'only 1 byte is free' }));")
+        for body in ("console.log(JSON.stringify({ copied: true })); process.exit(1);", "console.log('broken');",
+                     "console.log('[]');", "console.log(JSON.stringify({ copied: 'yes' }));", ""):
+            with self.subTest(body=body), self.assertRaisesRegex(deploy.SwitchRefused, "state copy unavailable"):
+                self.state_copy(body)
+        with self.assertRaisesRegex(deploy.SwitchRefused, "did not finish"):
+            self.state_copy("Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);", 0.5)
+
     def test_hanging_census_is_killed_and_reaped_at_its_owned_deadline(self):
         self.assertIsNotNone(CENSUS_BUN, "census child tests require Bun")
         with tempfile.TemporaryDirectory(prefix="census-child-") as root:
@@ -3342,6 +3365,19 @@ class CheckoutIntegration(unittest.TestCase):
         self.assertIn("finishedAt", latest)
         self.assertEqual(latest["recovery"]["state"], "complete")
 
+    def test_a_refused_state_copy_ends_the_run_with_the_old_release_untouched(self):
+        self.adapter.run_dir = self.state / "deploy-verdicts/no-copy"
+        self.adapter.run_dir.mkdir(parents=True)
+        reason = "No fresh local copy of the state databases could be made, so the release was not switched: fixture"
+        with patch.object(deploy, "copy_state_before_switch", side_effect=deploy.SwitchRefused(reason)) as copy, \
+                patch.object(deploy, "run_switch") as switch, self.assertRaises(deploy.SwitchRefused):
+            deploy.run_worker(self.adapter)
+        copy.assert_called_once_with(self.adapter.plan["bun"], self.adapter.state)
+        switch.assert_not_called()
+        self.assertEqual(self.service_commands(), [])
+        verdict = json.loads((self.adapter.run_dir / "verdict.json").read_text())
+        self.assertEqual((verdict["verdict"], verdict["phase"], verdict["diagnostics"]), ("needs_decision", "before-switch", [reason]))
+
     def test_real_install_lock_refuses_a_contender_until_the_recovery_owner_finishes(self):
         self.relocating()
         self.start_refusals = 1000
@@ -3359,6 +3395,8 @@ class Candidate(fx["Switch"]):
     run_dir = pathlib.Path(sys.argv[2])
     emit = deploy.Checkout.emit
     def apply_priority(self):
+        pass
+    def copy_state(self):
         pass
     def publish(self):
         (self.run_dir / "published").touch()
@@ -3387,7 +3425,7 @@ except BlockingIOError:
                             json.loads((contender / "status.json").read_text())))
         self.adapter.emit = observe
         short_switch = functools.partial(deploy.run_switch, samples=1, interval=0, timeout=0)
-        with patch.object(deploy, "run_switch", short_switch):
+        with patch.object(deploy, "run_switch", short_switch), patch.object(self.adapter, "copy_state"):
             self.assertEqual(deploy.run_worker(self.adapter), 1)
         self.assertEqual(len(refused), 1)
         rejected, code, stderr, kept_latest, writes, status = refused[0]

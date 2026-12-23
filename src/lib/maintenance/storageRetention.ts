@@ -56,7 +56,7 @@ export type StorageRetentionReport = {
 const TRASH_PREFIX = ".delegatus-storage-trash-";
 /** The longest one entry's walk may take. */
 const WALK_MS = 3000;
-/** Managed elsewhere: the hourly SQLite rotation and the memory import backups. */
+/** Managed elsewhere: the SQLite backup rotation and the memory import backups. */
 const MANAGED_BACKUPS = new Set(["sqlite", "engine-memory"]);
 
 /** The production locations. Each tool's own setting names its cache. */

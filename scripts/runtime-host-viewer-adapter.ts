@@ -2259,6 +2259,16 @@ async function main(): Promise<unknown> {
       ...(healthProbe ?? {}),
     });
   }
+  if (action === "copy-state") {
+    reportAdapterPhase(action, "copying the state databases before the switch");
+    const { DeploymentCopyRefusal, ensureDeploymentCopiesInWorker } = await import("../src/lib/state/durability");
+    try { await ensureDeploymentCopiesInWorker(stateDir); }
+    catch (error) {
+      if (!(error instanceof DeploymentCopyRefusal)) throw error;
+      return { copyRefused: error.message, retry: retryCandidate("candidate-rehearsal") };
+    }
+    return { copied: true };
+  }
   const witness = adapterMarkerWitness(input.markerWitness);
   if (action === "promote") {
     const candidate = release(input.candidate);

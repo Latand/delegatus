@@ -40,7 +40,7 @@ import { runtimeHostSuccessorName } from "./hostSuccessor";
 import { parseRuntimeHostHandoffEvidence } from "./runtimeHostStartup";
 
 type CommandRunner = (action: string, input: Record<string, unknown>, signal?: AbortSignal, onDeadline?: (deadline: number) => void) => Promise<unknown>;
-type AdapterAction = "resolve-revision" | "build-candidate" | "start-candidate" | "current-release" | "current-mcp-runtime" | "reconcile-mcp-runtime" | "verify-candidate" | "promote" | "verify-promoted" | "candidate-log" | "rollback" | "retire" | "retain-only" | "stage-host-successor" | "verify-host-successor" | "complete-host-handoff";
+type AdapterAction = "resolve-revision" | "build-candidate" | "start-candidate" | "current-release" | "current-mcp-runtime" | "reconcile-mcp-runtime" | "verify-candidate" | "copy-state" | "promote" | "verify-promoted" | "candidate-log" | "rollback" | "retire" | "retain-only" | "stage-host-successor" | "verify-host-successor" | "complete-host-handoff";
 
 const ACTION_TIMEOUTS: Record<AdapterAction, number | null> = {
   "resolve-revision": 110_000,
@@ -55,6 +55,9 @@ const ACTION_TIMEOUTS: Record<AdapterAction, number | null> = {
      which seeds thirty thousand registry rows and measures about half a
      minute of warm operation and handover in another container. */
   "verify-candidate": 600_000,
+  /* Two whole-database copies with their integrity checks. The worker that
+     takes them stops itself after 15 minutes and names the reason. */
+  "copy-state": 20 * 60_000,
   /* #1216: strictly larger than the adapter-side hand-over budgets it
      contains, so the adapter reports its own named reason instead of being
      killed mid-wait and leaving the operator a bare phase string. */
@@ -812,6 +815,12 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
 
   async verifyCandidate(candidate: ViewerReleaseIdentity): Promise<ViewerHealthEvidence> {
     return evidence(await this.run("verify-candidate", { candidate }), { candidate });
+  }
+
+  async copyState(): Promise<void> {
+    const result = object(await this.run("copy-state", {}));
+    if (typeof result.copyRefused === "string") throw new CandidateBuildRefusal(result.copyRefused, candidateRetry(result.retry));
+    if (result.copied !== true) throw new Error("deployment adapter did not confirm the state copies");
   }
 
   async promote(candidate: ViewerReleaseIdentity): Promise<ViewerMcpRuntimePublicationEvidence> {

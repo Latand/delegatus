@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 
-import type { ViewerDeploymentStatus, ViewerReleaseIdentity } from "@/lib/runtime/contracts";
+import { CandidateBuildRefusal, type ViewerDeploymentStatus, type ViewerReleaseIdentity } from "@/lib/runtime/contracts";
 import { runtimeHostClient, UnixRuntimeHostClient } from "@/lib/runtime/client";
 import { initialAuto, readAuto, writeAuto } from "@/lib/selfUpdate/auto";
 import { initialCheck } from "@/lib/selfUpdate/checkState";
@@ -332,6 +332,47 @@ test("an unhealthy candidate leaves the serving release unchanged", async () => 
     previous: null,
     publications: [],
   });
+  store.close();
+});
+
+test("the state copies are made after the candidate passes and before anything of the switch", async () => {
+  const store = journal("copy-order");
+  const adapter = new FakeDeploymentAdapter();
+  const coordinator = new ViewerDeploymentCoordinator(store, adapter, { pid: 10, startIdentity: "10:1" });
+  const receipt = await coordinator.requestViewerDeployment({ idempotencyKey: "copies" });
+  if (receipt.state !== "accepted") throw new Error("deployment was not accepted");
+  expect(await coordinator.waitForDeployment(receipt.deploymentId)).toMatchObject({ phase: "succeeded" });
+  const step = (prefix: string) => adapter.calls.findIndex((call) => call.startsWith(prefix));
+  expect(step("verify-candidate:")).toBeGreaterThan(-1);
+  expect(step("copy-state")).toBeGreaterThan(step("verify-candidate:"));
+  expect(step("promote:")).toBeGreaterThan(step("copy-state"));
+  expect(adapter.calls.filter((call) => call === "copy-state")).toHaveLength(1);
+  store.close();
+});
+
+test("a deployment whose state copies cannot be made stops before the switch with that reason", async () => {
+  const store = journal("copy-refused");
+  const reason = "No fresh local copy of the state databases could be made, so the release was not switched: 1 bytes are free";
+  const adapter = new FakeDeploymentAdapter();
+  const previous = adapter.current;
+  adapter.copyFailure = new CandidateBuildRefusal(reason, { reason: "candidate-rehearsal", after: "2026-12-01T00:30:00.000Z" });
+  const coordinator = new ViewerDeploymentCoordinator(store, adapter, { pid: 10, startIdentity: "10:1" });
+  const receipt = await coordinator.requestViewerDeployment({ idempotencyKey: "no-copies" });
+  if (receipt.state !== "accepted") throw new Error("deployment was not accepted");
+  const status = await coordinator.waitForDeployment(receipt.deploymentId);
+
+  expect(status).toMatchObject({ phase: "failed", terminal: true, error: reason, previous: null,
+    retryReason: "candidate-rehearsal", retryAfter: "2026-12-01T00:30:00.000Z" });
+  expect(adapter.current).toEqual(previous);
+  /* The serving release is never fenced: neither a promotion nor a rollback ran. */
+  expect(adapter.calls.filter((call) => /^(promote|rollback|stage-host-successor)/.test(call))).toEqual([]);
+  expect(adapter.calls).toContain(`retire:${status?.candidate?.container}`);
+
+  /* With room again the next deployment goes through. */
+  adapter.copyFailure = null;
+  const retry = await coordinator.requestViewerDeployment({ idempotencyKey: "copies-again" });
+  if (retry.state !== "accepted") throw new Error("deployment was not accepted");
+  expect(await coordinator.waitForDeployment(retry.deploymentId)).toMatchObject({ phase: "succeeded" });
   store.close();
 });
 

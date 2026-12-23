@@ -71,6 +71,10 @@ export interface ViewerDeploymentAdapter {
   currentMcpRuntime(): Promise<ViewerMcpRuntimeIdentity>;
   reconcileMcpRuntime(revision: string): Promise<ViewerMcpRuntimeReconciliation | null>;
   verifyCandidate(candidate: ViewerReleaseIdentity): Promise<ViewerHealthEvidence>;
+  /** Makes sure both large state databases have a local copy from the last
+      hour, while the serving release still answers. Throws when one cannot be
+      made; the deployment then ends before the switch. */
+  copyState(): Promise<void>;
   promote(candidate: ViewerReleaseIdentity): Promise<ViewerMcpRuntimePublicationEvidence>;
   verifyPromoted(candidate: ViewerReleaseIdentity, signal?: AbortSignal): Promise<PromotedHealth>;
   candidateLog(candidate: ViewerReleaseIdentity): Promise<string[]>;
@@ -561,6 +565,10 @@ export class ViewerDeploymentCoordinator {
             }));
             continue;
           }
+          /* Before the `promoting` record: a failure here retires the
+             candidate and never enters the rollback, which fences the
+             release that is still serving. */
+          await this.adapter.copyState();
           const previous = await this.adapter.currentRelease();
           if (!previous) throw new Error("previous healthy release identity is unavailable");
           const previousMcpRuntime = await this.adapter.currentMcpRuntime();

@@ -130,6 +130,7 @@ function baseDeps(dir: string, overrides: Partial<ServiceDeps>): ServiceDeps {
     createRunner: () => { throw new Error("no runner in this mode"); },
     requestRestart,
     processAlive: () => true,
+    stateCopies: { due: () => false, take: async () => {} },
     processIdentity: () => null,
     hostHealth: async () => null,
     requestDeployment: requestViewerDeployment,
@@ -1224,6 +1225,75 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     } finally { clock.mockRestore(); pending = false; h.releaseBuild?.(); h.service.stop(); }
   });
 
+  /** A built release of the tip that the pointer names and nothing serves yet. */
+  async function stagedTip(record: LauncherRecord): Promise<void> {
+    const candidate = releaseDirFor(record.releasesDir, tipSha);
+    await git(checkout, "fetch", "origin");
+    const added = await runGit(["worktree", "add", "--force", "--detach", candidate, tipSha], checkout);
+    if (added.code !== 0) throw new Error(added.stderr);
+    mkdirSync(join(candidate, ".next"), { recursive: true });
+    writeFileSync(join(candidate, ".next", "BUILD_ID"), "fixture\n");
+    writeFileSync(record.releasePointer, JSON.stringify({ sha: tipSha, dir: candidate, checkoutHead: firstSha }));
+  }
+
+  test.each(["taken", "refused"] as const)("an update asks the launcher only after the state copies are %s", async outcome => {
+    const h = harness({ relaunch: true });
+    const asked = Promise.withResolvers<void>(), copies = Promise.withResolvers<void>();
+    let takes = 0;
+    h.deps.stateCopies = { due: () => true, take: () => { takes++; asked.resolve(); return copies.promise; } };
+    h.service.stop(); h.service = new SelfUpdateService(h.deps); setSelfUpdateServiceForTests(h.service);
+    const record = readLauncherRecord(h.recordFile)!;
+    const apply = () => JSON.parse(readFileSync(join(h.deps.dir, "apply.json"), "utf8"));
+    try {
+      await postCheck(post("/check"));
+      await until(next => next.check.state === "update-available");
+      expect((await updatePost(post("/update", { key: `copies-${outcome}` }))).status).toBe(202);
+      await asked.promise;
+      /* While they are taken the old release serves and admits launches. */
+      expect(apply().state).toBe("building");
+      expect(existsSync(record.requestFile)).toBe(false);
+      expect(existsSync(join(h.deps.dir, "auto-drain.json"))).toBe(false);
+      if (outcome === "taken") {
+        copies.resolve();
+        await until(() => existsSync(record.requestFile));
+        expect(JSON.parse(readFileSync(record.requestFile, "utf8"))).toMatchObject({ requestId: apply().requestId, role: "relaunch" });
+      } else {
+        copies.reject(new Error("fixture disk is full"));
+        await until(() => apply().state === "failed");
+        expect(apply().detail).toContain("fixture disk is full");
+        expect(existsSync(record.requestFile)).toBe(false);
+        expect(existsSync(record.releasePointer)).toBe(false);
+      }
+      expect(takes).toBe(1);
+    } finally { copies.resolve(); h.service.stop(); }
+  });
+
+  test("restarting a process onto another release waits for the state copies; onto its own it does not", async () => {
+    const h = harness();
+    const record = readLauncherRecord(h.recordFile)!;
+    let takes = 0;
+    let failure: Error | null = new Error("fixture disk is full");
+    h.deps.stateCopies = { due: () => true, take: async () => { takes++; if (failure) throw failure; } };
+    h.service.stop(); h.service = new SelfUpdateService(h.deps); setSelfUpdateServiceForTests(h.service);
+    const restart = () => postRestart(post("/restart", { role: "web", confirm: true }));
+    try {
+      expect((await restart()).status).toBe(202);
+      expect(takes).toBe(0);
+      rmSync(record.requestFile);
+      h.service.stop(); h.service = new SelfUpdateService({ ...h.deps, dir: join(h.deps.dir, "second") }); setSelfUpdateServiceForTests(h.service);
+
+      await stagedTip(record);
+      const refused = await restart();
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({ error: "fixture disk is full" });
+      expect(existsSync(record.requestFile)).toBe(false);
+      failure = null;
+      expect((await restart()).status).toBe(202);
+      expect(takes).toBe(2);
+      expect(existsSync(record.requestFile)).toBe(true);
+    } finally { h.service.stop(); }
+  });
+
   test("a manual restart launch refusal settles its building apply and admits the next attempt", async () => {
     const h = harness();
     const record = readLauncherRecord(h.recordFile)!;
@@ -1263,6 +1333,16 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
       expect(existsSync(record.releasePointer)).toBe(false);
 
       pending = false;
+      // A failed state copy settles the apply the same way.
+      let copied = false;
+      h.deps.stateCopies = { due: () => !copied, take: async () => { throw new Error("fixture disk is full"); } };
+      const withoutCopies = await postInstallAction(post("/install-action"));
+      expect(withoutCopies.status).toBe(409);
+      expect(await withoutCopies.json()).toMatchObject({ error: expect.stringContaining("fixture disk is full") });
+      expect(restartRuns).toBe(0);
+      expect(existsSync(drainFile)).toBe(false);
+
+      copied = true;
       expect(await h.service.performInstallAction()).toMatchObject({ ok: true });
       expect(restartRuns).toBe(1);
       expect(JSON.parse(readFileSync(join(h.deps.dir, "apply.json"), "utf8"))).toMatchObject({ state: "switching", externalRestart: true });

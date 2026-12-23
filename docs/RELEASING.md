@@ -93,6 +93,18 @@ The previous managed runtime-host generation stays stopped as the durable
 rollback target. A later successful hand-over replaces that target and removes
 the older retained generation, so retention remains bounded to one.
 
+### Local database copies before a switch
+
+A deployment waits for a local copy of `state.sqlite` and `agent-registry.sqlite`, taken after the candidate passes its health check and while the current release still serves. A copy from the last hour counts. When a copy cannot be made, for example because free space is below twice the database, the deployment fails before the switch, the candidate is retired and the deployment's error names the reason. Free the space and deploy again.
+
+Between deployments the two databases are copied every six hours when they changed. To change that, write `state-backup-settings.json` in the state directory with a number of hours from 0.25 to 24:
+
+```json
+{ "largeStoreIntervalHours": 1 }
+```
+
+The next pass, within a minute, uses it; no restart is needed. An unusable value keeps the six hours and raises one storage incident. Retention and the loss bound are in [the state store design](design/state-sqlite-migration.md#73-backups-cadence-and-retention).
+
 ### Runtime-host rollback when its listener is failing
 
 The rollback route reads durable files and talks to dockerd directly. It does
