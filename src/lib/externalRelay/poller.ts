@@ -27,7 +27,7 @@ import { CLONE_POLL_MS, pollCloneRequests } from "./cloneCreate";
 import { cloneDirectory } from "./cloneDirectory";
 import { sweepCloneAvatarPreviews } from "./cloneAvatar";
 import { offersCloneCreate } from "./cloneNames";
-import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_OWNER_TOOLS, RELAY_SERVICE_STATUS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
+import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_INVOCATION, RELAY_OWNER_TOOLS, RELAY_SERVICE_MESSAGES, RELAY_SERVICE_STATUS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
 import { offersRelayServiceStatus } from "./serviceStatus";
 import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_LARGE, RELAY_MEDIA_VIDEO } from "./mediaInputValidation";
 import {
@@ -492,6 +492,7 @@ export function relayClaimCapabilities(relay?: Pick<PairedRelay, "features">) {
   const rich = switches.rich_media && relay?.features?.includes("relay_rich_messages");
   const features = [...CLAIM_FEATURES,
     ...(relay?.features?.includes(RELAY_DM_TASK_CHOICES) ? [RELAY_DM_TASK_CHOICES] : []),
+    ...[RELAY_INVOCATION, RELAY_SERVICE_MESSAGES].filter(feature => relay?.features?.includes(feature)),
     ...(offersRelayServiceStatus(relay) ? [RELAY_SERVICE_STATUS] : []),
     ...(relay?.features?.includes(RELAY_TOOLS_ON_DEMAND) ? [RELAY_TOOLS_ON_DEMAND] : []),
     ...(relay?.features?.includes("relay_media_in") ? ["relay_media_in"] : []),
@@ -567,6 +568,11 @@ async function refreshRelayDescriptorFeaturesNow(id: string, options: { quiet?: 
   }
 }
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+/** A long poll answered empty this soon did not wait for work. */
+const FAST_EMPTY_CLAIM_MS = 1000;
+/** Fast empty answers in a row the loop tolerates before it paces its claims. */
+const FAST_EMPTY_CLAIMS_ALLOWED = 3;
+const FAST_EMPTY_MAX_WAIT_MS = 30_000;
 const activeRelayRequests = new Set<Promise<void>>();
 async function poll(
   relay: PairedRelay,
@@ -575,6 +581,9 @@ async function poll(
   const diagnostics = pollDiagnostics.get(relay.id) ?? new RelayPollDiagnostics();
   pollDiagnostics.set(relay.id, diagnostics);
   let backoff = 5000;
+  // A service that answers each claim at once with nothing would otherwise be
+  // claimed from again immediately; after a few such answers the loop waits.
+  let fastEmpty = 0;
   while (!loop.stopped) {
     await refreshRelayTargets(relay.id, TARGETS_REFRESH_IN_LOOP_MS);
     // A changed list restarted this relay's loop; a 401 parked it.
@@ -584,6 +593,7 @@ async function poll(
     let responseStatus: number | undefined;
     let observed = false;
     const timeoutMs = (Math.min(25, relay.limits.max_wait_s) + 15) * 1000;
+    const claimedAt = Date.now();
     try {
       const result = await withViewerOperation("telegram.review-polls", () => relayCall<{ request?: unknown }>(
         relay.api_base,
@@ -627,6 +637,10 @@ async function poll(
         await firstHeartbeat;
       }
       if (loop.stopped || !current) break;
+      const empty = result.status === 204 || result.status === 200 && !result.body?.request;
+      fastEmpty = empty && Date.now() - claimedAt < FAST_EMPTY_CLAIM_MS ? fastEmpty + 1 : 0;
+      if (fastEmpty >= FAST_EMPTY_CLAIMS_ALLOWED)
+        await waitForPollRetry(loop, Math.min(FAST_EMPTY_CLAIM_MS * 2 ** (fastEmpty - FAST_EMPTY_CLAIMS_ALLOWED), FAST_EMPTY_MAX_WAIT_MS));
     } catch (error) {
       if (!observed) diagnostics.record(relayPollFailure(error, responseStatus));
       if (loop.stopped) break;

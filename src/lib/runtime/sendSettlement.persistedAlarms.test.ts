@@ -461,7 +461,11 @@ test(`persisted automatic ${state} sender alarm is retired after process restart
     const deliberate = acceptSend(active, { clientMessageId: `mcp_send_legacy_${state}_${recovery}`, origin });
     recordSendFailureNotice(active.registry, deliberate.operationId, "uncertain", "confirmation unavailable");
     const automatic = acceptSend(active, { text: "completion report", clientMessageId: spawnNoticeMessageId(child.conversationId, `legacy-turn-${state}`), origin });
-    const recorded = readSendFailureNotice(deliberate.operationId)!;
+    // Rows from earlier releases carry no provenance field.
+    const recorded = { ...readSendFailureNotice(deliberate.operationId)! };
+    expect(recorded.provenance).toBe("deliberate");
+    delete recorded.provenance;
+    expect(decodeSendFailureNotice({ ...recorded, provenance: "automatic" })).toBeNull();
     const legacy = { ...recorded, operationId: automatic.operationId,
       text: recorded.text.replaceAll(deliberate.operationId, automatic.operationId),
       clientMessageId: `send_failure_${crypto.createHash("sha256").update(automatic.operationId).digest("hex")}`, state,
@@ -586,7 +590,7 @@ test(`persisted automatic ${state} sender alarm is retired after process restart
     expect(exit, stderr).toBe(0);
     expect(JSON.parse(stdout)).toMatchObject({ alarm: { state: "cancelled", reason: legacy.reason, text: legacy.text },
       started: recovery === "different-recipient" ? 1 : 0,
-      warningStatus: recovery === "delivered" || recovery === "different-recipient" ? "delivered" : warning ? "uncertain" : null });
+      warningStatus: recovery === "delivered" || recovery === "different-recipient" ? "delivered" : warning ? "failed" : null });
     if (recovery !== "owner-compaction") {
       expect(active.registry.deliverySnapshotForOperation(automatic.operationId).deliveryOperationOwners[automatic.operationId]?.clientMessageId)
         .toBe(spawnNoticeMessageId(child.conversationId, `legacy-turn-${state}`));

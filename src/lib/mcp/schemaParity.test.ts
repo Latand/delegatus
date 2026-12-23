@@ -1272,6 +1272,9 @@ test("telegram_bot_send_document publishes its own schema and the text tool's st
     expect(properties.document?.properties?.caption?.maxLength).toBe(1024);
     expect(properties.format?.enum).toEqual(["plain", "html"]);
     for (const option of ["topicId", "replyToMessageId", "silent"]) expect(properties).toHaveProperty(option);
+    /* The operator-ordered secret field is optional and needs a quote when present. */
+    expect(properties.operatorOrder?.required).toEqual(["quote"]);
+    expect(Object.keys(properties.operatorOrder?.properties ?? {}).sort()).toEqual(["quote", "via"]);
 
     const text = listed.tools.find((entry) => entry.name === "telegram_bot_send")!;
     expect(text.inputSchema.properties).not.toHaveProperty("document");

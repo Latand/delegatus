@@ -12,7 +12,7 @@ import { FileTransactionAdmissionError } from "@/lib/state/fileTransaction";
 import { nextBuildPhase, stateMutationActivationOpen } from "@/lib/state/stateMutationBarrier";
 import { BACKUP_DIRECTORY, listBackups } from "@/lib/state/durability";
 import { databaseFileIdentity, databaseSwapInProgress } from "@/lib/state/currentDatabase";
-import { findPipelineRecord, withPipelineStartupAdmission } from "@/lib/pipelines/store";
+import { findPipelineLaunchOwner, findPipelineRecord, withPipelineStartupAdmission } from "@/lib/pipelines/store";
 import { runtimeJournalPath } from "./deploymentLedger";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
 import { guardedDiskCleanerProfile, type CleanerSandboxObservation } from "@/lib/agent/cleanerLaunchPolicy";
@@ -20,14 +20,18 @@ import { assertCleanerSandboxAvailable } from "./cleanerSandboxProbe";
 import { assertStageGitRehostProvable, stageGitEnvironment } from "./stageGitEnvironment";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
-import { DEPLOY_ADMISSION_BUDGET_MS, structuredSetupStartedAt } from "./admissionBudget";
+import { DEPLOY_ADMISSION_BUDGET_MS, STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS, structuredSetupStartedAt } from "./admissionBudget";
 import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { assertSpawnMemoryAvailable } from "@/lib/agent/spawnMemory";
 import { spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { AgentMemoryCell, planAgentMemory } from "./agentMemory";
 import { agentMemoryScopes, agentMemoryCapForPlan, PIPELINE_MEMORY_DEFAULT_ROLE } from "./agentMemorySettings";
 import { planAgentCpu, workloadForMemberships } from "./cpuPlacement";
+import { requestAttemptTempSweep } from "@/lib/tempSweep";
 import { attemptTempConfigParent } from "./attemptTempPaths";
+import { PACKAGE_CACHE_KEYS, packageCacheDefaults } from "@/lib/packageCacheEnv";
+import { resolveSignalTooling } from "./agentSignalSandbox";
+import { releaseStageCheckouts } from "@/lib/checkouts/stageCheckouts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -121,7 +125,7 @@ const ADMISSION_RETRY_MAX_BACKOFF_MS = 2_000;
  * lifetime, then hands cleanup to durable reconciliation. Engine evidence can
  * establish a concrete failure earlier; this bound supplies no causal claim.
  */
-export const STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS = 5 * 60_000;
+export { STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS } from "./admissionBudget";
 const SETUP_WRITER_RETRY_MS = 2_000;
 const PRE_EXEC_WRITER_RETRY_MS = 5_000;
 export const READ_ONLY_STAGE_PERMISSION_PROFILE = "llv-read-only-stage";
@@ -229,6 +233,8 @@ export function materializeStructuredHostAccess(
   }
 
   const resolvedScratchParent = scratchParent ?? statePath("scratch");
+  const caches = packageCacheDefaults(sourceEnv, resolvedScratchParent);
+  for (const name of PACKAGE_CACHE_KEYS) baseEnv[name] ||= caches[name];
   fs.mkdirSync(resolvedScratchParent, { recursive: true, mode: 0o700 });
   const scratchDirectory = fs.mkdtempSync(path.join(resolvedScratchParent, restricted ? "llv-read-only-stage-" : "llv-stage-"));
   let configDirectory: string | undefined;
@@ -256,26 +262,19 @@ export function materializeStructuredHostAccess(
         store.register({ ...owner, directory: scratchDirectory, createdAt }, { ...owner, directory: configDirectory, createdAt });
       } finally { store.close(); }
     }
+    const releaseCheckouts = () => releaseStageCheckouts(scratchDirectory,
+      () => path.join(path.dirname(resolveSignalTooling().gate), "stage-checkout.ts"));
     const cleanup = owner ? () => {
+      releaseCheckouts();
       try {
         const store = new AttemptTempStore();
         try { for (const directory of [scratchDirectory, configDirectory!]) store.release(directory); }
         finally { store.close(); }
+        if (owner.pipelineId) requestAttemptTempSweep();
       } catch { console.error("[attempt temp] release checkpoint deferred to settlement tick"); }
-    } : () => fs.rmSync(scratchDirectory, { recursive: true, force: true });
+    } : () => { releaseCheckouts(); fs.rmSync(scratchDirectory, { recursive: true, force: true }); };
     if (configDirectory) baseEnv.LLV_AGENT_SANDBOX_ROOT = configDirectory;
     if (!restricted) {
-      if (owner?.pipelineId) {
-        const home = sourceEnv.HOME || os.homedir();
-        const bunRoot = sourceEnv.BUN_INSTALL || path.join(sourceEnv.XDG_CACHE_HOME || home, ".bun");
-        const uvRoot = process.platform === "win32" && sourceEnv.LOCALAPPDATA
-          ? path.join(sourceEnv.LOCALAPPDATA, "uv", "cache")
-          : path.join(sourceEnv.XDG_CACHE_HOME || path.join(home, ".cache"), "uv");
-        baseEnv.BUN_INSTALL_CACHE_DIR = sourceEnv.BUN_INSTALL_CACHE_DIR || path.join(bunRoot, "install", "cache");
-        baseEnv.UV_CACHE_DIR = sourceEnv.UV_CACHE_DIR || uvRoot;
-        const goPath = sourceEnv.GOPATH?.split(path.delimiter).find(Boolean) || path.join(home, "go");
-        baseEnv.GOMODCACHE = sourceEnv.GOMODCACHE || path.join(goPath, "pkg", "mod");
-      }
       return {
         env: {
           ...baseEnv,
@@ -294,15 +293,6 @@ export function materializeStructuredHostAccess(
     // Restricted stages may read the shared caches. The sandbox still denies
     // writes outside its granted roots, so package-manager cache paths do not
     // silently fall back beneath this attempt's isolated HOME/XDG roots.
-    const home = sourceEnv.HOME || os.homedir();
-    const bunRoot = sourceEnv.BUN_INSTALL || path.join(sourceEnv.XDG_CACHE_HOME || home, ".bun");
-    const uvRoot = process.platform === "win32" && sourceEnv.LOCALAPPDATA
-      ? path.join(sourceEnv.LOCALAPPDATA, "uv", "cache")
-      : path.join(sourceEnv.XDG_CACHE_HOME || path.join(home, ".cache"), "uv");
-    baseEnv.BUN_INSTALL_CACHE_DIR ||= path.join(bunRoot, "install", "cache");
-    baseEnv.UV_CACHE_DIR ||= uvRoot;
-    const goPath = sourceEnv.GOPATH?.split(path.delimiter).find(Boolean) || path.join(home, "go");
-    baseEnv.GOMODCACHE ||= path.join(goPath, "pkg", "mod");
     const codex = ownerRelayHandoffOnly
       ? { permissionProfile: READ_ONLY_STAGE_PERMISSION_PROFILE,
           permissionProfileConfig: `permissions.${READ_ONLY_STAGE_PERMISSION_PROFILE}={extends=":read-only",filesystem={${JSON.stringify(scratchDirectory)}="write",${JSON.stringify(evidenceDirectory)}="write"}}` }
@@ -338,7 +328,15 @@ export function tempOwnerForConversation(registry: AgentRegistry, conversationId
   const id = conversationId?.startsWith("conversation_") ? registry.canonicalConversationId(conversationId as ViewerConversationId) : null;
   const owners = (id ? registry.conversationMemberships(id) : []).filter(member => member.kind === "pipeline");
   const lanes = new Set(owners.map(owner => owner.containerId));
-  const pipelineId = lanes.size === 1 ? owners[0]!.containerId : null;
+  let pipelineId = lanes.size === 1 ? owners[0]!.containerId : null;
+  // A reserved launch can already be in the lane before membership is visible.
+  // Never infer ownership from a checkout or resolve conflicting memberships.
+  if (!lanes.size && id && launchId) {
+    const lane = findPipelineLaunchOwner(launchId);
+    const matches = lane?.runs.flatMap(run => run.attempts.filter(attempt => attempt.launchId === launchId));
+    const conversation = matches?.length === 1 && matches[0]!.conversationId;
+    if (lane && conversation && registry.canonicalConversationId(conversation as ViewerConversationId) === id) pipelineId = lane.id;
+  }
   if (stageReceipt && pipelineId && id) {
     // A restarted host has its own operation or session id. Only the
     // restored stage guard and the matching conversation may bind that
@@ -3022,7 +3020,7 @@ function processKey(identity: ProcessIdentity): string {
 /** Merge one cleanup observation into another without discarding identities. */
 export function mergeStructuredSetupCleanupEvidence(into: StructuredSetupCleanupEvidence,
   from: Partial<StructuredSetupCleanupEvidence>): void {
-  for (const field of ["cleanupSurvivors", "cleanupCovered", "startWithheld"] as const) {
+  for (const field of ["cleanupSurvivors", "cleanupCovered", "startWithheld", "execAckWithheld"] as const) {
     const incoming = from[field];
     if (!incoming?.length) continue;
     const known = new Set((into[field] ?? []).map(processKey));
@@ -3054,8 +3052,10 @@ function captureUnprovenSetupRoots(registry: AgentRegistry, launchId: string, ev
   }
   const proven = new Set([...(setup?.startWithheld ?? []), ...(setup?.cleanupCovered ?? []),
     ...(evidence.startWithheld ?? []), ...(evidence.cleanupCovered ?? [])].map(processKey));
+  const withheldExec = [...(setup?.execAckWithheld ?? []), ...(evidence.execAckWithheld ?? [])];
   mergeStructuredSetupCleanupEvidence(evidence,
-    captureStructuredSetupCleanupTree(roots.filter(root => !proven.has(processKey(root)))));
+    captureStructuredSetupCleanupTree(roots.filter(root => !proven.has(processKey(root))
+      && !withheldExec.some(known => known.bootEpoch === root.bootEpoch && sameRecordedProcessIdentity(known, root)))));
 }
 
 /** Replay the original owner's failure write within the foreground budget.
@@ -3936,6 +3936,9 @@ export async function spawnStructuredConversation(
           setupWaiter = native;
         },
         startWithheld: (waiter: ProcessIdentity) => { (setupCleanupEvidence.startWithheld ??= []).push(waiter); },
+        execAckWithheld: (roots: readonly ProcessIdentity[]) => {
+          mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { execAckWithheld: [...roots] });
+        },
         cleanupCovered: (roots: readonly ProcessIdentity[]) => {
           mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: [...roots] });
         } }

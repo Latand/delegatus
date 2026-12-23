@@ -717,7 +717,15 @@ so a local run carries no extra process. Everything else is the client's job,
      its first parent with three lines of context, a binary blob whole, and
      a merge through its combined diff. What a lane file shares with the
      merge base is main's, and public. The files `T` changes on top of the
-     head have no commit to read and are scanned whole with `--paths`;
+     head have no commit to read and are scanned whole with `--paths`.
+     During a merge in progress (`MERGE_HEAD` present, as when a pre-commit
+     step runs on the merge commit), the capture records each incoming
+     commit that `origin/main` already holds. A file `T` holds exactly as
+     such a parent is main's published content and is not read again, so
+     only a file that differs from the head and from every such parent (a
+     conflict resolution, an edit made during the merge) is read whole. A
+     merge of a branch main does not hold reads everything `T` changes on
+     top of the head, as before;
    - in a review export, a plain directory holding `T`, scanned with
      `--paths <the files that differ between the bundle's parent and C>`
      (§8.4). No commit message of the lane travels from an export, so there
@@ -743,8 +751,8 @@ so a local run carries no extra process. Everything else is the client's job,
    (`remoteScanReuse.test.ts` merges main into such a lane).
 
    The answer is cached by object ids only: the kind, `C`, head, the merge
-   base or parent, and a digest of the known values and every other
-   `LLV_PRIVACY_*` setting, at most 256 entries, oldest evicted first. Main's
+   base or parent, the public merge parents of a merge in progress, and a
+   digest of the known values and every other `LLV_PRIVACY_*` setting, at most 256 entries, oldest evicted first. Main's
    tip and the bundle's prerequisite are left out of the key: what they
    exclude is public, and the phases of one push often fetch main in between.
    One scan runs per key at a time: the first caller claims
@@ -1387,7 +1395,7 @@ off Linux, as `scripts/gate-slot.test.ts:101` does.
 | T23 | The client's config lookup (through `machineHome()`) and the shell branch's, run with `HOME` and `XDG_CONFIG_HOME` set to temporary directories | Either resolves under `HOME`, or under anything other than field 6 of `getent passwd <uid>`. |
 | T30 | `scanBudget` with and without a push deadline, an enclosing owned run or `timeout`, and a set budget; then a captured tree whose privacy gate records its pid and holds while a hold file exists, scanned with a 10 s bound, then released and scanned again | The budget is not what is left of the push budget less a minute (at least 30 s), or 15 minutes without one; the held scan is a refusal, is cached, or returns while the gate's process still lives; the released scan is not scanned again and cached. |
 | T31 | Callers read from a synthetic `/proc`: an owned runner's launch record, environment and default; GNU `timeout` durations; the gate's import closure against the gate inputs; which first bytes make a file reusable | An allowance, duration or label is wrong, a path reaches a label, or a gate import is not a gate input. |
-| T32 | A 400-file lane passes; its next commit is scanned while every CPU is busy; then a known value planted through the tree's catalog in a new file, a new commit's message, a file a later commit deletes and an uncommitted edit; a lane that edits a 1,500-line file main carries and merges main twice, once with the value in a lane version the merge replaced; three concurrent captures of one tree | The commit scan drops `--check-commits` or `--added-lines`, or a committed lane file or main's shared file is read whole; any planted value passes; the concurrent captures run more than one whole scan. |
+| T32 | A 400-file lane passes; its next commit is scanned while every CPU is busy; then a known value planted through the tree's catalog in a new file, a new commit's message, a file a later commit deletes and an uncommitted edit; a lane that edits a 1,500-line file main carries and merges main twice, once with the value in a lane version the merge replaced; a merge of main in progress that brings a 1,500-line file and 60 more files, with a conflict resolution and an edit made during the merge, then with the value in each, then without a conflict, and a merge of a branch main does not hold; three concurrent captures of one tree | The commit scan drops `--check-commits` or `--added-lines`, or a committed lane file or main's shared file is read whole; during a merge of main in progress a file equal to main's side is read whole, or the resolution, the edit or the unpublished branch's file is not; any planted value passes; the concurrent captures run more than one whole scan. |
 | T33 | A held scan stopped by TERM to the client's process group, by TERM to the gate alone, and run under `timeout 60` | The stopped command writes `here` or exits other than 143 without a `cancelled` line naming the step and budget; the gate alone ending is a cached refusal or unnamed; under `timeout` the scan does not end first at half of what is left, naming that budget. |
 
 The cases live in `scripts/gate-runner/`: `client.test.ts` holds the fast
@@ -1819,7 +1827,12 @@ unchanged, and so does the privacy-publication gate.
    scanned tree. They are never hard links: the three steps prepare their
    copies from one checkout at the same time, a new link moves the ctime of
    the shared inode, and dg-run refuses a file whose ctime moved while it
-   hashed it ("source changed during snapshot"). For eslint and touched tests the copy also carries
+   hashed it ("source changed during snapshot"). For the compiler and eslint
+   the copy also leaves out recorded evidence, prose and media, which neither
+   opens (286 MB becomes 178 MB on 2026-12-22); a test may read any tracked
+   file, so every other step gets them all. The copy is removed when the step
+   ends or is stopped, and the next step removes the copy of one that was
+   killed. For eslint and touched tests the copy also carries
    `.delegatus-gate/base.patch`, a binary diff from the base tree (less the
    same paths) to that tree. The base is public main content; a step gets it
    only when its command names the base. Before sending,

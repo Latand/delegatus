@@ -334,6 +334,8 @@ class Probe:
     key: str | None = None
     detail: str = ''
     owner: Listener | None = None
+    # No answer in time while a verified server holds the port.
+    slow: bool = False
 
 
 def probe(port, key, inspect):
@@ -366,7 +368,7 @@ def decision(result, owner):
     if owner.kind in VERIFIED and result.state == 'ready':
         return Probe('reused', result.key, result.detail, owner)
     state = {'own-install': 'starting', 'other-delegatus': 'older-delegatus', 'program': 'port-busy', 'other-user': 'other-user'}[owner.kind]
-    return Probe(state, detail=result.detail, owner=owner)
+    return Probe(state, detail=result.detail, owner=owner, slow=result.state == 'waiting' and owner.kind in VERIFIED)
 
 
 def observe(port, install, key, inspect=None):

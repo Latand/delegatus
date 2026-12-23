@@ -7665,37 +7665,67 @@ describe("message document links", () => {
 
 
 describe("dictation recovery status", () => {
-  browserTest("the missing tail, the buffer stop, both reconnect stops and reconnecting remain readable with the draft", async () => {
+  /* P0, 2026-12-19: a dropped connection erased the dictated words and kept no audio while the
+     notice claimed the text was in the draft. Each outcome now says exactly what is kept; a
+     recording whose transcription failed is offered again from this browser's storage, as a
+     reload finds it, and the retry replaces the kept words with the transcription. */
+  browserTest("lost words keep the shown text and the audio, retry replaces them, and every outcome says what is kept", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "dictation-status");
     fs.mkdirSync(out, { recursive: true });
     const served = await serveEvidenceFixture(out, FIXTURE);
     const sockets = ownedBrowserSocketEnvironment();
     let browser: Browser | null = null;
+    const draft = "Confirmed opening words remain in the draft.";
+    const shown = { en: "and these words were on screen when the connection dropped", uk: "а ці слова були на екрані, коли зʼєднання обірвалось" };
+    const recovered = { en: "and these words came back from the saved audio.", uk: "а ці слова повернулись зі збереженого аудіо." };
     try {
       browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-      const issues = ["tail", "buffer", "reconnect", "reconnect-lost", "reconnecting"] as const;
-      const text = (lang: "en" | "uk", issue: typeof issues[number]) => issue === "tail" ? translate(lang, "dictation.tailMissing")
-        : issue === "buffer" ? translate(lang, "dictation.bufferLimit")
-          : issue === "reconnect" ? translate(lang, "dictation.reconnectFailed", { seconds: 90 })
-            : issue === "reconnect-lost" ? translate(lang, "dictation.reconnectLost", { seconds: 90 }) : translate(lang, "mic.reconnecting");
+      const issues = ["stored", "retried", "unsaved", "buffer", "reconnecting", "recognizing", "offline"] as const;
+      const lost = (lang: "en" | "uk", saved: boolean) => [translate(lang, "dictation.notRecognized", { seconds: 14 }), translate(lang, "dictation.shownKept"),
+        translate(lang, saved ? "dictation.audioSaved" : "dictation.audioNotSaved")].join(" ");
+      const text = (lang: "en" | "uk", issue: typeof issues[number]) => issue === "stored" || issue === "retried" ? lost(lang, true)
+        : issue === "unsaved" ? lost(lang, false) : issue === "buffer" ? translate(lang, "dictation.bufferLimit")
+          : issue === "recognizing" ? translate(lang, "mic.recognizing")
+          : issue === "offline" ? translate(lang, "mic.offline") : translate(lang, "mic.reconnecting");
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [320, 390, 800, 1280]) for (const issue of issues) {
         const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=dictation-status&lang=${lang}&issue=${issue}`, { width, height: 844 }, theme, lang);
         try {
           const message = page.getByText(text(lang, issue), { exact: true });
           await message.waitFor();
-          if (issue === "reconnecting") {
+          const field = page.locator("textarea");
+          if (issue === "recognizing" || issue === "reconnecting" || issue === "offline") {
             // Recording continues: the stop control and its running timer stay beside the notice, inside the row.
-            const chip = page.locator("[data-mic-reconnecting]");
+            const chip = page.locator(`[data-mic-${issue}]`);
             expect(await chip.getAttribute("aria-label")).toBe(translate(lang, "mic.stopRecognize"));
             expect(await chip.innerText()).toContain("1:13");
+            if (issue === "offline") expect(await chip.getAttribute("title")).toBe(translate(lang, "dictation.offline"));
             const row = await chip.boundingBox(); expect(row).not.toBeNull();
             expect(row!.x).toBeGreaterThanOrEqual(0); expect(row!.x + row!.width).toBeLessThanOrEqual(width);
           }
-          expect(await page.locator("textarea").inputValue()).toBe("Confirmed opening words remain in the draft.");
+          const retry = page.getByRole("button", { name: translate(lang, "dictation.retry"), exact: true });
+          // A notice that says the shown words stay in the field is true: they are there.
+          if (issue === "unsaved") expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
+          if (issue === "stored" || issue === "retried") {
+            // The words that were on screen are in the field, and the retry sits beside the notice.
+            expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
+            const box = await retry.boundingBox(); expect(box).not.toBeNull();
+            expect(box!.x).toBeGreaterThanOrEqual(0); expect(box!.x + box!.width).toBeLessThanOrEqual(width);
+            expect(box!.y + box!.height).toBeLessThanOrEqual(844);
+            expect(box!.height).toBeGreaterThanOrEqual(width < 640 ? 44 : 32);
+          } else {
+            expect(await retry.count()).toBe(0);
+            if (issue !== "unsaved") expect(await field.inputValue()).toBe(draft);
+          }
           const bounds = await message.boundingBox(); expect(bounds).not.toBeNull();
           expect(bounds!.y).toBeGreaterThanOrEqual(0); expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(844);
           expect(await message.evaluate(element => element.scrollHeight <= element.clientHeight)).toBe(true);
           expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+          if (issue === "retried") {
+            await retry.click();
+            await page.waitForFunction(() => !document.querySelector("[data-testid='dictation-stored']"));
+            // The transcription replaces the kept words in place; nothing is doubled and the notice is gone.
+            expect(await field.inputValue()).toBe(`${draft} ${recovered[lang]}`);
+          }
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-${issue}.png`), fullPage: true });
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
@@ -8176,7 +8206,8 @@ describe("operator delivery evidence", () => {
           await page.reload();
           await ready();
           const reading = await page.evaluate(() => {
-            const rows = [...document.querySelectorAll<HTMLElement>("[data-operator-delivery]")];
+            /* The indicators: a delivered message has none. */
+            const rows = [...document.querySelectorAll<HTMLElement>("[data-operator-delivery]")].filter((row) => row.querySelector(":scope > button"));
             function luminance(color: string) {
               const ctx = document.createElement("canvas").getContext("2d")!;
               ctx.fillStyle = color;
@@ -8199,10 +8230,70 @@ describe("operator delivery evidence", () => {
           measurements.push({ width, theme, lang, reading });
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}.png`) });
           expect(reading.every(row => row.top >= 0 && row.bottom <= 844 && !row.clipped && !row.overlap && row.contrast >= 4.5)).toBe(true);
-          expect(await page.locator("[data-outbox-operation-retry]").count()).toBe(1);
-          for (const index of [2, 3]) expect(reading[index]!.target).toBeGreaterThanOrEqual(width === 390 ? 44 : 24);
+          expect(reading).toHaveLength(3);
+          for (const row of reading) expect(row.target).toBeGreaterThanOrEqual(width === 390 ? 44 : 24);
+          /* Waiting, unconfirmed and failed carry the indicator; the delivered
+             message is drawn like every delivered row, its copy beside it. */
+          const triggers = page.locator("[data-user-bubble] [data-operator-delivery] > button");
+          expect(await triggers.count()).toBe(3);
+          const deliveredLook = () => page.evaluate(() => [...document.querySelectorAll("[data-operator-delivery=confirmed]")].map((marker) => {
+            const row = marker.closest("[data-message-row-root]")!;
+            return { indicator: Boolean(row.querySelector("[data-operator-delivery] > button")),
+              copy: [...row.querySelectorAll("button")].some((button) => !button.closest("[data-user-bubble]")) };
+          }));
+          expect(await deliveredLook()).toEqual([{ indicator: false, copy: true }]);
+          expect(await page.locator("[data-message-menu]:visible").count()).toBe(0);
+          /* The proven failure offers its one retry in its menu (the sheet on a phone). */
+          await page.locator("[data-operator-delivery=lost] > button").click();
+          expect(await page.locator("[data-message-menu]:visible [data-outbox-operation-retry]").count()).toBe(1);
+          await page.keyboard.press("Escape");
+          await page.locator("[data-message-menu]:visible").waitFor({ state: "hidden", timeout: 3000 });
+          expect(await page.locator("[data-message-menu]:visible").count()).toBe(0);
+          const openPanel = page.locator("[data-message-menu]:visible");
+          await page.locator("[data-operator-delivery=accepted] > button").click();
+          await page.locator("[data-outbox-interrupt=item-0]").waitFor({ timeout: 3000 });
+          await page.waitForTimeout(100);
+          /* The desktop menu stands at its indicator and over no letter of any
+             message, nor over another bubble. */
+          const menuReading = await page.evaluate(() => {
+            const overlay = document.querySelector<HTMLElement>("[data-message-menu][popover]:popover-open");
+            if (!overlay) return null;
+            const cover = overlay.getBoundingClientRect();
+            const at = overlay.parentElement!.querySelector(":scope > button")!.getBoundingClientRect();
+            const overlap = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+            const covered: string[] = [];
+            const words = document.createTreeWalker(document.querySelector("main")!, NodeFilter.SHOW_TEXT);
+            for (let node = words.nextNode(); node; node = words.nextNode()) {
+              if (!(node.textContent ?? "").trim() || overlay.contains(node) || node.parentElement?.closest(".sr-only")) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              if ([...range.getClientRects()].some((box) => box.width > 0 && overlap(box, cover))) covered.push((node.textContent ?? "").trim().slice(0, 40));
+            }
+            for (const bubble of document.querySelectorAll("[data-user-bubble]"))
+              if (overlap(bubble.getBoundingClientRect(), cover)) covered.push(`bubble «${(bubble.textContent ?? "").trim().slice(0, 40)}»`);
+            const dx = Math.max(0, at.left - cover.right, cover.left - at.right);
+            const dy = Math.max(0, at.top - cover.bottom, cover.top - at.bottom);
+            return { menu: [cover.left, cover.top, cover.right, cover.bottom].map(Math.round), indicator: [at.left, at.top, at.right, at.bottom].map(Math.round),
+              distance: Math.round(Math.hypot(dx, dy) * 10) / 10, covered,
+              inView: cover.left >= 0 && cover.top >= 0 && cover.right <= innerWidth && cover.bottom <= innerHeight };
+          });
+          measurements.push({ width, theme, lang, menu: menuReading });
+          await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-menu.png`) });
+          if (width > 390) {
+            expect(menuReading).not.toBeNull();
+            expect({ width, theme, lang, covered: menuReading!.covered, inView: menuReading!.inView }).toEqual({ width, theme, lang, covered: [], inView: true });
+            expect(menuReading!.distance).toBeLessThanOrEqual(8);
+          }
+          await page.locator("[data-outbox-interrupt=item-0]").click();
+          await page.locator("[data-interrupted=item-0]").waitFor({ state: "attached", timeout: 5000 });
+          await page.locator("[data-outbox-interrupt]").waitFor({ state: "detached", timeout: 5000 });
+          expect(await openPanel.count()).toBe(0);
+          /* Released and confirmed, it reads like the other delivered message. */
+          await page.locator("[data-operator-delivery=accepted]").waitFor({ state: "detached", timeout: 5000 });
+          expect(await deliveredLook()).toEqual([{ indicator: false, copy: true }, { indicator: false, copy: true }]);
+          await page.locator("[data-operator-delivery=unknown] > button").click();
           await page.locator("[data-outbox-check]").click();
-          await page.locator("[data-delivery-evidence]").filter({ hasText: "Codex" }).waitFor({ timeout: 5000 });
+          await page.locator("[data-delivery-evidence]").filter({ hasText: "Codex" }).waitFor({ state: "attached", timeout: 5000 });
           expect(await page.locator("[data-method=GET]").count()).toBe(1);
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
@@ -8310,3 +8401,261 @@ describe("an acknowledged unconfirmed delivery leaves the composer chip", () => 
     } finally { await browser.close(); served.stop(); }
   }, 300_000);
 });
+
+describe("unconfirmed and waiting messages: the indicator in the bubble, its menu and the counter", () => {
+  /*
+   * The `unconfirmed-delivery` fixture (variant 1, chosen 2026-12-19): history
+   * rows, one message waiting for the current turn, the unconfirmed messages
+   * painted by `UnconfirmedMessageRows`, and the production composer bar with
+   * the counter beside the own-message navigator. Nine states at a 390 px
+   * phone with touch, a 768 px tablet and desktops of 1280 and 1440 px, uk and
+   * en, light and dark: one waiting, one unconfirmed, three with the counter, the newest
+   * message's menu (the sheet on a phone), the counter pressed, after the
+   * interrupt, after the retry's check, after a discard, and one message longer than its
+   * receipt's summary. Every message still on its way shows all its words and
+   * says its state in words beside its time. Frames and
+   * `readings.json` go to `$LLV_EVIDENCE_DIR/unconfirmed-delivery`, never
+   * into the tree.
+   */
+  const DEVICES = [
+    { name: "phone-390", width: 390, height: 844, touch: true },
+    { name: "tablet-768", width: 768, height: 900, touch: false },
+    { name: "desktop-1280", width: 1280, height: 800, touch: false },
+    { name: "desktop-1440", width: 1440, height: 900, touch: false },
+  ] as const;
+  const STATES = ["waiting", "one", "three", "menu", "counter", "interrupt", "retry", "discard", "cut"] as const;
+  const MENU = "[data-message-menu]";
+
+  browserTest("waiting, one and three unconfirmed, menu and sheet, counter, after interrupt, retry check and discard", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? path.join(process.env.TMPDIR ?? os.tmpdir(), "evidence"), "unconfirmed-delivery");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "unconfirmed-browser"), FIXTURE);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const device of DEVICES) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        for (const [index, state] of STATES.entries()) {
+          const name = `${lang}-${device.name}-${theme}-${index + 1}-${state}`;
+          const count = state === "waiting" || state === "interrupt" ? 0 : state === "one" || state === "cut" ? 1 : 3;
+          const { context, page, pageErrors } = await openFixture(browser,
+            `${served.base}?case=unconfirmed-delivery&lang=${lang}&count=${count}${state === "counter" ? "&long=1" : state === "cut" ? "&cut=1" : ""}`,
+            { width: device.width, height: device.height }, theme, lang, "reduce", device.touch);
+          const fail = (why: string) => failures.push(`${name}: ${why}`);
+          try {
+            const phone = device.width < 640;
+            await page.locator("[data-operator-delivery] [data-waiting-turn]").waitFor({ timeout: 180_000 });
+            if (count) await page.locator("[data-unconfirmed-counter]").waitFor({ timeout: 10_000 });
+            await page.evaluate(() => document.fonts.ready);
+            const open = page.locator(`${MENU}:visible`);
+            const choose = async (id: string, attr: string) => {
+              await page.locator(`[data-unconfirmed-indicator='${id}']`).click();
+              await page.locator(`[${attr}='${id}']`).click();
+              await page.waitForFunction((target) => !document.querySelector(`[data-unconfirmed-message='${target}']`), id);
+            };
+            if (state === "menu") {
+              await page.locator("[data-unconfirmed-indicator='unconfirmed-m3']").click();
+              await open.waitFor();
+            } else if (state === "counter") {
+              /* The reader has scrolled away: the counter brings the oldest
+                 message back, and its own scroll must not close the menu. */
+              await page.evaluate(() => { document.querySelector("[data-log-feed-scroller]")!.scrollTop = 0; });
+              await page.waitForTimeout(100);
+              await page.locator("[data-unconfirmed-counter]").click();
+              await page.waitForTimeout(500);
+              await page.locator(`${MENU}[data-message-menu-for='unconfirmed-m1-key']`).waitFor({ state: "visible" });
+            } else if (state === "interrupt") {
+              await page.locator("[data-waiting-turn]").click();
+              await page.locator("[data-outbox-interrupt]").click();
+              await page.locator("[data-operator-delivery=confirmed]").waitFor({ timeout: 10_000 });
+            } else if (state === "cut") {
+              /* The whole text arrives after the first paint; the reading is taken at the feed's end. */
+              await page.waitForFunction(() => !document.querySelector("[data-unconfirmed-message] [data-user-bubble]")?.textContent?.includes("…"));
+              await page.evaluate(() => { const feed = document.querySelector("[data-log-feed-scroller]")!; feed.scrollTop = feed.scrollHeight; });
+            } else if (state === "retry") {
+              await choose("unconfirmed-m2", "data-unconfirmed-retry");
+            } else if (state === "discard") {
+              await choose("unconfirmed-m3", "data-unconfirmed-discard");
+            }
+            await page.waitForTimeout(200);
+            const reading = await page.evaluate(({ menu }) => {
+              const visible = (element: Element) => {
+                const box = element.getBoundingClientRect();
+                const style = getComputedStyle(element);
+                return box.width > 0 && box.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+              };
+              const inView = (box: DOMRect) => box.left >= -0.5 && box.top >= -0.5 && box.right <= innerWidth + 0.5 && box.bottom <= innerHeight + 0.5;
+              const overlap = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+              const latin: string[] = [];
+              const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+              for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                const text = node.textContent ?? "";
+                if (!/[A-Za-z]/.test(text.replace(/\b(Claude|Codex)\b/g, "")) || !node.parentElement || !visible(node.parentElement)) continue;
+                if (node.parentElement.closest("script, style, .sr-only")) continue;
+                latin.push(text.trim());
+              }
+              const overlays = [...document.querySelectorAll(menu)].filter(visible);
+              const controls = [...document.querySelectorAll("[data-unconfirmed-counter], [data-operator-delivery] > button, [data-own-steps] button")]
+                .concat(overlays.flatMap((overlay) => [...overlay.querySelectorAll("[role=menuitem]")]))
+                .filter(visible)
+                .filter((element) => !overlays.length || overlays.some((overlay) => overlay.contains(element)))
+                .map((element) => {
+                  const box = element.getBoundingClientRect();
+                  const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+                  return { what: [...element.attributes].filter((attr) => attr.name.startsWith("data-")).map((attr) => attr.name).join(" ") || (element.textContent ?? "").trim(),
+                    width: Math.round(box.width), height: Math.round(box.height), inView: inView(box), reached: Boolean(hit && element.contains(hit)) };
+                });
+              /* The desktop menu stands over no words outside itself. */
+              const covers = overlays.filter((overlay) => overlay.hasAttribute("popover")).flatMap((overlay) => {
+                const cover = overlay.getBoundingClientRect();
+                const hidden: string[] = [];
+                const words = document.createTreeWalker(document.querySelector("[data-evidence-case]")!, NodeFilter.SHOW_TEXT);
+                for (let node = words.nextNode(); node; node = words.nextNode()) {
+                  if (!(node.textContent ?? "").trim() || overlay.contains(node) || node.parentElement?.closest(".sr-only")) continue;
+                  const range = document.createRange();
+                  range.selectNodeContents(node);
+                  if ([...range.getClientRects()].some((box) => box.width > 0 && overlap(box, cover))) hidden.push((node.textContent ?? "").trim().slice(0, 40));
+                }
+                /* Nor over another message's bubble. */
+                for (const bubble of document.querySelectorAll("[data-user-bubble]"))
+                  if (overlap(bubble.getBoundingClientRect(), cover)) hidden.push(`bubble «${(bubble.textContent ?? "").trim().slice(0, 40)}»`);
+                return hidden;
+              });
+              /* The desktop menu stands at the indicator that opened it. */
+              const anchors = overlays.filter((overlay) => overlay.hasAttribute("popover")).map((overlay) => {
+                const menuBox = overlay.getBoundingClientRect();
+                const at = overlay.parentElement!.querySelector(":scope > button")!.getBoundingClientRect();
+                const dx = Math.max(0, at.left - menuBox.right, menuBox.left - at.right);
+                const dy = Math.max(0, at.top - menuBox.bottom, menuBox.top - at.bottom);
+                return { menu: [menuBox.left, menuBox.top, menuBox.right, menuBox.bottom].map(Math.round),
+                  indicator: [at.left, at.top, at.right, at.bottom].map(Math.round), distance: Math.round(Math.hypot(dx, dy) * 10) / 10 };
+              });
+              /* Every delivered own message: no indicator, the copy control outside the bubble. */
+              const delivered = [...document.querySelectorAll<HTMLElement>("[data-own-message]")]
+                .filter((row) => !row.hasAttribute("data-unconfirmed-message")
+                  && !row.querySelector("[data-operator-delivery]:not([data-operator-delivery=confirmed])"))
+                .map((row) => ({ text: (() => {
+                  /* The words drawn, without what only a screen reader hears. */
+                  const words = row.querySelector("[data-user-bubble]")?.cloneNode(true) as HTMLElement | undefined;
+                  words?.querySelectorAll(".sr-only").forEach((node) => node.remove());
+                  return (words?.textContent ?? "").trim().slice(0, 60);
+                })(),
+                  indicator: Boolean(row.querySelector("[data-operator-delivery] > button")),
+                  copy: [...row.querySelectorAll("button")].some((button) => !button.closest("[data-user-bubble]") && visible(button)) }));
+              const probe = document.createElement("span");
+              probe.className = "text-danger";
+              document.body.append(probe);
+              const danger = getComputedStyle(probe).color;
+              probe.remove();
+              const items = overlays.flatMap((overlay) => [...overlay.querySelectorAll<HTMLElement>("[role=menuitem]")]).map((item) => {
+                const words = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
+                let label: Text | null = null;
+                for (let node = words.nextNode(); node && !label; node = words.nextNode()) if ((node.textContent ?? "").trim()) label = node as Text;
+                return { text: (label?.textContent ?? "").trim(), danger: label?.parentElement ? getComputedStyle(label.parentElement).color === danger : false };
+              });
+              /* What stands at the foot of each message still on its way. */
+              const lines = [...document.querySelectorAll<HTMLElement>("[data-operator-delivery] > button")].map((button) => {
+                const line = button.querySelector<HTMLElement>("[data-delivery-line]");
+                return { words: (line?.textContent ?? "").trim(), time: line?.querySelector("time")?.textContent ?? "",
+                  glyphs: button.querySelectorAll("svg").length, cut: line ? line.scrollWidth > line.clientWidth + 1 && getComputedStyle(line).overflow !== "visible" : true };
+              });
+              const counter = document.querySelector("[data-unconfirmed-counter]");
+              const steps = document.querySelector("[data-own-steps]");
+              const root = document.getElementById("root")!;
+              return {
+                latin, controls, covers, anchors, delivered, items, lines,
+                owedText: [...document.querySelectorAll("[data-unconfirmed-message] [data-user-bubble]")].map((bubble) => {
+                  const words = bubble.cloneNode(true) as HTMLElement;
+                  words.querySelectorAll("[data-operator-delivery]").forEach((node) => node.remove());
+                  return (words.textContent ?? "").trim();
+                }),
+                overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                unconfirmed: [...document.querySelectorAll("[data-unconfirmed-message]")].map((row) => row.getAttribute("data-unconfirmed-message")),
+                history: [...document.querySelectorAll("[data-feed-key^='history-'] [data-user-bubble]")].map((bubble) => (bubble.textContent ?? "").trim()),
+                waiting: document.querySelector("[data-feed-key='msg:waiting'] [data-operator-delivery]")?.getAttribute("data-operator-delivery") ?? null,
+                indicatorsInBubbles: [...document.querySelectorAll("[data-operator-delivery]")].every((row) => row.closest("[data-user-bubble]")),
+                counter: counter ? { text: (counter.textContent ?? "").trim(), label: counter.getAttribute("aria-label"),
+                  besideSteps: Boolean(steps && counter.parentElement === steps.parentElement) } : null,
+                tray: document.querySelectorAll("[data-runtime-receipt-stack], [data-delivery-check-card], [data-receipts-chip]").length,
+                excerpt: [...document.querySelectorAll("[data-message-excerpt]")].filter(visible).map((node) => node.textContent)[0] ?? null,
+                menuFor: overlays.map((overlay) => overlay.getAttribute("data-message-menu-for")),
+                inDocumentRoot: overlays.every((overlay) => overlay.hasAttribute("popover") || !overlay.closest("[data-evidence-case]")),
+                overlaysInView: overlays.every((overlay) => inView(overlay.getBoundingClientRect())),
+                counts: { interrupts: root.dataset.interrupts ?? "{}", retries: root.dataset.retries ?? "{}", resends: root.dataset.resends ?? "{}", discards: root.dataset.discards ?? "{}" },
+              };
+            }, { menu: MENU });
+            readings[name] = reading;
+            await page.screenshot({ path: path.join(out, `${name}.png`) });
+            if (pageErrors.length) fail(`page errors ${JSON.stringify(pageErrors)}`);
+            if (reading.overflowX) fail(`page scrolls sideways by ${reading.overflowX}px`);
+            if (lang === "uk" && reading.latin.length) fail(`visible text not in Ukrainian: ${JSON.stringify(reading.latin)}`);
+            if (reading.tray) fail(`the list above the composer is drawn (${reading.tray} parts)`);
+            if (!reading.indicatorsInBubbles) fail("an indicator stands outside its bubble");
+            const owed = state === "one" || state === "cut" ? ["unconfirmed-m1"] : state === "retry" ? ["unconfirmed-m1", "unconfirmed-m3"]
+              : state === "discard" ? ["unconfirmed-m1", "unconfirmed-m2"] : count ? ["unconfirmed-m1", "unconfirmed-m2", "unconfirmed-m3"] : [];
+            if (JSON.stringify(reading.unconfirmed) !== JSON.stringify(owed)) fail(`unconfirmed rows ${JSON.stringify(reading.unconfirmed)}, expected ${JSON.stringify(owed)}`);
+            if (owed.length) {
+              if (reading.counter?.text !== String(owed.length)) fail(`counter reads «${reading.counter?.text}», expected ${owed.length}`);
+              if (reading.counter?.label !== translate(lang, "composer.unconfirmed.counterAria", { count: owed.length })) fail(`counter is named «${reading.counter?.label}»`);
+              if (!reading.counter?.besideSteps) fail("the counter is not beside the own-message navigator");
+            } else if (reading.counter) fail("a counter is drawn with nothing to count");
+            for (const line of reading.lines) if (!/\d/.test(line.time) || line.words.length < line.time.length + 8 || line.glyphs || line.cut) fail(`a message's state is not said in words: ${JSON.stringify(line)}`);
+            if (reading.lines.length !== owed.length + (state === "interrupt" ? 0 : 1)) fail(`${reading.lines.length} status lines are drawn`);
+            const owedWord = translate(lang, "composer.deliveryCheckEnded");
+            if (reading.lines.filter((line) => line.words === `${line.time} · ${owedWord}`).length !== owed.length) fail(`status lines ${JSON.stringify(reading.lines)}`);
+            if (state === "cut" && (reading.owedText[0]!.length <= 240 || reading.owedText[0]!.endsWith("…"))) fail(`the long message reads «${reading.owedText[0]}»`);
+            if (reading.waiting !== (state === "interrupt" ? "confirmed" : "accepted")) fail(`the waiting message reads ${reading.waiting}`);
+            const counts = Object.fromEntries(Object.entries(reading.counts).map(([key, value]) => [key, JSON.parse(value) as Record<string, number>]));
+            if (Object.keys(counts.resends!).length) fail(`a resend skipped the original-key check: ${JSON.stringify(counts.resends)}`);
+            const expectCounts = { interrupts: state === "interrupt" ? { "waiting-key": 1 } : {}, retries: state === "retry" ? { "unconfirmed-m2": 1 } : {},
+              discards: state === "discard" ? { "unconfirmed-m3": 1 } : {} };
+            for (const [key, value] of Object.entries(expectCounts)) if (JSON.stringify(counts[key]) !== JSON.stringify(value)) fail(`${key} ${JSON.stringify(counts[key])}, expected ${JSON.stringify(value)}`);
+            const retried = UNCONFIRMED_TEXT[lang][1];
+            if (state === "retry" && reading.history.filter((text) => text === retried).length !== 1) fail(`after the retry the history reads ${JSON.stringify(reading.history)}`);
+            if (!reading.overlaysInView) fail("a menu leaves the window");
+            if (!reading.inDocumentRoot) fail("the phone sheet is drawn inside the feed");
+            for (const what of reading.covers) fail(`the menu covers «${what}»`);
+            for (const anchor of reading.anchors) if (anchor.distance > 8) fail(`the menu stands ${anchor.distance}px from its indicator: ${JSON.stringify(anchor)}`);
+            for (const row of reading.delivered) if (row.indicator || !row.copy) fail(`delivered «${row.text}» is drawn apart: ${JSON.stringify(row)}`);
+            if (state === "interrupt" && !reading.delivered.some((row) => row.text === UNCONFIRMED_WAITING[lang])) fail("the released message is not drawn as delivered");
+            const opened = state === "menu" ? "unconfirmed-m3-key" : state === "counter" ? "unconfirmed-m1-key" : null;
+            if (opened) {
+              if (JSON.stringify(reading.menuFor) !== JSON.stringify([opened])) fail(`open menus ${JSON.stringify(reading.menuFor)}, expected ${opened}`);
+              const labels = reading.items.map((item) => item.text);
+              const expected = [translate(lang, "runtime.receipt.retry"), translate(lang, "runtime.receipt.discard"), translate(lang, "common.copy")];
+              if (JSON.stringify(labels) !== JSON.stringify(expected)) fail(`menu items ${JSON.stringify(labels)}, expected ${JSON.stringify(expected)}`);
+              if (!reading.items[1]?.danger || reading.items[0]?.danger || reading.items[2]?.danger) fail(`only Discard is red: ${JSON.stringify(reading.items)}`);
+              const first = UNCONFIRMED_TEXT[lang][opened === "unconfirmed-m3-key" ? 2 : 0];
+              if (phone && reading.excerpt !== first) fail(`the sheet pins «${reading.excerpt}», expected the message's first line`);
+            } else if (reading.menuFor.length) fail(`opened without a press: ${JSON.stringify(reading.menuFor)}`);
+            for (const control of reading.controls) {
+              if (!control.inView) continue;
+              if (phone && (control.width < 44 || control.height < 44)) fail(`${control.what} is ${control.width}x${control.height}, under 44x44`);
+              if (!control.reached) fail(`${control.what} is covered where it is pressed`);
+            }
+          } finally { await context.close(); }
+        }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+      await browser.close(); sockets.close(); served.stop();
+    }
+    expect(failures).toEqual([]);
+  }, 900_000);
+});
+
+const UNCONFIRMED_WAITING = { en: "Wait for the review, then publish.", uk: "Дочекайся рев’ю, тоді публікуй." } as const;
+
+const UNCONFIRMED_TEXT = {
+  en: [
+    "Publish after review and add a line about the migration for those who skipped a version.",
+    "And check whether the settings page broke on the phone.",
+    "Leave the nightly check schedule as it is.",
+  ],
+  uk: [
+    "Публікуй після рев’ю і додай рядок про міграцію для тих, хто пропустив версію.",
+    "І глянь, чи не зламалася сторінка налаштувань на телефоні.",
+    "Розклад нічних перевірок лиши як є.",
+  ],
+} as const;

@@ -13,7 +13,7 @@ import { runtimeJournalPath } from "./deploymentLedger";
 import { composeBatch } from "./inboxBatch";
 import { operatorMessageDelivery } from "./operatorMessageDelivery";
 import { SEND_LOST_REASON } from "./sendSettlement";
-import { structuredContent } from "./structuredContent";
+import { structuredContent, structuredContentDigest } from "./structuredContent";
 
 const at = "2026-12-10T12:00:00Z";
 const input = structuredContent("Check the queue", []);
@@ -180,6 +180,18 @@ test("both lookups survive reservation compaction and reopening, deny mismatches
       return new Map([["ordinary", "codex-rollout"]]);
     },
   })).toMatchObject([{ state: "unknown" }]);
+});
+
+test("the text read answers an agent's whole message, and nothing for an operation it does not know", async () => {
+  const { id: conversationId } = registry.ensureConversation("claude", history, null);
+  const words = "A long report. ".repeat(40);
+  const held = registry.holdDelivery(conversationId, words, "key-agent", "text", [], structuredContentDigest({ text: words, images: [] }), {
+    operationId: "from-agent", origin: { kind: "agent" }, policy: "queue",
+  });
+  registry.recordDeliveryOutcome(held.id, "failed", "fixture receipt unreadable", "unverified");
+  const texts = async (params: string) => (await (await get(params)).json()).texts;
+  expect(await texts("operationId=from-agent&operationId=unrecorded&text=1")).toEqual([{ operationId: "from-agent", text: words }]);
+  expect(await texts("operationId=from-agent")).toBeUndefined();
 });
 
 test("only an actual admission refusal or a closed pristine journal effect proves loss", async () => {
@@ -412,4 +424,55 @@ test("a Codex rollout that keeps growing during the read still proves arrival; a
     fs.writeFileSync(history + ".next", base + padding(-1));
     fs.renameSync(history + ".next", history);
   }, scan)).toEqual([]);
+});
+
+test("a delivered Claude send settled by its inferred echo is confirmed by that exact transcript record and nothing weaker", async () => {
+  /* Incident 2026-12-19: every ordinary Claude broker delivery is recorded
+     `inferred`, so a message delivery-progress called delivered still read
+     «Delivery unconfirmed» on its bubble. */
+  const ledger = new FileClaudeDeliveryLedger();
+  const later = new Date(Date.parse(at) + 1_000).toISOString();
+  const earlier = new Date(Date.parse(at) - 1_000).toISOString();
+  const user = (id: string, text: string, timestamp = later) => JSON.stringify({
+    type: "user", sessionId, uuid: id, timestamp, message: { role: "user", content: text },
+  });
+  const deliver = (operationId: string, echo: string) => {
+    const row = reserve(operationId);
+    registry.recordDeliveryOutcome(row.id, "delivered", null);
+    ledger.recordQueued(sessionId, { id: operationId, origin, ...input }, "turn-started");
+    expect(ledger.confirmDelivered(sessionId, operationId, echo, "inferred")).toBe("accepted");
+    return row;
+  };
+  const exact = deliver("exact", uuid(10));
+  const wrongText = deliver("wrong-text", uuid(11));
+  const beforeQueue = deliver("before-queue", uuid(12));
+  const duplicated = deliver("duplicated", uuid(13));
+  const ids = ["exact", "wrong-text", "before-queue", "duplicated"];
+  // No history yet: an allocation alone proves nothing.
+  expect((await read(...ids)).map(r => r.state)).toEqual(ids.map(() => "unknown"));
+  fs.writeFileSync(history, [
+    user(uuid(10), input.content.text),
+    user(uuid(11), "Some other words"),
+    user(uuid(12), input.content.text, earlier),
+    user(uuid(13), input.content.text),
+    user(uuid(13), input.content.text),
+  ].join("\n") + "\n");
+  const before = fs.readFileSync(registry.filename, "utf8");
+  expect(await read(...ids)).toEqual([
+    { operationId: "exact", state: "confirmed", proof: "claude-transcript" },
+    { operationId: "wrong-text", state: "unknown" },
+    { operationId: "before-queue", state: "unknown" },
+    { operationId: "duplicated", state: "unknown" },
+  ]);
+  // The bubble asks by conversation and submission key, without an operation id.
+  const params = new URLSearchParams({ conversationId: exact.conversationId });
+  params.append("submissionId", exact.clientMessageId!);
+  params.append("submissionId", wrongText.clientMessageId!);
+  const response = await get(params.toString());
+  expect((await response.json()).operatorMessages).toEqual([
+    { conversationId: exact.conversationId, submissionId: exact.clientMessageId, state: "confirmed", proof: "claude-transcript" },
+    { conversationId: wrongText.conversationId, submissionId: wrongText.clientMessageId, state: "unknown" },
+  ]);
+  void beforeQueue; void duplicated;
+  expect(fs.readFileSync(registry.filename, "utf8")).toBe(before);
 });

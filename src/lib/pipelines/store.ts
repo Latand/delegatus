@@ -29,7 +29,7 @@ import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
 import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -912,21 +912,31 @@ function archiveStore(): SqliteStateCollection<Pipeline> {
   return stores().archive;
 }
 
+/** A moving registry is read again this often before its reader gives up. */
+const OWNER_READ_ATTEMPTS = 3;
 /** One worktree slice rechecks current owners before every action. Keep only
- * its projection, and only while the database, aliases and revision match. */
+ * its projection: a later read decodes the rows written since, and starts over
+ * when the database file or the project aliases were replaced meanwhile. */
 export function worktreeOwnerReader<R>(project: (row: Pipeline) => R) {
-  let cached: { key: string; owners: R[] } | undefined;
+  let held: { projection: OwnerProjection<R>; owners: R[] } | undefined;
   return () => {
-    const active = pipelineStore();
-    const key = () => JSON.stringify([evidenceFileIdentity(stateDatabaseFile()), active.signature(), projectAliasSnapshot()]);
-    const before = key();
-    if (cached?.key === before) return cached.owners;
-    cached = undefined;
-    const owners = active.projectOwners(project);
-    if (before !== key()) throw new StateSnapshotChangedError();
-    cached = { key: before, owners };
-    return owners;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const projection = pipelineStore().projectOwners(project, held?.projection);
+        if (projection !== held?.projection) held = { projection, owners: projectedOwners(projection) };
+        return held!.owners;
+      } catch (error) {
+        if (!(error instanceof StateSnapshotChangedError) || attempt >= OWNER_READ_ATTEMPTS) throw error;
+        held = undefined;
+      }
+    }
   };
+}
+
+/** The archived lanes' facts, reading only the rows written since `prior`. The
+ * facts must not depend on project aliases: a change there keeps `prior`. */
+export function projectArchivedOwners<R>(project: (row: Pipeline) => R, prior?: OwnerProjection<R>): Promise<OwnerProjection<R>> {
+  return archiveStore().projectOwnersPaged(project, prior);
 }
 
 /** SQLite revisions, database identity and project aliases validate the shared
@@ -1564,6 +1574,11 @@ export function pipelineRecordReader(pipelineId: string) {
     version: active.pipelineRecordVersionReader(pipelineId, authority),
     read: () => active.get(pipelineId) ?? archive.get(pipelineId),
   };
+}
+
+export function findPipelineLaunchOwner(launchId: string): Pipeline | null {
+  const id = pipelineStore().pipelineLaunchOwner(launchId);
+  return id ? findPipelineRecord(id) : null;
 }
 
 /** Full-record read by id: the hot registry first, then the archive. */

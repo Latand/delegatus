@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { Pipeline } from "@/lib/pipelines/types";
+import type { ExecPort } from "@/lib/workflows/provision";
 import { fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { batchLandingFixture } from "./batchLanding.fixture";
 
@@ -22,7 +23,7 @@ const { MERGE_POLL_MS, MERGE_SETTLE_MS, MERGE_WAIT_LIMIT_MS, MERGE_REASONS, merg
 const { refreshRequest, refreshReservation } = await import("./autoRefresh");
 const { defaultPipelinePorts, normalizeStages, patchPipeline } = await import("@/lib/pipelines/engine");
 const { pipelineRoleLookup } = await import("@/lib/pipelines/roles");
-const { takeoverPipelineDelivery, assignPipelineDelivery, buildPipeline, archiveSettledPipelines, loadArchivedPipelinesForOwnership, loadPipelines, loadPipelinesForList, pipelineIdentity, savePipelines } = await import("@/lib/pipelines/store");
+const { takeoverPipelineDelivery, assignPipelineDelivery, buildPipeline, archiveSettledPipelines, loadArchivedPipelinesForOwnership, loadPipelines, loadPipelinesForList, pipelineArtifactsDir, pipelineIdentity, savePipelines } = await import("@/lib/pipelines/store");
 const { mergeOnReviewSetting, resetProjectSettingsForTests, setMergeOnReview } = await import("@/lib/projects/settings");
 const { laneNeed } = await import("@/components/attention/needReason");
 const { pipelineAnswers } = await import("@/components/pipelines/pipelineBlockModel");
@@ -133,6 +134,99 @@ function completedLane(id: string): Pipeline {
     closedAt: iso(T0 - 1_000),
   } as unknown as Pipeline;
 }
+
+test.each(["released", "replaced", "lost-reply"] as const)("a deferred review-pass refresh handles %s", async scenario => {
+  resetAutoMergeForTests();
+  const { ensureStagePullRequest } = await import("@/lib/pipelines/stagePullRequest");
+  const lane = missingPrLane("deferred-review-pass");
+  lane.repoDir = path.join(sandbox, "repo");
+  Object.assign(lane, pipelineIdentity(lane.id, lane.task, lane.repoDir));
+  const target = { ...lane.delivery!.target, pr: 7 };
+  const epoch = 2;
+  lane.delivery = { ...lane.delivery!, target, epoch, active: true, publish: "enabled",
+    operation: { id: "review-publication", epoch, sha: HEAD, passedStage: true, state: "settled",
+      result: { ok: true, sha: HEAD, remote: "published" } } };
+  lane.publishedCommit = HEAD;
+  lane.state = "running";
+  lane.closedAt = null;
+  lane.cursor = { stageId: "review", state: "committing", input: null, activatedBy: null };
+  const review = lane.runs[1]!.attempts[0]!;
+  review.reviewHeadSha = HEAD;
+  review.verdict = { status: "pass", confidence: 1 };
+  const prefix = "Operator notes.\r\n<!-- delegatus:latest-pipeline-result -->";
+  const suffix = "<!-- /delegatus:latest-pipeline-result -->\n\n\nProducer notes.\n";
+  const resultBody = (head: string, outcome: string) => `${prefix}\n## Latest pipeline result\n\nHead: \`${head}\`\n\n**${outcome}**\n${suffix}`;
+  const original = resultBody(lane.baseRef, "Last fix re-checked with 1 findings left (P1: 1).");
+  const refreshed = resultBody(HEAD, "Review passed with no findings on this head.");
+  let body = original;
+  let available = scenario === "lost-reply";
+  let takeoverStarted = false;
+  const calls: string[] = [];
+  const exec: ExecPort = async (command, args) => {
+    if (command === "git" && args[0] === "ls-remote")
+      return { code: 0, stdout: `${HEAD}\t${target.branch}\n`, stderr: "" };
+    if (command === "gh" && args[0] === "pr" && args[1] === "view") {
+      if (!available) return { code: 1, stdout: "", stderr: "forge unavailable" };
+      calls.push("view");
+      if (scenario === "replaced" && !takeoverStarted) {
+        takeoverStarted = true;
+        const takeover = await takeoverPipelineDelivery("new-review-owner", lane.id, epoch, "continue delivery", null);
+        expect(takeover.error).toBeUndefined();
+      }
+      return { code: 0, stdout: JSON.stringify({ number: target.pr, headRefName: lane.branch, baseRefName: lane.baseBranch,
+        state: "OPEN", isCrossRepository: false, headRefOid: HEAD, title: lane.task, body }), stderr: "" };
+    }
+    if (command === "gh" && args[0] === "api" && args[2] === "PATCH") {
+      calls.push("patch");
+      const field = args.find(arg => arg.startsWith("body=@"))!;
+      body = fs.readFileSync(field.slice("body=@".length), "utf8");
+      if (scenario === "lost-reply") {
+        available = false;
+        return { code: null, stdout: "", stderr: "response lost" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    throw new Error("unexpected PR refresh command");
+  };
+  try {
+    fs.mkdirSync(pipelineArtifactsDir(lane.id), { recursive: true, mode: 0o700 });
+    expect(await ensureStagePullRequest(lane, review, exec)).toEqual({ ok: true });
+    expect(body).toBe(scenario === "lost-reply" ? refreshed : original);
+    lane.state = "completed";
+    lane.cursor = null;
+    lane.closedAt = iso(T0);
+    savePipelines([lane]);
+    const released = loadPipelines().find(row => row.id === lane.id)!;
+    expect(released.delivery).toMatchObject({ active: false, publish: "disabled", pendingPullRequestRefresh: {
+      epoch, sha: HEAD, number: target.pr, kind: "review-pass",
+    } });
+    if (scenario === "replaced") {
+      const comparison = buildPipeline({ id: "new-review-owner", task: released.task, project: released.project,
+        repoDir: released.repoDir, stages: released.stages, srcPath: null, srcConversationId: null, now: iso(T0) });
+      assignPipelineDelivery(comparison, target, true);
+      savePipelines([released, comparison]);
+    }
+    available = true;
+    const ports = productionAutoMergePorts({ now: () => T0, loadPipelines, exec, cachedState: () => null,
+      pullRequestOf: () => ({ repository: REPO, number: target.pr }),
+      setting: () => ({ enabled: false, changedAt: null, changedBy: null }), log: () => undefined,
+      run: async () => { throw new Error("unexpected merge read"); } });
+    await sweepAutoMerge(ports);
+    const rows = loadPipelines();
+    const pending = rows.find(row => row.id === lane.id)!.delivery!.pendingPullRequestRefresh;
+    if (scenario === "replaced") {
+      expect(rows.find(row => row.id === "new-review-owner")!.delivery).toMatchObject({ active: true, epoch: epoch + 1 });
+      expect(calls).toEqual(["view"]);
+      expect(body).toBe(original);
+      expect(pending).toEqual(released.delivery!.pendingPullRequestRefresh);
+    } else {
+      expect(pending).toBeUndefined();
+      await sweepAutoMerge(ports);
+      expect(calls).toEqual(["view", "patch", "view"]);
+      expect(body).toBe(refreshed);
+    }
+  } finally { savePipelines([]); }
+});
 
 function gitOnlyFixture(id: string) {
   const directory = fs.mkdtempSync(path.join(sandbox, "git-only-"));
@@ -1365,7 +1459,7 @@ function setBatchReviewHead(lane: Pipeline, graph: ReturnType<typeof batchLandin
 
 // Archived batch lanes retained CLOSED plus a trusted landing receipt. The
 // individual landing commit precedes the rebased batch's final merge commit.
-for (const kind of ["rebased", "nearby-rebase", "offset-rebase", "local-output", "followup", "deletion", "binary", "mode"] as const) for (const initial of ["queued", "blocked", "refreshing"] as const) test(`batch-landed ${kind} closure settles a ${initial} lane without a worker ask`, async () => {
+for (const kind of ["rebased", "nearby-rebase", "offset-rebase", "local-output", "followup", "deletion", "binary", "mode", "reverted", "partial-revert", "reverted-deletion", "reverted-binary", "reverted-mode"] as const) for (const initial of ["queued", "blocked", "refreshing"] as const) test(`batch-landed ${kind} closure settles a ${initial} lane without a worker ask`, async () => {
   const stopped = initial !== "queued";
   resetAutoMergeForTests();
   setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
@@ -1396,7 +1490,7 @@ for (const kind of ["rebased", "nearby-rebase", "offset-rebase", "local-output",
       if (args[1] === `repos/${REPO}/issues/7/comments?per_page=100`) {
         expect(args).toContain("--paginate");
         if (readFailure) throw new Error("comments unavailable");
-        return receipt ? JSON.stringify({ body: `Landed on main as ${landing} through #9.`, author_association: "OWNER" }) : "";
+        return receipt ? JSON.stringify({ body: `Landed on main as ${landing} through #9.`, author: "acme" }) : "";
       }
       if (args[1]?.startsWith(`repos/${REPO}/compare/`)) {
         const base = args[1].split("/compare/")[1]!.split("...")[0]!;
@@ -1467,7 +1561,151 @@ for (const kind of ["rebased", "nearby-rebase", "offset-rebase", "local-output",
   expect(loadPipelines()[0]!.taskFinishes).toHaveLength(1);
 });
 
-for (const kind of ["reverted", "new-head", "wrong-sha", "reverted-deletion", "partial-revert", "whitespace", "reverted-binary", "reverted-mode", "wrong-occurrence", "unproved-local-output"] as const) for (const initial of ["queued", "blocked"] as const) {
+const batchRunId = ["aaaaaaaa", "aaaa", "4aaa", "8aaa", "aaaaaaaaaaaa"].join("-");
+const legacyBatchBranch = `merge-batch/${batchRunId}`;
+const currentBatchBranch = `batch/${batchRunId}`;
+const batchReceiptCases: {
+  name: string;
+  branch?: string;
+  version?: number;
+  mismatch?: "owner" | "member" | "base";
+  comment?: "owner" | "collaborator";
+  outsideBase?: boolean;
+  outcome: "record" | "comment" | "blocked";
+}[] = [
+  { name: "legacy branch and version 1 record", branch: legacyBatchBranch, version: 1, outcome: "record" },
+  { name: "legacy branch and version 3 record", branch: legacyBatchBranch, outcome: "record" },
+  { name: "new branch and version 3 record", branch: currentBatchBranch, outcome: "record" },
+  { name: "named legacy branch", branch: "merge-batch/widgets", outcome: "blocked" },
+  { name: "named batch branch", branch: "batch/widgets", outcome: "blocked" },
+  { name: "malformed run ID", branch: `batch/${"a".repeat(36)}`, outcome: "blocked" },
+  { name: "nested batch branch", branch: `batch/archive/${batchRunId}`, outcome: "blocked" },
+  { name: "lookalike namespace", branch: `merge-batches/${batchRunId}`, outcome: "blocked" },
+  { name: "record with mismatched owner ID", branch: currentBatchBranch, mismatch: "owner", outcome: "blocked" },
+  { name: "record for another member", branch: currentBatchBranch, mismatch: "member", outcome: "blocked" },
+  { name: "record for another base", branch: currentBatchBranch, mismatch: "base", outcome: "blocked" },
+  { name: "owner comment", comment: "owner", outcome: "comment" },
+  { name: "collaborator comment", comment: "collaborator", outcome: "blocked" },
+  { name: "absent receipt", outcome: "blocked" },
+  { name: "comment outside base", comment: "owner", outsideBase: true, outcome: "blocked" },
+  { name: "legacy record outside base", branch: legacyBatchBranch, outsideBase: true, outcome: "blocked" },
+  { name: "new record outside base", branch: currentBatchBranch, outsideBase: true, outcome: "blocked" },
+];
+
+test.each(batchReceiptCases)(
+  "a completed PR without a review stage reconciles a batch landing: $name",
+  async ({ branch, version = 3, mismatch, comment, outsideBase, outcome }) => {
+    const graph = batchLandingFixture(sandbox, "reverted");
+    const lane = completedLane("completed-batch-member");
+    lane.stages = [{ ...lane.stages[0]!, next: null }];
+    lane.runs = lane.runs.slice(0, 1);
+    lane.repoDir = graph.directory;
+    lane.lastPassedCommit = graph.head;
+    Object.assign(lane, pipelineIdentity(lane.id, lane.task, lane.repoDir));
+    const taskId = markedTask(lane);
+    savePipelines([lane]);
+    if (branch) {
+      const directory = fs.mkdtempSync(path.join(sandbox, "batch-run-"));
+      const work = path.join(directory, "merge-batch-fixture", "checkout");
+      graph.git("worktree", "add", "-b", branch, work, graph.tip);
+      const { recordWorktreeProvenance } = await import("@/lib/pipelines/worktreeProvenance");
+      expect(recordWorktreeProvenance(work, {
+        creator: "merge-batch", id: mismatch === "owner" ? legacyBatchBranch : branch,
+      }, new Date(T0))).toBe(true);
+      fs.writeFileSync(path.join(directory, "merge-batch.json"), JSON.stringify({
+        version, repo: graph.directory, work, branch, landed: true, batch: { number: 9, url: `https://github.com/${REPO}/pull/9` },
+        rows: [{
+          number: mismatch === "member" ? 8 : 7, head: graph.head, commit: graph.landing, status: "merged", detail: "closed",
+          view: { baseRefName: mismatch === "base" ? "other" : "main" },
+        }],
+      }));
+    }
+    const calls: string[][] = [];
+    const landed = outcome !== "blocked";
+    const ports = productionAutoMergePorts({
+      now: () => T0, loadPipelines, pullRequestOf: () => ({ repository: REPO, number: 7 }), cachedState: () => "closed",
+      setting: () => ({ enabled: true, changedBy: "operator", changedAt: iso(T0 - 7_200_000) }),
+      write: async () => { throw new Error("unexpected forge write"); },
+      run: async args => {
+        calls.push(args);
+        if (args[0] === "pr" && args[2] === "7") return JSON.stringify({ state: "CLOSED", headRefOid: graph.head, baseRefName: "main" });
+        if (args[1]?.includes("/issues/7/comments")) return !comment ? "" : JSON.stringify({
+          body: `Landed on main as ${graph.landing} through #9. https://github.com/${REPO}/pull/9`,
+          author: comment === "collaborator" ? "another-writer" : "acme", author_association: "COLLABORATOR",
+        });
+        if (args[0] === "pr" && args[2] === "9") return JSON.stringify({
+          state: "MERGED", baseRefName: "main", mergeCommit: { oid: graph.tip }, mergedAt: iso(T0 - 500),
+        });
+        if (args[1] === `repos/${REPO}/branches/main`) return outsideBase ? graph.head : graph.base;
+        if (args[1]?.startsWith(`repos/${REPO}/compare/`)) {
+          const [ancestor, target] = args[1].split("/compare/")[1]!.split("...");
+          const sha = graph.git("merge-base", ancestor!, target!);
+          return JSON.stringify({ status: sha === ancestor ? "ahead" : "diverged", merge_base_commit: { sha } });
+        }
+        throw new Error("unexpected forge read");
+      },
+    });
+    await sweepAutoMerge(ports);
+    await sweepTaskFinishes(ports);
+    const stored = loadPipelines()[0]!;
+    expect(stored.merge).toMatchObject(landed
+      ? { state: "merged", by: "outside", mergeCommit: graph.landing, mergedAt: iso(T0 - 500), blockedAt: null }
+      : { state: "blocked", reason: MERGE_REASONS.closed, mergeCommit: null });
+    expect(workerAsks(stored)).toHaveLength(landed ? 0 : 1);
+    expect(loadTasks().find(task => task.id === taskId)?.status).toBe(landed ? "done" : "inbox");
+    const readRecord = outcome === "record" || Boolean(branch && outsideBase);
+    expect(calls.filter(args => args[1]?.includes("/comments"))).toHaveLength(readRecord ? 0 : 1);
+    if (!landed && !outsideBase) expect(calls).toHaveLength(2);
+  },
+);
+
+test.each(["queued", "blocked"] as const)("a restart bounds %s batch receipt reads across repositories", async state => {
+  const lanes = [4, 3, 2, 1].map(n => {
+    const lane = completedLane(`closed-backlog-${n}`);
+    const ports = productionAutoMergePorts({ loadPipelines, pullRequestOf: () => ({ repository: `acme/project-${n}`, number: n }),
+      setting: () => ({ enabled: true, changedBy: "operator", changedAt: iso(T0 - 7_200_000) }) });
+    const admission = mergeAdmission(lane, T0, ports);
+    if (!("merge" in admission)) throw new Error(admission.reason);
+    lane.merge = state === "queued" ? admission.merge : { ...admission.merge, state, blockedAt: iso(T0), reason: MERGE_REASONS.closed };
+    return lane;
+  });
+  savePipelines(lanes);
+  const poll = async (now: number) => {
+    const script = `
+      const { productionAutoMergePorts, sweepAutoMerge } = await import("./src/lib/forge/autoMerge");
+      const { loadPipelines } = await import("./src/lib/pipelines/store");
+      const reads = [];
+      await sweepAutoMerge(productionAutoMergePorts({ now: () => ${now}, loadPipelines,
+        cachedState: () => "closed", setting: () => ({ enabled: true, changedBy: "operator", changedAt: ${JSON.stringify(iso(T0 - 7_200_000))} }),
+        log: () => {}, run: async args => {
+          if (args[1]?.includes("/comments")) return "";
+          if (args[0] !== "pr" || args[1] !== "view") throw new Error("unexpected forge read");
+          reads.push(Number(args[2]));
+          return JSON.stringify({ state: "CLOSED", headRefOid: ${JSON.stringify(HEAD)}, baseRefName: "main" });
+        } }));
+      console.log(JSON.stringify(reads));
+    `;
+    const child = Bun.spawn([process.execPath, "-e", script], {
+      cwd: process.cwd(), env: { ...process.env, LLV_STATE_DIR: sandbox }, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    const [output, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, error).toBe(0);
+    return JSON.parse(output);
+  };
+  const first: number[] = await poll(T0);
+  expect(first).toHaveLength(2);
+  if (state === "blocked") {
+    expect(first).toEqual([1, 2]);
+    expect(await poll(T0 + MERGE_POLL_MS)).toEqual([3, 4]);
+    expect(loadPipelines().every(row => row.merge?.blockedAt === iso(T0))).toBe(true);
+  } else {
+    const second: number[] = await poll(T0);
+    expect([...new Set(first.concat(second))].sort()).toEqual([1, 2, 3, 4]);
+    expect(loadPipelines().every(row => row.merge?.state === "blocked")).toBe(true);
+  }
+});
+
+for (const kind of ["new-head", "wrong-sha", "whitespace", "wrong-occurrence", "unproved-local-output"] as const) for (const initial of ["queued", "blocked"] as const) {
   test(`landing safety: ${kind} / ${initial}`, async () => {
     resetAutoMergeForTests();
     setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
@@ -1490,7 +1728,7 @@ for (const kind of ["reverted", "new-head", "wrong-sha", "reverted-deletion", "p
           mergeCommit: args[2] === "9" ? { oid: graph.tip } : null, mergedAt: iso(T0 - 500),
         });
         if (args[1] === `repos/${REPO}/issues/7/comments?per_page=100`) return receipt
-          ? JSON.stringify({ body: `Landed on main as ${graph.landing} through #9.`, author_association: "OWNER" }) : "";
+          ? JSON.stringify({ body: `Landed on main as ${graph.landing} through #9.`, author: "acme" }) : "";
         if (args[1] === `repos/${REPO}/branches/main`) return graph.base;
         if (args[1]?.startsWith(`repos/${REPO}/compare/`)) {
           const [base, target] = args[1].split("/compare/")[1]!.split("...").map(decodeURIComponent);

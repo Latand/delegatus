@@ -2359,7 +2359,7 @@ test("dead structured recovery stays behind an instruction whose delivery fate i
   });
 });
 
-test.each([false, true])("a completed pipeline-stage send replaces dead host ownership and reaches a fresh claim, automatic=%s", async automatic => {
+test.each([["requested send", false], ["automatic continuation", true]] as const)("a completed pipeline-stage send replaces dead host ownership and reaches a fresh claim: %s", async (_name, automatic) => {
   const { registry, conversation } = registryWithConversation("pipeline-account");
   const generation = conversation.generations.at(-1)!;
   registry.reconcileConversations([{
@@ -2371,7 +2371,9 @@ test.each([false, true])("a completed pipeline-stage send replaces dead host own
     observedAt: "2026-08-14T08:00:00.000Z",
   }]);
   const key = { engine: "codex" as const, sessionId: generation.id };
-  const staleClaimOwner = `structured-host:${JSON.stringify({ pid: process.pid, startIdentity: null })}`;
+  // The stage's writer is gone too: recovery keeps the claim of any writer it
+  // cannot prove dead, so the pid sits above every OS ceiling.
+  const staleClaimOwner = `structured-host:${JSON.stringify({ pid: 2_000_000_001, startIdentity: "dead-stage-writer" })}`;
   registry.upsert({
     key,
     artifactPath: generation.path,
@@ -5299,7 +5301,7 @@ test("parallel B: a hostless fork's saved first question reaches the resumed hos
 });
 
 
-test.each([false, true])("only a newly committed journal receipt grants an immediate wake (replayed: %s)", async replayed => {
+test.each([["a first commit", false], ["a replay", true]] as const)("only a newly committed journal receipt grants an immediate wake: %s", async (_name, replayed) => {
   const { registry, conversation } = registryWithConversation();
   recordStructuredOwner(registry, conversation);
   const journal = new RuntimeJournal(":memory:", { structuredHosts: true });
