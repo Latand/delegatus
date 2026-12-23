@@ -322,7 +322,10 @@ design takes.
    a pipeline, plus the MCP guard on the one write surface Delegatus controls
    (§7). **Since then:** `src/lib/agent/readOnlyRole.ts` enforces it at launch
    admission for the maintainer, the curator and the issue reporter, on Claude
-   and Codex, with `gh` and the Delegatus tools still available.
+   and Codex, with `gh` and the Delegatus tools still available. On Claude the
+   role reads the account's global `CLAUDE.md` and the repository's instruction
+   files, and no settings file; files the global `CLAUDE.md` imports and the
+   account's `rules/` directory are not read.
    Where Codex cannot start its sandbox, the launch is refused and the
    maintenance or curation run records the reason.
 5. **The role registry is `src/lib/roles/`**, and `pipelines/roles.ts` is the

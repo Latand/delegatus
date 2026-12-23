@@ -43,8 +43,8 @@ const FORGE_READS = [
   "run view", "run list", "release view", "release list", "repo view",
 ];
 
-/** Lets Claude read the repository's instruction files, which it otherwise
-    skips together with the settings files. */
+/** Lets Claude read the CLAUDE.md of every `--add-dir` directory. Without it
+    the instruction files are skipped together with the settings files. */
 export const CLAUDE_READ_ONLY_ROLE_ENV = { CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: "1" } as const;
 
 /** Claude's absolute path rules start with two slashes; a drive becomes the first segment. */
@@ -59,14 +59,17 @@ function claudePathRule(directory: string): string {
  * `ls` and `grep` reach files outside the launch directory; git reads there
  * have readOnlyGitHook.ts. The settings files are left
  * out because an allow rule in an account's or a repository's file would add
- * to these.
+ * to these. `accountHome` is added for its CLAUDE.md, the account's standing
+ * instructions for every project: Claude takes no settings, hooks or plugins
+ * from an added directory while the settings files are out. Files that CLAUDE.md
+ * imports and the home's `rules/` stay unread.
  */
-export function claudeReadOnlyRoleArgs(options: { cwd: string; writable: readonly string[]; mcpServers: readonly string[] }): string[] {
+export function claudeReadOnlyRoleArgs(options: { cwd: string; accountHome: string; writable: readonly string[]; mcpServers: readonly string[] }): string[] {
   return [
     "--permission-mode", "dontAsk",
     "--setting-sources", "",
     "--tools", CLAUDE_TOOLS.join(","),
-    "--add-dir", options.cwd, ...options.writable,
+    "--add-dir", options.cwd, options.accountHome, ...options.writable,
     "--allowedTools", [
       "Read", "Read(//**)", "Glob", "Grep", "WebSearch", "WebFetch", "ToolSearch",
       ...options.writable.map(claudePathRule),

@@ -16,6 +16,7 @@ import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
@@ -1532,7 +1533,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       "--include-partial-messages", "--replay-user-messages",
       "--permission-prompt-tool", "stdio",
       ...(options.readOnlyRole
-        ? claudeReadOnlyRoleArgs({ cwd: options.cwd, writable: options.readOnlyRole.writable, mcpServers: telegram.mcpServers ?? ["viewer"] })
+        ? claudeReadOnlyRoleArgs({ cwd: options.cwd, writable: options.readOnlyRole.writable, mcpServers: telegram.mcpServers ?? ["viewer"],
+            // Without a named account the CLI uses the default home.
+            accountHome: options.claudeConfigDir ?? path.join(env.HOME || os.homedir(), ".claude") })
         : ["--permission-mode", options.ownerRelayHandoffOnly ? "dontAsk" : effectiveClaudePermissionMode(options)]),
       ...(options.restricted ? ["--restricted"] : []),
     ];
