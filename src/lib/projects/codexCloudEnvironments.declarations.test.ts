@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { cloudEnvironmentTestContext } from "./codexCloudEnvironments.fixture";
-import { deriveRepositorySetup, readRepositorySetup, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
+import { deriveRepositorySetup, readRepositorySetup, unavailable, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
 import { readCloudEnvironmentBindings } from "./codexCloudEnvironments";
 import { setCodexCloudEnvironmentId } from "./settings";
 
@@ -40,6 +40,9 @@ const unusable: [string, RepositorySetupFiles, RepositorySetupFiles, string][] =
   ["an oversized Rust channel in TOML", bunRoot, { "rust-toolchain.toml": `[toolchain]\nchannel = "1.${"8".repeat(60_000)}"\n` }, "Rust"],
   ["several Python versions in .tool-versions", bunRoot, { ".tool-versions": "python 3.12 3.13\n" }, "Python"],
   ["several Rust versions in .tool-versions", bunRoot, { ".tool-versions": "rust 1.85.0 1.84.0\n" }, "Rust"],
+  ["a Rust list without its comma", bunRoot, { "rust-toolchain.toml": '[toolchain]\nchannel = "1.85.0"\ncomponents = ["clippy" "rustfmt"]\n' }, "not valid TOML"],
+  ["a Rust list of nothing but commas", bunRoot, { "rust-toolchain.toml": '[toolchain]\nchannel = "1.85.0"\ncomponents = [,,]\n' }, "not valid TOML"],
+  ["a repeated Rust table with spaces in its name", bunRoot, { "rust-toolchain.toml": '[toolchain]\nchannel = "1.84"\n[ toolchain ]\nchannel = "1.85"\n' }, "not valid TOML"],
   ["an oversized package name", bunRoot, { ".delegatus/apt-packages": "p".repeat(60_000) }, "apt-packages"],
   ["an invalid package list", bunRoot, { ".delegatus/apt-packages": "Not A Package\n" }, "apt-packages"],
 ];
@@ -89,7 +92,7 @@ const sha = (letter: string) => letter.repeat(40);
 /** The real snapshot reader over a repository whose recursive listing can fail. */
 function repository(f: Fixture, state: { listing: "ok" | "fails" | "truncated"; bun?: string; nested?: string[] }) {
   f.backend.dependencies.repositorySetup = (name, ref, guard) => readRepositorySetup(name, ref, guard, async args => {
-    const endpoint = args[1]!, blob = (file: string, letter: string) => ({ path: file, type: "blob", mode: "100644", sha: sha(letter), size: 9 });
+    const endpoint = args[1]!, blob = (file: string, letter: string) => ({ path: file, type: "blob", mode: "100644", sha: sha(letter), size: letter === "b" ? (state.bun ?? "1.4.0").length : 9 });
     if (endpoint.includes("/commits/")) return JSON.stringify({ sha: sha("a") });
     if (endpoint.includes("/blobs/")) return JSON.stringify({ encoding: "base64", content: Buffer.from(state.bun ?? "1.4.0").toString("base64") });
     if (!endpoint.endsWith("?recursive=1")) return JSON.stringify({ truncated: false, tree: [blob(".bun-version", "b"), blob("bun.lock", "c"), { path: "web", type: "tree", mode: "040000", sha: sha("d") }] });
@@ -176,14 +179,32 @@ test("setup text for the longest package list still fits the persisted reason", 
   expect(binding(f).reason).toContain("Recommended setup missing");
 });
 
+/** The entry for a file in a root, recursive or package-directory listing. */
+const listed = (response: { tree?: Record<string, unknown>[] }, file: string) => response.tree?.find(entry => entry.path === file || `.delegatus/${entry.path}` === file) ?? {};
+/** What a provider response can lack while it still parses as JSON. */
+const damage: Record<string, (response: { tree?: Record<string, unknown>[]; truncated?: unknown; content?: string }, file: string) => void> = {
+  "an entry without its mode": (response, file) => { delete listed(response, file).mode; },
+  "an entry without its type": (response, file) => { delete listed(response, file).type; },
+  "an entry without its hash": (response, file) => { delete listed(response, file).sha; },
+  "a file entry without its size": (response, file) => { delete listed(response, file).size; },
+  "a listing that does not say whether it is whole": response => { delete response.truncated; },
+  "invalid Base64": response => { if (response.content) response.content = `*${response.content.slice(1)}`; },
+  "content cut short": response => { if (response.content) response.content = Buffer.from(response.content, "base64").subarray(0, -1).toString("base64"); },
+};
 type Broken = "listing" | "directory" | "directory truncated" | "python" | "rust" | "package file";
 /** The real snapshot reader over whole repository contents, where any single
  * read of an additional declaration can fail. */
-function hosted(f: Fixture, state: { files: RepositorySetupFiles; broken?: Broken }) {
+function hosted(f: Fixture, state: { files: RepositorySetupFiles; broken?: Broken; damaged?: { how: string; file: string }; links?: string[] }) {
   const shas = new Map<string, string>(), id = (name: string) => { const known = shas.get(name) ?? (shas.size + 16).toString(16).padStart(40, "0"); shas.set(name, known); return known; };
-  const blob = (name: string, as = name) => ({ path: as, type: "blob", mode: "100644", sha: id(name), size: state.files[name]!.length });
+  const blob = (name: string, as = name) => ({ path: as, type: "blob", mode: state.links?.includes(name) ? "120000" : "100644", sha: id(name), size: state.files[name]!.length });
   const failing: Partial<Record<Broken, string>> = { python: ".python-version", rust: "rust-toolchain.toml", "package file": ".delegatus/apt-packages" };
   f.backend.dependencies.repositorySetup = (name, ref, guard) => readRepositorySetup(name, ref, guard, async args => {
+    const text = await answer(args), damaged = state.damaged, response = JSON.parse(text);
+    // Damage only what concerns the one declaration, wherever it is listed or read.
+    if (!damaged || response.encoding && !args[1]!.endsWith(id(damaged.file))) return text;
+    damage[damaged.how]!(response, damaged.file); return JSON.stringify(response);
+  });
+  const answer = async (args: string[]) => {
     const endpoint = args[1]!, names = Object.keys(state.files);
     if (endpoint.includes("/commits/")) return JSON.stringify({ sha: id("commit") });
     if (endpoint.includes("/blobs/")) {
@@ -202,7 +223,7 @@ function hosted(f: Fixture, state: { files: RepositorySetupFiles; broken?: Broke
     }
     return JSON.stringify({ truncated: false, tree: [...names.filter(file => !file.includes("/")).map(file => blob(file)),
       ...[".delegatus", "web"].map(directory => ({ path: directory, type: "tree", mode: "040000", sha: id(`directory:${directory}`) }))] });
-  });
+  };
 }
 const everything: RepositorySetupFiles = { ...bunRoot, "web/bun.lock": "", ".python-version": "3.14\n", ".delegatus/apt-packages": "jq\n",
   "rust-toolchain.toml": '[toolchain]\nchannel = "1.85.0"\ncomponents = ["clippy"]\n' };
@@ -249,6 +270,52 @@ for (const broken of Object.keys(declared) as Broken[]) {
     expect(script(f)).toBe(deriveRepositorySetup(everything).installScript); expect(approvals(f)).toBe(1);
   });
 }
+
+const extraFiles = { "web/bun.lock": "nested", ".delegatus/apt-packages": "packages", ".python-version": "python", "rust-toolchain.toml": "rust" } as const;
+test("every way a response can be damaged is a failed read of whichever declaration it concerns", async () => {
+  const complete = deriveRepositorySetup(everything).installScript;
+  for (const how of Object.keys(damage)) for (const [file, kind] of Object.entries(extraFiles)) {
+    if (kind === "nested" && ["invalid Base64", "content cut short"].includes(how)) continue; // its body is never read
+    const reader = { backend: { dependencies: {} } } as unknown as Fixture; hosted(reader, { files: everything, damaged: { how, file } });
+    const files = await reader.backend.dependencies.repositorySetup!("sample/project", "main", () => {});
+    expect(files, `${how}: ${file}`).toHaveProperty([unavailable[kind]]);
+    expect(deriveRepositorySetup(files, complete).installScript, `${how}: ${file}`).toBe(complete);
+  }
+});
+for (const selected of [false, true]) for (const [how, file] of [["an entry without its mode", "web/bun.lock"], ["an entry without its mode", ".python-version"], ["invalid Base64", ".python-version"], ["content cut short", ".python-version"]] as const)
+  test(`${selected ? "selected" : "automatic"}: ${how} for ${file} keeps the ready script`, async () => {
+    const complete = deriveRepositorySetup(everything).installScript, f = fixture({ installScript: complete, setupFiles: bunRoot });
+    if (selected) setCodexCloudEnvironmentId(f.input.project, environmentId);
+    const state: Parameters<typeof hosted>[1] = { files: everything }; hosted(f, state);
+    for (const damaged of [{ how, file }, undefined, { how, file }]) {
+      state.damaged = damaged;
+      expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+      expect(script(f)).toBe(complete); expect(writes(f)).toBe(0);
+      if (damaged) expect(binding(f).reason).toContain("could not be read"); else expect(binding(f).reason).toBeNull();
+    }
+  });
+
+for (const selected of [false, true]) test(`${selected ? "selected" : "automatic"}: a nested lockfile that is a symbolic link is reported and the ready environment stays ready`, async () => {
+  const f = await readyOn(bunRoot, selected), before = script(f);
+  hosted(f, { files: { ...bunRoot, "web/bun.lock": "../bun.lock" }, links: ["web/bun.lock"] });
+  for (let visit = 0; visit < 2; visit++) expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+  expect(script(f)).toBe(before); expect(writes(f)).toBe(0);
+  expect(binding(f).reason).toBe("Skipped setup: Repository lockfile web/bun.lock is not a regular file");
+});
+
+test("a script whose declaration is no longer accepted is regenerated when automatic and reported when selected", async () => {
+  // The first revision of this setup also accepted a version part of any length.
+  const body = bodyOf(deriveRepositorySetup({ ...bunRoot, ".python-version": "3.12\n" }).installScript);
+  const older = sealed(body.replaceAll("3.12", "3.00012")), files = { ...bunRoot, ".python-version": "3.00012\n" };
+  const automatic = fixture({ installScript: older, setupFiles: files });
+  for (let visit = 0; visit < 2; visit++) expect(await automatic.prepare()).toMatchObject({ state: "ready", environmentId });
+  expect(script(automatic)).toBe(deriveRepositorySetup(bunRoot).installScript); expect(approvals(automatic)).toBe(1);
+  expect(binding(automatic).reason).toContain("Skipped setup: Repository declares no exact Python version pin");
+  const selected = fixture({ installScript: older, setupFiles: files });
+  setCodexCloudEnvironmentId(selected.input.project, environmentId);
+  expect(await selected.prepare()).toMatchObject({ state: "unavailable", reason: expect.stringContaining("Selected environment requires setup: Bun 1.4.0") });
+  expect(script(selected)).toBe(older); expect(writes(selected)).toBe(0);
+});
 
 test("a repair interrupted before its draft holds the script still approves the full script during an outage", async () => {
   const f = fixture({ setupFiles: bunRoot, installScript: deriveRepositorySetup(bunRoot).installScript });

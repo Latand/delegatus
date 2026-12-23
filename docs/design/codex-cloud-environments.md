@@ -89,9 +89,13 @@ them again, with the checks a repository's own values get. Only when that gives
 exactly the same bytes is the script a generated one whose steps count. An edited
 script, or one with a recomputed checksum around other commands, is neither
 accepted for a selected environment nor used as a source of steps. The script
-carries no markers for this, so every script an earlier revision generated is
-read back as well. The checksum alone still decides, as before, whether an
-automatic environment's script may be replaced: it shows that nobody edited it.
+carries no markers for this. Recognised are the scripts this generator writes
+for declarations it accepts, which includes the root-only scripts of earlier
+releases. A script whose declaration is no longer accepted does not read back:
+an automatic environment's is regenerated through one approval, and a selected
+environment's is reported as `setup_script_missing`. The checksum alone still
+decides, as before, whether an automatic environment's script may be replaced.
+It shows that the text matches its checksum, not who computed it.
 
 **A failed read is not an absent declaration.** The files of the root setup are
 read first, and a failure there fails the snapshot, which is retried. A failed,
@@ -100,7 +104,12 @@ the package directory or its list, the listing of subdirectories) marks its kind
 as unavailable. The steps of that kind then come from the script in place: the
 one the provider runs now, or during an approval the one being approved. An
 outage therefore starts no approval, removes no step and refuses no ready
-environment. When nothing usable was found and a kind is unavailable, the
+environment. Malformed means that a listing entry lacks its path, type, mode,
+hash or size, that a listing does not say whether it was truncated, or that a
+file is not valid Base64 of exactly the listed size. The root listing is checked
+the same way: beside a malformed entry every additional kind counts as unread,
+and an entry without a path fails the snapshot, because it could be a root file.
+When nothing usable was found and a kind is unavailable, the
 preparation is retried as `repository_setup_unavailable`.
 
 A ready binding shows this in its `reason`, as `Skipped setup: …` and
@@ -125,8 +134,9 @@ The additional declarations are:
   Anything inexact, several versions or conflicting files skip Python.
 - **The whole declaration counts.** A `.tool-versions` line with fallback
   versions names all of them, so different ones skip that toolchain. A
-  `[toolchain]` table with a repeated or unknown key, or a value of another
-  shape, skips Rust. Each part of a version has at most four digits, so the
+  Rust file is parsed whole by Bun's TOML parser, so invalid TOML anywhere in it
+  skips Rust, as does an unknown key or a value of another shape in
+  `[toolchain]`. Each part of a version has at most four digits, so the
   largest accepted script stays far below its persisted limit.
 - **Other `.tool-versions` entries** are not read; only bun, nodejs, python and
   rust are. This is deferred, not refused.
@@ -144,7 +154,9 @@ The additional declarations are:
   distribution's; there is no pin.
 
 An additional file that is a symbolic link, a directory or larger than 64 KiB is
-skipped too: that is an answer, not a failed read.
+skipped and reported too: that is an answer, not a failed read. The same holds
+for a lockfile in a subdirectory, and for a root `Cargo.toml` when nothing else
+declares Rust; their size does not matter, because they are never read.
 
 A hand-written script is still preserved and
 still blocks readiness: an operator-approved custom script mode is deferred.

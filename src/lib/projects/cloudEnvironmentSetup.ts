@@ -21,12 +21,11 @@ const maxNestedLockfiles = 8, maxPackages = 32;
 const directoryName = /^[A-Za-z0-9_@][A-Za-z0-9_.@-]{0,63}$/;
 // Directories whose lockfiles belong to somebody else's tree or to test data.
 const nestedSkip = new Set(["node_modules", "vendor", "third_party", "target", "dist", "build", "fixtures", "testdata", "__fixtures__"]);
-/** A lockfile one or two directories below the root, or null. Anything else is out of bounds. */
-function nestedLockfile(entry: { path?: unknown; type?: unknown; mode?: unknown }): string | null {
-  if (typeof entry.path !== "string" || entry.type !== "blob" || !["100644", "100755"].includes(String(entry.mode))) return null;
-  const parts = entry.path.split("/");
-  if (parts.length < 2 || parts.length > 3 || !locks.has(parts.at(-1)!)) return null;
-  return parts.slice(0, -1).every(part => directoryName.test(part) && !nestedSkip.has(part.toLowerCase())) ? entry.path : null;
+/** Whether a path names a lockfile one or two directories below the root. Anything else is out of bounds. */
+function nestedLockfile(path: string): boolean {
+  const parts = path.split("/");
+  if (parts.length < 2 || parts.length > 3 || !locks.has(parts.at(-1)!)) return false;
+  return parts.slice(0, -1).every(part => directoryName.test(part) && !nestedSkip.has(part.toLowerCase()));
 }
 const exact = (value: unknown) => typeof value === "string" && value.length <= 64 ? /^(?:v|=)?(\d+\.\d+\.\d+)$/.exec(value.trim())?.[1] : undefined;
 /** Read the complete delimiter word, removing shell quotes and escapes without
@@ -130,9 +129,10 @@ export function generatedRepositorySetup(script: string): boolean {
   return marker === setupMarker && checksum === `# sha256:${hash(body.join("\n"))}`;
 }
 /** What an intact script sets up, or null when it is not exactly what this
- * generator writes. The checksum alone proves only that nobody edited the text;
+ * generator writes. The checksum alone proves only that the text matches it;
  * here the declarations are read back and derived again, with every check a
- * repository's own values get, and the result must be the same bytes. */
+ * repository's own values get, and the result must be the same bytes. A script
+ * whose declaration those checks no longer accept is therefore not recognised. */
 export function readGeneratedSetup(script: string | undefined): { files: RepositorySetupFiles; setup: RepositorySetup } | null {
   if (!script || !generatedRepositorySetup(script)) return null;
   const files: RepositorySetupFiles = {};
@@ -184,6 +184,24 @@ function retainUnavailable(files: RepositorySetupFiles, inPlace: (string | undef
   return result;
 }
 
+type TreeEntry = { path: string; type: string; mode: string; sha: string; size?: number };
+const objectId = (value: unknown) => typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
+const modes: Record<string, RegExp> = { blob: /^(?:100\d{3}|120000)$/, tree: /^040000$/, commit: /^160000$/ };
+/** Every field an answer rests on is there. An entry that lacks one says
+ * nothing about its file, which is not the same as an unusable file. */
+function wholeListing(listing: { tree?: unknown; truncated?: unknown } | null): listing is { tree: TreeEntry[]; truncated: boolean } {
+  return typeof listing?.truncated === "boolean" && Array.isArray(listing.tree) && listing.tree.every((entry: Record<string, unknown> | null) =>
+    typeof entry?.path === "string" && entry.path !== "" && typeof entry.type === "string" && Object.hasOwn(modes, entry.type) && modes[entry.type]!.test(String(entry.mode))
+    && objectId(entry.sha) && (entry.type !== "blob" || Number.isSafeInteger(entry.size) && Number(entry.size) >= 0));
+}
+/** The bytes of a blob response, or null unless they are exactly the declared file. */
+function blobBytes(blob: { encoding?: unknown; content?: unknown } | null, size: number): Buffer | null {
+  if (blob?.encoding !== "base64" || typeof blob.content !== "string" || blob.content.length > 100000) return null;
+  // Buffer.from skips what it cannot decode, so compare what it understood.
+  const content = blob.content.replace(/\r?\n/g, ""), bytes = Buffer.from(content, "base64");
+  return bytes.length === size && bytes.toString("base64") === content ? bytes : null;
+}
+
 /** Read one immutable snapshot. Lockfiles need only presence, never their bodies.
  * No repository text is executed on the preparing machine. */
 export async function readRepositorySetup(repository: string, ref: string, guard: () => void,
@@ -197,22 +215,29 @@ export async function readRepositorySetup(repository: string, ref: string, guard
   const commit = await read(`repos/${repository}/commits/${encodeURIComponent(ref)}`);
   if (!/^[a-f0-9]{40}$/.test(commit.sha)) throw new Error("repository snapshot unavailable");
   const tree = await read(`repos/${repository}/git/trees/${commit.sha}`);
-  if (tree.truncated || !Array.isArray(tree.tree) || tree.tree.length > 2000) throw new Error("repository snapshot incomplete");
+  if (tree.truncated || !Array.isArray(tree.tree) || tree.tree.length > 2000
+    || tree.tree.some((entry: Record<string, unknown> | null) => typeof entry?.path !== "string")) throw new Error("repository snapshot incomplete");
   const files: RepositorySetupFiles = {};
   const regular = (entry: Record<string, unknown>) => entry.type === "blob" && ["100644", "100755"].includes(String(entry.mode));
   const blobText = async (entry: Record<string, unknown>) => {
     if (!regular(entry) || !/^[a-f0-9]{40}$/.test(String(entry.sha))) throw new Error("invalid setup file");
     if (!Number.isSafeInteger(entry.size) || Number(entry.size) > 65536) throw new Error("setup file too large");
     const blob = await read(`repos/${repository}/git/blobs/${entry.sha}`);
-    if (blob.encoding !== "base64" || typeof blob.content !== "string" || blob.content.length > 100000) throw new Error("invalid setup file");
-    return Buffer.from(blob.content, "base64").toString("utf8");
+    const bytes = blobBytes(blob, Number(entry.size)); if (!bytes) throw new Error("invalid setup file");
+    return bytes.toString("utf8");
   };
   for (const entry of tree.tree) {
-    if (markers.has(entry.path)) { if (regular(entry)) files[entry.path] = ""; continue; }
+    if (markers.has(entry.path)) { files[entry.path] = regular(entry) ? "" : unusable; continue; }
     if (!manifests.has(entry.path) && !locks.has(entry.path)) continue;
     if (!regular(entry) || !/^[a-f0-9]{40}$/.test(entry.sha)) throw new Error("invalid setup file");
     files[entry.path] = locks.has(entry.path) ? "" : await blobText(entry);
   }
+  // The root setup needs only its own entries. Beside a malformed one, no
+  // additional kind can be told absent, so all of them count as unread.
+  if (!wholeListing(tree)) { for (const marker of Object.values(unavailable)) files[marker] = ""; return files; }
+  const listing = async (endpoint: string) => {
+    const value = await read(endpoint); if (!wholeListing(value)) throw new Error("repository listing malformed"); return value;
+  };
   // The extra declarations come after everything the root setup needs, so a
   // slow or failed read here cannot fail the snapshot. It records its kind as
   // unavailable, which is neither "absent" nor "unusable".
@@ -226,23 +251,18 @@ export async function readRepositorySetup(repository: string, ref: string, guard
   for (const entry of tree.tree) {
     if (extraManifests.has(entry.path)) await extra(entry.path === ".python-version" ? "python" : "rust", async () => { files[entry.path] = await extraText(entry); });
     if (entry.path === packageDirectory && entry.type === "tree") await extra("packages", async () => {
-      if (!/^[a-f0-9]{40}$/.test(entry.sha)) throw new Error("invalid package directory");
-      const directory = await read(`repos/${repository}/git/trees/${entry.sha}`);
-      if (!Array.isArray(directory.tree)) throw new Error("package directory unavailable");
-      const list = directory.tree.find((item: Record<string, unknown>) => item.path === packageFile);
+      const directory = await listing(`repos/${repository}/git/trees/${entry.sha}`);
+      const list = directory.tree.find(item => item.path === packageFile);
       if (list) files[packageListFile] = await extraText(list);
       else if (directory.truncated) throw new Error("package directory incomplete");
     });
   }
   // Nested lockfiles are bounded: one recursive listing, only when the root has directories.
-  if (tree.tree.some((entry: Record<string, unknown>) => entry.type === "tree")) await extra("nested", async () => {
-    const all = await read(`repos/${repository}/git/trees/${commit.sha}?recursive=1`);
-    if (all.truncated || !Array.isArray(all.tree)) throw new Error("repository listing incomplete");
+  if (tree.tree.some(entry => entry.type === "tree")) await extra("nested", async () => {
+    const all = await listing(`repos/${repository}/git/trees/${commit.sha}?recursive=1`);
+    if (all.truncated) throw new Error("repository listing incomplete");
     let found = 0;
-    for (const entry of all.tree) {
-      const nested = nestedLockfile(entry);
-      if (nested && ++found <= 64) files[nested] = "";
-    }
+    for (const entry of all.tree) if (nestedLockfile(entry.path) && ++found <= 64) files[entry.path] = regular(entry) ? "" : unusable;
   });
   return files;
 }
@@ -256,36 +276,26 @@ type RustSpec = { channel?: string; profile: "minimal" | "default"; components: 
 const rustChannel = (value: string) => /^(?:stable|\d{1,4}\.\d{1,4}(?:\.\d{1,4})?|nightly-\d{4}-\d{2}-\d{2})$/.test(value) ? value : undefined;
 const pythonVersion = (value: string) => /^\d{1,4}\.\d{1,4}(?:\.\d{1,4})?$/.test(value) ? value : undefined;
 /** Read the toolchain a rust-toolchain file names. Every value that reaches the
- * script is an allowlisted word; repository text is never interpolated. */
+ * script is an allowlisted word; repository text is never interpolated. The
+ * whole file must be valid TOML: Bun's parser refuses what a hand-written one
+ * would read past, and every process that prepares an environment runs Bun. */
 function rustSpec(text: string, toml: boolean, issues: string[]): RustSpec {
   const spec: RustSpec = { profile: "minimal", components: [], targets: [] };
-  const lines = text.split(/\r?\n/);
-  if (!toml && !lines.some(line => /^\s*\[toolchain\]\s*$/.test(line))) {
-    const named = lines.map(line => line.trim()).filter(line => line && !line.startsWith("#"));
-    const channel = named.length === 1 ? rustChannel(named[0]!) : undefined;
-    if (channel) spec.channel = channel; else issues.push("Repository rust-toolchain declares no exact Rust channel");
-    return spec;
+  if (!toml) {
+    // The older format: the file holds nothing but the channel.
+    const named = text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith("#"));
+    if (named.length === 1 && rustChannel(named[0]!)) { spec.channel = named[0]!; return spec; }
   }
-  const start = lines.findIndex(line => /^\s*\[toolchain\]\s*$/.test(line));
-  if (start >= 0 && lines.slice(start + 1).some(line => /^\s*\[toolchain\]/.test(line))) { issues.push("Repository rust-toolchain.toml has more than one [toolchain] table"); return spec; }
-  if (start < 0) { issues.push("Repository rust-toolchain.toml has no [toolchain] table"); return spec; }
-  const rest = lines.slice(start + 1), end = rest.findIndex(line => /^\s*\[/.test(line));
-  const section = (end < 0 ? rest : rest.slice(0, end)).join("\n");
-  // Every statement must be a known key, once, with a string or a list of
-  // strings. A line read as nothing would install something nobody declared.
-  const values = new Map<string, string | string[]>();
-  const statement = /\s*(?:#[^\n]*(?:\n|$)\s*)*(?:([A-Za-z0-9_-]+)[ \t]*=[ \t]*("[^"\\\n]*"|'[^'\n]*'|\[(?:[\s,]|#[^\n]*\n|"[^"\\\n]*"|'[^'\n]*')*\])[ \t]*(?=#|\n|$)|$)/y;
-  for (let match = statement.exec(section); ; match = statement.exec(section)) {
-    if (!match) { issues.push("Repository rust-toolchain.toml has a statement that is not supported"); return spec; }
-    const [, key, raw] = match; if (key === undefined) break;
-    if (values.has(key)) { issues.push(`Repository rust-toolchain.toml declares ${key} more than once`); return spec; }
-    values.set(key, raw!.startsWith("[") ? [...raw!.matchAll(/#[^\n]*|"([^"]*)"|'([^']*)'/g)].filter(item => !item[0].startsWith("#")).map(item => item[1] ?? item[2]!) : raw!.slice(1, -1));
-  }
+  let table: unknown;
+  try { table = (Bun.TOML.parse(text) as Record<string, unknown>).toolchain; }
+  catch { issues.push(toml ? "Repository rust-toolchain.toml is not valid TOML" : "Repository rust-toolchain declares no exact Rust channel"); return spec; }
+  if (!table || typeof table !== "object" || Array.isArray(table)) { issues.push("Repository rust-toolchain.toml has no [toolchain] table"); return spec; }
+  const values = new Map<string, unknown>(Object.entries(table));
   if (values.has("path")) issues.push("Repository rust-toolchain.toml selects a toolchain by path, which cannot be reproduced");
   for (const key of values.keys()) if (!["path", "channel", "profile", "components", "targets"].includes(key)) issues.push("Repository rust-toolchain.toml has a key that is not supported");
   const array = (key: string) => {
     const list = values.get(key) ?? [];
-    if (Array.isArray(list) && list.length <= 16 && list.every(value => /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(value))) return list;
+    if (Array.isArray(list) && list.length <= 16 && list.every(value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(value))) return list as string[];
     issues.push(`Repository rust-toolchain.toml has an unsupported ${key} list`); return [];
   };
   const channel = values.get("channel"), profile = values.get("profile");
@@ -336,7 +346,7 @@ export function deriveRepositorySetup(snapshot: RepositorySetupFiles, ...inPlace
   for (const tool of ["bun", "node"] as const) { add(tool, engines?.[tool]); add(tool, volta?.[tool]); }
   add("bun", files[".bun-version"]); add("node", files[".node-version"]); add("node", files[".nvmrc"]);
   const python = new Set<string>(), rustChannels = new Set<string>();
-  let rustNeeded = Object.hasOwn(files, "Cargo.toml");
+  let rustNeeded = Object.hasOwn(files, "Cargo.toml") && files["Cargo.toml"] !== unusable;
   // Extra kinds are judged on the whole declaration: a line that lists fallback
   // versions, or two lines, names every version it holds.
   for (const line of (files[".tool-versions"] ?? "").split(/\r?\n/)) {
@@ -364,6 +374,7 @@ export function deriveRepositorySetup(snapshot: RepositorySetupFiles, ...inPlace
   // back to stable beside a pin nobody could read.
   if (Object.hasOwn(files, unavailable.rust)) rustNeeded = false;
   if (rustFiles.length) rustNeeded = true;
+  if (files["Cargo.toml"] === unusable && !rustNeeded && !Object.hasOwn(files, unavailable.rust)) rustIssues.push("Repository Cargo.toml is not a regular file");
   if (rustSpecs.length > 1 && JSON.stringify(rustSpecs[0]) !== JSON.stringify(rustSpecs[1])) rustIssues.push("Repository has conflicting rust-toolchain and rust-toolchain.toml files");
   const rust = rustSpecs[0] ?? { profile: "minimal" as const, components: [], targets: [] };
   if (rust.channel) rustChannels.add(rust.channel);
@@ -405,17 +416,19 @@ export function deriveRepositorySetup(snapshot: RepositorySetupFiles, ...inPlace
   if (presentLocks.some(file => file.startsWith("bun.lock"))) needed.add("bun");
   if (presentLocks.some(file => !file.startsWith("bun.lock"))) needed.add("node");
   // Lockfiles in subdirectories, each with its own frozen install.
-  const nested = new Map<string, Set<LockFamily>>();
+  const nested = new Map<string, Set<LockFamily>>(), irregular = new Map<string, string>();
   const familyOf = (file: string) => file.startsWith("bun.lock") ? "bun" as const : file === "pnpm-lock.yaml" ? "pnpm" as const : file === "yarn.lock" ? "yarn" as const : "npm" as const;
   for (const file of Object.keys(files)) {
     const cut = file.lastIndexOf("/");
-    if (cut < 0 || !locks.has(file.slice(cut + 1)) || !nestedLockfile({ path: file, type: "blob", mode: "100644" })) continue;
+    if (cut < 0 || !locks.has(file.slice(cut + 1)) || !nestedLockfile(file)) continue;
     const directory = file.slice(0, cut), families = nested.get(directory) ?? new Set();
     families.add(familyOf(file.slice(cut + 1))); nested.set(directory, families);
+    if (files[file] === unusable) irregular.set(directory, file);
   }
   if (nested.size > maxNestedLockfiles) skipped.push(`Repository has lockfiles in more than ${maxNestedLockfiles} subdirectories; only the first ${maxNestedLockfiles} are installed`);
   const nestedInstalls: { directory: string; family: LockFamily }[] = [];
   for (const [directory, families] of [...nested].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).slice(0, maxNestedLockfiles)) {
+    if (irregular.has(directory)) { skipped.push(`Repository lockfile ${irregular.get(directory)} is not a regular file`); continue; }
     if (families.size > 1) { skipped.push(`Repository has conflicting package-manager lockfiles in ${directory}`); continue; }
     const family = [...families][0]!;
     const tool = family === "bun" ? "bun" : "node";

@@ -334,13 +334,13 @@ test("snapshot reads Rust and Python pins, the package list and nested lockfiles
     }
     if (endpoint.endsWith(`/trees/${sha("d")}`)) return entries([{ path: "apt-packages", type: "blob", mode: "100644", sha: sha("e"), size: 18 }, { path: "other", type: "blob", mode: "100644", sha: sha("f"), size: 1 }]);
     return entries([
-      { path: "rust-toolchain.toml", type: "blob", mode: "100644", sha: sha("b"), size: 30 }, { path: ".python-version", type: "blob", mode: "100644", sha: sha("c"), size: 5 },
+      { path: "rust-toolchain.toml", type: "blob", mode: "100644", sha: sha("b"), size: 31 }, { path: ".python-version", type: "blob", mode: "100644", sha: sha("c"), size: 5 },
       { path: "Cargo.toml", type: "blob", mode: "100644", sha: sha("f"), size: 99999999 },
       { path: ".delegatus", type: "tree", mode: "040000", sha: sha("d") }, { path: "web", type: "tree", mode: "040000", sha: sha("f") }]);
   });
   const full = await run("ok");
   expect(full).toEqual({ "rust-toolchain.toml": '[toolchain]\nchannel = "1.85.0"\n', ".python-version": "3.14\n", "Cargo.toml": "",
-    ".delegatus/apt-packages": "postgresql-client\n", "web/bun.lock": "" });
+    ".delegatus/apt-packages": "postgresql-client\n", "web/bun.lock": "", "link/bun.lock": "\0" });
   expect(calls).toHaveLength(7);
   expect(deriveRepositorySetup({ ...full, ".bun-version": "1.4.0" }).reason).toBeNull();
   for (const recursive of ["truncated", "fails"] as const) {
@@ -366,7 +366,10 @@ test("extra declarations that are no readable file are skipped, while a root man
     const setup = deriveRepositorySetup(await read([{ path, ...shape }, { path: "Cargo.toml", type: "blob", mode: "100644", sha, size: 9 }].slice(0, path === ".python-version" ? 1 : 2)));
     expect(setup.reason).toBeNull(); expect(setup.skipped, path).toHaveLength(1); expect(setup.installScript).toBe(root);
   }
-  for (const shape of [symlink, folder]) expect(deriveRepositorySetup(await read([{ path: "Cargo.toml", ...shape }])).installScript).toBe(root);
+  for (const shape of [symlink, folder]) {
+    const setup = deriveRepositorySetup(await read([{ path: "Cargo.toml", ...shape }]));
+    expect(setup.installScript).toBe(root); expect(setup.skipped).toEqual(["Repository Cargo.toml is not a regular file"]);
+  }
   const packages = { path: ".delegatus", type: "tree", mode: "040000", sha: "d".repeat(40) };
   const linked = deriveRepositorySetup(await read([packages], { truncated: false, tree: [{ path: "apt-packages", ...symlink }] }));
   expect(linked.skipped).toEqual([".delegatus/apt-packages names an invalid package"]); expect(linked.installScript).toBe(root);
@@ -446,13 +449,20 @@ test("the whole Python and Rust declaration is judged, not its first value", () 
     [{ ".tool-versions": "python 3.12 system\n" }, "no exact Python"], [{ ".tool-versions": "python\n" }, "no exact Python"],
     [{ ".tool-versions": "rust 1.85.0 1.84.0\n" }, "conflicting Rust"], [{ ".tool-versions": "rust 1.85.0 nightly\n" }, "no exact Rust"],
     [{ ".tool-versions": "rust # later\n", "Cargo.toml": "" }, "no exact Rust"],
-    [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"\nchannel = "1.84.0"') }, "more than once"],
-    [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"') + rustToml('channel = "1.84.0"') }, "more than one [toolchain]"],
-    [{ "rust-toolchain.toml": rustToml("channel = 1.85") }, "not supported"], [{ "rust-toolchain.toml": rustToml('"channel" = "1.85.0"') }, "not supported"],
+    [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"\nchannel = "1.84.0"') }, "not valid TOML"],
+    [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"') + rustToml('channel = "1.84.0"') }, "not valid TOML"],
+    [{ "rust-toolchain.toml": rustToml('channel = "1.84"') + '[ toolchain ]\nchannel = "1.85"\n' }, "not valid TOML"],
+    [{ "rust-toolchain.toml": rustToml('components = ["clippy" "rustfmt"]') }, "not valid TOML"], [{ "rust-toolchain.toml": rustToml("components = [,,]") }, "not valid TOML"],
+    [{ "rust-toolchain.toml": rustToml('channel = "1.85.0" profile = "default"') }, "not valid TOML"], [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"') + "[other]\nx =\n" }, "not valid TOML"],
+    [{ "rust-toolchain.toml": `toolchain.channel = "1.84"\n${rustToml('channel = "1.85"')}` }, "not valid TOML"],
+    [{ "rust-toolchain.toml": rustToml(`x = ${"[".repeat(60_000)}`) }, "not valid TOML"],
+    [{ "rust-toolchain.toml": '[[toolchain]]\nchannel = "1.85.0"\n' }, "no [toolchain] table"], [{ "rust-toolchain": rustToml('components = ["clippy" "rustfmt"]') }, "no exact Rust"],
+    [{ "rust-toolchain.toml": rustToml("channel = 1.85") }, "no exact Rust"], [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"\n[toolchain.extra]\nx = 1') }, "key that is not supported"],
+    [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"\n__proto__ = "x"') }, "key that is not supported"], [{ "rust-toolchain.toml": rustToml("components = [1]") }, "unsupported components"],
     [{ "rust-toolchain.toml": rustToml('channel = ["1.85.0"]') }, "no exact Rust"], [{ "rust-toolchain.toml": rustToml('components = "clippy"') }, "unsupported components"],
     [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"\ncomponents = ["--help"]') }, "unsupported components"],
     [{ "rust-toolchain.toml": rustToml('channel = "1.85.0"\nchanel = "1.84.0"') }, "key that is not supported"],
-    [{ "rust-toolchain.toml": rustToml(`channel = "1.85.0"\ncomponents = [${"# ".repeat(30_000)}`) }, "not supported"],
+    [{ "rust-toolchain.toml": rustToml(`channel = "1.85.0"\ncomponents = [${"# ".repeat(30_000)}`) }, "not valid TOML"],
     [{ ".delegatus/apt-packages": "bash-\n" }, "invalid package"],
   ] as [RepositorySetupFiles, string][]) {
     const setup = deriveRepositorySetup({ ...bun, ...files });
@@ -460,7 +470,21 @@ test("the whole Python and Rust declaration is judged, not its first value", () 
   }
   for (const text of ["python 3.12 # pinned\n", "python 3.12\npython 3.12\n"]) expect(deriveRepositorySetup({ ".tool-versions": text }).steps).toEqual(["Python 3.12 on the system PATH"]);
   const commented = deriveRepositorySetup({ "rust-toolchain.toml": "# why\n[toolchain] \n# pin\nchannel = '1.85.0' # exact\n\ncomponents = [\n  \"clippy\", # \"rustfmt\",\n  'rust-src',\n]\n[other]\nx = 1\n" });
+  for (const text of ['["toolchain"]\n"channel" = "1.85.0"\n', 'toolchain = { channel = "1.85.0" }\n']) for (const file of ["rust-toolchain.toml", "rust-toolchain"])
+    expect(deriveRepositorySetup({ [file]: text })).toMatchObject({ reason: null, skipped: [], steps: ["Rust 1.85.0 on the system PATH"] });
   expect(commented.skipped).toEqual([]); expect(commented.steps).toEqual(["Rust 1.85.0 with clippy, rust-src on the system PATH"]);
+});
+
+test("a malformed root listing keeps the root setup and leaves every additional kind unread, unless a name is missing", async () => {
+  const sha = "a".repeat(40), pin = { path: ".bun-version", type: "blob", mode: "100644", sha, size: 5 };
+  const read = (tree: unknown[], content = Buffer.from("1.4.0").toString("base64")) => readRepositorySetup("sample/project", "main", () => {}, async args =>
+    JSON.stringify(args[1]!.includes("/commits/") ? { sha } : args[1]!.includes("/blobs/") ? { encoding: "base64", content } : { truncated: false, tree }));
+  const unread = Object.fromEntries(Object.values(unavailable).map(marker => [marker, ""]));
+  expect(await read([pin, { path: ".python-version", type: "blob", sha, size: 5 }])).toEqual({ ".bun-version": "1.4.0", ...unread });
+  await expect(read([pin, { type: "blob", mode: "100644", sha, size: 5 }])).rejects.toThrow("snapshot incomplete");
+  // The provider wraps Base64 in lines; a root file that arrives damaged fails the snapshot like any failed root read.
+  expect(await read([pin], "MS40\nLjA=\n")).toEqual({ ".bun-version": "1.4.0" });
+  for (const content of ["MS40LjA", "MS40LjA=*", "MS40", "", "MS40LjAK"]) await expect(read([pin], content), content).rejects.toThrow("invalid setup file");
 });
 
 test("a lost authority stops the nested lockfile listing instead of being treated as an unavailable listing", async () => {
