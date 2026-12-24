@@ -92,6 +92,22 @@ test.each(["linux", "darwin"] as const)("%s service stop asks its manager to sto
   expect(f.manager.active).toBe("inactive");
 });
 
+for (const platform of ["linux", "darwin"] as const) for (const [lang, warning] of [
+  ["en", "A restart stops every running agent"], ["uk", "Перезапуск зупиняє всіх запущених агентів"],
+] as const) test(`${platform} install over a running service warns in ${lang} what the printed restart stops`, async () => {
+  const f = fixture(platform);
+  expect(await f.run()).toBe(0);
+  Object.assign(f.manager, { active: "active", loaded: true });
+  const reinstall = async () => {
+    f.output.length = 0;
+    expect(await runServiceCommand(["install"], { root: f.root, lang, host: f.host, log: line => f.output.push(line) })).toBe(0);
+    return f.output.find(line => line.includes(platform === "linux" ? "systemctl --user restart delegatus.service" : "launchctl bootout"));
+  };
+  expect(await reinstall()).toBeUndefined();
+  f.host.env.LLV_LANG = "uk";
+  expect(await reinstall()).toContain(warning);
+});
+
 function unitEnvironment(bytes: string) {
   return Object.fromEntries(bytes.split("\n").filter(line => line.startsWith("Environment=")).map(line => {
     const value = line.slice('Environment="'.length, -1).replaceAll("%%", "%").replaceAll("\\\\", "\\");

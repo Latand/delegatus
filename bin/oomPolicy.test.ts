@@ -9,6 +9,7 @@ test("only a user service with stop/kill policy needs the drop-in notice", () =>
     const notice = detectOomPolicyNotice(language, { platform: "linux", readCgroup: () => cgroup, policy: () => policy });
     expect(notice).toContain("OOMPolicy=continue");
     expect(notice).toContain("OOMScoreAdjust=100");
+    expect(notice).toContain(language === "uk" ? "Перезапуск сервісу теж зупиняє всіх агентів" : "Restarting the service also stops every agent");
   }
   expect(detectOomPolicyNotice("en", { platform: "linux", readCgroup: () => cgroup, policy: () => "continue" })).toBeNull();
   expect(detectOomPolicyNotice("en", { platform: "linux", readCgroup: () => cgroup, policy: () => { throw new Error("unavailable"); } })).toBeNull();

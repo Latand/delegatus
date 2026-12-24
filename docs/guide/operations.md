@@ -100,9 +100,10 @@ manual `systemctl --user start delegatus.service` on Linux, or
 The service captures PATH, state/cache directories, language and telemetry
 opt-outs from the installing shell. It copies no access keys or provider
 credentials. If those settings change, run install again: a running instance
-keeps its settings until the next start (on macOS, next login). Restart it at
-a quiet moment using the command printed by install. Removal stops the
-service; Linux drop-ins you made remain and are named in the output.
+keeps its settings until the next start (on macOS, next login). The
+restart command that install prints stops every running agent, so use it when
+they finish. Removal stops the service and its agents; Linux drop-ins you made
+remain and are named in the output.
 
 A checkout keeps its own user systemd service and the
 [checkout deploy procedure](../deploy-checkout.md). The Update dialog restarts
