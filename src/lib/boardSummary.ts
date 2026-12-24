@@ -198,14 +198,15 @@ function verdictClipped({ frames: _frames, ...verdict }: StageVerdict): StageVer
   } as StageVerdict;
 }
 
-function reportFor(report: PipelineStageReport, latest: boolean, asksDecision: boolean): PipelineStageReport {
-  const { taskSummary: _taskSummary, excludedRecordedChecks: _excluded, ...kept } = report;
-  if (!latest) return { ...kept, verdict: verdictSkeleton(report.verdict), summary: null };
-  return {
-    ...kept,
-    verdict: verdictClipped(report.verdict),
-    summary: asksDecision || report.summary === null ? report.summary : clipText(report.summary),
-  };
+/* A report's prose is a question only while it asks for a decision: the lane's
+   form, the needs-you queue and the seat agenda read it then (`laneQuestion.ts`,
+   `operatorAsk.ts`, `seatAgenda.ts`). Any other report is read with its lane. */
+function reportFor(report: PipelineStageReport, latest: boolean, parked: boolean): PipelineStageReport {
+  const { taskSummary: _taskSummary, excludedRecordedChecks: _excluded, provenance: _provenance, ...kept } = report;
+  const summary = !latest || report.summary === null ? null
+    : parked ? report.summary
+      : report.verdict.status === "needs_decision" ? clipText(report.summary) : null;
+  return { ...kept, verdict: latest ? verdictClipped(report.verdict) : verdictSkeleton(report.verdict), summary } as PipelineStageReport;
 }
 
 function attemptSkeleton(attempt: PipelineStageAttempt, latest: boolean, stop = false): PipelineStageAttempt {
@@ -236,17 +237,15 @@ function attemptSkeleton(attempt: PipelineStageAttempt, latest: boolean, stop = 
   } as PipelineStageAttempt;
 }
 
-/** A lane as the board reads it: the attempt skeletons, the latest report per
-    stage, stage prompts while the lane can still take an edit. */
+/** A lane as the board reads it: the attempt skeletons and the latest report
+    per stage. Stage prompts, the pinned specification and report prose load
+    with the lane when a stage, its editor or a report is opened; an empty
+    prompt on an `omitted` row means «not read yet», never «no prompt». */
 export function laneSummary(pipeline: Pipeline, boardRevision?: string, linked?: Record<string, string[]>): Pipeline {
   const {
-    spec, publicationRecovery: _recovery, terminalReap: _reap, creationRequest: _creation,
+    spec: _spec, publicationRecovery: _recovery, terminalReap: _reap, creationRequest: _creation,
     graphEdits, decisionAnswers, stageReports, delivery, ...kept
   } = pipeline;
-  /* A completed lane takes no edit. Every other lane keeps its stage prompts
-     and its pinned specification, which the prompt editor and its preview
-     render (`StagePlaceholderPane`, `StageDraft`). */
-  const terminal = pipeline.state === "completed";
   const stop = laneStopKind(pipeline);
   const stopStage = stop && stop.kind !== "merge" ? stop.stageId : null;
   const latestReports = new Map<string, NonNullable<Pipeline["stageReports"]>[number]>();
@@ -271,7 +270,7 @@ export function laneSummary(pipeline: Pipeline, boardRevision?: string, linked?:
     cursor: pipeline.cursor ? { ...pipeline.cursor, input: null } : null,
     stages: pipeline.stages.map(stage => ({
       ...stage,
-      ...(terminal ? { prompt: "" } : {}),
+      "prompt": "",
       ...(stage.effectiveRole ? { effectiveRole: { ...stage.effectiveRole, promptScaffold: null } } : {}),
     })),
     runs: pipeline.runs.map(run => {
@@ -283,10 +282,10 @@ export function laneSummary(pipeline: Pipeline, boardRevision?: string, linked?:
     ...(graphEdits?.length ? { graphEdits: [graphEdits.at(-1)!] } : {}),
     ...(decisionAnswers ? { decisionAnswers: decisionAnswers.map(answer => ({ ...answer, question: clipText(answer.question), answer: clipText(answer.answer) })) } : {}),
     ...(stageReports ? { stageReports: [...latestReports.values()].map(entry => ({ ...entry,
-      /* A question the lane waits on is asked in its own form, whole (`laneQuestion.ts`). */
-      summary: (pipeline.state === "needs_decision" && entry.status === "needs_decision" ? entry.summary : clipNullable(entry.summary)) ?? null })) } : {}),
+      /* A question the lane waits on is asked in its own form, whole (`laneQuestion.ts`).
+         Any other text is empty here, which tells the report line there is one to read. */
+      summary: !entry.summary ? null : pipeline.state === "needs_decision" && entry.status === "needs_decision" ? entry.summary : "" })) } : {}),
     ...(projectedDelivery !== undefined ? { delivery: projectedDelivery } : {}),
-    ...(spec !== undefined && !terminal ? { spec } : {}),
     ...(boardRevision ? { boardRevision } : {}),
     ...(linked && Object.keys(linked).length ? { boardLinkedTaskIds: linked } : {}),
     omitted: { texts: true },

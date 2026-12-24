@@ -121,6 +121,11 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
   /* The operator edits only the ADDITIONAL prompt — the {{task}}/{{prev.output}}
      wiring is automatic plumbing the card explains in plain words (issue #221 §5). */
   const [extraPrompt, setExtraPrompt] = useState(() => stagePromptExtra(stage.prompt));
+  /* A board row carries no prompt until its lane is read (`omitted`). The
+     field opens with the words that read brings, and a later row that is
+     partial again leaves them in place. */
+  const [promptRead, setPromptRead] = useState(!pipeline.omitted);
+  if (!promptRead && !pipeline.omitted) setPromptRead(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -145,7 +150,7 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
     setRoleParams(stage.role?.params ?? {});
   }
   const [seenPrompt, setSeenPrompt] = useState(stage.prompt);
-  if (seenPrompt !== stage.prompt) {
+  if (!pipeline.omitted && seenPrompt !== stage.prompt) {
     const previous = stagePromptExtra(seenPrompt);
     setSeenPrompt(stage.prompt);
     setExtraPrompt((current) => (current === previous ? stagePromptExtra(stage.prompt) : current));
@@ -213,12 +218,13 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
     const params = sanitizeParams(next);
     void save({ role: { roleId: roleId as PipelineRoleId, ...(Object.keys(params).length ? { params } : {}) } });
   };
-  const promptDirty = extraPrompt.trim() !== stagePromptExtra(stage.prompt);
+  const prompt = pipeline.omitted ? seenPrompt : stage.prompt;
+  const promptDirty = promptRead && extraPrompt.trim() !== stagePromptExtra(prompt);
   const savePrompt = () => {
     if (!promptDirty) return;
     const typed = extraPrompt;
     /* A refused prompt keeps the words that were typed, beside the reason. */
-    void save({ prompt: buildStagePrompt(stage.prompt, typed, slot.index) }).then((fail) => { if (fail) setExtraPrompt(typed); });
+    void save({ prompt: buildStagePrompt(prompt, typed, slot.index) }).then((fail) => { if (fail) setExtraPrompt(typed); });
   };
   /* Removing this stage must keep the chain startable: a removal that would
      orphan a review loop is disabled (same guard as the builder panel). */
@@ -451,10 +457,10 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
           {/* The wiring is automatic — say so in plain words instead of exposing
               {{task}}/{{prev.output}} plumbing (issue #221 §5). A review loop
               already explains itself in the pane body. */}
-          {!review ? (
+          {!review && promptRead ? (
             <span className="text-caption font-semibold text-secondary">
               {t(
-                slot.index > 0 && stageReceivesPrevOutput(stage.prompt)
+                slot.index > 0 && stageReceivesPrevOutput(prompt)
                   ? "pipelineSlot.wiringPrev"
                   : "pipelineSlot.wiringTask",
               )}
@@ -466,10 +472,10 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
           <textarea
             id={`slot-prompt-${slot.key}`}
             value={extraPrompt}
-            disabled={!editable || busy}
+            disabled={!editable || busy || !promptRead}
             onChange={(event) => setExtraPrompt(event.target.value)}
             onBlur={savePrompt}
-            placeholder={t("pipelineSlot.noPrompt")}
+            placeholder={t(promptRead ? "pipelineSlot.noPrompt" : "common.loadingCap")}
             className="min-h-[52px] w-full resize-y rounded-control border border-border bg-canvas px-2 py-1.5 text-ui text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60"
           />
           {promptDirty ? (

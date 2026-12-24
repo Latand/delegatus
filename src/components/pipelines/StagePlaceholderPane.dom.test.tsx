@@ -108,6 +108,30 @@ test("a future stage defaults to a conversation preview and discloses the full s
   host.remove();
 });
 
+test("a board row's prompt field waits for the full lane, opens on its words, and keeps typed words through the next partial row", () => {
+  const partial = { omitted: { texts: true }, boardRevision: "row" } as Partial<Pipeline>;
+  const { host, root } = mount(<StagePlaceholderPane slot={slot({ pipeline: partial, stage: { prompt: "" } })} interactive />);
+  openConfig(host);
+  const field = () => host.querySelector("textarea") as HTMLTextAreaElement;
+  expect(field().disabled).toBe(true);
+  expect(field().placeholder).toBe("Loading…");
+  expect(host.querySelector("[data-lane-read]")).toBeTruthy();
+  const show = (over: Parameters<typeof slot>[0]) => flushSync(() => root.render(<StagePlaceholderPane slot={slot(over)} interactive />));
+  show({});
+  expect(field().disabled).toBe(false);
+  expect(field().value).toBe("Plan the work");
+  /* React was loaded before this file's document, so it listens for no input event here. */
+  const props = Object.entries(field()).find(([key]) => key.startsWith("__reactProps"))![1] as { onChange: (event: unknown) => void };
+  flushSync(() => props.onChange({ target: { value: "Plan it twice" } }));
+  show({ pipeline: partial, stage: { prompt: "" } });
+  expect(field().disabled).toBe(false);
+  expect(field().value).toBe("Plan it twice");
+  show({});
+  expect(field().value).toBe("Plan it twice");
+  flushSync(() => root.unmount());
+  host.remove();
+});
+
 test("editing the effort + Apply PATCHes override-stage with ONLY the changed field, stageId pinned (live-window apply lifecycle)", async () => {
   const patches: Array<{ url: string; body: Record<string, unknown> }> = [];
   globalThis.fetch = (async (url: string, init?: { method?: string; body?: string }) => {

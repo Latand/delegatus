@@ -92,7 +92,7 @@ export function StageReportLine({ pipeline, entry, names, shown = SHOWN_STAGE_FI
   const findings: StageFinding[] = attempt?.report?.verdict.rankedFindings
     ?? attempt?.verdict?.rankedFindings
     ?? (attempt?.report?.verdict.findings ?? attempt?.verdict?.findings ?? []).map((text) => ({ severity: null, text }));
-  if (pipeline.omitted && (findings.length || entry.summary)) return <LaneReadNotice id={pipeline.id} />;
+  if (pipeline.omitted && (findings.length || entry.summary != null)) return <LaneReadNotice id={pipeline.id} />;
   const at = Date.parse(entry.at);
   return (
     <>

@@ -133,7 +133,7 @@ const PILL_WIDTHS = [[88, 66], [76, 72], [44, 82, 72], [], [68, 74]] as const;
 /** One placeholder card of the phone's columns (`MobileKanban`'s card): two
     title bars, a row of stage-pill shapes with the link bar at the right, or
     the agents line on a card that has no pipeline. */
-function PhoneCardSkeleton({ index }: { index: number }) {
+export function PhoneCardSkeleton({ index }: { index: number }) {
   const pills = PILL_WIDTHS[index % PILL_WIDTHS.length]!;
   const oneLine = index % 3 === 1;
   return (

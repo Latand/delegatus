@@ -15,7 +15,8 @@ import { fakeHistory } from "./mobileNavTestHistory";
 import { receipts, useReceipt } from "./MobileReceipt";
 import { resetTaskIconLoaderForTests } from "@/components/tasks/taskIconLoader";
 import { attentionKey } from "./phoneKanbanModel";
-import { resetPhoneKanbanPlaces } from "./phoneKanbanPlace";
+import { firstScreenCards, resetPhoneColumnFillForTests } from "./phoneColumnFill";
+import { resetPhoneKanbanPlaces, writePlace } from "./phoneKanbanPlace";
 import { LONG_PRESS_MS } from "./swipeIntent";
 import { CARD_LIFT_MS } from "./phoneCardLift";
 import { timelineStorageKey } from "@/components/kanban/boardTimelineStore";
@@ -71,6 +72,7 @@ beforeEach(() => {
   dom.sessionStorage.clear();
   dom.localStorage.removeItem(timelineStorageKey("fixture"));
   resetPhoneKanbanPlaces();
+  resetPhoneColumnFillForTests("fixture");
   roots = [];
   receipts.dismiss();
 });
@@ -258,6 +260,53 @@ test("column tabs retain their counts and marks beside Timeline, opening on Assi
   /* The loose working conversation is under Not on a task. */
   expect(q(host, "[data-phone-kanban-unlinked]")!.textContent).toBe(en("kanban.notOnTask", { count: 1 }));
   expect(q(host, `[data-phone-card="lineage:${files[4]!.conversationId}"]`)!.textContent).toContain(en("mobile2.kanban.notOnTask"));
+});
+
+test("a cold board draws the open column's first screen at once, then the rest under it and the other columns, with whole counts from the first frame", async () => {
+  resetPhoneColumnFillForTests();
+  const many = Array.from({ length: 40 }, (_, index) => task(`a${index}`, "assigned"));
+  const others = [...Array.from({ length: 3 }, (_, index) => task(`i${index}`, "inbox")), task("w", "blocked")];
+  const { host, render } = mount({ files: [], tasks: [...many, ...others] });
+  const drawn = (status: TaskStatus) => [...host.querySelectorAll(`[data-phone-kanban-column="${status}"] [data-phone-card]`)];
+  const first = drawn("assigned");
+  expect(first).toHaveLength(firstScreenCards(844));
+  expect(host.querySelector('[data-phone-kanban-tab="assigned"] [data-phone-tab-count]')!.getAttribute("data-phone-tab-count")).toBe("40");
+  expect(host.querySelector('[data-phone-kanban-tab="inbox"] [data-phone-tab-count]')!.getAttribute("data-phone-tab-count")).toBe("3");
+  // A column still to be drawn says it is loading; an empty one says it is empty.
+  expect(drawn("inbox")).toHaveLength(0);
+  expect(host.querySelector('[data-phone-kanban-waiting="inbox"][aria-busy="true"]')).not.toBeNull();
+  expect(host.querySelector('[data-phone-kanban-empty="done"]')).not.toBeNull();
+  for (let turn = 0; turn < 100 && host.querySelector("[data-phone-kanban-waiting]"); turn++) await sleep(20);
+  expect(host.querySelector("[data-phone-kanban-waiting]")).toBeNull();
+  expect(drawn("assigned")).toHaveLength(40);
+  // The first cards are the same elements in the same places: nothing on screen moved.
+  expect(drawn("assigned").slice(0, first.length).every((card, index) => card === first[index])).toBe(true);
+  expect(drawn("inbox")).toHaveLength(3);
+  expect(drawn("blocked")).toHaveLength(1);
+  // The same board, opened again in this document, is whole in one frame. The last step is the empty Done column, which leaves no mark.
+  for (let turn = 0; turn < 50; turn++) {
+    await sleep(20);
+    render([...many, ...others], "elsewhere");
+    render([...many, ...others]);
+    if (drawn("assigned").length === 40) break;
+    await sleep(200);
+  }
+  expect(drawn("assigned")).toHaveLength(40);
+});
+
+test("a cold board of no more than one screen of cards is whole in its first frame", () => {
+  resetPhoneColumnFillForTests();
+  const { host } = mount({ files: [], tasks: [task("a", "assigned"), task("i", "inbox"), task("w", "blocked")] });
+  expect(host.querySelector("[data-phone-kanban-waiting]")).toBeNull();
+  expect(cardsIn(host, "inbox")).toHaveLength(1);
+  expect(cardsIn(host, "blocked")).toHaveLength(1);
+});
+
+test("a cold board opened at a kept offset draws that column whole at once", () => {
+  resetPhoneColumnFillForTests();
+  writePlace("fixture", { offsets: { assigned: 1200 } });
+  const { host } = mount({ files: [], tasks: Array.from({ length: 40 }, (_, index) => task(`a${index}`, "assigned")) });
+  expect(host.querySelectorAll('[data-phone-kanban-column="assigned"] [data-phone-card]')).toHaveLength(40);
 });
 
 test("a card with two agents and one working keeps its agent count beside the motion line", () => {

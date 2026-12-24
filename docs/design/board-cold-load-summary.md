@@ -31,11 +31,11 @@ Other facts from the same copy that shape the design:
 
 | Consumer | Where it reads | What it reads from tasks and lanes | How it moves |
 |---|---|---|---|
-| Desktop board | `useFiles` → `ProjectDashboard` → `buildKanbanModel`, `overviewBands`, `KanbanCard`, `PipelineSection`, `taskChronology` | Card face: text, status, colour, icon, priority, progress, hold, steps, note, summary, groupHidden, board, assignments (identity, state, at, launchId, clientAttemptId, error), doneAt, doneAdmissions (resurfacing). Lanes: state, cursor, taskIds, stages (kind, role, prompt for editing), every attempt's state, times and identity, the latest attempt's report and verdict, the latest stage report per stage, `definition.runtime` | Reads the board projection unchanged. The rules below keep every field a closed card reads. Opening a card reads full records, see [Card open](#card-open) |
+| Desktop board | `useFiles` → `ProjectDashboard` → `buildKanbanModel`, `overviewBands`, `KanbanCard`, `PipelineSection`, `taskChronology` | Card face: text, status, colour, icon, priority, progress, hold, steps, note, summary, groupHidden, board, assignments (identity, state, at, launchId, clientAttemptId, error), doneAt, doneAdmissions (resurfacing). Lanes: state, cursor, taskIds, stages (kind, role), every attempt's state, times and identity, the latest attempt's report and verdict, the latest stage report per stage, `definition.runtime` | Reads the board projection unchanged. The rules below keep every field a closed card reads. Opening a card reads full records, see [Card open](#card-open) |
 | Phone board | `MobileKanban`, `overviewPhone`, `MobileFocusView` over the same `FilesData` | Same card fields | Same as desktop |
 | Card open | Desktop expanded card (`KanbanCard.tsx:748-842`), `TaskSheet`, phone `MobileTaskScreen` (`:638`, `:1286`, `:1361`) | `details`, full note and summary, every attempt's findings and report, stage prompts | Lazy full reads, merged by revision |
 | Details editor | `KanbanBoard.tsx:1154` `startEdit` seeds the draft from `task.details`. `saveText` (`:1181`) compares against it | `details` | Editing waits for the full record. Without that, the draft would start empty, see [Must not break](#what-the-build-must-not-break) |
-| Stage prompt editor | `StagePlaceholderPane.tsx:122-220`, `stageDrafts.ts:170-206` build the new prompt from `stage.prompt` | `stage.prompt` | Kept on every lane that is not completed. A completed lane takes no edit |
+| Stage prompt editor | `StagePlaceholderPane.tsx:122-220`, `stageDrafts.ts:170-206` build the new prompt from `stage.prompt` | `stage.prompt` | Absent from every row. The editor, its preview and the menu's Edit wait for the full lane, see [Compact lane rows](#compact-lane-rows) |
 | Hidden tray and phone hidden sheet | `model.offBoard`, `hiddenCount` (`KanbanBoard.tsx:2823`) | Title, status, revision of expired tasks | Carried rows plus server pages of older tasks, see [Paging](#paging-older-finished-tasks) |
 | Board search | `cardMatches` over `searchText` (title, description, hold, steps, member titles, lane task) | Drawn cards only | No change. Every input field stays in the projection |
 | Needs-you and attention (browser) | `Viewer.tsx:1139` `buildNeedsYouQueue` | Lanes' latest attempts, needs_decision report summary, findings, task prototype reviews and assignments | Unchanged inputs; clip cap matches the queue's own caps |
@@ -102,14 +102,14 @@ The newest row keeps `needsYouProjection.ts:119`'s "newer work" test identical. 
 | Part | Rule |
 |---|---|
 | Top level | Kept except `spec`, `decisionAnswers`, `publicationRecovery`, `graphEdits`, `terminalReap`, `creationRequest`. Adds `boardRevision = pipelineRevision(stored lane)` (`src/lib/pipelines/store.ts:42`), the same value `GET /api/pipelines/:id` returns as `revision` |
-| stages | Kept with `effectiveRole.promptScaffold: null` (no browser reader). `prompt` is kept on lanes that are not completed and set to `""` on completed lanes |
+| stages | Kept with `effectiveRole.promptScaffold: null` (no browser reader). `prompt` is `""` on every row: on an `omitted` row that means «not read yet» |
 | runs → attempts, every attempt | Skeleton: n, state, startedAt, completedAt, conversationId, agentPath, launchId, sessionId, effectiveRole (scaffold null), historical, legacyReview, suspension, error (clipped, except on the attempt the lane stands stopped on), activatedBy, launchedBy, accountId, executionRuntime, providerWait, backgroundWait, restartRecovery, `definition.{runtime, role}` |
-| attempts, the latest per stage | Also `report` with status, at, result and verdict, plus `summary`. `summary` is complete when the attempt is `needs_decision` and clipped otherwise. The question line (`pipelineModel.ts:584`, `operatorAsk.ts:87`, `seatAgenda.ts:70`) therefore reads the author's whole text. Findings and `blockedReason` are clipped |
+| attempts, the latest per stage | Also `report` with status, at, result and verdict, plus `summary`. `summary` is complete when the attempt is `needs_decision`, clipped when only its verdict asks, and `null` otherwise. `provenance` is absent: only the server reads it, on the stored lane. The question line (`pipelineModel.ts:584`, `operatorAsk.ts:87`, `seatAgenda.ts:70`) therefore reads the author's whole text. Findings and `blockedReason` are clipped |
 | the attempt a lane stands stopped on | `error` complete. It is the stage `laneStopKind` names, on a `needs_decision` or `needs_review` lane, at its latest operational attempt. The chronology's Details row opens that text in place with no further read (`taskChronologyModel.ts`, `TaskChronology.tsx`), the cause is usually its last line, and the stop's class is read from the producer's phrase wherever it stands in the text (`laneStop.ts`). `stateDetail`, the lane's own copy of the same words, was already carried whole |
 | attempts, older | `verdict` keeps status and its `findings`/`rankedFindings` arrays at their length, with each text empty. `findingCount` (`taskChronologyModel.ts:89`) and the past-attempt rows count the same. The opened card reads the texts from the full record |
 | attempts, all | `accounting` and `publicationRepair` absent (no browser reader). `verdict.frames` absent too: it lists a visual check's screenshots for the pull request, which reads the stored lane. `attempt.verdict` is dropped when `report.verdict` carries the same object, because the readers prefer the report's copy (`PipelineSection.tsx:93`) |
 | delivery | `journal` absent. `operation` keeps `id`, `epoch`, `sha` and `state` (the stored record has no phase or kind) |
-| stageReports | The latest entry per stage (`PipelineBlock.tsx:377`, `:727`, `:957`), summary clipped |
+| stageReports | The latest entry per stage (`PipelineBlock.tsx:377`, `:727`, `:957`). `summary` is whole on the question a `needs_decision` lane waits on, `""` on any other entry that has one and `null` on an entry that has none. The report line reads the lane when it is not `null` |
 | Marker | `omitted: { texts: true }` |
 
 **Clip.** `clip(value, 600)` with the same definition as `needsYouProjection.ts:69`: `value.slice(0, 599) + "…"` when longer. Rows that need-you clips again at 400, 160 or 140 come out identical.
@@ -157,6 +157,24 @@ A projected row with a newer revision displaces the hydrated one. The hook that 
 - The stages window never waits on the full lane. The summary has the stages, attempts and conversation references, so the tab strip and the open stage's conversation stay mounted while the lane read is slow or refused; prompt previews, stage drafts and report bodies carry their own loader and retry.
 - The phone lane menu lists the tasks its lane names (`taskIds`) that the summary left out through a bounded keyed read (`useTasksByIds`, at most 50 ids a request), so a completed lane keeps its Linked tasks entry and the normal task opener. An answer belongs to one opening of one lane: closing the menu, another lane or project, another id list, another reader or a moved `set` ends it, also while the menu stays open. The ids are read again and no earlier row is drawn or opens meanwhile. Until an answer lands, and after a refused read, the entry counts the tasks the lane names.
 - A lane that names no task (`taskIds` empty, as lanes created before explicit task ids are) is linked to tasks by its own conversations: the transcript and conversation it started from, its attempts and their review flows (`pipelineLinkedTasks`). The summary keeps that relationship in two ways. A carried task keeps every assignment row that names one of those conversations, so the menu's own match over the board still finds it. A task the summary left out is named on the lane as `boardLinkedTaskIds`, a map from the task's project to its ids, and the menu reads those through the same keyed read. A member's catalog keeps only the projects that member reads (`workspaceProjection.ts`), and the keyed route applies its own scope to every id. The ids a lane names itself come first: a lane with `taskIds` gets no such map and lists those tasks alone.
+
+## Compact lane rows
+
+A second slice cuts what the first left on lane rows for the editors: every stage prompt, the pinned specification, report prose that asks nothing, and report provenance. On the synthetic state of the live size they were 43 % of the compressed body. Task rows keep their text, assignments and note, because search, the bands and the card face read them.
+
+What each reader of a dropped field does now:
+
+- **First-message editor and preview** (`StageDraft.tsx`, `StagePlaceholderPane.tsx`). They draw the lane's loading line or its error with Retry until the full lane is read, and never an empty message. Words already read stay in place while a newer row waits for its own read.
+- **Edit the first message in a stage's menu** (`KanbanBoard.tsx`). It reads the lane and opens the editor on the stored words. A read that fails says so in a receipt with Retry.
+- **What became of an edit the stage's start overtook** (`draftOutcome` in `stagesModel.ts`). A row without prompts answers `unread`, so the draft stays as it is while the board reads that lane, and only the full record says «delivered» or «not delivered».
+- **Report line** (`StageReportLine`). It already read the lane for an entry with text or findings; the empty string keeps that signal.
+- **Search, counts, filters, the hidden tray and task links** read none of these fields. The equivalence test holds their answers, the attention queue's, the seat agenda's and the timeline's against the full records.
+
+The projection's version (`PERSISTED_PROJECTION_VERSION`) rises with the shape, so the first build after a deploy replaces the old rows. The start copy (`summaryBootstrap.ts`) keeps its version: a row it holds from the build before carries more than a new one, never less, and still says `omitted`. The first answer after a deploy therefore still comes from that copy.
+
+## What the phone draws first
+
+The board model is complete before the first card, so order, counts and tabs are final from the first frame. Drawing is not: `phoneColumnFill.tsx` draws the cards that cover the open column's screen, then the rest of that column, then each other column, one transition apiece. A touch between two steps is answered first, and every step only adds below what is drawn. A column still to come shows card placeholders. A board whose cards all fit one screen has nothing to spread and is whole in its first frame. A board opened at a kept offset draws that column whole at once, and a board this document has already drawn returns whole.
 
 ## Paging older finished tasks
 
@@ -220,7 +238,7 @@ All run by path through `scripts/gate-slot.sh` in isolated state (`HOME`, XDG, `
 ## What the build must not break
 
 - **A details save that erases text.** If `startEdit` seeded from the projected row, the draft would start empty and saving would overwrite the stored details. The editor seeds only from the hydrated record. A DOM test saves an edit on a card whose details were omitted and checks the request body.
-- **A stage prompt edit on a lane whose prompt was cut.** Prompts stay on every lane that is not completed. Completed lanes take no edit, and the stage edit routes refuse them.
+- **A stage prompt edit on a lane whose prompt was cut.** No row carries a prompt, so nothing may read an empty one as the stage's words. Every editor opens on the full lane, and a save reads the stored stage and sends its digest (`stageDrafts.ts`).
 - **The PATCH fence.** `revision` stays the stored value. Recomputing it would refuse every edit.
 - **Resurfacing.** `doneAdmissions` is filtered to kept rows, and every unadmitted row is kept. Dropping either would hide a finished task that gained new work.
 - **Attention parity.** The browser queue and the server needs-you answer read the same body. Clipping below 600 characters would make the server's answers differ from the board.
@@ -267,7 +285,7 @@ The build rebases over whichever lands first. With `git merge-tree --write-tree`
 
 ## Deferred — not currently justified
 
-- **Compact card rows for tasks and lanes** (predicted 3.52 MB decoded, 0.55 MB gzip). This needs the board model, chronology, timeline, needs-you and seat agenda to accept compact rows and to hydrate. It starts if the phone measurement misses 5 s with this stage.
+- **Compact card rows for tasks** (first line of the text, no assignments). This needs the board model, search, timeline and needs-you to accept compact rows and to hydrate. Lanes have theirs, see [Compact lane rows](#compact-lane-rows).
 - **A smaller conversation feed in the summary** (`files`, 2.33 MB decoded, 0.26 MB gzip). This is the only route to under 1 MB decoded. It changes membership and lineage inputs the board groups by, so it needs its own consumer audit.
 - **Searching older finished tasks from the board search box.** No surface searches them today. The tray's paging covers listing them.
 - **Leaving out off-board open tasks** (hidden, memberless; 496 rows, about 0.17 MB gzip). The predicate must equal the board's visibility rule exactly, which the gain does not yet justify.

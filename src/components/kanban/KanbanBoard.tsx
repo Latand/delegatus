@@ -33,6 +33,7 @@ import { isCardHandle, startCardGesture } from "./cardDrag";
 import { kanbanColumnTracks, kanbanLayoutModeBeside, type KanbanLayoutMode } from "./kanbanLayout";
 import { KanbanColumnsSkeleton } from "@/components/skeletons";
 import { reachLineText, useServerReach } from "@/hooks/serverReach";
+import { LaneRead } from "./FullRecordReader";
 import { useKanbanSeat } from "./kanbanSeatStore";
 import { resolveSeatFile, seatLivenessOf } from "@/components/orchestrator/seatState";
 import { useSeatSurface } from "@/components/orchestrator/useSeatSurface";
@@ -1796,6 +1797,18 @@ export function KanbanBoard(props: KanbanBoardProps) {
       onSelect: () => { if (anchor) queueMicrotask(() => menu.setOpen({ anchor, value: { kind: "checks", pipelineId } })); },
     };
   };
+  /* The editor opens on the stored words. A board row carries none until its
+     lane is read, so the menu reads it first. */
+  const beginStageDraft = (pipeline: Pipeline, stage: PipelineStage): void => {
+    if (!pipeline.omitted) { stageDrafts.begin(pipeline.id, stage.id, stagePromptExtra(stage.prompt)); return; }
+    void pipelinePorts.read(pipeline.id).then((read) => {
+      const stored = read?.pipeline.stages.find((entry) => entry.id === stage.id);
+      if (!read || !stored) {
+        show(t("kanban.laneReadFailed"), { label: t("kanban.retry"), run: () => beginStageDraft(pipeline, stage) }, { error: true });
+      } else if (stageDraftable(read.pipeline, stage.id)) stageDrafts.begin(pipeline.id, stage.id, stagePromptExtra(stored.prompt));
+      else pipelinePorts.refresh();
+    });
+  };
   /* ── A pipeline's actions, and a stage's (prototype `openPipelineMenu`, pane ⋯) ─ */
   const refusalWhy = (option: PipelineActionOption): string | null => (option.refusal ? t(`kanban.pipelineAct.refusal.${option.refusal}`) : null);
   const pipelineMenu = (
@@ -1835,7 +1848,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
           type: "item",
           label: t("kanban.draft.editMenu"),
           keepFocus: true,
-          onSelect: () => stageDrafts.begin(pipeline.id, stage.id, stagePromptExtra(stage.prompt)),
+          onSelect: () => beginStageDraft(pipeline, stage),
         });
         /* K6: the first turn's account, chosen in the stage's account picker. */
         if (anchor) {
@@ -2325,6 +2338,16 @@ export function KanbanBoard(props: KanbanBoardProps) {
     const found = entry ? draftStageOf(cards, cardsById, entry) : null;
     if (found) menu.setOpen({ anchor, value: { kind: "stage", cardId: found.card.id, pipelineId: found.pipeline.id, stageId: found.stage.id, from: "panel" } });
   }, [openDrafts, cards, cardsById, menu]);
+  /* What a draft the start overtook became is told by the stage's words, and a
+     board row carries none: those lanes are read in full. */
+  const unreadDraftLanes = useMemo(() => {
+    const byId = new Map(pipelines.map((pipeline) => [pipeline.id, pipeline] as const));
+    return [...new Set(stageDrafts.entries().flatMap(([, draft]) => {
+      const pipeline = byId.get(draft.pipelineId);
+      return pipeline && draftOutcome(pipeline, draft.stageId, draft) === "unread" ? [pipeline.id] : [];
+    }))];
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the version moves with the entries
+  }, [pipelines, draftsVersion, stageDrafts]);
   /* A draft the stage's record makes moot goes, wherever it was open: the
      stage started with its words, or its words were never changed. */
   useEffect(() => {
@@ -3496,6 +3519,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       </div>
       </div>
       <div ref={parkRef} className="reader-park" aria-hidden="true" />
+      {unreadDraftLanes.map((id) => <LaneRead key={id} id={id} />)}
       {sheetView}
       {review ? (
         <LaneReviewSheet
