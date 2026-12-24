@@ -1570,8 +1570,9 @@ export function stateEvidenceVersion(filename: string): string {
     evidenceVersions.reader = { identity, db: connectReadonlyDatabase(filename), generation: ++evidenceVersions.generation };
   }
   const reader = evidenceVersions.reader;
-  const version = reader.db.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
-  const schema = reader.db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()!.schema_version;
+  // One guarded statement: each access to the connection re-checks its file.
+  const { data_version: version, schema_version: schema } = reader.db.query<{ data_version: number; schema_version: number }, []>(
+    "SELECT data_version, schema_version FROM pragma_data_version, pragma_schema_version").get()!;
   return `${reader.generation}:${version}:${schema}`;
 }
 

@@ -1,68 +1,92 @@
-import { projectStoreSignature } from "@/lib/projects/persistence";
 /**
  * Which projects are linked, over which link, and which machine runs a task
  * (docs/design/linked-installs.md M.2, M.4). Read on every task write, so the
  * answer is cached behind the stat of every file it comes from and the
  * `board_links` revision: with nothing shared it costs one stat.
  */
-import fs from "node:fs";
+import path from "node:path";
 
-import { statePath } from "@/lib/configDir";
+import { stateDir } from "@/lib/configDir";
+import { cachedJsonFile, fileRevision } from "@/lib/state/cachedJsonFile";
 import type { BoardTask } from "@/lib/tasks/types";
 
-import { boardLinksRevision, remoteProjects } from "./boardLinks";
+import { boardLinksRevision, remoteBoard } from "./boardLinks";
 import { installPrefix } from "./stamp";
-import { linkFile, readGrants, readPeers, sharedProjects } from "./state";
+import { grantById, readGrantSnapshot, readPeerSnapshot, sharedProjectSelection, type Grant, type Link, type LinkDatabaseObservation, type SharedProject } from "./state";
 
 export type LinkedPeer = { key: string; side: "peer" | "grant"; id: string; install: string; prefix: string; label: string; projects: ReadonlySet<string> };
 export type LinkedContext = { self: { id: string; prefix: string } | null; all: ReadonlySet<string>; links: readonly LinkedPeer[]; labels: ReadonlyMap<string, string> };
 
 const EMPTY: LinkedContext = { self: null, all: new Set(), links: [], labels: new Map() };
-let cached: { signature: string; context: LinkedContext } | null = null;
+let cached: { signature: string; shared: readonly SharedProject[]; context: LinkedContext } | null = null;
 
 const stat = (file: string) => {
-  try { const value = fs.statSync(file); return `${value.size}:${value.mtimeMs}:${value.ino}`; } catch { return "-"; }
+  try { return fileRevision(file); } catch { return null; }
 };
 
-function readInstallId(): string | null {
+const selfIdentity = cachedJsonFile(raw => {
   try {
-    const value = JSON.parse(fs.readFileSync(statePath("links/self.json"), "utf8")) as { v?: unknown; installId?: unknown };
-    return value.v === 1 && typeof value.installId === "string" && /^[0-9a-f-]{36}$/.test(value.installId) ? value.installId : null;
+    if (raw === null) return null;
+    const value = JSON.parse(raw) as { v?: unknown; installId?: unknown };
+    const id = value.v === 1 && typeof value.installId === "string" && /^[0-9a-f-]{36}$/.test(value.installId) ? value.installId : null;
+    return id ? { id, prefix: installPrefix(id) } : null;
   } catch { return null; }
+}, "links/install-identity");
+
+export function linkedSelf(): LinkedContext["self"] {
+  return selfIdentity.read(path.join(stateDir(), "links/self.json"));
+}
+
+const linkedProjects = new WeakMap<Grant | Link, { shared: readonly SharedProject[]; remote: readonly SharedProject[]; link: LinkedPeer }>();
+function projectLink(side: LinkedPeer["side"], row: Grant | Link, shared: readonly SharedProject[], remote = remoteBoard(row.id).projects): LinkedPeer {
+  const held = linkedProjects.get(row);
+  if (held?.remote === remote && held.shared === shared) return held.link;
+  const local = new Set(shared.map(project => project.key));
+  const projects = new Set(remote.filter(project => local.has(project.key)).map(project => project.key));
+  const link = { key: `${side}:${row.id}`, side, id: row.id, install: row.install, prefix: installPrefix(row.install), label: row.label, projects };
+  linkedProjects.set(row, { shared, remote, link });
+  return link;
 }
 
 /** The linked projects of every live link, and this install's identity. */
 export function linkedContext(): LinkedContext {
-  const shared = stat(linkFile("shared"));
-  const selfStat = stat(statePath("links/self.json"));
+  const directory = stateDir();
+  const linkDirectory = path.join(directory, "links");
+  const selfFile = path.join(linkDirectory, "self.json");
+  const selfStat = stat(selfFile);
   // Nothing shared and no identity: no project can be linked, and no row can
   // name another machine this install could know.
-  if (shared === "-" && selfStat === "-") return EMPTY;
-  const signature = [statePath(), shared, selfStat, stat(linkFile("peers")), stat(linkFile("grants")), projectStoreSignature("project-remotes.json"), boardLinksRevision()].join("|");
-  if (cached?.signature === signature) return cached.context;
-  const installId = readInstallId();
-  const local = new Set(sharedProjects().map((project) => project.key));
+  if (selfStat === null && stat(path.join(linkDirectory, "shared.json")) === null) return EMPTY;
+  const { projects: shared, database } = sharedProjectSelection();
+  const signature = [directory, selfStat, stat(path.join(linkDirectory, "peers.json")), stat(path.join(linkDirectory, "grants.json")), boardLinksRevision(database)].join("|");
+  if (cached?.signature === signature && cached.shared === shared) return cached.context;
+  const self = selfIdentity.read(selfFile);
   const links: LinkedPeer[] = [];
   const labels = new Map<string, string>();
-  for (const peer of readPeers().peers) {
+  for (const peer of readPeerSnapshot()) {
     labels.set(peer.install, peer.label);
     if (peer.state === "revoked") continue;
-    const projects = new Set(remoteProjects(peer.id).map((project) => project.key).filter((key) => local.has(key)));
-    links.push({ key: `peer:${peer.id}`, side: "peer", id: peer.id, install: peer.install, prefix: installPrefix(peer.install), label: peer.label, projects });
+    links.push(projectLink("peer", peer, shared));
   }
-  for (const grant of readGrants().grants) {
+  for (const grant of readGrantSnapshot()) {
     if (!labels.has(grant.install)) labels.set(grant.install, grant.label);
-    const projects = new Set(remoteProjects(grant.id).map((project) => project.key).filter((key) => local.has(key)));
-    links.push({ key: `grant:${grant.id}`, side: "grant", id: grant.id, install: grant.install, prefix: installPrefix(grant.install), label: grant.label, projects });
+    links.push(projectLink("grant", grant, shared));
   }
   const all = new Set(links.flatMap((link) => [...link.projects]));
-  const context: LinkedContext = { self: installId ? { id: installId, prefix: installPrefix(installId) } : null, all, links, labels };
-  cached = { signature, context };
+  const context: LinkedContext = { self, all, links, labels };
+  cached = { signature, shared, context };
   return context;
 }
 
-export function linkedPeer(side: "peer" | "grant", id: string): LinkedPeer | null {
-  return linkedContext().links.find((link) => link.side === side && link.id === id) ?? null;
+export function linkedPeer(side: "peer" | "grant", id: string, selection?: { projects: readonly SharedProject[]; remote?: readonly SharedProject[]; database?: LinkDatabaseObservation }): LinkedPeer | null {
+  const row = side === "grant" ? grantById(id) : readPeerSnapshot().find(peer => peer.id === id && peer.state !== "revoked");
+  if (!row) return null;
+  const { projects: shared, database } = selection ?? sharedProjectSelection();
+  if (!shared.length) {
+    const directory = path.join(stateDir(), "links");
+    if (stat(path.join(directory, "shared.json")) === null && stat(path.join(directory, "self.json")) === null) return null;
+  }
+  return projectLink(side, row, shared, selection?.remote ?? remoteBoard(id, database).projects);
 }
 
 /** M.4: absent means this machine. */
