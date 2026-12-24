@@ -19,7 +19,15 @@ import {
   type FilesResponseWorkerRuntime,
 } from "./filesResponseWorker";
 
+import { handoverDirectory } from "./filesResponseHandover";
+
 const WORKER_PATH = path.resolve(import.meta.dir, "../filesResponse.worker.ts");
+
+/** What is left in the two directories bodies travel through. */
+function handedOver(state: string): string[] {
+  const results = path.join(state, "files-response-results");
+  return [results, handoverDirectory(results)].flatMap(directory => directory && fs.existsSync(directory) ? fs.readdirSync(directory) : []);
+}
 
 test("files response worker bundles without request-scoped spawn deferral", async () => {
   const result = await Bun.build({
@@ -364,7 +372,7 @@ test("v2 resident worker preserves the certified base across discarded builds an
     expect(restarted.delta).toBeUndefined();
     const otherScope = await buildFilesResponseInWorker({ ...changed, deltaScope: "d".repeat(40) }, runtimeFor(stateDir), recovered);
     expect(otherScope.delta).toBeUndefined();
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results"))).toEqual([]);
+    expect(handedOver(stateDir)).toEqual([]);
   } finally {
     await stopTestWorker();
     fs.rmSync(stateDir, { recursive: true, force: true });
@@ -407,7 +415,7 @@ for (const retirement of ["shutdown", "drained"] as const) {
       expect(next.delta?.base).toBe(first.etag);
       expect(Buffer.byteLength(next.delta!.body)).toBeLessThan(Buffer.byteLength(next.body) / 10);
       expect(applyBoardDelta(JSON.parse(first.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
-      expect(fs.readdirSync(path.join(stateDir, "files-response-results"))).toEqual([]);
+      expect(handedOver(stateDir)).toEqual([]);
     } finally {
       await stopTestWorker();
       if (retiredChild) await stopFixtureProcess(retiredChild);
@@ -459,7 +467,7 @@ test("a retired worker still answers the next revision with a delta from its per
         })]] },
       ]]);
     }
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter((name) => !name.startsWith("delta-base-"))).toEqual([]);
+    expect(handedOver(stateDir).filter((name) => !name.startsWith("delta-base-"))).toEqual([]);
   } finally {
     await stopTestWorker();
     fs.rmSync(stateDir, { recursive: true, force: true });
@@ -481,7 +489,7 @@ test("a discarded worker build cannot replace the parent's certified delta base"
     const next = await buildFilesResponseInWorker(scoped, runtimeFor(stateDir), { body, etag });
     expect(next.delta?.base).toBe(etag);
     expect(applyFilesDelta(parent, JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
+    expect(handedOver(stateDir).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
   } finally { await stopTestWorker(); fs.rmSync(stateDir, { recursive: true, force: true }); }
 });
 
@@ -510,7 +518,7 @@ test.each(["v1", "v2"] as const)("a %s build from the base this worker built nam
     }
     expect(baseFiles()).toBe(0);
     expect(filesResponseWorkerPoolDiagnostics().spawns).toBe(spawns);
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
+    expect(handedOver(stateDir).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
   } finally {
     writes.mockRestore();
     await stopTestWorker();
@@ -573,7 +581,7 @@ test("a second route bundle recovers an evicted board base in the shared worker"
     expect(next.delta?.base).toBe(first.etag);
     expect(applyBoardDelta(JSON.parse(first.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
     expect(filesResponseWorkerPoolDiagnostics()).toMatchObject({ spawns: started, builds: builds + 1 });
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => name.endsWith(".base.json"))).toEqual([]);
+    expect(handedOver(stateDir).filter(name => name.endsWith(".base.json"))).toEqual([]);
   } finally {
     await stopTestWorker();
     fs.rmSync(stateDir, { recursive: true, force: true });
@@ -600,7 +608,7 @@ test("a worker that no longer holds the named base refuses before building and t
     expect(applyFilesDelta(JSON.parse(first.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
     expect(filesResponseWorkerPoolDiagnostics().builds - builds).toBe(1);
     expect(writes.mock.calls.filter(([file]) => String(file).endsWith(".base.json")).length).toBe(1);
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
+    expect(handedOver(stateDir).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
   } finally {
     writes.mockRestore();
     await stopTestWorker();
@@ -1048,7 +1056,7 @@ test("a seat source whose check budget expires leaves the resident worker alive 
     expect(filesResponseWorkerPoolDiagnostics().pid).toBe(pid);
     expect(filesResponseWorkerPoolDiagnostics().spawns - before).toBe(1);
     expect(child.exitCode === null && child.signalCode === null, "one process served every request").toBe(true);
-    expect(fs.readdirSync(path.join(state, "files-response-results"))).toEqual([]);
+    expect(handedOver(state)).toEqual([]);
   } finally {
     fs.rmSync(path.join(state, "hold"), { force: true });
     await stopTestWorker();
