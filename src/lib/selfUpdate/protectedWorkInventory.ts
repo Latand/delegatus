@@ -5,12 +5,19 @@ import type { ProcessIdentity } from "@/lib/processIdentity";
 import type { DeploymentWorkItem, DeploymentWorkVerdict } from "@/lib/runtime/contracts";
 
 export const PROTECTED_WORK_BUDGET_MS = 5 * 60_000;
+export const SAMPLE_MS = 10_000;
 const SAMPLE_ITEMS = 4;
 export type CutIdentity = Pick<DeploymentWorkItem, "conversationId" | "hostKey" | "stage" | "owner"> & {
   process?: ProcessIdentity | null;
   reviewer?: { flowId: string; round: number | null };
   claimEpoch: number | null;
   turnRef: string | null;
+  /** The lane was already awaiting intervention when the census was taken,
+      with an attempt that had not failed. */
+  parkedAtCut?: true;
+  /** The stage attempt had already failed when the census was taken, and its
+      host was gone too: a turn left open on it was not cut by this switch. */
+  goneAtCut?: true;
   /** An idle predecessor can still produce a startup cut, e.g. for background work. */
   watching: boolean;
 };
@@ -19,6 +26,8 @@ export interface WorkRow extends CutIdentity {
   completedAtHandoff?: true;
   /** Startup could not decide this row when it sealed the handoff, or later. */
   undecidedAtHandoff?: true;
+  /** The latest sample found the owed stage working or waiting on a live host. */
+  workingAt?: number;
   obligationId: string | null;
   state: DeploymentWorkItem["state"] | "not_interrupted";
   reason: string;

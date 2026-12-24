@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { DeploymentWorkVerdict } from "@/lib/runtime/contracts";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { FileTransactionAdmissionError, withFileTransactionAttempt } from "@/lib/state/fileTransaction";
-import { inventoryName, readInventory, summarizeInventory, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
+import { SAMPLE_MS, inventoryName, readInventory, summarizeInventory, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
 
 export const pendingDirectory = (dir: string) => join(dir, "protected-work", "pending");
 export const pendingFile = (dir: string, id: string) => join(pendingDirectory(dir), encodeURIComponent(id) + ".json");
@@ -72,6 +72,10 @@ export function workAtDeadline(dir: string, id: string, last: DeploymentWorkVerd
       if (!report.settledAt) {
         try { mergeHandoff(dir, report); }
         catch { report.inventoryError = "The release handoff inventory is unreadable"; }
+        // An older sight of work, from before a Viewer stopped sampling, proves nothing.
+        for (const row of report.rows) if (row.state === "owed" && (row.workingAt ?? 0) >= Date.parse(report.deadlineAt) - 2 * SAMPLE_MS) {
+          Object.assign(row, { state: "recovered", reason: "The restored stage was still at work when the window ended" });
+        }
         report.settledAt = report.deadlineAt;
         if (report.discoveryOpen) report.inventoryError ??= "The release handoff was not confirmed before the deadline";
       }
