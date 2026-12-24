@@ -797,14 +797,16 @@ processTest("between-test errors match across private roots without hiding a cha
   expect(compareTests(old, run("GHIJKL", "different")).introduced).toHaveLength(1);
 });
 
-test("pipeline restart fixtures share one nested reservation at the four-runner cap", () => {
-  const restart = ["launchLease", "mechanicalRecovery", "mechanicalRecovery.launch", "mechanicalRecovery.authority",
-    "rolePrivacy", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3", "routing"]
+test("controller restart and isolated launch cases share a nested runner reservation", () => {
+  const files = ["mechanicalRecovery", "mechanicalRecovery.launch", "mechanicalRecovery.authority",
+    "fencedMessage", "launchLease", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3",
+    "claudeLimit", "recovery", "rolePrivacy", "routing", "spawnSilence", "terminalBudget"]
     .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
-  const ordinary = "src/lib/pipelines/engine.providerSignals.test.ts";
-  expect(comparisonFileWorkers(restart, 4)).toBe(1);
-  expect(comparisonFileWorkers([...restart, ordinary], 4)).toBe(2);
-  expect(comparisonFileWorkers([...restart, ordinary], 3, false, 4)).toBe(2);
+  expect(comparisonFileWorkers(files, 4)).toBe(1);
+  const mixed = [...files, "src/lib/pipelines/engine.providerSignals.test.ts"];
+  expect(comparisonFileWorkers(mixed, 4)).toBe(2);
+  expect(comparisonFileWorkers(mixed, 4, true)).toBe(1);
+  expect(comparisonFileWorkers(mixed, 3, false, 4)).toBe(2);
 });
 
 test("gate harness selections limit nested workers while ordinary head and baseline files retain their parallelism", () => {

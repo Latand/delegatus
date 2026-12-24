@@ -34,14 +34,15 @@ test("a persisted Codex migration retry stays fenced after its target account is
 test("critical disk pressure defers new provisioning without parking and automatically resumes", async () => {
   const h = harness();
   savePipelines([]);
-  const { retryDelay, advance } = provisionRetryClock(h);
+  const { advance } = provisionRetryClock(h);
   let low = true;
   h.ports.worktreeDiskWait = () => low ? "waiting for disk space: worktrees has 0.50 GiB free; retries automatically" : null;
   await createPipelineFromRequest({ task: "Disk admission", repoDir: "/repo", stages: RUN_STAGES as never }, h.ports);
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]).toMatchObject({ state: "provisioning", stateDetail: expect.stringContaining("waiting for disk space:") });
   expect(h.calls.some(call => call.includes("worktree add"))).toBe(false);
-  expect(retryDelay()).toBe(60_000);
+  // Provisioning owns the timer and wakes the controller when it is due.
+  expect(loadPipelines()[0]!.provisioningJob?.retryAt).toBe(Date.parse(h.ports.now()) + 60_000);
   // The wait has no exhausted retry budget, even after days of pressure.
   advance(7 * 24 * 60 * 60_000);
   await tickPipelines([], h.ports);
@@ -453,6 +454,7 @@ test("the production pre-publication retry gate requires original launch and mes
   let unavailable = false;
   const reads: string[] = [];
   const client = {
+    snapshot: async () => journal.snapshot(),
     launchDispatchEvidence: async (conversation: string, launch: string, message: string) =>
       journal.launchDispatchEvidence(conversation, launch, message),
     operationStatus: async (id: string) => {
@@ -726,7 +728,9 @@ test.each(["completed", "open"] as const)("a held restart proposal waits for led
         conversationRestartCut: production.conversationRestartCut,
         conversationRestartCutHeld: production.conversationRestartCutHeld,
         stopInterruptedStageAgent: async (...args) => { stops += 1; return production.stopInterruptedStageAgent!(...args); },
-        conversationHostUnavailableSince: async () => new Date(Date.now() - 5 * 60_000).toISOString(),
+        /* Within the bounded restart hold: past it, a gone host is replaced
+           whatever the evidence reads (engine.succession.test.ts). */
+        conversationHostUnavailableSince: async () => new Date(Date.parse(h.ports.now()) - 90_000).toISOString(),
       };
       for (let tick = 0; tick < 3; tick += 1) await tickPipelines([entry(transcriptPath)], ports);
       expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);

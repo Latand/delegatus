@@ -12,7 +12,7 @@ import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 
 import { provisioningStripe, tryProvisioningLock, type ProvisioningGrant } from "./provisionCheckoutCustody";
 import { readWorktreeProvenance } from "./worktreeProvenance";
-import { appendGitConfigOverride, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
+import { appendGitConfigOverride, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, pipelineWorktreeStamp, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import type { Pipeline } from "./types";
 import { createPipelineWithDelivery, findPipelineRecord, savePipelines, takeoverPipelineDelivery, withPipelineMutation } from "./store";
@@ -2263,6 +2263,39 @@ test("a real dirty worktree reports its uncommitted paths and keeps every one of
     /* Reading the worktree must never mutate it: the close preserves the work. */
     expect(fs.readFileSync(path.join(repo, "untracked.txt"), "utf8")).toBe("never discard me\n");
     expect(fs.readFileSync(path.join(repo, "tracked.txt"), "utf8")).toBe("stage work in progress\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a worktree stamp holds while nothing moves and changes with a commit, an edit, a new file and a rename", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-stamp-"));
+  try {
+    await git(root, "init", "--initial-branch=main");
+    await git(root, "config", "user.email", "pipeline-test@example.com");
+    await git(root, "config", "user.name", "Pipeline Test");
+    await git(root, "config", "commit.gpgSign", "false");
+    for (const name of ["edited.txt", "renamed.txt"]) fs.writeFileSync(path.join(root, name), `${name}\n`);
+    await git(root, "add", "-A");
+    await git(root, "commit", "-m", "base");
+    const stamp = () => pipelineWorktreeStamp({ worktreeDir: root }, realExec);
+    const seen = [await stamp()];
+    const step = async (change: () => unknown) => {
+      await change();
+      const next = await stamp();
+      expect(next).toMatch(/^[0-9a-f]{64}$/);
+      expect(seen).not.toContain(next);
+      expect(await stamp()).toBe(next);
+      seen.push(next);
+    };
+    await step(() => fs.writeFileSync(path.join(root, "edited.txt"), "first\n"));
+    // The status line stays the same here: only the file's own content moved.
+    await step(() => fs.writeFileSync(path.join(root, "edited.txt"), "second edit\n"));
+    await step(() => fs.writeFileSync(path.join(root, "untracked.txt"), "new\n"));
+    await step(() => git(root, "mv", "renamed.txt", "moved.txt"));
+    await step(async () => { await git(root, "add", "-A"); await git(root, "commit", "-m", "next"); });
+
+    expect(await pipelineWorktreeStamp({ worktreeDir: path.join(root, "absent") }, realExec)).toBeNull();
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -197,7 +197,7 @@ Pipeline stages cannot create another pipeline. Every stage's prompt forbids it,
 - `resume` — return to the saved pipeline phase.
 - `override-stage` — change a stage definition from its next attempt. For a running structured run stage, `applyNow: true` moves its runtime immediately while preserving its current attempt, worktree, branch and receipts. Only engine, model, effort, service tier and account may change now. The operator, creator or authorized project seat can request it; a stale stage digest, an already reported stage, or a conflicting open switch is refused before cutting the turn. For a same-engine account change, target migration directories are checked before admission. An unsafe directory answers 409 `RUNTIME_SWITCH_UNAVAILABLE` with repair guidance and leaves the stage definition and running attempt unchanged. Repair the directory or choose another account, then repeat the request. The provider checks again before copying history; a later filesystem change can still require rollback. `expectedAttempt` and `expectedConversationId` name the attempt and conversation the choice was made on; when a retry has started another agent since, the request answers 409 `STAGE_CHANGED` and changes nothing.
 - `retry-stage` — retry the current stage. A pending run attempt with no start or launch wakes the same attempt and preserves its worktree. Its own and earlier activations retain custody until receipt reconciliation allows a launch; a paused pipeline stays paused. A passed stage waiting for publication retries verification and publication of its accepted work without launching another attempt.
-- `resolve-decision` — answer a settled stage question, or request a fresh run attempt after custody verification or publication of a passed stage parks. Supply `answer`, `expectedStageId`, `expectedAttempt`, `expectedRevision` and a stable `clientRequestId`. A repair continuation keeps the current checkout and carries the refusal output into its prompt. Pending publication, queued repair delivery, a busy producer or unresolved survivors prevent the new attempt.
+- `resolve-decision` — answer a settled stage question, answer a stage that parked before it gave a verdict, or request a fresh run attempt after custody verification or publication of a passed stage parks. A stage parked without a verdict (a lost host, a restart continuation nobody took, a background wait that ran out) gets the answer in its own conversation and keeps its attempt. If that conversation cannot be resumed and its host is proven gone, one new attempt starts with the answer and the previous agent's last message. Supply `answer`, `expectedStageId`, `expectedAttempt`, `expectedRevision` and a stable `clientRequestId`. A repair continuation keeps the current checkout and carries the refusal output into its prompt. Pending publication, queued repair delivery, a busy producer or unresolved survivors prevent the new attempt.
 - `skip-stage` — record an operator skip and follow `next`.
 - `close` — close the pipeline while retaining history, the worktree, and any live stage panes for inspection. A close first asks the runtime host to end each resident stage host; when the calling process has no structured control channel at all (an MCP host process), it ends the host by the identity the registry recorded (pid, start identity, boot epoch). That path acts only on an attempt affirmatively bound to the row: the attempt names the conversation the row is the current generation of, and its launch has a receipt naming that same conversation; no launch, no receipt, or a receipt naming another conversation is unresolved ownership and nothing is signalled. The same authority (the row still naming that exact process for that conversation, no orchestrator seat) is asked again after every await inside the termination and one step before each signal. The report says which Delegatus generation started the host and whether it still exists. A signal that was sent and did not end the whole authorized tree — a survivor, a refused signal — leaves the close refused with the pids named, and the survivors' identities are kept on the attempt: until each is proven gone, no later close may terminalize the attempt on registry or transcript evidence, however dead the row looks.
 
@@ -212,6 +212,44 @@ turn before the restart retains its scheduled recovery. Codex settings replay
 and native abort prose are bookkeeping; authenticated agent notifications keep
 recovery automatic. Operator stop, pause, close and delivered operator messages
 retain their cancellation fences. Unknown message authorship stays external.
+
+A Claude stage whose turn had already ended when the restart came keeps its
+attempt and its conversation:
+
+- **It waited on a background task.** No notification comes once the process
+  that started the task is gone. When that is proven, or a newer process holds
+  the conversation, the lane stops waiting and resumes the conversation with a
+  message that names the task and says how to check it. A task whose process
+  cannot be proven gone is waited for as before.
+- **A command outlived its host.** A background command is a process of its
+  own. While it runs, no report settles, no fresh attempt starts and
+  `retry-stage` is refused with the pid to wait for or stop. The wait is bounded
+  like any other on background work; a lane parked by it goes on once the
+  command ends.
+- **The host dies after every continuation.** After three continuations in a
+  row for lost background work, with none of that work finished in between, the
+  lane parks with that cause. A finished task, a message or a decision renews
+  the three.
+- **The restart continuation.** It has three windows of three minutes. A window
+  the agent never took repeats the same delivery key, so the message arrives at
+  most once. When all three pass, the lane parks and says so.
+- **A report on record.** A `stage_report` accepted before the restart settles
+  the attempt, whatever the transcript looks like. A report refused with
+  `STAGE_REPORT_BACKGROUND_TASK_RUNNING` is kept on the attempt. It counts if
+  the task and its host are both gone and it was the agent's last word: no tool
+  call, message or completion notice followed, the turn ended, and the head and
+  the uncommitted files are unchanged. Otherwise the resumed agent is shown it,
+  and so is any attempt that replaces this one, also after a pause.
+- **A parked stage without a verdict** takes a message, `resolve-decision`,
+  `retry-stage` or its own late `stage_report` for as long as its attempt is the
+  current one. A message the conversation takes puts the lane back to running.
+  A lane parked by provider recovery (a usage limit, a sign-in, a cut turn, or
+  a retry somebody's word or a pause cancelled) stays parked after the message
+  until a report, a decision or `retry-stage`.
+  Once a newer attempt exists, the older conversation can no longer report.
+
+A refused message, decision or report names the action that works from where the
+lane stands.
 
 A stage attempt Codex ends with its cybersecurity refusal is relaunched by the
 controller once its host is idle: the controller stops that host, keeps the
