@@ -26,7 +26,7 @@ import { failEdgeExhaustion, passedBudgetFix } from "@/lib/pipelines/failEdgeBud
 import { isReviewGate } from "@/lib/roles/sizing";
 import { hasLaterArchivedDeliveryOwner, findPipelineRecord, selectForgePipelines, loadPipelinesForList, loadPipelinesForListAsync, loadPipelinesForTasks, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
 import { openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
-import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineMerge, type PipelineMergeMethod, type PipelineStage, type PipelineStageAttempt } from "@/lib/pipelines/types";
+import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type MergeAdmissionAudit, type PipelineMerge, type PipelineMergeMethod, type PipelineStage, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { mergeOnReviewSetting, type MergeOnReviewSetting } from "@/lib/projects/settings";
 import { patchTask } from "@/lib/tasks/commands";
 import { loadTasksByIds, loadTasksForList, mutateTasks, taskSelectionSource } from "@/lib/tasks/store";
@@ -197,6 +197,21 @@ function reviewHasReadOnlySuffix(pipeline: Pipeline, stage: PipelineStage): bool
  */
 export function mergeEligible(pipeline: Pipeline, hasPullRequest = Boolean(pipeline.merge?.prNumber)): boolean {
   if (pipeline.state !== "completed") return false;
+  const external = pipeline.merge?.explicitAdmission?.review;
+  if (external) {
+    const delivery = pipeline.delivery;
+    const pr = lanePullRequest(pipeline);
+    if (!hasPullRequest || !pr || pr.number !== pipeline.merge?.prNumber || pr.repository !== pipeline.merge.repository
+      || pipeline.refreshOf || pipeline.proactiveTaskIds?.length || delivery?.disposition !== "owner"
+      || delivery.ownerId !== pipeline.id || delivery.epoch !== external.epoch || delivery.target.pr !== pr.number
+      || pipeline.lastPassedCommit !== external.head || pipeline.publishedCommit !== external.head
+      || pipeline.merge.reviewedHead !== external.head || !pipeline.runs.some(run => {
+        const attempt = run.attempts.filter(item => !item.historical).at(-1);
+        return attempt?.state === "passed" && attempt.effectiveRole.access === "read-write"
+          && attempt.conversationId === external.buildConversationId && !!attempt.completedAt
+          && Date.parse(attempt.completedAt) <= Date.parse(external.at);
+      })) return false;
+  }
   let reviewed = false;
   let implementedHeadCovered = !pipeline.proactiveTaskIds?.length;
   for (const stage of pipeline.stages) {
@@ -231,6 +246,7 @@ export function mergeEligible(pipeline: Pipeline, hasPullRequest = Boolean(pipel
     return false;
   }
   if (reviewed) return implementedHeadCovered;
+  if (external) return true;
   return hasPullRequest && !pipeline.refreshOf && !pipeline.proactiveTaskIds?.length
     && pipeline.stages.length > 0 && !pipeline.stages.some(stage => isReviewGate(stage) || ordinaryReviewStage(stage));
 }
@@ -771,6 +787,32 @@ function draftCheckStop(
   return waiting.length ? `${MERGE_REASONS.draft}: waiting for ${waiting.join(", ")}` : null;
 }
 
+/** Older completed deliveries can retain the passed publication receipt
+ * without the denormalized publishedCommit. Never infer a push from a pass. */
+function draftPublication(lane: Pipeline) {
+  if (lane.publishedCommit) return lane.publishedCommit;
+  const operation = lane.delivery?.operation;
+  return lane.state === "completed" && operation?.state === "settled" && operation.passedStage
+    && operation.epoch === lane.delivery?.epoch && operation.sha === lane.lastPassedCommit
+    && operation.result?.ok && !operation.result.uncertain && !operation.result.outcome
+    && operation.result.remote === "published" && operation.result.sha === operation.sha
+    ? operation.sha : null;
+}
+
+/** An update extends the publication proof only after admitUpdateHead has
+ * recorded it. A pending push or a PR read alone cannot move this anchor. */
+function draftTip(lane: Pipeline, repository: string, number: number) {
+  const merge = lane.merge;
+  const published = draftPublication(lane);
+  if (!merge || merge.prNumber === null) return published;
+  if (merge.repository !== repository || merge.prNumber !== number || merge.reviewedHead !== lane.lastPassedCommit
+    || merge.chain[0] !== published) return null;
+  const tip = merge.chain.at(-1);
+  if (merge.chain.length === 1) return published;
+  const update = merge.updates.findLast(item => item.head !== null);
+  return update?.head === tip && (!update?.commit || update.commit === tip) ? tip : null;
+}
+
 /** Keep an existing draft stop current without reopening a dismissed stop on
  * each poll. A ready head can re-enter the queue only from this stop. */
 async function reconcileDraftStop(pipeline: Pipeline, expected: string | null | undefined, ports: AutoMergePorts, reason: string | null): Promise<void> {
@@ -783,13 +825,16 @@ async function reconcileDraftStop(pipeline: Pipeline, expected: string | null | 
     if (!ports.setting(live.project).enabled || !mergeEligible(live) || !merge
       || merge.state !== "blocked" || merge.reason !== stopped.reason || merge.updatedAt !== stopped.updatedAt
       || deliveryProof(live) !== deliveryProof(pipeline)
-      || live.publishedCommit !== expected || !merge.chain.includes(expected)) return false;
+      || live.publishedCommit !== pipeline.publishedCommit || !merge.prNumber
+      || draftTip(live, merge.repository, merge.prNumber) !== expected
+      || mergeWithdrawalReason(live, indexMergeSuccessors(ports.loadPipelines(), true))) return false;
     merge.updatedAt = iso(Math.max(ports.now(), Date.parse(merge.updatedAt) + 1));
     if (reason) {
       merge.reason = reason;
       return true;
     }
     merge.state = "queued";
+    merge.blockedAt = null;
     merge.reason = null;
     merge.nextReadAt = null;
     merge.readFailures = 0;
@@ -802,7 +847,7 @@ async function reconcileDraftStop(pipeline: Pipeline, expected: string | null | 
 function canReconcileDraft(pipeline: Pipeline, owners: ReturnType<typeof indexMergeSuccessors>): boolean {
   const delivery = pipeline.delivery;
   return Boolean(delivery?.target.pr && delivery.disposition === "owner"
-    && (delivery.active && delivery.publish === "enabled" || pipeline.state === "completed" && pipeline.publishedCommit)
+    && (delivery.active && delivery.publish === "enabled" || pipeline.state === "completed" && draftPublication(pipeline))
     && !mergeWithdrawalReason(pipeline, owners));
 }
 
@@ -827,7 +872,10 @@ const draftReadBackoff = () => (draftHost.__llvDraftReadBackoff ??= new Map());
  * a lane whose read failed is skipped until its backoff ends. */
 async function reconcileDraftReadiness(
   pipelines: readonly Pipeline[], owners: ReturnType<typeof indexMergeSuccessors>, ports: AutoMergePorts,
-): Promise<void> {
+) {
+  // A new delivery seen in draft must have a confirmed ready read before
+  // entering the live queue. Persist its check stop directly on admission.
+  const drafts = new Map<string, string>();
   // A failed read is not shared: one transient error must not reach the
   // other lanes of the repository in this pass.
   const policies = new Map<string, Promise<RequiredPolicy>>();
@@ -838,7 +886,8 @@ async function reconcileDraftReadiness(
     const linked = ports.pullRequestOf(observed);
     if (!linked?.repository || linked.number !== observed.delivery?.target.pr) continue;
     const { number, repository } = linked;
-    const expected = observed.publishedCommit;
+    const expected = draftTip(observed, repository, number);
+    if (!expected) continue;
     const merge = observed.merge;
     if (ports.cachedState(repository, number) === "merged" || (merge?.state === "merged" && !merge.gitOnly
       && merge.repository === repository && merge.prNumber === number)) continue;
@@ -852,7 +901,9 @@ async function reconcileDraftReadiness(
       const live = rows.find(pipeline => pipeline.id === observed.id);
       if (!live || live.delivery?.epoch !== observed.delivery?.epoch
         || live.delivery?.target.pr !== number || live.baseBranch !== observed.baseBranch
-        || live.publishedCommit !== expected || !canReconcileDraft(live, indexMergeSuccessors(rows, true))) return null;
+        || deliveryProof(live) !== deliveryProof(observed) || live.publishedCommit !== observed.publishedCommit
+        || live.lastPassedCommit !== observed.lastPassedCommit || draftTip(live, repository, number) !== expected
+        || !canReconcileDraft(live, indexMergeSuccessors(rows, true))) return null;
       const livePr = ports.pullRequestOf(live);
       return livePr?.number === number && livePr.repository === repository ? live : null;
     };
@@ -890,18 +941,22 @@ async function reconcileDraftReadiness(
       const live = currentOwner();
       if (!live) continue;
       if (readiness.view.state !== "OPEN") continue;
-      const targetMatches = /^[0-9a-f]{40}$/i.test(expected ?? "")
+      const matchesDelivery = (view: PullRequestView) => view.isCrossRepository !== true
+        && (!view.headRefName || view.headRefName === observed.delivery!.target.branch.replace(/^refs\/heads\//, ""));
+      const targetMatches = matchesDelivery(readiness.view) && /^[0-9a-f]{40}$/i.test(expected)
         && readiness.view.headRefOid === expected && readiness.view.baseRefName === observed.baseBranch
         && (!currentPolicy?.baseTip || currentPolicy.baseTip === readiness.baseTip);
       if (!readiness.view.isDraft) {
         // A person (or an earlier pass) readied it; the merge step judges it.
-        await reconcileDraftStop(live, expected, ports, null);
+        if (targetMatches) await reconcileDraftStop(live, expected, ports, null);
         continue;
       }
+      drafts.set(observed.id, MERGE_REASONS.draft);
       const reason = targetMatches
         ? draftCheckStop(readiness.view, currentPolicy?.contexts ?? null, unknownRequirements(currentPolicy, observed.baseBranch))
         : MERGE_REASONS.draft;
       if (reason !== null) {
+        drafts.set(observed.id, reason);
         await reconcileDraftStop(live, expected, ports, reason);
         continue;
       }
@@ -910,7 +965,7 @@ async function reconcileDraftReadiness(
       const after = await readMergeReadiness(repository, number, ports.run);
       const latest = currentOwner();
       if (!latest) continue;
-      const stillReady = after.view.state === "OPEN" && after.view.headRefOid === expected
+      const stillReady = matchesDelivery(after.view) && after.view.state === "OPEN" && after.view.headRefOid === expected
         && after.view.baseRefName === observed.baseBranch
         && (!currentPolicy?.baseTip || currentPolicy.baseTip === after.baseTip)
         && draftCheckStop(after.view, currentPolicy?.contexts ?? null) === null;
@@ -921,6 +976,7 @@ async function reconcileDraftReadiness(
           ports.log?.(`[auto merge] PR #${number} readiness changed while it was being reconciled`);
         }
       } else if (stillReady && !after.view.isDraft) {
+        drafts.delete(observed.id);
         await reconcileDraftStop(latest, expected, ports, null);
       }
     } catch (error) {
@@ -935,6 +991,7 @@ async function reconcileDraftReadiness(
     }
   }
   for (const id of backoff.keys()) if (!visited.has(id)) backoff.delete(id);
+  return drafts;
 }
 
 function failedCheckReason(name: string, required: readonly CheckRequirement[] | null): string {
@@ -1667,6 +1724,13 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
       }
     }
     decision = decideMerge(merge, view, required, now);
+    // Admission may have advanced the tip after this pass read draft status.
+    // Persist the proof and yield to reconciliation on the next pass.
+    if (decision.kind === "block" && decision.reason === MERGE_REASONS.draft && merge.chain.length > read.merge!.chain.length
+      && canReconcileDraft(read, indexMergeSuccessors(ports.loadPipelines(), true))
+      && draftTip({ ...read, merge }, merge.repository, merge.prNumber) === view.headRefOid) {
+      decision = { kind: "wait", state: "checking", reason: "waiting for merge readiness poll" };
+    }
     // GitHub can leave a diverged PR UNKNOWN indefinitely. Prove that the
     // reviewed head lacks the published base before using the BEHIND path.
     // All review, head, conflict and failed-check stops above still apply.
@@ -2172,13 +2236,15 @@ function refreshCapacityReason(ports: AutoMergePorts, repository: string, pipeli
     : null;
 }
 
+export type ExplicitMergeAdmission = Pick<MergeAdmissionAudit, "actor" | "review"> & { admitBeforeSetting: boolean };
+
 type MergeAdmissionPorts = Pick<AutoMergePorts, "setting" | "pullRequestOf" | "hasPublishedPrototype">;
 
 /** Shared by the sweep and retry-merge. Call again against the live lane under
  * its write lock: a pre-lock observation grants no admission authority. */
 export function mergeAdmission(pipeline: Pipeline, now: number, ports: MergeAdmissionPorts = {
   setting: mergeOnReviewSetting, pullRequestOf: lanePullRequest, hasPublishedPrototype,
-}): { merge: PipelineMerge } | { reason: string } {
+}, explicit?: ExplicitMergeAdmission): { merge: PipelineMerge } | { reason: string } {
   const proactiveError = proactivePipelineExecutionError(pipeline);
   if (proactiveError) return { reason: proactiveError };
   if (pipeline.state !== "completed") return { reason: "only a completed pipeline can queue its merge" };
@@ -2186,11 +2252,15 @@ export function mergeAdmission(pipeline: Pipeline, now: number, ports: MergeAdmi
   if (pipeline.merge) return { reason: "lane already has a merge record" };
   const setting = ports.setting(pipeline.project);
   if (!setting.enabled) return { reason: 'the project\'s "merge when the review passes" setting is off' };
-  if (!setting.changedAt || !(Date.parse(pipeline.closedAt ?? "") >= Date.parse(setting.changedAt)))
+  const completed = Date.parse(pipeline.closedAt ?? "");
+  const enabled = Date.parse(setting.changedAt ?? "");
+  const beforeSetting = completed < enabled;
+  if (!Number.isFinite(completed) || !Number.isFinite(enabled) || (beforeSetting && !explicit?.admitBeforeSetting))
     return { reason: "lane did not complete after the merge setting was enabled" };
   if (!pipeline.lastPassedCommit) return { reason: "lane has no passed commit" };
   const pr = ports.pullRequestOf(pipeline);
-  if (!mergeEligible(pipeline, Boolean(pr))) return { reason: "lane has not met the review merge bar" };
+  if ((beforeSetting || explicit?.review) && !pr) return { reason: "explicit admission requires a pull request" };
+  if (!explicit?.review && !mergeEligible(pipeline, Boolean(pr))) return { reason: "lane has not met the review merge bar" };
   if (!pr && laneNeedsNoPr(pipeline, ports)) return { reason: "no pull request is required" };
   if (pr && hasExplicitReviewHeadMismatch(pipeline)) return { reason: "review evidence does not bind the published commit" };
   if (pipeline.delivery?.disposition === "comparison") return { reason: "comparison lane does not own publication" };
@@ -2198,6 +2268,11 @@ export function mergeAdmission(pipeline: Pipeline, now: number, ports: MergeAdmi
   const repository = pr?.repository ?? (gitOnly ? pipeline.delivery!.target.repository : pipelineRepository(pipeline));
   if (!repository) return { reason: "lane has no resolved repository" };
   const merge = newMerge(pipeline, { repository, number: gitOnly ? null : pr?.number ?? null }, setting, now);
+  if (explicit && (beforeSetting || explicit.review)) {
+    merge.explicitAdmission = { actor: explicit.actor, at: iso(now), beforeSetting,
+      ...(explicit.review ? { review: explicit.review } : {}) };
+    if (!mergeEligible({ ...pipeline, merge })) return { reason: "review does not cover this lane and published head" };
+  }
   if (gitOnly) merge.gitOnly = true;
   else if (!pr) block(merge, MERGE_REASONS.noPr, now);
   return { merge };
@@ -2290,7 +2365,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
   const pipelines = ports.selectPipelines ? await ports.selectPipelines("admission")
     : performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
   const deliveryOwners = indexMergeSuccessors(pipelines, true);
-  await reconcileDraftReadiness(pipelines, deliveryOwners, ports);
+  const drafts = await reconcileDraftReadiness(pipelines, deliveryOwners, ports);
   await sweepDeferredPullRequestRefreshes(pipelines, ports, now);
   const pending = new Set<string>();
   const retained = new Set<string>();
@@ -2376,7 +2451,12 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
         const admitted = await ports.mutate(pipeline.id, (live) => {
           const current = mergeAdmission(live, ports.now(), ports);
           if ("reason" in current) { reason = current.reason; return false; }
+          const draft = drafts.get(live.id);
+          if ((draft || draftPublication(pipeline) && pipeline.delivery?.target.pr)
+            && (deliveryProof(live) !== deliveryProof(pipeline) || draftPublication(live) !== draftPublication(pipeline)
+              || live.baseBranch !== pipeline.baseBranch || live.lastPassedCommit !== pipeline.lastPassedCommit)) return false;
           live.merge = current.merge;
+          if (draft) block(live.merge, draft, ports.now());
           if (live.merge.reason) ports.log?.(`[auto merge] ${pipeline.id}: admission blocked: ${live.merge.reason}`);
           return true;
         });
@@ -2586,10 +2666,10 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
         // newest base update so retained older updates cannot keep its
         // ready head behind the PR waiting for it, including after restart.
         || updateRequestedAt(b).localeCompare(updateRequestedAt(a)) : 0)).slice(0, limit);
-    const first = candidates[0]?.pipeline;
+    const first = selected[0]?.pipeline;
     const firstPr = first?.merge?.prNumber;
-    const queueReason = refreshOutstanding ? "waiting for merge readiness poll"
-      : `queued behind ${firstPr == null ? `pipeline ${first?.id}` : `PR #${firstPr} (pipeline ${first!.id})`}`;
+    const queueReason = refreshOutstanding || !first ? "waiting for merge readiness poll"
+      : `queued behind ${firstPr == null ? `pipeline ${first.id}` : `PR #${firstPr} (pipeline ${first.id})`}`;
     for await (const { pipeline } of mergeRows(candidates.filter(entry => !selected.includes(entry)))) {
       if (!pipeline.hiddenAt) await retainQueueReason(ports, pipeline, queueReason, heldReason);
     }
