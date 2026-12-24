@@ -26,7 +26,7 @@ import {
   mandatePreflight,
   type HandoffDigestRuntime,
 } from "./handoffDigest";
-import { ORCHESTRATOR_SECRET_DIRECTIVE, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateForDelivery } from "./prompt";
+import { ORCHESTRATOR_CHAT_DECISION_DIRECTIVE, ORCHESTRATOR_SECRET_DIRECTIVE, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateForDelivery } from "./prompt";
 
 /* Issue #1067. Every test here runs against an isolated LLV_STATE_DIR and an
    injected runtime: nothing spawns a process, opens a socket, reads an account
@@ -473,7 +473,9 @@ test("the delivered default mandate fits the delivery bound with room for a rota
     const v59CorrectionBytes = Buffer.byteLength(` ${OPERATOR_CORRECTION_RULE}`);
     // v74 spends its one secret line (docs/design/secure-secret-input.md §14) the same way.
     const v74SecretBytes = Buffer.byteLength(`\n${ORCHESTRATOR_SECRET_DIRECTIVE}`);
-    expect(remaining + retiredTaskListBytes - Buffer.byteLength(HANDOFF_BOARD_REPORT_POINTER)).toBeGreaterThan(HISTORY_BUDGET_BYTES - v58MaintenancePracticeShortfall - v59CorrectionBytes - v74SecretBytes);
+    // v82 spends the chat-decision line the same way.
+    const v82DecisionBytes = Buffer.byteLength(`\n${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}`);
+    expect(remaining + retiredTaskListBytes - Buffer.byteLength(HANDOFF_BOARD_REPORT_POINTER)).toBeGreaterThan(HISTORY_BUDGET_BYTES - v58MaintenancePracticeShortfall - v59CorrectionBytes - v74SecretBytes - v82DecisionBytes);
   }
   /* Delivery appends only the role table (#1880) to the current default, and
      preflight measured the delivered text, table included. */

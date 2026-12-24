@@ -50,6 +50,8 @@ import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
 import { findSeatRound, issueReportConsent, mutateSeatRound } from "@/lib/prototypeReview/seatRounds";
 import type { DecidePrototypeInput, PrototypeReviewRound, PrototypeRoundRead } from "@/lib/prototypeReview/types";
 import { setFormDeadlineBinding } from "./formDeadlineTool";
+import { seatOrders } from "@/lib/decisions/orderReads";
+import { recordOperatorDecisionBinding } from "./operatorDecisionTool";
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound } from "@/lib/prototypeReview/store";
 import { acknowledgePrototypeDelivery, PrototypeAcknowledgementError } from "@/lib/prototypeReview/acknowledgement";
@@ -4149,6 +4151,19 @@ function conversationEngineForRoot(rootName: PinnedTranscript["rootName"]): "cla
   return null;
 }
 
+/** The newest messages the conversation's own agent wrote, within one page of the
+    bounded transcript read; none when the transcript cannot be read. */
+function conversationAgentTexts(conversationId: string, dependencies: Pick<ViewerMcpDomainDependencies, "pinnedTranscript">): Array<{ text: string; at: string | null }> {
+  const pathname = agentRegistry().conversation(conversationId as `conversation_${string}`)?.generations.at(-1)?.path;
+  const pinned = pathname ? (dependencies.pinnedTranscript ?? openPinnedTranscript)(pathname) : undefined;
+  if (!pinned) return [];
+  try {
+    const engine = conversationEngineForRoot(pinned.rootName);
+    return engine ? readMessagesPage({ descriptor: pinned.descriptor, size: pinned.stat.size, engine },
+      { kinds: new Set(["message"]), roles: new Set(["assistant"]), limit: 200, maxChars: 16_000 }).records.map(record => ({ text: record.text, at: record.ts })) : [];
+  } finally { fs.closeSync(pinned.descriptor); }
+}
+
 function conversationMessageSet<T extends string>(
   value: unknown,
   fallback: readonly T[],
@@ -6007,6 +6022,8 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
     /* The stored note is an explicit read; its length acknowledges a write. The wake shows
        only a marked preview of a long note; this is the whole of it. */
     ...(echoPrompt ? { monitorPrompt: storedPrompt } : {}),
+    /* Every order in force now, whole; null says the list could not be read. */
+    ...(verbose ? { operatorOrders: seatOrders(project) } : {}),
     monitorPromptLength: storedPrompt?.length ?? 0,
     revision: recordRevision(settings),
     ...(changed ? { changedFields: Object.keys(change) } : {}),
@@ -10503,6 +10520,15 @@ export function viewerMcpBindings(
       },
     }),
     set_form_deadline: setFormDeadlineBinding(() => authorityOf(domainDependencies)),
+    record_operator_decision: recordOperatorDecisionBinding({
+      authority: () => domainDependencies.attentionAuthority(),
+      seatProject: id => (domainDependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources(), id))
+        .find(seat => seat.conversationId === id)?.project ?? null,
+      conversationProject: id => conversationProject(agentRegistry().conversation(id as `conversation_${string}`)),
+      deliveries: id => agentRegistry().recentTerminalDeliveryOwners(id as `conversation_${string}`),
+      agentMessages: id => conversationAgentTexts(id, domainDependencies),
+      resolveProject: named => resolveOrchestratorToolProject(named, domainDependencies, false),
+    }),
     bridge_report: (args, context) => bridgeReport(args, domainDependencies, viewerControlForCall(controlDependencies, context)),
     bridge_directive: orchestratorProjectBinding(domainDependencies, (args, context) => bridgeDirective(args, viewerControlForCall(controlDependencies, context), domainDependencies), true),
     get_orchestrator: orchestratorProjectBinding(domainDependencies, async (args, context) => {
