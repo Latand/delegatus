@@ -3,6 +3,7 @@ import { readSeatText } from "@/lib/orchestrator/seatText";
 import { legatusMessageReceipt, legatusSeatOperationId, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
 import { unconfirmedMessagesForConversation } from "@/lib/monitor/seatRecoveryAlarmRead";
 import { currentLegatusSeat, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { workQueueDecideInput, workQueuePayloadFits, workQueueReadInput, workQueueRequestInput } from "@/lib/workQueue/input";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { prototypeStageForConversation, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER } from "@/lib/prototypeReview/world";
@@ -720,6 +721,9 @@ async function postViewerControl(
     });
     if (result.code === "workspace_forbidden") throw new McpToolRefusal(message, {
       code: "workspace_forbidden", retryable: false, status: response.status, check: text(result.check) || "route-target",
+    });
+    if (pathname === "/api/work-queue") throw new McpToolRefusal(message, {
+      code: text(result.code) || "work-queue-unavailable", status: response.status, retryable: response.status >= 500,
     });
     if ((pathname === "/api/secret-requests" || pathname === "/api/secret-requests/read") && text(result.code)
       && response.status >= 400 && response.status < 500) {
@@ -10159,6 +10163,21 @@ export function viewerMcpBindings(
   domainDependencies: ViewerMcpDomainDependencies = productionDomainDependencies,
 ): McpToolBindings {
   const reads = viewerReadTools(domainDependencies, controlDependencies);
+  const workQueue = (tool: "work_queue" | "work_queue_request" | "work_queue_decide") => async (args: McpToolArgs, context?: McpToolCallContext) => {
+    const schema = tool === "work_queue" ? workQueueReadInput : tool === "work_queue_request" ? workQueueRequestInput : workQueueDecideInput;
+    const input = schema.safeParse(args);
+    if (!input.success) throw new McpToolRefusal("Invalid WORK queue action or arguments.", { code: "invalid_request", retryable: false });
+    if (!workQueuePayloadFits(tool, input.data)) throw new McpToolRefusal("The WORK queue request exceeds its size bound.", {
+      code: "request_too_large", status: 413, retryable: false,
+    });
+    const capability = callerCapability();
+    if (!capability) throw new McpToolRefusal("The WORK queue requires an identified launch.", {
+      code: "workspace_forbidden", status: 403, retryable: false,
+    });
+    assertWorkspaceMcpCall();
+    return viewerControlForCall(controlDependencies, context).post("/api/work-queue", { tool, input: input.data },
+      { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
+  };
   const browserAccess = async (args: McpToolArgs, write: boolean) => {
     const requireSeat = (): AgentBrowserSeat => {
       // Use the authenticated caller itself: a deputy's folded attribution
@@ -10245,6 +10264,9 @@ export function viewerMcpBindings(
       } },
     ),
     stage_report: (args) => unadmittedBeforeMutation(() => stageReport(args, domainDependencies)),
+    work_queue: workQueue("work_queue"),
+    work_queue_request: workQueue("work_queue_request"),
+    work_queue_decide: workQueue("work_queue_decide"),
     recorded_check: Object.assign(async (args: McpToolArgs, context?: McpToolCallContext) => {
       const capability = callerCapability();
       if (!capability) throw new McpToolRefusal("recorded checks require an identified launch", { status: 403 });

@@ -73,6 +73,7 @@ export const WORKSPACE_ROUTES = {
   "/api/image": "project",
   "/api/inbox": "project",
   "/api/recorded-check": "capability",
+  "/api/work-queue": "capability",
   "/api/keys": "owner",
   "/api/keys/[id]": "owner",
   "/api/legatus/decisions/[id]/mine": "owner",

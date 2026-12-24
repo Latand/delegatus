@@ -136,6 +136,7 @@ interface CurrentReleaseControllerLoaders {
   loadDeputySweep?: () => Promise<{ startDeputySweep: () => void }>;
   /** Optional for the same reason. */
   loadTempSweep?: () => Promise<{ startTempSweep: () => void }>;
+  loadWorkQueueMaintenance?: () => Promise<{ maintainExistingWorkQueue: (now: number, ownsTraffic: () => boolean) => Promise<void> }>;
   loadDiskPressureWatch?: () => Promise<{ startDiskPressureWatch: () => void }>;
   /** Optional for the same reason. */
   loadTurboSweep?: () => Promise<{ startTurboSweep: () => void }>;
@@ -504,6 +505,7 @@ export async function startCurrentReleaseControllers(
     loadStructuredHostRetirement: () => import("@/lib/runtime/structuredHostRetirement"),
     loadSeatTick: () => import("@/lib/monitor/seatTickController"),
     loadTempSweep: () => import("@/lib/tempSweep"),
+    loadWorkQueueMaintenance: () => import("@/lib/workQueue/maintenance"),
     loadDiskPressureWatch: () => import("@/lib/state/diskPressureWatch"),
     loadTurboSweep: () => import("@/lib/monitor/turboRuntime"),
     loadWorktreeSweep: () => import("@/lib/pipelines/worktreeSweep"),
@@ -675,6 +677,16 @@ export async function startCurrentReleaseControllers(
     tempSweep?.startTempSweep();
   } catch (error) {
     console.error("[temp sweep] start failed", error instanceof Error ? error.name : "unknown");
+  }
+  try {
+    const queue = await loaded(loaders.loadWorkQueueMaintenance?.());
+    if (queue) setInterval(() => {
+      void queue.maintainExistingWorkQueue(Date.now(), viewerReleaseOwnsTraffic).catch(error => {
+        console.error("[work queue] maintenance unavailable", error instanceof Error ? error.name : "unknown");
+      });
+    }, 60_000).unref?.();
+  } catch (error) {
+    console.error("[work queue] maintenance start failed", error instanceof Error ? error.name : "unknown");
   }
   /* Merged lanes' worktrees (#2202), on the same clock for the same reason.
      `LLV_WORKTREE_SWEEP=0` turns it off, `dry-run` only reports. */

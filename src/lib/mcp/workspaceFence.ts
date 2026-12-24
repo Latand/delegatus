@@ -56,7 +56,7 @@ const PROJECT_TOOLS = new Set([
   "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "list_tasks", "get_task",
   "conversation_action", "conversation_migration", "agent_fleet", "agent_activity", "lifecycle_events", "bridge_report", "bridge_directive",
   "get_orchestrator", "create_orchestrator", "send_message_to_orchestrator", "ask_orchestrator_in_parallel", "rotate_orchestrator", "seat_tick_settings",
-  "legatus_decide",
+  "legatus_decide", "work_queue", "work_queue_request", "work_queue_decide",
 ]);
 // A project's seat keeps the Telegram grant on its record under member reach
 // (`seatHoldsTelegramGrant`), with the chats the agent route serves any caller.
@@ -126,6 +126,7 @@ export function withWorkspaceMcpFence(
     const refuse = (check: string, retryable = false) => ({ ok: false as const, toolName: tool, clientRequestId: typeof input.clientRequestId === "string" ? input.clientRequestId : null,
       replayed: false, code: "workspace_forbidden", error: `workspace access denied (${check})`, retryable, details: { check, retryable } });
     const boardRead = tool === "list_tasks" || tool === "list_pipelines";
+    const queueRead = tool === "work_queue";
     try {
       if (ROUTE_FENCED_TOOLS.has(tool) && !(tool === "read_prototype_review" && input.reviewId !== undefined)) {
         const replay = await service.replayTool?.(tool, input, context);
@@ -334,7 +335,7 @@ export function withWorkspaceMcpFence(
       if (args.machine && legatus && tool === "send_message_to_orchestrator") return { ...refuse("installation-target"), code: LEGATUS_REMOTE_SEAT_REFUSAL.code, error: LEGATUS_REMOTE_SEAT_REFUSAL.message };
       if (args.machine || ["bridge_report", "bridge_directive"].includes(tool) && (args.seq !== undefined || args.ref !== undefined)) denied("installation-target");
       if (tool === "conversation_action" && ["kill-target", "compact-all"].includes(String(args.action))) denied("installation-action");
-      const workspaceRevision = historyRead ? store.workspaceAccessRevision() : null;
+      const workspaceRevision = historyRead || queueRead ? store.workspaceAccessRevision() : null;
       const transcriptOwners = new Map<string, string>();
       const forms = new Map<string, { reviewId: string; taskId?: string; evidence: ReturnType<typeof legatusHistoryFormEvidence>; authorized: boolean }>();
       const transcriptOwner = (path: string) => {
@@ -364,6 +365,8 @@ export function withWorkspaceMcpFence(
         assertTranscriptReader();
         assertLegatusCaller();
         if (historyRead && existingTeamStore()?.workspaceAccessRevision() !== workspaceRevision) denied("transcript-access-changed");
+        if (queueRead && (JSON.stringify(resolvePrincipal()) !== principalIdentity
+          || existingTeamStore()?.workspaceAccessRevision() !== workspaceRevision)) denied("queue-access-changed");
         if (boardRead) {
           assertBoardCaller();
           if (!aliasesUnchanged?.()) denied("board-alias");
@@ -388,7 +391,7 @@ export function withWorkspaceMcpFence(
         }
       };
       assert();
-      if (spanning || historyRead) retainResponseAuthority(context ?? {}, assert);
+      if (spanning || historyRead || queueRead) retainResponseAuthority(context ?? {}, assert);
       const searchRows = new Map<number, Partial<TranscriptSearchItem> & { title?: string }>();
       let answerProjects: string[] = [];
       const answerProject = (value: string): boolean => {

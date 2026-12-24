@@ -1043,6 +1043,12 @@ export async function withPipelineMutation<T>(
   } : undefined, false, pipelineLockWaitMs(), observeHold, controllerPipelineKeys())));
 }
 
+/** An indexed cross-store operation that must serialize with project moves. */
+export async function withPipelineProjectAdmission<T>(operation: () => T): Promise<T> {
+  return withViewerOperation("pipelines.mutation", async () =>
+    (await waitForStateLock("pipelines.open", pipelineStore)).admit(operation, pipelineLockWaitMs()));
+}
+
 export async function withPipelineControllerMutation<T>(
   mutate: (pipelines: Pipeline[], persist: {
     (): Promise<void>;

@@ -110,6 +110,22 @@ afterEach(() => {
 });
 const call = (tool: string, args: McpToolArgs = {}) => service.callTool(tool, { clientRequestId: `case-${tool}`, ...args });
 const REFUSED = { ok: false, code: "workspace_forbidden", retryable: false };
+
+test("WORK queue tools reach the route for a bound member and stop when their workspace grant is revoked", async () => {
+  const key = "a".repeat(43);
+  const entryId = "wq_" + "b".repeat(12);
+  const invoke = () => runAsMcpHttpCaller({ capability: key }, async () => {
+    await expect(call("work_queue", { scope: "machine" })).resolves.toMatchObject({ ok: true });
+    await expect(call("work_queue_request", { action: "withdraw", entryId, expectedRevision: 1 })).resolves.toMatchObject({ ok: true });
+    await expect(call("work_queue_decide", { action: "cancel", entryId, expectedRevision: 1, reason: "Cancel check" })).resolves.toMatchObject({ ok: true });
+  });
+  await invoke();
+  expect(dispatched).toEqual(["/api/work-queue", "/api/work-queue", "/api/work-queue"]);
+  store.removeWorkspaceMember(W1, member.id);
+  await expect(runAsMcpHttpCaller({ capability: key }, () => call("work_queue", { scope: "machine" }))).resolves.toMatchObject(REFUSED);
+  expect(dispatched).toHaveLength(3);
+});
+
 const formQuestions = [{ id: "choice", text: "Choose a path", options: [{ label: "First", recommended: true }, { label: "Second" }] }];
 
 function fixtureAuthority(registry: AgentRegistry) {
