@@ -46,10 +46,7 @@ export interface ExecOptions {
   onSpawn?: (pid: number) => void;
 }
 
-export type ExecPort = ((command: string, args: string[], cwd: string, env?: Partial<NodeJS.ProcessEnv>, options?: ExecOptions) => ExecResult | Promise<ExecResult>) & {
-  /** Current lane authority, when an executor fences calls internally. */
-  authoritySignal?: () => AbortSignal | undefined;
-};
+export type ExecPort = (command: string, args: string[], cwd: string, env?: Partial<NodeJS.ProcessEnv>, options?: ExecOptions) => ExecResult | Promise<ExecResult>;
 
 /** Bounded execution shared by Viewer Git and forge calls. Cancellation waits
     for close, including transport children, before ownership can be released. */

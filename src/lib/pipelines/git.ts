@@ -37,8 +37,7 @@ import { clipPublicationText, keepPublicationRefusal, publicationRecordText } fr
 import { decisiveRefusal, publicationApp403, publicationDeadlineKind, publicationFrozenInstallFailure, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
 import type { Pipeline, PipelinePublicationFailure, PipelinePublicationResult } from "./types";
 import { pathIsDeclaredOutput } from "./stageAccess";
-import { readWorktreeProvenance, recordWorktreeProvenance, worktreeRegistration } from "./worktreeProvenance";
-import { recoverLaneIndexLock, withLaneIndexLockRecovery } from "./indexLock";
+import { readWorktreeProvenance, recordWorktreeProvenance } from "./worktreeProvenance";
 import { CpuContainmentUnavailable, wrapWorkCommand } from "@/lib/runtime/cpuPlacement";
 import { cpuPriorityEnv } from "@/lib/runtime/cpuPriority";
 import { instanceCpuPrioritySource } from "@/lib/runtime/cpuAdmissionScope";
@@ -811,25 +810,7 @@ async function finishInterruptedCheckout(pipeline: Pipeline, branch: string, sta
     currentLock = null;
   }
   if (currentLock !== originalLock) return { ok: false, error: "the interrupted pipeline checkout index lock changed during repair admission; preserve it and retry-stage" };
-  if (currentLock !== null) {
-    const absoluteGitDir = fs.realpathSync(gitDir.stdout.trim());
-    const recoveryRegistration = worktreeRegistration(pipeline.worktreeDir);
-    if (!recoveryRegistration || fs.realpathSync(recoveryRegistration.admin) !== absoluteGitDir) {
-      return { ok: false, error: "the interrupted pipeline checkout Git directory could not be tied to its registration; preserve its index" };
-    }
-    const recoveryExec: ExecPort = (command, args, cwd, env, options) => exec(command, args, cwd,
-      options?.signal ?? signal, { env, timeoutMs: options?.timeoutMs });
-    const recovery = await recoverLaneIndexLock(pipeline, indexLock, recoveryExec,
-      "interrupted checkout initialization", undefined, { signal }, true, () => {
-        try {
-          const current = worktreeRegistration(pipeline.worktreeDir);
-          return fs.realpathSync(pipeline.worktreeDir) === registeredPath
-            && current !== null && fs.realpathSync(current.admin) === absoluteGitDir
-            && fs.readFileSync(path.join(absoluteGitDir, "HEAD"), "utf8").trim() === `ref: refs/heads/${branch}`;
-        } catch { return false; }
-      });
-    if (recovery) return { ok: false, error: `the interrupted pipeline checkout index could not be safely recovered: ${recovery}` };
-  }
+  if (currentLock !== null) fs.unlinkSync(indexLock);
   const index = await exec("git", ["read-tree", "HEAD"], pipeline.worktreeDir, signal);
   if (index.code !== 0) return failure("rebuilding the interrupted pipeline checkout index", index);
   // Checkout only files proven missing. If one appears after the scan, Git
@@ -1027,14 +1008,9 @@ async function commitStageTree(pipeline: Pipeline, parent: string, tree: string,
   if (branch.code !== 0 || !branch.stdout.trim().startsWith("refs/heads/")) return failure("pinning the stage commit branch", branch);
   const locations = await exec("git", ["rev-parse", "--path-format=absolute", "--git-path", "index"], cwd);
   if (locations.code !== 0 || !path.isAbsolute(locations.stdout.trim())) return failure("locating stage index custody", locations);
-  const lock = `${locations.stdout.trim()}.lock`;
-  if (fs.existsSync(lock)) {
-    // Keep a blocked commit from spending its durable hook/repair intent.
-    if (!worktreeRegistration(cwd)) return { ok: false, deferred: true,
-      error: "stage index custody is held by another Git writer; retrying later" };
-    const refusal = await recoverLaneIndexLock(pipeline, lock, exec, "commit");
-    if (refusal) return { ok: false, error: `committing the passed stage: ${refusal}` };
-  }
+  // An observed foreign claim is never ours to remove or to spend a retry on.
+  if (fs.existsSync(`${locations.stdout.trim()}.lock`)) return { ok: false, deferred: true,
+    error: "stage index custody is held by another Git writer; retrying later" };
   if (outputPaths) {
     const changedPaths = await exec("git", ["diff", "--name-only", "--no-renames", "-z", parent, tree, "--"], cwd);
     if (changedPaths.code !== 0) return failure("verifying the stage commit output tree", changedPaths);
@@ -1090,7 +1066,6 @@ export async function commitPipelineStage(
   receiptFile?: string,
   control?: StageCommitControl,
 ): Promise<PipelineGitResult> {
-  exec = withLaneIndexLockRecovery(pipeline, exec);
   // A Viewer exit can leave a source-owned link behind. Reap it before
   // inspecting paths or recovering an already-landed commit.
   try { isolateWorktreeDependencies(pipeline); }
@@ -1211,7 +1186,7 @@ export async function commitPipelineStage(
       ...(receipt ? [`Delegatus-Stage-Commit: ${receipt.id}`] : [])], exec, allowCommit ? undefined : changedOutputPaths,
       () => control?.beforeCommit(sha));
   if (!commit.ok) {
-    if (commit.deferred || commit.error.startsWith("committing the passed stage: index.lock ")) return commit;
+    if (commit.deferred) return commit;
     return { ...commit,
       commitRefusal: await stageCommitRefusal(allowCommit ? null : changedOutputPaths, exec, pipeline.worktreeDir) };
   }
@@ -3102,7 +3077,7 @@ export async function synchronizePipelineRetryHead(pipeline: Pipeline, exec: Exe
 
   const localIsAncestor = (await exec("git", ["merge-base", "--is-ancestor", local.sha, remoteSha], pipeline.worktreeDir));
   if (localIsAncestor.code === 0) {
-    const merge = await withLaneIndexLockRecovery(pipeline, exec)("git", ["merge", "--ff-only", "--no-overwrite-ignore", remoteSha], pipeline.worktreeDir);
+    const merge = (await exec("git", ["merge", "--ff-only", "--no-overwrite-ignore", remoteSha], pipeline.worktreeDir));
     if (merge.code !== 0) return failure("fast-forwarding the pipeline worktree to its remote repair", merge);
     return { ok: true, sha: remoteSha };
   }
