@@ -456,9 +456,14 @@ export type PipelineStageAttempt = {
   executionRuntime?: "local" | "cloud" | "cloud-then-local";
   /** Stop custody for pause or account evacuation. A replacement keeps this checkout. */
   suspension?: { reason: "pause" | "account"; detail: string; requestedAt: string; stoppedAt?: string; stopRevision?: number; operatorStoppedAt?: string;
+    /** The host was up when the pause asked for its stop, so its exit is the
+        pause's own and resume continues the stage. */
+    hostResident?: true;
     /** Explicit retry binds the current stage after stop and delivery settlement. */
     retryRequestedAt?: string;
     hold?: PipelineAccountHold };
+  /** Controller decision recorded when resume confirms this attempt's host exit. */
+  pausedHostExit?: string;
   /** Holds an account suspension of this attempt confirmed, kept when the
       attempt, never launched, launches again on another account. */
   accountHolds?: PipelineAccountHold[];
