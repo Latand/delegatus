@@ -284,6 +284,21 @@ $batch_members
 EOF
   [ "$#" = 0 ] && [ "$batch_parent" = "$new" ] || stage_batch_refuse 'it carries commits outside its members'
 }
+# The same mailboxes the controller's own publication admits, read in one pass
+# over every commit of $1 that the remaining arguments do not already reach.
+stage_public_mailboxes() {
+  tip=$1
+  shift
+  newly=$(git log --no-use-mailmap --no-show-signature --format='%P%x09%ae%x09%ce%x09%an%x09%cn' "$tip" --not "$@" --) || return 1
+  [ -n "$newly" ] || return 0
+  printf '%s\\n' "$newly" | LC_ALL=C awk -F '\\t' '
+    function admitted(mailbox, merged) {
+      if (mailbox == ("noreply" "@" "github.com")) return merged
+      return mailbox ~ /^[^@ "<>]+@users[.]noreply[.]github[.]com$/ || mailbox ~ /^(noreply|no-reply)@([a-z0-9-]+[.])+[a-z0-9-]+$/
+    }
+    !admitted(tolower($2), 0) || !admitted(tolower($3), $1 ~ / /) || tolower($4 " " $5) ~ /[^ ]@[a-z0-9-]+[.][a-z0-9]/ { unsafe = 1 }
+    END { exit unsafe }'
+}
 stage_tag_refuse() {
   printf '%s\\n' "stage tag push refused: $1" > "$receipt/refused"
   cat "$receipt/refused" >&2
@@ -516,6 +531,11 @@ if [ "$hook" = pre-push ]; then
         [ "$(git show -s --no-use-mailmap --format=%ae%n%ce "$made")" = "$expected_author_email
 $expected_committer_email" ] || stage_refuse 'unpublished commit identity must match the installation owner noreply address'
       done
+      # The attempt's base covers commits of earlier stages, which may carry the
+      # Git settings' mailbox from before the account was connected. Whatever
+      # this push newly publishes must hold a noreply address.
+      case "$old" in *[!0]*) published_tip=$old ;; *) published_tip=--remotes=origin ;; esac
+      stage_public_mailboxes "$new" "$published_tip" --remotes=origin "--remotes=$1" || stage_refuse 'unpublished commit identity must be a noreply address'
     fi
     batch_ref=false
     case "$remote_ref" in refs/heads/merge-batch/*) batch_ref=true ;; esac

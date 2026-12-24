@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { pidAlive } from "@/lib/scanner/process";
 import { CpuContainmentUnavailable, wrapWorkCommand, type CpuPorts } from "@/lib/runtime/cpuPlacement";
-import { repositoryCommitIdentity, verifyRepositoryCommitRange } from "@/lib/git/repositoryCommitIdentity";
+import { repositoryCommitIdentity, verifyRepositoryPushIdentity } from "@/lib/git/repositoryCommitIdentity";
 import { COMMIT_ACCOUNT_REFUSAL, ownerNoreplyAddress, resolveForgeCommitAccount } from "@/lib/git/forgeCommitAccount";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
 import { cpuBudgetTimer, cpuWaitBudget } from "@/lib/runtime/cpuAdmissionBudget";
@@ -244,7 +244,7 @@ export async function finishPr(wf: Workflow, body: string, exec: ExecPort): Prom
   const identity = await repositoryCommitIdentity(wf.worktreeDir, exec, undefined, "lane", "origin");
   if (identity.refusal) return { ok: false, error: identity.refusal };
   const email = ownerNoreplyAddress(account);
-  const unsafe = await verifyRepositoryCommitRange(wf.worktreeDir, `${wf.baseBranch}..${wf.branch}`, email, exec);
+  const unsafe = await verifyRepositoryPushIdentity(wf.worktreeDir, wf.branch, email, exec);
   if (unsafe) return { ok: false, error: unsafe };
   const authorName = identity.policy === "repository" ? identity.env.GIT_AUTHOR_NAME : account.login;
   const push = (await exec("git", ["push", "-u", "origin", wf.branch], wf.worktreeDir, {

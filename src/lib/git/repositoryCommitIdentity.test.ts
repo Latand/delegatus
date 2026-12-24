@@ -4,10 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { updateOperatorSettings } from "@/lib/operator/settings";
 import { fixtureForgeAccount, fixtureNoreply, seedForgeCommitAccount, seedForgeSignedOut } from "@/test-helpers/forgeCommitAccount";
-import { realExec } from "@/lib/workflows/provision";
+import { finishMerge, finishPr, realExec, type ExecPort } from "@/lib/workflows/provision";
+import type { Workflow } from "@/lib/workflows/types";
 import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
 import { COMMIT_ACCOUNT_REFUSAL } from "./forgeCommitAccount";
-import { COMMIT_CONFIG_REFUSAL, DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, repositoryCommitIdentity, repositoryPublicationSource, verifyRepositoryCommitRange } from "./repositoryCommitIdentity";
+import { COMMIT_CONFIG_REFUSAL, DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, repositoryCommitIdentity, repositoryPublicationSource, verifyRepositoryPushIdentity } from "./repositoryCommitIdentity";
 import { prepareStageGitGuard } from "./stageAttemptGuard";
 import { agentCodexPublicationPolicy, agentPublicationIdentityEnv } from "./agentPublicationIdentity";
 import { withAgentConfigSandbox } from "@/lib/runtime/agentConfigSandbox";
@@ -161,13 +162,13 @@ test("publication verification skips published upstream history despite a stale 
       GIT_COMMITTER_NAME: "Fixture Owner", GIT_COMMITTER_EMAIL: fixtureNoreply,
     });
 
-    expect(await verifyRepositoryCommitRange(f.repo, "main..topic", fixtureNoreply, realExec)).toBeNull();
+    expect(await verifyRepositoryPushIdentity(f.repo, "topic", fixtureNoreply, realExec)).toBeNull();
     const bad = await realExec("git", ["commit", "--allow-empty", "-m", "private identity"], f.repo, {
       ...f.source, GIT_AUTHOR_NAME: "Fixture Owner", GIT_AUTHOR_EMAIL: ["private", "example.invalid"].join("@"),
       GIT_COMMITTER_NAME: "Fixture Owner", GIT_COMMITTER_EMAIL: ["private", "example.invalid"].join("@"),
     });
     expect(bad.code, bad.stderr).toBe(0);
-    expect(await verifyRepositoryCommitRange(f.repo, "main..topic", fixtureNoreply, realExec)).toContain("installation owner's noreply mailbox");
+    expect(await verifyRepositoryPushIdentity(f.repo, "topic", fixtureNoreply, realExec)).toContain("installation owner's noreply mailbox");
   } finally { f.close(); }
 });
 
@@ -607,6 +608,111 @@ test("rule 4: the guard refuses a push to GitHub under every address and admits 
     const hook = path.join(env.LLV_AGENT_GIT_GUARD_DIR!, "pre-push");
     for (const [address, code] of [[githubRemote, 1], ["https://" + ["user", "github.com/example/project.git"].join("@"), 1], [elsewhere, 0]] as const) {
       expect((await realExec("sh", [hook, "origin", address], f.repo, push)).code, address).toBe(code);
+    }
+  } finally { f.close(); }
+});
+
+/** A signed-out lane beside a GitHub remote whose main is published. The peer
+ * behind the GitHub address is a local repository; gh answers for the fixture. */
+async function publishedMain() {
+  const f = await accountless();
+  const remote = path.join(f.root, "remote.git");
+  await f.run(["init", "-q", "--bare", "--initial-branch=main", remote], f.source, f.root);
+  const transport = path.join(f.root, "transport");
+  fs.writeFileSync(transport, `#!/bin/sh\nexec git receive-pack '${remote}'\n`, { mode: 0o700 });
+  const bin = path.join(f.root, "bin"); fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "gh"), `#!/bin/sh\necho '${fixtureNoreply.split("@")[0]}'\n`, { mode: 0o700 });
+  const network = { GIT_SSH_COMMAND: transport, GIT_SSH_VARIANT: "simple", PATH: bin + path.delimiter + process.env.PATH };
+  // Published history keeps whatever mailbox it already has.
+  await f.run(["commit", "--allow-empty", "-qm", "base"], { ...f.source, ...person });
+  await f.run(["remote", "add", "origin", ["git", "github.com:example/project.git"].join("@")]);
+  await f.run(["push", "-q", "origin", "main"], { ...f.source, ...network });
+  await f.run(["checkout", "-qb", "lane"]);
+  const stage = async (launch: string, destination: string | null) => {
+    const source = { ...f.source, ...network, ...await prepareStageGitGuard(launch, f.repo, realExec, "2026-11-26T16:10:00Z", () => {}, null, destination) };
+    return { ...source, ...agentPublicationIdentityEnv(await repositoryPublicationSource(f.repo, source)), PATH: network.PATH };
+  };
+  const refs = () => f.run(["for-each-ref", "--format=%(refname) %(objectname)"], f.source, remote);
+  return { f, network, stage, refs };
+}
+
+test.each([["new", "no commit"], ["new", "a commit"], ["existing", "no commit"], ["existing", "a commit"]] as const)(
+  "rule 4: a later stage cannot push an earlier local stage's mailbox to a %s GitHub branch after %s of its own", async (branch, own) => {
+    const { f, network, stage, refs } = await publishedMain();
+    try {
+      if (branch === "existing") await f.run(["push", "-q", "origin", "main:refs/heads/lane"], { ...f.source, ...network });
+      await f.run(["commit", "--allow-empty", "-qm", "local stage"], await stage("local-stage", null));
+      expect(await f.run(["log", "-1", "--format=%ae"])).toBe(email);
+      seedForgeCommitAccount();
+      const later = await stage("later-stage", "origin");
+      if (own === "a commit") await f.run(["commit", "--allow-empty", "-qm", "later stage"], later);
+      const before = await refs();
+      const pushed = await realExec("git", ["push", "origin", "HEAD:refs/heads/lane"], f.repo, later);
+      expect(pushed.code).not.toBe(0);
+      expect(pushed.stderr).toContain("unpublished commit identity must be a noreply address");
+      expect(pushed.stdout + pushed.stderr).not.toContain(email);
+      expect(await refs()).toBe(before);
+    } finally { f.close(); }
+  });
+
+test.each(["author", "committer", "display name"] as const)("rule 4: one earlier commit with a personal %s keeps the whole lane off GitHub", async field => {
+  const { f, stage, refs } = await publishedMain();
+  try {
+    const safe = { ...f.source, ...person, GIT_AUTHOR_EMAIL: fixtureNoreply, GIT_COMMITTER_EMAIL: fixtureNoreply };
+    await f.run(["commit", "--allow-empty", "-qm", "unsafe"], { ...safe,
+      ...(field === "author" ? { GIT_AUTHOR_EMAIL: email } : field === "committer" ? { GIT_COMMITTER_EMAIL: email } : { GIT_AUTHOR_NAME: email }) });
+    await f.run(["commit", "--allow-empty", "-qm", "safe"], safe);
+    seedForgeCommitAccount();
+    const before = await refs();
+    const pushed = await realExec("git", ["push", "origin", "HEAD:refs/heads/lane"], f.repo, await stage("later-stage", "origin"));
+    expect(pushed.code).not.toBe(0);
+    expect(pushed.stdout + pushed.stderr).not.toContain(email);
+    expect(await refs()).toBe(before);
+  } finally { f.close(); }
+});
+
+test("rule 1: a lane whose earlier commits all carry noreply addresses still pushes", async () => {
+  const { f, stage, refs } = await publishedMain();
+  try {
+    seedForgeCommitAccount();
+    await f.run(["commit", "--allow-empty", "-qm", "first stage"], await stage("first-stage", "origin"));
+    // The controller's own machine identity is what it writes in an opted-in repository.
+    await f.run(["commit", "--allow-empty", "-qm", "controller"], f.source);
+    const second = await stage("second-stage", "origin");
+    await f.run(["push", "origin", "HEAD:refs/heads/lane"], second);
+    await f.run(["commit", "--allow-empty", "-qm", "second stage"], second);
+    await f.run(["push", "origin", "HEAD:refs/heads/lane"], second);
+    expect(await refs()).toContain("refs/heads/lane " + await f.run(["rev-parse", "HEAD"]));
+  } finally { f.close(); }
+});
+
+test.each(["personal", "safe"] as const)("rule 4: a workflow pull request counts unpushed merges on local main (%s)", async merge => {
+  const { f, network, refs } = await publishedMain();
+  try {
+    const exec: ExecPort = async (command, args, cwd, env, options) => command === "gh"
+      ? { code: 0, stdout: "https://github.com/example/project/pull/1", stderr: "" }
+      : realExec(command, args, cwd, { ...f.source, ...network, ...env }, options);
+    const owner = { ...f.source, ...person, GIT_AUTHOR_EMAIL: fixtureNoreply, GIT_COMMITTER_EMAIL: fixtureNoreply };
+    const workflow = (branch: string) => ({ id: branch, name: "fixture", task: "Fixture", repoDir: f.repo, worktreeDir: f.repo,
+      baseBranch: "main", branch, template: {} }) as Workflow;
+    await f.run(["checkout", "-qb", "wf/one", "main"]);
+    await f.run(["commit", "--allow-empty", "-qm", "feature one"], owner);
+    await f.run(["checkout", "-q", "main"]);
+    if (merge === "safe") seedForgeCommitAccount();
+    expect(await finishMerge(workflow("wf/one"), exec)).toEqual({ ok: true, prUrl: null });
+    expect(await f.run(["log", "-1", "--format=%ae"])).toBe(merge === "safe" ? fixtureNoreply : email);
+    seedForgeCommitAccount();
+    await f.run(["checkout", "-qb", "wf/two", "main"]);
+    await f.run(["commit", "--allow-empty", "-qm", "feature two"], owner);
+    const before = await refs();
+    const result = await finishPr(workflow("wf/two"), "body", exec);
+    if (merge === "safe") {
+      expect(result).toEqual({ ok: true, prUrl: "https://github.com/example/project/pull/1" });
+      expect(await refs()).toContain("refs/heads/wf/two " + await f.run(["rev-parse", "HEAD"]));
+    } else {
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining("noreply mailbox") });
+      expect(JSON.stringify(result)).not.toContain(email);
+      expect(await refs()).toBe(before);
     }
   } finally { f.close(); }
 });

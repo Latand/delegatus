@@ -819,6 +819,10 @@ work sends its commits.
 - GitHub is recognised behind a push URL, a URL rewrite and an SSH host alias.
 - An agent that commits under the Git settings gets a pre-push guard that
   refuses GitHub. The publication check still admits only noreply mailboxes.
+- After a later sign-in, a stage's own push is refused while any commit it
+  would newly publish carries another mailbox, including commits made before
+  the stage started. A workflow pull request checks the same way, so an
+  unpushed merge on the local base branch counts too.
 - A repository that opted into the machine identity keeps it. Its stages use
   the account while there is one and the machine identity for local work
   without one.
