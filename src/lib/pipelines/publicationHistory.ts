@@ -2,6 +2,11 @@ import type { Pipeline, PipelineDelivery, PipelinePublicationFailure, PipelinePu
 
 const HISTORY_LIMIT = 64;
 export const PUBLICATION_RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
+/** A retry after an execution deadline whose hook kept new green test files
+ * for the same head resumes from them, so it moves the check forward and is
+ * not counted toward parking. Each such retry must keep at least one more
+ * file, and at most this many go uncounted for one head. */
+export const PROGRESS_RETRY_LIMIT = 8;
 export const APP_PUSH_WAIT_REASON = "waiting for GitHub to accept the App push";
 export const APP_PUSH_WINDOW_ENDED_REASON = `${APP_PUSH_WAIT_REASON}; the one-hour automatic retry window ended`;
 export const APP_PUSH_RETRY_WINDOW_MS = 60 * 60_000;
@@ -128,11 +133,18 @@ export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<Pipel
     recovery.app403Since = [recovery.app403Since, observedAt].filter((at): at is string => !!at).sort()[0]!;
   }
   const admissionWait = recoverable && result?.ok === false && result.failure?.admissionDeadline === true;
-  if (recoverable && !sameLegacy && !admissionWait) recovery.failures++;
+  const kept = recoverable && cause === "infrastructure-deadline" && result?.ok === false && result.failure?.retryableDeadline === true
+    && Number.isSafeInteger(result.failure.keptHeadFiles) && result.failure.keptHeadFiles! > 0 ? result.failure.keptHeadFiles! : 0;
+  const progressRetries = recovery.history.filter(entry => (entry.progress ?? 0) > 0).length;
+  const progressing = kept > 0 && !sameLegacy && progressRetries < PROGRESS_RETRY_LIMIT;
+  if (recoverable && !sameLegacy && !admissionWait && !progressing) recovery.failures++;
   if (!superseded && sameLegacy && legacy.exhausted) recovery.failures = Math.max(recovery.failures, delays.length + 1);
   const delay = recoverable && recovery.failures <= delays.length ? delays[Math.max(0, recovery.failures - 1)] : undefined;
   let retryAt = !superseded && sameLegacy && !legacy.exhausted ? legacy.retryAt
     : delay === undefined ? null : new Date(Date.parse(input.at) + delay).toISOString();
+  if (progressing) {
+    retryAt = new Date(Date.parse(input.at) + PUBLICATION_RETRY_DELAYS_MS[Math.min(progressRetries, PUBLICATION_RETRY_DELAYS_MS.length - 1)]!).toISOString();
+  }
   if (admissionWait && !(sameLegacy && !legacy.exhausted)) {
     const count = recovery.history.filter(entry => entry.cause === "cpu-admission").length;
     retryAt = new Date(Date.parse(input.at) + PUBLICATION_RETRY_DELAYS_MS[Math.min(count, PUBLICATION_RETRY_DELAYS_MS.length - 1)]!).toISOString();
@@ -145,7 +157,8 @@ export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<Pipel
   }
   // Callers bound the detail by length, which can end it inside a character.
   const record = { operationId: input.operationId, epoch: input.epoch, at: input.at,
-    cause: admissionWait ? "cpu-admission" as const : cause, detail: detail.replace(/[\uD800-\uDBFF]$/, ""), retryAt };
+    cause: admissionWait ? "cpu-admission" as const : cause, detail: detail.replace(/[\uD800-\uDBFF]$/, ""), retryAt,
+    ...(kept ? { progress: kept } : {}) };
   if (!superseded) recovery.totalAttempts++;
   recovery.history = [...recovery.history, record].slice(-HISTORY_LIMIT);
   return record;
@@ -183,6 +196,7 @@ export function isPublicationRecovery(value: unknown): boolean {
         && Number.isSafeInteger(entry.epoch) && entry.epoch > 0 && typeof entry.at === "string" && Number.isFinite(Date.parse(entry.at))
         && ["cpu-admission", "infrastructure-deadline", "interrupted", "check-failure", "app-git-403", "environment", "remote-refusal", "superseded"].includes(entry.cause)
         && typeof entry.detail === "string" && entry.detail.length <= 400
-        && (entry.retryAt === null || typeof entry.retryAt === "string" && Number.isFinite(Date.parse(entry.retryAt))));
+        && (entry.retryAt === null || typeof entry.retryAt === "string" && Number.isFinite(Date.parse(entry.retryAt)))
+        && (entry.progress === undefined || Number.isSafeInteger(entry.progress) && entry.progress > 0));
   });
 }

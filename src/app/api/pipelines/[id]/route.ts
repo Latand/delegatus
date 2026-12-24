@@ -130,7 +130,11 @@ async function workspacePATCH(
     if (!authority.ok) return NextResponse.json({ error: authority.error }, { status: authority.status });
   }
   try {
-    // publish needs its caller only to accept a head whose commit custody was refused.
+    // A replacement summary needs a verified operator or an attributed agent.
+    if (body.action === "publish" && body.prSummary !== undefined && admission.actor.kind === "operator") {
+      const authority = directOperatorActivityAuthority(req);
+      if (!authority.ok) return NextResponse.json({ error: authority.error }, { status: authority.status });
+    }
     // An omitted capability proves no operator waiver. Capabilities were
     // authenticated above; a capability-free skip needs direct user authority.
     let skipActor = body.action === "skip-stage" && !req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER) && !directOperatorActivityAuthority(req).ok ? null : admission.actor;

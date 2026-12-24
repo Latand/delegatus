@@ -28,7 +28,8 @@ for (const [name, value] of Object.entries(isolatedEnvironment)) {
 const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
 const { procBackend } = await import("@/lib/proc");
-const { captureProcessIdentity, processIdentityStatus } = await import("@/lib/processIdentity");
+const { captureProcessIdentity, processIdentityStatus, systemBootEpoch } = await import("@/lib/processIdentity");
+const { agentScopeCommand, stopAgentScope } = await import("@/lib/runtime/agentScope");
 const { RuntimeJournal } = await import("@/runtime-host/journal");
 const { bindStructuredDeliveryQueue } = await import("@/lib/runtime/structuredDeliveryController");
 const { dispatchStructuredControl, RUNTIME_HOST_UNAVAILABLE_CODE } = await import("@/lib/runtime/structuredControls");
@@ -37,7 +38,7 @@ const { ClaudeStreamBrokerHost } = await import("@/lib/runtime/claudeStreamBroke
 const { bindClaudeHostPersistence, claudeHostColumns } = await import("@/lib/runtime/registry");
 const { orphanWriterTree } = await import("@/lib/runtime/fixtures/orphanWriterTree");
 const { startUnreapedChild } = await import("@/lib/testing/unreapedChild");
-const { createPipelineFromRequest, defaultPipelinePorts, patchPipeline, reportStageCompletion, retirePipelineStageAgent, stopPipelineStageAgent, stopSettledPipelineStageWriter, tickPipelines } = await import("./engine");
+const { createPipelineFromRequest, defaultPipelinePorts, drainStageActivations, patchPipeline, reportStageCompletion, retirePipelineStageAgent, stopPipelineStageAgent, stopSettledPipelineStageWriter, tickPipelines } = await import("./engine");
 const { loadPipelines, savePipelines } = await import("./store");
 const { registerPipelineTick } = await import("./controllerSignal");
 const { hasRuntimeSwitchKill } = await import("./runtimeSwitch");
@@ -547,7 +548,7 @@ test("a descendant's transient scope ending leaves the stage alone, and a lost s
   const worktreeDir = path.join(directory, "worktree");
   fs.mkdirSync(worktreeDir, { recursive: true });
   const descendantFile = path.join(directory, "descendant.pid");
-  const scoped = Bun.spawnSync(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
+  const scoped = Bun.which("systemd-run") !== null && Bun.spawnSync(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
     { stdout: "ignore", stderr: "ignore", timeout: 5_000 }).exitCode === 0;
   const wrapper = scoped ? "systemd-run --user --scope --quiet --collect --" : "setsid";
   const agent = Bun.spawn(["bash", "-c",
@@ -871,6 +872,74 @@ test("a new attempt does not launch while a process captured from the earlier at
   }
 }, 30_000);
 
+/** Whether this machine has a user manager to start transient scopes in. */
+const userScopes = process.platform === "linux" && Bun.which("systemd-run") !== null &&
+  Bun.which("systemctl") !== null && Bun.spawnSync(["systemctl", "--user", "show-environment"],
+  { stdout: "ignore", stderr: "ignore", timeout: 5_000 }).exitCode === 0;
+const scopeTest = userScopes ? test : test.skip;
+
+type ScopedAgent = {
+  scope: { unit: string; bootEpoch: string };
+  root: { pid: number; startIdentity: string; bootEpoch: string };
+  detached: import("@/lib/processIdentity").ProcessIdentity;
+  exitRoot(): Promise<void>;
+  cleanup(): Promise<void>;
+};
+
+/**
+ * An engine stand-in in a real agent scope of its own, below a slice this test
+ * owns. It detaches a child the way a test runner, a remote-runner client or
+ * a browser started with `setsid` is detached: a session of its own, and a
+ * parent that exits at once, so no walk of the engine's tree or its process
+ * group can find it. Only the cgroup still holds it.
+ */
+async function startScopedAgent(directory: string): Promise<ScopedAgent> {
+  const hex = crypto.randomBytes(6).toString("hex");
+  const unit = `delegatus-agent-claude-${hex}.scope`;
+  const slice = `delegatus-scope-test-${hex}.slice`;
+  const script = path.join(directory, "engine.sh");
+  const detachedFile = path.join(directory, "detached.pid");
+  const release = path.join(directory, "release");
+  fs.writeFileSync(script, [
+    "setsid -f bash -c 'echo $$ > \"$0.tmp\" && mv \"$0.tmp\" \"$0\"; exec sleep 300' \"$1\"",
+    "while [ ! -e \"$2\" ]; do sleep 0.02; done",
+    "",
+  ].join("\n"));
+  const engine = Bun.spawn(["systemd-run", "--user", "--scope", "--quiet", "--collect", `--unit=${unit}`, `--slice=${slice}`,
+    "--", "bash", script, detachedFile, release], { stdout: "ignore", stderr: "ignore" });
+  let detached: import("@/lib/processIdentity").ProcessIdentity | null = null;
+  const cleanup = async () => {
+    if (detached && processIdentityStatus(detached) === "alive") process.kill(detached.pid, "SIGKILL");
+    fs.writeFileSync(release, "");
+    await Promise.race([engine.exited, Bun.sleep(2_000)]);
+    const bootEpoch = systemBootEpoch();
+    if (bootEpoch) await stopAgentScope({ unit, bootEpoch }, { authorize() {} }).catch(() => undefined);
+    await agentScopeCommand(["stop", slice]).catch(() => undefined);
+  };
+  try {
+    for (let attempt = 0; attempt < 250 && !fs.existsSync(detachedFile); attempt += 1) await Bun.sleep(20);
+    detached = captureProcessIdentity(Number(fs.readFileSync(detachedFile, "utf8").trim()));
+    const root = captureProcessIdentity(engine.pid);
+    const bootEpoch = systemBootEpoch();
+    if (!root.startIdentity || !root.bootEpoch || !detached.startIdentity || !bootEpoch) throw new Error("the scoped agent has no complete identity");
+    /* The fixture's premise: the cgroup holds the child, the engine's tree does not. */
+    expect(fs.readFileSync(`/proc/${detached.pid}/cgroup`, "utf8")).toContain(`/${unit}`);
+    expect(Number(/^PPid:\s+(\d+)$/m.exec(fs.readFileSync(`/proc/${detached.pid}/status`, "utf8"))?.[1])).not.toBe(engine.pid);
+    return {
+      scope: { unit, bootEpoch }, root: { pid: root.pid, startIdentity: root.startIdentity, bootEpoch: root.bootEpoch }, detached,
+      exitRoot: async () => {
+        fs.writeFileSync(release, "");
+        await engine.exited;
+        expect(processIdentityStatus(root)).toBe("dead");
+      },
+      cleanup,
+    };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
 /**
  * Lane 376bce9c, 2026-10-20: the fix stage passed and its host went idle. An
  * automatic retirement of that idle host captured its tree (the engine and
@@ -885,8 +954,13 @@ test("a new attempt does not launch while a process captured from the earlier at
  * earlier stage passed through the engine's own completion path.
  */
 async function passedStageWithCapturedTree(spawns: string[], stop: (ports: PipelinePorts) => PipelinePorts["stopSettledStageWriter"],
-  options: { earlierStage?: true; engineAfterPass?: import("@/lib/processIdentity").ProcessIdentity; stageIsSource?: true; frozenAt?: number; reusePlanIdentities?: true } = {}) {
-  const stage = severedStage();
+  options: { earlierStage?: true; engineAfterPass?: import("@/lib/processIdentity").ProcessIdentity; stageIsSource?: true; frozenAt?: number; reusePlanIdentities?: true;
+    /** The stage host is this scoped engine. Once the stage passes, the engine
+        exits and its row records what the host publishes for an exited engine:
+        the root as its exit identity, beside the agent scope it ran in. No tree
+        capture is written. */
+    stranded?: ScopedAgent } = {}) {
+  const stage = options.stranded ? severedStage({ hostProcess: options.stranded.root }) : severedStage();
   const helper = Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" });
   const helperIdentity = captureProcessIdentity(helper.pid);
   const rowKey = `claude:${stage.key.sessionId}`;
@@ -972,10 +1046,17 @@ async function passedStageWithCapturedTree(spawns: string[], stop: (ports: Pipel
     stage.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: options.engineAfterPass } });
   }
 
-  /* The refused retirement's leftover: the whole tree, root included, captured
-     on the live row and never signalled. */
   const root = stage.registry.readOnlySnapshot().entries[rowKey]!.structuredHost!.process!;
-  expect(stage.registry.recordStructuredTerminationSurvivors(stage.key, root, [root, helperIdentity])).toBe(true);
+  if (options.stranded) {
+    await options.stranded.exitRoot();
+    const entry = stage.registry.readOnlySnapshot().entries[rowKey]!;
+    stage.registry.upsert({ ...entry, status: "dead", structuredHost: { ...entry.structuredHost!, process: options.stranded.root,
+      exitProcess: options.stranded.root, scope: options.stranded.scope } });
+  } else {
+    /* The refused retirement's leftover: the whole tree, root included,
+       captured on the live row and never signalled. */
+    expect(stage.registry.recordStructuredTerminationSurvivors(stage.key, root, [root, helperIdentity])).toBe(true);
+  }
   if (plan) {
     const root = options.reusePlanIdentities ? { ...plan.identity, startIdentity: `${plan.identity.startIdentity}-previous` } : plan.identity;
     const helper = options.reusePlanIdentities ? { ...plan.helperIdentity, startIdentity: `${plan.helperIdentity.startIdentity}-previous` } : plan.helperIdentity;
@@ -1100,6 +1181,86 @@ test("a passed stage's idle host whose captured tree keeps running is stopped by
     await fixture?.cleanup();
     await bindStructuredDeliveryQueue([], { registry: fixture?.stage.registry, client: null });
     journal.close();
+  }
+}, 30_000);
+
+/* A stage's engine that exits on its own leaves its agent scope loaded while a
+   child it detached still runs there: a test runner, a remote-runner client,
+   a browser. The row records the exited engine and the scope, and no stop has
+   captured anything. The next stage's start ends that scope, by its recorded
+   identity, before it launches into the shared worktree. */
+scopeTest("a settled stage's agent scope that outlives its exited engine is ended before the next stage starts", async () => {
+  const spawns: string[] = [];
+  const directory = fs.mkdtempSync(path.join(isolated, "stranded-scope-"));
+  const agent = await startScopedAgent(directory);
+  let fixture: Awaited<ReturnType<typeof passedStageWithCapturedTree>> | null = null;
+  const aliveAtReplacement: string[] = [];
+  const loadState = () => agentScopeCommand(["show", "--value", "-p", "LoadState", agent.scope.unit]);
+  try {
+    fixture = await passedStageWithCapturedTree(spawns,
+      () => (target, operationId) => stopSettledPipelineStageWriter(target, { operationId, client: null }), { stranded: agent });
+    const { ports, stage, rowKey } = fixture;
+    expect(processIdentityStatus(agent.detached)).toBe("alive");
+    expect(await loadState()).toBe("loaded");
+    expect(defaultPipelinePorts().stageHostTreeStillRunning!([stage.conversationId])).toContain(agent.scope.unit);
+    const spawn = ports.spawnAgent;
+    ports.spawnAgent = async (input, onReserved) => {
+      if (spawns.length > 0) aliveAtReplacement.push(processIdentityStatus(agent.detached));
+      return spawn(input, onReserved);
+    };
+    for (let tick = 0; tick < 4 && spawns.length < 2; tick += 1) {
+      await tickPipelines([fixture.endedTurn], ports);
+      ports.advanceWallClock(10_000);
+    }
+    expect(aliveAtReplacement).toEqual(["dead"]);
+    expect(await loadState()).toBe("not-found");
+    const lane = loadPipelines()[0]!;
+    expect(lane.runs[0]!.attempts[0]).toMatchObject({ state: "passed" });
+    expect(lane.runs[1]!.attempts[0]).toMatchObject({ n: 1, state: "running", launchId: "replacement-1" });
+    expect(lane.runs[1]!.attempts[0]!.priorWriterStops?.[0]).toBeUndefined();
+    expect(stage.registry.readOnlySnapshot().entries[rowKey]?.structuredHost ?? null).toBeNull();
+    expect(defaultPipelinePorts().stageHostTreeStillRunning!([stage.conversationId])).toBeNull();
+  } finally {
+    await fixture?.cleanup();
+    await agent.cleanup();
+  }
+}, 30_000);
+
+/* The same leftover scope, by the stop's intent. A stop that may resume the
+   agent (automatic recovery) leaves it, so a resumed agent can still read what
+   it left running. Closing the lane abandons the agent, and the close ends
+   the scope with it. */
+scopeTest("closing a lane ends the agent scope a settled stage's exited engine left running; a resumable stop leaves it", async () => {
+  const spawns: string[] = [];
+  const directory = fs.mkdtempSync(path.join(isolated, "stranded-close-"));
+  const agent = await startScopedAgent(directory);
+  let fixture: Awaited<ReturnType<typeof passedStageWithCapturedTree>> | null = null;
+  const loadState = () => agentScopeCommand(["show", "--value", "-p", "LoadState", agent.scope.unit]);
+  try {
+    fixture = await passedStageWithCapturedTree(spawns,
+      () => (target, operationId) => stopSettledPipelineStageWriter(target, { operationId, client: null }), { stranded: agent });
+    const { ports, stage, rowKey } = fixture;
+    ports.stopStageAgent = defaultPipelinePorts().stopStageAgent;
+    const target = { stageId: "fix", attempt: 1, launchId: stage.launchId, conversationId: stage.conversationId,
+      agentPath: stage.transcript, paneId: null };
+    expect(await ports.stopStageAgent(target, { automatic: true })).toEqual({ outcome: "not-running" });
+    expect(processIdentityStatus(agent.detached)).toBe("alive");
+    expect(await loadState()).toBe("loaded");
+
+    const pipelineId = loadPipelines()[0]!.id;
+    const accepted = await patchPipeline(pipelineId, { action: "close" }, ports);
+    expect(accepted.error).toBeUndefined();
+    await drainStageActivations(ports);
+    expect(processIdentityStatus(agent.detached)).toBe("dead");
+    expect(await loadState()).toBe("not-found");
+    const closed = loadPipelines()[0]!;
+    expect(spawns).toHaveLength(1);
+    expect(closed.closeReport?.stillRunning ?? []).toEqual([]);
+    expect(closed.closeReport?.stopped).toEqual([expect.objectContaining({ stageId: "fix", conversationId: stage.conversationId })]);
+    expect(stage.registry.readOnlySnapshot().entries[rowKey]?.structuredHost ?? null).toBeNull();
+  } finally {
+    await fixture?.cleanup();
+    await agent.cleanup();
   }
 }, 30_000);
 

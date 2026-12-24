@@ -3,7 +3,7 @@
  * M.5). B never calls out and holds no cursor: A names the position, B answers
  * one page after it, and applies A's push before it acknowledges it.
  */
-import { linkedPeer, linkedContext } from "./linked";
+import { linkedPeer, linkedSelf, type LinkedPeer } from "./linked";
 import { applyTaskRows } from "./taskApply";
 import { isPosition, PAGE_ROWS, type Position } from "./taskFeed";
 import { readLogPageInWorker as readLogPage, readScanPageInWorker as readScanPage } from "./taskPageWorker";
@@ -23,7 +23,7 @@ const refused = (limit: string) => ({ error: "malformed" as const, limit });
  * `agreed` says both sides hold each other's current shared list; until they
  * do, the two sides could disagree on what is linked, so no row moves.
  */
-export async function serveTasks(grant: Grant, wire: Record<string, unknown>, agreed: boolean): Promise<ServeOutcome> {
+export async function serveTasks(grant: Grant, wire: Record<string, unknown>, agreed: boolean, link: LinkedPeer | null): Promise<ServeOutcome> {
   if (wire.tasks === undefined && wire.push === undefined) return { parts: {}, moved: false };
   const pull = wire.tasks;
   const push = wire.push;
@@ -35,9 +35,8 @@ export async function serveTasks(grant: Grant, wire: Record<string, unknown>, ag
   if (push !== undefined && !(object(push) && Array.isArray(push.rows)
     && (isPosition(push.through) !== (push.scan !== undefined)) && (push.scan === undefined || push.scan === null || (typeof push.scan === "string" && SCAN_CURSOR.test(push.scan))))) return refused("push");
   if (!agreed) return { parts: { tasks: { wait: true } }, moved: false };
-  const context = linkedContext();
-  const link = linkedPeer("grant", grant.id);
-  if (!context.self || !link) return { parts: { tasks: { wait: true } }, moved: false };
+  const self = linkedSelf();
+  if (!self || !link) return { parts: { tasks: { wait: true } }, moved: false };
   const parts: Record<string, unknown> = {};
   let moved = false;
   if (object(push)) {
@@ -66,7 +65,7 @@ export async function serveTasks(grant: Grant, wire: Record<string, unknown>, ag
     moved ||= rows.length > 0;
   }
   if (object(pull)) {
-    const filter = { self: context.self, skipPrefix: link.prefix, peerTaskWireVersion: typeof wire.taskWireVersion === "number" ? wire.taskWireVersion : 0, includeBoard: typeof wire.taskWireVersion === "number" && wire.taskWireVersion >= TASK_BOARD_WIRE_VERSION, includePrototypeReview: typeof wire.taskWireVersion === "number" && wire.taskWireVersion >= TASK_PROTOTYPE_WIRE_VERSION };
+    const filter = { self, skipPrefix: link.prefix, peerTaskWireVersion: typeof wire.taskWireVersion === "number" ? wire.taskWireVersion : 0, includeBoard: typeof wire.taskWireVersion === "number" && wire.taskWireVersion >= TASK_BOARD_WIRE_VERSION, includePrototypeReview: typeof wire.taskWireVersion === "number" && wire.taskWireVersion >= TASK_PROTOTYPE_WIRE_VERSION };
     if (object(scan)) {
       const projects = new Set((scan.p as string[]).filter((key) => link.projects.has(key)));
       // The position a resync ends on is read before its first row.

@@ -14,6 +14,7 @@ import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIden
 import { fixtureReport, ownFixtureTree, stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { expect, test, crypto, AgentRegistry, fs, path, setAgentRegistryForTests, loadPipelines, savePipelines,
   patchPipeline, tickPipelines, reserveActivationOnly, spyOn, defaultPipelinePorts, harness, create, failedReceipt } from "./engine.fixture";
+import { STAGE_ACTIVATION_CANCELLED } from "./engine";
 
 async function unreservedPark(replacement = true, engine?: "codex" | "claude") {
   const h = await reserveActivationOnly(engine ? [
@@ -78,6 +79,20 @@ test.each([{ replacement: false }, { replacement: true }])("retry-stage starts a
     expect(attempts.at(-1)).toMatchObject({ n: f.attempt.n + 1, state: "running", launchId: "launch-1", spawnCalls: 1 });
     expect(f.h.spawnInputs).toHaveLength(1);
     expect(f.h.spawnInputs[0]!.clientAttemptId).toBe(`pipeline_${f.lane.id}_plan_${f.attempt.n + 1}`);
+  } finally { f.close(); }
+});
+
+test("only an engine-cancelled, unstaged launch projects as cancelled before dispatch, without widening neverBegan", async () => {
+  const f = await unreservedPark();
+  try {
+    const cancelled = f.reserve(2);
+    const other = f.reserve(3);
+    expect([cancelled.kind, other.kind]).toEqual(["created", "created"]);
+    expect((await f.registry.failStructuredSpawnOffLoop(cancelled.receipt.launchId, STAGE_ACTIVATION_CANCELLED)).claimed).toBe(true);
+    expect((await f.registry.failStructuredSpawnOffLoop(other.receipt.launchId, "runtime host failed before dispatch")).claimed).toBe(true);
+    expect(defaultPipelinePorts().spawnReceipt(cancelled.receipt.launchId)).toMatchObject({
+      state: "failed", error: STAGE_ACTIVATION_CANCELLED, staged: false, cancelledBeforeDispatch: true, neverBegan: false });
+    expect(defaultPipelinePorts().spawnReceipt(other.receipt.launchId)).toMatchObject({ state: "failed", cancelledBeforeDispatch: false });
   } finally { f.close(); }
 });
 
@@ -1533,6 +1548,29 @@ describe("delivered first message", () => {
     // Replaying the same retry cannot start a third attempt.
     expect((await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, f.h.ports)).error).toBeDefined();
     expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
+  });
+
+  test("a scope the dead launch's engine left behind does not refuse the retry; the fresh attempt ends it before it launches", async () => {
+    const f = await contendedLaunch({ stages: BUILD_STAGE });
+    await tickPipelines([], f.h.ports);
+    const lane = loadPipelines()[0]!;
+    deadAgent(f.h);
+    let leftover = true;
+    const stops: Array<{ conversationId: string | null; launches: number }> = [];
+    f.h.ports.stageHostTreeStillRunning = (ids, options) => leftover && !options?.exceptStrandedScope && ids.includes(CONVERSATION)
+      ? "its agent scope still holds processes" : null;
+    f.h.ports.stopSettledStageWriter = async target => {
+      stops.push({ conversationId: target.conversationId, launches: f.calls() });
+      leftover = false;
+      return { outcome: "stopped" };
+    };
+    const result = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, f.h.ports);
+    expect(result.error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    await tickPipelines([], f.h.ports);
+    // One launch had been made when the stop ran: the fresh attempt had not started yet.
+    expect(stops).toEqual([{ conversationId: CONVERSATION, launches: 1 }]);
+    expect(loadPipelines()[0]!.runs[0]!.attempts[1]).toMatchObject({ n: 2, state: "running", launchId: "launch-1" });
   });
 
   test.each([

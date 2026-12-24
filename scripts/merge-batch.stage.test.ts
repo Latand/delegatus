@@ -15,7 +15,8 @@ afterEach(async () => {
 });
 afterAll(() => restoreGateLocks());
 
-const HAND_MADE_BRANCH = "merge-batch/33333333-3333-3333-3333-333333333333";
+const HAND_MADE_BRANCH = "batch/33333333-3333-3333-3333-333333333333";
+const LEGACY_HAND_MADE_BRANCH = `merge-${HAND_MADE_BRANCH}`;
 
 /** A merger stage on a lane that already carries a producer's commit, driving
  * the real command line under the real stage guard. Its forge is this process,
@@ -117,10 +118,12 @@ test("a rebuilt tip inherits no receipt when the tip it replaces had none", asyn
   expect(s.remoteRef(`refs/heads/${s.state().branch}`)).toBe("");
 }, 60_000);
 
-test.each(["no receipt", "forged receipt", "forged receipt, extra commit"])("a hand-made commit pushed to a merge-batch branch is refused: %s", async mode => {
+test.each(["no receipt", "forged receipt", "forged receipt, extra commit", "no receipt, earlier branch name"])("a hand-made commit pushed to a merge-batch branch is refused: %s", async mode => {
   const s = await stage();
+  const unproved = mode.startsWith("no receipt");
+  const branch = mode === "no receipt, earlier branch name" ? LEGACY_HAND_MADE_BRANCH : HAND_MADE_BRANCH;
   const work = join(s.root, "hand-made");
-  expect((await s.stageGit(s.lane, "worktree", "add", "-b", HAND_MADE_BRANCH, work, "origin/main")).code).toBe(0);
+  expect((await s.stageGit(s.lane, "worktree", "add", "-b", branch, work, "origin/main")).code).toBe(0);
   if (mode === "forged receipt, extra commit") {
     expect((await s.stageGit(work, "fetch", "origin", "refs/pull/12/head")).code).toBe(0);
     expect((await s.stageGit(work, "merge", "--squash", s.head)).code).toBe(0);
@@ -132,21 +135,21 @@ test.each(["no receipt", "forged receipt", "forged receipt, extra commit"])("a h
   expect(made.code, made.output).toBe(0);
   const tip = git(work, ["rev-parse", "HEAD"]);
   expect(existsSync(join(s.contract.receipt, "commits", tip))).toBe(true);
-  if (mode !== "no receipt") {
+  if (!unproved) {
     mkdirSync(join(s.contract.receipt, "batches"));
-    writeFileSync(s.receiptFile(tip), `branch ${HAND_MADE_BRANCH}\nmain ${git(work, ["rev-parse", "origin/main"])}\nmember 12 ${s.head}\n`);
+    writeFileSync(s.receiptFile(tip), `branch ${branch}\nmain ${git(work, ["rev-parse", "origin/main"])}\nmember 12 ${s.head}\n`);
     await s.stageGit(work, "fetch", "origin", "refs/pull/12/head");
   }
-  const push = await s.stageGit(work, "push", "origin", `${tip}:refs/heads/${HAND_MADE_BRANCH}`);
+  const push = await s.stageGit(work, "push", "origin", `${tip}:refs/heads/${branch}`);
   expect(push.code).not.toBe(0);
   expect(push.output).toContain(`stage push refused: commit ${tip}`);
-  expect(push.output).toContain(mode === "no receipt" ? "no passing gate receipt"
+  expect(push.output).toContain(unproved ? "no passing gate receipt"
     : mode === "forged receipt" ? "differs from the reviewed head of #12" : "carries commits outside its members");
-  expect(s.remoteRef(`refs/heads/${HAND_MADE_BRANCH}`)).toBe("");
+  expect(s.remoteRef(`refs/heads/${branch}`)).toBe("");
   expect(await s.contract.settle()).toMatchObject({ ok: false, error: expect.stringContaining("stage push refused") });
 }, 60_000);
 
-test.each(["refs/heads/main", "refs/heads/topic-12", "refs/heads/pipeline/lane", `refs/heads/${HAND_MADE_BRANCH}`])("a gated batch tip pushed to %s is refused", async ref => {
+test.each(["refs/heads/main", "refs/heads/topic-12", "refs/heads/pipeline/lane", `refs/heads/${HAND_MADE_BRANCH}`, `refs/heads/${LEGACY_HAND_MADE_BRANCH}`, "refs/heads/batch/named"])("a gated batch tip pushed to %s is refused", async ref => {
   const s = await stage();
   await s.ok("build", `12@${s.head}`);
   await s.ok("gate", "--local");

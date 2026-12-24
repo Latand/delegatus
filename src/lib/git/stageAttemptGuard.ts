@@ -242,7 +242,7 @@ stage_batch_check() {
   batch_main=$(sed -n 's/^main //p' "$batch_file")
   batch_members=$(sed -n 's/^member //p' "$batch_file")
   [ "$remote_ref" = "refs/heads/$batch_branch" ] || stage_batch_refuse 'its gate receipt names another branch'
-  printf '%s\\n' "$batch_branch" | grep -Eqx 'merge-batch/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' || stage_batch_refuse 'the branch is not merge-batch/<uuid>'
+  printf '%s\\n' "$batch_branch" | grep -Eqx '(merge-)?batch/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' || stage_batch_refuse 'the branch is not batch/<uuid> or merge-batch/<uuid>'
   printf '%s\\n' "$batch_main" | grep -Eqx '[0-9a-f]{40}' || stage_batch_refuse 'its gate receipt is malformed'
   if [ -z "$batch_members" ] || printf '%s\\n' "$batch_members" | grep -Evqx '[1-9][0-9]* [0-9a-f]{40}'; then stage_batch_refuse 'its gate receipt is malformed'; fi
   set -- refs/heads/main
@@ -501,11 +501,16 @@ $expected_committer_email" ] || stage_refuse 'unpublished commit identity must m
       done
     fi
     batch_ref=false
-    case "$remote_ref" in refs/heads/merge-batch/*) batch_ref=true ;; esac
+    # New batches use batch/<uuid>. A named batch/ branch collects ordinary work
+    # and keeps the ordinary rules; every merge-batch/ branch belongs to a merger.
+    case "$remote_ref" in
+      refs/heads/merge-batch/*) batch_ref=true ;;
+      refs/heads/batch/*) if printf '%s\\n' "$remote_ref" | grep -Eqx 'refs/heads/batch/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'; then batch_ref=true; fi ;;
+    esac
     if [ "$batch_ref" = true ]; then
       stage_batch_check "$2"
     elif [ -f "$receipt/batches/$new" ]; then
-      stage_batch_refuse 'a batch tip may be pushed only to its own merge-batch branch'
+      stage_batch_refuse 'a batch tip may be pushed only to its own batch branch'
     elif [ "$new" != "$lane_head" ]; then
       git merge-base --is-ancestor "$base" "$new" || stage_refuse
       commits=$(git rev-list "$base..$new") || stage_refuse

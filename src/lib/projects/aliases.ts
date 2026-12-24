@@ -107,6 +107,10 @@ export function projectAliasResolver(snapshot: ProjectAliasSnapshot = readSnapsh
   return (project) => resolveAlias(project, aliases);
 }
 
+export function scopedProjectAliasSnapshot(): ProjectAliasSnapshot | undefined {
+  return aliasScope.__delegatusSynchronousAliasSnapshotV1;
+}
+
 export function projectAliasSnapshot(options: { strict?: boolean } = {}): ProjectAliasSnapshot {
   const snapshot = readSnapshot(options.strict);
   return {

@@ -159,7 +159,12 @@ test("guarded retry replay retains the stop key until termination is confirmed",
   };
   const request = { action: "retry-stage" as const, expectedStageId: "build", expectedAttempt: 1 };
   expect((await patchPipeline(f.lane.id, request, f.h.ports)).error).toBeUndefined();
-  expect((await patchPipeline(f.lane.id, request, f.h.ports)).error).toBeUndefined();
+  // The replay retries the same stop and, having changed nothing, names the hold.
+  const replay = await patchPipeline(f.lane.id, request, f.h.ports);
+  expect(replay.status).toBe(409);
+  expect(replay.error).toContain("retry-stage is already requested and cannot replace the suspended attempt yet");
+  expect(replay.error).toContain("stop pending: Error: runtime unavailable");
+  expect(keys.length).toBeGreaterThanOrEqual(2);
   expect(new Set(keys).size).toBe(1);
   expect(f.current().runs[0]!.attempts).toHaveLength(1);
 });
@@ -392,6 +397,14 @@ async function guardedAccountClock(accountIds: string[] = ["account-a"]) {
   };
   const spawn = f.h.ports.spawnAgent;
   f.h.ports.spawnAgent = async (input, reserved) => {
+    // An unpinned capacity launch resolves through the project's selection,
+    // as the production stage spawn does; a pinned one is checked as named.
+    if (input.requireAccountCapacity && !input.requestedAccountId) {
+      const selected = f.h.ports.resolveProjectSpawn!("codex", { project: f.lane.project!, requestedId: null,
+        unavailableIds: input.unavailableAccountIds ?? [], model: null, requireCapacity: true });
+      if (selected.kind !== "available") throw new ProjectAccountRefusedError(selected, "codex", f.lane.project!);
+      return spawn({ ...input, requestedAccountId: selected.account.accountId }, reserved);
+    }
     if (input.requireAccountCapacity && f.h.ports.accountExhausted!("codex", input.requestedAccountId!, null))
       throw new ProjectAccountRefusedError({ kind: "exhausted", resetsAt, allowedAccountIds: accountIds }, "codex", f.lane.project!);
     return spawn(input, reserved);
@@ -486,8 +499,13 @@ test("a replacement never returns to an account its predecessor left held, over 
   f.read("account-b", 100);
   await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(1);
-  // Both readings age into "unknown": B is no held account, so it takes the stage.
+  // Both readings age. An aged spent week is still no capacity, so nothing launches on B.
   f.advance(6 * 60_000);
+  await tickPipelines([], f.h.ports);
+  await tickPipelines([], f.h.ports);
+  expect(f.attempts().slice(1).every(attempt => !attempt.launchId)).toBe(true);
+  // A newer reading shows B has room: B is no held account, so it takes the stage.
+  f.read("account-b", 20);
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
   expect(f.attempts()[1]).toMatchObject({ accountId: "account-b", launchId: expect.any(String) });
@@ -575,8 +593,9 @@ test("a never-launched attempt that launches again on another account keeps its 
   await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(1);
   f.advance(6 * 60_000);
+  f.read("account-b", 20, laterReset); // a newer reading shows B has room, so the replacement targets B
   await tickPipelines([], f.h.ports);
-  f.read("account-b", 100, laterReset);
+  f.read("account-b", 100, laterReset); // and B is spent again before that replacement launches
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(2);
@@ -600,7 +619,7 @@ test("a never-launched attempt that launches again on another account keeps its 
   expect(f.attempts()[1]).toMatchObject({ accountId: "account-a", suspension: { hold: { accountId: "account-a", resetsAt: againReset } } });
 });
 
-test("the same exhausted reading, still fresh when its reset passes, keeps the reset and the hold ends there", async () => {
+test("a weekly reset releases the hold immediately even when the last reading is still fresh", async () => {
   const f = await guardedAccountClock();
   await tickPipelines([], f.h.ports);
   expect(f.attempts()[0]!.suspension?.hold).toMatchObject({ resetsAt: f.resetsAt });
@@ -609,9 +628,9 @@ test("the same exhausted reading, still fresh when its reset passes, keeps the r
   await tickPipelines([], f.h.ports);
   f.advance(120_000);
   await tickPipelines([], f.h.ports);
-  expect(f.attempts()).toHaveLength(1);
+  expect(f.attempts()).toHaveLength(2);
   expect(f.attempts()[0]!.suspension?.hold).toBeUndefined();
-  // No new reading: once the old one ages, one replacement launches.
+  // Aging the same reading must not schedule another replacement.
   f.advance(10 * 60_000);
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
@@ -638,5 +657,37 @@ test("a stage moved to Claude before it starts launches on Claude with no Codex 
   for (const role of [h.spawnInputs[0]!.role, attempt.effectiveRole]) {
     expect(role).toMatchObject({ engine: "claude", model: "opus", effort: "high" });
     for (const key of ["serviceTier", "serviceTierSource", "preferredServiceTier"] as const) expect(role[key as keyof typeof role]).toBeUndefined();
+  }
+});
+
+test.each(["aged spent week", "fresh spent week", "fresh headroom", "unreadable"] as const)("a stage pin is honoured at launch unless its account's reading shows it spent (%s)", async kind => {
+  const h = harness();
+  const now = Date.parse(h.ports.now());
+  const weekReset = Math.floor(now / 1_000) + 6 * 86_400;
+  const exhausted = kind === "aged spent week" || kind === "fresh spent week";
+  const at = kind === "aged spent week" ? now - 9 * 60 * 60_000 : now;
+  const observations: DurableQuotaObservation[] = [{ engine: "codex", accountId: "account-a", authenticated: true,
+    authCheckedAt: new Date(at).toISOString(), observedAt: new Date(at).toISOString(), bootId: "fixture",
+    provenance: { source: "live", reason: null, staleSince: null },
+    limits: { session: null, weekly: { usedPercent: exhausted ? 100 : 40, resetsAt: weekReset }, plan: "pro", capturedAt: at / 1000 } }];
+  h.ports.accountQuota = (engine, id, model) => {
+    if (kind === "unreadable") throw new Error("fixture: quota store unreadable");
+    return accountQuotaVerdict(observations, id, now, model);
+  };
+  h.ports.accountLabel = (_engine, id) => `label-${id}`;
+  await create(h.ports, [{ id: "build", kind: "run", role: { roleId: "builder" }, account: "account-a", prompt: "Build", next: null }] as never);
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  const input = h.spawnInputs.at(-1)!;
+  const lane = loadPipelines()[0]!;
+  if (exhausted) {
+    // The launch leaves the pin for the project's own selection, which never sees the spent account.
+    expect(input).toMatchObject({ requestedAccountId: null, requireAccountCapacity: true });
+    expect(input.unavailableAccountIds).toContain("account-a");
+    expect(lane.stateDetail).toBe(`stage account pin label-account-a is exhausted until ${new Date(weekReset * 1_000).toISOString()}; launching on the project's automatic codex account selection`);
+  } else {
+    expect(input).toMatchObject({ requestedAccountId: "account-a", requireAccountCapacity: false });
+    expect(input.unavailableAccountIds ?? []).not.toContain("account-a");
+    expect(lane.stateDetail ?? "").not.toContain("stage account pin");
   }
 });

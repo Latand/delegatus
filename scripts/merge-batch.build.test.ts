@@ -109,10 +109,13 @@ test("real squash accepts context drift, preserves reviewed patch and defers eve
   const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), f.good, f.gh);
   const state = await batch.build(`12@${clean.slice(0, 9)},13@${conflict}`);
   expect(state.rows.map((row) => row.status)).toEqual(["clean", "deferred"]);
+  expect(state.branch).toMatch(/^batch\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  expect(batch.read().branch).toBe(state.branch);
   expect(readWorktreeProvenance(state.work)).toMatchObject({ creator: "merge-batch", id: state.branch });
   expect(patchId(state.work, `${state.tip}^`, state.tip)).toBe(patchId(f.repo, f.base, clean));
   expect(git(state.work, ["show", `${state.tip}:story.txt`])).toStartWith("first\nsecond changed\nthird\nnew fourth");
   expect(git(f.repo, ["symbolic-ref", "--short", "HEAD"])).toBe("main");
+  expect(git(state.work, ["symbolic-ref", "HEAD"])).toBe(`refs/heads/${state.branch}`);
   expect(git(state.work, ["rev-list", "--count", `${state.base}..HEAD`])).toBe("1");
 });
 

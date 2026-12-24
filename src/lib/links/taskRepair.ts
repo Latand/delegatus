@@ -9,16 +9,16 @@ const marker = "linkedArrivalsBoardV2";
 
 /** Runs on the next task exchange, inside the task-store transaction. The
  * marker commits with the rows, so retries and other bundles cannot reapply it. */
-export function repairLinkedTasks(filePath = TASKS_FILE): void {
-  if (completed.has(filePath)) return;
+export function repairLinkedTasks(filePath = TASKS_FILE): boolean {
+  if (completed.has(filePath)) return true;
   const context = linkedContext();
-  if (!context.self || !context.all.size) return;
+  if (!context.self || !context.all.size) return false;
   const self = context.self;
   assertStateStartupMutation(path.dirname(path.resolve(filePath)), "linked task board repair");
   // Every page build asks this first, in a worker of its own. The receipt is
   // read without the task writer, which a busy board holds almost all the time:
   // asking for it only to find the repair done failed every page of every sync.
-  if (hasTaskMigration(marker, filePath)) { completed.add(filePath); return; }
+  if (hasTaskMigration(marker, filePath)) { completed.add(filePath); return true; }
   mutateTasksFile((state) => {
     if (state.migrations?.[marker]) return { state: undefined, result: undefined };
     const tasks = state.tasks.map((task) => {
@@ -32,4 +32,5 @@ export function repairLinkedTasks(filePath = TASKS_FILE): void {
     return { state: { ...state, tasks, migrations: { ...state.migrations, [marker]: new Date().toISOString() } }, result: undefined };
   }, filePath);
   completed.add(filePath);
+  return true;
 }

@@ -84,7 +84,8 @@ for await (const line of lines) {
     const request = frame.request as PageBuildRequest;
     const result = await linkStoreStep("task-page", () => builder.build(request));
     const cpuUsed = process.cpuUsage(cpu);
-    process.stdout.write(`{"id":${JSON.stringify(id)},${correlation ? `"correlation":${JSON.stringify(correlation)},` : ""}"rssBytes":${residentWorkerRssBytes()},"result":{"page":${result.pageJson},"builds":${result.builds},"startRevision":${result.startRevision},"cpu":${JSON.stringify(cpuUsed)}}}\n`);
+    const idle = result.idleUntil === undefined ? "" : `,"idleUntil":${result.idleUntil}`;
+    process.stdout.write(`{"id":${JSON.stringify(id)},${correlation ? `"correlation":${JSON.stringify(correlation)},` : ""}"rssBytes":${residentWorkerRssBytes()},"result":{"page":${result.pageJson},"builds":${result.builds},"startRevision":${result.startRevision},"cpu":${JSON.stringify(cpuUsed)}${idle}}}\n`);
   } catch (error) {
     // Store errors may contain task text or paths. Carry only the error class.
     process.stdout.write(`${JSON.stringify({ id, correlation, rssBytes: residentWorkerRssBytes(), error: "LESSON_PRIVACY_UNAVAILABLE", failure: privacyFailureOf(error) })}\n`);

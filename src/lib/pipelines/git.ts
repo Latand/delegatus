@@ -34,7 +34,7 @@ import { redactBounded, redactMonitorText } from "@/lib/monitor/redact";
 import { deliveryJournal, deliveryOwnerError, findPipelineRecord, pipelineArtifactsDir, pipelineDeliveryLookup, withDeliveryMutationAsync } from "./store";
 
 import { clipPublicationText, keepPublicationRefusal, publicationRecordText } from "./publicationRefusal";
-import { decisiveRefusal, publicationApp403, publicationDeadlineKind, publicationFrozenInstallFailure, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
+import { decisiveRefusal, keptHeadFiles, publicationApp403, publicationDeadlineKind, publicationFrozenInstallFailure, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
 import type { Pipeline, PipelinePublicationFailure, PipelinePublicationResult } from "./types";
 import { pathIsDeclaredOutput } from "./stageAccess";
 import { readWorktreeProvenance, recordWorktreeProvenance } from "./worktreeProvenance";
@@ -48,7 +48,7 @@ import { isCpuPressureDetail, machineCpuPressureGate, machineCpuPressurePollMs, 
 import { lessonPublicationEnv, RoleMemoryRefusal } from "@/lib/memory/roleStore";
 import { privacyFailureOf } from "@/lib/memory/privacyFailure";
 import { CONTROLLER_ARTIFACT_GIT_PATHS, CONTROLLER_ARTIFACT_PATHSPECS, protectExistingControllerArtifacts } from "./controllerArtifacts";
-import { DEFAULT_PUBLICATION_PUSH_MS, PIPELINE_PUBLICATION_PUSH_MS, PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationHookDeadline, publicationPushBudgetMs } from "./gateBudget";
+import { DEADLINE_RETRY_PUBLICATION_PUSH_MS, DEFAULT_PUBLICATION_PUSH_MS, PIPELINE_PUBLICATION_PUSH_MS, PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationHookDeadline, publicationPushBudgetMs } from "./gateBudget";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { cpuWaitBudget, cpuWaitElapsed, cpuWaitConfirmedElapsed, CPU_WAIT_MAX_ENTRIES, CPU_WAIT_MAX_TOTAL_BYTES, CPU_WAIT_UNKNOWN_RECOVERY_MS } from "@/lib/runtime/cpuAdmissionBudget";
@@ -2031,22 +2031,23 @@ async function publicationChangedPaths(pipeline: Pipeline, acceptedSha: string, 
 }
 
 /** Only repositories using this comparator opt into its measured budget.
+ * Every repository's retry of a head whose check already reached its
+ * execution deadline gets the one larger deadline retry budget.
  * Read metadata asynchronously, then recheck the accepted head before push.
  * Unknown scope reserves the larger finite budget; the hook still must judge
  * every selected check. Its base is origin/main, including on custom lanes. */
 async function publicationBudget(pipeline: Pipeline, acceptedSha: string, exec: ExecPort): Promise<{ ms: number; recheck: boolean }> {
+  const retryAfterDeadline = pipeline.publicationRecovery?.[acceptedSha]?.history
+    .some(entry => entry.cause === "infrastructure-deadline") ?? false;
+  const ownHook = { ms: retryAfterDeadline ? DEADLINE_RETRY_PUBLICATION_PUSH_MS : DEFAULT_PUBLICATION_PUSH_MS, recheck: false };
   return withViewerOperation("pipelines.evidence", () => performanceSpans.wait("controller.git-wait", async () => {
     try {
-      if (!(await fs.promises.stat(path.join(pipeline.worktreeDir, "scripts/local-gate-tests.ts"))).isFile()) {
-        return { ms: DEFAULT_PUBLICATION_PUSH_MS, recheck: false };
-      }
+      if (!(await fs.promises.stat(path.join(pipeline.worktreeDir, "scripts/local-gate-tests.ts"))).isFile()) return ownHook;
     } catch (error) {
-      if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return { ms: DEFAULT_PUBLICATION_PUSH_MS, recheck: false };
-      return { ms: PIPELINE_PUBLICATION_PUSH_MS, recheck: true };
+      if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return ownHook;
+      return { ms: retryAfterDeadline ? DEADLINE_RETRY_PUBLICATION_PUSH_MS : PIPELINE_PUBLICATION_PUSH_MS, recheck: true };
     }
     const changed = await publicationChangedPaths(pipeline, acceptedSha, exec, DEFAULT_PIPELINE_BASE_BRANCH);
-    const retryAfterDeadline = pipeline.publicationRecovery?.[acceptedSha]?.history
-      .some(entry => entry.cause === "infrastructure-deadline") ?? false;
     return { ms: publicationPushBudgetMs(changed, retryAfterDeadline), recheck: true };
   }));
 }
@@ -2550,6 +2551,7 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
           code: executed.code, signal: executed.signal ?? null,
           durationMs: Math.max(0, Math.round(performance.now() - started)), outputTail,
           retryableDeadline: deadlineKind !== null,
+          ...(deadlineKind === "execution" && keptHeadFiles(rawOutput) ? { keptHeadFiles: keptHeadFiles(rawOutput) } : {}),
           ...(deadlineKind === "admission" ? { admissionDeadline: true } : {}),
           ...(deadlineKind === "memory" ? { memoryAdmissionDeferred: true } : {}),
           ...(privacyConfigurationFault ? { privacyConfigurationFault: true } : {}),
