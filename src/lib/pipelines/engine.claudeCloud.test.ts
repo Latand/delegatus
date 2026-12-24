@@ -116,6 +116,25 @@ test("the session receipt survives a real process restart and the session comple
   } finally { fake.stop(); }
 });
 
+test("a verdict given without the receipt an earlier note carried falls back with that cause, never as a pass", async () => {
+  const { h, fake } = await fixture({ onSend: (text, id) => {
+    if (!text.startsWith("Input part")) return null;
+    fake.push(id, { type: "user", uuid: "last", message: { role: "user", content: text } });
+    fake.assistant(id, [{ type: "text", text: `Receipt ${/token ([a-f0-9]+),/.exec(text)![1]}\nReading the change.` }]);
+    fake.assistant(id, [{ type: "text", text: 'All checked.\n\n```json\n{"status":"pass","findings":[]}\n```' }]);
+    fake.endTurn(id, "last");
+    return { state: "queued" };
+  } });
+  try {
+    for (let i = 0; i < 10 && !h.spawnInputs.length && advancing(); i++) { h.advanceWallClock(30_000); await step(h); }
+    expect(attempt().cloud?.fallback?.reason).toContain("without the receipt of the last input part");
+    expect(attempt().cloud?.result).toBeUndefined();
+    expect(attempt().verdict ?? null).toBeNull();
+    expect(h.spawnInputs).toHaveLength(1);
+    expect(fake.runCalls()).toBe(1);
+  } finally { fake.stop(); }
+});
+
 test.each([
   ["missing binding", { taskBinding: false }],
   ["connector on the task", { task: { enabled: false, mcp_connections: [{ name: "connector" }], job_config: { ccr: { session_context: { sources: [{ git_repository: { url: "https://github.com/sample/project" } }] } } } } }],

@@ -1018,7 +1018,9 @@ setup actions are described in `docs/design/claude-cloud-auto-prepare.md`.
   reply changes nothing that is read back. The message, its model and the diff
   export (4.6) all come from the turn up to the receipt message, so files
   edited or exported after it are left out and the patch stays the one the
-  verdict describes.
+  verdict describes. A receipt message without a verdict, followed in that turn
+  by a verdict without the receipt, was a progress note: the turn counts as
+  ended without a message carrying the token.
 
   `readFinalMessage` returns that message without its receipt line. The
   verdict goes through `parsePipelineStageVerdict` (engine.ts:2658), as for

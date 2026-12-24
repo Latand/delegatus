@@ -522,6 +522,55 @@ test("of two replies carrying the receipt the last one is the result, with the e
   expect(await turn.client.readDiff(turn.bound)).toBe(patchOf("second"));
 });
 
+const verdict = (status: string) => `\`\`\`json\n{"status":"${status}","findings":[]}\n\`\`\``;
+
+test.each([
+  ["prose", "Reading the change."],
+  ["a command", "Running the suite:\n\n```sh\nbun test\n```"],
+])("a progress note of %s with the receipt, then a verdict without it, is reported as a missing receipt", async (_name, progress) => {
+  const turn = await hookedWriterTurn();
+  turn.reply(`Receipt ${turn.token}\n${progress}`);
+  turn.exportPatch(patchOf("finished"));
+  turn.reply(`All checked.\n\n${verdict("pass")}`);
+  turn.end();
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("without the receipt") });
+  await expect(turn.client.readFinalMessage(turn.bound)).rejects.toThrow("not bound");
+  await expect(turn.client.readDiff(turn.bound)).rejects.toThrow("not bound");
+});
+
+test.each([
+  ["a verdict", verdict("fail"), verdict("pass")],
+  ["a malformed verdict", '```json\n{"status":"pass",}\n```', verdict("pass")],
+  ["two conflicting verdicts", `${verdict("pass")}\n\n${verdict("fail")}`, verdict("pass")],
+  ["no verdict, and nothing after it gives one,", "Done.", "Nothing more to add."],
+])("a receipt message with %s stays the result", async (_name, body, later) => {
+  const turn = await hookedWriterTurn();
+  turn.reply(`Receipt ${turn.token}\n${body}`);
+  turn.hook();
+  turn.reply(later);
+  turn.end();
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "completed", model: "claude-opus-5-5" });
+  expect((await turn.client.readFinalMessage(turn.bound)).message).toBe(body);
+});
+
+test("a progress note with the receipt gives way to the answer that carries it too", async () => {
+  const turn = await hookedWriterTurn();
+  turn.reply(`Receipt ${turn.token}\nReading the change.`);
+  turn.reply(answer(turn.token, "pass", "All checked."));
+  turn.end();
+  expect((await turn.client.readFinalMessage(turn.bound)).message).toStartWith("All checked.");
+});
+
+test("a verdict with the receipt in a later turn does not revive a turn that ended on a progress note", async () => {
+  const turn = await hookedWriterTurn();
+  turn.reply(`Receipt ${turn.token}\nReading the change.`);
+  turn.reply(`All checked.\n\n${verdict("pass")}`);
+  turn.end();
+  turn.reply(answer(turn.token, "pass", "Once more, with the receipt."));
+  turn.fake.endTurn(turn.fake.sessionId, "later");
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("without the receipt") });
+});
+
 test("an export made only after the answer is no part of it", async () => {
   const turn = await hookedWriterTurn();
   turn.reply(answer(turn.token, "pass", "Nothing exported yet."));

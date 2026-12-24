@@ -11,6 +11,7 @@ import type { CloudEnvironmentPreparation, PrepareCloudEnvironmentInput } from "
 import { cloudInputTurn, splitCloudInput } from "./cloudStageInput";
 import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { HostedCloudError } from "./cloudHostedErrors";
+import { fencedBlocks, parseStageVerdict } from "./verdict";
 import { CLAUDE_SUBMISSION_FORMAT, type CloudStageClient, type CloudStageSubmitInput, type CloudSubmissionReceipt, type CloudTaskAccess } from "./cloudStage";
 
 /* A Claude Code cloud session on the account's subscription login. The login
@@ -153,11 +154,15 @@ const carriesPart = (event: Event, token: string) => event.type === "user" && (u
 
 const partHeader = (lead: string, nonce: string, token: string, text: string) => `${lead}, nonce ${nonce}, token ${token}, sha256 ${sha256(text)}`;
 
+/** A message that gives a verdict or tries to, so a malformed one keeps its own reason. */
+const answers = (text: string) => fencedBlocks(text).some(block => /"status"\s*:/.test(block.payload));
+
 /** The bound final turn of the part carrying `token`, in event order: its user
  * event, then an assistant message opening with its receipt, then the end of the
  * turn that read it. Once that turn ended nothing later can bind, so it settles.
  * The result is the last message with the receipt: a stop hook can draw a reply
- * without one after it. `after` stops at the result, so nothing run later can
+ * without one after it. A progress note with the receipt is no result when the
+ * verdict came later without one. `after` stops at the result, so nothing run later can
  * change the diff it describes. */
 function boundTurn(events: Event[], token: string): { state: "pending" } | { state: "failed"; error: string } | { state: "completed"; message: string; model: string | null; after: Event[] } {
   const start = events.findIndex(event => carriesPart(event, token));
@@ -169,7 +174,9 @@ function boundTurn(events: Event[], token: string): { state: "pending" } | { sta
     return { state: "failed", error: `Claude Cloud turn ended with ${String(result.payload.subtype ?? "an error")}: ${String(result.payload.result ?? "").slice(0, 500)}` };
   }
   const at = turn.findLastIndex(event => event.type === "assistant" && assistantText(event)?.split("\n")[0]!.trim() === `Receipt ${token}`);
-  const final = turn[at];
+  const receipt = turn[at], later = turn.slice(at + 1);
+  const note = receipt && !answers(assistantText(receipt)!) && later.some(event => event.type === "assistant" && parseStageVerdict(assistantText(event) ?? ""));
+  const final = note ? undefined : receipt;
   if (!final) return { state: "failed", error: "Claude Cloud session ended its turn without the receipt of the last input part" };
   const model = record(final.payload.message).model;
   return { state: "completed", message: assistantText(final)!.split("\n").slice(1).join("\n").trimStart(), model: typeof model === "string" ? model : null, after: turn.slice(0, at) };
