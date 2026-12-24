@@ -38333,7 +38333,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
                  popover on the desktop, the sheet on the phone, which says it is a new agent's. */
               const pill = draft.locator("[data-runtime-pill]");
               const defaultFace = (await pill.innerText()).replace(/\s+/g, " ").trim();
-              expect(defaultFace, `${label("empty")} the pill names the engine, the model and the tier`).toContain(`Claude · Opus 5.5 · ${tr("draft.tierDefault")}`);
+              expect(defaultFace, `${label("empty")} the pill names the engine, the model and the tier`).toContain(`Claude · Opus 5.6 · ${tr("draft.tierDefault")}`);
               let sheetTitle: string | null = null;
               if (view.touch) {
                 await pill.click();
