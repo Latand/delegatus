@@ -570,6 +570,7 @@ function isRefusedStageReport(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const report = value as Record<string, unknown>;
   return typeof report.at === "string" && Number.isFinite(Date.parse(report.at))
+    && (report.turnStartedAt === undefined || report.turnStartedAt === null || Number.isFinite(report.turnStartedAt))
     && isActor(report.actor)
     && stageVerdictFrom(report.verdict, { allowLegacySeverityOnly: true }) !== null
     && isNullableString(report.summary)
