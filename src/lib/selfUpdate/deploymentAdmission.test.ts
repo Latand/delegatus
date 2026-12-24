@@ -31,6 +31,7 @@ test("a retryable refusal fences older reads and their timeout across processes,
       await expect(checkoutAdmission(directory, { ...request, reconcileOnly }, undefined, () => ++effects, { attempt: oldAttempt }))
         .rejects.toMatchObject({ code: "deploy_attempt_superseded" });
     }
+    // Quiet: a slow admission is logged on stderr, which is checked for errors.
     const child = Bun.spawn([process.execPath, "-e", `
       import { checkoutAdmission } from "./src/lib/selfUpdate/deploymentAdmission";
       const request = JSON.parse(process.argv[2]);
@@ -40,7 +41,7 @@ test("a retryable refusal fences older reads and their timeout across processes,
         catch (error) { answers.push(error.code); }
       }
       console.log(JSON.stringify(answers));
-    `, directory, JSON.stringify(request), String(oldAttempt)], { cwd: process.cwd(), env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+    `, directory, JSON.stringify(request), String(oldAttempt)], { cwd: process.cwd(), env: { ...process.env, LLV_QUIET_DIAGNOSTICS: "1" }, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     expect({ code, stderr, answers: JSON.parse(stdout) }).toEqual({ code: 0, stderr: "", answers: ["deploy_attempt_superseded", "deploy_attempt_superseded"] });
     let nextAttempt = -1;
@@ -100,6 +101,7 @@ test("checkout fence serializes with real admission writes and survives process 
     await expect(checkoutAdmission(directory, closed, undefined, admit)).rejects.toThrow("permanently closed");
     await expect(checkoutAdmission(directory, { ...closed, revision: "b".repeat(40), reconcileOnly: true }, undefined, admit)).rejects.toThrow("idempotency-conflict");
     expect(effects).toBe(1);
+    // Quiet: a slow admission is logged on stderr, which is checked for errors.
     const child = Bun.spawn([process.execPath, "-e", `
       import { checkoutAdmission } from "./src/lib/selfUpdate/deploymentAdmission";
       const request = JSON.parse(process.argv[2]);
@@ -109,7 +111,7 @@ test("checkout fence serializes with real admission writes and survives process 
         catch (error) { results.push(error.code); }
       }
       console.log(JSON.stringify(results));
-    `, directory, JSON.stringify(closed)], { cwd: process.cwd(), env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+    `, directory, JSON.stringify(closed)], { cwd: process.cwd(), env: { ...process.env, LLV_QUIET_DIAGNOSTICS: "1" }, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     expect({ code, stderr, answers: JSON.parse(stdout) }).toEqual({ code: 0, stderr: "", answers: ["deploy_not_admitted", "deploy_not_admitted"] });
     // Revoked authority cannot close another key, including after waiting for admission.

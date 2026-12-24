@@ -2524,19 +2524,26 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
       h.service.stop(); h.service = new SelfUpdateService(h.deps); setSelfUpdateServiceForTests(h.service);
       expect(await (await deployPost(post("/runtime/deployments", request))).json()).toMatchObject({ code: "deploy_not_admitted" });
       expect(await (await deployPost(post("/runtime/deployments", { ...request, revision: firstSha, reconcileOnly: true }))).json()).toMatchObject({ error: "idempotency-conflict" });
+      // An admission of 50 ms or more is logged on stderr, and a loaded machine
+      // reaches that by chance. The delay reaches it on each run; quiet
+      // diagnostics leave stderr to errors, which is what the case checks.
       const child = Bun.spawn([process.execPath, "-e", `
+        import { Database } from "bun:sqlite";
         import { SelfUpdateService } from "./src/lib/selfUpdate/service";
         import { productionDeps } from "./src/lib/selfUpdate/instance";
+        import { blockingWaitDiagnostics } from "./src/lib/blockingWaits";
+        const exec = Database.prototype.exec;
+        Database.prototype.exec = function (sql, ...rest) { if (sql === "BEGIN IMMEDIATE") Bun.sleepSync(60); return exec.call(this, sql, ...rest); };
         const service = new SelfUpdateService({ ...productionDeps(), dir: process.argv[1],
           mode: async () => { throw Error("closed keys must not reach launcher reads"); } });
         try {
           await service.deployRevision(JSON.parse(process.argv[2]));
           console.log("unexpected admission");
-        } catch (error) { console.log(error.code); }
+        } catch (error) { console.log(error.code, blockingWaitDiagnostics().longest.some(wait => wait.durationMs >= 50)); }
         finally { service.stop(); }
-      `, h.deps.dir, JSON.stringify(request)], { cwd: process.cwd(), env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+      `, h.deps.dir, JSON.stringify(request)], { cwd: process.cwd(), env: { ...process.env, LLV_QUIET_DIAGNOSTICS: "1" }, stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-      expect({ code, stderr, answer: stdout.trim() }).toEqual({ code: 0, stderr: "", answer: "deploy_not_admitted" });
+      expect({ code, stderr, answer: stdout.trim() }).toEqual({ code: 0, stderr: "", answer: "deploy_not_admitted true" });
     } finally { held.resolve({ state: "green" }); await attempt; }
   });
 

@@ -374,7 +374,7 @@ Summary (each row condenses the labelled section below it; line numbers are on `
   (`:1148`) as `runBackupPass` (`:1056-1101`), which copies each database through
   `backupDatabase` (`:833`) into `backups/sqlite` of the state directory (`BACKUP_DIRECTORY`,
   `:46`). Three databases are backed up: `state.sqlite` and `agent-registry.sqlite` when
-  changed (hourly at the time of this measurement, every six hours by default since), `mcp-receipts.sqlite` daily (`:88-107`); `handoff-queue.sqlite` has no backup (`:115`).
+  changed (hourly at the time of this measurement, since then every six hours while a recent outside copy is proven, else hourly), `mcp-receipts.sqlite` daily (`:88-107`); `handoff-queue.sqlite` has no backup (`:115`).
 - **Growth [O].** 14.7 GB at 02:10Z (rest-of-volume measurement), 15.0 GB at 12:06Z (scratch-owners
   measurement), 15.1 GB at 16:11Z (a read-only listing for this correction). At 16:11Z the folder
   held nine files, three per database: about 2.1 GB each of the registry and the receipts
