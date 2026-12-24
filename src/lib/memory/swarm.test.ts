@@ -205,9 +205,10 @@ for (const engineOff of [false, true]) test(`swarm off preserves the original or
   // Literal pre-swarm output: a renderer-derived expectation would miss pointer changes.
   const expected = `Learned rules (Delegatus role memory): 1 role · 0 project · 0 machine
 Earlier seats and stage agents left these. They are rules of thumb: the operator's word, your mandate and the project's instruction files win where they disagree. Keep them on this machine: act on a rule in your own words and never paste its text into a brief, task, report, message, commit, pull request or issue; name it by its id.
+Each rule shows the date of its original word; * marks the operator's own word, which stands above a lesson. A later date alone does not make a rule win.
 
 Role rules · Orchestrator on this project
-- [r_0000000000000002] Read the project instruction files before changing code.
+- [r_0000000000000002] 2026-10-23 Read the project instruction files before changing code.
 
 Role rules · Orchestrator on every project
 - none yet

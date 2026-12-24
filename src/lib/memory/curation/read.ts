@@ -11,7 +11,7 @@ import { canonicalProject, projectAliasSnapshot, withProjectAliasSnapshot } from
 import { canonicalScope, curatorScopeViews, roleMemoryCollection, RoleMemoryRefusal } from "../roleStore";
 import { scopeRole, scopeProject } from "../roleScopes";
 import { ROLE_MEMORY_BOUND, type RuleView, type ScopeView } from "../roleTypes";
-import { otherProjectRoleRules, roleScopeReadMetadata, ruleUsageCounts } from "../roleViewSource";
+import { prepareDecisionWordDates, otherProjectRoleRules, roleScopeReadMetadata, ruleUsageCounts } from "../roleViewSource";
 import { swarmRulesForRole } from "../swarmPack";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { readDecisionEvidence } from "./decisionEvidence";
@@ -60,6 +60,7 @@ export async function readCuration(pass: CuratorPass, scope?: string, cursor?: s
     await recordRead(pass, held => held, assertCurrent, signal);
     return { pass: pass.id, candidates };
   }
+  await prepareDecisionWordDates();
   if (scope === "decisions") return waitForStateLock("memory.curation-decision-page", () => {
     assertCurrent?.();
     const page = decisionPage(pass, cursor);

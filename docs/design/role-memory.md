@@ -37,6 +37,63 @@ first, then decides integrate, rewrite or drop through the existing operations,
 notes and reversible scope history. Scheduling and operator deletions retain
 their existing rules. See [the observation and verification](../verification/operator-correction-lessons.md).
 
+## One rule in force (2026-12-24 amendment)
+
+Two active rules could give opposite instructions, and nothing said which one
+holds. A lesson can now name the rule it replaces.
+
+**Replacement.** Every saved lesson answers with `closest`: up to three rules in
+force at the same scope that share the most telling words, each with the date of
+its original word and `operator:true` for the operator's own. The writer names
+the older rule with `lesson.replaces`, or afterwards with
+`replace {id, replaces}`, which needs no open lesson request. The older rule is
+archived with reason `contradicted` and `against` naming its successor; the
+successor lists it in `replaces`. The next start reads the active list, so the
+older rule is gone from it. Restoring the older rule archives the successor in
+the same way. Both rules must belong to one scope: a rule of another project,
+machine or role is refused. A newer rule that names no older one cancels nothing.
+
+A rule the operator holds (accepted on a form, returned to the list, spoken in a
+message, or already replaced on their word) yields only to their own word: in
+their own conversation, or through the project seat with a verified
+`operatorQuote`. The words must be newer than the rule
+(`OPERATOR_WORD_OLDER`). An agent's lesson is refused. In the operator's own
+conversation a replacement, a rewrite and a lesson with `correction:true` are
+always their word, whatever rule stood there before. A plain lesson there stays
+a lesson, because the agent also leaves its own practices.
+
+**End dates.** `lesson.until` gives a rule an end. With `replaces`, the older
+rule stays active and is listed in `covers`; a start leaves it out until the end
+and delivers it again afterwards. Nothing is written when the time comes. An
+exception that replaces another also covers what that one covered, so the standing
+rule waits for the later end; an operator's rule among them still needs the
+operator's newer word. A lesson's exception covers a rule only while that rule
+is a lesson too: once the operator rewrites, corrects or names it as their own
+word, starts, search and the notice of a resumed attempt treat it as in force
+beside the exception. `heldBack` decides this for all of them. The emergency
+size limit never archives a rule that an unexpired one covers, from any scope,
+and archives rules past their end first.
+
+**Dates.** A delivered line reads `- [id] YYYY-MM-DD text`, with `*` after the
+date for the operator's own word and the end in brackets for a temporary rule.
+The date is that of the original word: a split part takes its source's, an
+imported rule the day it was written, a decision the day of the answer or
+message, an amended rule the day of the quoted word. An edit never moves it. The
+date counts against what one start may carry. The stored scope bound counts
+texts as before, so the upgrade makes no rule leave.
+
+**A resumed attempt** keeps its first text. When a rule in it has since been
+replaced or covered, or an exception in it has ended, one added line names that
+rule and the one that holds now, when that one stands at a level the attempt reads. The frozen selection and its receipt do not change.
+When a rule was deleted, or the block has to be cut or loses its swarm rules, the
+remaining lines and notices stay exactly as first given, without a date where
+they had none.
+
+**Stored rows.** All of this lives in optional fields of rule rows. Rows from
+before need no migration, and an older release reads new rows: a replaced rule
+is an archived rule to it, and both an exception and its standing rule are
+active ones.
+
 ## Originating requirement
 
 Operator, 2026-10-07 11:41 UTC (14:41 Kyiv), by voice, in Russian, in the

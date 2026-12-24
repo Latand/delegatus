@@ -8,7 +8,7 @@ import { canonicalScope, roleMemoryCollection } from "./roleStore";
 import { isCrossProjectRoleScope, scopeProject, scopeRole } from "./roleScopes";
 import type { RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "./roleTypes";
 import { yieldToRuntime } from "@/lib/cooperative";
-import { legacyAcceptedRules, scopeChars } from "./roleConsolidate";
+import { heldBack, legacyAcceptedRules, ruleExpired, scopeChars } from "./roleConsolidate";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { leftRules, leftScope } from "./rolePanelSchema";
 import { historyEntries, historyEntryIdentity, historyEntryKey, historyUndoKey, scopeWithEntries, type StoredHistoryEntry, type StoredHistoryUndo } from "./roleHistoryRows";
@@ -407,7 +407,14 @@ function decisionAncestrySql(root: "?" | "archived.row_key") {
 
 const acceptedSourceSql = `((json_extract(src.value_json, '$.source.origin')='decision'
   AND json_extract(src.value_json, '$.source.reviewId') IS NOT NULL)
+  OR json_type(src.value_json, '$.operatorWord') IS NOT NULL
   OR json_extract(src.value_json, '$.id') IN (SELECT value FROM json_each(?)))`;
+
+/** A row that carries the operator's own word, as `acceptedAtSource` reads it:
+ * a message decision counts too while no agent has changed its wording. The
+ * one-time archive sweep stays limited to form decisions. */
+const operatorSourceSql = `(${acceptedSourceSql} OR (json_extract(src.value_json, '$.source.origin')='decision'
+  AND COALESCE(json_extract(src.value_json, '$.wordingRevision.by'), json_extract(src.value_json, '$.revisedBy.by'), '') <> 'agent'))`;
 
 /** Called under the writer lease. Project only decision IDs from the committed
  * merge graph. Current writes carry their own inherited IDs on the survivor. */
@@ -420,13 +427,49 @@ export function recoverDecisionAncestry(rule: RoleMemoryRule): RoleMemoryRule {
       SELECT src.value_json FROM ancestry CROSS JOIN state_rows src ON src.collection='role_memory' AND src.row_key=ancestry.key
       WHERE src.row_key <> ?
     )
-    SELECT json_extract(src.value_json, '$.id') AS id FROM sources src WHERE ${acceptedSourceSql}
+    SELECT json_extract(src.value_json, '$.id') AS id FROM sources src WHERE ${operatorSourceSql}
     UNION SELECT value AS id FROM sources src, json_each(src.value_json, '$.acceptedDecisionIds')
     ORDER BY id
   `).all(`r:${rule.id}`, `r:${rule.id}`, JSON.stringify(legacyAcceptedRules));
   const ids = new Set(rule.acceptedDecisionIds);
   for (const { id } of decisions) ids.add(id);
   return { ...rule, decisionAncestrySize: edges, ...(ids.size ? { acceptedDecisionIds: [...ids] } : {}) };
+}
+
+/* When the operator gave each decision a curator adopted before rules stored
+   that date. The evidence id is the rule id and the passes keep both; a new
+   adoption stores the date on the rule, so this list never grows. Read once
+   per database, in bounded slices, before the first launch or lesson. */
+const DECISION_DATE_PAGE = 100;
+const decisionDates = globalThis as typeof globalThis & { __llvDecisionWordDates?: { file: string; dates: Map<string, string> }; __llvDecisionWordDatesPending?: Promise<void> };
+export function decisionWordDate(id: string): string | undefined {
+  const held = decisionDates.__llvDecisionWordDates;
+  return held?.file === statePath("state.sqlite") ? held.dates.get(id) : undefined;
+}
+export async function prepareDecisionWordDates(): Promise<void> {
+  try {
+    const file = statePath("state.sqlite");
+    if (decisionDates.__llvDecisionWordDates?.file === file || !roleMemoryCollection()) return;
+    await (decisionDates.__llvDecisionWordDatesPending ??= readDecisionWordDates(file).finally(() => { decisionDates.__llvDecisionWordDatesPending = undefined; }));
+  } catch {
+    // Neither a launch nor a write waits for a date; the next one reads again.
+    console.warn("[role-memory] operator decision dates unavailable; adoption dates shown");
+  }
+}
+async function readDecisionWordDates(file: string): Promise<void> {
+  const dates = new Map<string, string>();
+  const page = `WITH page AS MATERIALIZED (SELECT row_key, value_json FROM state_rows WHERE collection='role_memory_curation'
+      AND row_key > ? AND row_key < 'r;' ORDER BY row_key LIMIT ${DECISION_DATE_PAGE})
+    SELECT page.row_key AS key, json_extract(ref.value, '$.id') AS id, json_extract(ref.value, '$.at') AS at
+    FROM page LEFT JOIN json_each(page.value_json, '$.decisionEvidence') ref ON 1 ORDER BY page.row_key`;
+  for (let after = "r:"; ;) {
+    const rows = reader("__llvCurationVersionReader").query<{ key: string; id: string | null; at: string | null }, [string]>(page).all(after);
+    for (const row of rows) if (row.id && row.at) dates.set(row.id, row.at);
+    if (!rows.length) break;
+    after = rows.at(-1)!.key;
+    await yieldToRuntime();
+  }
+  decisionDates.__llvDecisionWordDates = { file, dates };
 }
 
 /** Drive each keyed lookup from the recursive row. SQLite may otherwise put
@@ -1083,6 +1126,24 @@ export function mergedRulePredecessors(target: string, limit: number): string[] 
   return [...lineage];
 }
 
+/** For each target, the rules that left the list for it and still name it:
+ * replaced by it or its duplicate, or merged into it, also through a rule
+ * merged into it. A repeated text was saved as merged and was never a rule of
+ * its own. Archives are read once for all targets; no index holds `against`. */
+export function rulesLeftFor(targets: readonly string[], limit: number): Map<string, RoleMemoryRule[]> {
+  const lineages = new Map(targets.map(id => [id, mergedRulePredecessors(id, limit)]));
+  const against = reader().query<{ id: string; against: string }, [string]>(`SELECT substr(row_key, 3) AS id, json_extract(value_json,'$.against') AS against
+    FROM state_rows WHERE collection='role_memory' AND row_key >= 'r:' AND row_key < 'r;' AND instr(value_json, '"against":') > 0
+      AND json_extract(value_json,'$.versionOf') IS NULL AND json_extract(value_json,'$.state')='archived'
+      AND json_extract(value_json,'$.reason') IN ('contradicted','duplicate')
+      AND json_extract(value_json,'$.against') IN (SELECT value FROM json_each(?)) ORDER BY row_key`).all(JSON.stringify([...lineages.values()].flat()));
+  const store = roleMemoryCollection();
+  return new Map([...lineages].map(([target, lineage]) => [target, [...lineage.slice(1), ...against.filter(row => lineage.includes(row.against)).map(row => row.id)].flatMap(id => {
+    const row = store?.get(`r:${id}`);
+    return row?.kind === "rule" && !(row.state === "merged" && row.mergedAt === row.createdAt) ? [row] : [];
+  })]));
+}
+
 /** Verify the receipt against the owner's wording or one of its retained snapshots. */
 export function retainedRuleWording(owner: RoleMemoryRule, hash: string): string | undefined {
   if (ruleWordingHash(owner.rule) === hash) return owner.rule;
@@ -1099,6 +1160,17 @@ export function retainedRuleWording(owner: RoleMemoryRule, hash: string): string
 }
 
 export const ruleWordingHash = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/** Active rules no start delivers now: ended ones, and those another rule holds
+ * back. Only rows that carry an end or a hold are decoded. */
+function rulesOutOfForce(ids: readonly string[], now = new Date().toISOString()): Set<string> {
+  const store = roleMemoryCollection();
+  const rules = reader().query<{ id: string }, [string]>(`SELECT a.value AS id FROM json_each(?) a CROSS JOIN state_rows r
+    WHERE r.collection='role_memory' AND r.row_key='r:' || a.value
+      AND (instr(r.value_json, '"expiresAt":') > 0 OR instr(r.value_json, '"holdsOver":') > 0)`)
+    .all(JSON.stringify(ids)).flatMap(({ id }) => { const row = store?.get(`r:${id}`); return row?.kind === "rule" && row.state === "active" ? [row] : []; });
+  return new Set(rules.flatMap(rule => ruleExpired(rule, now) ? [rule.id] : heldBack(rule, now, key => store?.get(`r:${key}`))));
+}
 
 /** Search only active membership, projecting rule text before decoding. CROSS
  * JOIN keeps scopes and active ids ahead of rule lookups; otherwise SQLite can
@@ -1129,7 +1201,9 @@ export function activeRoleRuleRows(input: { project?: string; reader?: "legatus"
   const conditions = unicodeTerms ? [] : terms.map(() => `(instr(lower(json_extract(r.value_json, '$.rule')), lower(?)) > 0 OR instr(json_extract(r.value_json, '$.id'), ?) > 0)`);
   // Active membership comes from each scope's per-row digest. Joining the
   // scope rows here parsed every retained history on each search.
-  const active = scopes.flatMap(scope => { const digest = scopeHistoryDigest(scope); return digest.kind === "scope" ? digest.active : []; });
+  const members = scopes.flatMap(scope => { const digest = scopeHistoryDigest(scope); return digest.kind === "scope" ? digest.active.filter((id): id is string => typeof id === "string") : []; });
+  const out = rulesOutOfForce(members);
+  const active = out.size ? members.filter(id => !out.has(id)) : members;
   const rows = reader().query<Pick<RoleMemoryRule, "id" | "scope" | "rule" | "changedAt">, SQLQueryBindings[]>(`
     SELECT DISTINCT json_extract(r.value_json, '$.id') AS id,
       json_extract(r.value_json, '$.scope') AS scope,

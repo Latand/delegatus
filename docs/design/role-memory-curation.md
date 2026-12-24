@@ -37,6 +37,62 @@ and successful no-op passes. This supersedes the original early-trigger and
 latest completed result and conversation, any live pass separately, and next
 eligibility.
 
+**Opposing rules, 2026-12-24.** The pass first decides which case a pair is.
+[One rule in force](role-memory.md#one-rule-in-force-2026-12-24-amendment)
+describes the links and dates it uses.
+
+| Case | What the curator does |
+| --- | --- |
+| Same action, same situation, two operator words | Archives the older as `contradicted` against the newer. The server refuses the reverse. |
+| Two situations | Merges two lessons with `situations`, quoting each condition from the merged text, or keeps two rules joined by `link`. A merge that cannot show every condition is refused. |
+| A temporary word | Gives it an end with `temporary`; the standing rule it covers returns by itself. An operator's rule takes an end only in the call that adopts it from its evidence. |
+| A lesson against the operator's word | Leaves both and records the pair. Every start says that the operator's word stands above a lesson. |
+| An operator's rule that another level seems to need | Leaves every rule at its level and reports the pair to the seat with `conflict`. |
+| Cannot tell | Leaves both texts and dates and records the pair with `conflict`. |
+
+The reach check of a merge or a move refuses to narrow a rule and lets a lesson
+rise to a project, to one role in every project or to the machine. Replacement
+and merging therefore have their own guard in `apply.ts`:
+
+- One rule is archived as contradicted by another only when both have the same
+  scope, the same authority (two operator words or two lessons) and the same end
+  (`CURATE_REPLACES`, `CURATE_TEMPORARY`).
+- A temporary rule never merges into a standing one, and a standing rule never
+  leaves as the duplicate of a temporary one (`CURATE_TEMPORARY`). A covered rule
+  is never archived for room.
+- A rule leaves as a duplicate only of one that all its readers also read
+  (`CURATE_NARROWS`): never for another project's rule or a narrower one.
+- An operator's rule is never moved, and never merged into another level
+  (`CURATE_WIDENS`). The pair stays, and the seat asks the operator. Their yes is
+  saved with `rewrite` and `operatorQuote`.
+- An operator's rule keeps its words. A merge inside its scope must use the text
+  of the operator's newest rule in that merge (`CURATE_DECISION`). The one-time
+  recovery of known decision copies is exempt.
+- An operator's rule is a form answer, a message whose wording no agent has
+  changed, a rule returned to the list, or one that carries their quoted word or
+  a merged decision. `operatorHeld` decides this for the curator, a seat's
+  rewrite and the emergency eviction alike. The one-time archive recovery stays
+  limited to form decisions.
+- The curator never ends an earlier operator's rule (`CURATE_DECISION`). A rule
+  never leaves for one that gets an end in the same call (`CURATE_TEMPORARY`).
+  A lesson that a lasting rule left for in an earlier call, as replaced,
+  duplicate or merged, takes an end only when this call restores that rule and
+  lists it in `covers`. The refusal names the ids. The curator cannot restore a
+  merged rule, so such a lesson stays lasting.
+- A move or a split never carries a rule into another project, and a merge
+  compares the projects its rules had before the call (`CURATE_PROJECTS`). The
+  machine and `role:*` levels belong to no project and stay open.
+
+Merges made before this guard are left as they are.
+
+Restoring one source of a `situations` merge undoes the merge as a whole while
+its text is unchanged. A `conflict` with a statement and evidence goes to the
+project seat and is allowed between two operator rules, or between an operator's
+rule and one at another level. When two operator rules of one scope disagree and
+a mistake would spend money, delete, publish or touch production, `stricter`
+names the rule that is delivered alone until the operator answers. The curator
+cannot settle such a pair. Rules of different projects never merge.
+
 ## Originating requirement
 
 Operator, 2026-10-11 01:59 Kyiv (2026-10-10 22:59 UTC), orchestrator seat

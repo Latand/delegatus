@@ -230,7 +230,7 @@ export function withWorkspaceMcpFence(
         && (input.target as { kind?: unknown } | undefined)?.kind === "unconfirmed-delivery";
       // The binding checks the caller's exact current seat before exposing or clearing its rows.
       if (!unconfirmedDelivery && !recordedRead && !PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
-      if (tool === "leave_lesson" && (input.rewrite || (input.lesson as { scope?: string } | undefined)?.scope === "machine")) denied("lesson-scope");
+      if (tool === "leave_lesson" && (input.rewrite || input.replace || (input.lesson as { scope?: string; replaces?: unknown } | undefined)?.scope === "machine" || (input.lesson as { replaces?: unknown } | undefined)?.replaces !== undefined)) denied("lesson-scope");
       let allowed = liveAccess(principal);
       // Arguments of these tools name chats and files, never project identities,
       // so the identity pass skips them. The result scan below still runs.

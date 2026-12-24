@@ -6,6 +6,7 @@ import { statePath } from "@/lib/configDir";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { roleIsClean } from "./eligibility";
 import { learnedRulesSnapshot } from "./roleStore";
+import { prepareDecisionWordDates } from "./roleViewSource";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { recordMemoryDelivery, type MemoryDeliveryReceipt, type MemoryEngineStart } from "./deliveryLedger";
@@ -84,6 +85,7 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
     return block;
   };
   if (!marker || clean || roleIsClean(marker.roleId) || !roleMemoryEnabled()) return start ? record(select) : select()?.block;
+  await prepareDecisionWordDates();
   if (!start?.attempt) {
     const snapshot = await waitForStateLock("memory.selection-snapshot", select);
     if (!snapshot) return start ? record(select) : undefined;
