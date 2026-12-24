@@ -175,7 +175,9 @@ test("mixed foreign writes release superseded history views while keeping lazy a
   expect(views.filter((view) => view.deref()).length).toBeLessThanOrEqual(2);
 
   const file = reader.readOnlySnapshot().file;
-  expect(file).toBe(views.at(-1)!.deref());
+  const latest = views.at(-1)?.deref();
+  expect(latest).toBeDefined();
+  expect(file).toBe(latest!);
   const before = metrics.reads;
   expect(Object.keys(file.receipts)).toContain(cold.key);
   expect(metrics.reads).toBe(before);
