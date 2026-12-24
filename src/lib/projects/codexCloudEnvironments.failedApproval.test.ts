@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { approvals, binding, bunRoot, declarationTestContext, environmentId, repository, script, type Fixture } from "./codexCloudEnvironments.declarations.fixture";
-import { deriveRepositorySetup, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
+import { deriveRepositorySetup, unavailable, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
 import { setCodexCloudEnvironmentId } from "./settings";
 
 const { fixture, restart, cleanup } = declarationTestContext();
@@ -80,6 +80,59 @@ test("a listing that alternates after a failed approval starts no other", async 
     expect(started()).toBe(1); expect(script(f)).toBe(rootScript);
     expect(binding(f).reason).toContain(listing === "ok" ? `${leftOut}bun install --frozen-lockfile (web)` : "Lockfiles in subdirectories could not be read");
   }
+});
+
+test("a readable change gets one approval while the listing is never whole", async () => {
+  const { f, files, options, started } = await readyOnRoot();
+  // What the reader reports for a repository whose recursive listing is always truncated.
+  Object.assign(files, { [unavailable.nested]: "", ".python-version": "3.14\n" }); options.failedApprovals = 1;
+  for (let visit = 0; visit < 2; visit++) {
+    expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+    expect(started()).toBe(1); expect(binding(f).reason).toContain(`${leftOut}Python 3.14 on the system PATH`);
+  }
+  files[".python-version"] = "3.12\n";
+  for (let visit = 0; visit < 2; visit++) expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+  expect(started()).toBe(2); expect(script(f)).toContain("python install 3.12");
+  expect(binding(f).reason).toStartWith("Skipped setup: Lockfiles in subdirectories could not be read");
+});
+
+test("only the kind that could not be read is held back beside a remembered failure", async () => {
+  const { f, files, options, started } = await readyOnRoot();
+  Object.assign(files, { "web/bun.lock": "", ".python-version": "3.14\n" }); options.failedApprovals = 1;
+  expect(await f.prepare()).toMatchObject({ state: "ready" }); expect(started()).toBe(1);
+  // The lockfile drops out of sight and nothing else changed: the failure stands and keeps its name.
+  delete files["web/bun.lock"]; files[unavailable.nested] = "";
+  expect(await f.prepare()).toMatchObject({ state: "ready" }); expect(started()).toBe(1);
+  expect(binding(f).reason).toContain("Python 3.14 on the system PATH; bun install --frozen-lockfile (web)");
+  files[".python-version"] = "3.12\n";
+  expect(await f.prepare()).toMatchObject({ state: "ready" }); expect(started()).toBe(2);
+  expect(script(f)).toBe(deriveRepositorySetup({ ...bunRoot, ".python-version": "3.12\n" }).installScript);
+});
+
+test("a failed approval that removes or replaces a step says the older setup stays", async () => {
+  const older = "Older setup stays in place after the approval of its replacement failed: bun install --frozen-lockfile (web)";
+  const { f, files, options, started } = await readyOnRoot();
+  files["web/bun.lock"] = ""; expect(await f.prepare()).toMatchObject({ state: "ready" });
+  const withWeb = script(f); expect(started()).toBe(1);
+  delete files["web/bun.lock"]; options.failedApprovals = 99;
+  for (let visit = 0; visit < 2; visit++) {
+    expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+    expect(binding(f)).toMatchObject({ state: "ready", code: null, reason: older });
+    expect(started()).toBe(2); expect(script(f)).toBe(withWeb);
+  }
+  files[".python-version"] = "3.14\n";
+  expect(await f.prepare()).toMatchObject({ state: "ready", environmentId }); expect(started()).toBe(3);
+  expect(binding(f).reason).toBe(`${leftOut}Python 3.14 on the system PATH; ${older}`);
+});
+
+test("a report on many long steps fits its saved field", async () => {
+  const lockfiles = (letter: string) => Object.fromEntries(Array.from({ length: 8 }, (_, index) => [`${letter.repeat(60)}${index}/${letter.repeat(60)}/bun.lock`, ""]));
+  const { f, files, options, started } = await readyOnRoot();
+  Object.assign(files, lockfiles("a")); expect(await f.prepare()).toMatchObject({ state: "ready" });
+  for (const file of Object.keys(lockfiles("a"))) delete files[file];
+  Object.assign(files, lockfiles("b"), { ".python-version": "3.x\n", "rust-toolchain": "beta\n", ".delegatus/apt-packages": "Not A Package\n" }); options.failedApprovals = 99;
+  expect(await f.prepare()).toMatchObject({ state: "ready", environmentId }); expect(started()).toBe(2);
+  for (const part of [leftOut, "Older setup stays in place", "Skipped setup: "]) expect(binding(f).reason).toContain(part);
 });
 
 test("selecting the environment and clearing the selection makes the failed approval due again", async () => {

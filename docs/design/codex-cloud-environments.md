@@ -85,23 +85,41 @@ to the full script through one approval.
 
 **A step can also fail while it runs**: a nested lockfile no longer matches its
 manifest, `uv` is missing from the setup's PATH, a download is blocked. The
-environment is pending while its approval runs. When the
-approval of the full script fails, the version the provider still has ready is
-published again if it carries the current root setup, and the binding's reason
-names the steps it goes without. The same holds when the approval does not end
-inside its ten-minute window, when an operator's draft blocks it, and when its
-effect stays unconfirmed for three tries. The operation of such a repair is read
-once more after its window, so one that succeeded while the Viewer was down is
-completed. A missing GitHub connection or a failed read is no verdict on a step:
-it keeps its own reason and the approval resumes.
+environment is pending while its approval runs. When the approval of the full
+script fails, the version the provider still has ready is published again if it
+carries the current root setup, and the binding's reason names the steps it goes
+without. The same holds when the operation does not end inside its ten-minute
+window. The operation of such a repair is read once more after its window, so one
+that succeeded while the Viewer was down is completed. When the script that
+failed was to remove or replace a step, the reason says the approval failed and
+which older setup stays in place.
 
-The binding remembers the failed script (`failedScriptHash`), also across a
-restart and a renewed sign-in, and does not approve it again. A changed script
-gets a new approval, and so does a declaration that was withdrawn and returns.
-While a declaration cannot be read, nothing new is approved over a ready version
-with a remembered failure. Lockfile bodies are never read, so correcting a
-lockfile alone leaves the script as it was; selecting the environment, letting it
-validate and clearing the selection makes the approval due again.
+The binding remembers the failed script (`leftOut`), also across a restart and a
+renewed sign-in, and does not approve it again. A changed script gets a new
+approval, and so does a declaration that was withdrawn and returns. A kind that
+cannot be read is assumed to be what the failed script holds: an outage starts no
+approval, and a change in a declaration that can be read gets one, even where the
+listing of subdirectories is always truncated. The unread kind then keeps what is
+in place. Lockfile bodies are never read, so correcting a lockfile alone leaves
+the script as it was; selecting the environment, letting it validate and clearing
+the selection makes the approval due again.
+
+**An approval can also end without a verdict on the script.** It is then postponed
+instead of failed: the ready version is published, the reason names the steps and
+the cause, and the receipt is kept, so the approval resumes where it stopped.
+
+- An operator's draft, or another hand-written setup in the way, postpones it at
+  once. Every later visit looks whether the draft is gone and then resumes.
+- A window that ended before the operation started postpones it at once.
+- Any other error (a missing GitHub connection, an operation or draft that cannot
+  be found, a refused change, an unconfirmed effect) keeps its own reason for the
+  window's first two tries and postpones the approval with the third. Tries count
+  on across windows, so visits far apart reach the third as well.
+
+The last two resume on the first visit after fifteen minutes: a stage's, or the
+background validation a day later. A resumed approval has one try, and a failure
+publishes the same version again within that visit. A version that could not be
+read back is published on the next visit.
 
 A new environment, or one whose root pin changed, has no ready version to return
 to. After the full script fails there, the next attempt approves the root setup
@@ -138,7 +156,8 @@ preparation is retried as `repository_setup_unavailable`.
 
 A ready binding shows this in its `reason`, as `Skipped setup: …` and
 `Recommended setup missing from the selected environment: …`, or for an automatic
-environment `Additional setup left out after its approval failed: …`. The project
+environment `Additional setup left out after its approval failed: …`,
+`Additional setup postponed (<cause>): …` and `Older setup stays in place …`. The project
 settings response, `GET /api/projects/cloud-environments` and the
 `codex_cloud_environment` tool return it. A binding with nothing to report has
 no reason. The settings page does not render it.
@@ -212,7 +231,7 @@ Publication checks consume prepared bindings and never prepare environments.
 Direct test callers are `codexCloudEnvironments.fixture.ts`,
 `cloudEnvironmentRestart.fixture.ts`, `cloudEnvironmentController.test.ts`,
 `codexCloudEnvironments.test.ts`, `codexCloudEnvironments.recovery.test.ts` and
-`codexCloudEnvironments.status.test.ts`. The lifecycle and setup tests use
+`codexCloudEnvironments.status.test.ts`. The lifecycle, setup and approval tests use
 the shared fixtures. Their repository snapshots and provider transports are
 injected; they make no live GitHub or Cloud requests.
 

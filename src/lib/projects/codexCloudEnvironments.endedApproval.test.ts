@@ -46,24 +46,6 @@ test("an approval that succeeded while nobody looked is completed after its wind
   expect(script(f)).toBe(fullScript); expect(approvals(f)).toBe(1); expect(binding(f).reason).toBeNull();
 });
 
-test("an operator's draft that blocks the additional steps is preserved and keeps the ready version", async () => {
-  const ready = await readyOnRoot(); Object.assign(ready.files, web);
-  const draft = { id: "draft-fixture", revision: 1, base_version_id: "version-two", install_script: "echo operator-draft\n" };
-  Object.assign(ready.f.backend.configs.get(environmentId)!, { draft, environment_id: "ccarenv_setup" });
-  await keptReady(ready, 0);
-  expect(ready.f.backend.configs.get(environmentId)!.draft).toEqual({ ...draft });
-});
-
-test("a draft whose creation stays unconfirmed keeps the ready version after three tries", async () => {
-  const ready = await readyOnRoot(), { f } = ready; Object.assign(ready.files, web);
-  const fetch = f.backend.dependencies.fetch; let posts = 0;
-  f.backend.dependencies.fetch = async (url, init) => init?.method === "POST" && url.endsWith("/drafts") ? (posts++, Response.json({}, { status: 500 })) : fetch(url, init);
-  for (const wait of [2000, 4000]) {
-    expect(await f.prepare()).toMatchObject({ state: "unavailable", reason: expect.stringContaining("setup_uncertain") }); f.advance(wait);
-  }
-  await keptReady(ready, 0); expect(posts).toBe(1);
-});
-
 test("a failure whose ready version cannot be read back is remembered until it can", async () => {
   const ready = await readyOnRoot(), { f } = ready; Object.assign(ready.files, web); ready.options.failedApprovals = 99;
   const fetch = f.backend.dependencies.fetch;
