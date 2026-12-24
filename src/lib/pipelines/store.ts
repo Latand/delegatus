@@ -957,8 +957,11 @@ function cachedPipelines(): readonly Pipeline[] {
     Every call still returns independently mutable records via the same revive
     pass `loadPipelines` uses, so a projection overlay can never write into the
     cache. */
-export function loadPipelinesForProjection(): Pipeline[] {
-  return cachedPipelines().map((pipeline) => withDeliveryPublicationDetail(cloneLoadedPipeline(pipeline)));
+export function loadPipelinesForProjection(onSource?: (source: Pipeline) => void): Pipeline[] {
+  return cachedPipelines().map((pipeline) => {
+    onSource?.(pipeline);
+    return withDeliveryPublicationDetail(cloneLoadedPipeline(pipeline));
+  });
 }
 
 /** Reuse the lane card's existing publication/detail slot. Never persist this

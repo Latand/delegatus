@@ -1,5 +1,6 @@
 "use client";
 
+import { LaneReadNotice } from "@/components/kanban/FullRecordReader";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { roleNameById } from "@/components/builderCopy";
@@ -92,6 +93,7 @@ export function StageReportLine({ pipeline, entry, names, shown = SHOWN_STAGE_FI
   const findings: StageFinding[] = attempt?.report?.verdict.rankedFindings
     ?? attempt?.verdict?.rankedFindings
     ?? (attempt?.report?.verdict.findings ?? attempt?.verdict?.findings ?? []).map((text) => ({ severity: null, text }));
+  if (pipeline.omitted && (findings.length || entry.summary)) return <LaneReadNotice id={pipeline.id} />;
   const at = Date.parse(entry.at);
   return (
     <>

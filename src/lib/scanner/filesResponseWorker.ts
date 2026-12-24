@@ -8,10 +8,12 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { StateWriteHealth } from "@/lib/state/diskFull";
+import { parseLivenessWitness, type LivenessWitness } from "@/lib/runtime/livenessWitness";
 import { startupDiagnostic } from "@/lib/startupDiagnostics";
 import { statePath } from "@/lib/configDir";
 
 import type { FileCatalogScan } from "./index";
+import { dropHandover, isHandoverFile, writeHandover } from "./filesResponseHandover";
 import { FILES_RESPONSE_WORKER_TIMEOUT_MS } from "./filesResponseResults";
 
 /** A cold pinned scope builds the whole catalog (about 50 MB for a member).
@@ -42,6 +44,8 @@ export type FilesResponseRepresentation = {
   /** The scan the worker read from `snapshotFile`, when the file names one
       (#2072). Absent for an inline snapshot, which the caller already knows. */
   snapshotRead?: { epoch: string; generation: number };
+  /** What the rows' activity was read from; absent when the worker did not say. */
+  liveness?: LivenessWitness;
 };
 
 export type FilesResponseWorkerRequest = {
@@ -97,9 +101,10 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-type FilesResponseWorkerWireRepresentation = Omit<FilesResponseRepresentation, "body" | "delta" | "snapshotRead"> & {
+type FilesResponseWorkerWireRepresentation = Omit<FilesResponseRepresentation, "body" | "delta" | "snapshotRead" | "liveness"> & {
   bodyFile: string;
   stateWritesJson?: string;
+  livenessJson?: string;
   deltaFile?: string;
   deltaBase?: string;
   snapshotEpoch?: string;
@@ -113,6 +118,7 @@ function representation(value: unknown): FilesResponseWorkerWireRepresentation |
     || typeof value.etag !== "string"
     || typeof value.timing !== "string"
     || (value.stateWritesJson !== undefined && typeof value.stateWritesJson !== "string")
+    || (value.livenessJson !== undefined && typeof value.livenessJson !== "string")
     || (value.deltaFile !== undefined && typeof value.deltaFile !== "string")
     || (value.deltaBase !== undefined && typeof value.deltaBase !== "string")
     || (value.snapshotEpoch !== undefined && typeof value.snapshotEpoch !== "string")
@@ -166,8 +172,13 @@ type ResidentWorker = {
   child: ChildProcess;
   /** Launch identity and storage roots a reused worker must match. */
   signature: string;
-  /** Where its body files are allowed to be, checked on every answer. */
+  /** Where its body files are allowed to be, checked on every answer: here, or
+      in the memory directory paired with it for `env`. */
   resultDirectory: string;
+  env: NodeJS.ProcessEnv;
+  /** Files this worker answered with that this process has not read yet. They
+      outlive the worker; everything else it left in memory goes with it. */
+  answered: Set<string>;
   buffer: string;
   bufferBytes: number;
   stderr: string;
@@ -246,6 +257,11 @@ function retire(worker: ResidentWorker, reason: string): void {
   }
   try { worker.child.stdin?.end(); } catch { /* the pipe is already gone */ }
   try { worker.child.kill("SIGKILL"); } catch { /* the child already exited */ }
+  dropUnread(worker);
+}
+
+function dropUnread(worker: ResidentWorker): void {
+  if (worker.child.pid) dropHandover(worker.resultDirectory, worker.child.pid, worker.env, worker.answered);
 }
 
 /** Stop and forget the resident worker. Exported for tests and shutdown. */
@@ -318,7 +334,7 @@ function answer(worker: ResidentWorker, frame: string): void {
     worker.stderr = "";
     const late = parsed.ok === true ? representation(parsed.result) : null;
     for (const file of [late?.bodyFile, late?.deltaFile]) {
-      if (file && path.dirname(path.resolve(file)) === worker.resultDirectory) fs.rm(file, { force: true }, () => undefined);
+      if (file && isHandoverFile(worker.resultDirectory, file, worker.env)) fs.rm(file, { force: true }, () => undefined);
     }
     return;
   }
@@ -344,6 +360,7 @@ function answer(worker: ResidentWorker, frame: string): void {
     pending.reject(new Error(`files response worker emitted an invalid representation${detail ? `: ${detail}` : ""}`));
     return;
   }
+  for (const file of [result.bodyFile, result.deltaFile]) if (file) worker.answered.add(path.resolve(file));
   pending.resolve(result);
 }
 
@@ -368,6 +385,8 @@ function startWorker(
     child,
     signature,
     resultDirectory,
+    env,
+    answered: new Set(),
     buffer: "",
     bufferBytes: 0,
     stderr: "",
@@ -406,7 +425,11 @@ function startWorker(
      event: unhandled, it takes the Viewer down with it. */
   child.stdin!.on("error", () => retire(worker, "stdin closed"));
   child.once("error", (error) => retire(worker, `launch failed: ${error.message}`));
-  child.once("close", (code, signal) => retire(worker, worker.drainReason ?? `exited (${signal ?? code ?? "unknown"})`));
+  child.once("close", (code, signal) => {
+    retire(worker, worker.drainReason ?? `exited (${signal ?? code ?? "unknown"})`);
+    // A worker stopped mid-write leaves its file after `retire` looked.
+    dropUnread(worker);
+  });
   if (!pool.__llvFilesResponseWorkerExitHook) {
     pool.__llvFilesResponseWorkerExitHook = true;
     process.once("exit", () => shutdownFilesResponseWorker("viewer exit"));
@@ -492,13 +515,19 @@ function askWorker(
 }
 
 async function readBody(worker: ResidentWorker, file: string): Promise<string> {
-  const bodyFile = path.resolve(file);
-  if (path.dirname(bodyFile) !== worker.resultDirectory) {
+  if (!isHandoverFile(worker.resultDirectory, file, worker.env)) {
     throw new Error("files response worker returned an invalid body path");
   }
-  const body = await fs.promises.readFile(bodyFile, "utf8");
-  await fs.promises.rm(bodyFile, { force: true });
-  return body;
+  return fs.promises.readFile(file, "utf8");
+}
+
+/** Read or not, a file the worker answered with is finished with here. */
+async function releaseAnswer(worker: ResidentWorker, files: readonly (string | undefined)[]): Promise<void> {
+  for (const file of files) {
+    if (!file) continue;
+    if (isHandoverFile(worker.resultDirectory, file, worker.env)) await fs.promises.rm(file, { force: true }).catch(() => undefined);
+    worker.answered.delete(path.resolve(file));
+  }
 }
 
 async function dispatch(
@@ -509,11 +538,10 @@ async function dispatch(
 ): Promise<FilesResponseRepresentation> {
   const worker = residentWorker(runtime);
   let previousFile: string | undefined;
+  let answered: FilesResponseWorkerWireRepresentation | undefined;
   const deltaScope = request.type === "project" ? request.deltaScope : undefined;
   const withBaseFile = async (): Promise<WorkerRequest> => {
-    previousFile = path.join(worker.resultDirectory, `${process.pid}-${crypto.randomUUID()}.base.json`);
-    await fs.promises.mkdir(worker.resultDirectory, { recursive: true, mode: 0o700 });
-    await fs.promises.writeFile(previousFile, previous!.body, { encoding: "utf8", mode: 0o600 });
+    previousFile = await writeHandover(worker.resultDirectory, `${process.pid}-${crypto.randomUUID()}.base.json`, previous!.body, worker.env);
     return { ...request as FilesResponseWorkerRequest, deltaFrom: { bodyFile: previousFile, etag: previous!.etag } };
   };
   try {
@@ -536,7 +564,8 @@ async function dispatch(
       request = await withBaseFile();
       result = await askWorker(worker, request, filesResponseWorkerTimeoutMs(request, runtime), callerDeadlineMs);
     }
-    const { bodyFile, deltaFile, deltaBase, snapshotEpoch, snapshotGeneration, stateWritesJson, ...metadata } = result;
+    answered = result;
+    const { bodyFile, deltaFile, deltaBase, snapshotEpoch, snapshotGeneration, stateWritesJson, livenessJson, ...metadata } = result;
     const stateWrites = stateWritesJson ? JSON.parse(stateWritesJson) as StateWriteHealth : undefined;
     if (stateWrites && (!record(stateWrites)
       || !["ok", "disk-full"].includes(stateWrites.state)
@@ -550,13 +579,15 @@ async function dispatch(
     const snapshotRead = snapshotEpoch && generation !== undefined && Number.isSafeInteger(generation)
       ? { epoch: snapshotEpoch, generation }
       : undefined;
+    const liveness = livenessJson === undefined ? undefined : parseLivenessWitness(livenessJson);
     pool.__llvFilesResponseWorkerBuilds = (pool.__llvFilesResponseWorkerBuilds ?? 0) + 1;
     if (deltaScope) {
       if (/^"[0-9a-f]{40}"$/.test(metadata.etag)) worker.deltaBases.set(deltaScope, metadata.etag);
       else worker.deltaBases.delete(deltaScope);
     }
-    return { ...metadata, body, ...(stateWrites ? { stateWrites, stateDataWrites: stateWrites } : {}), ...(delta ? { delta } : {}), ...(snapshotRead ? { snapshotRead } : {}) };
+    return { ...metadata, body, ...(stateWrites ? { stateWrites, stateDataWrites: stateWrites } : {}), ...(delta ? { delta } : {}), ...(liveness ? { liveness } : {}), ...(snapshotRead ? { snapshotRead } : {}) };
   } finally {
+    if (answered) await releaseAnswer(worker, [answered.bodyFile, answered.deltaFile]);
     if (previousFile) await fs.promises.rm(previousFile, { force: true }).catch(() => undefined);
     if (!worker.retired) holdEventLoop(worker, false);
   }
@@ -634,10 +665,8 @@ export async function seatAgendaInWorker(body: string, project: string, now: num
   // The frame carries a filename. Serialising the whole board into the pipe
   // would recreate the large synchronous encode on the Viewer.
   const directory = runtime.env?.LLV_STATE_DIR ? path.resolve(runtime.env.LLV_STATE_DIR, "files-response-results") : statePath("files-response-results");
-  await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
-  const file = path.join(directory, `seat-agenda-${crypto.randomUUID()}.json`);
+  const file = await writeHandover(directory, `seat-agenda-${crypto.randomUUID()}.json`, body, runtime.env);
   try {
-    await fs.promises.writeFile(file, body, { encoding: "utf8", mode: 0o600 });
     const result = await runSeatSourceInWorker({ ...ask, bodyFile: file }, runtime);
     return JSON.parse(result.body);
   } finally { await fs.promises.rm(file, { force: true }); }

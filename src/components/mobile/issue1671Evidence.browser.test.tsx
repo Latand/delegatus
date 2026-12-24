@@ -17336,6 +17336,286 @@ describe("a closed conversation does not come back through Forward or a reload o
   }, 240_000);
 });
 
+/* The board's cold load on a phone (docs/design/board-cold-load-summary.md,
+   "Measurement before and after"). The driver serves a recorded board summary
+   from `LLV_COLD_SUMMARY_BODY`, gzip-encoded with its ETag, to the real Viewer
+   in the fixture, and reads the first screen on a throttled phone: 390×844
+   touch, uk, CPU ×4, 200,000 bytes/s each way with 150 ms latency. A cold run
+   is a new browser context; a reload is the same context, so the browser's
+   saved catalog applies. The body holds private text: it stays where the
+   caller keeps it, and only the aggregate readings leave this test.
+
+   One more document opens in the order a slow network gives (`team=late`):
+   the reader is named while the first summary read is in flight. That read is
+   superseded and the driver answers it late with another catalog; the
+   replacement's catalog must be the saved one within seconds, and stay it. */
+describe("cold summary", () => {
+  browserTest("an older task opens over Overview, survives reload and distinguishes retry from gone", async () => {
+    const root = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "summary-link");
+    fs.mkdirSync(root, { recursive: true });
+    const date = "2026-10-01T00:00:00.000Z";
+    const old = { id: "older", project: "atlas", text: "Review export history", details: "Archive notes",
+      status: "done", placement: "unplaced", assignments: [], revision: "r1", createdAt: date, updatedAt: date, doneAt: date };
+    let reads = 0;
+    const server = await serveEvidenceFixture(root, "src/components/mobile/issue1671Evidence.fixture.tsx", {
+      "/api/files": () => Response.json({ files: [], tasks: [], pipelines: [], flows: [], workflows: [],
+        projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 1 }],
+        boardWindow: { retainedAt: "2026-11-01T00:00:00.000Z", textClip: 600, omitted: { atlas: { tasks: 1 } } } }),
+      "/api/tasks": (request: Request) => {
+        if (new URL(request.url).searchParams.get("id") !== old.id) return Response.json({ tasks: [] });
+        reads++;
+        return reads === 1 ? new Response(null, { status: 503 }) : Response.json({ tasks: [old] });
+      },
+    });
+    const browser = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+      const url = server.base + "?scenario=cold-summary&overview=1#task=";
+      await page.goto(url + old.id);
+      await page.locator("[data-task-read=failed] button").click({ timeout: 10000 });
+      const title = page.locator("[data-phone-task-title]");
+      await title.waitFor({ timeout: 10000 });
+      expect(await title.innerText()).toContain(old.text);
+      await page.screenshot({ path: path.join(root, "opened.png") });
+      await page.reload();
+      await title.waitFor({ timeout: 10000 });
+      expect(reads).toBe(3);
+      await page.goto(url + "gone");
+      await page.locator("[data-phone-task-gone]").waitFor({ timeout: 10000 });
+    } finally { await browser.close(); server.stop(); }
+  }, 90000);
+  browserTest("an older task's link notice stays clear of the release notice, the top bar and the column tabs on a phone, in one type and border, with 44 px targets", async () => {
+    const { captureShellNoticeFrames } = await import("@/components/kanban/issue1695BrowserHarness");
+    const browser = await launchChromium();
+    try {
+      const result = await captureShellNoticeFrames(browser, path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "shell-notices/phone"), true);
+      expect(result.failures).toEqual([]);
+      /* 390 and 320 px, en and uk, light and dark, each read failed, loading and gone. */
+      expect(result.frames).toBe(24);
+      /* The same eight screens with the link notice alone, before the release notice. */
+      expect(result.alone).toBe(8);
+    } finally { await browser.close(); }
+  }, 300_000);
+  browserTest("the Hidden tasks sheet lists a task that joins at the same count as the retention start moves on, and Show on an older task, also one from a hidden group, says it is back only with its card in Done", async () => {
+    const { captureOlderSheetFrames } = await import("@/components/kanban/issue1695BrowserHarness");
+    const browser = await launchChromium();
+    try {
+      const result = await captureOlderSheetFrames(browser, path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "older-sheet/phone"));
+      expect(result.failures).toEqual([]);
+      /* 390 and 320 px, en and uk, light and dark, each read at the sheet, with the joined task, at the held read,
+         its refusal, the opened card, the task that is gone and the card that stands over its group's hide. */
+      expect(result.frames).toBe(56);
+    } finally { await browser.close(); }
+  }, 600_000);
+  const bodyFile = process.env.LLV_COLD_SUMMARY_BODY;
+  const coldTest = bodyFile ? browserTest : test.skip;
+  coldTest("cold summary: the first phone card over a throttled network", async () => {
+    const text = fs.readFileSync(bodyFile!, "utf8");
+    const parsed = JSON.parse(text) as { tasks?: Array<{ project: string }>; boardWindow?: { omitted?: Record<string, { tasks: number }> } };
+    const counts = new Map<string, number>();
+    for (const row of parsed.tasks ?? []) counts.set(row.project, (counts.get(row.project) ?? 0) + 1);
+    const project = process.env.LLV_COLD_SUMMARY_PROJECT ?? [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+    expect(project).toBeTruthy();
+    const gzip = Bun.gzipSync(Buffer.from(text), { level: 6 });
+    const etag = `"${new Bun.CryptoHasher("sha1").update(text).digest("hex")}"`;
+    const root = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "cold-summary");
+    fs.mkdirSync(root, { recursive: true });
+    let served = 0;
+    let reused = 0;
+    const { FILES_SNAPSHOT_MAX_BYTES, FILES_SNAPSHOT_VERSION, usableSnapshot } = await import("@/lib/client/filesSnapshotStore");
+    const { FILES_AUTHORITY_HEADER, SOLO_AUTHORITY, filesAuthorityStamp } = await import("@/lib/filesAuthority");
+    const cacheable = text.length <= FILES_SNAPSHOT_MAX_BYTES;
+    /* Every catalog answer names the scope it was served under, as the real
+       route does for an installation without a team; the browser saves the
+       catalog only for that scope. `no-store` keeps the browser's own HTTP
+       cache out of the reload: a conditional request then comes only from the
+       page's saved catalog. */
+    const answer = { [FILES_AUTHORITY_HEADER]: filesAuthorityStamp(SOLO_AUTHORITY, SOLO_AUTHORITY), "cache-control": "no-store", ETag: etag };
+    /* The next summary read is answered late, with another catalog under another ETag. */
+    const superseded = { next: false, served: 0, answered: Promise.resolve() };
+    const server = await serveEvidenceFixture(root, "src/components/mobile/issue1671Evidence.fixture.tsx", {
+      "/api/files": async (request: Request) => {
+        if (request.method === "HEAD") return new Response(null, { status: 204 });
+        if (superseded.next && new URL(request.url).searchParams.get("view") === "summary") {
+          superseded.next = false;
+          superseded.served += 1;
+          let done!: () => void;
+          superseded.answered = new Promise<void>((resolve) => { done = resolve; });
+          await Bun.sleep(1_500);
+          done();
+          return new Response(JSON.stringify({ ...parsed, tasks: [] }), { headers: { ...answer, ETag: '"superseded"', "content-type": "application/json" } });
+        }
+        if (request.headers.get("if-none-match") === etag) {
+          reused++;
+          return new Response(null, { status: 304, headers: answer });
+        }
+        served += 1;
+        return new Response(gzip, { headers: { ...answer, "content-type": "application/json", "content-encoding": "gzip" } });
+      },
+      "/api/tasks": () => Response.json({ tasks: [], nextCursor: null }),
+    });
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"] });
+    const version = browser.version();
+    const runs = Number(process.env.LLV_COLD_SUMMARY_RUNS ?? 3);
+    const readings: Array<Record<string, unknown>> = [];
+    /* The app shell loads first, unthrottled, as a returning phone has it
+       cached; then the network is throttled and the board's held read is
+       released. Every reading is in ms from that release. */
+    const measure = async (page: Page, cdp: CDPSession, kind: "cold" | "reload" | "held", run: number) => {
+      await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 150, downloadThroughput: 200_000, uploadThroughput: 200_000 });
+      await page.evaluate(() => (window as unknown as { coldRelease: () => void }).coldRelease());
+      await page.waitForFunction(() => (window as unknown as { coldFirstCardMs?: number }).coldFirstCardMs !== undefined, undefined, { timeout: 600_000, polling: 100 });
+      await page.waitForFunction(() => performance.getEntriesByType("resource").some((entry) => entry.name.includes("/api/files?view=summary")), undefined, { timeout: 600_000, polling: 100 });
+      const reading = await page.evaluate(() => {
+        const files = performance.getEntriesByType("resource").filter((entry) => entry.name.includes("/api/files")) as PerformanceResourceTiming[];
+        /* The summary read itself: a presence check shares the path. */
+        const first = files.filter((entry) => entry.name.includes("view=summary")).sort((a, b) => b.decodedBodySize - a.decodedBodySize)[0];
+        const state = window as unknown as { coldFirstCardMs: number; coldParses: number[]; coldReleasedAt: number };
+        const from = (value: number | undefined) => value === undefined ? null : Math.round(value - state.coldReleasedAt);
+        return {
+          filesRequests: files.length,
+          responseStartMs: from(first?.responseStart),
+          transferEndMs: from(first?.responseEnd),
+          transferBytes: first?.transferSize ?? null,
+          decodedBytes: first?.decodedBodySize ?? null,
+          filesDecodedBytes: files.reduce((sum, entry) => sum + entry.decodedBodySize, 0),
+          parseMs: state.coldParses.length ? Math.round(Math.max(...state.coldParses)) : null,
+          firstCardMs: from(state.coldFirstCardMs),
+          shellMs: Math.round(state.coldReleasedAt),
+        };
+      });
+      readings.push({ kind, run, ...reading });
+      await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+      return reading;
+    };
+    /* The page's saved catalog, read straight from IndexedDB: with an ETag,
+       whether the record carries it (a plain boolean, cheap to poll); without
+       one, the record itself. */
+    const savedCatalog = (page: Page, expected: string | null) => page.evaluate(async (wanted): Promise<unknown> => {
+      const record = (await indexedDB.databases()).some((db) => db.name === "delegatus-boot") ? await new Promise<{ etag?: unknown } | null>((resolve) => {
+        const open = indexedDB.open("delegatus-boot");
+        open.onerror = () => resolve(null);
+        open.onsuccess = () => {
+          const db = open.result;
+          if (!db.objectStoreNames.contains("snapshot")) { db.close(); resolve(null); return; }
+          const read = db.transaction("snapshot").objectStore("snapshot").get("files");
+          read.onsuccess = () => resolve(read.result ?? null);
+          read.onerror = () => resolve(null);
+          db.close();
+        };
+      }) : null;
+      return wanted === null ? record : record?.etag === wanted;
+    }, expected);
+    let heldOrder: Record<string, unknown> | null = null;
+    const openCold = async (query = "") => {
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "uk-UA" });
+      try {
+        await context.addInitScript(() => {
+          localStorage.setItem("llv_lang", "uk");
+          let release!: () => void;
+          const ready = new Promise<void>((resolve) => { release = resolve; });
+          const parses: number[] = [];
+          Object.assign(window, { coldReady: ready, coldParses: parses, coldRelease: () => { Object.assign(window, { coldReleasedAt: performance.now() }); release(); } });
+          const parse = JSON.parse;
+          JSON.parse = function (value: string, reviver?: Parameters<typeof JSON.parse>[1]) {
+            if (typeof value !== "string" || value.length < 100_000) return parse(value, reviver);
+            const started = performance.now();
+            try { return parse(value, reviver); } finally { parses.push(performance.now() - started); }
+          } as typeof JSON.parse;
+          const seen = () => [...document.querySelectorAll("[data-phone-card] [data-phone-card-title]")].some((node) => node.textContent?.trim());
+          new MutationObserver((_, observer) => {
+            if (!seen()) return;
+            Object.assign(window, { coldFirstCardMs: performance.now() });
+            observer.disconnect();
+          }).observe(document, { childList: true, subtree: true, characterData: true });
+        });
+        const page = await context.newPage();
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+        await cdp.send("Network.enable");
+        await page.goto(`${server.base}?scenario=cold-summary${query}#p=${encodeURIComponent(project!)}`, { timeout: 300_000 });
+        return { context, page, cdp };
+      } catch (error) {
+        await context.close();
+        throw error;
+      }
+    };
+    try {
+      for (let run = 1; run <= runs; run += 1) {
+        const { context, page, cdp } = await openCold();
+        try {
+          await measure(page, cdp, "cold", run);
+          /* The saved catalog is written on idle or when the page hides. Each
+             poll is one awaited read that answers a plain boolean, under one
+             deadline. */
+          if (cacheable) {
+            const deadline = Date.now() + 30_000;
+            let saved = false;
+            while (!saved && Date.now() < deadline) {
+              saved = (await savedCatalog(page, etag)) === true;
+              if (!saved) await Bun.sleep(250);
+            }
+            const record = await savedCatalog(page, null);
+            expect(record).not.toBeNull();
+            const stored = record as { etag: string; version: number; text: string; authority?: { owner: string; signature: string } };
+            expect(stored.etag).toBe(etag);
+            expect(stored.version).toBe(FILES_SNAPSHOT_VERSION);
+            expect(stored.authority).toEqual({ owner: SOLO_AUTHORITY, signature: SOLO_AUTHORITY });
+            expect(usableSnapshot(record, Date.now())).toBe(true);
+            const catalog = JSON.parse(stored.text) as { tasks?: unknown[] };
+            expect(catalog.tasks?.length ?? 0).toBeGreaterThan(0);
+            expect(catalog.tasks?.length).toBe(parsed.tasks?.length);
+          }
+          const before = { reused, served };
+          await page.reload({ timeout: 300_000 });
+          const reload = await measure(page, cdp, "reload", run);
+          if (cacheable) {
+            expect(reused).toBeGreaterThan(before.reused);
+            expect(served).toBe(before.served);
+            /* Revalidated from the saved catalog: no catalog bytes came back. */
+            expect(reload.filesDecodedBytes).toBe(0);
+            expect(reload.decodedBytes).toBe(0);
+          } else expect(served).toBeGreaterThan(before.served);
+        } finally { await context.close(); }
+      }
+      if (cacheable) {
+        superseded.next = true;
+        const { context, page, cdp } = await openCold("&team=late");
+        try {
+          const before = served;
+          await measure(page, cdp, "held", 1);
+          const from = Date.now();
+          let saved = false;
+          while (!saved && Date.now() - from < 10_000) {
+            saved = (await savedCatalog(page, etag)) === true;
+            if (!saved) await Bun.sleep(250);
+          }
+          const savedAfterMs = saved ? Date.now() - from : null;
+          /* The superseded answer comes after the reader changed: once it is out, the record still holds the replacement. */
+          await superseded.answered;
+          await Bun.sleep(1_000);
+          const record = await savedCatalog(page, null) as { etag?: string; authority?: { owner: string; signature: string } } | null;
+          heldOrder = { supersededReads: superseded.served, replacementReads: served - before, savedAfterMs, savedEtag: record?.etag === etag ? "replacement" : record?.etag ? "other" : null };
+          expect(superseded.served).toBe(1);
+          expect(served).toBeGreaterThan(before);
+          expect({ savedAfterMs: savedAfterMs !== null, savedEtag: heldOrder.savedEtag }).toEqual({ savedAfterMs: true, savedEtag: "replacement" });
+          expect(record?.authority).toEqual({ owner: SOLO_AUTHORITY, signature: SOLO_AUTHORITY });
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    const summary = {
+      driver: "src/components/mobile/issue1671Evidence.browser.test.tsx",
+      conditions: { viewport: "390x844", touch: true, locale: "uk", cpuThrottling: 4, network: { bytesPerSecond: 200_000, latencyMs: 150, appliesAfter: "app shell load" }, readingsFrom: "release of the board read", browser: version },
+      body: { decodedBytes: Buffer.byteLength(text), gzipBytes: gzip.length, tasks: parsed.tasks?.length ?? 0,
+        omittedTasks: Object.values(parsed.boardWindow?.omitted ?? {}).reduce((sum, entry) => sum + entry.tasks, 0), projectTasks: counts.get(project!) ?? 0 },
+      served, reused, readings, heldOrder,
+    };
+    fs.writeFileSync(path.join(root, `readings-${process.env.LLV_COLD_SUMMARY_LABEL ?? "run"}.json`), JSON.stringify(summary, null, 2) + "\n");
+    expect(readings.filter((entry) => entry.kind === "cold")).toHaveLength(runs);
+    expect(readings.filter((entry) => entry.kind === "reload")).toHaveLength(runs);
+  }, 3_600_000);
+});
+
 /* #5088: the phone answers a lane's question on the task screen, under the stage
    that asked it, over the same `resolve-decision` the seat's tool sends. A stale
    revision is refused with a refresh; the accepted answer then says it waits for

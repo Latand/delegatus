@@ -1100,7 +1100,7 @@ describe("board timeline hybrid", () => {
   browserTest("real board and phone timeline, folds, zoom, history and empty states in every locale and theme", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const { timelineStorageKey } = await import("./boardTimelineStore");
     const out = path.resolve(".artifacts/board-timeline"); fs.mkdirSync(out, { recursive: true });
     const now = Date.parse("2026-10-26T13:20:00Z");
@@ -1168,7 +1168,7 @@ describe("board timeline hybrid", () => {
         for (const task of tasks.filter(task => lane.taskIds.includes(task.id)))
           task.assignments.push({ path: file.path, conversationId: id, panePid: null, state: "linked", error: null, at: iso(1) });
       }
-      return { ...filesReadSummary([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
+      return { ...boardSummaryLanes([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
     };
     let payload = records("en");
     const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(payload), "/api/tasks": () => Response.json({ tasks: payload.tasks }) });
@@ -1533,7 +1533,7 @@ describe("board timeline hybrid", () => {
   browserTest("chart follows touch, trackpad, wheel and key scrolling without jumps", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const label = process.env.LLV_TIMELINE_SCROLL_LABEL ?? "run";
     const evidence = process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts/board-timeline-scroll");
     const out = path.resolve(".artifacts/board-timeline-scroll"); fs.mkdirSync(out, { recursive: true }); fs.mkdirSync(evidence, { recursive: true });
@@ -1564,7 +1564,7 @@ describe("board timeline hybrid", () => {
         });
         return lane;
       });
-      return { ...filesReadSummary([], pipelines), files: [] as FileEntry[], tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
+      return { ...boardSummaryLanes([], pipelines), files: [] as FileEntry[], tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
     };
     let payload = records(30);
     const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(payload), "/api/tasks": () => Response.json({ tasks: payload.tasks }) });
@@ -2009,7 +2009,7 @@ const MANAGER_TITLES: Record<"en" | "uk", string[]> = {
 async function managerRecords(lang: "en" | "uk", mutate?: (spec: ManagerSpec) => ManagerSpec) {
   const { buildPipeline } = await import("@/lib/pipelines/store");
   const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-  const { filesReadSummary } = await import("@/lib/filesReadSummary");
+  const { boardSummaryLanes } = await import("@/lib/boardSummary");
   const hours = (ago: number) => new Date(MANAGER_NOW - ago * 3_600_000).toISOString();
   const tasks: BoardTask[] = [], pipelines: Pipeline[] = [], files: FileEntry[] = [];
   /** What each task's records say about when its work ran, for the expectations. */
@@ -2090,7 +2090,7 @@ async function managerRecords(lang: "en" | "uk", mutate?: (spec: ManagerSpec) =>
       }
     }
   }
-  return { payload: { ...filesReadSummary([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: MANAGER_NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, truth };
+  return { payload: { ...boardSummaryLanes([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: MANAGER_NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, truth };
 }
 
 describe("board timeline manager view", () => {
@@ -3010,7 +3010,7 @@ describe("board timeline attempt rows: open the conversation, show real working 
   async function records(lang: "en" | "uk") {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const iso = (ms: number) => new Date(ms).toISOString();
     const title = lang === "uk" ? "Графік: рядки спроб відкривають розмову" : "Chart: attempt rows open the conversation";
     const role = { roleId: "builder" as const };
@@ -3029,7 +3029,7 @@ describe("board timeline attempt rows: open the conversation, show real working 
     }
     const task = { id: "attempt-task", project: "atlas", text: title, status: "assigned", placement: "unplaced", createdAt: iso(ago(55)), updatedAt: iso(ago(1)),
       dueAt: iso(NOW + 8 * H), dueTz: "UTC", assignments: [{ path: file.path, conversationId: file.conversationId, panePid: null, state: "linked", error: null, at: iso(ago(1.5)) }] } as unknown as BoardTask;
-    return { payload: { ...filesReadSummary([], [lane]), files: [file], tasks: [task], pipelines: [lane], flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 1, smt: NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, task, lane };
+    return { payload: { ...boardSummaryLanes([], [lane]), files: [file], tasks: [task], pipelines: [lane], flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 1, smt: NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, task, lane };
   }
 
   browserTest("a stage row opens its conversation, and its working time is the sum of its turns, with the calendar span labelled apart; 1440 and 390, uk and en", async () => {
@@ -7208,6 +7208,42 @@ describe("self-update reload notice", () => {
       } finally { await context.close(); }
     } finally { await browser.close(); server.stop(); }
   }, 30_000);
+
+  browserTest("a task link the board cannot place keeps its notice clear of the release notice, in one type and border, at desktop widths", async () => {
+    const { captureShellNoticeFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureShellNoticeFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "shell-notices/desktop"), false);
+      expect(result.failures).toEqual([]);
+      /* 1440, 1000 and 700 px, en and uk, light and dark, each read failed, loading and gone. */
+      expect(result.frames).toBe(36);
+    } finally { await browser.close(); }
+  }, 300_000);
+
+  browserTest("the Hidden tray's older section takes keyboard focus on its first row or Retry, lists a task that joins at the same count as the retention start moves on, keeps its count, loading and failure lines unfilled under the pointer, and opens an older task and one from a hidden group as their cards in Done", async () => {
+    const { captureOlderTrayFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureOlderTrayFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "older-tray/desktop"));
+      expect(result.failures).toEqual([]);
+      /* en and uk, light and dark, each read after a keyboard open with the list answered and refused, at the
+         tray, under the pointer, while the list is read again, at its refusal, with the joined task, at the
+         refused record, the opened card, the task that is gone and the card that stands over its group's hide;
+         then the two keyboard opens again at 1000 px, en dark and uk light. */
+      expect(result.frames).toBe(48);
+    } finally { await browser.close(); }
+  }, 300_000);
+
+  browserTest("a conversation's link to a finished task past its retention lands on that task's row of the Hidden tray with the keyboard on its Show, from its own project and from another, with Done as it was and nothing written", async () => {
+    const { captureTaskLinkLandingFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureTaskLinkLandingFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "task-link-landing/desktop"));
+      expect(result.failures).toEqual([]);
+      /* 1000 px en dark and 1440 px uk light, from the task's project and from another, each read refused, landed and shown. */
+      expect(result.frames).toBe(12);
+    } finally { await browser.close(); }
+  }, 300_000);
 });
 
 /* #2594: the Updates dialog answers with the installation first. The dialog's
@@ -48317,7 +48353,7 @@ describe("lane standing on the card", () => {
 describe("board summary attempt provenance", () => {
   browserTest("summary and full records render equal history and stage previews in both locales and themes", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const now = Date.parse("2026-11-03T10:00:00Z");
     const role = { roleId: "builder" as const, engine: "codex" as const, model: "gpt-5.6", effort: "high", access: "read-write" as const, promptScaffold: "Stage instructions remain available." };
     const lane = buildPipeline({
@@ -48341,15 +48377,52 @@ describe("board summary attempt provenance", () => {
     const tasks: BoardTask[] = [{ id: "summary-task", project: "atlas", text: lane.task, details: "Complete task detail.",
       status: "assigned", placement: "unplaced", assignments: [], createdAt: lane.createdAt, updatedAt: lane.createdAt }];
     const payload = (summary: boolean) => ({
-      files: [], tasks, flows: [], workflows: [], pipelines: summary ? filesReadSummary([], [lane]).pipelines : [lane],
+      files: [], tasks, flows: [], workflows: [], pipelines: summary ? boardSummaryLanes([], [lane]).pipelines.map(row => ({ ...row, boardRevision: carried })) : [lane],
       projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }],
       projectCwds: { atlas: "/fixture/atlas" },
     });
     let summary = false;
-    const out = path.resolve(".artifacts/board-summary-provenance");
+    let refuseNext = false;
+    let held: Promise<void> | null = null;
+    let releaseRead = () => {};
+    /* The revision the summary row carries and the one the lane read answers:
+       they differ while a lane has changed after the summary was built. */
+    let carried = "revision-a";
+    let stored = "revision-a";
+    let catalogAsked = 0;
+    let catalogHeld: Promise<void> | null = null;
+    let releaseCatalog = () => {};
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "board-summary-provenance");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/files": () => Response.json(payload(summary)), "/api/tasks": () => Response.json({ tasks }),
+      "/api/files": async () => { catalogAsked += 1; if (catalogHeld) await catalogHeld; return Response.json(payload(summary)); },
+      "/api/tasks": () => Response.json({ tasks }),
+      "/api/pipelines/summary-lane": async () => {
+        if (refuseNext) { refuseNext = false; return new Response(null, { status: 503 }); }
+        if (held) await held;
+        return Response.json({ pipeline: lane, revision: stored });
+      },
+    });
+    /* The lane read notice in the stages window: how near its text comes to the
+       window's and the screen's edges, its colour beside the theme's own, and
+       the Retry target. */
+    const laneNotice = (page: Page) => page.locator("[data-stages-sheet] [data-lane-read]").evaluate((notice) => {
+      const sheet = notice.closest("[data-stages-sheet]")!.getBoundingClientRect();
+      const range = document.createRange(); range.selectNodeContents(notice);
+      const drawn = [...range.getClientRects()].filter((rect) => rect.width >= 1 && rect.height >= 1);
+      const token = (name: string) => {
+        const probe = document.createElement("span"); probe.style.color = `var(${name})`; notice.parentElement!.append(probe);
+        const value = getComputedStyle(probe).color; probe.remove(); return value;
+      };
+      const style = getComputedStyle(notice); const retry = notice.querySelector("button")?.getBoundingClientRect();
+      return {
+        state: notice.getAttribute("data-lane-read"), text: (notice as HTMLElement).innerText.replace(/\n/g, " | "),
+        edge: Math.min(...drawn.flatMap((rect) => [rect.left - sheet.left, sheet.right - rect.right, rect.left, innerWidth - rect.right])),
+        height: notice.getBoundingClientRect().height, fontSize: style.fontSize, color: style.color,
+        danger: token("--color-danger"), muted: token("--color-muted"),
+        retry: retry ? { width: retry.width, height: retry.height } : null,
+        kind: notice.closest("[data-stages-sheet]")!.querySelector<HTMLElement>("header .kind")?.textContent ?? null,
+      };
     });
     const browser = await chromium.launch(LAUNCH);
     const readings: unknown[] = [];
@@ -48361,6 +48434,8 @@ describe("board summary attempt provenance", () => {
         } | undefined;
         for (const projected of [false, true]) {
           summary = projected;
+          refuseNext = projected;
+          carried = stored = "revision-a";
           const { page, context, pageErrors } = await openFixture(browser, "about:blank", { width, height: 900 }, theme, lang, "reduce", width === 390);
           try {
             await page.clock.setFixedTime(new Date(now));
@@ -48373,8 +48448,55 @@ describe("board summary attempt provenance", () => {
             else await cardRow(page, card("summary-task"), "stages");
             const selector = width === 390 ? '[data-mobile2-pipeline="summary-lane"]' : "[data-stages-sheet]";
             await page.locator(selector).waitFor();
+            if (projected) {
+              const name = `${width}-${lang}-${theme}`;
+              const retry = page.locator('[data-stages-sheet] [data-lane-read="failed"] button');
+              await retry.waitFor({ timeout: 10000 });
+              /* A refused or held lane read leaves the stage tabs and the open stage's pane mounted. */
+              await page.locator('[data-stages-sheet] [data-tab-stage="build"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-stage]').first().waitFor({ timeout: 10000 });
+              const failed = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-failed.png") });
+              held = new Promise<void>((resolve) => { releaseRead = () => { held = null; resolve(); }; });
+              await retry.click();
+              await page.locator('[data-stages-sheet] [data-lane-read="loading"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-tab-stage="build"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-stage]').first().waitFor({ timeout: 10000 });
+              const loading = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-loading.png") });
+              /* The lane changed after the summary was built: the held read answers a
+                 newer revision than the row. That read succeeded, so the notice keeps
+                 waiting, with no error and no Retry, while the catalog it asked for is
+                 on its way; the row that catalog brings is read and drawn. */
+              stored = "revision-b";
+              const askedBefore = catalogAsked;
+              catalogHeld = new Promise<void>((resolve) => { releaseCatalog = () => { catalogHeld = null; resolve(); }; });
+              releaseRead();
+              for (const deadline = Date.now() + 10000; catalogAsked === askedBefore && Date.now() < deadline;) await page.waitForTimeout(20);
+              await page.waitForTimeout(100);
+              const waiting = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-waiting.png") });
+              const alerts = await page.locator('[data-stages-sheet] [role="alert"]').count();
+              carried = "revision-b";
+              releaseCatalog();
+              await page.locator("[data-stages-sheet] [data-lane-read]").waitFor({ state: "detached", timeout: 10000 });
+              readings.push({ name, failed, loading, waiting, catalogAsked: catalogAsked - askedBefore });
+              expect({ name, asked: catalogAsked > askedBefore, state: waiting.state, retry: waiting.retry, alerts, color: waiting.color })
+                .toEqual({ name, asked: true, state: "loading", retry: null, alerts: 0, color: waiting.muted });
+              /* Both states keep the window's inset; the failure reads as an error and the wait as a quiet line. */
+              expect({ name, edge: failed.edge >= 12, color: failed.color }).toEqual({ name, edge: true, color: failed.danger });
+              expect({ name, edge: loading.edge >= 12, color: loading.color, fontSize: loading.fontSize })
+                .toEqual({ name, edge: true, color: loading.muted, fontSize: failed.fontSize });
+              /* A finger gets a 44 px Retry; a mouse keeps the line compact. */
+              if (width === 390) expect({ name, retry: failed.retry!.width >= 44 && failed.retry!.height >= 44 }).toEqual({ name, retry: true });
+              else expect({ name, compact: failed.height < 44 }).toEqual({ name, compact: true });
+              /* The failure names the lane with the word of the badge above it. */
+              if (failed.kind) expect(failed.text.toLowerCase()).toContain(failed.kind.toLowerCase());
+            }
+            await page.locator('[data-stages-sheet] [data-tab-stage="build"]').click({ timeout: 10000 });
+            await page.locator('[data-stages-sheet] [data-stage="build"] [data-attempt="1"]').click();
+            await page.locator('[data-stages-sheet] [data-tab-stage="review"]').click();
             if (width !== 390) {
-              await page.locator('[data-stages-sheet] [data-stage="build"] [data-attempt="1"]').click();
               await page.locator("[data-draft-added] summary").click();
               expect(await page.locator("[data-draft-added] pre").innerText()).toContain("Stage instructions remain available.");
             }

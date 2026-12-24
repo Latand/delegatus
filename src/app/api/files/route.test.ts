@@ -1,7 +1,7 @@
 import { readAttentionDismissals } from "@/lib/attention/dismissals";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
@@ -44,6 +44,9 @@ import { createFilesProjectionQueue, type FilesProjectionQueue } from "./project
 import { BoardEncoder } from "@/lib/boardEncoding";
 import { writeSummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
+import { captureProcessIdentity } from "@/lib/processIdentity";
+import { emptyAgentStateMetrics } from "@/lib/agentState/model";
+import { emptyRepositoryEntry, updateForgeCache } from "@/lib/forge/cache";
 import { setFilesResponseDependenciesForTests } from "./dependencies";
 
 let scans = 0;
@@ -115,7 +118,11 @@ beforeEach(() => {
   setFileCatalogMembershipProbeForTests(async () => null);
   setFilesResponseDependenciesForTests({
     loadFlows: () => flowsStore() as never,
-    loadPipelinesForProjection: () => pipelinesStore() as never,
+    loadPipelinesForProjection: onSource => {
+      const rows = pipelinesStore() as Pipeline[];
+      if (onSource) for (const row of rows) onSource(row);
+      return rows;
+    },
     loadArchivedPipelinesForOwnership: (ids) => archivedOwnershipStore(ids),
     filterPipelinesForFileScan: (pipelines: readonly Pipeline[]) => pipelineVisibility([...pipelines]) as Pipeline[],
     /* Frozen as production hands it out: the shared task list. A files read
@@ -203,7 +210,7 @@ const { buildResourceSnapshot, lastResourceTargetRefs, noteSessionTargets, readR
 // The HTTP adapter supplies Next after(); these direct handler tests own its
 // completion scheduler. Compiled HTTP and browser replays exercise the adapter.
 const { GET, prepareBoardSummary, operatorBoardRepresentation, setFilesProjectionCoalescingForTests,
-  FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS, FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS } = await import("./operatorProjection");
+  FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS, FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS, FILES_PROJECTION_UNREAD_STATE_COLLECTIONS } = await import("./operatorProjection");
 const { FILES_BUILT_HEADER, parseFilesBuilt } = await import("@/lib/filesBuilt");
 const { buildFilesResponse, consolidateProjectCatalogByRepository } = await import("./response");
 const { GET: attentionGET } = await import("@/app/api/attention/route");
@@ -897,6 +904,135 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
     expect((await read()).sequence).toBe(first.sequence + 1);
   });
 
+  /* An agent's state journal and metrics are most registry writes, and no part
+     of the body comes from them: with a view open each one used to buy a
+     rebuild of a board that had not changed. */
+  describe("a write the body reads nothing from, with the board view visible", () => {
+    beforeEach(() => { visible = true; });
+    const PAST_THE_FLOOR = FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS + 500;
+    let wrote = 0;
+    const agentStateChurn = () => agentRegistry().agentStateWrite(rows => {
+      rows.agentStateMetrics.current = { ...emptyAgentStateMetrics(), revision: ++wrote, at: Date.now() };
+    });
+    const seedStore = (collection: string) => initializeStateCollections(path.join(stateDir, "state.sqlite"), [{ collection,
+      migrationId: `${collection}-test`, schemaVersion: 1, key: (row: { id: string }) => row.id, loadRecords: () => [{ id: "one" }] }]);
+    const rebuilds = async (sequence: number) => {
+      expect((await read()).status).not.toBe("coalesced");
+      await settled();
+      const rebuilt = await warm();
+      expect(rebuilt.sequence).toBeGreaterThan(sequence);
+      return rebuilt.sequence;
+    };
+    /** A hosted agent whose turn is open: this process is its host. */
+    const workingAgent = (event: Record<string, unknown> = { type: "tool_use", id: "t1", name: "Bash" }) => {
+      const sessionId = randomUUID();
+      const transcript = path.join(registryRoot, `${sessionId}.jsonl`);
+      fs.writeFileSync(transcript, `${JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { content: [event] } })}\n`);
+      const begun = beginLegacySpawnFixture(agentRegistry(), { engine: "claude", cwd: registryRoot, transport: "structured", accountId: null });
+      if (begun.kind !== "created") throw new Error("spawn fixture was unavailable");
+      const host = { pid: process.pid, startIdentity: captureProcessIdentity(process.pid).startIdentity };
+      agentRegistry().settleSpawn(begun.receipt.launchId, {
+        key: { engine: "claude", sessionId }, artifactPath: transcript, cwd: registryRoot, accountId: null, status: "live", host: null,
+        structuredHost: { kind: "claude-broker", endpoint: `stdio:${host.pid}`, process: host, eventCursor: 0, protocolVersion: "test",
+          writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+        claimEpoch: 1, claimOwner: null, pendingAction: null,
+      });
+      scannedFiles = [{ ...file(transcript), root: "claude-projects", engine: "claude", fmt: "claude", pid: host.pid, proc: "running" }];
+      return transcript;
+    };
+
+    test("costs no build until the idle floor, and one build then", async () => {
+      workingAgent();
+      // The database itself exists on any installation that has run.
+      seedStore("held-since-before");
+      const first = await warm();
+      const start = clock;
+      for (let write = 1; write <= 5; write++) {
+        agentStateChurn();
+        seedStore(FILES_PROJECTION_UNREAD_STATE_COLLECTIONS[write]!);
+        clock = start + write * PAST_THE_FLOOR;
+        expect(await read()).toEqual({ ...first, status: "coalesced" });
+      }
+      clock = start + FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS;
+      await rebuilds(first.sequence);
+    });
+
+    test("changes nothing in the body but the registry's own counters", async () => {
+      const bodyOf = async () => {
+        await settled();
+        await warm();
+        const { systemHealth, ...body } = await (await GET(new Request("http://127.0.0.1/api/files"))).json() as { systemHealth: { registry: object } };
+        return { body, health: { ...systemHealth, registry: Object.keys(systemHealth.registry) } };
+      };
+      workingAgent();
+      const before = await bodyOf();
+      agentRegistry().agentStateWrite(rows => {
+        const subject = "a".repeat(48), evidence = { source: "host-memory", ref: "seq:1", observedAt: Date.now(), subjectRevision: "1" };
+        const unread = { determined: false, why: "planted", evidence };
+        rows.agentStates[subject] = { version: 1, subject, revision: 1, verdict: { state: "stuck" }, facts: { subject, engine: "claude", revision: "1",
+          process: unread, owner: unread, turn: unread, attention: unread, transcript: unread, obligations: unread, activity: unread } } as never;
+        rows.agentStateJournal.planted = { version: 1, id: "planted", subject, at: Date.now(), from: null, to: "stuck", reason: "planted", evidence: [evidence] } as never;
+        rows.agentStateMetrics.current = { ...emptyAgentStateMetrics(), revision: 9_999, at: Date.now() };
+      });
+      clock += FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS;
+      expect(await bodyOf()).toEqual(before);
+    });
+
+    test("the stores named as unread are not asked for by a build", async () => {
+      workingAgent();
+      for (const collection of FILES_PROJECTION_UNREAD_STATE_COLLECTIONS) seedStore(collection);
+      const asked = new Set<string>();
+      const { query } = Database.prototype;
+      const spy = spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) {
+        const statement = query.call(this, sql);
+        // The signature itself names them, as what it leaves out.
+        if (/NOT IN/.test(sql)) return statement;
+        return new Proxy(statement, { get: (target, key) => {
+          const value = Reflect.get(target, key, target) as unknown;
+          return typeof value !== "function" ? value : (...bound: unknown[]) => {
+            for (const item of bound.flat()) if (typeof item === "string") asked.add(item);
+            return value.apply(target, bound) as unknown;
+          };
+        } });
+      } as typeof query);
+      try { await warm(); } finally { spy.mockRestore(); }
+      expect([...asked]).toEqual(expect.arrayContaining(["flows", "forge_links", "session_titles"]));
+      expect(FILES_PROJECTION_UNREAD_STATE_COLLECTIONS.filter(collection => asked.has(collection))).toEqual([]);
+    });
+
+    test.each([
+      ["an entry", () => heartbeat()],
+      ["a store nobody named here", () => seedStore("a-store-added-later")],
+      ["an operator setting", () => { fs.writeFileSync(path.join(stateDir, "operator-settings.json"), "{}"); }],
+      ["a pull request link", () => { updateForgeCache(data => { data.repositories["example/repo"] = emptyRepositoryEntry(); }); }],
+    ] as const)("%s that changed with it is built past the visible floor", async (_name, change) => {
+      const first = await warm();
+      change();
+      agentStateChurn();
+      clock += PAST_THE_FLOOR;
+      await rebuilds(first.sequence);
+    });
+
+    test("a transcript that grew with no scan yet is built past the visible floor", async () => {
+      const transcript = workingAgent();
+      const first = await warm();
+      fs.appendFileSync(transcript, `${JSON.stringify({ type: "user", timestamp: new Date().toISOString(), message: { content: [{ type: "tool_result", tool_use_id: "t1" }] } })}\n`);
+      agentStateChurn();
+      clock += PAST_THE_FLOOR;
+      await rebuilds(first.sequence);
+    });
+
+    test("a verdict that also follows the clock keeps the visible floor", async () => {
+      const transcript = workingAgent();
+      // Nothing written since the host's own launch: the verdict weighs its CPU and its age.
+      fs.writeFileSync(transcript, `${JSON.stringify({ type: "assistant", timestamp: "2020-01-01T00:00:00.000Z", message: { content: [{ type: "tool_use", id: "t1", name: "Bash" }] } })}\n`);
+      const first = await warm();
+      agentStateChurn();
+      clock += PAST_THE_FLOOR;
+      await rebuilds(first.sequence);
+    });
+  });
+
   test("without a coalescing clock every registry write rebuilds, as before", async () => {
     setFilesProjectionCoalescingForTests(null);
     const first = await warm();
@@ -1392,7 +1528,9 @@ test("production-sized SQLite registry answers cold and warm files probes beside
   /* Reported, never asserted: how fast a shared runner reads 18 000 rows says
      nothing about the route (#1761). */
   console.log(JSON.stringify({ probe: "production-sqlite-files", coldMs: Math.round(coldDuration), warmMs: Math.round(warmDuration) }));
-});
+  /* Seeding 18 000 rows and the writer child pass Bun's 5 s default on a
+     loaded runner, so the time is bounded like the file's other heavy cases. */
+}, 60_000);
 
 test("concurrent cold files reads share one scan and one projection", async () => {
   const registry = agentRegistry();
@@ -1772,8 +1910,9 @@ test("a fresh resource snapshot fences a pre-kill refresh before reading hosts",
     return payload;
   });
 
-  expect(filesFresh).toBeTrue();
+  // The system memory sample completes asynchronously before readFiles.
   for (let attempt = 0; attempt < 20 && scans < 2; attempt += 1) await Promise.resolve();
+  expect(filesFresh).toBeTrue();
   expect(scans).toBe(2);
   const payload = await payloadPromise;
   expect(resourceSettled).toBeTrue();
@@ -3969,7 +4108,7 @@ test("full and summary files representations never share ETags or cached bodies"
   expect((await fullAgain.json()).readProjection).toBeUndefined();
 });
 
-test("summary clears only attempt scaffolds while full reads retain frozen provenance", async () => {
+test("summary clears scaffolds and attempt bodies while full reads retain frozen provenance", async () => {
   const role = { roleId: "builder" as const, engine: "codex" as const, model: "model", effort: "high", access: "read-write" as const, promptScaffold: "Stage instructions" };
   const lane = buildPipeline({ id: "summary-history", task: "Task", project: "project", repoDir: "/fixture",
     srcPath: null, srcConversationId: null, now: "2026-11-03T00:00:00Z",
@@ -3990,7 +4129,12 @@ test("summary clears only attempt scaffolds while full reads retain frozen prove
     });
     const summary = await GET(request());
     const data = await summary.json();
-    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages);
+    /* The board summary (docs/design/board-cold-load-summary.md): stage
+       scaffolds have no browser reader, and an editable lane keeps its prompt. */
+    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages.map((stage: { effectiveRole: object }) => ({ ...stage, effectiveRole: { ...stage.effectiveRole, promptScaffold: null } })));
+    const { pipelineRevision } = await import("@/lib/pipelines/store");
+    expect(data.pipelines[0].boardRevision).toBe(pipelineRevision(original));
+    expect(data.pipelines[0].omitted).toEqual({ texts: true });
     expect(data.pipelines[0].runs[0].attempts[0]).toEqual({
       ...full.pipelines[0].runs[0].attempts[0], input: null, output: null,
       effectiveRole: { ...full.pipelines[0].runs[0].attempts[0].effectiveRole, promptScaffold: null },
@@ -4158,7 +4302,11 @@ test("board v2 route keeps the client's certified ETag across warm cache hits an
     for (const patch of JSON.parse(delta).deltas) applied = applyBoardDelta(applied, patch);
     expect(applied.files.find((entry: FileEntry) => entry.path === "/sessions/retained-123.jsonl").mtime).toBe(9_999);
     expect(applied).toEqual(await (await GET(request())).json());
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results"))).toEqual([]);
+    const { handoverDirectory } = await import("@/lib/scanner/filesResponseHandover");
+    const results = path.join(stateDir, "files-response-results");
+    for (const directory of [results, handoverDirectory(results)]) {
+      if (directory && fs.existsSync(directory)) expect(fs.readdirSync(directory)).toEqual([]);
+    }
   } finally {
     now.mockRestore();
     if (previousSetting === undefined) delete process.env[setting];
@@ -4336,7 +4484,7 @@ test("#1994: deltas are negotiated only within the exact summary scope that cert
   scannedFiles = retainedHistory(200);
   const global = await GET(new Request("http://127.0.0.1/api/files?view=summary"));
   const globalEtag = global.headers.get("etag")!;
-  expect(global.headers.get("vary")).toBe("accept-encoding, x-llv-files-delta, x-llv-board-protocol");
+  expect(global.headers.get("vary")).toBe("accept-encoding, cookie, authorization, sec-fetch-site, x-llv-files-delta, x-llv-board-protocol");
   const full = await GET(new Request("http://127.0.0.1/api/files"));
   const fullEtag = full.headers.get("etag")!;
   scannedFiles = retainedHistory(200, 9);

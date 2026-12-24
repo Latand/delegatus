@@ -7,6 +7,7 @@ import { WorkLinkRow } from "@/components/workLinks/WorkLinkChips";
 import { useWorkLinks, type WorkLinkTarget } from "@/components/workLinks/workLinksContext";
 import { intlLocale } from "@/components/activity/format";
 import { cleanTitle, fmtAgeSeconds } from "@/components/utils";
+import type { FullRecordRead } from "@/hooks/useFiles";
 import { useLocale } from "@/lib/i18n";
 import { workLinkUrl } from "@/lib/forge/workLinks";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -16,6 +17,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import { dayText } from "./cardFace";
 import { CardInlineText, type CardEditField } from "./CardInlineText";
 import { FinishWaitLine } from "./CardNotices";
+import { TaskReadNotice } from "./FullRecordReader";
 import { MoreGlyph } from "./kanbanGlyphs";
 import type { KanbanCard } from "./kanbanModel";
 import type { PastAttempt } from "./pipelineGraph";
@@ -33,6 +35,8 @@ import { GraphEditLine, PastAttempts, pipelineTitle, stageNames } from "./Pipeli
 export interface CardTechnicalProps {
   card: KanbanCard;
   title: string;
+  /** The read of the whole task, while the board holds only its summary row. */
+  record?: { read: FullRecordRead; retry: () => void };
   /** Events too ordinary for the news. */
   routine: number;
   /** The estimate in words, on a board whose dot opens no facts. */
@@ -101,6 +105,9 @@ function TechnicalBody({ id, ...props }: { id: string } & CardTechnicalProps) {
   const holdUrl = (task?.hold?.kind === "pr" || task?.hold?.kind === "issue") && /^\d+$/.test(task.hold.ref ?? "") && taskLinks?.repository
     ? workLinkUrl(taskLinks.repository, Number(task.hold.ref), task.hold.kind) : null;
   const helpers = card.past.filter((row) => row.kind === "helper");
+  /* What was told to an agent, and which other conversations worked, come with the whole task: one line says both are being read. */
+  const partial = Boolean(task?.omitted?.details || task?.omitted?.recorded);
+  const elsewhere = task?.omitted?.recorded ? [] : card.notLoadedRefs;
   return (
     <div id={id} className="bc-technical-body">
       {progress ? <p data-technical-progress="">{progress}</p> : null}
@@ -109,6 +116,7 @@ function TechnicalBody({ id, ...props }: { id: string } & CardTechnicalProps) {
       {task?.summary && card.description && editing?.field !== "description" ? (
         <button type="button" className="bc-text" data-describe={card.id} aria-label={t("kanban.editDescription")} onClick={() => props.onStartEdit(card, "description")}>{card.description}</button>
       ) : null}
+      {partial && props.record ? <TaskReadNotice failed={props.record.read !== "loading"} retry={props.record.retry} /> : null}
       {editingDetails ? (
         <CardInlineText field="details" draft={editing!.draft} onDraft={(draft) => props.onEditDraft(card.id, draft)} onCommit={() => props.onCommitEdit(card.id)} onCancel={() => props.onCancelEdit(card.id)} />
       ) : card.details ? (
@@ -134,8 +142,8 @@ function TechnicalBody({ id, ...props }: { id: string } & CardTechnicalProps) {
           </div>
         );
       })}
-      {helpers.length || card.notLoadedRefs.length ? (
-        <PastAttempts rows={helpers} elsewhere={card.notLoadedRefs} names={new Map(card.pipelines.map(({ pipeline }) => [pipeline.id, stageNames(t, pipeline)] as const))} nowMs={nowMs} onOpen={props.onOpenAttempt} />
+      {helpers.length || elsewhere.length ? (
+        <PastAttempts rows={helpers} elsewhere={elsewhere} names={new Map(card.pipelines.map(({ pipeline }) => [pipeline.id, stageNames(t, pipeline)] as const))} nowMs={nowMs} onOpen={props.onOpenAttempt} />
       ) : null}
       {card.mirrors.map((mirror) => (
         <button key={mirror.key} type="button" className="bc-link" data-mirror={mirror.primaryCardId} onClick={() => props.onFocusCard(mirror.primaryCardId)}>

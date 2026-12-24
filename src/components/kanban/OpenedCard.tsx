@@ -14,6 +14,7 @@ import { pipelineAnswers } from "@/components/pipelines/pipelineBlockModel";
 import { CardPrototypeButton } from "@/components/prototypeReview/PrototypeReviewButton";
 import { noteShownBesideSummary } from "@/components/tasks/TaskSummaryPanel";
 import type { WorkLinkTarget } from "@/components/workLinks/workLinksContext";
+import { useTaskRecord } from "@/hooks/useFiles";
 import { useLocale } from "@/lib/i18n";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import { taskChipTitle } from "@/lib/selection/selectedContext";
@@ -122,6 +123,8 @@ export function OpenedCard({ title, face, words, plain, answer, asked, remote, a
   const { card, editing, failedEdit, incomingEdit, nowMs } = props;
   const { t } = useLocale();
   const { task } = card;
+  /* The board summary leaves out what no closed card draws (docs/design/board-cold-load-summary.md); an opened one reads its task whole. */
+  const record = useTaskRecord(task?.id, Boolean(task?.omitted));
   const pipelines = card.pipelines.map((summary) => summary.pipeline);
   const lead = face.lane;
   const whole = taskWork(words, card, lead);
@@ -186,7 +189,7 @@ export function OpenedCard({ title, face, words, plain, answer, asked, remote, a
           <CardPrototypeButton task={task} title={title} />
         </div>
       ) : null}
-      <CardTechnical card={card} title={title} routine={routine} progress={progress} lead={lead?.summary.pipeline ?? null} editing={editing} nowMs={nowMs}
+      <CardTechnical card={card} title={title} record={record} routine={routine} progress={progress} lead={lead?.summary.pipeline ?? null} editing={editing} nowMs={nowMs}
         onStartEdit={props.onStartEdit} onEditDraft={props.onEditDraft} onCommitEdit={props.onCommitEdit} onCancelEdit={props.onCancelEdit}
         onWorkLinks={props.onWorkLinks} onPipelineMenu={props.onPipelineMenu} onOpenAttempt={props.onOpenAttempt} onFocusCard={props.onFocusCard} onOpenConversations={props.onOpenConversations} />
     </div>
