@@ -2265,7 +2265,7 @@ export class StructuredDeliveryQueue {
           if ("error" in outcome && !(outcome.error instanceof StructuredDispatchDeferredError)
             && !(outcome.error instanceof StructuredSendRefusedError) && !(outcome.error instanceof NativeQueueProtocolRefusal)
             && !(outcome.error instanceof RoleMemoryRefusal && outcome.error.message === ROLE_MEMORY_CHANGED_MESSAGE)) {
-            await this.terminalizeUnverified(p.effect.operationId, `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${failureReason(outcome.error)}`);
+            await this.settleUnanswered(p.effect.operationId, `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${failureReason(outcome.error)}`);
             stopped = true;
           } else if (await this.settleSendOutcome(p.effect, p.host, outcome, p.context) === "stop") stopped = true;
         }
@@ -3217,7 +3217,7 @@ export class StructuredDeliveryQueue {
          engine": the distinction settlement reads to decide whether a resend
          is safe. The cost is that a precondition the host refused by throwing
          reads as unverified too; one verification is the cheaper error. */
-      await this.terminalizeUnverified(effect.operationId, `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${reason}`, context.clearedRoute);
+      await this.settleUnanswered(effect.operationId, `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${reason}`, context.clearedRoute);
       /* A host that is gone takes the rest of this conversation's queue with
          it; a live one keeps draining behind the send it could not answer. */
       if (hostIsGone) return "stop";
@@ -4024,6 +4024,16 @@ export class StructuredDeliveryQueue {
     } catch {
       await this.transitionUnlessSettled(operationId, "failed", details);
     }
+  }
+
+  /** Ends a send its host never answered for. The recipient's own record may
+   * already show it arrived: a host can stop between the read and its report. */
+  private async settleUnanswered(operationId: string, reason: string, extra?: RuntimeTransitionDetails): Promise<void> {
+    const arrived = this.port.confirmedDelivery ? await readEvidenceWithin(
+      () => this.port.confirmedDelivery!(operationId), this.timing.reconcileReadMs, "host delivery evidence is unavailable") : null;
+    if (arrived?.readable && arrived.value) {
+      await this.transitionUnlessSettled(operationId, "delivered", confirmationDetails(arrived.value), { confirmedDelivery: true });
+    } else await this.terminalizeUnverified(operationId, reason, extra);
   }
 
   /** Journal failure leaves the switch's outcome unknown. Every transition,

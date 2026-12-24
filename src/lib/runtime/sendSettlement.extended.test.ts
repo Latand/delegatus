@@ -2557,6 +2557,8 @@ test.each(["throw", "timeout"] as const)("retirement during a preparation %s lea
    echoed id. These cases replay that record. */
 const LATE_TIMEOUT_REASON = "delivery was started and the structured host did not answer; whether it reached the recipient is unverified: Claude delivery confirmation timed out; outcome is uncertain";
 
+const nativeId = (ordinal: number) => ["00000000", "0000", "4000", "8000", String(ordinal).padStart(12, "0")].join("-");
+
 function queuedCommandRecords(uuid: string, text: string, at: string): string {
   return [
     { type: "queue-operation", operation: "remove", timestamp: at, sessionId: "fixture-session", reason: "absorbed_mid_turn", commandUuid: uuid },
@@ -2773,6 +2775,47 @@ test("native combined result settles original receipts with the shared turn afte
       timestamp: new Date().toISOString(), message: { role: "user", content: members[2]!.text } }) + "\n");
     expect(await readConfirmedSendEvidence(registry.readOnlySnapshot(), legacy.operationId)).toBeNull();
     expect(new FileClaudeDeliveryLedger().load(sessionId).find(state => state.entry.id === legacy.operationId)?.delivered).toBe(false);
+  } finally { active.close(); }
+});
+
+test("after a restart the transcript settles a mid-turn input that has no result, and only that input", async () => {
+  const sessionId = nativeId(50);
+  const active = fixture(sessionId, { engine: "claude", sqlite: true });
+  try {
+    const { readConfirmedSendEvidence } = await import("./confirmedSend");
+    const text = "fixture twin";
+    const members = [51, 52].map(ordinal => ({ inputUuid: nativeId(ordinal),
+      ...acceptSend(active, { text, clientMessageId: `client-arrival-${ordinal}`, operationId: `arrival-${ordinal}` }) }));
+    const ledger = new FileClaudeDeliveryLedger();
+    for (const member of members) {
+      await ledger.recordNativeIntent(sessionId, { id: member.operationId, text }, "queued-next-turn", { version: 1, sessionId,
+        writerId: nativeId(53), process: { pid: 4100, startIdentity: "4100:fixture" }, inputUuid: member.inputUuid, intent: "may-have-written" });
+      active.journal.transitionOperation(member.operationId, "delivering");
+      active.journal.transitionOperation(member.operationId, "uncertain", { reason: SEND_UNVERIFIED_REASON });
+      active.registry.recordDeliveryOutcome(member.deliveryId, "failed", SEND_UNVERIFIED_REASON, "unverified");
+    }
+    const evidence = (operationId: string) => readConfirmedSendEvidence(
+      active.registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true }), operationId);
+    const resolve = (operationId: string) => resolveSendReceipt(operationId, { registry: active.registry, client: active.client });
+    const [unread, read] = members;
+    const at = new Date(Date.now() + 1_000).toISOString();
+    const record = (value: Record<string, unknown>) => JSON.stringify({ sessionId, timestamp: at, ...value }) + "\n";
+    fs.writeFileSync(active.transcriptPath, record({ type: "queue-operation", operation: "enqueue" })
+      + record({ type: "queue-operation", operation: "remove", reason: "user_cancelled", commandUuid: read!.inputUuid, content: text })
+      + record({ type: "user", uuid: nativeId(54), message: { role: "user", content: text } }));
+    for (const member of members) {
+      expect(await evidence(member.operationId)).toBeNull();
+      expect(await resolve(member.operationId)).toMatchObject({ duplicateRisk: true, resend: "verify-first" });
+    }
+    fs.appendFileSync(active.transcriptPath, record({ type: "queue-operation", operation: "remove", reason: "absorbed_mid_turn",
+      commandUuid: read!.inputUuid, content: text }));
+    expect(await evidence(read!.operationId)).toMatchObject({ source: "claude-native-transcript", turnId: null, inputUuid: read!.inputUuid });
+    expect(await resolve(read!.operationId)).toMatchObject({ state: "delivered", duplicateRisk: false });
+    expect(active.journal.operationResult(read!.operationId)?.receipt.status).toBe("delivered");
+    expect(await evidence(unread!.operationId)).toBeNull();
+    expect(active.journal.operationResult(unread!.operationId)?.receipt.status).toBe("uncertain");
+    // The arrival names no turn owner, so the ledger still waits for a result.
+    expect(new FileClaudeDeliveryLedger().load(sessionId).map(state => state.delivered)).toEqual([false, false]);
   } finally { active.close(); }
 });
 
