@@ -59,14 +59,16 @@ export function Status({ tone, children }: { tone: Tone; children: ReactNode }) 
   return <span className="rw-status"><i aria-hidden className="rw-dot" data-tone={tone} />{children}</span>;
 }
 
-/** What a row says beside a rule's text. `level` names whose rule it is, where the place it stands in does not. */
-export function RowState({ entry, level }: { entry: PanelLocatedRule; level?: string }) {
-  const { words, since, acting, sync } = useScreen();
-  const { tone, words: state, more } = words.state(entry.rule, since, acting);
+/** What a row says beside a rule's text. `level` names whose rule it is, where the place it stands in does not. An opened rule tells its doubt itself. */
+export function RowState({ entry, level, open }: { entry: PanelLocatedRule; level?: string; open: boolean }) {
+  const { words, since, acting, sync } = useScreen(), doubtful = !!entry.rule.mark, off = sync?.excluded.has(entry.rule.id);
+  const { tone, words: state, more } = words.state(entry.rule, since, acting), told = open && doubtful;
+  if (told && !level && !off) return null;
   return <span className="rw-meta" data-rule-state={tone ?? "age"}>
-    {tone ? <Status tone={tone}>{state}</Status> : <span className="rw-age">{state}</span>}
-    {level ? <span>{level}</span> : more ? <span>{more}</span> : null}
-    {sync?.excluded.has(entry.rule.id) ? <span data-rule-sync="off">{words.t("profilePage.excluded.mark")}</span> : null}
+    {told ? null : tone ? <Status tone={tone}>{state}</Status> : <span className="rw-age">{state}</span>}
+    {more && !told && (doubtful || !level) ? <span>{more}</span> : null}
+    {level ? <span>{level}</span> : null}
+    {off ? <span data-rule-sync="off">{words.t("profilePage.excluded.mark")}</span> : null}
   </span>;
 }
 

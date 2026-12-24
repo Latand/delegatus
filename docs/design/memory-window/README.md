@@ -20,15 +20,20 @@ it while another stands over it. The reads behind it are in
 1. **The window opens on the rules in use**, one list by role.
 2. **The feed by day is its own page**, behind "Changes, removed rules and the
    curator". It says who added, reworded or removed which rule and why, with the
-   changed words marked, and holds one entry for a curator run with one undo.
+   changed words marked, and holds one entry for a curator run with one undo. A
+   rewording inside a run is shown whole. The heading counts the week the way the
+   entries do: a rule joined into another counts among those that left.
 3. **The short AI description is one step away**, beside the topics, and says
    that it is for people. It is read only when that page opens.
 4. **A rule is worth a check when it may hold private data or an agent reported
    that it misled. The curator settles it.** The rule goes first into the next
    run, which keeps, rewords or removes it and writes one line why. The window
    says what is doubtful and when the curator looks at it. After the decision
-   that line stands in the opened rule. A mark set after the last decision is a
-   new one. Nothing in the window asks a person to check a rule.
+   that line stands in the opened rule; what the decision was and when is said
+   beside the rule and in its life. While a rule stands open its doubts are said
+   there alone, and in every order of the list its row names the curator. A
+   mark set after the last decision is a new one. Nothing in the window asks a
+   person to check a rule.
 
 ## The first screen
 
@@ -60,7 +65,7 @@ into view, its other pages when it is opened, everything else when its page is.
 | Earlier wordings, return to one | In the opened rule and on its page |
 | Delete with undo | In the opened rule; the undo stands in the rule's place |
 | Curator runs, undo one, a failed run | Entries in the feed |
-| Next and last run | Beside the feed; above it on a phone |
+| Next and last run | Beside the feed; on a phone above it under "Removed and the curator" |
 | Opening on one rule from a link | The rule's page opens, in use or removed |
 | Paused by Settings | "These rules are paused" under the header, with the way to Settings |
 | Switched off for the installation | "Rules are switched off on this installation", without a button |
@@ -74,6 +79,14 @@ into view, its other pages when it is opened, everything else when its page is.
   a selection that fits its task; "in use" means that a rule can be chosen.
 - **A rule nobody applied lately is not marked.** The warning colour is left for
   a real doubt.
+- **A zero is no news.** A count of nothing goes away with its label. A project
+  that never had a rule shows one sentence and no search, choice or order.
+- **A role after "for" takes its case.** The product's own roles have a declined
+  name in the dictionary (`rulesWindow.role.*`); a role a person made is named as
+  it calls itself.
+- **The bare-element styles of this window are in the base layer.** The memory
+  profile's pages stand in the same window and are drawn with utilities, which
+  an unlayered reset would beat.
 - **An old description is not a fault.** One quiet line says which model wrote
   it, when, how many rules came since and that agents do not receive it.
 - **A removal counts at once in every number**, and its undo takes it back in all

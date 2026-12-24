@@ -54,8 +54,11 @@ function changesOf(view: SampleView, only: string | null): PanelChangeEntry[] {
     const words = { scope, id: rule.id, state: rule.state, rule: rule.rule, why: rule.why }, stored = view.scopes.flatMap(held => [...held.active, ...held.left]).find(held => held.id === rule.id)!;
     add({ ...words, did: "added", at: rule.createdAt, by: rule.stageId === "operator" || rule.stageId === "decision" ? "operator" : "agent", roleId: rule.roleId, stageId: rule.stageId,
       ...(stored.versions?.length ? { rule: stored.versions[0]!.rule, why: stored.versions[0]!.why } : {}) });
-    const before = stored.versions?.at(-1);
-    if (rule.revisedBy && before) add({ ...words, did: "reworded", at: rule.revisedBy.at, by: rule.revisedBy.by, ...(rule.revisedBy.roleId ? { roleId: rule.revisedBy.roleId } : {}), before: { rule: before.rule, why: before.why } });
+    const wordings = [...stored.versions ?? [], rule];
+    wordings.forEach(({ rule: text, why, revisedBy }, index) => {
+      const before = wordings[index - 1];
+      if (revisedBy && before) add({ ...words, rule: text, why, did: "reworded", at: revisedBy.at, by: revisedBy.by, ...(revisedBy.roleId ? { roleId: revisedBy.roleId } : {}), before: { rule: before.rule, why: before.why } });
+    });
     if (rule.state !== "active") add({ ...words, did: rule.state === "merged" ? "joined" : "removed", at: leftAt(rule), by: rule.removed?.by ?? (rule.reason === "deleted" ? "operator" : "curator"), ...(rule.reason ? { reason: rule.reason } : {}), ...(rule.counterpart ? { into: rule.counterpart } : {}), ...(rule.note ? { note: rule.note } : {}) });
   }
   for (const change of view.changes ?? []) add(change);

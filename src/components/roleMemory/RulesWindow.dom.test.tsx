@@ -1,11 +1,13 @@
 import { afterAll, beforeEach, expect, test } from "bun:test";
 import { ago, dom, level, many, pass, rule, withRules, type Mounted, type Read } from "./rulesWindow.harness";
+import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
 import type { PanelChange } from "@/lib/memory/ruleChanges";
 import type { SampleView } from "./rolePanel.fixture";
 
 const { LearnedRulesRow, LearnedRulesWindowHost } = await import("./LearnedRules");
 const { RulesWindow } = await import("./RulesWindow");
+const { levelOf, ruleWords } = await import("./ruleWords");
 beforeEach(() => setLocale("en"));
 afterAll(() => dom.happyDOM.close());
 
@@ -16,7 +18,7 @@ const sample = (project: string, more: Partial<SampleView> = {}): SampleView => 
   level(HERE(project), [...many("b", 38), rule("b_new", { createdAt: ago(1), roleId: "reviewer" }), rule("b_worded", { createdAt: ago(200), revisedBy: { by: "curator", at: ago(2) }, versions: [{ id: "v1", rule: "Rule b_worded said it otherwise.", why: "An earlier reason.", hints: [], createdAt: ago(200) }] })],
     [rule("b_gone", { state: "archived", reason: "in-code", rule: "Rule b_gone was about a webhook.", removed: { at: ago(3), by: "curator" }, where: "docs/guide.md" })]),
   level("role:*:builder", [rule("be_one")]), level(HERE(project, "reviewer"), [rule("rv_one", { roleId: "reviewer" }), rule("rv_two", { roleId: "reviewer", createdAt: ago(20) })]),
-  level(`project:${project}`, [rule("p_mark", { hints: ["sample"] as never, mark: { reasons: ["private", "misled"], at: ago(2), misled: 2 } }), rule("p_one", { createdAt: ago(90) })]),
+  level(`project:${project}`, [rule("p_mark", { hints: ["sample"] as never, misled: { count: 2, at: ago(1) }, mark: { reasons: ["private", "misled"], at: ago(1), misled: 2 } }), rule("p_one", { createdAt: ago(90) })]),
   level("machine", []),
 ], curation: { lastAt: ago(0.25), nextAt: new Date(Date.now() + 3_600_000).toISOString(), newLessons: 0, passes: [pass("pass_same")] }, ...more });
 
@@ -299,7 +301,10 @@ test("a marked rule says what is doubtful and that the curator decides; after th
   expect(screen.text('[data-rules-state="marked"]')).toBe(en("rulesWindow.chip.marked", { count: 1 }));
   await screen.press(line("p_mark") + PRESS);
   const doubt = screen.text(`${line("p_mark")} [data-rule-doubt]`);
-  expect(doubt).toContain(en("rulesWindow.doubt.private")); expect(doubt).toContain(en("rulesWindow.doubt.misled", { count: 2 }));
+  /* Each doubt and the curator stand there once: neither beside the rule nor in a row of their own. */
+  const said = (text: string) => screen.text(line("p_mark")).split(text).length - 1;
+  expect(doubt).toContain(en("rulesWindow.doubt.misled.last", { count: 2, when: en("rulesWindow.yesterday") }));
+  expect([said(en("rulesWindow.doubt.private")), said(en("rulesWindow.doubt.misled", { count: 2 })), said(en("rulesWindow.fact.misled")), said(en("rulesWindow.doubt.row"))]).toEqual([1, 1, 1, 0]);
   expect(doubt).toContain(en("rulesWindow.doubt.next", { next: "" }).split(":")[0]!);
   /* The curator has been: the mark is gone and its reason stays. */
   const held = screen.server.view.scopes.find(scope => scope.scope === "project:marks")!;
@@ -308,7 +313,28 @@ test("a marked rule says what is doubtful and that the curator decides; after th
   await screen.poll(); await screen.settle();
   expect(screen.$('[data-rules-state="marked"]')).toBeNull();
   expect(screen.$(`${line("p_mark")} [data-rule-doubt]`)).toBeNull();
-  expect(screen.text(`${line("p_mark")} [data-rule-check="keep"]`)).toContain("Names no real client.");
+  expect(screen.text(`${line("p_mark")} [data-rule-check="keep"]`)).toBe(`${en("rulesWindow.checked.keep", { when: en("rulesWindow.today") })} Names no real client.`);
+  /* A rewording is told beside the rule and in its life, so the decision is its reason alone. */
+  held.revision++;
+  held.active = held.active.map(entry => entry.id === "p_mark" ? { ...rule("p_mark"), revisedBy: { by: "curator", at: ago(0) }, check: { at: ago(0), decision: "reword", why: "It named a real client." } } : entry);
+  await screen.poll(); await screen.settle();
+  expect(screen.text(`${line("p_mark")} [data-rule-check="reword"]`)).toBe("It named a real client.");
+}));
+
+test("in every order a marked rule says that the curator will check it, beside whose rule it is", () => withRules(sample("marks-by-age"), async screen => {
+  await show(screen, "marks-by-age");
+  await screen.choose("[data-rules-order]", "oldest");
+  for (let page = 0; page < 4; page++) await screen.scroll();
+  const state = screen.text(`${line("p_mark")} [data-rule-state="doubt"]`);
+  expect(state).toContain(en("rulesWindow.doubt.row"));
+  expect(state).toContain(en("rulesWindow.shared"));
+}));
+
+test("the oldest wording still kept is called a rewording when it was one", () => withRules({ ...sample("author"), scopes: [level("project:author", [rule("p_back", { revisedBy: { by: "operator", at: ago(1), revertedTo: "v0" }, versions: [{ id: "v1", rule: "Rule p_back as the curator put it.", why: "", hints: [], createdAt: ago(60), revisedBy: { by: "curator", at: ago(2) } }] })])] }, async screen => {
+  await show(screen, "author", "p_back"); await screen.settle();
+  const life = screen.text(`${shown} [data-rule-versions]`);
+  expect(life).toContain(`${en("rulesWindow.curator")} ${en("rulesWindow.life.reworded")}`);
+  expect(life).not.toContain(en("rulesWindow.life.added"));
 }));
 
 test("rules that stand idle stay readable: a pause leads to Settings, a switched-off installation does not, and the curator rests", async () => {
@@ -349,6 +375,36 @@ test("the feed tells each change and each run once, and a run's rules past the f
   expect(screen.all('[data-run-group="reworded"] [data-run-rule]')).toHaveLength(6);
   expect(screen.busiest()).toBe(1);
 }));
+
+test("the feed counts what happened and leaves a zero out, and on a phone the curator stands above what is gone alone", () => withRules(withRun("counts"), async screen => {
+  await show(screen, "counts");
+  expect(screen.text('[data-rules-link="feed"] .rw-value')).toBe("1");
+  await screen.press('[data-rules-link="feed"]');
+  expect(screen.text(`${shown} .rw-lead h3`)).toBe(en("rulesWindow.feed.week", { changes: [en("rulesWindow.chip.new", { count: 1 }), en("rulesWindow.chip.reworded", { count: 1 }), en("rulesWindow.feed.gone", { count: 1 })].join(", ") }));
+  expect(screen.$(`${shown} [data-curator]`)).toBeNull();
+  await screen.choose(`${shown} [data-rules-kind]`, "removed");
+  expect(screen.$(`${shown} [data-curator]`)).not.toBeNull();
+}, true));
+
+test("a week without changes says so once and shows no zero", () => withRules({ ...sample("still"), scopes: [level("project:still", [rule("p_one")])], curation: { lastAt: ago(1), nextAt: null, newLessons: 0, passes: [pass("pass_late", { state: "failed", failure: "timed-out" })] } }, async screen => {
+  await show(screen, "still"); await screen.scroll();
+  expect(screen.$("[data-rules-week]")).toBeNull();
+  expect(screen.$('[data-rules-link="feed"] .rw-value')).toBeNull();
+  await screen.press('[data-rules-link="feed"]');
+  expect(screen.text(`${shown} .rw-lead h3`)).toBe(en("rulesWindow.feed.quiet"));
+  expect(screen.text("[data-curator]")).not.toContain(en("rulesWindow.curator.same"));
+  await screen.choose(`${shown} [data-rules-kind]`, "removed");
+  expect(screen.text(`${shown} .rw-lead h3`)).toBe(en("rulesWindow.feed.noneGone"));
+}));
+
+test("Ukrainian names the role a rule is for in the right case, and a role of its own as it calls itself", () => {
+  const words = ruleWords((key, params) => translate("uk", key, params), "uk"), level = (scope: string) => words.forWhom(levelOf(scope));
+  expect(words.did(change("b01", "removed", { scope: "role:garden:builder" }), "curator")).toBe("прибрав правило для\u00a0Білдера");
+  expect(words.did(change("b01", "added", { scope: "machine" }), "reviewer")).toBe("додав правило, спільне для всіх у кожному проєкті");
+  expect([level("role:garden:reviewer"), level("role:*:builder"), level("role:garden:gardener")]).toEqual(["Для\u00a0Рев'юера", "Для\u00a0Білдера в усіх проєктах", "Для\u00a0ролі «gardener»"]);
+  /* Every role the product ships has its own form. */
+  for (const role of ROLE_DEFAULTS) expect({ role: role.id, named: level(`role:garden:${role.id}`).includes("ролі «") }).toEqual({ role: role.id, named: false });
+});
 
 test("a run is undone from the feed, and says how many rules it left as they were", () => withRules(withRun("undo-run"), async screen => {
   await show(screen, "undo-run");
@@ -403,6 +459,13 @@ test("the description is read on its own page, never paid for by opening it, and
   expect(screen.$(`${shown} [data-rules-reader="builder"] [data-rules-undo="b_new"]`)).not.toBeNull();
 }));
 
+test("while a model writes, one line says so and there is nothing to press", () => withRules(sample("about-writes"), async screen => {
+  screen.server.profile = { run: { state: "running", startedAt: ago(0), errors: [] } };
+  await show(screen, "about-writes"); await screen.press('[data-rules-link="about"]');
+  expect(screen.text("[data-rules-description]")).toBe(`${en("rulesWindow.about.title")}${en("rulesWindow.about.running")}`);
+  expect(screen.$("[data-profile-summarize]")).toBeNull();
+}));
+
 test("a description that cannot be read says so and offers to try again without paying", () => withRules(sample("about-fails"), async screen => {
   screen.server.profile = 500;
   await show(screen, "about-fails"); await screen.press('[data-rules-link="about"]');
@@ -421,6 +484,10 @@ test("a topic whose rules cannot be read names itself", () => withRules(sample("
 test("a project without rules says so once and offers no description to pay for", () => withRules({ ...sample("bare"), scopes: [level("project:bare", []), level("machine", [])] }, async screen => {
   await show(screen, "bare");
   expect(screen.$("[data-rules-empty]")).not.toBeNull();
+  /* No zero, and no control that has nothing to act on. */
+  for (const idle of ["[data-rules-search]", "[data-rules-whose]", "[data-rules-order]", "[data-rules-week]"]) expect({ idle, shown: !!screen.$(idle) }).toEqual({ idle, shown: false });
+  expect(screen.text("[data-rules-window]")).not.toMatch(/\d/);
+  expect(screen.$('[data-rules-link="feed"]')).not.toBeNull();
   await screen.press('[data-rules-link="about"]');
   expect(screen.$("[data-profile-summarize]")).toBeNull();
 }));
@@ -448,6 +515,6 @@ test("every state of a rule and of a run has its words in both languages", () =>
   const reasons = ["merged", "task-specific", "stale", "in-code", "in-instructions", "no-reader", "contradicted", "problem", "budget", "deleted", "rewritten", "undone"];
   const did = ["added", "reworded", "removed", "restored", "joined", "moved", "split"];
   const keys = [...reasons.map(reason => `rulesWindow.reason.${reason}`), ...did.flatMap(verb => [`rulesWindow.did.${verb}`, `rulesWindow.did.you.${verb}`, `rulesWindow.group.${verb}`, `rulesWindow.run.${verb}`]),
-    ...["keep", "reword", "remove"].map(decision => `rulesWindow.checked.${decision}`), ...["typed", "voice", "clicked"].map(author => `rulesWindow.origin.${author}`)];
+    "rulesWindow.checked.keep", ...["typed", "voice", "clicked"].map(author => `rulesWindow.origin.${author}`)];
   for (const locale of ["en", "uk"] as const) for (const key of keys) expect(translate(locale, key as MessageKey)).not.toBe(key);
 });

@@ -34,12 +34,14 @@ export function RuleFeed({ start, to, onBack }: { start: FeedKind; to: string; o
   const broken = kind === "all" || kind === "removed" ? passes.items.filter(pass => (pass.state === "failed" || pass.state === "partial") && !pass.counts.changed && !told.has(pass.id) && rows.read && (!rows.more || last !== undefined && pass.claimedAt >= last)) : [];
   const events = [...rows.items.map(entry => ({ at: entry.at, entry })), ...broken.map(pass => ({ at: pass.endedAt ?? pass.claimedAt, pass }))].sort((a, b) => b.at.localeCompare(a.at));
   const days = [...new Set(events.map(event => dayKey(event.at)))];
-  const lead = !numbers ? t("rulesWindow.feed") : kind === "removed" ? t("rulesWindow.feed.removed", { count: numbers.removedInAll, week: numbers.removed })
-    : t("rulesWindow.feed.week", { added: t("rulesWindow.chip.new", { count: numbers.added }), reworded: t("rulesWindow.chip.reworded", { count: numbers.reworded }), removed: t("rulesWindow.chip.removed", { count: numbers.removed }) });
+  /* Only what happened is counted: a zero is no news. */
+  const week = numbers ? [numbers.added && t("rulesWindow.chip.new", { count: numbers.added }), numbers.reworded && t("rulesWindow.chip.reworded", { count: numbers.reworded }), numbers.removed && t("rulesWindow.feed.gone", { count: numbers.removed })].filter(Boolean) : [];
+  const lead = !numbers ? t("rulesWindow.feed") : kind !== "removed" ? week.length ? t("rulesWindow.feed.week", { changes: week.join(", ") }) : t("rulesWindow.feed.quiet")
+    : !numbers.removedInAll ? t("rulesWindow.feed.noneGone") : `${t("rulesWindow.feed.goneInAll", { count: numbers.removedInAll })}${numbers.removed ? t("rulesWindow.feed.goneThisWeek", { count: numbers.removed }) : ""}`;
   return <Page name="feed" start={kind}><div className="rw-feed-page">
     <Scroller name="feed" start={kind} className="rw-feed">
       <Back to={to} onBack={onBack} />
-      {phone ? <CuratorNote /> : null}
+      {phone && kind === "removed" ? <CuratorNote /> : null}
       <div className="rw-lead"><h3>{lead}</h3><Choice<FeedKind> id="kind" label={t("rulesWindow.feed.kind")} value={kind} onChange={setKind}
         options={[["all", t("rulesWindow.feed.all")], ["added", t("rulesWindow.feed.added")], ["reworded", t("rulesWindow.feed.reworded")], ["removed", t("rulesWindow.feed.removedAndCurator")]]} /></div>
       {days.map(day => { const own = events.filter(event => dayKey(event.at) === day); return <section key={day} className="rw-day"><h4>{words.day(own[0]!.at)}</h4>
@@ -124,12 +126,13 @@ function BrokenRun({ pass, at }: { pass: PanelPass; at: string }) {
 /** Who the curator is, and when it was here and comes again. */
 function CuratorNote() {
   const { words, reading, acting, phone } = useScreen(), { t } = words, { curation, numbers, scopes } = reading, failure = useFailure();
-  const passes = curation.passes.items, latest = passes[0], since = numbers?.since ?? "", week = passes.filter(pass => pass.claimedAt >= since);
+  const passes = curation.passes.items, latest = passes[0], since = numbers?.since ?? "", week = passes.filter(pass => pass.claimedAt >= since), same = week.filter(pass => pass.state === "succeeded" && !pass.counts.changed).length;
   const next = words.nextRun(curation), more = curation.passes.more && week.length === passes.length ? "+" : "", working = curation.running;
   const lines: [string, ReactNode][] = [
     [t("rulesWindow.curator.last"), curation.lastAt ? <time dateTime={curation.lastAt}>{words.when(curation.lastAt)}, {words.time(curation.lastAt)}</time> : t("rulesWindow.curator.never")],
     ...(acting ? [[t("rulesWindow.curator.next"), next ?? t(scopes.some(scope => scope.activeCount) ? "rulesWindow.curator.unknown" : "rulesWindow.curator.noRules")] as [string, ReactNode]] : []),
-    ...(week.length ? [[t("rulesWindow.curator.week"), `${week.length}${more}`], [t("rulesWindow.curator.same"), week.filter(pass => pass.state === "succeeded" && !pass.counts.changed).length]] as [string, ReactNode][] : []),
+    ...(week.length ? [[t("rulesWindow.curator.week"), `${week.length}${more}`]] as [string, ReactNode][] : []),
+    ...(same ? [[t("rulesWindow.curator.same"), same]] as [string, ReactNode][] : []),
   ];
   return <section className="rw-curator" data-curator="">
     <Face who="curator" size={phone ? 32 : 56} />

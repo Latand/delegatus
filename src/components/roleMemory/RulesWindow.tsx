@@ -85,7 +85,7 @@ export function RulesWindow({ project, focusRule, projectNames = {}, onClose }: 
         className="rw" onClickCapture={event => { pressed.current = (event.target as Element).closest("button"); /* not every browser focuses what was clicked */ }} onClick={event => event.stopPropagation()}>
         <header className="rw-head">
           <div className="rw-heading"><h2 id="rules-window-title">{t("roleMemory.row")}</h2>
-            <p data-rules-total="">{[projectDisplayName(project, projectNames[project] ?? projectNames[reading?.project ?? project]), ...(reading ? [t(acting ? "rulesWindow.inUse" : "rulesWindow.idle", { count: total })] : [])].join(" · ")}</p></div>
+            <p data-rules-total="">{[projectDisplayName(project, projectNames[project] ?? projectNames[reading?.project ?? project]), ...(total ? [t(acting ? "rulesWindow.inUse" : "rulesWindow.idle", { count: total })] : [])].join(" · ")}</p></div>
           <button type="button" data-rules-window-close="" aria-label={t("roleMemory.window.close")} onClick={onClose} className={`rw-close ${FOCUS}`}><X aria-hidden /></button>
         </header>
         {reading ? <RulesScreenContext value={{ ...screen, reading }}>

@@ -1,13 +1,14 @@
 import { roleNameById } from "@/components/builderCopy";
 import type { Locale, MessageKey, TFunction } from "@/lib/i18n";
+import { en } from "@/lib/i18n/en";
 import type { PanelRule } from "@/lib/memory/rolePanel";
 import type { PanelChange } from "@/lib/memory/ruleChanges";
 import { isCrossProjectRoleScope, scopeKind, scopeRole } from "@/lib/memory/roleScopes";
 import { isNew, isReworded, type RulesReading } from "./projectRules";
 
-/* What the learned rules window says about a rule, a change and a time. A
-   role's name comes from the role itself and is never declined, so the
-   sentences around it take it as it stands. */
+/* What the learned rules window says about a rule, a change and a time. After
+   "for" the product's own roles have a declined name in the dictionary; any
+   other role is named as it calls itself. */
 
 /** A role's id, or every role together. */
 export type Reader = string;
@@ -47,13 +48,15 @@ export function ruleWords(t: TFunction, locale: Locale) {
   /** "today", "yesterday" or "tomorrow" in the middle of a sentence, a date beyond that. */
   const when = (iso: string) => { const ago = daysAgo(iso); return ago === 0 ? t("rulesWindow.today") : ago === 1 ? t("rulesWindow.yesterday") : ago === -1 ? t("rulesWindow.tomorrow") : date(iso); };
   const roleName = (id: string) => roleNameById(t, id);
+  /** The role as it stands after "for": "the Builder", "Білдера". */
+  const ofRole = (id: string) => { const key = `rulesWindow.role.${id}`; return key in en && id !== "other" ? t(key as MessageKey) : t("rulesWindow.role.other", { role: roleName(id) }); };
   const readerName = (reader: Reader) => reader === EVERYONE ? t("rulesWindow.shared") : roleName(reader);
   const reachName = (reach: Reach) => t(`rulesWindow.reach.${reach}`);
   const whoName = (who: Who) => who === "you" ? t("rulesWindow.you") : who === "curator" ? t("rulesWindow.curator") : who === "server" ? "Delegatus" : roleName(who);
   const levelName = (level: Level) => `${readerName(level.reader)}, ${reachName(level.reach)}`;
   /** "for the Builder", "shared by all": what follows the name of who changed a rule. */
   const forWhom = ({ reader, reach }: Level) => reader === EVERYONE ? t(reach === "here" ? "rulesWindow.for.all" : "rulesWindow.for.allEverywhere")
-    : t(reach === "here" ? "rulesWindow.for.role" : reach === "everywhere" ? "rulesWindow.for.roleEverywhere" : "rulesWindow.for.public", { role: roleName(reader) });
+    : t(reach === "here" ? "rulesWindow.for.role" : reach === "everywhere" ? "rulesWindow.for.roleEverywhere" : "rulesWindow.for.public", { role: ofRole(reader) });
   /** Said after a verb: "changed by the curator", "changed by you". */
   const by = (key: "added" | "changed", who: Who) => who === "you" || who === "curator" ? t(`rulesWindow.${key}.${who}`) : t(`rulesWindow.${key}.role`, { role: whoName(who) });
   const age = (iso: string) => {
@@ -65,7 +68,9 @@ export function ruleWords(t: TFunction, locale: Locale) {
     return t("rulesWindow.age.years", { count: Math.round(days / 365) });
   };
   const reason = (rule: { state: string; reason?: string | null }) => t(rule.state === "merged" || rule.reason === "duplicate" ? "rulesWindow.reason.merged" : `rulesWindow.reason.${rule.reason ?? "stale"}` as MessageKey);
-  const doubt = (mark: NonNullable<PanelRule["mark"]>, which = mark.reasons[0]) => which === "misled" ? t("rulesWindow.doubt.misled", { count: mark.misled ?? 1 }) : t("rulesWindow.doubt.private");
+  /** What is doubtful about a rule; `last` adds when agents were last misled. */
+  const doubt = (mark: NonNullable<PanelRule["mark"]>, which = mark.reasons[0], last?: string) => which !== "misled" ? t("rulesWindow.doubt.private")
+    : t(last ? "rulesWindow.doubt.misled.last" : "rulesWindow.doubt.misled", { count: mark.misled ?? 1, ...(last ? { when: when(last) } : {}) });
   return {
     t, locale, time, date, when, readerName, reachName, whoName, levelName, by, reason, doubt, sentence,
     shortDate: (iso: string) => said(iso, { day: "numeric", month: "short" }),
@@ -79,7 +84,7 @@ export function ruleWords(t: TFunction, locale: Locale) {
     did: (change: PanelChange, who: Who) => {
       const level = levelOf(change.scope), verb = t(`rulesWindow.did.${who === "you" ? "you." : ""}${change.did}`);
       if (who === level.reader && level.reach === "here") return `${verb} ${t("rulesWindow.for.itself")}`;
-      return `${verb}${level.reader === EVERYONE ? ", " : t("rulesWindow.for.join")}${forWhom(level)}`;
+      return `${verb}${level.reader === EVERYONE ? ", " : " "}${forWhom(level)}`;
     },
     /** The one thing a row says about a rule: a state with its dot and who caused it, or only its age. */
     state: (rule: PanelRule, since: string, acting: boolean): { tone: Tone | null; words: string; more?: string } => {
@@ -98,7 +103,6 @@ export function ruleWords(t: TFunction, locale: Locale) {
     applied: (used: { count: number; at: string } | undefined) => used ? t("rulesWindow.applied", { when: when(used.at), count: used.count }) : t("rulesWindow.applied.never"),
     /** When the curator reads the rules next, as the end of a sentence; empty while that is not known. */
     nextRun: ({ nextAt, running }: RulesReading["curation"]) => running ? t("rulesWindow.next.running") : !nextAt ? null : Date.parse(nextAt) <= Date.now() + 60_000 ? t("rulesWindow.next.soon") : t("rulesWindow.next.at", { when: when(nextAt), time: time(nextAt) }),
-    checked: (check: NonNullable<PanelRule["check"]>) => t(`rulesWindow.checked.${check.decision}`, { when: when(check.at) }),
   };
 }
 export type RuleWords = ReturnType<typeof ruleWords>;

@@ -22,10 +22,10 @@ export function RulesAbout({ project, revision, to, onBack }: { project: string;
     <section data-rules-description="" aria-busy={running || !loaded && count > 0}>
       <h3>{t("rulesWindow.about.title")}</h3>
       {written ? <><p className="rw-prose"><b>{written.answer.headline}</b></p><p className="rw-prose">{written.answer.text}</p><p className="rw-note">{note(written)}</p></>
-        : <p className="rw-prose">{t(!count ? "rulesWindow.empty" : !loaded ? "memoryProfile.reading" : running ? "rulesWindow.about.running" : "rulesWindow.about.none")}</p>}
+        : running && count ? null : <p className="rw-prose">{t(!count ? "rulesWindow.empty" : !loaded ? "memoryProfile.reading" : "rulesWindow.about.none")}</p>}
       {code && !running ? <p role="alert" className="rw-failed">{t(code === "account" ? "memoryProfile.errorAccount" : code === "size" ? "memoryProfile.errorSize" : "memoryProfile.error")}</p> : null}
-      {running ? <p role="status" className="rw-note">{t("memoryProfile.loading")}</p> : null}
-      {count && loaded && acting ? <button type="button" data-profile-summarize="" disabled={running} onClick={() => void summarize()} className={BUTTON}>{t(running ? "memoryProfile.summarizing" : written ? "rulesWindow.about.again" : "rulesWindow.about.write")}</button> : null}
+      {running && count ? <p role="status" className="rw-prose">{t("rulesWindow.about.running")}</p> : null}
+      {count && loaded && acting && !running ? <button type="button" data-profile-summarize="" onClick={() => void summarize()} className={BUTTON}>{t(written ? "rulesWindow.about.again" : "rulesWindow.about.write")}</button> : null}
     </section>
     {topics.length ? <section className="rw-topics"><h3>{t("rulesWindow.about.topics")}</h3><Topics part={written!} /></section> : null}
     {parts.length ? <section className="rw-topics" data-rules-parts=""><h3>{t("rulesWindow.about.levels")}</h3>{parts.map(({ scope, summary }) => { const level = levelOf(scope), shown = open === scope; return <div key={scope} className="rw-part" data-open={shown ? "" : undefined}>

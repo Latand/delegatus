@@ -95,7 +95,7 @@ function RuleLine({ entry, query, leveled: named, open, onPress }: { entry: Pane
     <button type="button" aria-expanded={open} onClick={onPress} className={`rw-press ${FOCUS}`}>
       {named ? <Face who={level.reader} size={18} /> : null}
       <span className="rw-text"><span lang="en"><Found query={query}>{entry.rule.rule}</Found></span></span>
-      <RowState entry={entry} {...(named ? { level: words.forWhom(level) } : {})} />
+      <RowState entry={entry} open={open} {...(named ? { level: words.forWhom(level) } : {})} />
     </button>
     {open ? <OpenedRule entry={entry} placed={!named} /> : null}
   </article>;
@@ -152,6 +152,8 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
   const { open, line } = useLines(query);
   const readers = leveled(scopes), chosen = readers.find(held => held.reader === whose);
   const total = scopes.reduce((sum, scope) => sum + scope.activeCount, 0);
+  /* A project that never had a rule has nothing to search, narrow or order. */
+  const bare = !total && !removed && !numbers?.removedInAll;
   const flat = query ? order === "role" ? "oldest" : order : order === "role" ? null : order;
   const targets = chosen ? REACHES.flatMap(reach => reach !== "install" && chosen.scopes[reach] ? [chosen.scopes[reach].scope] : []) : [undefined];
 
@@ -210,16 +212,18 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
     </Seen>;
   };
 
-  const chip = (which: State, count: number, key: "new" | "reworded" | "marked") => count || only === which ? <button type="button" data-rules-state={which} aria-pressed={only === which} onClick={() => { forget(); setOnly(only === which ? null : which); }} className={`rw-state ${FOCUS}`}>
+  const chip = (which: State, count: number, key: "new" | "reworded" | "marked") => count || only === which ? <button key={which} type="button" data-rules-state={which} aria-pressed={only === which} onClick={() => { forget(); setOnly(only === which ? null : which); }} className={`rw-state ${FOCUS}`}>
     <span><Status tone={which === "marked" ? "doubt" : which}>{whose ? t(`rulesWindow.chip.${key}.some`) : t(`rulesWindow.chip.${key}`, { count })}</Status></span></button> : null;
   const find = <SearchField value={typed} onChange={value => { forget(); setTyped(value); }} label={t("rulesWindow.search")} />;
   const about = <LinkLine id="about" onOpen={() => go({ at: "about" })}>{t("rulesWindow.link.about")}</LinkLine>;
   const foot = <nav className="rw-foot" aria-label={t("rulesWindow.more")}>
-    <LinkLine id="feed" onOpen={() => go({ at: "feed", kind: "all" })}>{t("rulesWindow.link.feed")}</LinkLine>
-    {phone ? null : about}
+    <LinkLine id="feed" value={numbers?.removedInAll || undefined} onOpen={() => go({ at: "feed", kind: "all" })}>{t("rulesWindow.link.feed")}</LinkLine>
+    {phone && !bare ? null : about}
     <ProfileEntry profile={profile} onOpen={onProfile} />
   </nav>;
   const orders: (readonly [Order, string])[] = [...(query ? [] : [["role", t("rulesWindow.order.role")] as const]), ["oldest", t("rulesWindow.order.oldest")], ["newest", t("rulesWindow.order.newest")]];
+
+  const week = numbers ? [chip("new", numbers.added, "new"), chip("reworded", numbers.reworded, "reworded"), numbers.removed ? <button key="removed" type="button" data-rules-week-removed="" onClick={() => go({ at: "feed", kind: "removed" })} className={`rw-state ${FOCUS}`}><span>{whose ? t("rulesWindow.chip.removed.some") : t("rulesWindow.chip.removed", { count: numbers.removed })}<ChevronRight aria-hidden /></span></button> : null].filter(Boolean) : [];
 
   const body = () => {
     if (flat) {
@@ -253,15 +257,14 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
   };
 
   return <Page name="rules" start={`${query}|${whose}|${only}|${order}`}>
-    {phone ? <div className="rw-pinned">{find}</div> : null}
-    <div className="rw-bar">
+    {phone && !bare ? <div className="rw-pinned">{find}</div> : null}
+    {bare ? null : <div className="rw-bar">
       {phone ? null : find}
       <WhoseChoice readers={readers.filter(held => held.reader === EVERYONE || holds(held))} value={whose} onChange={value => { forget(); setWhose(value); }} />
       <Choice<Order> id="order" label={t("rulesWindow.order")} value={flat ?? "role"} onChange={value => { forget(); setOrder(value); }} options={orders} />
-      {numbers ? <div className="rw-states"><div data-rules-week=""><span>{t("rulesWindow.week")}</span>{chip("new", numbers.added, "new")}{chip("reworded", numbers.reworded, "reworded")}
-        <button type="button" data-rules-week-removed="" onClick={() => go({ at: "feed", kind: "removed" })} className={`rw-state ${FOCUS}`}><span>{whose ? t("rulesWindow.chip.removed.some") : t("rulesWindow.chip.removed", { count: numbers.removed })}<ChevronRight aria-hidden /></span></button></div>
-        {chip("marked", numbers.marked, "marked")}{phone ? about : null}</div> : phone ? <div className="rw-states">{about}</div> : null}
-    </div>
+      {week.length || numbers?.marked || only || phone ? <div className="rw-states">{week.length ? <div data-rules-week=""><span>{t("rulesWindow.week")}</span>{week}</div> : null}
+        {numbers ? chip("marked", numbers.marked, "marked") : null}{phone ? about : null}</div> : null}
+    </div>}
     <Scroller name="rules" className="rw-list" start={`${query}|${whose}|${only}|${order}`}>
       {body()}
       {phone ? foot : null}

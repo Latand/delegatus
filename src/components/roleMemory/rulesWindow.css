@@ -7,11 +7,12 @@
 
 .rw-backdrop { position: fixed; inset: 0; display: flex; justify-content: center; align-items: center; padding: 0 24px; background: rgb(0 0 0 / 0.4); }
 .rw { display: flex; flex-direction: column; width: 100%; max-width: 1120px; height: min(820px, 90dvh); overflow: hidden; border: 1px solid var(--color-border); border-radius: var(--radius-surface); background: var(--color-canvas); box-shadow: var(--shadow-2); color: var(--color-primary); font: 400 var(--text-body) / 19px var(--font-sans); outline: none; overflow-wrap: anywhere; }
-.rw :where(h2, h3, h4, h5, p, ol, ul, dl, dd, dt) { margin: 0; padding: 0; }
-.rw :where(ol, ul) { list-style: none; }
-.rw :where(h2, h3, h4, h5) { font-weight: 600; }
-.rw :where(small) { font-size: var(--text-ui); line-height: 16px; color: var(--color-muted); }
-.rw :where(b) { font-weight: 600; }
+/* Bare elements stay in the base layer: the memory profile's pages stand in this
+   window too, and their utilities must win over anything said here. */
+@layer base {
+  .rw :where(h2, h3, h4, h5, b) { font-weight: 600; }
+  .rw :where(small) { font-size: var(--text-ui); line-height: 16px; color: var(--color-muted); }
+}
 .rw mark { color: inherit; background: var(--color-warning-soft); border-radius: 3px; box-shadow: 0 0 0 2px var(--color-warning-soft); }
 .rw ins { text-decoration: none; background: var(--color-diff-add-soft); border-radius: 3px; padding-block: 1px; }
 .rw del { color: var(--color-muted); text-decoration: line-through; }
@@ -40,7 +41,7 @@
 .rw-off ~ .rw-bar { padding-top: 14px; }
 .rw-alert { flex: none; padding: 8px 28px; color: var(--color-danger); }
 .rw-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; padding: 4px 0; color: var(--color-danger); }
-.rw-failed button { min-height: 32px; padding: 0 4px; border-radius: 6px; font-weight: 600; color: var(--color-accent); text-decoration: underline; text-underline-offset: 2px; }
+.rw-failed button { min-height: 32px; margin-inline: -4px; padding: 0 4px; border-radius: 6px; font-weight: 600; color: var(--color-accent); text-decoration: underline; text-underline-offset: 2px; }
 
 /* ── Shared marks ───────────────────────────────────────────────────────── */
 
@@ -150,6 +151,8 @@
 .rw-topic h3 { padding: 6px 0; font-size: var(--text-title); line-height: 20px; }
 .rw-topic h3 span { font-size: var(--text-ui); font-weight: 400; color: var(--color-muted); }
 .rw-topic .rw-prose { max-width: 640px; }
+/* What a level says instead of its rules starts where their text does. */
+.rw-rules > :is(.rw-failed, .rw-more-note) { padding-inline: 10px; }
 /* Rows on their way keep the room they will take. */
 .rw-wait span { display: block; height: 12px; margin: 10px 218px 16px 10px; border-radius: 4px; background: var(--color-sunken); }
 
@@ -173,7 +176,7 @@
 .rw-facts [data-rule-doubt] { display: grid; justify-items: start; }
 .rw-facts [data-rule-doubt] .rw-status { color: var(--color-primary); }
 .rw-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 12px; }
-.rw-quiet { min-height: 36px; padding: 0 4px; border-radius: 6px; font-size: var(--text-ui); font-weight: 600; color: var(--color-secondary); text-decoration: underline; text-underline-offset: 3px; }
+.rw-quiet { min-height: 36px; margin-inline: -4px; padding: 0 4px; border-radius: 6px; font-size: var(--text-ui); font-weight: 600; color: var(--color-secondary); text-decoration: underline; text-underline-offset: 3px; }
 .rw-quiet:disabled { opacity: 0.45; }
 
 .rw-life { margin-top: 18px; }
@@ -212,6 +215,8 @@
 .rw-run-undo button { flex: none; }
 .rw-touched { display: block; width: 100%; padding: 4px 0; border-radius: 4px; color: var(--color-secondary); text-align: left; }
 .rw-touched > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+/* A changed wording is shown whole: a change cut in the middle reads as all of it. */
+[data-run-group="reworded"] .rw-touched > span { display: block; }
 .rw-touched small { display: block; }
 .rw-touched small > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 @media (hover: hover) { .rw-touched:hover > span { text-decoration: underline; text-decoration-color: var(--color-strong); text-underline-offset: 3px; } }
@@ -308,8 +313,8 @@
 .rw[data-phone] .rw-bar > .rw-choice { flex: 1 1 146px; }
 .rw[data-phone] .rw-menu { top: 52px; left: 16px; right: 16px; width: auto; }
 .rw[data-phone] .rw-menu button { min-height: 44px; }
-.rw[data-phone] .rw-menu button { grid-template-columns: 26px minmax(0, 1fr) 76px 76px; }
-.rw[data-phone] .rw-menu > p { grid-template-columns: 1fr 76px 76px; }
+.rw[data-phone] .rw-menu button { grid-template-columns: 26px minmax(0, 1fr) 76px 86px; }
+.rw[data-phone] .rw-menu > p { grid-template-columns: 1fr 76px 86px; }
 .rw[data-phone] .rw-states { flex: 0 0 100%; flex-wrap: wrap; justify-content: space-between; gap: 0; margin: 0; }
 .rw[data-phone] .rw-states > div { flex: 0 0 100%; justify-content: space-between; font-size: var(--text-ui); }
 .rw[data-phone] .rw-states > div > span { margin: 0; }
@@ -336,7 +341,7 @@
 .rw[data-phone] .rw-meta > span ~ span { padding-left: 0; line-height: 18px; }
 .rw[data-phone] .rw-wait span { margin: 8px 40px 14px 0; }
 .rw[data-phone] .rw-none { padding: 0 0 8px; }
-.rw[data-phone] .rw-also { padding: 0; }
+.rw[data-phone] :is(.rw-also, .rw-rules > :is(.rw-failed, .rw-more-note)) { padding-inline: 0; }
 .rw[data-phone] .rw-opened { padding: 4px 8px 12px; }
 .rw[data-phone] .rw-facts > div { grid-template-columns: 116px minmax(0, 1fr); }
 .rw[data-phone] .rw-facts dt { line-height: 19px; }
@@ -363,8 +368,12 @@
 .rw[data-phone] .rw-column { padding: 4px 16px; }
 .rw[data-phone] .rw-part > div { padding-left: 0; }
 
-/* The smallest phones: the week stays in one line. */
+/* The smallest phones: the week's name stands over its numbers. */
 @media (max-width: 359px) {
+  .rw[data-phone] .rw-states > div { flex-wrap: wrap; padding-top: 6px; }
+  .rw[data-phone] .rw-states > div > span { flex: 0 0 100%; }
   .rw[data-phone] .rw-state > span { padding: 0 4px; }
   .rw[data-phone] .rw-state svg { display: none; }
+  .rw[data-phone] .rw-states .rw-state { margin-left: -4px; }
+  .rw[data-phone] .rw-menu { left: 8px; right: 8px; }
 }

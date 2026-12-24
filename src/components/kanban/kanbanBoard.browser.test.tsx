@@ -49,7 +49,8 @@ import { seatTickSettingsCardText } from "@/lib/monitor/cards";
 import { autoRotationCardNotice, type AutoRotationAttempt } from "@/lib/monitor/seatAutoRotation";
 import { measureStageChain, stageChainFailures, wideStageChainFailures, type StageChainLane as Lane } from "@/components/pipelines/stageChainMeasure";
 import { pressedView, rolePanelAnswer, type SampleRule, type SampleView } from "@/components/roleMemory/rolePanel.fixture";
-import type { PanelChange } from "@/lib/memory/ruleChanges";
+import type { PanelChange, PanelChangeEntry } from "@/lib/memory/ruleChanges";
+import type { PanelNumbers } from "@/lib/memory/rulePanelLists";
 import { sampleMemory, sampleRule, sampleScope } from "@/lib/memory/profile.fixture";
 import { createProfileService } from "@/lib/memory/profileService";
 import type { MemoryProfileView, ProfileRow } from "@/lib/memory/profileTypes";
@@ -5193,6 +5194,13 @@ const measureMemoryWindow = ({ touch, define, ruleView, scope: whole }: { touch:
     for (const { element } of texts) if (pageRoot.contains(element) && !element.closest("[data-settings-details]") && /(^|[\s:· ])0$/.test((element.textContent ?? "").trim())) say("zeros", name(element));
     const column = document.querySelector("[data-profile-column]")!.getBoundingClientRect(), primary = document.querySelector("[data-profile-primary]")?.getBoundingClientRect();
     if (column.width > 640.5) say("column", `${Math.round(column.width)}`);
+    /* One left edge: the heading, the explanation, every row and the opened details start on it, a dot before its words included (a row's dot is its button's sibling); no dot stands on a letter. */
+    const edge = column.left + (touch ? 16 : 20), dots = [...pageRoot.querySelectorAll("[data-settings-dot] > span")].filter(reachable).map((dot) => dot.getBoundingClientRect()).filter((box) => box.width > 0);
+    for (const part of pageRoot.querySelectorAll("h3, [data-profile-explain], [data-profile-go], [data-profile-later], [data-settings-details-toggle], [data-settings-details]")) {
+      const starts = [...texts.filter(({ element }) => part.contains(element)).flatMap(({ rects }) => rects), ...[...(part.closest("[data-settings-unit]") ?? part).querySelectorAll("[data-settings-dot] > span")].map((dot) => dot.getBoundingClientRect()).filter((box) => box.width > 0)].map((rect) => rect.left);
+      if (starts.length && Math.abs(Math.min(...starts) - edge) > 1) say("edge", `${name(part)} starts at ${Math.round(Math.min(...starts))}, the page at ${Math.round(edge)}`);
+    }
+    for (const dot of dots) for (const rect of flat) if (pageRoot.contains(rect.element) && dot.left < rect.right && dot.right + 2 > rect.left && dot.top < rect.bottom && dot.bottom > rect.top) say("edge", `a dot stands on ${name(rect.element)}`);
     if (!touch && primary && Math.abs(primary.right - (column.right - 20)) > 1) say("column", `primary ends at ${Math.round(primary.right)}, the column at ${Math.round(column.right - 20)}`);
   }
   return out;
@@ -5218,33 +5226,39 @@ describe("learned rules window", () => {
   const made = (id: string, rule: string, extra: Partial<SampleRule> = {}): SampleRule => ({ ...sampleRule(id, rule), why: "A review found the gap after the work was called finished.", roleId: "builder", stageId: "build", createdAt: ago(60), changedAt: ago(60), curatedAt: ago(2), ...extra });
   const level = (scope: string, active: SampleRule[], left: SampleRule[] = [], more: Partial<ScopeView> = {}): ScopeView => ({ ...sampleScope(scope, active), left, ...(scope.startsWith("swarm:") ? { kind: "swarm" as const, roleId: scope.split(":")[1]! } : {}), ...more });
   const BEFORE = "Delete the build cache first. Ordinary tests may keep it.", AFTER = "Delete the build cache and start from an empty folder; ordinary tests skip this step.";
+  /* One coherent week. The curator reads the rules every six hours or so; what it changed, it changed in a run, and a rule leaves once. */
+  const BIG = 1.1, QUIET = 0.15, FRESH = 0.05, OLDER = 9;
+  /** What the big run reworded, by rule: the wording before it. The first change is longer than two lines. */
+  const REWORDED: Record<string, string> = { "b-6": "Compare a slow page with the main branch before calling it slower, and write into the issue which build each of the two numbers came from and when it was taken.",
+    "b-3": "Keep a fixture's clock fixed.", "b-4": "Close a browser by its name once the frames are drawn.", "b-5": "Quote the name of the failing file in the report." };
   const counts = { calls: 1, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 };
-  const change = (id: string, did: PanelChange["did"], rule: string, extra: Partial<PanelChange> = {}): PanelChange => ({ did, at: ago(1.1), by: "curator", scope: "role:garden:builder", id, state: "active", rule, why: "A review found the gap after the work was called finished.", ...extra });
+  const change = (id: string, did: PanelChange["did"], rule: string, extra: Partial<PanelChange> = {}): PanelChange => ({ did, at: ago(BIG), by: "curator", scope: "role:garden:builder", id, state: "active", rule, why: "A review found the gap after the work was called finished.", ...extra });
   type Kind = "full" | "decided" | "empty" | "paused" | "off" | "many";
   const viewOf = (kind: Kind): SampleView => {
     const builder = "role:garden:builder";
-    const marked = made("p-mark", "Send the weekly bed plan to the list the greenhouse desk keeps, and name the desk in the subject.", { roleId: "orchestrator", createdAt: ago(24), changedAt: ago(24), applied: { count: 6, at: ago(3) }, misled: { count: 2, at: ago(1) },
-      ...(kind === "decided" ? { check: { at: ago(0.1), decision: "reword", why: "It named a real list; the kind of the list is enough." }, revisedBy: { by: "curator", at: ago(0.1) }, versions: [{ id: "p-mark-1", rule: "Send the weekly bed plan to the north desk list, and name the desk in the subject.", why: "A plan went to the old desk.", hints: [], createdAt: ago(24) }] }
-        : { hints: ["email_address"] as RuleView["hints"], mark: { reasons: ["private", "misled"], at: ago(1), misled: 2 } }) });
-    const worded = made("b-worded", AFTER, { createdAt: ago(40), changedAt: ago(2), tasks: 3, applied: { count: 14, at: ago(0.2) }, revisedBy: { by: "curator", at: ago(2) },
-      versions: [{ id: "w1", rule: "Delete the build cache.", why: "A stale cache hid a missing file.", hints: [], createdAt: ago(40) }, { id: "w2", rule: BEFORE, why: "A stale cache hid a missing file.", hints: [], createdAt: ago(12), revisedBy: { by: "agent", at: ago(12), roleId: "reviewer" } }] });
-    const gone = [made("x-code", "Bind the preview server to the loopback address.", { state: "archived", reason: "in-code", removed: { at: ago(3), by: "curator" }, where: "src/server/listen.ts", createdAt: ago(80) }), made("x-mine", "Sort plant tables by the date they were sown.", { state: "archived", reason: "deleted", removed: { at: ago(1), by: "operator" }, createdAt: ago(30) }),
-      made("x-merged", "Test the page of a list that has nothing on it.", { state: "merged", removed: { at: ago(4), by: "curator" }, mergedInto: "b-7", createdAt: ago(50) }), ...["Water the seedling tables first.", "Ask for the harvest sheet by its week.", "Keep one lamp plan per greenhouse."].map((text, index) => made(`x-old${index}`, text, { state: "archived", reason: (["stale", "no-reader", "problem"] as const)[index]!, removed: { at: ago(9 + index * 6), by: "curator" }, createdAt: ago(100) }))];
-    const runs = { big: [change("b-worded", "reworded", AFTER, { before: { rule: BEFORE, why: "" } }), ...ONE.slice(3, 7).map((rule, index) => change(`b-${index + 3}`, "reworded", rule, { before: { rule: rule.replace(/ (by|when|in|with) .*/u, "."), why: "" } })),
-      change("b-7", "joined", "Test the page of a list that has nothing on it.", { into: { id: "b-7", rule: ONE[7]! } }), change("x-code", "removed", "Bind the preview server to the loopback address.", { state: "archived", reason: "in-code", note: "The server refuses any other address now." }), change("x-old0", "removed", "Water the seedling tables first.", { state: "archived", reason: "stale" })] };
-    const curation: SampleView["curation"] = { lastAt: ago(kind === "decided" ? 0.1 : 1.1), nextAt: new Date(NOW.getTime() + 2.5 * 3_600_000).toISOString(), newLessons: 0, passes: [
-      ...(kind === "decided" ? [{ id: "fresh", state: "succeeded" as const, claimedAt: ago(0.1), endedAt: ago(0.1), failure: null, counts: { ...counts, changed: 1, rewritten: 1 } }] : []),
-      { id: "quiet", state: "succeeded", claimedAt: ago(0.6), endedAt: ago(0.6), failure: null, counts }, { id: "big", state: "succeeded", claimedAt: ago(1.1), endedAt: ago(1.1), failure: null, counts: { ...counts, changed: 8, rewritten: 5, merged: 1, archived: 2 } },
-      { id: "broken", state: "failed", claimedAt: ago(2.2), endedAt: ago(2.2), failure: "timed-out", counts }] };
+    const marked = made("p-mark", "Send the weekly bed plan to the list the greenhouse desk keeps, and name the desk in the subject.", { roleId: "orchestrator", createdAt: ago(24), changedAt: ago(24), applied: { count: 6, at: ago(3) }, misled: { count: 2, at: ago(0.1) },
+      ...(kind === "decided" ? { check: { at: ago(FRESH), decision: "reword", why: "It named a real list; the kind of the list is enough." }, revisedBy: { by: "curator", at: ago(FRESH) }, versions: [{ id: "p-mark-1", rule: "Send the weekly bed plan to the north desk list, and name the desk in the subject.", why: "A plan went to the old desk.", hints: [], createdAt: ago(24) }] }
+        : { hints: ["email_address"] as RuleView["hints"], mark: { reasons: ["private", "misled"], at: ago(0.1), misled: 2 } }) });
+    const worded = made("b-worded", AFTER, { createdAt: ago(40), changedAt: ago(2), tasks: 3, applied: { count: 14, at: ago(0.2) }, why: "A folder left from another branch hid a missing file until the release build.", revisedBy: { by: "agent", at: ago(2), roleId: "reviewer" },
+      versions: [{ id: "w1", rule: "Delete the build cache.", why: "A stale cache hid a missing file.", hints: [], createdAt: ago(40) }, { id: "w2", rule: BEFORE, why: "A stale cache hid a missing file.", hints: [], createdAt: ago(12), revisedBy: { by: "agent", at: ago(12), roleId: "architect" } }] });
+    const gone = [made("x-code", "Bind the preview server to the loopback address.", { state: "archived", reason: "in-code", note: "The server refuses any other address now.", removed: { at: ago(BIG), by: "curator" }, where: "src/server/listen.ts", createdAt: ago(80) }), made("x-mine", "Sort plant tables by the date they were sown.", { state: "archived", reason: "deleted", removed: { at: ago(1), by: "operator" }, createdAt: ago(30) }),
+      made("x-merged", "Test the page of a list that has nothing on it.", { state: "merged", removed: { at: ago(BIG), by: "curator" }, mergedInto: "b-7", createdAt: ago(50) }), ...["Water the seedling tables first.", "Ask for the harvest sheet by its week.", "Keep one lamp plan per greenhouse."].map((text, index) => made(`x-old${index}`, text, { state: "archived", reason: (["stale", "no-reader", "problem"] as const)[index]!, removed: { at: ago(index ? OLDER : BIG), by: "curator" }, createdAt: ago(100) }))];
+    const left = (id: string, did: PanelChange["did"], at = BIG) => { const held = gone.find(rule => rule.id === id)!; return change(id, did, held.rule, { at: ago(at), state: held.state, ...(held.reason ? { reason: held.reason } : {}), ...(held.note ? { note: held.note } : {}), ...(held.mergedInto ? { into: { id: held.mergedInto, rule: ONE[7]! } } : {}) }); };
+    const runs = { big: [left("x-merged", "joined"), ...Object.entries(REWORDED).map(([id, before]) => change(id, "reworded", ONE[Number(id.slice(2))]!, { before: { rule: before, why: "" } })), left("x-code", "removed"), left("x-old0", "removed")], older: [left("x-old1", "removed", OLDER), left("x-old2", "removed", OLDER)] };
+    const latest = kind === "decided" ? FRESH : QUIET;
+    const curation: SampleView["curation"] = { lastAt: ago(latest), nextAt: ago(latest - 0.25), newLessons: 0, passes: [
+      ...(kind === "decided" ? [{ id: "fresh", state: "succeeded" as const, claimedAt: ago(FRESH), endedAt: ago(FRESH), failure: null, counts: { ...counts, changed: 1, rewritten: 1 } }] : []),
+      { id: "quiet", state: "succeeded", claimedAt: ago(QUIET), endedAt: ago(QUIET), failure: null, counts }, { id: "big", state: "succeeded", claimedAt: ago(BIG), endedAt: ago(BIG), failure: null, counts: { ...counts, changed: 7, rewritten: 4, merged: 1, archived: 2 } },
+      { id: "broken", state: "failed", claimedAt: ago(2.2), endedAt: ago(2.2), failure: "timed-out", counts }, { id: "older", state: "succeeded", claimedAt: ago(OLDER), endedAt: ago(OLDER), failure: null, counts: { ...counts, changed: 2, archived: 2 } }] };
     if (kind === "empty") return { project: "garden", enabled: true, scopes: [level("project:garden", []), level("machine", [])], curation: { lastAt: null, nextAt: null, newLessons: 0, passes: [] } };
-    if (kind === "many") return { project: "garden", enabled: true, curation, scopes: [
+    if (kind === "many") return { project: "garden", enabled: true, curation: { ...curation, passes: curation.passes.filter(pass => !pass.counts.changed) }, scopes: [
       level("project:garden", Array.from({ length: 40 }, (_, index) => made(`m-${index}`, ONE[index % ONE.length]!, { roleId: null, createdAt: ago(8 + index * 5) })), [], { chars: 13_100 }),
       ...["builder", "reviewer", "architect", "orchestrator", "merger", "maintainer", "verifier", "visual-critic", "deployer"].flatMap(roleId => [level(`role:garden:${roleId}`, [made(`${roleId}-here`, ONE[1]!, { roleId })]), level(`role:*:${roleId}`, [made(`${roleId}-all`, ONE[2]!, { roleId })])])] };
-    return { project: "garden", enabled: kind !== "paused" && kind !== "off", ...(kind === "paused" ? { pausedBy: "memorySource" as const } : {}), curation, runs: kind === "decided" ? { ...runs, fresh: [change("p-mark", "reworded", marked.rule, { at: ago(0.1), scope: "project:garden", before: { rule: marked.versions![0]!.rule, why: "" } })] } : runs, scopes: [
-      level(builder, [made("b-long", LONG, { createdAt: ago(75) }), made("b-path", PATH, { createdAt: ago(70) }), ...ONE.slice(2).map((rule, index) => made(`b-${index + 2}`, rule, { createdAt: ago(10 + index * 6) })), worded, made("b-new", ONE[0]!, { roleId: "reviewer", stageId: "review", createdAt: ago(0.3), changedAt: ago(0.3), curatedAt: undefined, awaitingCuration: true })], gone, { chars: 6_000 }),
+    return { project: "garden", enabled: kind !== "paused" && kind !== "off", ...(kind === "paused" ? { pausedBy: "memorySource" as const } : {}), curation, runs: kind === "decided" ? { ...runs, fresh: [change("p-mark", "reworded", marked.rule, { at: ago(FRESH), scope: "project:garden", before: { rule: marked.versions![0]!.rule, why: "" } })] } : runs, scopes: [
+      level(builder, [made("b-long", LONG, { createdAt: ago(75) }), made("b-path", PATH, { createdAt: ago(70) }), ...ONE.slice(2).map((rule, index) => { const id = `b-${index + 2}`, before = REWORDED[id]; return made(id, rule, { createdAt: ago(10 + index * 6), ...(before ? { changedAt: ago(BIG), revisedBy: { by: "curator" as const, at: ago(BIG) }, versions: [{ id: `${id}-1`, rule: before, why: "A review found the gap after the work was called finished.", hints: [], createdAt: ago(10 + index * 6) }] } : {}) }); }), worded, made("b-new", ONE[0]!, { roleId: "reviewer", stageId: "review", createdAt: ago(0.08), changedAt: ago(0.08), curatedAt: undefined, awaitingCuration: true })], gone, { chars: 6_000 }),
       level("role:*:builder", [made("be-1", "Keep a fix round to the handed findings and what they reveal.", { createdAt: ago(33) })]), level("role:garden:reviewer", [made("r-1", "Judge the narrow Ukrainian frame first: its labels run longer.", { roleId: "reviewer", createdAt: ago(20) }), made("r-2", "Check that a test turns red with the bug put back.", { roleId: "reviewer", createdAt: ago(26) })]),
       level("swarm:builder", [made("sw-1", "Name the file a change reaches before changing it.", { stageId: "release" })]),
-      level("project:garden", [marked, made("p-1", "Write plant names in Latin in keys and in the interface language on labels.", { roleId: null, stageId: "decision", createdAt: ago(15) })]), level("machine", [made("m-1", ONE[8]!, { roleId: null, createdAt: ago(45) })]),
+      level("project:garden", [marked, made("p-1", "Write plant names in Latin in keys and in the interface language on labels.", { roleId: null, stageId: "decision", createdAt: ago(15) })]), level("machine", [made("m-1", "Leave thirty gigabytes free before a render that runs overnight.", { roleId: null, createdAt: ago(45) })]),
     ] };
   };
   type Told = "written" | "none" | "stale" | "failed" | "running" | "unbroken";
@@ -5274,7 +5288,7 @@ describe("learned rules window", () => {
     { id: "marked-page", focus: "p-mark", define: ['[data-rule-page="p-mark"] [data-rule-doubt]', "[data-rules-back]"] },
     { id: "decided", kind: "decided", act: presses(row("p-mark") + " > button"), define: [`${row("p-mark")} [data-rule-check="reword"]`], quick: true },
     { id: "decided-page", kind: "decided", focus: "p-mark", define: ['[data-rule-page="p-mark"] [data-rule-check="reword"]', "[data-rules-back]"] },
-    { id: "wordings", act: async (page, { press }) => { await press(row("b-worded") + " > button"); await press('[data-rule-wording="w1"]'); await page.locator('[data-rule-revert="w1"]').scrollIntoViewIfNeeded(); }, define: ['[data-rule-revert="w1"]'] },
+    { id: "wordings", act: async (page, { press }) => { await press('[data-rules-whole="role:garden:builder"]'); await press(row("b-worded") + " > button"); await press('[data-rule-wording="w1"]'); await page.locator('[data-rule-revert="w1"]').scrollIntoViewIfNeeded(); }, define: ['[data-rule-revert="w1"]'] },
     { id: "level-whole", act: async (page, { press }) => { await press('[data-rules-whole="role:garden:builder"]'); await page.locator(row("b-path")).waitFor(); await toTop(page, '[data-rules-reader="builder"]'); }, define: ['[data-rules-reader="builder"] h3', row("b-new")] },
     { id: "public", act: async (page, { press }) => { await press(row("sw-1") + " > button"); await toTop(page, '[data-rules-level="swarm:builder"]'); }, define: [`${row("sw-1")} [data-rule-provenance]`] },
     { id: "removed-undo", act: presses(row("b-new") + " > button", '[data-learned-rule-delete="b-new"]'), define: ['[data-rules-undo="b-new"]', "[data-rules-undo-button]"], quick: true },
@@ -5341,6 +5355,22 @@ describe("learned rules window", () => {
   const open = (browser: Browser, base: string, project: string, state: State, width: number, height: number, lang: "en" | "uk", theme: "light" | "dark", more = "") =>
     openFixture(browser, `${base}?scenario=memory-profile&rolememory=1&project=${project}&named=garden${state.focus ? `&focus=${state.focus}` : ""}${more}`, { width, height }, theme, lang, "reduce", width < 640, 1, NOW);
 
+  test("the sample tells one week: its numbers are its entries, a rule leaves once, and the curator changes rules in its runs alone", async () => {
+    for (const kind of ["full", "decided", "many", "empty"] as const) {
+      const view = { ...viewOf(kind), now: NOW.toISOString() }, read = async (query: string) => await rolePanelAnswer(view, `/api/role-memory?${query}`, 500).json();
+      const { numbers } = await read("panel=overview") as { numbers: PanelNumbers }, { items } = await read("panel=changes") as { items: PanelChangeEntry[] };
+      const told = await Promise.all(items.map(async entry => entry.kind === "change" ? [entry.change] : (await read(`panel=run&target=${entry.run.id}`)).items as PanelChange[])).then(lists => lists.flat());
+      const week = told.filter(change => change.at >= numbers.since), ids = (...did: PanelChange["did"][]) => week.filter(change => did.includes(change.did)).map(change => change.id);
+      const left = told.filter(change => change.did === "removed" || change.did === "joined").map(change => change.id);
+      expect({ kind, added: ids("added").length, reworded: ids("reworded").length, removed: ids("removed", "joined").length, removedInAll: left.length })
+        .toEqual({ kind, added: numbers.added, reworded: numbers.reworded, removed: numbers.removed, removedInAll: numbers.removedInAll });
+      expect(new Set(left).size).toBe(left.length);
+      expect(items.flatMap(entry => entry.kind === "change" && entry.change.by === "curator" ? [entry.change.id] : [])).toEqual([]);
+      const stored = new Map(view.scopes.flatMap(scope => [...scope.active, ...scope.left]).map(rule => [rule.id, rule as SampleRule]));
+      for (const change of told) expect([change.id, change.at]).toEqual([change.id, change.did === "added" ? stored.get(change.id)!.createdAt : change.did === "reworded" ? [...stored.get(change.id)!.versions ?? [], stored.get(change.id)!].find(held => held.rule === change.rule)!.revisedBy!.at : stored.get(change.id)!.removed!.at]);
+    }
+  });
+
   browserTest("every state is whole and legible in both languages and themes, on a desktop and a phone", async () => {
     const out = path.join(path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts"), "memory-window"); fs.mkdirSync(out, { recursive: true });
     const { server, pageOf } = await serve(path.join(out, "..", "memory-window-served")), browser = await chromium.launch(LAUNCH);
@@ -5381,6 +5411,8 @@ describe("learned rules window", () => {
             const window = await page.locator("[data-rules-window]").evaluate(node => { const box = node.getBoundingClientRect(), head = node.querySelector("header")!.getBoundingClientRect(); return { top: Math.round(box.top), height: Math.round(box.height), header: Math.round(head.height), left: box.left, right: box.right,
               nested: [...node.querySelectorAll<HTMLElement>("[data-rules-layer]:not([hidden]) [data-rules-scroller] *")].filter(inner => !inner.closest("[role=menu]") && /auto|scroll/.test(getComputedStyle(inner).overflowY) && inner.scrollHeight > inner.clientHeight + 1).map(inner => inner.className) }; });
             if (window.left < 0 || window.right > width) say("window", "leaves the screen");
+            const cut = await page.locator("[data-rules-window] :is(ins, del)").evaluateAll(marks => marks.filter(mark => { const box = mark.getBoundingClientRect(), holder = mark.closest("[data-run-rule], .rw-said")?.getBoundingClientRect(), clip = mark.parentElement!; return !!holder && box.height > 0 && clip.scrollHeight > clip.clientHeight + 1 && getComputedStyle(clip).overflowY === "hidden"; }).map(mark => mark.textContent));
+            if (cut.length) say("rewording", `cut at ${cut.join(" / ")}`);
             if (window.nested.length) say("nested", window.nested.join(" "));
             if (width >= 1000 && Math.abs(window.height - Math.min(820, 0.9 * height)) > 1) say("window", `is ${window.height} px high`);
             (edges.get(width) ?? edges.set(width, new Set()).get(width)!).add(`${window.top}/${window.height}/${window.header}`);
@@ -5888,9 +5920,9 @@ describe("memory profile kept on this machine", () => {
     ["r_h1", "role:garden:builder", "Send the bed plan to the list that the greenhouse desk keeps.", "Надсилайте план грядок на адресу, яку веде стійка теплиці.", "A plan went to the old desk.", "План пішов на стару стійку."],
     ["r_h2", "machine", "Ask for the sensor password in the desk's own vault.", "Пароль датчика беріть у сховищі стійки.", "A copied password outlived the sensor.", "Скопійований пароль пережив датчик."],
   ];
-  const rulesView = (uk: boolean, paused: "memorySource" | null): RoleMemoryProjectView => {
+  const rulesView = (uk: boolean, paused: Mode["paused"]): RoleMemoryProjectView => {
     const scopeOf = (scope: string) => sampleScope(scope, RULE_TEXT.filter(([, at]) => at === scope).map(([id, , en, ua, why, whyUk]) => ({ ...sampleRule(id, uk ? ua : en), why: uk ? whyUk : why, roleId: null, createdAt: "2026-11-20T10:00:00.000Z", changedAt: "2026-11-20T10:00:00.000Z" })));
-    return { project: "garden", enabled: !paused, ...(paused ? { pausedBy: paused } : {}), scopes: ["role:garden:builder", "role:*:builder", "project:garden", "machine"].map(scopeOf) } as RoleMemoryProjectView;
+    return { project: "garden", enabled: !paused, ...(paused === "memorySource" ? { pausedBy: paused } : {}), scopes: ["role:garden:builder", "role:*:builder", "project:garden", "machine"].map(scopeOf) } as RoleMemoryProjectView;
   };
   const kept = (uk: boolean, change: Partial<LocalProfile> = {}): LocalProfile => ({
     profileId: "sample-profile", name: uk ? "Моя пам’ять" : "My memory", language: uk ? "uk" : "en", visibility: "private", storage: { kind: "local" }, base: commitId(6),
@@ -5907,7 +5939,7 @@ describe("memory profile kept on this machine", () => {
   ];
 
   /* `fail` answers 503 from one of the list or file routes, as a store or Git that cannot be read does. */
-  interface Mode { uk: boolean; panel: (uk: boolean) => unknown; status: number; paused: "memorySource" | null; refuse: string | null; holdPost: Promise<void>; bound: boolean; fail: "history" | "rules" | "export" | null }
+  interface Mode { uk: boolean; panel: (uk: boolean) => unknown; status: number; paused: "memorySource" | "killSwitch" | null; refuse: string | null; holdPost: Promise<void>; bound: boolean; fail: "history" | "rules" | "export" | null }
   const none = () => ({ state: "none", profile: null, pausedBy: null });
   const local = (change: Partial<LocalProfile> = {}, pausedBy: "memorySource" | "killSwitch" | null = null) => (uk: boolean) => ({ state: "local", pausedBy, profile: kept(uk, change) });
   const failure = (detail: string) => ({ at: "2026-12-01T14:31:00.000Z", outcome: "failed" as const, detail });
@@ -5941,7 +5973,7 @@ describe("memory profile kept on this machine", () => {
     { id: "refused", panel: local({ dirty: true }), mode: { refuse: "profile_changed" }, act: go(PRIMARY), define: [TITLE, EXPLAIN, "[data-profile-foot] [role=alert]", PRIMARY] },
     { id: "unrecorded", panel: local({ dirty: true, lastSync: failure("git_write_failed") }), act: go(), define: [TITLE, EXPLAIN, PRIMARY] },
     { id: "paused-engines", panel: local({ dirty: true }, "memorySource"), mode: { paused: "memorySource" }, act: go(), define: [TITLE, EXPLAIN, "[data-profile-secondary]", PRIMARY] },
-    { id: "paused-switch", panel: local({}, "killSwitch"), act: go("[data-settings-details-toggle]"), define: [TITLE, EXPLAIN] },
+    { id: "paused-switch", panel: local({}, "killSwitch"), mode: { paused: "killSwitch" }, act: go("[data-settings-details-toggle]"), define: [TITLE, EXPLAIN] },
     { id: "storage", act: go("storage"), define: [TITLE, EXPLAIN, '[data-profile-later="repository"]'] },
     { id: "history", act: go("history"), define: [TITLE, EXPLAIN, `[data-profile-go="commit:${commitId(6)}"]`, `[data-profile-go="commit:${commitId(1)}"]`] },
     { id: "history-failed", mode: { fail: "history" }, act: go("history"), define: [TITLE, EXPLAIN, "[data-profile-page] [role=alert]", "[data-profile-reload]"] },
@@ -5963,19 +5995,22 @@ describe("memory profile kept on this machine", () => {
     const out = path.join(path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts"), "memory-profile-s1-ui");
     fs.mkdirSync(out, { recursive: true });
     const base: Mode = { uk: false, panel: local(), status: 200, paused: null, refuse: null, holdPost: Promise.resolve(), bound: false, fail: null };
-    let mode = base;
+    /* Four pages are drawn at a time, so each is answered by the mode its own address names. */
+    const modes = new Map<string, Mode>(), modeOf = (request: Request) => modes.get(new URL(request.headers.get("referer")!).searchParams.get("case")!)!;
     const textOf = (id: string) => RULE_TEXT.find(([each]) => each === id)!;
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": (request: Request) => rolePanelAnswer(rulesView(mode.uk, mode.paused), request),
-      "/api/role-memory/profile": () => Response.json(profileView(rulesView(mode.uk, mode.paused), mode.uk ? "uk" : "en", "sample", null)),
+      "/api/role-memory": (request: Request) => { const mode = modeOf(request); return rolePanelAnswer(rulesView(mode.uk, mode.paused), request); },
+      "/api/role-memory/profile": (request: Request) => { const mode = modeOf(request); return Response.json(profileView(rulesView(mode.uk, mode.paused), mode.uk ? "uk" : "en", "sample", null)); },
       "/api/memory-profile": async (request: Request) => {
+        const mode = modeOf(request);
         if (request.method === "POST") { await mode.holdPost; return mode.refuse ? Response.json({ code: mode.refuse }, { status: 409 }) : Response.json(local({ dirty: true })(mode.uk)); }
         if (mode.status === -1) return new Promise<Response>(() => {});
         return mode.status === 200 ? Response.json(mode.panel(mode.uk)) : Response.json({ code: mode.status === 403 ? "owner_required" : "profile_unavailable" }, { status: mode.status });
       },
-      "/api/memory-profile/history": () => mode.fail === "history" ? Response.json({ code: "git_deadline" }, { status: 503 }) : Response.json({ commits: HISTORY, nextCursor: null }),
-      "/api/memory-profile/export": () => mode.fail === "export" ? Response.json({ code: "git_deadline" }, { status: 503 }) : new Response(new Uint8Array(217_088), { headers: { "content-type": "application/octet-stream" } }),
+      "/api/memory-profile/history": (request: Request) => modeOf(request).fail === "history" ? Response.json({ code: "git_deadline" }, { status: 503 }) : Response.json({ commits: HISTORY, nextCursor: null }),
+      "/api/memory-profile/export": (request: Request) => modeOf(request).fail === "export" ? Response.json({ code: "git_deadline" }, { status: 503 }) : new Response(new Uint8Array(217_088), { headers: { "content-type": "application/octet-stream" } }),
       "/api/memory-profile/rules": (request: Request) => {
+        const mode = modeOf(request);
         if (mode.fail === "rules") return Response.json({ code: "profile_unavailable" }, { status: 503 });
         const held = new URL(request.url).searchParams.get("kind") === "heldBack";
         const item = (id: string, reason: string) => { const [, scope, en, uk, why, whyUk] = textOf(id); return { id, reason, rule: mode.uk ? uk : en, why: mode.uk ? whyUk : why, scope, ...(reason === "privacy_hint" ? { review: "a".repeat(64), acknowledged: false } : {}) }; };
@@ -5986,9 +6021,9 @@ describe("memory profile kept on this machine", () => {
     const frames: unknown[] = [], failures: string[] = [];
     const wanted = process.env.MEMORY_S1_FRAMES?.split(",").filter(Boolean);
     const draw = async (state: (typeof STATES)[number], width: number, lang: "en" | "uk", theme: "light" | "dark", after: (page: Page, read: () => Promise<Record<string, string[]>>) => Promise<void>) => {
-      const phone = width === 390;
-      mode = { ...base, uk: lang === "uk", panel: state.panel ?? base.panel, ...state.mode };
-      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, NOW);
+      const phone = width === 390, own = `${state.id}.${width}.${lang}.${theme}`, mode: Mode = { ...base, uk: lang === "uk", panel: state.panel ?? base.panel, ...state.mode };
+      modes.set(own, mode);
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1&case=${own}`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, NOW);
       try {
         await page.locator("[data-rules-reader]").first().waitFor();
         if (mode.status === 200) await page.locator('[data-profile-entry]:not([data-profile-entry="reading"])').waitFor();
@@ -6004,9 +6039,9 @@ describe("memory profile kept on this machine", () => {
       /* The readings must be able to fail: planted defects report every kind of them. */
       if (!wanted) await draw(STATES.find((state) => state.id === "local")!, 390, "uk", "light", async (page, read) => {
         expect(await read()).toEqual({});
-        await page.addStyleTag({ content: "[data-profile-primary]{min-height:0!important;height:20px}[data-profile-page] h3{color:var(--color-border)!important;white-space:nowrap;font-size:40px!important}[data-profile-state]{color:var(--color-accent)!important}[data-profile-column]>div+div>*{margin-top:-30px}[data-profile-column]{min-width:900px;box-shadow:0 0 2px red}[data-profile-go=history]{position:relative;left:600px}" });
+        await page.addStyleTag({ content: "[data-profile-primary]{min-height:0!important;height:20px}[data-profile-page] h3{color:var(--color-border)!important;white-space:nowrap;font-size:40px!important}[data-profile-state]{color:var(--color-accent)!important}[data-profile-column]>div+div>*{margin-top:-30px}[data-profile-column]{min-width:900px;box-shadow:0 0 2px red}[data-profile-go=history]{position:relative;left:600px}[data-profile-explain] p{padding:0!important}" });
         const planted = await read();
-        for (const key of ["hidden", "cut", "overlaps", "targets", "taps", "contrast", "overflow", "sizes", "accent", "boxes", "headings", "column"]) expect({ key, reported: !!planted[key]?.length }).toEqual({ key, reported: true });
+        for (const key of ["hidden", "cut", "overlaps", "targets", "taps", "contrast", "overflow", "sizes", "accent", "boxes", "headings", "column", "edge"]) expect({ key, reported: !!planted[key]?.length }).toEqual({ key, reported: true });
       });
       /* A popover moved over the page's title, and one moved out of the window, are both reported. */
       if (!wanted) for (const plant of ["label", "outside"] as const) await draw(STATES.find((state) => state.id === "local-popover")!, 820, "uk", "light", async (page, read) => {
@@ -6018,9 +6053,10 @@ describe("memory profile kept on this machine", () => {
         }, plant);
         expect((await read()).popover?.join(" | ") ?? "").toContain(plant === "label" ? "covers" : "leaves the window");
       });
-      for (const width of [390, 820, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const state of STATES) {
-        if (wanted && !wanted.includes(state.id) && !wanted.includes(`${state.id}@${width}`)) continue;
-        const frame = `${state.id}-${width}-${lang}-${theme}`;
+      const jobs = [390, 820, 1440].flatMap((width) => (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).flatMap((theme) => STATES.filter((state) => !wanted || wanted.includes(state.id) || wanted.includes(`${state.id}@${width}`)).map((state) => ({ state, width, lang, theme })))));
+      const next = async (): Promise<void> => {
+        const job = jobs.shift(); if (!job) return;
+        const { state, width, lang, theme } = job, frame = `${state.id}-${width}-${lang}-${theme}`;
         try {
           await draw(state, width, lang, theme, async (page, read) => {
             const reading = await read();
@@ -6029,8 +6065,11 @@ describe("memory profile kept on this machine", () => {
             for (const [key, found] of Object.entries(reading)) failures.push(`${frame}: ${key}: ${found.slice(0, 4).join(" | ")}`);
           });
         } catch (error) { failures.push(`${frame}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`); }
-      }
+        return next();
+      };
+      await Promise.all(Array.from({ length: 4 }, next));
     } finally {
+      frames.sort((a, b) => (a as { file: string }).file.localeCompare((b as { file: string }).file)); failures.sort();
       fs.writeFileSync(path.join(out, "manifest.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", block: "memory profile kept on this machine", frames, failures }, null, 2)}\n`);
       await browser.close(); server.stop();
     }

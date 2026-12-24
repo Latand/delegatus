@@ -18,17 +18,19 @@ function RuleFacts({ entry, placed = false, why = false }: { entry: PanelLocated
   if (why) fact("rulesWindow.fact.why", <span lang="en">{rule.why}</span>);
   if (rule.mark) {
     const next = words.nextRun(reading.curation);
-    fact("rulesWindow.fact.doubt", <span data-rule-doubt="">{rule.mark.reasons.map(which => <Status key={which} tone="doubt">{words.doubt(rule.mark!, which)}</Status>)}
+    fact("rulesWindow.fact.doubt", <span data-rule-doubt="">{rule.mark.reasons.map(which => <Status key={which} tone="doubt">{words.doubt(rule.mark!, which, rule.misled?.at ?? rule.mark!.at)}</Status>)}
       <span>{!acting ? t("rulesWindow.doubt.rests") : next ? t("rulesWindow.doubt.next", { next }) : t("rulesWindow.doubt.later")}</span></span>);
   }
-  if (rule.check) fact("rulesWindow.fact.check", <span data-rule-check={rule.check.decision}>{words.checked(rule.check)} <span lang="en">{rule.check.why}</span></span>);
+  /* A rule the curator kept looks as before, so that decision is named; a rewording or a removal already is, beside the rule. */
+  if (rule.check) fact("rulesWindow.fact.check", <span data-rule-check={rule.check.decision}>{rule.check.decision === "keep" ? `${t("rulesWindow.checked.keep", { when: when(rule.check.at) })} ` : null}<span lang="en">{rule.check.why}</span></span>);
   if (!placed) fact("rulesWindow.fact.reader", <span className="rw-with-face"><Face who={level.reader} size={18} />{words.levelName(level)}</span>);
   if (shipped) fact("rulesWindow.fact.from", t("roleMemory.swarmPublic"));
   else {
     fact("rulesWindow.fact.from", words.origin(rule));
     if (rule.movedFrom) fact("rulesWindow.fact.moved", t("rulesWindow.was", { level: words.levelName(levelOf(rule.movedFrom)) }));
     fact("rulesWindow.fact.applied", words.applied(rule.applied));
-    if (rule.misled) fact("rulesWindow.fact.misled", words.applied(rule.misled));
+    /* While they are in doubt, the doubt says it. */
+    if (rule.misled && !rule.mark?.reasons.includes("misled")) fact("rulesWindow.fact.misled", words.applied(rule.misled));
     if ((rule.tasks ?? 0) > 1) fact("rulesWindow.fact.learned", t("rulesWindow.tasks", { count: rule.tasks! }));
     if (rule.mergedCount) fact("rulesWindow.fact.joined", t("rulesWindow.joined", { count: rule.mergedCount }));
     if (rule.state === "active") fact("rulesWindow.fact.curator", rule.keptByOperatorAt ? t("rulesWindow.kept", { when: when(rule.keptByOperatorAt) }) : rule.awaitingCuration && !rule.mark ? t("rulesWindow.unread") : null);
@@ -59,14 +61,15 @@ function RuleLife({ entry }: { entry: PanelLocatedRule }) {
   useWants(stored ? [{ key, pages, stamp: `${rule.changedAt}:${rule.versionCount}` }] : []);
   const rows = rowsOf<PanelVersion>(rules.lists, key), failed = rules.failed.has(key), whole = !stored || rows.read && !rows.more;
   const earlier = stored ? rows.items : [];
-  type Wording = { id: string; text: string; why: string; who: Who; at: string; version?: PanelVersion; decided?: PanelVersion["decisionAuthor"]; returned?: boolean };
+  type Wording = { id: string; text: string; why: string; who: Who; at: string; version?: PanelVersion; decided?: PanelVersion["decisionAuthor"]; returned?: boolean; revised: boolean };
   const wording = (id: string, held: Pick<PanelVersion, "rule" | "why" | "createdAt" | "revisedBy" | "decisionAuthor">, version?: PanelVersion): Wording => ({ id, text: held.rule, why: held.why, ...(version ? { version } : {}),
-    who: held.revisedBy ? revisedBy(held.revisedBy) : held.decisionAuthor ? "you" : authorOf(rule), at: held.revisedBy?.at ?? held.createdAt, ...(held.decisionAuthor ? { decided: held.decisionAuthor } : {}), ...(held.revisedBy?.revertedTo ? { returned: true } : {}) });
+    who: held.revisedBy ? revisedBy(held.revisedBy) : held.decisionAuthor ? "you" : authorOf(rule), at: held.revisedBy?.at ?? held.createdAt, revised: !!held.revisedBy, ...(held.decisionAuthor ? { decided: held.decisionAuthor } : {}), ...(held.revisedBy?.revertedTo ? { returned: true } : {}) });
   const told = [wording(rule.id, rule), ...earlier.map(version => wording(version.id, version, version))];
   return <section className="rw-life" data-rule-versions={rule.id}>
     <h4>{t("rulesWindow.life")}</h4>
     <ol>{told.map((entryWording, index) => {
-      const { id, text, why, who, at, version, decided, returned } = entryWording, before = told[index + 1]?.text, first = whole && index === told.length - 1, open = chosen === id;
+      /* A rule that has its first wording again does not list it, and the oldest one left is then a rewording. */
+      const { id, text, why, who, at, version, decided, returned, revised } = entryWording, before = told[index + 1]?.text, first = whole && !revised && index === told.length - 1, open = chosen === id;
       const you = who === "you" ? "you." : "";
       return <li key={id} data-chosen={open ? "" : undefined}>
         <Face who={who} size={24} />
