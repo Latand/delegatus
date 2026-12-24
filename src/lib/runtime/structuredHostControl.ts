@@ -3,7 +3,7 @@ import { projectAgentStateDisplay } from "@/lib/agentState/model";
 import { cachedAgentObservation } from "@/lib/agentState/projectionCache";
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
 import type { BackgroundCommandSpare } from "./backgroundCommandSpare";
-import { stopReleasedAgentScopes } from "./agentScopeLeftovers";
+import { releasedAgentScopes, stopReleasedAgentScopes } from "./agentScopeLeftovers";
 import { agentScopeCommand, differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, stopAgentScope, type AgentScopeIdentity } from "./agentScope";
 import { recordHostStop, withHostStopOrigin, type HostStopOrigin } from "./hostExit";
 import fs from "node:fs";
@@ -500,9 +500,19 @@ export async function stopConversationReleasedScopes(
   conversationId: string,
   options: Parameters<typeof stopReleasedAgentScopes>[2],
 ): Promise<string[]> {
+  return stopReleasedAgentScopes(registry.filename, ownsReleasedScope(registry, conversationId), options);
+}
+
+const ownsReleasedScope = (registry: ReturnType<typeof agentRegistry>, conversationId: string) => {
   const owner = registry.canonicalConversationId(conversationId as ViewerConversationId);
-  return stopReleasedAgentScopes(registry.filename,
-    key => registryConversationsForEntryKey(registry.readOnlySnapshot(), key).at(-1)?.id === owner, options);
+  return (key: string) => registryConversationsForEntryKey(registry.readOnlySnapshot(), key).at(-1)?.id === owner;
+};
+
+/** Whether a conversation has released scopes on record. Records that cannot
+    be listed count as some: the stop then ends the host and reports them. */
+async function hasReleasedScopes(registry: ReturnType<typeof agentRegistry>, conversationId: string): Promise<boolean> {
+  try { return (await releasedAgentScopes(registry.filename)).some(({ key }) => ownsReleasedScope(registry, conversationId)(key)); }
+  catch { return true; }
 }
 
 /** Finish a migration's revoked writer, including after a Viewer restart.
@@ -686,13 +696,19 @@ async function terminateStructuredHostTreeFenced(
 
   const releasedRegistry = dependencies.scopeMembers === "verified" || dependencies.keepReleasedScopes || !key ? null
     : dependencies.orphanAlarmRegistry ?? defaultRegistry;
-  const endScopes = async (): Promise<Extract<StructuredHostTerminationOutcome, { ok: false }> | null> => {
+  const releasedConversation = releasedRegistry && key
+    ? ref.conversationId ?? registryConversationsForEntryKey(releasedRegistry.readOnlySnapshot(), sessionKeyId(key)).at(-1)?.id ?? null : null;
+  /* Asked before the first effect. A released host gives its claim up by its
+     own terminal write, and any wait between the ladder and the retirement lets
+     that write in first: the row then refuses to retire and keeps naming the
+     dead host. A stop with no released scope to end adds no such wait. */
+  const releasedScopes = releasedRegistry && releasedConversation
+    ? await hasReleasedScopes(releasedRegistry, releasedConversation) : false;
+  const endScopes = !releasedScopes || !releasedRegistry || !releasedConversation ? endScope : async (): Promise<Extract<StructuredHostTerminationOutcome, { ok: false }> | null> => {
     const refused = await endScope();
-    if (refused || !releasedRegistry || !key) return refused;
+    if (refused) return refused;
     try {
-      const conversationId = ref.conversationId
-        ?? registryConversationsForEntryKey(releasedRegistry.readOnlySnapshot(), sessionKeyId(key)).at(-1)?.id;
-      if (conversationId) await stopConversationReleasedScopes(releasedRegistry, conversationId, {
+      await stopConversationReleasedScopes(releasedRegistry, releasedConversation, {
         stopScope: dependencies.stopScope,
         bootEpoch,
         authorizeAsync: async () => {
