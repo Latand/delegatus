@@ -105,6 +105,7 @@ It copies current inputs, shares installed dependencies, isolates state and
 removes the export after that command and its owned descendants finish. Reuse
 this procedure for repeated builds and focused checks; leave retained evidence
 in `LLV_EVIDENCE_DIR` and avoid accumulating a new full checkout per retry.
+A direct `next build` or `bun run build` gets the production Viewer build environment; every other command, including a build inside `bash -c`, gets `NODE_ENV=test`.
 
 When the stage brief calls for standalone full types, run
 `bun scripts/local-gate.ts check-step types` from the candidate checkout.
@@ -171,7 +172,8 @@ failed check or failed cleanup keeps the refusal decisive. Comparator budget
 exhaustion retains green file checkpoints for automatic retries, and a
 privacy report containing only `configuration_error` retries as an interruption
 when changed paths are known and exclude `scripts/privacy-*` and
-`scripts/generate-privacy-*`. A refused
+`scripts/generate-privacy-*`. Role memory that another state writer keeps busy
+through the publisher's 30-second wait also retries as an interruption. A refused
 publication of an unchanged head retries
 after 1, 5 and 15 minutes, then parks with the cause on its first line. A push
 interrupted by a signal or a stopped Viewer before it reached the remote is

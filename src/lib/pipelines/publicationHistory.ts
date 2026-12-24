@@ -1,4 +1,4 @@
-import type { Pipeline, PipelinePublicationFailure, PipelinePublicationRecovery, PipelineStageAttempt } from "./types";
+import type { Pipeline, PipelineDelivery, PipelinePublicationFailure, PipelinePublicationRecovery, PipelineStageAttempt } from "./types";
 
 const HISTORY_LIMIT = 64;
 export const PUBLICATION_RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
@@ -15,6 +15,16 @@ export const UNCONFIRMED_PUBLICATION_NOT_LANDED = "publication did not leave its
 
 export function notLandedPublicationPark(detail: string | null | undefined): boolean {
   return detail === INTERRUPTED_PUBLICATION_NOT_LANDED || detail === UNCONFIRMED_PUBLICATION_NOT_LANDED;
+}
+
+export const STAGE_SETTLEMENT_ADMISSION_SUPERSEDED = "publication admission superseded by the passed-stage settlement decision";
+
+/** Before outcomes were persisted, only these two exact pre-execution
+ * refusals identified a cancelled reservation. Check output can echo them. */
+export function supersededAdmission(operation: NonNullable<PipelineDelivery["operation"]>, result = operation.result): boolean {
+  return result?.outcome === "superseded" || (operation.state === "settled" && result?.ok === false
+    && result.outcome === undefined && result.failure === undefined && operation.executor === undefined
+    && (result.error === "publication admission superseded before execution" || result.error === STAGE_SETTLEMENT_ADMISSION_SUPERSEDED));
 }
 
 export function publicationInterrupted(result: { error: string; outcome?: "not-landed" | "superseded" }): boolean {
@@ -109,7 +119,7 @@ export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<Pipel
   const recorded = recovery.history.find(item => item.operationId === operation.id);
   if (recorded) return recorded;
   const result = operation.result ?? operation.executor?.result;
-  const superseded = input.cause === "superseded" || result?.outcome === "superseded";
+  const superseded = input.cause === "superseded" || supersededAdmission(operation, result);
   const recoverable = !superseded && input.recoverable;
   const cause = superseded ? "superseded" : result?.ok === false && publicationEnvironmentFailure(result) || input.detail.startsWith("stage environment:")
     ? "environment" : input.cause === "check-failure" && result?.ok === false && publicationRemoteRefusal(result.failure)

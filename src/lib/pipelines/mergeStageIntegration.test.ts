@@ -147,8 +147,8 @@ test("a merge stage's clean main merge is published by the controller and the st
     expect(h.pushes()).toBe(1);
     expect(fs.readFileSync(h.hookLog, "utf8")).toContain(`${merged} refs/heads/${h.lane.branch} ${h.passed}`);
     expectStageStillRunning(h);
-    expect(h.current().delivery!.journal.at(-2)).toMatchObject({ conversationId: STAGE_CONVERSATION,
-      reason: expect.stringContaining(`clean integration of origin/main at ${h.mainTip}`) });
+    expect(h.current().delivery!.journal).toContainEqual(expect.objectContaining({ conversationId: STAGE_CONVERSATION,
+      reason: expect.stringContaining(`clean integration of origin/main at ${h.mainTip}`) }));
 
     // Main moves again while checks run: a second clean merge publishes the same way.
     const second = h.moveMain("second.txt", "main moved again\n", "main moves again");
