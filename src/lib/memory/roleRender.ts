@@ -1,4 +1,5 @@
 import { LESSON_MATCH_MIN_CHARS, OPERATOR_WORD_MARK, ruleLine } from "./roleConsolidate";
+import { leftOutLine, storedLeftOutLine } from "./leftOutRules";
 import { isCrossProjectRoleScope, scopeKind, scopeRole } from "./roleScopes";
 import { RULE_MAX_CHARS, WHY_MAX_CHARS, type RoleMemoryRule } from "./roleTypes";
 
@@ -41,7 +42,9 @@ export interface FrozenBlock { notices: string[]; lines: ReadonlyMap<string, str
 export function frozenBlock(block: string): FrozenBlock | undefined {
   const lines = block.split("\n"), first = lines.indexOf("");
   if (first < 1 || !lines[0].startsWith(LEARNED_RULES_HEADING)) return undefined;
-  return { notices: lines.slice(1, first),
+  // The left-out line is given again by whoever renders the block.
+  const leftOut = storedLeftOutLine(block);
+  return { notices: lines.slice(1, first).filter(line => line !== leftOut),
     lines: new Map(lines.flatMap(line => { const id = /^- \[([^\]\s]+)\] /u.exec(line)?.[1]; return id ? [[id, line] as const] : []; })) };
 }
 /** A stored line is used only while it still holds the rule's text. Without
@@ -70,23 +73,39 @@ export function renderLearnedRules(scopes: readonly { scope: string; rules: read
   return renderLearnedRulesSelection(scopes, maxBytes, reader).block;
 }
 
-/** Metadata and text share the same byte-ceiling selection. */
-export function renderLearnedRulesSelection(scopes: readonly { scope: string; rules: readonly RoleMemoryRule[] }[], maxBytes = Infinity, reader: LearnedRulesReader = {}, protectedIds?: ReadonlySet<string>) {
+/** Metadata and text share the same byte-ceiling selection. `leftOut` is what
+ * the reader's rules lost before this call, or the line a stored block gave. */
+export function renderLearnedRulesSelection(scopes: readonly { scope: string; rules: readonly RoleMemoryRule[] }[], maxBytes = Infinity, reader: LearnedRulesReader = {}, protectedIds?: ReadonlySet<string>, leftOut: readonly RoleMemoryRule[] | string = []) {
   const selected = scopes.map(entry => ({ scope: entry.scope, rules: [...entry.rules] }));
-  let block = renderBlock(selected, reader);
   const line = (rule: RoleMemoryRule) => lineOf(rule, reader.frozen);
-  let omitted = 0;
-  while (utf8.encode(block).byteLength > maxBytes) {
+  const cut: RoleMemoryRule[] = [];
+  // Naming the subjects reads every left rule, so the line joins once the
+  // rules fit, and may then cost one more of them.
+  let named = false;
+  const render = () => {
+    if (!named) return renderBlock(selected, reader);
+    const ids = new Set(selected.flatMap(entry => entry.rules.map(rule => rule.id)));
+    return renderBlock(selected, reader, typeof leftOut === "string" ? leftOut : leftOutLine([...leftOut, ...cut].filter(rule => !ids.has(rule.id)), scopes));
+  };
+  let block = render();
+  while (true) {
+    if (utf8.encode(block).byteLength <= maxBytes) {
+      if (named) break;
+      named = true;
+      block = render();
+      continue;
+    }
     const optional = (rules: readonly RoleMemoryRule[]) => rules.filter(rule => !protectedIds?.has(rule.id));
     const largest = selected.filter(entry => optional(entry.rules).length).sort((a, b) =>
       utf8.encode(optional(b.rules).map(line).join("\n")).byteLength - utf8.encode(optional(a.rules).map(line).join("\n")).byteLength)[0];
+    // The rules fitted before the line came: with nothing left to give up, it goes.
+    if (!largest && named) { block = renderBlock(selected, reader); break; }
     if (!largest) throw new Error("learned-rule headings exceed the engine instruction limit");
     const index = largest.rules.findLastIndex(rule => !protectedIds?.has(rule.id));
-    largest.rules.splice(index, 1);
-    omitted += 1;
-    block = renderBlock(selected, reader);
+    cut.push(...largest.rules.splice(index, 1));
+    block = render();
   }
-  if (omitted) console.warn(`[role-memory] omitted ${omitted} lowest-ranked rules from this engine start at the byte ceiling`);
+  if (cut.length) console.warn(`[role-memory] omitted ${cut.length} lowest-ranked rules from this engine start at the byte ceiling`);
   return { block, rules: selected.flatMap(scope => scope.rules) };
 }
 
@@ -136,7 +155,7 @@ export async function learnedRulesByteCounter(
   };
 }
 
-function renderBlock(scopes: readonly { scope: string; rules: readonly RoleMemoryRule[] }[], options: LearnedRulesReader): string {
+function renderBlock(scopes: readonly { scope: string; rules: readonly RoleMemoryRule[] }[], options: LearnedRulesReader, leftOut = ""): string {
   const role = scopes.map(entry => scopeRole(entry.scope)).find(role => role !== null);
   const reader = role ?? (options.reader === "operator" ? "operator" : undefined);
   const count = (kind: string) => scopes.filter((entry) => scopeKind(entry.scope) === kind).reduce((sum, entry) => sum + entry.rules.length, 0);
@@ -147,6 +166,7 @@ function renderBlock(scopes: readonly { scope: string; rules: readonly RoleMemor
       reader === "orchestrator" ? SEAT_NOTICE : reader === "maintainer" ? STAGE_NOTICE.replace("Earlier agents", "Earlier agents and this project's seat") : reader === "operator" ? OPERATOR_NOTICE : STAGE_NOTICE,
       DATE_NOTICE,
     ]),
+    ...(leftOut ? [leftOut] : []),
     ...scopes.flatMap((entry) => ["", scopeHeading(entry.scope), ...(scopeKind(entry.scope) === "swarm" ? [SWARM_NOTICE] : []), ...(entry.rules.length ? entry.rules.map(rule => lineOf(rule, options.frozen)) : ["- none yet"])]),
     ...(reader === "orchestrator" ? ["", SEAT_READ_BACK] : []),
     "",
