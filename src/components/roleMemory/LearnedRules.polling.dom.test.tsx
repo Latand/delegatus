@@ -330,3 +330,26 @@ test("the time of the next curator pass gives way to a level the reader opens", 
   await screen.open()[0]!.answer(); await screen.settle();
   expect(screen.$("[role=alert]")).toBeNull();
 }));
+
+for (const fault of ["answers 503", "hangs"] as const) test(`a next-pass read that ${fault} leaves the rules drawn and only its own line missing`, () => withServer(rules(`schedule-${fault}`), async (screen) => {
+  screen.server.hold = read => fault === "hangs" && read.panel === "schedule";
+  screen.server.refuse = read => read.panel === "schedule";
+  const said = () => [...document.querySelectorAll("[data-rules-read-failed]")].map(line => line.firstElementChild!.textContent);
+  await screen.show(open(`schedule-${fault}`));
+  expect(screen.ids()).toEqual(["b2", "b1", "b0"]);
+  expect(screen.text("[data-curation-history] summary")).toContain(en("roleMemory.nextRun", { at: "…" }));
+  /* The rules stay usable while it hangs. */
+  await screen.press(levelRow(`project:schedule-${fault}`));
+  expect(screen.ids()).toEqual(["r_kept"]);
+  if (fault === "hangs") {
+    expect(said()).toEqual([]);
+    await screen.expire();
+  }
+  expect(said()).toEqual([en("roleMemory.failed.schedule")]);
+  expect(screen.ids()).toEqual(["r_kept"]);
+  /* The next poll asks again, and the line appears. */
+  screen.server.hold = () => false; screen.server.refuse = () => false;
+  await screen.poll();
+  expect(said()).toEqual([]);
+  expect(screen.text("[data-curation-history] summary")).not.toContain("…");
+}));
