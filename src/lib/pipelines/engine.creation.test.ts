@@ -1176,6 +1176,7 @@ test("a terminal historical adoption settles without changing the cursor", async
   const historical = settled.runs.find((run) => run.stageId === "plan")!.attempts[1]!;
   expect(historical).toMatchObject({
     historical: true,
+    gitRetiredLaunchId: "launch-child",
     state: "passed",
     completedAt: new Date(2_000_000).toISOString(),
     verdict: { status: "pass" },
