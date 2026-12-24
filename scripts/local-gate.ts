@@ -372,6 +372,27 @@ async function stopStep(pid: number, token: string): Promise<string | null> {
   return unlisted;
 }
 
+/** The steps this hook is running, by step token. A hook stopped by a signal
+    ends each one's tree (stopStep) before it exits: a check, or a queued
+    admission (gate-slot and its admission helpers, whose owner is the
+    gate-slot shell rather than this hook), otherwise outlives it and holds its
+    queue position. A step that was running when the signal arrived never
+    returns its outcome, so nothing judges or records the stopped work. The
+    hook then ends by the same signal, as it did without a handler. */
+const runningSteps = new Map<string, number>();
+let terminating: Promise<never> | undefined;
+export function terminateHook(signal: NodeJS.Signals, stop = stopStep, raise = (name: NodeJS.Signals) => {
+  process.removeAllListeners(name);
+  process.kill(process.pid, name);
+}): Promise<never> {
+  terminating ??= (async () => {
+    await Promise.allSettled([...runningSteps].map(([token, pid]) => stop(pid, token)));
+    raise(signal);
+    return new Promise<never>(() => {});
+  })();
+  return terminating;
+}
+
 /** `cancelled`: stopped by `cancel`, never by the deadline. */
 interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean; signal?: string; refusedBeforeStop?: boolean; incompleteComparison?: boolean; runnerNoVerdict?: string }
 /** The step supervisor can disappear while its command remains an orphan.
@@ -399,9 +420,13 @@ async function execute(command: string[], root: string, env: NodeJS.ProcessEnv, 
   const budget = cpuWaitBudget(env);
   try {
     const output = fd ?? (log === null ? "ignore" : "inherit");
+    // A stopping hook starts nothing new. The check and the spawn run in one
+    // turn, so a signal handler cannot fall between them.
+    if (terminating) await terminating;
     const child = Bun.spawn({ cmd: command, cwd: root, env: { ...budget.env, [STEP_TOKEN]: ancestry,
       ...(Number.isFinite(until) ? { LLV_OWNED_RUN_TIMEOUT_MS: String(supervisorTimeoutMs(until, env)) } : {}),
     }, stdio: [fd === undefined && log !== null ? "inherit" : "ignore", output, output] });
+    runningSteps.set(token, child.pid);
     let stopped!: (leaked: string | null) => void;
     const stop = new Promise<string | null>(resolve => { stopped = resolve; });
     // A child that already exited keeps nothing to stop, and its PID may be reused.
@@ -418,6 +443,7 @@ async function execute(command: string[], root: string, env: NodeJS.ProcessEnv, 
     // The stop's own answer is bounded; the child's exit is not when it refuses
     // the signal, so whichever comes first ends the wait.
     const code = await Promise.race([child.exited, stop.then(() => null)]);
+    if (terminating) await terminating;
     // Owned runners reserve 124 for a deadline after their cleanup. Keep this
     // distinct from a compiler/test refusal even if the supervisor wins a race.
     if (!stopping) return { code, stopped: code === 124, ranMs: Date.now() - started, ...(child.signalCode ? { signal: child.signalCode } : {}) };
@@ -427,6 +453,7 @@ async function execute(command: string[], root: string, env: NodeJS.ProcessEnv, 
     else await child.exited;
     return { code: null, stopped: true, ranMs: Date.now() - started, ...(leaked ? { leaked } : {}), ...(cancelled ? { cancelled } : {}) };
   } finally {
+    runningSteps.delete(token);
     stopTimer?.(); budget.close();
     if (onCancel) cancel!.removeEventListener("abort", onCancel);
     if (fd !== undefined) closeSync(fd);
@@ -1491,6 +1518,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
 }
 
 if (import.meta.main) {
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, () => { void terminateHook(signal); });
   const mode = process.argv[2];
   if (mode === "check-step") {
     const step = process.argv[3];
