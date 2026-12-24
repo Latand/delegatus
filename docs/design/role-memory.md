@@ -1020,7 +1020,9 @@ in slice 3 below.
 An entry no longer has to hold every word of the query
 (`src/lib/memory/searchRank.ts`). Words are reduced to stems with the
 conversation search's `queryUnits`, small words are set aside, and the rest
-score by how many an entry holds and how rare each is. Equal scores keep the
+score by how many an entry holds and how rare each is among all the rules the
+caller may read and all indexed entries, matching or not. A stem matches only at
+the start of a word, so `ports` does not find "support". Equal scores keep the
 earlier order: rules first, newest first. Each hit carries `match`, `matched`
 and `missing`, as in `search_transcripts`:
 
@@ -1030,13 +1032,15 @@ and `missing`, as in `search_transcripts`:
   weight.
 - `weak`: less than that. Below 20 % (30 % for a single word of three or more),
   or below a third of the best hit's score, an entry is not returned, so a query
-  about nothing in the store stays empty.
+  about nothing in the store stays empty. A query of small words alone finds
+  only entries that hold them all, and calls them weak unless the phrase itself
+  stands there.
 
 A long text is ranked by the twelve rarest of its first 32 telling words. A word
 found only in the body of an engine memory counts for half. Matching is by
 words: a Ukrainian question does not find a rule written in English. The replay
-set is `src/lib/memory/searchReplay.fixture.ts`: 31 invented cases, on which the
-former search was right first time in 13 and this one in 29.
+set is `src/lib/memory/searchReplay.fixture.ts`: 36 invented cases, on which the
+former search was right first time in 18 and this one in 34.
 
 A block that holds fewer rules than its reader has says so in one line under the
 notice (`src/lib/memory/leftOutRules.ts`): how many were left out, up to five of

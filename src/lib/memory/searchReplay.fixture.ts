@@ -27,13 +27,22 @@ export const replayRules: ReplayRule[] = [
   { id: id(18), scope: EVERYWHERE, rule: "Яблука зі сховища перебирайте щотижня, гнилі прибирайте одразу." },
   { id: id(19), scope: HERE, rule: "Count the filter wheel steps in `wheel_position`; a skipped step shifts every colour after it." },
   { id: id(20), scope: PROJECT, rule: "Visitors enter by the north gate, and red lamps stay on until the last group leaves." },
+  // Words that hold another word inside: import, support, report; pipeline, deadline; latest, contest; експорт, імпорт.
+  { id: id(21), scope: MACHINE, rule: "Import the support report before the export of any important transport list." },
+  { id: id(22), scope: MACHINE, rule: "The baseline of a pipeline sketch follows the deadline list, never the latest contest entry." },
+  { id: id(23), scope: PROJECT, rule: "Експорт каталогу зірок робіть після імпорту, бо транспорт даних повільний." },
+  { id: id(24), scope: MACHINE, rule: "Close unused ports on the camera hub." },
+  { id: id(25), scope: MACHINE, rule: "Draw guide lines on the plate in pencil." },
+  { id: id(26), scope: MACHINE, rule: "Run lamp tests after each bulb change." },
+  { id: id(27), scope: PROJECT, rule: "Порти на пульті купола протирайте спиртом." },
   { id: id(31), scope: HERE, rule: "Wipe the telescope mirror with a dry cloth before opening the dome.", state: "archived", reason: "replaced", mergedInto: id(1) },
   { id: id(32), scope: PROJECT, rule: "Calibration frames for the retired spectrograph go to the attic shelf.", state: "archived", reason: "expired" },
   { id: id(33), scope: "role:replay-orchard:builder", rule: "Sharpen the grafting knife before every tenth cut.", foreign: true },
 ];
 
-type Kind = "id" | "phrase" | "short" | "question" | "opposite" | "none";
-/** `want` lists what must be found; the first must come first. */
+type Kind = "id" | "phrase" | "short" | "inside" | "question" | "opposite" | "none";
+/** `want` lists what must be found; the first must come first. An "inside" case
+ * finds nothing else: its word also stands inside words of other rules. */
 export interface ReplayCase { kind: Kind; lang: "en" | "uk"; query: string; want: string[] }
 export const replayCases: ReplayCase[] = [
   { kind: "id", lang: "en", query: id(7), want: [id(7)] },
@@ -51,6 +60,10 @@ export const replayCases: ReplayCase[] = [
   { kind: "short", lang: "uk", query: "окуляр", want: [id(15), id(16)] },
   { kind: "short", lang: "uk", query: "пам'яті камери", want: [id(17)] },
   { kind: "short", lang: "uk", query: "гнилі яблука", want: [id(18)] },
+  { kind: "inside", lang: "en", query: "ports", want: [id(24)] },
+  { kind: "inside", lang: "en", query: "lines", want: [id(25)] },
+  { kind: "inside", lang: "en", query: "tests", want: [id(26)] },
+  { kind: "inside", lang: "uk", query: "порти", want: [id(27)] },
   { kind: "question", lang: "en", query: "The printer keeps stopping on the first page and a restart does not help, what should I look at?", want: [id(8)] },
   { kind: "question", lang: "en", query: "how do I protect the telescope mirror when the weather is humid and the dome has to be opened", want: [id(1)] },
   { kind: "question", lang: "en", query: "night exposure blurred again: repeat it or check tracking motor and wind first?", want: [id(2)] },
@@ -66,5 +79,7 @@ export const replayCases: ReplayCase[] = [
   { kind: "none", lang: "en", query: "rotate the database password after a leaked backup", want: [] },
   { kind: "none", lang: "en", query: "sharpen the grafting knife", want: [] },
   { kind: "none", lang: "en", query: "retired spectrograph attic", want: [] },
+  // One shared word of many is no answer.
+  { kind: "none", lang: "en", query: "archive paper invoices of the accounting department quarterly", want: [] },
   { kind: "none", lang: "uk", query: "оплата рахунку за оренду складу", want: [] },
 ];

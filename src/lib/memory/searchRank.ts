@@ -26,7 +26,12 @@ const RULE_ID = /^(?:r_)?[a-f0-9]{16}$/u;
 const APOSTROPHE = /(?<=\p{L})['’ʼ](?=\p{L})/gu;
 const words = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}\p{M}_#]+/gu) ?? [];
 
-export interface MemoryQuery { units: QueryUnit[]; phrase: string | null }
+export interface MemoryQuery {
+  units: QueryUnit[];
+  phrase: string | null;
+  /** No word of the query tells its subject: only an entry that holds them all is a hit, and a weak one. */
+  small: boolean;
+}
 export function memoryQuery(query: string): MemoryQuery {
   // A compound term is its words here: an entry may hold them apart.
   const all = queryUnits(query.replace(/[^\p{L}\p{N}\p{M}\p{Co}_#"'’ʼ]+/gu, " ")).map(unit => {
@@ -44,17 +49,18 @@ export function memoryQuery(query: string): MemoryQuery {
   // A rule named by its id keeps its place in any length of question.
   telling.sort((a, b) => Number(RULE_ID.test(b.label)) - Number(RULE_ID.test(a.label)));
   const phrase = words(query);
-  return { units: (telling.length ? telling : all).slice(0, OPENING_UNITS), phrase: phrase.length > 1 ? ` ${phrase.join(" ")} ` : null };
+  return { units: (telling.length ? telling : all).slice(0, OPENING_UNITS), phrase: phrase.length > 1 ? ` ${phrase.join(" ")} ` : null, small: !telling.length };
 }
 
 const LETTER = /[\p{L}\p{N}\p{M}]/u;
 const UNSEGMENTED = /[^\p{Script=Latin}\p{Script=Cyrillic}\p{M}\p{N}_#]/u;
 /** How far a word shorter than a stem may run on: gate → gates, log → logs but not logic. */
 const reach = (term: string) => !/^\p{L}+$/u.test(term) ? 0 : term.length === 4 ? Infinity : term.length === 3 ? 1 : 0;
-function holdsWord(text: string, term: string): boolean {
+/** A word of the text starts with the term and runs on at most `limit` letters:
+ * ports is not in "support". The full-text index matches the same way. */
+function holdsWord(text: string, term: string, limit = reach(term)): boolean {
   for (let at = text.indexOf(term); at >= 0; at = text.indexOf(term, at + 1)) {
     if (at > 0 && LETTER.test(text[at - 1]!)) continue;
-    const limit = reach(term);
     let end = at + term.length, extra = 0;
     while (extra <= limit && end < text.length && LETTER.test(text[end]!)) { end++; extra++; }
     if (extra <= limit) return true;
@@ -62,8 +68,8 @@ function holdsWord(text: string, term: string): boolean {
   return false;
 }
 function holds(text: string, unit: QueryUnit): boolean {
-  if (unit.phrase) return unit.quoted ? ` ${words(text).join(" ")} `.includes(` ${unit.label} `) : text.replace(APOSTROPHE, " ").includes(unit.terms[0]!.term);
-  return unit.terms.some(({ term, prefix }) => prefix || UNSEGMENTED.test(term) ? text.includes(term) : holdsWord(text, term));
+  if (unit.phrase) return unit.quoted ? ` ${words(text).join(" ")} `.includes(` ${unit.label} `) : holdsWord(text.replace(APOSTROPHE, " "), unit.terms[0]!.term, Infinity);
+  return unit.terms.some(({ term, prefix }) => UNSEGMENTED.test(term) ? text.includes(term) : holdsWord(text, term, prefix ? Infinity : undefined));
 }
 
 /** The words worth ranking by, given how many index entries hold each. */
@@ -89,15 +95,16 @@ export interface MemoryDocument {
   complete?: boolean;
 }
 export interface MemoryMatch { match: "exact" | "strong" | "weak"; matched: string[]; missing: string[] }
-/** The size of the index and how many of its entries hold each unit. Only a part
- * of them is read, so documents with a body are counted here and nowhere else. */
-export interface IndexCounts { units: number[]; entries: number }
+/** What was searched, matching or not: the index entries, how many of them hold
+ * each unit, and the rules. Only a part of the index is read, so documents with
+ * a body are counted here and nowhere else. */
+export interface SearchedCounts { units: number[]; entries: number; rules: number }
 
 const matchesId = (id: string, term: string) => term.length >= 7 && (id.startsWith(term) || id.startsWith(`r_${term}`));
 
 /** Relevant entries only, best first. Equal scores keep the given order. */
-export function rankMemory<T extends MemoryDocument>(query: MemoryQuery, documents: readonly T[], index: IndexCounts = { units: [], entries: 0 }): Array<{ document: T; result: MemoryMatch }> {
-  const { units, phrase } = query;
+export function rankMemory<T extends MemoryDocument>(query: MemoryQuery, documents: readonly T[], searched: SearchedCounts = { units: [], entries: 0, rules: documents.length }): Array<{ document: T; result: MemoryMatch }> {
+  const { units, phrase, small } = query;
   const found = documents.flatMap(document => {
     const text = document.text.toLowerCase(), body = document.body?.toLowerCase() ?? "";
     const levels = units.map(unit => holds(text, unit) ? 1 : document.complete || (body && holds(body, unit)) ? 0.5 : 0);
@@ -105,15 +112,15 @@ export function rankMemory<T extends MemoryDocument>(query: MemoryQuery, documen
     return named || levels.some(Boolean) ? [{ document, levels, text, body, named }] : [];
   });
   const live = found.filter(entry => entry.document.body === undefined);
-  const weights = units.map((_, i) => Math.log(1 + (live.length + index.entries) / (1 + (index.units[i] ?? 0) + live.filter(entry => entry.levels[i]).length)));
+  const weights = units.map((_, i) => Math.log(1 + (searched.rules + searched.entries) / (1 + (searched.units[i] ?? 0) + live.filter(entry => entry.levels[i]).length)));
   const whole = weights.reduce((sum, weight) => sum + weight, 0) * Math.min(1, FULL_MATCH_UNITS / units.length);
   const ranked = found.flatMap(({ document, levels, text, body, named }) => {
     const held = units.filter((_, i) => levels[i]);
     const complete = held.length === units.length;
     const exact = named || (complete && phrase !== null && [text, body].some(part => ` ${words(part).join(" ")} `.includes(phrase)));
     const share = levels.reduce((sum, level, i) => sum + (level ? weights[i]! : 0), 0) / whole;
-    if (!exact && !complete && units.length > 2 && share < (held.length > 1 ? RELATED_SHARE : ONE_WORD_SHARE)) return [];
-    const match = exact ? "exact" as const : complete || (held.length > 1 && share >= STRONG_SHARE) ? "strong" as const : "weak" as const;
+    if (!exact && !complete && (small || units.length > 2 && share < (held.length > 1 ? RELATED_SHARE : ONE_WORD_SHARE))) return [];
+    const match = exact ? "exact" as const : !small && (complete || (held.length > 1 && share >= STRONG_SHARE)) ? "strong" as const : "weak" as const;
     return [{ document, score: levels.reduce((sum: number, level, i) => sum + level * weights[i]!, 0),
       result: { match, matched: held.map(unit => unit.label), missing: units.filter((_, i) => !levels[i]).map(unit => unit.label) } }];
   });

@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resetProjectAliasesForTests } from "@/lib/projects/aliases";
+import * as worktreeRecoveries from "@/lib/projects/worktreeRecoveryStore";
 import { MemoryIndex } from "./index";
 import { roleMemoryCollection } from "./roleStore";
 import type { RoleMemoryRule } from "./roleTypes";
@@ -58,6 +59,7 @@ test("the replay set finds the right rule first, and loses nothing the former se
     // One word that several rules hold says nothing about their order.
     if (!all(now, item) || (item.kind !== "short" && !first(now, item))) missed.push(`${item.query} → ${now.join(" ")}`);
     for (const id of former) expect(now, item.query).toContain(id);
+    if (item.kind === "inside") expect(now, item.query).toEqual(item.want);
     if (item.kind === "id" || item.kind === "phrase") expect(now[0], item.query).toBe(item.want[0]!);
   }
   console.log(`[search replay] ${replayCases.length} cases: ${JSON.stringify(score)}`);
@@ -84,6 +86,9 @@ test("an answer names the words it matched and calls a weak match weak", async (
   // Shared small words alone are no match.
   expect(await search("what should be done when the and with before")).toEqual([]);
   expect(await search("?!")).toEqual([]);
+  // A small word is searched when it is all there is, and is never a strong match.
+  for (const found of await search("the", 20)) expect(found.match).toBe("weak");
+  expect(await search("what to do with it")).toEqual([]);
 });
 
 test("a rarer word outweighs a common one, and more words outweigh fewer", () => {
@@ -91,6 +96,51 @@ test("a rarer word outweighs a common one, and more words outweigh fewer", () =>
   const rank = (query: string) => rankMemory(memoryQuery(query), texts.map((text, n) => ({ id: String(n), text }))).map(({ document }) => document.text);
   expect(rank("common rare")[0]).toBe("common rare");
   expect(rank("common epsilon")[0]).toBe("rare epsilon");
+});
+
+test("a word is matched from its start, never inside a longer one", async () => {
+  const [ports, lines] = [replayRules.find(rule => rule.rule.includes("unused ports"))!, replayRules.find(rule => rule.rule.includes("guide lines"))!];
+  const found = await search("lines or ports", 20);
+  expect(found.map(item => item.id).sort()).toEqual([ports.id, lines.id].sort());
+  // An apostrophe word keeps its start too.
+  const rank = (query: string, ...texts: string[]) => rankMemory(memoryQuery(query), texts.map((text, n) => ({ id: String(n), text }))).map(({ document }) => document.text);
+  expect(rank("пам'ять", "Безпам'ятний запис", "Очистіть пам’ять")).toEqual(["Очистіть пам’ять"]);
+  // A script written without spaces has no word starts to go by.
+  expect(rank("望遠鏡", "大型望遠鏡を拭く")).toHaveLength(1);
+});
+
+const numbered = (from: number, scope: string, texts: string[]): ReplayRule[] => texts.map((rule, n) => ({ id: `r_${(from + n).toString(16).padStart(16, "0")}`, scope, rule }));
+function storeMany(scope: string, texts: string[]) {
+  const rules = numbered(0xb0000, scope, texts);
+  roleMemoryCollection(true)!.boundedPatch(1, tx => { tx.put({ kind: "scope", scope, revision: 1, history: [], active: rules.map(rule => rule.id) }); });
+  for (let i = 0; i < rules.length; i += 70) roleMemoryCollection(true)!.boundedPatch(70, tx => rules.slice(i, i + 70).forEach((rule, n) => tx.put({ kind: "rule", why: "Invented for the replay.", state: "active", hints: [], createdAt: changedAt(i + n), changedAt: changedAt(i + n),
+    source: { project: REPLAY_PROJECT, pipelineId: "replay", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "replay" }, ...rule } as RoleMemoryRule)));
+  return rules;
+}
+
+test("the only rule that holds a question's words is found in a large store without engine entries", async () => {
+  const [greenhouse] = storeMany("role:*:reviewer", ["Seal the greenhouse vents before spraying copper.", ...Array.from({ length: 1900 }, (_, n) => `Paint wall ${n} blue in spring.`)]);
+  const question = "greenhouse vents stuck humidity sensor broken fungus tomato";
+  for (const query of [question, `${question} blue`]) {
+    const found = await search(query);
+    expect(found[0], query).toMatchObject({ id: greenhouse!.id, match: "weak" });
+    expect(found[0]!.matched, query).toHaveLength(2);
+    expect(found[0]!.missing.length, query).toBeGreaterThanOrEqual(6);
+  }
+  expect(await search("blue invoices payroll database password leaked backup rotation")).toEqual([]);
+});
+
+test("a search reads the project aliases as often for many matching rules as for few", async () => {
+  const reads = async (query: string) => {
+    const spy = spyOn(worktreeRecoveries, "readWorktreeRecoveries");
+    try { const found = await search(query, 20); return { found: found.length, reads: spy.mock.calls.length }; }
+    finally { spy.mockRestore(); }
+  };
+  storeMany(`role:${REPLAY_PROJECT}:reviewer`, ["Seal the greenhouse vents.", ...Array.from({ length: 300 }, (_, n) => `Paint wall ${n} blue in spring.`)]);
+  const few = await reads("greenhouse"), many = await reads("paint blue spring");
+  expect(few.found).toBe(1); expect(many.found).toBe(20);
+  expect(few.reads).toBeGreaterThan(0);
+  expect(many.reads).toBe(few.reads);
 });
 
 test("rules and engine entries share one order, and a word only in the body counts for less", async () => {

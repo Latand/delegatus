@@ -1111,7 +1111,8 @@ export function retainedRuleWording(owner: RoleMemoryRule, hash: string): string
 
 export const ruleWordingHash = (text: string) => createHash("sha256").update(text).digest("hex");
 
-type StoredRuleText = Pick<RoleMemoryRule, "id" | "scope" | "rule" | "changedAt"> & { active: boolean; /** Its id and lowercase text. */ words: string };
+type ActiveRuleRow = Pick<RoleMemoryRule, "id" | "scope" | "rule" | "changedAt">;
+type StoredRuleText = ActiveRuleRow & { active: boolean; /** Its id and lowercase text. */ words: string };
 /** Searches rank whole rule texts, so the decoded ones stay in memory. Triggers
  * advance the rule clock with every rule write: at the same clock a held text
  * is current, after it moved the row revision tells. Past this many the longest
@@ -1155,16 +1156,17 @@ function searchableRuleTexts(ids: readonly string[]): StoredRuleText[] {
 
 /** Search only active membership: scopes name the active ids, and only those
  * rows are read. Histories and versions stay out of recall. `terms` keeps the
- * rules that hold any of them, for the caller to rank. */
-export function activeRoleRuleRows(input: { project?: string; reader?: "legatus"; terms?: string[]; id?: string; limit: number }): Pick<RoleMemoryRule, "id" | "scope" | "rule" | "changedAt">[] {
-  if (!roleMemoryCollection()) return [];
+ * rules that hold any of them, for the caller to rank; `readable` counts the
+ * rules they were picked from. */
+export function activeRoleRules(input: { project?: string; reader?: "legatus"; terms?: string[]; id?: string; limit: number }): { rows: ActiveRuleRow[]; readable: number } {
+  if (!roleMemoryCollection()) return { rows: [], readable: 0 };
   const project = input.project ? canonicalProject(input.project) : null;
   const scopes = roleScopeKeys().filter(scope => {
     const resolved = canonicalScope(scope);
     if (input.reader && scopeRole(resolved) && scopeRole(resolved) !== input.reader) return false;
     return !project || resolved === "machine" || isCrossProjectRoleScope(resolved) || scopeProject(resolved) === project;
   });
-  if (!scopes.length) return [];
+  if (!scopes.length) return { rows: [], readable: 0 };
   // Succession can leave a rule's original scope on the row after its active
   // membership has joined the canonical scope. Admit that recorded alias family.
   const ruleScopes = new Set(scopes.flatMap(scope => [scope, canonicalScope(scope)]));
@@ -1177,11 +1179,14 @@ export function activeRoleRuleRows(input: { project?: string; reader?: "legatus"
   // scope rows here parsed every retained history on each search.
   const active = scopes.flatMap(scope => { const digest = scopeHistoryDigest(scope); return digest.kind === "scope" ? digest.active : []; });
   const terms = input.terms?.map(term => term.toLowerCase());
-  return searchableRuleTexts(input.id ? active.filter(id => id === input.id) : active)
-    .filter(row => row.active && ruleScopes.has(row.scope) && (!terms || terms.some(term => row.words.includes(term))))
+  const readable = searchableRuleTexts(input.id ? active.filter(id => id === input.id) : active)
+    .filter(row => row.active && ruleScopes.has(row.scope));
+  const rows = readable.filter(row => !terms || terms.some(term => row.words.includes(term)))
     .sort((a, b) => (a.changedAt < b.changedAt ? 1 : a.changedAt > b.changedAt ? -1 : a.id < b.id ? -1 : 1))
     .slice(0, input.limit).map(({ id, scope, rule, changedAt }) => ({ id, scope, rule, changedAt }));
+  return { rows, readable: readable.length };
 }
+export const activeRoleRuleRows = (input: Parameters<typeof activeRoleRules>[0]) => activeRoleRules(input).rows;
 
 
 export type ProfileRule = Pick<RoleMemoryRule, "id" | "changedAt" | "rule" | "why">;

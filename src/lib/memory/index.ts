@@ -288,8 +288,8 @@ export class MemoryIndex {
     const held = (expression: string) => this.database().query<{ n: number }, [string]>("SELECT count(*) AS n FROM memory_fts WHERE memory_fts MATCH ?").get(expression)!.n;
     const { query, counts } = rarestUnits(asked, asked.units.map(unit => held(unitExpression(unit))));
     await yieldToRuntime();
-    const roleItems = !input.kind || input.kind === "instruction"
-      ? searchRoleRules({ terms: unitTerms(query), project: input.project, reader: input.reader }) : [];
+    const rules = !input.kind || input.kind === "instruction"
+      ? searchRoleRules({ terms: unitTerms(query), project: input.project, reader: input.reader }) : { items: [], readable: 0 };
     await yieldToRuntime();
     const db = this.database();
     this.normalizeProjects(db);
@@ -320,9 +320,9 @@ export class MemoryIndex {
     const entries = db.query<{ n: number }, []>("SELECT count(*) AS n FROM memory_entries").get()!.n;
     await yieldToRuntime();
     const combined = rankMemory(query, [
-      ...roleItems.map(item => ({ id: item.id, text: item.summary, item: item as MemoryItem })),
+      ...rules.items.map(item => ({ id: item.id, text: item.summary, item: item as MemoryItem })),
       ...items.map(item => ({ id: item.id, text: `${item.title}\n${item.summary}`, body: item.searchable, complete: completeIds.has(item.id), item: item as MemoryItem })),
-    ], { units: counts, entries });
+    ], { units: counts, entries, rules: rules.readable });
     const page = { items: [] as Array<Omit<MemoryItem, "body" | "flags"> & { flags: string[] } & MemoryMatch>, truncated: combined.length > limit };
     for (const { document: { item }, result } of combined.slice(0, limit)) {
       const hit = {
@@ -365,7 +365,7 @@ export class MemoryIndex {
       resolvedId = resolution.value;
     }
     const item = /^r_[a-f0-9]{16}$/i.test(id)
-      ? searchRoleRules({ id: id.toLowerCase(), project, reader, limit: 1 })[0]
+      ? searchRoleRules({ id: id.toLowerCase(), project, reader, limit: 1 }).items[0]
       : db.query<MemoryItem, [string, string | null, string | null]>("SELECT * FROM memory_entries WHERE id = ? AND (? IS NULL OR project IN (SELECT value FROM json_each(?)) OR scope = 'global')").get(resolvedId, scope, scope);
     if (!item) return null;
     resolvedId = item.id;
