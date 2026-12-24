@@ -529,8 +529,11 @@ export function changeProjectRoleMapping(
     if (config && !isCompatibleConfig(row, config)) return { state: "invalid", error: `${row}: ${config.model} does not run on ${config.engine}` };
   }
   const machine = loadRoleRegistrySnapshot();
+  const runs = (row: string, config: RoleConfig) => { try { return isCompatibleConfig(row, config); } catch { return false; } };
   return projectRowsAccess(() => writeProjectRoleRows<RoleMappingChange>(project, now, (held) => {
-    const before = projectSnapshot(machine, project, held);
+    /* A held row this release cannot run never stops the write that clears or replaces it. */
+    const before = projectSnapshot(machine, project,
+      Object.fromEntries(Object.entries(held).filter(([row, own]) => runs(row, own) || !changes.some((change) => change.row === row))));
     if (options.expectedRevision !== undefined && !matchesShortId(before.revision, options.expectedRevision)) return { rows: null, result: { state: "stale", current: before } };
     const next = { ...held };
     const touched: string[] = [];

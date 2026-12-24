@@ -187,7 +187,7 @@ import { createStageInputExec } from "./stageInputExec";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { acceptedSkipInputHead, renderStagePrompt } from "./prompts";
 import { resolveStageTestGuidance } from "./testGuidance";
-import { takeTableRuntime } from "./tableRuntime";
+import { takeTableRuntime, tableForBoundWork } from "./tableRuntime";
 import { PIPELINE_ROLE_IDS, pipelineRoleLookup, resolvePipelineRole, stageRuntimeIsExplicit, validatePipelineRoleParams, type PipelineRoleLookup } from "./roles";
 import { isReadOnlyLockedRole } from "@/lib/roles/locks";
 import { stageMemoryForLaunch } from "@/lib/memory/roleStage";
@@ -5238,14 +5238,20 @@ function bindAttemptDefinition(stage: PipelineStage, attempt: PipelineStageAttem
   };
 }
 
+/** Whether an attempt is a fresh start that has not launched. A release before
+    this one marks nothing; its stage's first attempt counts while nothing of it has run. */
+function startsOnRoleTable(attempt: PipelineStageAttempt): boolean {
+  return (attempt.readsRoleTable || (attempt.n === 1 && !attempt.restartContext))
+    && attempt.state === "pending" && !attempt.definition && !attempt.startedAt && !attempt.launchId && !attempt.conversationId && !attempt.cloud;
+}
+
 /** A fresh start that has not launched reads the role table for whatever
-    nobody named on its stage. Work that already ran, and a recovery of it, keep
-    their runtime. Answers false when the table is locked and the tick must come
-    back; a table that cannot be read leaves the stored value in force. */
+    nobody named on its stage. Work that already ran, a recovery of it and the
+    answer to its question keep their runtime. Answers false when the table is
+    locked and the tick must come back; a table that cannot be read leaves the
+    stored value in force. */
 function followRoleTable(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts): boolean {
-  /* A release before this one marks nothing; its stage's first attempt counts while nothing of it has run. */
-  const fresh = attempt.readsRoleTable || (attempt.n === 1 && !attempt.restartContext);
-  if (!fresh || attempt.state !== "pending" || attempt.definition || attempt.startedAt || attempt.launchId || attempt.conversationId || attempt.cloud) return true;
+  if (!startsOnRoleTable(attempt)) return true;
   try {
     if (takeTableRuntime(stage, ports.roleLookup, pipeline.project)) attempt.effectiveRole = structuredClone(stage.effectiveRole);
   } catch (error) {
@@ -5253,6 +5259,16 @@ function followRoleTable(pipeline: Pipeline, stage: PipelineStage, attempt: Pipe
     console.warn(`[pipelines] role table unreadable; stage ${stage.id} keeps the runtime it was planned with: ${error instanceof Error ? error.message : String(error)}`);
   }
   return true;
+}
+
+/** The stages with the runtime each would take from the table now, for a draft
+    that is about to start. A table that cannot be read leaves them as planned. */
+function stagesAsTheyStart(pipeline: Pipeline, ports: PipelinePorts): PipelineStage[] {
+  return pipeline.stages.map((planned) => {
+    const stage = structuredClone(planned);
+    try { takeTableRuntime(stage, ports.roleLookup, pipeline.project); } catch { return planned; }
+    return stage;
+  });
 }
 
 /** Put an edited copy of a stage in its place, fields the edit removed included. */
@@ -19270,8 +19286,8 @@ async function applyPipelinePatch(
       const graphError = pipelineGraphError(pipeline.stages);
       if (graphError) return { error: graphError, status: 409 };
       /* #1876: the pipeline stays a draft while a stage names an engine
-         nobody is signed in to. */
-      const engineRefusal = stageEngineRefusal(pipeline.stages, pipeline.project, ports);
+         nobody is signed in to, judged on the runtime each stage starts on. */
+      const engineRefusal = stageEngineRefusal(stagesAsTheyStart(pipeline, ports), pipeline.project, ports);
       if (engineRefusal) return engineRefusal;
       /* A draft holds no task for a handover; its start is new work, so a task
          that runs on another linked machine refuses it. */
@@ -20370,7 +20386,8 @@ async function applyPipelinePatch(
           const interrupted = failure && interruptedStageLaunch(failure);
           if (interrupted) attempt.error = failure;
           if (interrupted || failure && isLaunchWriterRefusal(failure) && pipeline.cursor?.state === "pending") {
-            await newAttempt(pipeline, stage, ports.now(), req.repeatReason ?? "unknown");
+            const next = await newAttempt(pipeline, stage, ports.now(), req.repeatReason ?? "unknown");
+            if (next) next.readsRoleTable = true; // Nothing of the cut launch ran.
           }
         }
         await persist();
@@ -20511,6 +20528,11 @@ async function applyPipelinePatch(
         const leavesCodex = req.engine !== undefined && req.engine !== "codex" && target.effectiveRole.engine === "codex";
         droppedCodexTier = leavesCodex ? (target.preferredServiceTier
           ?? (target.effectiveRole.serviceTierSource === "role-default" ? target.effectiveRole.serviceTier : undefined)) ?? null : null;
+        /* While the stage's work is unfinished, what neither this request nor
+           the stage names comes from that work, so neither a switch now nor its
+           recovery moves it to what the table says today. */
+        const working = live && !resetRuntime && !["passed", "failed", "skipped"].includes(live.state) && !startsOnRoleTable(live);
+        const roleLookup = working ? tableForBoundWork(ports.roleLookup, live.effectiveRole, req.engine ?? target.engine) : ports.roleLookup;
         const resolved = resolvePipelineRole(
           {
             role: roleRef,
@@ -20523,7 +20545,7 @@ async function applyPipelinePatch(
             access: isReadOnlyLockedRole(roleRef?.roleId) ? undefined : target.access,
           },
           target.kind,
-          ports.roleLookup,
+          roleLookup,
           pipeline.project,
         );
         if (!resolved.role) return { error: resolved.error ?? "invalid stage role", status: 400 };
@@ -20554,7 +20576,7 @@ async function applyPipelinePatch(
         /* Belt-and-braces: resolvePipelineRole already enforces these bounds, but
            re-check so a future resolver change can never persist a poisoned record. */
         if (!isEffectiveRole(target.effectiveRole)) return { error: "stage role is not a valid engine/model/effort combination", status: 400 };
-        const overrideSizingRefusal = stageSizingRefusal(pipeline.stages.map(item => item.id === target.id ? target : item), graphEditBriefer(actor, pipeline, ports), ports, pipeline.project, new Set([target.id]));
+        const overrideSizingRefusal = stageSizingRefusal(pipeline.stages.map(item => item.id === target.id ? target : item), graphEditBriefer(actor, pipeline, ports), { roleLookup }, pipeline.project, new Set([target.id]));
         if (overrideSizingRefusal) return { error: overrideSizingRefusal.error, status: 400 };
       }
 

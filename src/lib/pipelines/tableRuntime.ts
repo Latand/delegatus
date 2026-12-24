@@ -4,7 +4,7 @@ import { variantForParams } from "@/lib/roles/paramConfig";
 import { cloudStageConfigurationError, isCloudRuntime } from "./cloudStage";
 import { resolvePipelineRole, type PipelineRoleLookup } from "./roles";
 import { isEffectiveRole } from "./storedRecord";
-import type { Pipeline, PipelineStage } from "./types";
+import type { EffectivePipelineRole, Pipeline, PipelineStage } from "./types";
 
 /*
  * Who chose a stage's engine, model and effort. The stage's own `engine`,
@@ -91,6 +91,21 @@ export function takeTableRuntime(stage: PipelineStage, lookup: PipelineRoleLooku
   for (const key of ["effort", "model", "runtime", "preferredServiceTier", "tableDefaults"] as const) if (!Object.hasOwn(next, key)) delete stage[key];
   Object.assign(stage, next);
   return true;
+}
+
+/**
+ * The role table as an edit of a stage with unfinished work reads it: that
+ * work's own runtime stands in the row's place, prompt text and access stay the
+ * row's. An engine the edit or the stage names itself, other than the work's,
+ * reads the table.
+ */
+export function tableForBoundWork(lookup: PipelineRoleLookup | null | undefined, work: EffectivePipelineRole, namedEngine: string | undefined): PipelineRoleLookup | null | undefined {
+  if (!lookup || (namedEngine !== undefined && namedEngine !== work.engine)) return lookup;
+  return (...args) => {
+    const row = lookup(...args);
+    return row && { ...row, engine: work.engine, model: work.model, effort: work.effort,
+      serviceTier: work.serviceTierSource === "role-default" ? work.serviceTier : undefined };
+  };
 }
 
 function sameRole(left: PipelineStage["effectiveRole"], right: PipelineStage["effectiveRole"]): boolean {

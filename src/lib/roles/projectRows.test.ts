@@ -123,6 +123,20 @@ test("a file this release cannot read refuses a write and is left as it stands; 
   expect(row("", "builder")).toEqual(machine);
 });
 
+test("a held row this release cannot run is cleared or replaced by the ordinary write", () => {
+  for (const [config, expected] of [[null, machine], [SOL, SOL]] as const) {
+    changeProjectRoleMapping("atlas", { builder: { config: OPUS } }, {});
+    const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+    stored.projects.atlas.builder.effort = "a-later-effort";
+    fs.writeFileSync(file, `${JSON.stringify(stored)}\n`);
+    expect(() => loadRoleDefinitions("atlas")).toThrow();
+    /* Another row's write still says what is wrong instead of dropping it. */
+    expect(() => changeProjectRoleMapping("atlas", { reviewer: { config: OPUS } }, {})).toThrow("invalid role override: builder");
+    expect(changeProjectRoleMapping("atlas", { builder: { config } }, {}).state).toBe("written");
+    expect(row("atlas", "builder")).toMatchObject(expected!);
+  }
+});
+
 test("the rows follow a project whose key moved", () => {
   changeProjectRoleMapping("old-key", { builder: { config: SOL } }, {});
   expect(persistProjectAliases([{ source: "old-key", target: "new-key", displayName: "Moved fixture" }])).toBe(true);

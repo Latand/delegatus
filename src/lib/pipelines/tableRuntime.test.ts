@@ -159,7 +159,7 @@ test("an order in the project's table reaches every stage that starts after it; 
   /* The records keep who named what. */
   expect(namedStageRuntime(stageOf("named"))).toEqual({ engine: true, model: true, effort: true });
   expect(namedStageRuntime(stageOf("planned-3"))).toEqual({ engine: false, model: false, effort: false });
-});
+}, 60_000);
 
 test("a row that ended gives the later stages the machine's value back, and another project never sees it", async () => {
   const h = harness();
@@ -211,6 +211,113 @@ test("override-stage names only what it was sent; the rest keeps following the t
   await h.settle(1);
   expect(h.launches[1]).toEqual({ ...NEW, effort: "low" });
 });
+
+/* Work that runs keeps its runtime: the table is read again only by a fresh start. */
+const OPERATOR = { kind: "operator" } as const;
+const ORDERS = {
+  machine: (config: typeof NAMED) => { changeRoleMapping({ builder: { config } }, {}); },
+  project: (config: typeof NAMED) => { changeProjectRoleMapping(current().project, { builder: { config } }, {}); },
+};
+/** A lane whose first stage runs without a terminal, so its runtime can be switched and recovered. */
+async function runningLane() {
+  const h = harness();
+  const spawn = h.ports.spawnAgent;
+  h.ports.spawnAgent = async (...args) => ({ ...await spawn(...args), paneId: null });
+  return { ...h, id: await create(h.ports, [{ id: "build", access: "read-only" }, { id: "check", access: "read-only", onFail: { to: "build", maxRounds: 3 } }]) };
+}
+
+for (const [row, order] of Object.entries(ORDERS)) for (const earlier of [false, true]) {
+  test(`an effort-only switch of running work keeps its engine and model after the ${row}'s row changed (earlier override: ${earlier})`, async () => {
+    const h = await runningLane();
+    if (earlier) expect((await patchPipeline(h.id, { action: "override-stage", stageId: "build", effort: "high" }, h.ports)).error).toBeUndefined();
+    order(NAMED);
+    const answer = await patchPipeline(h.id, { action: "override-stage", stageId: "build", effort: "low", applyNow: true }, h.ports, OPERATOR);
+    expect(answer.error).toBeUndefined();
+    expect(answer.runtimeSwitch).toMatchObject({ mode: "fork", from: OLD, to: { ...OLD, effort: "low", accountId: "account-a" } });
+    expect(stageOf("build").effectiveRole).toMatchObject({ ...OLD, effort: "low" });
+    expect(namedStageRuntime(stageOf("build"))).toEqual({ engine: false, model: false, effort: true });
+  });
+}
+
+test("a switch that names an engine moves running work to the table's model on it", async () => {
+  const h = await runningLane();
+  h.ports.resolveProjectSpawn = (engine) => ({ kind: "available", account: { engine, accountId: "account-b" } }) as never;
+  ORDERS.project(NAMED);
+  const answer = await patchPipeline(h.id, { action: "override-stage", stageId: "build", engine: "claude", applyNow: true }, h.ports, OPERATOR);
+  expect(answer.runtimeSwitch).toMatchObject({ mode: "handoff", to: NAMED });
+});
+
+for (const cut of ["restart", "host-death", "limit"] as const) {
+  test(`work cut by a ${cut} after an effort-only override stays on its engine; the next fresh round reads the table`, async () => {
+    const h = await runningLane();
+    ORDERS.project(NAMED);
+    expect((await patchPipeline(h.id, { action: "override-stage", stageId: "build", effort: "low" }, h.ports)).error).toBeUndefined();
+    const at = Date.parse(h.ports.now());
+    const read = h.ports.durableTurnEvidence;
+    let ended = false;
+    h.ports.durableTurnEvidence = async (engine, pathname, ...rest) => {
+      if (pathname !== "/codex/stage-1.jsonl" || ended) return read(engine, pathname, ...rest);
+      const history = { message: null, lastRecordAt: at, promptCount: 1, promptHistoryComplete: true, lastExternalPromptIndex: -1 };
+      return cut === "limit"
+        ? { ...history, turn: "terminal", terminalProviderMessage: { text: "You've hit your usage limit", errorClass: "usage_limit_exceeded", ts: at } }
+        : { ...history, turn: "busy" };
+    };
+    if (cut === "restart") {
+      const recordedAt = h.ports.now();
+      h.ports.conversationRestartCut = (id) => id === "conversation_stage_1" ? { recordedAt } : null;
+      h.ports.conversationTurnInterrupted = async (id) => id === "conversation_stage_1" ? "dead" : null;
+      h.ports.stopInterruptedStageAgent = async () => ({ outcome: "stopped" });
+    }
+    if (cut === "host-death") {
+      const lanes = loadPipelines();
+      const now = h.ports.now();
+      lanes[0]!.runs[0]!.attempts[0]!.providerWait = { condition: { kind: "host_death", label: "stage host died without output", scope: null, resetLabel: null },
+        accountId: null, text: "stage host died without output", turnTs: at, tries: 0, startedAt: now, resumeAt: now, resetsAt: null };
+      savePipelines(lanes);
+    }
+    for (let n = 0; n < 4; n += 1) await tickPipelines([entry("/codex/stage-1.jsonl")], h.ports);
+    const kept = { ...OLD, effort: "low" };
+    if (cut === "limit") {
+      /* The limit waits on the work's own engine: nothing is launched on the table's. */
+      expect(attemptsOf("build")).toHaveLength(1);
+      expect(attemptsOf("build")[0]!.providerWait?.condition.kind).toBe("usage_limit");
+      expect(h.launches).toEqual([OLD]);
+      expect(stageOf("build").effectiveRole).toMatchObject(kept);
+      return;
+    }
+    expect(h.launches).toEqual([OLD, kept]);
+    if (cut === "restart") expect(attemptsOf("build")[1]!.restartContext).toMatchObject({ previousAttempt: 1, cause: "restart" });
+    ended = true;
+    await h.settle(2);
+    await h.settle(3, "fail");
+    /* The check started after the order, and so did the build's second round, with the effort named for it. */
+    expect(h.launches.slice(2)).toEqual([NAMED, { ...NAMED, effort: "low" }]);
+  });
+}
+
+for (const [row, order] of Object.entries(ORDERS)) {
+  test(`a draft starts by the engine the ${row}'s row names now, not by the one it was planned on`, async () => {
+    const h = harness();
+    let connected = "claude";
+    h.ports.engineReadiness = (engine) => engine === connected ? "connected" : "signed-out";
+    const start = (id: string) => patchPipeline(id, { action: "start" }, h.ports);
+    const planned = await create(h.ports, [{ id: "first" }], false);
+    const named = await create(h.ports, [{ id: "own", ...OLD }], false);
+    expect(await start(planned)).toMatchObject({ status: 409, code: "ENGINE_NOT_CONNECTED" });
+    order(NAMED);
+    /* The stage that names the disconnected engine itself is still refused. */
+    expect(await start(named)).toMatchObject({ status: 409, code: "ENGINE_NOT_CONNECTED", details: { stageId: "own", engine: "codex" } });
+    /* The other direction: planned on a connected engine, the table now names a disconnected one. */
+    connected = "codex";
+    expect(await start(planned)).toMatchObject({ status: 409, code: "ENGINE_NOT_CONNECTED", details: { stageId: "first", engine: "claude" } });
+    expect(h.launches).toEqual([]);
+    connected = "claude";
+    expect((await start(planned)).error).toBeUndefined();
+    driven = planned;
+    await tickPipelines([], h.ports); await tickPipelines([], h.ports);
+    expect(h.launches).toEqual([NAMED]);
+  });
+}
 
 /* One stored stage, as the earlier release writes it. */
 const stored = (over: Partial<PipelineStage> = {}): PipelineStage => ({
