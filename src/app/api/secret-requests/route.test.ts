@@ -176,3 +176,14 @@ test("no answer carries a value field, and an expired request is recorded by the
   expect(findSecretRequestRecord(asked.requestId)?.state).toBe("expired");
   expect(await answer(create("child", { clientRequestId: "late-cancel", cancelRequestId: asked.requestId }), 409)).toMatchObject({ code: "secret_not_pending" });
 });
+
+test("a replaced seat reads back the request it made and may not make another", async () => {
+  const first = await answer(create("seat", fileAsk("before")), 200);
+  const replaced: SecretCallerWorld = { ...world, seat: key => key === "project" ? "successor" : world.seat(key),
+    conversation: id => id === "seat" ? { ...world.conversation(id)!, role: null } : world.conversation(id) };
+  const later = (body: Record<string, unknown>) => secretRequestsPOST(request("/api/secret-requests", "seat", body), () => replaced);
+  expect((await answer(later(fileAsk("before")), 200)).requestId).toBe(first.requestId);
+  expect(await answer(later(fileAsk("before", "other-name")), 409)).toMatchObject({ code: "idempotency_conflict" });
+  expect(await answer(later(fileAsk("after")), 403)).toMatchObject({ code: "secret_caller_not_allowed" });
+  expect(await secretRequestRecords()).toHaveLength(1);
+});

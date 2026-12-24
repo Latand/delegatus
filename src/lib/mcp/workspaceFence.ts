@@ -23,7 +23,7 @@ import { workspaceDirectory } from "@/lib/team/workspaces";
 import { assertWorkspaceExecution, runWithWorkspaceExecution } from "@/lib/team/workspaceExecution";
 import { composerUploadOwner } from "@/lib/composerUploads";
 import { selectedContextArg } from "./selectedContextTarget";
-import { McpToolRefusal, retainResponseAuthority, type McpToolBindings, type McpToolService } from "./server";
+import { McpToolRefusal, retainResponseAuthority, type McpToolArgs, type McpToolCallContext, type McpToolName, type McpToolBindings, type McpToolService } from "./server";
 import { captureBoardAliasProof, captureBoardCaller, openPinnedTranscript, resolveBoardSelection, type ViewerMcpDomainDependencies } from "./bindings";
 import type { NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { currentMcpHttpCaller, runWithMcpCallerResolution } from "./callerContext";
@@ -91,10 +91,15 @@ function oauthMemberPrincipal(team: ReturnType<typeof existingTeamStore>, member
 }
 
 /** Checks also surround bindings, including their HTTP dispatch after preparation. */
-export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity?: () => string): McpToolBindings {
+export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity?: () => string, beforeDispatch?: (name: McpToolName, args: McpToolArgs, context?: McpToolCallContext) => void | ((error: unknown) => unknown)): McpToolBindings {
   return Object.fromEntries(Object.entries(bindings).map(([name, binding]) => [name, Object.assign((...args: Parameters<typeof binding>) => {
     assertWorkspaceMcpCall();
-    return binding(...args);
+    // A binding answers with a promise, so its refusal is a rejection too.
+    // The check may hand back how this call's own refusal is to be read.
+    let read: void | ((error: unknown) => unknown);
+    try { read = beforeDispatch?.(name as McpToolName, args[0], args[1]); } catch (error) { return Promise.reject(error); }
+    const translate = read;
+    return translate ? (async () => binding(...args))().catch(error => { throw translate(error); }) : binding(...args);
   }, binding, { receiptIdentity })])) as McpToolBindings;
 }
 

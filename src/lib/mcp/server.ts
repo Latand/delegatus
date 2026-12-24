@@ -480,6 +480,9 @@ export interface McpToolCallContext {
   deadlineAt?: number;
   /** An earlier attempt of this logical deploy may have reached admission. */
   priorAttemptUncertain?: boolean;
+  /** This call repeats a clientRequestId that already holds a claim; set by the
+      dispatcher alone. `claimedAt` is null where the store keeps no time. */
+  continuesClaim?: { claimedAt: number | null };
   /** Server-issued generation for the task transaction's append receipt. */
   taskAppendGeneration?: string;
   /** Durable MCP receipt proving a prior attempt was accepted. */
@@ -4213,6 +4216,8 @@ export function createMcpToolService(
              its first answer recorded, whatever the name resolves to now. */
           const dispatchArgs = rotationRecovery && claim.kind === "replay" && claim.result.ok && typeof claim.result.project === "string"
             ? { ...effectiveArgs, project: claim.result.project } : effectiveArgs;
+          if (claim.kind !== "fresh") context = { ...context, continuesClaim: {
+            claimedAt: claim.kind === "pending" && claim.unfinishedAgeMs !== undefined ? Date.now() - claim.unfinishedAgeMs : null } };
           const payload = await bindings[typedTool](dispatchArgs, typedTool === "deploy_exact_sha" && (retryDeployment || claim.kind === "pending")
             ? { ...context, priorAttemptUncertain: true,
               ...(retryDeployment && claim.result.ok && claim.result.state === "accepted"
@@ -4230,8 +4235,10 @@ export function createMcpToolService(
           };
           outcome = "success";
         } catch (error) {
-          if (retryBridgeReport && claim.kind === "replay" && error instanceof McpUnadmittedRefusal) {
-            // A refused recovery attempt cannot undo the recorded report.
+          if (claim.kind === "replay" && (retryBridgeReport
+            || error instanceof McpToolRefusal && error.details.code === "orchestrator_seat_revoked")) {
+            // A failed recovery attempt cannot undo the recorded report, and
+            // losing the seat cannot undo what the earlier call recorded.
             outcome = "replay";
             return { ...claim.result, replayed: true };
           }
@@ -4248,6 +4255,13 @@ export function createMcpToolService(
             return recoveryAnswer(typedTool, requestId, {
               outcome: "unknown", evidence: "task-append-receipt", reason: "the task transaction did not return its receipt; retry with the same clientRequestId", ids: {},
             }, claim.kind === "pending");
+          }
+          if (claim.kind === "pending" && error instanceof McpToolRefusal && error.details.code === "orchestrator_seat_revoked") {
+            // The earlier call may have taken effect; its claim stays open.
+            outcome = "pending";
+            return failure(typedTool, requestId, "outcome_unknown",
+              `${error.message} An earlier call under this clientRequestId did not report its outcome; its receipt is kept.`,
+              false, true, { outcome: "unknown", nextAction: "inspect-destination", evidence: "mcp-receipt" });
           }
           if (typedTool === "publish_prototype_review" && error instanceof McpPrototypePublicationPendingError) {
             return failure(typedTool, requestId, "publication_in_progress",
@@ -4277,7 +4291,7 @@ export function createMcpToolService(
           /* Named issue, workspace, cross-project and orchestrator refusals preserve the
              server's cause and whether the same call can succeed later. */
           const namedRefusal = error instanceof McpToolRefusal && typeof error.details.code === "string" && typeof error.details.retryable === "boolean"
-            && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "request_secret" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
+            && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "request_secret" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "orchestrator_seat_revoked" || error.details.code === "workspace_forbidden"
               || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha", "legatus_decide", "set_form_deadline"].includes(typedTool)
               || error.details.code === "CONVERSATION_NOT_FOUND" && error.details.retryable === false)
             ? { code: error.details.code, retryable: error.details.retryable } : null;

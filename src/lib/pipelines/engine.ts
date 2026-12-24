@@ -18759,7 +18759,7 @@ async function applyPipelinePatch(
   req: PatchPipelineRequest,
   ports: PipelinePorts = defaultPipelinePorts(),
   actor: PauseResumeActor | null = OPERATOR_PAUSE_RESUME_ACTOR,
-  assertAuthority?: () => void,
+  assertAuthority?: (() => void) & { admitted?(): void },
   workspaceMemberId?: string,
   observeText?: (pipeline: Pipeline) => void,
 ): Promise<PipelinePatchResult> {
@@ -18793,7 +18793,17 @@ async function applyPipelinePatch(
       // Keep the caller's revision guards over the original record. Authority
       // joins the accepted edit in its transaction, before any later launch.
       if (pipeline && principal) pipeline.workspace ??= principal;
-      await persist(records, withCommit);
+      // BEGIN IMMEDIATE serializes this reservation with seat activation.
+      // Keep workspace checks alive after the initiating generation retires.
+      await persist(records, assertAuthority?.admitted ? (commit, filename) => {
+        const guarded = () => {
+          assertAuthority();
+          commit();
+          assertAuthority.admitted?.();
+        };
+        if (withCommit) withCommit(guarded, filename);
+        else guarded();
+      } : withCommit);
     });
   }, observeHold);
   if (assertAuthority) {

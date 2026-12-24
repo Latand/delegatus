@@ -13086,6 +13086,11 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  /** Every recorded id of one conversation, for authority kept under any of them. */
+  conversationIds(id: string): ViewerConversationId[] {
+    return this.readKeyed(file => conversationIdentities(file, id as ViewerConversationId), { skipColdKeyInitialization: true });
+  }
+
   conversationAuthorityFacts(id: string): ConversationAuthorityFacts | null {
     return withViewerOperation("orchestrator.authority", () => performanceSpans.sync("authority.facts", () => {
       if (this.sqliteStore && (this.sqliteMode === "sqlite" || this.sqliteMode === "read")) return this.sqliteStore.conversationAuthorityFacts(id);

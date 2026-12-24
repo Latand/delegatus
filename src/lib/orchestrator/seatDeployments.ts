@@ -140,6 +140,13 @@ export function seatDeploymentForRequestKey(idempotencyKey: string): SeatDeploym
     || row.idempotencyKeys?.includes(idempotencyKey)) ?? null;
 }
 
+/** The request a seat made under this key: admitted once it names its
+    deployment, otherwise still waiting for the ledger's answer. */
+export function seatDeploymentRequest(idempotencyKey: string): PendingSeatDeployment & { deploymentId?: string } | null {
+  const admitted = seatDeploymentForRequestKey(idempotencyKey);
+  return admitted ? { ...admitted, idempotencyKey } : readPending(seatDeploymentsFile()).find(row => row.idempotencyKey === idempotencyKey) ?? null;
+}
+
 function readPending(filePath: string): PendingSeatDeployment[] {
   const raw = readJsonCache(filePath) as Partial<SeatDeploymentFile> | undefined;
   return Array.isArray(raw?.pending) ? raw.pending.filter(row => row

@@ -196,3 +196,17 @@ test("a solo form in both languages stays within the form limits at its longest,
     }
   }
 });
+
+test("a replaced seat reads back the proposal it filed and may not file another", async () => {
+  const [work, other] = [await installs.install("proposed-before"), await installs.install("never-proposed")];
+  const first = await propose(work);
+  const ask = async (address: string) => {
+    const answer = await agentLinksPOST(new NextRequest("http://127.0.0.1:1/api/links/agent", { method: "POST", headers: { ...HERE, "content-type": "application/json" },
+      body: JSON.stringify({ action: "propose", clientRequestId: "repeat", address, project }) }), { ...seatWorld, orchestrator: () => "conversation_fixture_successor" });
+    return [answer.status, await answer.json()];
+  };
+  const [status, body] = await ask(work) as [number, { proposal: Record<string, unknown>; nextStep: string }];
+  expect([status, body.proposal.id, body.proposal.confirmUrl]).toEqual([200, first.id, undefined]);
+  expect(await ask(other)).toMatchObject([403, { code: "not_permitted" }]);
+  expect(readProposals()).toHaveLength(1);
+}, 60_000);
