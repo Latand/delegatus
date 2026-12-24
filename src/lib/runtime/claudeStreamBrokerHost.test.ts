@@ -378,6 +378,44 @@ for (const resume of [false, true]) {
   });
 }
 
+for (const resume of [false, true]) for (const home of ["named", "default"] as const) {
+  test(`Claude holds a read-only role to its scratch directory and reads the ${home} account home's instructions on ${resume ? "resume" : "start"}`, async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-read-only-role-"));
+    const accountHome = path.join(directory, home === "named" ? "account" : ".claude");
+    const captured: { args?: string[]; options?: SpawnOptionsWithoutStdio } = {};
+    const sessionId = ["00000000", "0000", "4000", "8000", "000000000019"].join("-");
+    const options = {
+      sessionId, cwd: directory, readOnly: true, permissionMode: "bypassPermissions", tools: ["Bash"], mcpServers: ["viewer"],
+      readOnlyRole: { writable: ["/state/scratch/role"] },
+      env: { NODE_ENV: "test" as const, HOME: directory, PATH: process.env.PATH },
+      ...(home === "named" ? { claudeConfigDir: accountHome } : {}),
+      eventStore: new MemoryEventStore(), readTranscript: () => [],
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      spawnProcess: fakeSpawn(new FakeClaude(new RecordingDeliveryLedger()), captured),
+    };
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      host = resume ? await ClaudeStreamBrokerHost.adopt(sessionId, options) : await ClaudeStreamBrokerHost.start(options);
+      const args = captured.args!;
+      for (const flag of ["--permission-mode", "--setting-sources", "--tools", "--allowedTools"]) {
+        expect(args.filter(arg => arg === flag)).toHaveLength(1);
+      }
+      expect(args[args.indexOf("--permission-mode") + 1]).toBe("dontAsk");
+      expect(args[args.indexOf("--setting-sources") + 1]).toBe("");
+      const added = args.slice(args.indexOf("--add-dir") + 1);
+      expect(added.slice(0, added.findIndex(arg => arg.startsWith("--")))).toEqual([directory, accountHome, "/state/scratch/role"]);
+      const allowed = args[args.indexOf("--allowedTools") + 1]!.split(",");
+      expect(allowed).toContain("mcp__viewer");
+      expect(allowed.filter(rule => rule.startsWith("Edit"))).toEqual(["Edit(//state/scratch/role/**)"]);
+      expect(args[args.indexOf("--disallowedTools") + 1]!.split(",")).not.toContain("Write");
+      expect(captured.options?.env?.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD).toBe("1");
+    } finally {
+      await host?.release();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
+
 test.each([
   { readOnly: false, sandbox: "full" },
   { readOnly: true, sandbox: "full" },
