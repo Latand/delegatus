@@ -36,6 +36,7 @@ import {
   type MergeOnReviewSetting,
   type ReportTelegramChoice,
 } from "@/lib/projects/settings";
+import { currentLegatusExecution } from "@/lib/orchestrator/legatusExecution";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { TelegramBotError, telegramBotService } from "@/lib/telegram/bot/service";
 import { parseTelegramChatReference } from "@/lib/telegram/chatReference";
@@ -165,6 +166,8 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
   const rejection = rejectCrossOrigin(request);
   if (rejection) { rejection.headers.set("Cache-Control", "no-store"); return rejection; }
   const actor = teamActor(request);
+  const switchAuthor = currentLegatusExecution() ? "legatus" : "operator";
+  const author = actor.kind === "member" ? actor.memberId : switchAuthor;
   let payload: unknown = null;
   try {
     payload = await request.json();
@@ -279,15 +282,15 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
     if (!requireOperatorAuthority(request).ok || (scope && (!scope.canAct(project) || !["owner", "manager"].includes(scope.access(project))))) {
       return NextResponse.json({ error: "project access changed", code: "workspace_denied" }, { status: 403, headers });
     }
-    if (!setGithubCiDecides(project, ci, actor.kind === "member" ? actor.memberId : "operator")) {
+    if (!setGithubCiDecides(project, ci, author)) {
       return NextResponse.json({ error: "INTERNAL_ERROR", message: "could not persist the setting" }, { status: 500, headers });
     }
   }
-  if ((typeof merge === "boolean" && !setMergeOnReview(project, merge, "operator"))
+  if ((typeof merge === "boolean" && !setMergeOnReview(project, merge, switchAuthor))
     || (typeof cloud === "string" && !setCodexCloudEnvironmentId(project, cloud))
     || (claudeTasks !== undefined && !setClaudeCloudTasks(project, claudeTasks as ClaudeCloudTask[]))
-    || (validPipelineStageRuntime(stageRuntime) && !setPipelineStageRuntime(project, stageRuntime, "operator"))
-    || (typeof bridge === "boolean" && !setBridgeReports(project, bridge, "operator"))
+    || (validPipelineStageRuntime(stageRuntime) && !setPipelineStageRuntime(project, stageRuntime, switchAuthor))
+    || (typeof bridge === "boolean" && !setBridgeReports(project, bridge, switchAuthor))
     || (memory !== undefined && !setProjectAgentMemoryMax(project, memory))) {
     return NextResponse.json({ error: "INTERNAL_ERROR", message: "could not persist the setting" }, { status: 500, headers });
   }
@@ -299,7 +302,7 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
     try {
       await setProjectPresentation(key, { ...(name !== undefined ? { name: name as string | null } : {}),
         ...(typeof archived === "boolean" ? { archived } : {}), ...(root ? { folderName: path.basename(root) } : {}) },
-      actor.kind === "member" ? actor.memberId : "operator", () => {
+      author, () => {
         const scope = requestWorkspaceScope(request);
         if (!requireOperatorAuthority(request).ok || (scope && (!scope.canAct(key) || !["owner", "manager"].includes(scope.access(key))))) throw new Error("PROJECT_ACCESS_CHANGED");
       });

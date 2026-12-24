@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
+import { currentLegatusExecution } from "@/lib/orchestrator/legatusExecution";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
-import { isWorkerLimit, setMachineWorkerLimit, setProjectWorkerLimit } from "@/lib/operator/workerLimit";
+import { isWorkerLimit, setMachineWorkerLimit, setProjectWorkerLimit, type WorkerLimitActor } from "@/lib/operator/workerLimit";
 import { workerLimitAnswer } from "@/lib/operator/workerLimitView";
 
 export const runtime = "nodejs";
@@ -27,9 +28,12 @@ export async function PUT(request: NextRequest) {
   }
   const project = projectOf(body.project);
   try {
-    const actor = { kind: "operator", via: project ? "seat-header" : "settings" } as const;
-    if (project) setProjectWorkerLimit(project, body.value as number | null, actor, null);
-    else setMachineWorkerLimit(body.value as number | null, actor, null);
+    const legatus = currentLegatusExecution();
+    const actor: WorkerLimitActor = legatus ? { kind: "legatus", conversationId: legatus.designation.conversationId, project: legatus.designation.project, via: "tool" }
+      : { kind: "operator", via: project ? "seat-header" : "settings" };
+    const reason = legatus ? legatus.reason.trim().slice(0, 300) : null;
+    if (project) setProjectWorkerLimit(project, body.value as number | null, actor, reason);
+    else setMachineWorkerLimit(body.value as number | null, actor, reason);
   } catch {
     return NextResponse.json({ error: "INTERNAL_ERROR", message: "could not persist the worker limit" }, { status: 500, headers });
   }

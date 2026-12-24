@@ -8,6 +8,7 @@ import { ROLE_VARIANT_DEFAULTS } from "@/lib/roles/paramConfig";
 import { OPERATOR_SETTINGS_WRITER, RoleAuditError } from "@/lib/roles/audit";
 import { changeProjectRoleMapping, changeRoleMapping, loadRoleRegistrySnapshot, loadRoleRegistrySnapshotOrDefaults, parseRoleMappingPatch, RoleStoreError, ROLE_OVERRIDES_SCHEMA_VERSION } from "@/lib/roles/store";
 import type { RoleRegistrySnapshot } from "@/lib/roles/types";
+import { currentLegatusExecution } from "@/lib/orchestrator/legatusExecution";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
 export const runtime = "nodejs";
@@ -113,12 +114,13 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
       if ("error" in model) return NextResponse.json({ error: model.error }, { status: 400 });
     }
   }
+  const legatus = currentLegatusExecution();
   try {
     return await waitForStateLock("roles.mapping", () => {
       /* The revision check, the consent check, the write and its audit record share one registry transaction. */
       const options = {
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-        writer: OPERATOR_SETTINGS_WRITER,
+        writer: legatus ? { actor: { kind: "manager", conversationId: legatus.designation.conversationId, role: "legatus" } } : OPERATOR_SETTINGS_WRITER,
         ...(confirmed !== undefined ? { confirmedAntigravity: confirmed as string[] } : {}),
       };
       const change = project ? changeProjectRoleMapping(project, patch, { ...options, until: until == null ? null : new Date(until as string).toISOString() })

@@ -4,6 +4,7 @@ import path from "node:path";
 import { listCodexAccounts, UnknownAccountError, type CodexAccount } from "./codex";
 import { accountProbeIdentity, accountProbeSnapshot, AccountMutationBusyError, withAccountMutationLock, withAccountMutationLockAsync } from "./accountMutation";
 import { showAccountAfterSignIn, signedInAccountIsHidden } from "./inactiveAccounts";
+import { assertLegatusEffect } from "@/lib/orchestrator/legatusExecution";
 import { statePath } from "../configDir";
 import { accountsCollectionRevision, CODEX_ACCOUNTS_SOURCE, CODEX_LOGIN_SOURCE, readAccountSource, writeAccountSource } from "./accountsStore";
 import {
@@ -469,6 +470,7 @@ export class ManagedCodexRuntime {
       return { outcome: "noCredit", refusedLocally: true, before, after: before };
     }
     await recheck();
+    assertLegatusEffect();
     const outcome = await client.consumeRateLimitResetCredit({ idempotencyKey });
     const after = await this.probeQuotaFrom(client);
     return { outcome, refusedLocally: false, before, after };

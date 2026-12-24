@@ -21,6 +21,7 @@ import { panelOrders, strikeOrdersOf } from "@/lib/decisions/orderReads";
 import { statePath } from "@/lib/configDir";
 import { ChatDecisionRefusal } from "@/lib/decisions/chatDecision";
 import { stateTransactionAsync } from "@/lib/state/sqliteStateStore";
+import { currentLegatusExecution } from "@/lib/orchestrator/legatusExecution";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 
@@ -89,7 +90,7 @@ function callerOwnProject(conversationId: string): string | null {
  * whole point of attributing a foreign change rather than refusing it.
  */
 function settingsActor(req: NextRequest, project: string): SeatTickSettingsActor {
-  const conversationId = callerConversationId(req);
+  const conversationId = currentLegatusExecution()?.designation.conversationId ?? callerConversationId(req);
   if (!conversationId) return { kind: "gateway", conversationId: null, project: null, seatEpoch: null };
   const legatus = legatusSettingsActor(conversationId);
   if (legatus) return legatus;

@@ -5,6 +5,7 @@ import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
 import { matchesOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
+import { currentLegatusExecution } from "@/lib/orchestrator/legatusExecution";
 import { pairedTelegramOwner } from "@/lib/externalRelay/store";
 
 import { MEMBER_REQUIRED_CODE, type OwnerTelegramGap, type TeamActor } from "./contract";
@@ -77,7 +78,7 @@ export function authenticatedOwner(req: ActorRequest, telegramUserId: string | u
 }
 
 export function teamActor(req: ActorRequest): TeamActor {
-  const conversationId = callerConversationId(req);
+  const conversationId = currentLegatusExecution()?.designation.conversationId ?? callerConversationId(req);
   if (conversationId) return { kind: "agent", conversationId };
   if (operatorSpawnCapabilityPresented(req)) return { kind: "service", service: "viewer" };
   if (internalServiceClaim(req).claim === "valid") return { kind: "service", service: "viewer" };

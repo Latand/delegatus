@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { operatorBrowserRequest } from "@/lib/agent/operatorAuthority";
+import { operatorBrowserRequest, operatorOrLegatusAuthority } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
+import { currentLegatusExecution } from "@/lib/orchestrator/legatusExecution";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { teamActor, teamMode } from "@/lib/team";
 import { existingTeamStore } from "@/lib/team/store";
@@ -28,6 +29,7 @@ export function companionOperator(req: NextRequest): NextResponse | null {
   if (rejection) return rejection;
   const refused = () => NextResponse.json({ code: "OPERATOR_REQUIRED", error: "Open this control in Delegatus." }, { status: 403 });
   if (req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) return refused();
+  if (currentLegatusExecution()) return operatorOrLegatusAuthority(req).ok ? null : refused();
   // A team install answers a missing, revoked or expired member session with
   // the sign-in refusal before the page check, as its identity gate does.
   try { companionStarter(req); }

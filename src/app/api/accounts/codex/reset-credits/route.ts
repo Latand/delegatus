@@ -12,6 +12,7 @@ import { appendResetCreditJournal, governingWindowSummary, readResetCreditJourna
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { agentRegistry } from "@/lib/agent/registry";
 import { logEvent } from "@/lib/events";
+import { currentLegatusExecution, LegatusRefusal } from "@/lib/orchestrator/legatusExecution";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
 export const runtime = "nodejs";
@@ -21,7 +22,10 @@ export const dynamic = "force-dynamic";
  * Usage-limit reset credits (issue #1373) — a Viewer API route on purpose, and
  * deliberately NOT an MCP tool: redeeming a credit is a spend, and the
  * operator judged MCP exposure of a spend too risky. Agents that need it come
- * through this same route and are attributed by their capability header.
+ * through this same route and are attributed by their capability header. The
+ * one exception is Legatus, which the operator later let spend on its own
+ * judgement: its `manage_accounts` reaches this route on its live grant, with
+ * the change's id as the key (docs/design/legatus/authority.md).
  *
  *   GET  /api/accounts/codex/reset-credits[?id=<account>[&live=1]]
  *        Availability per Codex account from the durable observation the
@@ -39,7 +43,7 @@ export const dynamic = "force-dynamic";
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 
 function actorFor(req: NextRequest): ResetCreditActor {
-  const caller = callerConversationId(req);
+  const caller = currentLegatusExecution()?.designation.conversationId ?? callerConversationId(req);
   return caller ? { kind: "agent", conversationId: caller } : { kind: "operator" };
 }
 
@@ -99,6 +103,9 @@ function journalEntry(
   };
 }
 
+/** Redemptions under way, by account and key. */
+const redeeming = new Map<string, Promise<unknown>>();
+
 export async function POST(req: NextRequest) {
   const rejected = rejectCrossOrigin(req);
   if (rejected) return rejected;
@@ -111,6 +118,20 @@ export async function POST(req: NextRequest) {
   const idempotencyKey = typeof body.idempotencyKey === "string" ? body.idempotencyKey : crypto.randomUUID();
   const account = listCodexAccounts().find((candidate) => candidate.id === body.id);
   if (!account) return NextResponse.json({ error: "Codex account is unavailable", code: "unknown_account" }, { status: 404 });
+  /* A repeat that overtakes the first request waits for it, and a key that
+     already redeemed its credit answers from the journal, so a lost answer
+     never makes the provider be asked again. */
+  const key = `${account.id}\n${idempotencyKey}`;
+  while (redeeming.has(key)) await redeeming.get(key)!.catch(() => {});
+  const redeemedBefore = typeof body.idempotencyKey === "string" ? readResetCreditJournal(1_000).find((entry) => entry.idempotencyKey === idempotencyKey && entry.accountId === account.id
+    && (entry.outcome === "reset" || entry.outcome === "alreadyRedeemed")) : undefined;
+  if (redeemedBefore) return NextResponse.json({ outcome: redeemedBefore.outcome, redeemed: true, recorded: true, replayed: true, account: availabilityRow(account, Date.now()) });
+  const running = redeem(req, account, idempotencyKey);
+  redeeming.set(key, running);
+  try { return await running; } finally { redeeming.delete(key); }
+}
+
+async function redeem(req: NextRequest, account: CodexAccount, idempotencyKey: string): Promise<NextResponse> {
   const actor = actorFor(req);
   const now = Date.now();
 
@@ -118,6 +139,8 @@ export async function POST(req: NextRequest) {
   try {
     redemption = await managedCodexRuntime().redeemResetCredit(account, idempotencyKey);
   } catch (error) {
+    // The grant ended before the provider was asked: no attempt to journal.
+    if (error instanceof LegatusRefusal) throw error;
     const detail = redactAppServerDetail(error instanceof Error ? error.message : String(error));
     const recorded = await appendResetCreditJournal(journalEntry(account, actor, idempotencyKey, null, detail, now));
     logEvent("reset-credit", { result: "error", reason: "consume_failed", meta: { accountId: account.id, actor: actor.kind, idempotencyKey, recorded } });

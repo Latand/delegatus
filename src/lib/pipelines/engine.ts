@@ -5,6 +5,7 @@ import { declaredClassSchema, repeatReasonSchema, type RepeatReason } from "./ac
 import { settleClosedPipelineAttempts } from "./closeAttempts";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, requireMemberWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
+import { currentLegatusExecution } from "@/lib/orchestrator/legatusExecution";
 import { assertWorkspaceExecution } from "@/lib/team/workspaceExecution";
 import { reserveProactiveLane, recordProactiveScopeReview, proactiveScopeReviewEvidence } from "@/lib/tasks/proactiveLane";
 import { proactiveCandidateDecision } from "@/lib/tasks/proactive";
@@ -19017,6 +19018,9 @@ function mayAnswerPipelineDecision(pipeline: Pipeline, actor: PauseResumeActor |
   if (!actor) return false;
   if (actor.kind === "operator") return true;
   if (!actor.conversationId) return false;
+  // Legatus steers any lane it reaches while its own grant is live.
+  const legatus = currentLegatusExecution();
+  if (legatus?.designation.conversationId === actor.conversationId) { legatus.assert(pipeline.project); return true; }
   const file = readOrchestratorSeatFileOrNull();
   if (!file) return false;
   const project = canonicalOrchestratorProject(pipeline.project);

@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
-import { internalServiceClaim } from "@/lib/agent/callerClaims";
+import { operatorOrLegatusAuthority } from "@/lib/agent/operatorAuthority";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { afterAccountMutationAdmission, AccountMutationBusyError } from "@/lib/accounts/accountMutation";
 import { setCodexAccountSpendCredits, UnknownAccountError } from "@/lib/accounts/codex";
@@ -11,9 +10,8 @@ export const runtime = "nodejs";
 
 export async function PATCH(req: NextRequest) {
   const rejected = rejectCrossOrigin(req); if (rejected) return rejected;
-  const authority = directOperatorActivityAuthority(req);
+  const authority = operatorOrLegatusAuthority(req);
   if (!authority.ok) return NextResponse.json({ error: authority.error }, { status: authority.status });
-  if (internalServiceClaim(req).claim === "valid") return NextResponse.json({ error: "only the operator may change paid spending" }, { status: 403 });
   let body: { accountId?: unknown; spendCredits?: unknown };
   try { body = await req.json(); } catch { return NextResponse.json({ error: "invalid JSON" }, { status: 400 }); }
   if (!body || typeof body.accountId !== "string" || typeof body.spendCredits !== "boolean") {
@@ -21,7 +19,7 @@ export async function PATCH(req: NextRequest) {
   }
   try {
     const admitted = await afterAccountMutationAdmission(() => {
-      const currentAuthority = directOperatorActivityAuthority(req);
+      const currentAuthority = operatorOrLegatusAuthority(req);
       if (!currentAuthority.ok) return currentAuthority;
       setCodexAccountSpendCredits(body.accountId as string, body.spendCredits as boolean);
       return { ok: true as const };
