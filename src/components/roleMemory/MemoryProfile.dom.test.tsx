@@ -9,6 +9,7 @@ import { sampleMemory, sampleRule, sampleScope } from "@/lib/memory/profile.fixt
 import type { ProfilePartView } from "@/lib/memory/profileTypes";
 import type { RoleMemoryProjectView } from "@/lib/memory/roleTypes";
 import { MemoryProfile, profileLevels, type Selection } from "./MemoryProfile";
+import { rulesReading } from "./rolePanel.fixture";
 import { useMemoryProfile } from "./useMemoryProfile";
 
 const dom = new Window({ url: "http://localhost/" });
@@ -20,7 +21,8 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 /** The column as the window mounts it: the hook's answer, the levels the data gives, one selection. */
 function Column({ rules, onSelect, selected = null, mobile = false }: { rules: RoleMemoryProjectView | null; onSelect?: (selection: Selection) => void; selected?: Selection | null; mobile?: boolean }) {
   const profile = useMemoryProfile(rules?.project ?? "garden", "en", "sample");
-  return <MemoryProfile rules={rules} profile={profile} levels={profileLevels(rules, profile.view)} selected={selected} mobile={mobile} onSelect={onSelect ?? (() => {})} />;
+  const reading = rules && rulesReading(rules);
+  return <MemoryProfile rules={reading} profile={profile} levels={profileLevels(reading, profile.view)} selected={selected} mobile={mobile} onSelect={onSelect ?? (() => {})} />;
 }
 
 const part = (scope: string, headline: string, topics: ProfilePartView["answer"]["topics"] = []): ProfilePartView => ({
@@ -39,7 +41,7 @@ test("profileLevels lists the scopes the window can open, in the order the rules
     { ...sampleScope("swarm:reviewer", []), kind: "swarm", roleId: "reviewer" },
     rules.scopes[2]!, rules.scopes[3]!,
   ] };
-  const levels = profileLevels(view, null);
+  const levels = profileLevels(rulesReading(view), null);
   expect(levels.map(level => level.scope)).toEqual(["role:garden:builder", "role:*:builder", "role:garden:reviewer", "swarm:builder", "project:garden", "machine"]);
   expect(levels.find(level => level.scope === "role:garden:reviewer")).toMatchObject({ count: 0, left: 1 });
   expect(levels.map(level => level.scope)).not.toContain("role:garden:architect");
@@ -49,7 +51,7 @@ test("profileLevels lists the scopes the window can open, in the order the rules
 
 test("the project and the machine are listed with 0 when nothing is in them", () => {
   const empty: RoleMemoryProjectView = { project: "garden", enabled: true, scopes: [sampleScope("project:garden", []), sampleScope("machine", [])] };
-  expect(profileLevels(empty, null).map(level => [level.scope, level.count])).toEqual([["project:garden", 0], ["machine", 0]]);
+  expect(profileLevels(rulesReading(empty), null).map(level => [level.scope, level.count])).toEqual([["project:garden", 0], ["machine", 0]]);
   expect(profileLevels(null, null)).toEqual([]);
 });
 

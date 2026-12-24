@@ -30,6 +30,8 @@ test("a rule the store drew is removed and put back through the route", async ()
 
   const removed = await post({ project: PROJECT, ruleId: left!.id, action: "delete" });
   expect(removed.status).toBe(200);
+  /* The answer names what changed, whatever the project holds. */
+  expect(await removed.json()).toEqual({ rule: { id: left!.id, state: "archived", changedAt: expect.any(String) } });
   expect(builder().active).toEqual([]);
   expect(builder().left).toEqual([expect.objectContaining({ id: left!.id, reason: "deleted" })]);
 
