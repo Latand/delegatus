@@ -8,20 +8,32 @@ import { projectInfoFromCwd } from "@/lib/scanner/describe";
 
 import { messageOriginConversationId, messageOriginRole, type MessageOrigin } from "./messageOrigin";
 
-function senderProjectName(project: string | null, cwd?: string | null): string | null {
-  const info = cwd ? projectInfoFromCwd(cwd) : null;
-  if (!project) return info?.displayName ?? null;
+/** The names a sender's project can be stamped with, best first: the recorded
+ * name, the one its directory gives, the repository's, the readable key. */
+function* projectNames(project: string, info: { project: string; displayName: string } | null): Generator<string> {
   try {
     const named = projectAliasSnapshot().displayNames[project];
-    if (named) return named;
+    if (named) yield named;
   } catch { /* use the source cwd or recorded remote */ }
-  if (info?.project === project) return info.displayName;
+  if (info?.project === project) yield info.displayName;
   try {
     const remote = recordedProjectRemote(project);
     const name = remote?.replace(/\.git$/, "").split(/[/:]/).at(-1);
-    if (name && name.length <= 120) return name;
+    if (name && name.length <= 120) yield name;
   } catch { /* the remote is optional presentation evidence */ }
-  return isOpaqueProjectKey(project) ? null : projectDisplayName(project);
+  if (!isOpaqueProjectKey(project)) yield projectDisplayName(project);
+}
+
+function senderProjectName(project: string | null, cwd?: string | null): string | null {
+  const info = cwd ? projectInfoFromCwd(cwd) : null;
+  if (!project) return info?.displayName ?? null;
+  return projectNames(project, info).next().value ?? null;
+}
+
+/** Every name a message from this project may carry. `cwd` is where one of its
+ * conversations works. A stored name outlives a rename, so none stands alone. */
+export function senderProjectNames(project: string, cwd?: string | null): string[] {
+  return [...projectNames(project, cwd ? projectInfoFromCwd(cwd) : null)];
 }
 
 /** Capture the sender while the server still knows its registry identity.

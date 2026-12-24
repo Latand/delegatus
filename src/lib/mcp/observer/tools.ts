@@ -198,7 +198,7 @@ export async function callObserverTool(name: ObserverToolName, args: Args, princ
         for (const row of page.decisions) {
           if (since && row.at < since) { exhausted = true; break; }
           before = { at: row.at, reviewId: row.reviewId };
-          if (principal.owner || (row.project && principal.allows(row.project))) decisions.push(row);
+          if (principal.owner || (row.project && principal.allows(row.project))) decisions.push(principal.records.answer(row.project, row, { id: row.taskId as string | null }));
           if (decisions.length >= pageSize) break;
         }
         if (!page.nextBefore) exhausted = true;
@@ -219,7 +219,7 @@ export async function callObserverTool(name: ObserverToolName, args: Args, princ
       const full = args.full === true;
       const payload = await sources.conversationMessages({ conversationId, limit: limit(args.limit, 20, 100), maxChars: full ? 16_000 : 600,
         kinds: ["message"], roles: ["user", "assistant"], ...(text(args.cursor, "cursor", 4096) ? { cursor: args.cursor } : {}) });
-      return { project, conversationId, truncatedAt: full ? null : 600, ...payload };
+      return { project, conversationId, truncatedAt: full ? null : 600, ...principal.records.answer(project, payload, { own: [conversationId] }) };
     }
 
     case "events_since": {
@@ -235,7 +235,7 @@ export async function callObserverTool(name: ObserverToolName, args: Args, princ
       const matched = journal.events.filter((event) => event.seq > afterSeq && (!since || event.at >= since)
         && (!project || event.project === project) && (!pipelineId || event.pipelineId === pipelineId) && (!type || event.type === type)
         && (principal.owner || (event.project !== null && principal.allows(event.project))));
-      const events = matched.slice(0, pageSize).map((event) => principal.records.answer(event.project, event));
+      const events = matched.slice(0, pageSize).map((event) => principal.records.answer(event.project, event, { id: event.pipelineId }));
       return { events, count: events.length, remaining: matched.length - events.length,
         nextAfterSeq: events.at(-1)?.seq ?? afterSeq, journalSeq: journal.lastSeq };
     }

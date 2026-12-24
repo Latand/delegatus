@@ -11,7 +11,7 @@ import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
 import { memberTranscriptProject, workspaceScope } from "./workspaceAccess";
 import type { ImageReach } from "./workspaceExecution";
-import { ACCOUNT_ANSWER_ROUTES } from "./workspaceRoutes";
+import { MEMBER_ANSWER_ROUTES } from "./workspaceRoutes";
 import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess } from "./workspacePrincipal";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
@@ -143,8 +143,9 @@ const ATTACHMENT_JSON_ROUTES = new Set([
   "/api/runtime/inject", "/api/runtime/queue", "/api/orchestrator/ghost", "/api/spawn",
 ]);
 
-/** Every supplied resource is checked, including copied parents and nested targets. */
-async function targetProjects(route: string, request: Request, ctx?: Context): Promise<(string | null)[]> {
+/** Every supplied resource is checked, including copied parents and nested
+ * targets. `named` collects the conversations the request names. */
+async function targetProjects(route: string, request: Request, ctx?: Context, named: string[] = []): Promise<(string | null)[]> {
   const url = new URL(request.url);
   if (route === "/api/files" && url.searchParams.get("view") === "storage-health") return [null];
   const projects: (string | null)[] = [];
@@ -240,7 +241,10 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
       projects.push(scope ? await taskInboxProject(scope, url.searchParams.get("taskId"), value) : null);
       return;
     }
-    if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) projects.push(await workspaceConversationProject(value));
+    if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) {
+      named.push(value);
+      projects.push(await workspaceConversationProject(value));
+    }
   };
   for (const [key, value] of url.searchParams) await check(key, value);
   if (!["GET", "HEAD"].includes(request.method) && !UPLOAD_ROUTES.has(route)) {
@@ -325,18 +329,23 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
   if (params?.id && route.startsWith("/api/pipelines/")) projects.push(await (
     route === "/api/pipelines/[id]" && ["GET", "HEAD"].includes(request.method)
       ? pipelineReadProject(params.id) : pipelineProject(params.id)));
+  if (params?.conversationId) named.push(params.conversationId);
   if (params?.conversationId) projects.push(await workspaceConversationProject(params.conversationId));
   return projects;
 }
 
 /** A member's JSON answer without the accounts their project's list does not
- * hold. One place for every route in `ACCOUNT_ANSWER_ROUTES`, whichever of its
- * branches answered; an answer about several projects keeps what all of them list. */
-async function withoutUnlistedAccounts(response: Response, projects: readonly (string | null)[]): Promise<Response> {
+ * hold and without what it says of projects they do not read. One place for
+ * every route in `MEMBER_ANSWER_ROUTES`, whichever of its branches answered; an
+ * answer about several projects keeps the accounts that all of them list. `own`
+ * are the conversations the request named, each of them admitted. */
+async function memberAnswer(response: Response, scope: Scope, projects: readonly (string | null)[], own: readonly string[]): Promise<Response> {
   if (!response.headers.get("content-type")?.includes("application/json")) return response;
-  const { memberAccounts } = await import("./memberAccounts");
+  const { workspaceRecordsFor } = await import("./workspaceRecords");
+  const records = workspaceRecordsFor(scope);
   let body: unknown = await response.json();
-  for (const project of new Set(projects)) body = memberAccounts(project).project(body);
+  // A read across projects names none; its rows are filtered by the handler.
+  for (const project of new Set(projects.length ? projects : [null])) body = records.answer(project, body, { own });
   const headers = new Headers(response.headers);
   headers.delete("content-length");
   return NextResponse.json(body, { status: response.status, headers });
@@ -381,6 +390,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
     if (!scope.memberId) return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
     return (async () => {
       let projects: (string | null)[];
+      const named: string[] = [];
       const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/secret-requests/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
       const managerWrite = route === "/api/projects/settings" && request.method === "PUT"
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
@@ -392,7 +402,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
           && !!legatusProject && project === legatusProject && scope!.workspaces.length > 0 && scope!.projectFilter.allowed.length > 0)
           && (!managerWrite || ["owner", "manager"].includes(scope!.access(project)));
       try {
-        projects = await targetProjects(route, request, args[0] as Context | undefined);
+        projects = await targetProjects(route, request, args[0] as Context | undefined, named);
         if (projects.some(project => !permitted(project)) || (!projects.length && !collection)) return workspaceDenied();
         scope = requestWorkspaceScope(request);
         if (!scope || projects.some(project => !permitted(project))) return workspaceDenied();
@@ -404,7 +414,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
       }
       try {
         const before = read ? scopeSignature(scope) : null;
-        const response = ACCOUNT_ANSWER_ROUTES.has(route) ? await withoutUnlistedAccounts(await invoke(request, ...args), projects) : await invoke(request, ...args);
+        const response = MEMBER_ANSWER_ROUTES.has(route) ? await memberAnswer(await invoke(request, ...args), requestWorkspaceScope(request) ?? scope, projects, named) : await invoke(request, ...args);
         if (read && before !== scopeSignature(requestWorkspaceScope(request))) {
           await response.body?.cancel();
           return workspaceDenied("route-response-authority");

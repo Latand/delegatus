@@ -20,6 +20,8 @@ import { GET as pipelineGET, PATCH as pipelinePATCH } from "@/app/api/pipelines/
 import { GET as pipelinesGET } from "@/app/api/pipelines/route";
 import { GET as seatStatusGET } from "@/app/api/orchestrator/seat/status/route";
 import { GET as seatGET, POST as seatPOST } from "@/app/api/orchestrator/seat/route";
+import { POST as rotatePOST } from "@/app/api/orchestrator/rotate/route";
+import { GET as provenanceGET } from "@/app/api/log/provenance/route";
 import { GET as snapshotGET } from "@/app/api/runtime/snapshot/route";
 import { GET as streamGET } from "@/app/api/runtime/stream/route";
 import { PATCH as taskPATCH } from "@/app/api/tasks/[id]/route";
@@ -39,11 +41,15 @@ import * as seatCommand from "@/lib/orchestrator/seatCommand";
 import { readOrchestratorSeatStore } from "@/lib/orchestrator/seatStore";
 import { writeStoredSeatRecord } from "@/lib/orchestrator/seatStoreFixture";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
-import { buildPipeline, savePipelines } from "@/lib/pipelines/store";
+import { archiveSettledPipelines, buildPipeline, savePipelines } from "@/lib/pipelines/store";
 import type { Pipeline } from "@/lib/pipelines/types";
 import * as cloudTasks from "@/lib/projects/claudeCloudTasks";
 import * as cloudEnvironments from "@/lib/projects/codexCloudEnvironments";
+import * as aliases from "@/lib/projects/aliases";
+import { agentMessageOrigin, delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
+import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
 import * as runtimeClient from "@/lib/runtime/client";
+import * as occurrences from "@/lib/runtime/deliveredMessageOccurrences";
 import { runtimeScope, type RuntimeEvent, type RuntimeSnapshot } from "@/lib/runtime/contracts";
 import { catalogEntryToFileEntry, conversationCatalogSnapshot, replaceConversationCatalog } from "@/lib/scanner/conversationCatalog";
 import { setFilesResponseWorkerRuntimeForTests, shutdownFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
@@ -641,6 +647,36 @@ test("a task names no lane out of reach as its origin, its step or the writer of
   expect(memberRecords(rows).task(kept)).toEqual(kept);
 });
 
+for (const [name, days] of [["active", 0], ["archived", 9], ["deleted", null]] as const) test(`a lane of another project that is ${name} leaves no id on a task or a row`, async () => {
+  const settled = new Date(Date.now() - (days ?? 0) * 86_400_000).toISOString();
+  const old = (id: string, project: string) => {
+    const row = lane(id, project, [], 7);
+    return days ? Object.assign(row, { state: "closed", workLinks: [], closedAt: settled, updatedAt: settled, cursor: null, terminalReap: { rounds: 1, stopped: 0, lastAt: settled, settledAt: settled } }) as Pipeline : row;
+  };
+  savePipelines(days === null ? [old("lane-near", "repo-alpha")] : [old("lane-near", "repo-alpha"), old("lane-beta", "repo-beta")]);
+  if (days) expect(await archiveSettledPipelines()).toBe(2);
+  const naming = (id: string) => ({ ...task("task-alpha", "repo-alpha"), createdAt: STAMP, updatedAt: STAMP, origin: { kind: "pipeline", key: id, refinement: "titled" },
+    steps: [{ id: "one", text: "s", state: "open", ref: id, hold: { kind: "task", note: "n", since: STAMP, by: "agent", ref: id } }, { id: "two-b", text: "s", state: "open", ref: "#12" }, { id: "3", text: "s", state: "open", ref: "5364" }],
+    hold: { kind: "operator", note: "n", since: STAMP, by: "agent", ref: `pr_${"c".repeat(32)}` },
+    summary: { headline: "h", text: "t", author: { kind: "stage", pipelineId: id, stageId: "build", attempt: 1, conversationId: null }, updatedAt: STAMP } }) as unknown as BoardTask;
+  const routed = async (who: Member, id: string) => {
+    for (const file of [undefined, path.join(root, "tasks.json")]) saveTasks([naming(id)], file);
+    return read(await call(tasksGET, who, "/api/tasks?project=repo-alpha"));
+  };
+  const seen = await routed(member, "lane-beta");
+  expect(seen).toContain("task-alpha");
+  expect(seen).not.toContain("lane-beta");
+  expect(await routed(owner, "lane-beta")).toContain('"pipelineId":"lane-beta"');
+  const records = workspaceRecordsFor(workspaceScope(store, member.id));
+  expect(records.task(naming("lane-near"))).toEqual({ ...naming("lane-near"), steps: naming("lane-near").steps!.map((step, index) => index ? step : { ...step, hold: { ...step.hold!, ref: undefined } }) } as never);
+
+  const member_ = (containerId: string, kind = "pipeline") => ({ kind, containerId, role: "builder", slot: "s", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null });
+  const row = { ...rowNaming(spawn("repo-alpha")), durableLineage: { kind: "spawn", role: "builder", parentConversationId: null, reviewsConversationId: null,
+    memberships: [member_("lane-beta"), member_("lane-near"), member_("flow-gone", "flow"), member_("repo-beta", "orchestrator"), member_("repo-alpha", "orchestrator")] } } as unknown as FileEntry;
+  expect(records.file(row).durableLineage!.memberships.map(item => item.containerId)).toEqual(["lane-near", "repo-alpha"]);
+  expect(workspaceRecordsFor(workspaceScope(store, owner.id)).file(row)).toBe(row);
+});
+
 test("a board row whose parent is out of reach is a root, with no marker of a removed one", () => {
   const alpha = spawn("repo-alpha"), beta = spawn("repo-beta");
   const board = (named: Named) => ({ files: [rowNaming(named)], tasks: [taskNaming(named)], flows: [], workflows: [], pipelines: [laneNaming(named)], projectCatalog: [], systemHealth: {} }) as unknown as FilesResponse;
@@ -659,33 +695,53 @@ test("a board row whose parent is out of reach is a root, with no marker of a re
   expect([loose("repo-alpha"), loose("repo-beta")]).toEqual([path.join(root, "repo-alpha-loose.jsonl"), null]);
 });
 
-/** The value with an unlisted field put into every object of it. */
-function planted(value: unknown, named: Named): unknown {
-  if (Array.isArray(value)) return value.map(item => planted(item, named));
+const sessionOf = (named: Named) => path.basename(named.path, ".jsonl");
+/** Every form in which a text can name what belongs to one side: its conversation, launch, session, lane, task and project. */
+const forms = (named: Named, side: "alpha" | "beta") => ({
+  laterField: named.conversationId, laterPlace: named.path, laterStart: named.launchId, laterSpawn: `spawn:${named.launchId}`, laterKey: `reason:question:${named.conversationId}:1`,
+  laterPlaceKey: `ask:${named.path}`, laterSentence: `started by ${named.conversationId}, then paused`, laterStory: `resumed from ${named.path} again`, laterSession: `claude:${sessionOf(named)}`,
+  laterLaunch: `launch:${named.launchId}`, laterMessage: `spawn_message_${named.launchId}`, laterRecord: `lane-${side}`, laterWork: `task-${side}`, laterOwner: `repo-${side}`,
+  laterWaits: `waits on lane-${side} and task-${side} of repo-${side}`, laterOrder: `lane:lane-${side}:build:1`,
+});
+/** The value with unlisted fields put into every object of it. */
+function planted(value: unknown, named: Named, side: "alpha" | "beta"): unknown {
+  if (Array.isArray(value)) return value.map(item => planted(item, named, side));
   if (!value || typeof value !== "object") return value;
-  return { ...Object.fromEntries(Object.entries(value).map(([key, item]) => [key, planted(item, named)])),
-    laterField: named.conversationId, laterPlace: named.path, laterStart: named.launchId, laterSpawn: `spawn:${named.launchId}`, laterKey: `reason:question:${named.conversationId}:1`,
-    laterPlaceKey: `ask:${named.path}`, laterList: [named.conversationId, named.path], laterRows: [{ who: { by: named.conversationId } }], [named.conversationId]: 1 };
+  return { ...Object.fromEntries(Object.entries(value).map(([key, item]) => [key, planted(item, named, side)])),
+    ...forms(named, side), laterList: Object.values(forms(named, side)), laterRows: [{ who: { by: named.conversationId } }], [named.conversationId]: 1 };
 }
 
-test("a reference in a field nobody listed is withheld too, on every record", async () => {
+test("a reference in a field nobody listed is withheld too, in every form and on every record", async () => {
   const alpha = spawn("repo-alpha"), beta = spawn("repo-beta");
-  const records = memberRecords({ tasks: [task("task-alpha", "repo-alpha")] });
+  const records = memberRecords({ tasks: [task("task-alpha", "repo-alpha"), task("task-beta", "repo-beta")], lanes: [lane("lane-alpha", "repo-alpha", [], 1), lane("lane-beta", "repo-beta", [], 2)] });
   const readEvent = workspaceEventReader(workspaceScope(store, member.id), () => "repo-alpha");
   const session = { conversationId: conversation, sessionKey: { engine: "claude", sessionId: "s" }, accountId: null, recentReceipts: [], attentionIds: [], pendingReconfigure: null };
-  const runtime = async (named: Named) => workspaceRuntime(workspaceScope(store, member.id), { sessions: [{ ...planted(session, named) as object, conversationId: conversation }], attentions: [], recentOperations: [], edges: [], tasks: [], flows: [], workflows: [], deployments: [] } as unknown as RuntimeSnapshot);
-  const surfaces: [string, (named: Named) => unknown][] = [
-    ["lane", named => records.lane(planted(laneNaming(alpha), named) as Pipeline)],
-    ["task", named => records.task(planted(taskNaming(alpha), named) as BoardTask)],
-    ["row", named => records.file(planted(rowNaming(alpha), named) as FileEntry)],
-    ["event", named => readEvent({ ...event(1, "session-status", ""), payload: planted({ session, item: { kind: "x" } }, named) } as RuntimeEvent)],
+  type Side = "alpha" | "beta";
+  const runtime = async (named: Named, side: Side) => workspaceRuntime(workspaceScope(store, member.id), { sessions: [{ ...planted(session, named, side) as object, conversationId: conversation }], attentions: [], recentOperations: [], edges: [], tasks: [], flows: [], workflows: [], deployments: [] } as unknown as RuntimeSnapshot);
+  const surfaces: [string, (named: Named, side: Side) => unknown][] = [
+    ["lane", (named, side) => records.lane(planted(laneNaming(alpha), named, side) as Pipeline)],
+    ["task", (named, side) => records.task(planted(taskNaming(alpha), named, side) as BoardTask)],
+    ["row", (named, side) => records.file(planted(rowNaming(alpha), named, side) as FileEntry)],
+    ["event", (named, side) => readEvent({ ...event(1, "session-status", ""), payload: planted({ session, item: { kind: "x" } }, named, side) } as RuntimeEvent)],
     ["session", runtime],
   ];
   for (const [name, project] of surfaces) {
-    withoutBeta(await project(beta), beta, name);
-    const kept = JSON.stringify(await project(alpha));
-    for (const part of [`"laterField":"${alpha.conversationId}"`, `"laterPlace":"${alpha.path}"`, `"laterStart":"${alpha.launchId}"`, `"laterKey":"reason:question:${alpha.conversationId}:1"`]) expect(kept, name).toContain(part);
+    const seen = await project(beta, "beta");
+    withoutBeta(seen, beta, name);
+    for (const hidden of [sessionOf(beta), "lane-beta", "task-beta", "repo-beta"]) expect(JSON.stringify(seen), name).not.toContain(hidden);
+    expect(JSON.stringify(seen), name).toContain('"laterSentence":"started by, then paused"');
+    const kept = JSON.stringify(await project(alpha, "alpha"));
+    for (const [field, value] of Object.entries(forms(alpha, "alpha"))) expect(kept, `${name} ${field}`).toContain(`"${field}":${JSON.stringify(value)}`);
   }
+  /* What a person or an agent wrote stays, whatever it names. */
+  const wrote = { ...task("task-alpha", "repo-alpha"), text: `follow ${beta.conversationId}`, details: "see lane-beta of repo-beta", note: { text: `asked in ${beta.path}`, author: { kind: "operator" }, updatedAt: STAMP } } as BoardTask;
+  expect(records.task(wrote)).toEqual(wrote);
+});
+
+test("a stored lane's short hex id is known inside a branch, a path and a sentence", () => {
+  savePipelines([lane("a1b2c3d4", "repo-alpha", [], 1), lane("0f1e2d3c4b5a6978", "repo-beta", [], 2), lane("deadbee5", "repo-beta", [], 3)]);
+  const row = (branch: string) => (workspaceRecordsFor(workspaceScope(store, member.id)).file({ path: "/own.jsonl", project: "repo-alpha", branch } as unknown as FileEntry) as unknown as { branch: string | null }).branch;
+  expect([row("pipeline/work-a1b2c3d4"), row("pipeline/work-deadbee5"), row("after 0f1e2d3c4b5a6978: done"), row("deadbee5f00d")]).toEqual(["pipeline/work-a1b2c3d4", null, "after done", "deadbee5f00d"]);
 });
 
 test("a conversation no record places is withheld, and a tool's name or a file is not one", () => {
@@ -829,4 +885,123 @@ test("what the owner holds is listed to an observer without the conversation tha
     expect(seen).not.toContain(beta.conversationId);
     expect(await observed(owner, "list_waiting_on_owner", { project: "repo-alpha" })).toContain(beta.conversationId);
   } finally { board_.mockRestore(); }
+});
+
+/** A Claude conversation of the project, with a transcript the routes open. */
+function talked(project: string, rows: object[] = [{ type: "user", message: { content: project } }]): Named & { sessionId: string } {
+  const sessionId = crypto.randomUUID(), home = scanRootEntries().find(([key]) => key === "claude-projects")![1];
+  const file = path.join(home, "-workspace-records", `${sessionId}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, rows.map(row => `${JSON.stringify({ sessionId, cwd: root, timestamp: STAMP, ...row })}\n`).join(""));
+  const { launchId, conversationId } = agentRegistry().beginSpawn("claude", root, { project, title: project });
+  agentRegistry().completeSpawn(launchId, { key: { engine: "claude", sessionId }, artifactPath: file, cwd: root, accountId: null, status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
+  return { conversationId, path: file, launchId, sessionId };
+}
+const originOf = (from: Named) => agentMessageOrigin(agentRegistry().readOnlySnapshot(), from.conversationId, "orchestrator");
+/** The projects' names as the operator gave them, unlike their keys. */
+function withNames<T>(run: () => T): T {
+  const real = aliases.projectAliasSnapshot();
+  const spy = spyOn(aliases, "projectAliasSnapshot").mockReturnValue({ ...real, displayNames: { ...real.displayNames, "repo-alpha": "Alpha Product", "repo-beta": "Beta Product" } });
+  const done = () => { spy.mockRestore(); };
+  try { const out = run(); if (out instanceof Promise) return out.finally(done) as T; done(); return out; } catch (error) { done(); throw error; }
+}
+
+test("the authors of a conversation's messages are named only in reach, by each kind of evidence", () => withNames(async () => {
+  const seat = talked("repo-alpha"), near = talked("repo-alpha"), far = talked("repo-beta");
+  const ledger = new FileClaudeDeliveryLedger();
+  for (const [id, from] of [["near", near], ["far", far]] as const) {
+    ledger.recordQueued(seat.sessionId, { id: `op-${id}`, text: `words of ${id}`, origin: originOf(from) } as never, "turn-started");
+    ledger.confirmDelivered(seat.sessionId, `op-${id}`, `row-${id}`);
+  }
+  const by = (from: Named) => { const { project, conversationId } = originOf(from); return { origin: "agent", senderRole: "orchestrator", senderProject: project, senderConversationId: conversationId }; };
+  const parts = (from: Named) => ({ textStart: 0, textEnd: 5, operationId: "op", text: "words", imageStart: 0, imageEnd: 0, provenance: by(from) });
+  const joined = spyOn(occurrences, "deliveredMessageOccurrences").mockReturnValue([near, far].map(from => ({ ...by(from), textDigest: "d", deliveredAt: STAMP, parts: [parts(near), parts(far)] })) as never);
+  try {
+    const url = `/api/log/provenance?path=${encodeURIComponent(seat.path)}`;
+    const text = await read(await call(provenanceGET, member, url)), seen = JSON.parse(text);
+    for (const hidden of [...said(far), "Beta Product", "repo-beta"]) expect(text).not.toContain(hidden);
+    expect(seen.messages["row-near"]).toMatchObject({ senderRole: "orchestrator", senderProject: "Alpha Product", senderConversationId: near.conversationId });
+    expect(seen.messages["row-far"]).toMatchObject({ origin: "agent", senderRole: "orchestrator", senderProject: null, senderConversationId: null });
+    expect(seen.occurrences.map((row: { senderProject: string | null }) => row.senderProject)).toEqual(["Alpha Product", null]);
+    expect(seen.occurrences[0].parts.map((part: { text: string; provenance: { senderProject: string | null } }) => [part.text, part.provenance.senderProject])).toEqual([["words", "Alpha Product"], ["words", null]]);
+    const whole = JSON.parse(await read(await call(provenanceGET, owner, url)));
+    expect(whole.messages["row-far"]).toMatchObject({ senderProject: "Beta Product", senderConversationId: far.conversationId });
+    expect(whole.occurrences[1].parts[1].provenance).toEqual(by(far));
+  } finally { joined.mockRestore(); fs.rmSync(path.dirname(seat.path), { recursive: true, force: true }); }
+}));
+
+test("the observer's reading of the seat keeps a sender's words and names them only in reach", () => withNames(async () => {
+  const near = talked("repo-alpha"), far = talked("repo-beta");
+  const seat = talked("repo-alpha", [near, far].map((_, index) => ({ type: "user", uuid: `row-${index}`, message: { role: "user", content: `please do ${index}` } })));
+  const begun = beginOrchestratorSeatIntent({ project: "repo-alpha", mandate: "m", clientRequestId: "seat-records-0002", mode: "existing", conversationId: seat.conversationId, engine: "claude", model: "claude-opus-5-6" } as never) as unknown as { seat: { seatEpoch: number } };
+  completeOrchestratorSeatIntent({ project: "repo-alpha", clientRequestId: "seat-records-0002", seatEpoch: begun.seat.seatEpoch, conversationId: seat.conversationId, path: seat.path, engine: "claude" } as never);
+  const ledger = new FileClaudeDeliveryLedger();
+  for (const [index, from] of [near, far].entries()) {
+    ledger.recordQueued(seat.sessionId, { id: `op-${index}`, text: `please do ${index}`, origin: originOf(from) } as never, "turn-started");
+    ledger.confirmDelivered(seat.sessionId, `op-${index}`, `row-${index}`);
+  }
+  const messages = async (who: Member) => JSON.stringify(await callObserverTool("orchestrator_messages", { project: "repo-alpha" }, { ...observerPrincipal(store, who.id), readsTranscript: () => true }, productionObserverSources()));
+  try {
+    const seen = await messages(member);
+    for (const known of ["please do 0", "please do 1", near.conversationId, "Alpha Product"]) expect(seen).toContain(known);
+    for (const hidden of [...said(far), "Beta Product"]) expect(seen).not.toContain(hidden);
+    const whole = await messages(owner);
+    for (const known of [far.conversationId, "Beta Product"]) expect(whole).toContain(known);
+  } finally { fs.rmSync(path.dirname(seat.path), { recursive: true, force: true }); }
+}));
+
+test("a sender's project is judged by the conversation beside its name, and alone by the names in reach", () => withNames(async () => {
+  const near = spawn("repo-alpha"), far = spawn("repo-beta");
+  const cases = [[originOf(near), originOf(near)], [originOf(far), { kind: "agent", role: "orchestrator", project: null, conversationId: null }],
+    [delegatusMessageOrigin("reviewer", "repo-alpha"), { kind: "agent", role: "reviewer", project: "Alpha Product" }],
+    [delegatusMessageOrigin("reviewer", "repo-beta"), { kind: "agent", role: "reviewer", project: null }]] as const;
+  expect(cases.map(([origin]) => origin.project)).toEqual(["Alpha Product", "Beta Product", "Alpha Product", "Beta Product"]);
+  const scope = workspaceScope(store, member.id), all = workspaceScope(store, owner.id);
+  for (const [origin, expected] of cases) {
+    const row = { path: "/own.jsonl", conversationId: conversation, project: "repo-alpha", projectName: "any name of its own", engine: "claude", stuckDelivery: { since: STAMP, attempts: 1, state: "held", origin } } as unknown as FileEntry;
+    const session = { conversationId: conversation, sessionKey: { engine: "claude", sessionId: "s" }, accountId: null, attentionIds: [], recentReceipts: [{ operationId: "op", conversationId: conversation, origin }] };
+    const snapshot = { sessions: [session], attentions: [], recentOperations: [], edges: [], tasks: [], flows: [], workflows: [], deployments: [] } as unknown as RuntimeSnapshot;
+    const happened = { ...event(1, "session-status", ""), payload: session } as unknown as RuntimeEvent;
+    const seen = workspaceRecordsFor(scope).file(row) as unknown as { projectName: string; stuckDelivery: { origin: unknown } };
+    expect(seen).toMatchObject({ projectName: "any name of its own", stuckDelivery: { origin: expected } });
+    const live = (await workspaceRuntime(scope, snapshot)).sessions[0] as unknown as typeof session;
+    const told = workspaceEventReader(scope, () => "repo-alpha")(happened)!.payload as unknown as typeof session;
+    expect([live.recentReceipts[0]!.origin, told.recentReceipts[0]!.origin] as unknown[]).toEqual([expected, expected]);
+    expect(workspaceRecordsFor(all).file(row)).toBe(row);
+    expect(await workspaceRuntime(all, snapshot)).toBe(snapshot);
+    expect(workspaceEventReader(all, () => "repo-alpha")(happened)).toBe(happened);
+  }
+}));
+
+test("the seat's answers name who triggered it and what its parallel self touched only in reach", async () => {
+  const near = spawn("repo-alpha"), far = spawn("repo-beta");
+  const requestId = "seat-records-0003";
+  const begun = beginOrchestratorSeatIntent({ project: "repo-alpha", mandate: `You replace ${far.conversationId} for the project.`, clientRequestId: requestId, mode: "existing", conversationId: conversation, engine: "claude", model: "claude-opus-5-6", triggeredBy: { kind: "agent", conversationId: far.conversationId, seatEpoch: 1 } } as never) as unknown as { seat: { seatEpoch: number } };
+  completeOrchestratorSeatIntent({ project: "repo-alpha", clientRequestId: requestId, seatEpoch: begun.seat.seatEpoch, conversationId: conversation, path: null, engine: "claude" } as never);
+  const touched = { taskIds: ["task-alpha", "task-beta"], pipelineIds: ["lane-alpha", "lane-beta"], conversationIds: [near.conversationId, far.conversationId] };
+  const deputy = { askId: "ask-1", clientRequestId: "c-1", project: "repo-alpha", seatConversationId: conversation, seatEpoch: 1, seatPath: null, deputyConversationId: near.conversationId,
+    ask: { text: "compare with lane-beta", images: 0, sender: null, origin: { kind: "operator" } }, state: "ended", startedAt: STAMP, expiresAt: STAMP, activatedAt: STAMP, endedAt: STAMP, outcome: "done", touched, result: { line: "done", finalText: "all done" }, note: null };
+  fs.writeFileSync(path.join(root, "orchestrator-deputies.json"), JSON.stringify({ schemaVersion: 1, deputies: [deputy], retired: [] }));
+  const url = "/api/orchestrator/seat?project=repo-alpha";
+  const seen = JSON.parse(await read(await call(seatGET, member, url)));
+  expect(seen.seat).toMatchObject({ conversationId: conversation, triggeredBy: { kind: "agent", conversationId: null }, mandate: "You replace for the project." });
+  expect(seen.deputies[0]).toMatchObject({ deputyConversationId: near.conversationId, ask: { text: "compare with lane-beta" }, touched: { taskIds: ["task-alpha"], pipelineIds: ["lane-alpha"], conversationIds: [near.conversationId] } });
+  withoutBeta(seen, far, "seat");
+  const whole = JSON.parse(await read(await call(seatGET, owner, url)));
+  expect(whole.seat.triggeredBy.conversationId).toBe(far.conversationId);
+  expect(whole.deputies[0].touched).toEqual(touched);
+
+  const body = { seat: whole.seat, pending: whole.seat, lastFailure: { error: `${far.conversationId} holds the seat`, conversationId: far.conversationId }, rotatedFrom: { conversationId: near.conversationId, path: near.path, seatEpoch: 1 },
+    triggeredBy: { kind: "agent", conversationId: far.conversationId, seatEpoch: 1 }, deputies: whole.deputies };
+  const spies = [spyOn(seatCommand, "executeOrchestratorSeatRequest").mockResolvedValue({ status: 200, body } as never), spyOn(seatCommand, "handleOrchestratorRotationRequest").mockResolvedValue({ status: 200, body } as never)];
+  try {
+    for (const [name, handler, target] of [["designation", seatPOST, "/api/orchestrator/seat"], ["rotation", rotatePOST, "/api/orchestrator/rotate"]] as const) {
+      const post = async (who: Member) => JSON.parse(await read(await call(handler, who, target, undefined, { project: "repo-alpha" }, "POST")));
+      const answer = await post(member);
+      withoutBeta(answer, far, name);
+      expect(answer, name).toMatchObject({ seat: { conversationId: conversation, triggeredBy: { kind: "agent", conversationId: null } }, rotatedFrom: body.rotatedFrom, lastFailure: { error: "holds the seat", conversationId: null },
+        triggeredBy: { kind: "agent", conversationId: null }, deputies: [{ touched: { taskIds: ["task-alpha"], pipelineIds: ["lane-alpha"], conversationIds: [near.conversationId] } }] });
+      expect(await post(owner), name).toEqual(body);
+    }
+  } finally { for (const spy of spies) spy.mockRestore(); }
 });

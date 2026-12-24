@@ -6427,6 +6427,8 @@ export class RegistryWriterBusyError extends Error {
   }
 }
 
+const UUID_SESSION_ENGINES = ["claude", "codex", "copilot", "antigravity"] as const;
+
 export class AgentRegistry {
   private readonly sqliteMode: AgentRegistrySqliteMode;
   private readonly writerDeadlineMs: number | undefined;
@@ -8603,6 +8605,18 @@ export class AgentRegistry {
 
   spawnReceipt(launchId: string): SpawnReceipt | null {
     return this.readKeyed(file => clone(file.receipts[launchId] ?? null), { skipColdKeyInitialization: true });
+  }
+
+  /** What a bare uuid names here, in one read: a launch, a conversation by the
+      id without its prefix, or the transcript of a native session. */
+  uuidOwner(id: string): { launch: boolean; conversationId: ViewerConversationId | null; artifactPath: string | null } | null {
+    return this.readKeyed(file => {
+      const launch = Boolean(file.receipts[id]);
+      const conversationId = launch ? null : file.conversations[`conversation_${id}`]?.id ?? null;
+      const artifactPath = launch || conversationId ? null
+        : UUID_SESSION_ENGINES.map(engine => file.entries[`${engine}:${id}`]?.artifactPath).find(Boolean) ?? null;
+      return launch || conversationId || artifactPath ? { launch, conversationId, artifactPath } : null;
+    });
   }
 
   /** Active disk cleaner host generations keep their source launch receipt

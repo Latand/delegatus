@@ -1,15 +1,19 @@
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
-import { loadPipelinesForList } from "@/lib/pipelines/store";
+import { loadFlow } from "@/lib/flows/store";
+import { findPipelineRecord, loadPipelinesForList } from "@/lib/pipelines/store";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { agentRegistry } from "@/lib/agent/registry";
+import { senderProjectNames } from "@/lib/runtime/agentMessageAuthor";
 import { admissionKeys } from "@/lib/tasks/groupHide";
 import { loadTasksForList } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
-import { conversationReader } from "./conversationProjects";
+import { conversationProjectOf, conversationReader, recordIdShaped, type RecordAbout, type RecordKind } from "./conversationProjects";
 import { memberAccounts, type MemberAccounts } from "./memberAccounts";
 import type { workspaceScope } from "./workspaceAccess";
 import { requestWorkspaceScope } from "./workspaceRoute";
+import { knownWorkspaceProjects } from "./workspaces";
 
 /*
  * The one place that decides what of a task, a lane or a join of the two a
@@ -18,8 +22,9 @@ import { requestWorkspaceScope } from "./workspaceRoute";
  * not filter what it joined them from. A route that reads the installation's
  * tasks or lanes for a caller passes them through here before joining, and
  * passes the record it answers through `task` or `lane`. A board row goes
- * through `file`, and a flow, a runtime row or an event through `answer`: each
- * of them judges the conversations the record names by one reader
+ * through `file`, and a flow, a runtime row, an event or the whole answer of a
+ * route in `MEMBER_ANSWER_ROUTES` through `answer`: each of them judges the
+ * conversations, lanes, tasks and projects the record names by one reader
  * (`conversationReader`).
  *
  * The owner, a solo install and an unrestricted agent get every record as it
@@ -47,8 +52,8 @@ export interface WorkspaceRecords {
   file(row: FileEntry, placed?: (identity: string) => string | null): FileEntry;
   accounts(project: string | null | undefined): MemberAccounts;
   /** What an answer about a project says beside its records. `own` names the
-      conversation the answer is about, `engine` its engine. */
-  answer<T>(project: string | null | undefined, value: T, about?: { own?: readonly (string | null | undefined)[]; engine?: string | null }): T;
+      conversation the answer is about, `id` its lane or task, `engine` its engine. */
+  answer<T>(project: string | null | undefined, value: T, about?: Omit<RecordAbout, "placed"> & { engine?: string | null }): T;
 }
 
 export interface WorkspaceRecordSources {
@@ -92,19 +97,40 @@ export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecor
     if (!views.has(key)) views.set(key, memberAccounts(key));
     return views.get(key)!;
   };
-  /* An id is named only when its record was read and is in reach: a list may
-     leave records out, so an id it does not hold says nothing of its project. */
-  let taskIds: ReadonlySet<string> | null = null;
-  const readableTask = (id: string): boolean => (taskIds ??= new Set(sources.tasks().filter(task => reads(task.project)).map(task => task.id))).has(id);
-  let lanes: ReadonlySet<string> | null = null;
-  const readableLane = (id: string): boolean => (lanes ??= new Set(sources.lanes().filter(lane => reads(lane.project)).map(lane => lane.id))).has(id);
-  const conversations = conversationReader(reads);
-  /* A step, a hold or an origin can name a lane or a task of another project;
-     a name that is neither here nor there stays. */
-  let records: ReadonlySet<string> | null = null;
-  const foreignRecord = (id: unknown): boolean => typeof id === "string"
-    && (records ??= new Set([...sources.tasks(), ...sources.lanes()].map(row => row.id))).has(id) && !readableTask(id) && !readableLane(id);
-  const answer: WorkspaceRecords["answer"] = (project, value, { own, engine } = {}) => conversations.project(accounts(project).project(value, engine ?? null), own);
+  /* An id is named only when its record was read and is in reach. The lists
+     leave out archived lanes, which the store answers for one by one; an id
+     that no store holds says nothing of its project and is out of reach. */
+  const byId = (rows: readonly { id: string; project: string }[]) => new Map(rows.map(row => [row.id, row.project]));
+  let taskProjects: ReadonlyMap<string, string> | null = null, laneProjects: ReadonlyMap<string, string> | null = null;
+  const tasks = () => taskProjects ??= byId(sources.tasks());
+  const lanes = () => laneProjects ??= byId(sources.lanes());
+  const unlisted = new Map<string, string | null>();
+  const stored = (kind: "lane" | "flow", id: string): string | null => {
+    const key = `${kind}:${id}`;
+    if (!unlisted.has(key)) unlisted.set(key, (kind === "lane" ? findPipelineRecord(id) : loadFlow(id))?.project ?? null);
+    return unlisted.get(key)!;
+  };
+  const projectOfRecord = (kind: RecordKind, id: string): string | null => kind === "task" ? tasks().get(id) ?? null
+    : (kind === "lane" ? lanes().get(id) : null) ?? stored(kind, id);
+  const readable = (kind: RecordKind, id: string): boolean => { const project = projectOfRecord(kind, id); return project !== null && reads(project); };
+  const readableTask = (id: string): boolean => readable("task", id), readableLane = (id: string): boolean => readable("lane", id);
+  let projects: ReadonlySet<string> | null = null, names: ReadonlySet<string> | null = null;
+  const conversations = conversationReader(reads, {
+    of: projectOfRecord,
+    listed: id => tasks().get(id) ?? lanes().get(id) ?? null,
+    known: project => (projects ??= new Set([...tasks().values(), ...lanes().values(), ...knownWorkspaceProjects()])).has(project),
+    named: (name, own) => (names ??= new Set(scope.projectFilter.allowed.flatMap(project => senderProjectNames(project)))).has(name)
+      || own.some(identity => {
+        const project = conversationProjectOf(identity);
+        const profile = identity.startsWith("conversation_") ? agentRegistry().conversation(identity as `conversation_${string}`)?.generations.at(-1)?.launchProfile : null;
+        return project !== null && reads(project) && senderProjectNames(project, profile?.cwd).includes(name);
+      }),
+  });
+  /** A step's or a hold's ref is free text. One that may be a record's id stays
+      when that record is read and in reach; a form's id and a step's are the task's own. */
+  const refOut = (ref: string, task: BoardTask): boolean => recordIdShaped(ref) && !/^pr_[a-f0-9]{32}$/.test(ref)
+    && ref !== task.id && !task.steps?.some(step => step.id === ref) && !readableTask(ref) && !readableLane(ref) && !conversations.reaches(ref);
+  const answer: WorkspaceRecords["answer"] = (project, value, { engine, ...about } = {}) => conversations.project(accounts(project).project(value, engine ?? null), about);
   return {
     reads, accounts,
     tasks: rows => rows.filter(task => reads(task.project)),
@@ -115,27 +141,25 @@ export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecor
       // The admission lists keep every identifier of an assignment, its launch keys too.
       const left = new Set(task.assignments.filter(row => !assignments.includes(row)).flatMap(admissionKeys));
       const admitted = (keys: string[]) => keys.filter(key => !left.has(key));
-      const seen = conversations.project({ ...task, assignments: accounts(task.project).project(assignments) });
+      const seen = conversations.project({ ...task, assignments: accounts(task.project).project(assignments) }, { id: task.id });
       if (seen.doneAdmissions) seen.doneAdmissions = admitted(seen.doneAdmissions);
       if (seen.groupHidden?.admitted) seen.groupHidden.admitted = admitted(seen.groupHidden.admitted);
-      if (seen.origin && foreignRecord(seen.origin.key)) (seen.origin as { key: string | null }).key = null;
-      if (seen.summary?.author.kind === "stage" && foreignRecord(seen.summary.author.pipelineId)) (seen.summary.author as { pipelineId: string | null }).pipelineId = null;
       for (const held of [seen, ...seen.steps ?? []]) {
-        if ("ref" in held && foreignRecord(held.ref)) delete held.ref;
-        if (held.hold && foreignRecord(held.hold.ref)) delete held.hold.ref;
+        if ("ref" in held && (!held.ref || refOut(held.ref, task))) delete held.ref;
+        if (held.hold && "ref" in held.hold && (!held.hold.ref || refOut(held.hold.ref, task))) delete held.hold.ref;
       }
       return seen;
     },
     lane(lane) {
       const view = accounts(lane.project);
-      const seen = answer(lane.project, publicProvisioningPipeline(lane));
+      const seen = answer(lane.project, publicProvisioningPipeline(lane), { id: lane.id });
       const engines = new Set(lane.stages.map(stage => stage.effectiveRole?.engine));
       const engine = lane.stages.find(stage => stage.id === lane.cursor?.stageId)?.effectiveRole?.engine
         ?? (engines.size === 1 ? [...engines][0] : null);
       return {
         ...seen,
         // The lane's own line speaks of the stage it stands on.
-        stateDetail: typeof lane.stateDetail === "string" ? view.sentence(conversations.project({ stateDetail: lane.stateDetail }).stateDetail, engine ?? null) : lane.stateDetail,
+        stateDetail: typeof lane.stateDetail === "string" ? view.sentence(conversations.project({ stateDetail: lane.stateDetail }, { id: lane.id }).stateDetail, engine ?? null) : lane.stateDetail,
         taskIds: (lane.taskIds ?? []).filter(id => readableTask(id)),
         ...(lane.finishesTaskIds ? { finishesTaskIds: lane.finishesTaskIds.filter(id => readableTask(id)) } : {}),
         ...(lane.taskFinishes ? { taskFinishes: lane.taskFinishes.filter(row => readableTask(row.taskId)) } : {}),
@@ -150,7 +174,7 @@ export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecor
         ? { ...row, ...view.project({ spawn, launch, rateLimit, switchHold, migration }, row.engine) } : { ...row };
       // This label is an account id.
       if (predecessorLabel && !view.shows(row.engine, predecessorLabel)) delete shown.predecessorLabel;
-      return conversations.project(shown, [row.path, row.conversationId], placed);
+      return conversations.project(shown, { own: [row.path, row.conversationId], placed });
     },
     answer,
   };

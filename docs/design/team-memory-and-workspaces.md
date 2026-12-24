@@ -825,22 +825,28 @@ was joined into them. `src/lib/team/workspaceRecords.ts` decides both for one
 request: a route that reads the installation's tasks or lanes passes them
 through it before joining, and passes the record it answers through `task` or
 `lane`. A lane or a task the reader cannot reach contributes no link, id or
-conversation; an id whose record the lists leave out counts as out of reach.
-A task's assignment is judged by the project of its own conversation
-(`src/lib/team/conversationProjects.ts`), because the lane that put it there may
-since have closed, been archived or gone, and a conversation no record places
-is withheld. The same reader (`conversationReader`) judges every other
-conversation a lane, a task, a board row, a flow, a runtime session or a live
-event names: its creator, an author, a parent, a successor, a source. It knows a
-reference by its value (a conversation id, a transcript path, `spawn:<launch
-id>`, a launch or native session id, alone or inside a composed key), so a
-field added later is judged without being listed. A reference out of reach reads
-as null, and an object that is nothing but the reference is left out, so a row
-whose parent is out of reach draws as a root without the mark of a removed one.
-Text a person or an agent wrote stays as written; a sentence the controller
-composed loses the conversation it names. A member's seat status counts their
-project's running agents and leaves out the installation's total. The observer tools of the OAuth connection carry the same reader on
-their principal and read what waits on the owner from the same sources as the
+conversation; an id that no store holds counts as out of reach, and an archived
+lane is looked up in the archive. A task's assignment is judged by the project
+of its own conversation (`src/lib/team/conversationProjects.ts`), because the
+lane that put it there may since have closed, been archived or gone, and a
+conversation no record places is withheld. The same reader
+(`conversationReader`) judges every other conversation, lane, task and project
+that a lane, a task, a board row, a flow, a runtime session or a live event
+names: its creator, an author, a parent, a successor, a source, a membership.
+It knows a reference by its value: a conversation id, a transcript path,
+`spawn:<launch id>`, a launch or native session id, the id of a stored lane or
+task, a project key. The value counts alone, inside a composed key and inside a
+sentence, so a field added later is judged without being listed. A reference out
+of reach reads as null, a sentence loses the word that carries it, and an object
+that is nothing but the reference (a removed parent, a membership) is left out,
+so a row whose parent is out of reach draws as a root without the mark of a
+removed one. A sender's project is stored as a display name: it follows the
+conversation beside it, and a name that stands alone stays only when it is the
+name of a project in reach. A step's or a hold's ref that may be a record's id
+stays only when that record is in reach. Text a person or an agent wrote, in the
+fields listed as such, stays as written. A member's seat status counts their
+project's running agents and leaves out the installation's total. The observer
+tools of the OAuth connection carry the same reader on their principal and read what waits on the owner from the same sources as the
 panel. A «Готово» row is stored once for the installation with the words, icon
 and picture of whichever task its lane carries. A member's copy
 (`src/lib/team/workspaceDone.ts`) takes its words and icon from the tasks they
@@ -851,12 +857,12 @@ only where that copy shows one. The same reader applies the account list
 reset time appear in a lane, a flow, a conversation row, a runtime session or
 event, the seat's status, the attach command and the project's cloud accounts
 only when the project's list holds the account; a project with no list shows a
-member none. Routes that hand on a seat, a conversation, a launch or a
-control receipt whole are listed in `ACCOUNT_ANSWER_ROUTES`
-(`src/lib/team/workspaceRoutes.ts`), and `workspaceRoute` applies the list to
-every answer of theirs, refusals included; no member reads the fingerprint a
-seat keeps of its login. The owner, a solo install and an unrestricted agent read every
-record as stored. Two things stay: a waiting lane's own next try
+member none. Routes that hand on a seat, a conversation, a message, a launch or a
+control receipt whole are listed in `MEMBER_ANSWER_ROUTES`
+(`src/lib/team/workspaceRoutes.ts`), and `workspaceRoute` passes every answer of
+theirs through both the list and the reader, refusals included; no member reads
+the fingerprint a seat keeps of its login. The owner, a solo install and an
+unrestricted agent read every record as stored. Two things stay: a waiting lane's own next try
 (`resumeAt`), and the path of a transcript the member may open.
 
 What W1 built, and where it goes past the list above. The read is
