@@ -17571,6 +17571,11 @@ describe("the stage chain board on the phone", () => {
         if (!across || !down) problems.push(`${name}: «${(button.ariaLabel || button.innerText || button.className).slice(0, 30)}» is a ${Math.round(box.width)}×${Math.round(box.height)} target`);
       }
     }
+    /* No line of a card has two colons, or says twice that a merge stands. */
+    for (const card of cards) for (const say of card.querySelectorAll(".bc-say, .wk-now")) {
+      const said = say.textContent!;
+      if (said.split(": ").length > 2 || (said.match(/merge|мердж/giu) ?? []).length > 1) problems.push(`«${said}» reads as an error message`);
+    }
     const edges = new Set(cards.map((card) => { const { left, right } = card.getBoundingClientRect(); return `${Math.round(left)}..${Math.round(innerWidth - right)}`; }));
     if (edges.size > 1) problems.push(`the cards stand at different edges: ${[...edges].join(", ")}`);
     for (const edge of edges) { const [left, right] = edge.split("..").map(Number); if (left! > 16 || right! > 16) problems.push(`something narrows the cards: ${edge}`); }

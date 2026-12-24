@@ -6,7 +6,7 @@ import type { TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
 import type { Locale, TFunction } from "@/lib/i18n";
 import type { TaskStatus } from "@/lib/tasks/types";
 
-import { haltName, type CardFace } from "./cardFace";
+import { type CardFace } from "./cardFace";
 import type { KanbanCard } from "./kanbanModel";
 
 /*
@@ -46,11 +46,11 @@ export function tokensRoom(t: TFunction, face: CardFace, spend: TaskSpendSummary
   const tokens = spend.providers.reduce((sum, provider) => sum + 26 + compact(provider.tokens, locale).length * CHAR_PX, 0);
   if (beside && face.line) return 18 + 50 + face.line.length * CHAR_PX * 1.1 + tokens;
   if (!face.lane || face.line) return null;
-  const { places, summary } = face.lane;
+  const { places, summary, stand } = face.lane;
   const past = places.filter((place) => place.at === "past");
   const here = places.find((place) => place.at === "here");
   const names = stageNames(t, summary.pipeline);
-  const nameOf = (place: (typeof places)[number]) => (place.chip ? names.get(place.chip.stage.id) ?? place.chip.stage.id : haltName(t, place));
+  const nameOf = (place: (typeof places)[number]) => (place.chip ? names.get(place.chip.stage.id) ?? place.chip.stage.id : stand ?? "");
   const first = !here ? t("boardCard.stages", { count: past.length }) : past.length > 1 ? t("boardCard.passed", { count: past.length }) : nameOf(past[0] ?? here);
   return 18 + first.length * CHAR_PX + (past.length ? 0 : 60) + tokens;
 }

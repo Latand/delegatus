@@ -16,7 +16,7 @@ import { PlaceNode, StillDot } from "./StageChain";
 import { StageGlyph } from "./StageGlyph";
 import { stageIdentity } from "./stageIdentity";
 import { stageDraftable } from "./stagesModel";
-import { clockOf, dayKey, lengthText, sameName, spokenTalk, talkDays, talkName, type LaneWork, type Talk, type TaskWork } from "./taskWork";
+import { clockOf, dayKey, lengthText, nowLine, sameName, spokenTalk, talkDays, talkName, type LaneNow, type LaneWork, type Talk, type TaskWork } from "./taskWork";
 
 /*
  * The work of an opened card (docs/design/board-rewrite/README.md, "The opened
@@ -190,14 +190,14 @@ function Rows({ talks, lane, days, ...props }: { talks: readonly Talk[]; lane?: 
 
 const sentence = (line: string, { locale }: FaceWords) => line.charAt(0).toLocaleUpperCase(locale) + line.slice(1);
 
-function Fold({ id, open, onToggle, mark, name, now, count, children, ...marks }: { id: string; open: boolean; onToggle: () => void; mark: ReactNode; name: string | null; now?: string; count: number; children: ReactNode; "data-doing"?: CardDoing; "data-halt"?: string }) {
+function Fold({ id, open, onToggle, mark, name, now, state, count, children, ...marks }: { id: string; open: boolean; onToggle: () => void; mark: ReactNode; name: string | null; now?: string; /** What heads a fold with no name of its own. */ state?: LaneNow; count: number; children: ReactNode; "data-doing"?: CardDoing; "data-halt"?: string }) {
   const { t } = useLocale();
   return (
     <section className="wk-fold" data-work-fold={id} data-open={open ? "" : undefined} {...marks}>
       <h4>
         <button type="button" className="wk-head" aria-expanded={open} onClick={onToggle}>
           <span className="wk-node">{mark}</span>
-          <span className="wk-name">{name ? <b>{name}</b> : null}{now ? name ? <span className="wk-now">{now}</span> : <b className="wk-now">{now}</b> : null}</span>
+          <span className="wk-name">{name ? <b>{name}</b> : null}{now ? <span className="wk-now">{now}</span> : null}{state ? <span className="wk-now" data-state=""><b>{state.head}</b>{state.rest ? <> <span>{state.rest}</span></> : null}</span> : null}</span>
           {count ? <span className="wk-count">{t("boardCard.conversations", { count })}</span> : <span />}
           <ChevronDown aria-hidden />
         </button>
@@ -247,7 +247,7 @@ export function TaskWorkList(props: TaskWorkListProps) {
         const named = !sameName(lane.name, title);
         return (
           <Fold key={lane.id} {...fold(lane.id, holds(lane.runs) || alone || (!lane.over && (MOVES.has(doing) || (!moving && lead === lane.id))))} data-doing={doing} data-halt={lane.face.places.find((place) => place.at === "here")?.halt ?? undefined}
-            mark={settled && lane.pipeline.state !== "closed" ? <PlaceNode place={{ at: "past", end: "passed" }} /> : <StillDot doing={doing} />} name={named ? lane.name : null} now={list && named ? undefined : lane.now} count={single ? 0 : talksIn(lane.runs)}>
+            mark={settled && lane.pipeline.state !== "closed" ? <PlaceNode place={{ at: "past", end: "passed" }} /> : <StillDot doing={doing} />} name={named ? lane.name : null} now={named && !list ? nowLine(words, lane) : undefined} state={named ? undefined : lane.now} count={single ? 0 : talksIn(lane.runs)}>
             {under?.(lane.pipeline)}
             <Rows {...props} talks={lane.runs} lane={lane} days />
           </Fold>

@@ -9,7 +9,7 @@ import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { TaskProgress } from "@/lib/tasks/types";
 import { stageNames } from "@/components/pipelines/pipelineModel";
 
-import { haltName, type CardDoing, type LaneFace } from "./cardFace";
+import { type CardDoing, type LaneFace } from "./cardFace";
 import { identityTitle } from "./identityMarks";
 import type { ChainPlace } from "./laneChain";
 import { modelGlyphKind, type GlyphMotion } from "./modelGlyph";
@@ -159,7 +159,7 @@ export function StageChain({ lane, dot, capsule, answer, onOpenStage }: {
   const { t } = useLocale();
   const { pipeline } = lane.summary;
   const names = stageNames(t, pipeline);
-  const nameOf = (place: ChainPlace) => (place.chip ? names.get(place.chip.stage.id) ?? place.chip.stage.id : haltName(t, place));
+  const nameOf = (place: ChainPlace) => (place.chip ? names.get(place.chip.stage.id) ?? place.chip.stage.id : lane.stand ?? "");
   const { places } = lane;
   const here = places.findIndex((place) => place.at === "here");
   const past = places.filter((place) => place.at === "past");

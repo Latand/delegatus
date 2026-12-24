@@ -202,8 +202,8 @@ button.wk-head { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto 
 .wk-head:hover > svg, .wk-row:hover > .wk-go { color: var(--color-primary); }
 /* An open heading stands closer to its rows than to what is above it. */
 button.wk-head[aria-expanded="true"] { min-height: 30px; padding: 11px 0 1px; }
-.wk-name { display: flex; flex-wrap: wrap; column-gap: 10px; align-items: baseline; min-width: 0; font-weight: 400; overflow-wrap: anywhere; text-wrap: pretty; }
-.wk-name > b { min-width: 0; font-size: var(--text-body); font-weight: 600; color: var(--color-primary); }
+:is(.wk-name, .wk-now[data-state]) { display: flex; flex-wrap: wrap; column-gap: 10px; align-items: baseline; min-width: 0; font-weight: 400; overflow-wrap: anywhere; text-wrap: pretty; }
+:is(.wk-name, .wk-now) > b { min-width: 0; font-size: var(--text-body); font-weight: 600; color: var(--color-primary); }
 .wk-name > span { min-width: 0; color: var(--color-secondary); }
 .wk-count { font-size: var(--text-label); font-weight: 400; color: var(--color-muted); white-space: nowrap; }
 
@@ -395,6 +395,8 @@ button.bc-more {
 
 /* ── The grouped menu ─────────────────────────────────────────────────────── */
 .gm { position: fixed; display: flex; flex-direction: column; max-height: calc(100dvh - 16px); overflow-y: auto; padding: 6px; border: 1px solid var(--border-strong); border-radius: var(--radius-surface); background: var(--surface-raised); box-shadow: var(--shadow-2); }
+.gm-veil { position: fixed; top: 0; left: 0; width: 0; height: 0; pointer-events: none; }
+.gm-veil > i { position: fixed; }
 .gm-group + .gm-group { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border-default); }
 button.gm-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 6px 10px; border-radius: var(--radius-control); text-align: left; font-size: var(--text-body); line-height: 18px; color: var(--color-primary); }
 .gm-row > svg { flex: none; width: 15px; height: 15px; color: var(--color-secondary); }

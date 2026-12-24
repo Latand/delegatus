@@ -4,14 +4,14 @@ import { useLayoutEffect, type RefObject } from "react";
  * Lines of text as boxes, for the three places where the board's edges meet
  * them (docs/design/board-rewrite/README.md): the foot of a column, a card's
  * menu over its neighbours, and the state dot's popover inside its own card.
- * Each keeps every line it touches whole, or covers it whole.
+ * Each keeps every line it touches whole, or out of sight.
  */
 
 export interface Edge { left: number; right: number; top: number; bottom: number }
 export interface Ink extends Edge { holder: Element }
 
 /** Marks that are no text and no picture, yet are read. */
-const MARKS = "svg, img, .bc-dot, .bc-node, .bc-answer, .bc-capsule";
+export const MARKS = "svg, img, .bc-dot, .bc-node, .bc-answer, .bc-capsule";
 
 /** Every line of text and every mark under `root`, except what `skip` holds. */
 export function inkOf(root: Element, skip?: Element | null): Ink[] {
@@ -37,15 +37,6 @@ export function edgeAbove(y: number, lines: readonly Edge[], gap = 4): number {
     const cut = cuts(edge, lines);
     if (!cut.length) return edge;
     edge = Math.min(...cut.map((line) => line.top)) - gap;
-  }
-}
-
-/** The nearest edge below `y` that passes between lines. */
-export function edgeBelow(y: number, lines: readonly Edge[], gap = 4): number {
-  for (let edge = y; ;) {
-    const cut = cuts(edge, lines);
-    if (!cut.length) return edge;
-    edge = Math.max(...cut.map((line) => line.bottom)) + gap;
   }
 }
 

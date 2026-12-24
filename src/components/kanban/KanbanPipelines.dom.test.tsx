@@ -491,7 +491,7 @@ function headPipeline(state: string, stageId: string, attemptState: string | nul
 /* The state is said once: by the dot and the line on the stage the work stands on. */
 const HEAD_CASES: Array<{ name: string; pipeline: () => Pipeline; doing: string; en: RegExp; uk: RegExp }> = [
   { name: "running", pipeline: () => headPipeline("running", "green", "running"), doing: "run", en: /^Working on Green$/, uk: /^Працює на Green$/ },
-  { name: "paused", pipeline: () => headPipeline("paused", "green", "running", { pausedState: "running" }), doing: "pause", en: /^Paused.*20m ago/, uk: /^На паузі.*20\sхв тому/ },
+  { name: "paused", pipeline: () => headPipeline("paused", "green", "running", { pausedState: "running" }), doing: "pause", en: /^Paused for 20m\b/, uk: /^На паузі 20\sхв/ },
   { name: "draft", pipeline: () => headPipeline("draft", "build", null), doing: "wait", en: /Not started/i, uk: /Не запущено/i },
   { name: "needs_decision", pipeline: () => headPipeline("needs_decision", "banter-trigger-round2", "needs_decision"), doing: "fail", en: /./, uk: /./ },
   { name: "completed", pipeline: () => headPipeline("completed", "build", "passed", { cursor: null, closedAt: iso(300) }), doing: "done", en: /./, uk: /./ },

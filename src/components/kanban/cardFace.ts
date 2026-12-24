@@ -9,6 +9,7 @@ import { attemptStateLabel, stageNames } from "@/components/pipelines/pipelineMo
 import { remoteLaneNote, remoteLaneSummary } from "@/components/pipelines/remoteLaneSummary";
 import type { Locale, TFunction } from "@/lib/i18n";
 import { laneCpuWait, laneWait } from "@/lib/pipelines/laneStanding";
+import { MERGE_REASON_PATTERNS } from "@/lib/forge/mergeReasons";
 import type { LaneStopKind } from "@/lib/pipelines/laneStop";
 import { latestAttempt } from "@/lib/pipelines/stageChip";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -46,6 +47,8 @@ export interface LaneFace {
   summary: KanbanPipeline;
   doing: CardDoing;
   places: ChainPlace[];
+  /** The bold name of the place where the lane stands on no stage, with how long a pause or a stopped merge has lasted; null on a stage. */
+  stand: string | null;
   /** Adds to the bold name of the place the lane stands at, never repeats it. */
   line: string;
 }
@@ -126,6 +129,19 @@ function pausedBy({ t }: FaceWords, pipeline: Pipeline): string {
   return t(actor.designatedSeat || actor.role === "orchestrator" ? "boardCard.by.seat" : "boardCard.by.agent");
 }
 
+/** Two parts of a line: the second goes on after a comma, or is a sentence of its own when it is written as one. */
+function andThen(first: string | null, second: string, locale: Locale): string {
+  if (!first || !second) return first || second;
+  return goingOn(second, locale) === second && !second.endsWith(".") ? `${first}, ${second}` : `${first}. ${second}`;
+}
+
+/** Why the merge stopped, under a place that already says that it did. */
+function mergeStopLine({ t, locale }: FaceWords, pipeline: Pipeline, pr: number | null): string {
+  const reason = pipeline.merge?.reason ?? null;
+  const refused = MERGE_REASON_PATTERNS.refusedMerge.exec(reason ?? "")?.[1];
+  return andThen(pr ? `PR${NBSP}#${pr}` : null, refused ? t("boardCard.mergeRefused", { message: refused }) : mergeReasonText(t, reason), locale);
+}
+
 /** What the lane's current place says beside its name. */
 function laneLine(words: FaceWords, lane: LaneState): string {
   const { t, locale, nowMs } = words;
@@ -133,19 +149,24 @@ function laneLine(words: FaceWords, lane: LaneState): string {
   const since = (ms: number | null) => (ms === null ? null : spanText(words, nowMs - ms));
   const pr = pipeline.merge?.prNumber ?? words.prOf?.(pipeline.id) ?? null;
   if (pipeline.state === "paused") {
-    const age = since(lane.sinceMs);
     const until = pipeline.pause?.resumeCondition;
     return [
-      age ? t("boardCard.pausedFor", { who: pausedBy(words, pipeline), age }) : pausedBy(words, pipeline),
+      pausedBy(words, pipeline),
       until?.kind === "date" ? t("boardCard.pausedUntil", { date: dayText(words, Date.parse(until.at)) }) : null,
     ].filter(Boolean).join(", ");
+  }
+  /* The place says that the merge stopped; whose turn it is stands after the reason. */
+  if (stop?.kind === "merge" && !lane.cleared) {
+    const why = mergeStopLine(words, pipeline, pr);
+    const turn = lane.owner === "you" ? t("cardState.you.plain") : lane.owner === "seat" ? t("cardState.seat.plain") : null;
+    return turn && why ? `${why.replace(/\.$/, "")}. ${turn}` : turn ?? why;
   }
   if (lane.owner === "you") {
     const asked = lane.answer === "question" ? laneQuestion(pipeline) : null;
     if (asked) return t("boardCard.question", { question: goingOn(questionLine(asked.text), locale) });
-    return stop ? t("cardState.you.lane", { why: laneStopWhy(t, pipeline, stop, stop.kind !== "merge") }) : t("cardState.you.plain");
+    return stop ? t("cardState.you.lane", { why: laneStopWhy(t, pipeline, stop, true) }) : t("cardState.you.plain");
   }
-  if (lane.owner === "seat") return stop ? t("cardState.seat.lane", { why: laneStopWhy(t, pipeline, stop, stop.kind !== "merge") }) : t("cardState.seat.plain");
+  if (lane.owner === "seat") return stop ? t("cardState.seat.lane", { why: laneStopWhy(t, pipeline, stop, true) }) : t("cardState.seat.plain");
   if (lane.owner === "done") {
     const when = lane.sinceMs === null ? null : dayText(words, lane.sinceMs);
     if (pipeline.state === "closed") return when ? t("boardCard.closed", { when }) : t("boardCard.closedPlain");
@@ -170,7 +191,7 @@ function laneLine(words: FaceWords, lane: LaneState): string {
   if (merge === "updating" || merge === "merging") return [pr ? `PR${NBSP}#${pr}` : null, t(`boardCard.${merge}`)].filter(Boolean).join(", ");
   if (lane.retryAtMs !== null) return t("boardCard.retryAt", { time: clockText(lane.retryAtMs, locale, browserZone()) });
   if (lane.cleared) return t("cardState.waiting.cleared", { who: clearedWho(t, lane.cleared) });
-  if (stop) return stop.kind === "merge" ? [pr ? `PR${NBSP}#${pr}` : null, mergeReasonText(t, pipeline.merge?.reason ?? null)].filter(Boolean).join(": ") : laneStopWhy(t, pipeline, stop, true);
+  if (stop) return laneStopWhy(t, pipeline, stop, true);
   if (lane.answer === "delivery") return t("cardState.waiting.answerPlain");
   if (pipeline.state === "draft") return t("boardCard.laneReady");
   const names = stageNames(t, pipeline);
@@ -182,8 +203,20 @@ function laneLine(words: FaceWords, lane: LaneState): string {
   return attempt.n > 1 ? t("boardCard.workingAttempt", { age, n: attempt.n }) : t("boardCard.working", { age });
 }
 
+/** The bold name of the place where the lane stands on no stage. */
+function standName(words: FaceWords, lane: LaneState, places: readonly ChainPlace[]): string | null {
+  const { t, nowMs } = words;
+  const here = places.find((place) => place.at === "here");
+  if (!here?.halt) return null;
+  const age = lane.sinceMs === null ? null : spanText(words, nowMs - lane.sinceMs);
+  if (here.halt === "paused" && age) return t("boardCard.pausedFor", { age });
+  if (here.halt === "merge" && laneMergeWord(lane.pipeline) === "stopped") return age ? t("boardCard.mergeStoppedAgo", { age }) : t("boardCard.mergeStopped");
+  return haltName(t, here);
+}
+
 export function laneFace(words: FaceWords, summary: KanbanPipeline, state = laneState(summary.pipeline)): LaneFace {
-  return { summary, doing: laneDoing(state), places: laneChain(summary), line: sentence(laneLine(words, state), words.locale) };
+  const places = laneChain(summary);
+  return { summary, doing: laneDoing(state), places, stand: standName(words, state, places), line: sentence(laneLine(words, state), words.locale) };
 }
 
 /** The chain of a task another machine runs: its lane still under way, else its newest. The row says what the lane waits
@@ -192,7 +225,10 @@ export function remoteFace(words: FaceWords, remote: Pick<RemoteCard, "lanes" | 
   const over = (state: string) => state === "completed" || state === "closed";
   const row = remote.lanes.find((lane) => !over(lane.s)) ?? remote.lanes[0];
   if (!row?.g.length) return null;
-  const face = laneFace(words, remoteLaneSummary(row, title));
+  const read = laneFace(words, remoteLaneSummary(row, title));
+  /* The row says when the lane last moved, which is no record of when it was paused. */
+  const here = read.places.find((place) => place.at === "here");
+  const face = { ...read, stand: here?.halt ? haltName(words.t, here) : null };
   if (over(row.s)) return face;
   const said = remoteLaneNote(words.t, row, remote.host, row.stale ? { asOf: row.asOf, locale: words.locale } : null);
   /* An old picture of the lane is no proof that anybody works on it now, so it says its age. */
@@ -201,8 +237,8 @@ export function remoteFace(words: FaceWords, remote: Pick<RemoteCard, "lanes" | 
   return { ...face, line: row.s === "running" ? sentence(words.t("boardCard.working", { age: spanText(words, words.nowMs - row.at) }), words.locale) : "" };
 }
 
-/** The bold name of a place that is no stage. */
-export function haltName(t: TFunction, place: Pick<ChainPlace, "halt">): string {
+/** A place that is no stage, in a word or two. */
+function haltName(t: TFunction, place: Pick<ChainPlace, "halt">): string {
   return place.halt ? t(`boardCard.halt.${place.halt}`) : "";
 }
 

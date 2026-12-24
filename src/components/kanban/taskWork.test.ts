@@ -4,7 +4,7 @@ import type { NeedReason } from "@/components/attention/needReason";
 
 import { ago, lane, longLane, member, WORK_NOW, workCard, workWords } from "./taskWork.fixture";
 import { cardFace } from "./cardFace";
-import { closedWork, clockOf, lengthText, spokenTalk, talkDays, talkOrder, talkPlace, taskWork, type Talk } from "./taskWork";
+import { closedWork, clockOf, lengthText, nowLine, spokenTalk, talkDays, talkOrder, talkPlace, taskWork, type Talk } from "./taskWork";
 
 const words = workWords();
 const plain = (text: string | null) => (text ?? "").replace(/\u00a0/g, " ");
@@ -24,7 +24,7 @@ test("a pipeline's runs stand newest first, what comes next over them", () => {
   const { lanes: [plan], loose } = taskWork(words, workCard([PLAN]));
   expect(names(plan!.runs)).toEqual(["Build", "Critic try 2", "Design try 2", "Critic", "Design", "Plan"]);
   expect(plan!.ahead.map(({ name }) => name)).toEqual(["Review", "Verify"]);
-  expect(plan!.now).toBe("Working on Build");
+  expect(plan!.now).toEqual({ head: "Working on Build", rest: null });
   expect(loose).toEqual([]);
 });
 
@@ -50,7 +50,7 @@ test("a paused pipeline has no run at work, says who paused it, and gives no len
   /* Its stopped stage is the row above; only what follows it is still to come. */
   expect(work!.ahead.map(({ name }) => name)).toEqual(["Review"]);
   expect(lengthText(words, work!.runs[0]!)).toBeNull();
-  expect(plain(work!.now)).toBe("Paused, by the orchestrator, 2h 3m ago");
+  expect([plain(work!.now.head), work!.now.rest, plain(nowLine(words, work!))]).toEqual(["Paused for 2h 3m", "by the orchestrator", "Paused for 2h 3m, by the orchestrator"]);
   const stopped = lane("refund", ["build"], [{ stage: "build", from: 157, over: { suspension: { reason: "pause", detail: "", requestedAt: ago(124), stoppedAt: ago(123) } } }], { state: "paused", pausedAt: ago(123) } as never);
   expect(plain(lengthText(words, taskWork(words, workCard([stopped])).lanes[0]!.runs[0]!))).toBe("34m");
 });
@@ -62,6 +62,17 @@ test("a stage waiting for its first run is still to come, and an ended pipeline 
   const work = taskWork(words, workCard([over, PLAN]));
   expect(work.lanes.map((entry) => [entry.id, entry.over])).toEqual([["plan", false], ["over", true]]);
   expect(work.lanes[1]!.ahead).toEqual([]);
+});
+
+test("the opened card lists the unfinished pipelines in the closed card's order, a stopped merge among them", () => {
+  const over = lane("over", ["build"], [{ stage: "build", from: 60, to: 50 }], { state: "closed", cursor: null, closedAt: ago(40) });
+  const stopped = lane("swap", ["build"], [{ stage: "build", from: 90, to: 70 }], { state: "completed", cursor: null, closedAt: ago(70), merge: { state: "blocked", prNumber: 12, reason: "conflict with the base branch", blockedAt: ago(20), updatedAt: ago(20), updates: [] } } as never);
+  for (const order of [[stopped, over, PLAN], [PLAN, over, stopped]]) {
+    const of = workCard(order);
+    const drawn = closedWork(words, of, face(of), { answers: false, remote: false }).chains.map((chain) => chain.summary.pipeline.id);
+    expect(drawn).toEqual(order.filter((entry) => entry !== over).map((entry) => entry.id));
+    expect(taskWork(words, of).lanes.map((entry) => entry.id)).toEqual([...drawn, "over"]);
+  }
 });
 
 test("twenty runs of two stages keep their order and their numbers", () => {

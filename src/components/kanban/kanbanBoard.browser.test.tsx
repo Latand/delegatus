@@ -4841,10 +4841,10 @@ describe("CPU admission queue", () => {
           const target = page.locator(selector);
           const line = target.locator(width === 390 ? "[data-chain-line]" : '.wk-fold[data-halt="cpu-queue"] .wk-now').last();
           await line.waitFor(); await target.scrollIntoViewIfNeeded();
-          /* The phone's chain stands at «CPU queue», so its line gives the place and the wait alone; the opened card's heading says both. */
+          /* The phone's chain stands at «CPU queue», so its line gives the place and the wait alone; the opened card's heading has the place in bold and the rest beside it. */
           const waited = (minutes: number) => [Math.floor(minutes / 60) ? `${Math.floor(minutes / 60)}${lang === "en" ? "h" : " год"}` : "", `${minutes % 60}${lang === "en" ? "m" : " хв"}`].filter(Boolean).join(" ");
           const said = translate(lang, stalled ? "boardCard.cpuStalled" : state === "pressure" ? "boardCard.cpuPressure" : "boardCard.cpuQueue",
-            stalled ? { position: 7, waited: waited(62) } : state === "pressure" ? { position: 1, waited: waited(4) } : { position: 2, waited: waited(7) }).replace(/^./, (letter) => (width === 390 ? letter.toUpperCase() : `${translate(lang, "boardCard.halt.cpu-queue")}, ${letter}`));
+            stalled ? { position: 7, waited: waited(62) } : state === "pressure" ? { position: 1, waited: waited(4) } : { position: 2, waited: waited(7) }).replace(/^./, (letter) => (width === 390 ? letter.toUpperCase() : `${translate(lang, "boardCard.halt.cpu-queue")} ${letter}`));
           const text = stalled
             ? lang === "en" ? "CPU queue is stalled · 7th · nothing started for 62 min · High" : "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
             : state === "pressure"
@@ -16783,7 +16783,8 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
           const says = (cardElement: Locator) => cardElement.locator(".wk-now").first();
           await waiting.locator('[data-full-chain="p-merge-wait"]').waitFor({ state: "visible", timeout: 30_000 });
           await waiting.screenshot({ path: path.join(OUT, `required-checks-${label}.png`) });
-          expect((await says(waiting).textContent())!.replace(/\u00a0/g, " ")).toBe(`${translate(lang, "boardCard.halt.checks")}, PR #2240, runtime-gate`);
+          /* After a pipeline's own name a comma joins the two parts; without one the bold place stands alone. */
+          expect((await says(waiting).textContent())!.replace(/\u00a0/g, " ").replace(", PR ", " PR ")).toBe(`${translate(lang, "boardCard.halt.checks")} PR #2240, runtime-gate`);
           expect((await waiting.innerText()).match(/runtime-gate/g)).toHaveLength(1);
           const draft = translate(lang, "pipelineBlock.mergeReason.draft");
           for (const [key, detail] of [
@@ -16797,9 +16798,9 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
             await stopped.screenshot({ path: path.join(OUT, `draft-${key}-${label}.png`) });
             const line = says(stopped);
             expect(await line.innerText()).toContain(`${draft} · ${detail}`);
-            /* The reason stands once in the state line and once in the news line that dates it. */
+            /* The heading says since when and why, so the reason stands once on the whole card. */
             expect(await stopped.locator(".wk-now, .bc-asked").evaluateAll((nodes, words) => nodes.filter((node) => (node as HTMLElement).innerText.includes(words)).length, detail)).toBe(1);
-            expect(await stopped.locator('[data-news="merge-stopped"]').count()).toBe(1);
+            expect(await stopped.locator('[data-news="merge-stopped"]').count()).toBe(0);
             expect(await line.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)).toBe(true);
           }
           await openTechnical(page, card("t-merge-done"));
@@ -16858,8 +16859,9 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
               const pr = "PR\u00a0#2240";
               const reason = t("pipelineBlock.mergeReason.check", { name: "privacy-publication" });
               const [merged] = t("boardCard.merged", { pr: 2240, when: "\u0000" }).split("\u0000");
-              const want = { waiting: `${t("boardCard.halt.checks")}, ${pr}, ${t("boardCard.checksWait")}`, updating: `${t("boardCard.halt.merge")}, ${pr}, ${t("boardCard.updating")}`, stopped: `${t("boardCard.halt.merge")}, ${pr}: ${reason}`, merged: merged! }[lane.word];
-              const same = (text: string) => text.replace(/\u00a0/g, " ");
+              const want = { waiting: `${t("boardCard.halt.checks")} ${pr}, ${t("boardCard.checksWait")}`, updating: `${t("boardCard.halt.merge")} ${pr}, ${t("boardCard.updating")}`, stopped: `${t("boardCard.mergeStoppedAgo", { age: "AGE" })} ${pr}, ${reason}`, merged: merged! }[lane.word];
+              /* A comma joins the parts after a pipeline's own name, and the fixture's clock runs on. */
+              const same = (text: string) => text.replace(/\u00a0/g, " ").replace(", PR ", " PR ").replace(/\d+(m| хв)(?= )/, "AGE");
               if (!got.state || !(lane.word === "merged" ? same(got.state).startsWith(same(want)) : same(got.state) === same(want))) fail(`state ${JSON.stringify(got.state)}, expected ${JSON.stringify(want)}`);
               if (got.note !== lane.note) fail(`note ${got.note}`);
               if (lane.note === "waiting" && got.noteText !== t("pipelineBlock.merge.waitingHint")) fail(`note ${JSON.stringify(got.noteText)}`);
@@ -27074,9 +27076,8 @@ describe("a stage parked on a hidden account", () => {
           await surface.waitFor();
           await surface.scrollIntoViewIfNeeded();
           /* The card says it on the stage it stopped at. */
-          const note = surface.locator(phone ? "[data-chain-line] .bc-say" : "[data-work-fold] .wk-now");
-          /* The opened card's heading names the stage first. */
-          const text = (await note.textContent())?.trim().replace(/^[^:]+: /, "");
+          const note = surface.locator(phone ? "[data-chain-line] .bc-say" : "[data-work-fold] .wk-now > span");
+          const text = (await note.textContent())?.trim();
           if (text !== expected.replace(/\.$/, "")) failures.push(`${key}: the card's note reads «${text}», not «${expected}»`);
           const geometry = await note.evaluate(element => ({ height: element.clientHeight, fullHeight: element.scrollHeight }));
           if (geometry.fullHeight > geometry.height + 1) failures.push(`${key}: the note is cut (${geometry.fullHeight} of ${geometry.height})`);
@@ -47819,9 +47820,25 @@ describe("the stage chain board", () => {
       if (box.left < -0.5 || box.top < -0.5 || box.right > innerWidth + 0.5 || box.bottom > innerHeight + 0.5) problems.push(`the ${kind} leaves the window`);
       for (const root of [...cards, ...board.querySelectorAll<HTMLElement>(".col-head")]) for (const line of lines(root)) {
         if (!meet(line, box, 0.5)) continue;
-        if (line.top < box.top - 1 || line.bottom > box.bottom + 1) problems.push(`the ${kind} cuts «${line.text}»`);
+        /* A line the menu's edge runs through is out of sight: its rest is under a patch of the card's own colour. */
+        const rests = [[line.top, box.top], [box.bottom, line.bottom]].filter(([top, bottom]) => bottom! - top! > 1);
+        const veiled = rests.every(([top, bottom]) => [...board.querySelectorAll(".gm-veil > i")].map((patch) => patch.getBoundingClientRect()).some((patch) => patch.top <= top! + 0.5 && patch.bottom >= bottom! - 0.5 && patch.left <= Math.max(line.left, box.left) + 0.5 && patch.right >= Math.min(line.right, box.right) - 0.5));
+        if (!veiled) problems.push(`the ${kind} cuts «${line.text}»`);
         if (kind === "popover" && line.holder.closest(".bc-say, [data-at='here']")) problems.push(`the popover covers the state «${line.text}»`);
       }
+    }
+    /* A patch takes the colour of the card or of the board, never of a mark it hides. */
+    const grounds = new Set([...board.querySelectorAll(".card, .col-head, .column"), board].map((element) => getComputedStyle(element).backgroundColor));
+    for (const patch of board.querySelectorAll<HTMLElement>(".gm-veil > i")) if (!grounds.has(getComputedStyle(patch).backgroundColor)) problems.push(`a patch of ${getComputedStyle(patch).backgroundColor} shows under the menu`);
+    /* Whatever was open before, a menu ends the same few pixels below its last row. */
+    for (const menu of board.querySelectorAll<HTMLElement>(".gm")) {
+      const last = [...menu.querySelectorAll<HTMLElement>(".gm-row")].at(-1)!, under = menu.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom;
+      if (menu.scrollHeight <= menu.clientHeight + 1 && Math.abs(under - 7) > 1.5) problems.push(`the menu runs on for ${Math.round(under)} px under its last row`);
+    }
+    /* No line of a card has two colons, or says twice that a merge stands. */
+    for (const say of board.querySelectorAll<HTMLElement>(".bc-say, .wk-now")) {
+      const said = say.textContent!;
+      if (said.split(": ").length > 2 || (said.match(/merge|мердж/giu) ?? []).length > 1) problems.push(`«${said}» reads as an error message`);
     }
     /* A menu's row is one short label on one line. */
     for (const label of board.querySelectorAll<HTMLElement>(".gm .gm-label")) {
@@ -47906,15 +47923,27 @@ describe("the stage chain board", () => {
             expect(await lead.getAttribute("data-menu-open")).toBe("");
             /* Every chain the card draws has a row of its own name, and what can be done with it under that. */
             const chains = await lead.locator("[data-card-lane]").evaluateAll((lanes) => lanes.map((node) => `lane:${(node as HTMLElement).dataset.cardLane}`));
+            /* The row a press opens stays under the pointer; only a menu that has come to the window's foot moves it. */
+            const press = async (name: string) => {
+              const row = page.locator(`.gm [data-menu-row="${name}"]`);
+              const top = () => row.evaluate((node) => ({ row: node.getBoundingClientRect().top, menu: node.closest(".gm")!.getBoundingClientRect().toJSON() as DOMRect, height: innerHeight }));
+              const before = await top();
+              await row.click();
+              const after = await top();
+              if (Math.abs(after.row - before.row) > 1 && after.menu.bottom < after.height - 9) failures.push(`${surface}: «${name}» moved ${Math.round(after.row - before.row)} px from under the pointer`);
+            };
+            const cardTitle = await lead.locator(".title-trigger").innerText();
             if (chains.length > 1) {
+              const names = await page.locator(".gm [data-menu-row^='lane:']").evaluateAll((rows) => rows.map((node) => node.querySelector(".gm-label")!.textContent!));
+              if (names.includes(cardTitle)) failures.push(`${surface}: the menu's row repeats the card's title`);
               expect(await page.locator(".gm [data-menu-row^='lane:']").evaluateAll((rows) => rows.map((node) => (node as HTMLElement).dataset.menuRow))).toEqual(chains);
               for (const [index, name] of chains.entries()) {
-                await page.locator(`.gm [data-menu-row="${name}"]`).click();
+                await press(name);
                 expect(await page.locator(`.gm [data-menu-section="${name}"] [data-menu-row="stages"]`).count()).toBe(1);
                 await read(`card-menu-lane-${index + 1}`);
               }
             }
-            for (const section of ["look", "move"]) { await page.locator(`.gm [data-menu-row="${section}"]`).click(); await read(`card-menu-${section}`); }
+            for (const section of ["look", "move"]) { await press(section); await read(`card-menu-${section}`); }
             await page.keyboard.press("Escape");
             expect(await page.evaluate(() => document.activeElement?.hasAttribute("data-menu"))).toBe(true);
             for (const status of ["assigned", "done"]) {
@@ -47931,6 +47960,8 @@ describe("the stage chain board", () => {
             await lead.scrollIntoViewIfNeeded();
             const opened = await read("opened");
             expect(opened.cards.filter((one) => !one.folded)).toHaveLength(1);
+            /* The opened card keeps the pipelines in the order its closed face and its menu had them. */
+            if (chains.length > 1) expect(await lead.locator("[data-work-fold]").evaluateAll((folds) => folds.map((fold) => `lane:${(fold as HTMLElement).dataset.workFold}`))).toEqual(chains);
             expect(pageErrors).toEqual([]);
           } finally { await context.close(); }
         }
@@ -48206,12 +48237,13 @@ describe("lane standing on the card", () => {
         const surface = `${width}-${cards}-${lang}-${theme}`;
         /* The board's card says it once: its dot's tone, the bold place of its chain, and that place's line. */
         const readCard = (page: Page) => page.locator(target).evaluate((element) => {
-          /* The opened card says it in the pipeline's heading: the place, a comma, and the rest. */
+          /* The opened card says it in the pipeline's heading: the place in bold, and the rest beside it. */
           const fold = element.querySelector<HTMLElement>("[data-work-fold]");
           const here = fold ?? element.querySelector<HTMLElement>('.bc-chain > [data-at="here"]');
           const line = fold?.querySelector<HTMLElement>(".wk-now") ?? element.querySelector<HTMLElement>("[data-chain-line] .bc-say");
           return {
-            doing: (element as HTMLElement).dataset.doing!, halt: here?.dataset.halt ?? null, place: fold ? line?.innerText.split(", ")[0]!.trim() ?? null : here?.querySelector<HTMLElement>(".bc-name")?.innerText.trim() ?? null,
+            doing: (element as HTMLElement).dataset.doing!, halt: here?.dataset.halt ?? null, place: (fold ? line?.querySelector("b") : here?.querySelector(".bc-name"))?.textContent!.replace(/\u00a0/g, " ").trim() ?? null,
+            rest: (fold ? line?.querySelector("b + span") : line)?.textContent!.replace(/\u00a0/g, " ").trim() ?? null,
             line: line?.innerText.replace(/\s+/g, " ").trim() ?? "", live: element.querySelectorAll('[data-stage-live], .bc-dot[data-doing="run"]').length,
             build: Boolean(element.querySelector('[data-stage="build"][data-stage-live]')),
           };
@@ -48224,8 +48256,10 @@ describe("lane standing on the card", () => {
           if (reading.halt !== want[1]) fail("the chain stands elsewhere");
           if (reading.build !== (wanted === "working")) fail(wanted === "working" ? "Build is not active" : "Build stays active");
           if (wanted !== "working" && reading.live) fail("a working mark remains");
-          if (want[1] && reading.place !== t(`boardCard.halt.${want[1]}`)) fail("the place is not named");
-          if (wanted === "paused" && !reading.line.toLowerCase().includes(t("boardCard.by.unknown"))) fail("the line does not say who paused it");
+          /* A pause says for how long in the same bold words, and by whom after them. */
+          const place = wanted === "paused" ? t("boardCard.pausedFor", { age: lang === "uk" ? "3 хв" : "3m" }) : want[1] ? t(`boardCard.halt.${want[1]}`) : null;
+          if (place && reading.place !== place) fail(`the place does not say «${place}»`);
+          if (wanted === "paused" && reading.rest?.toLowerCase() !== t("boardCard.by.unknown")) fail("the line does not say who paused it");
           if (wanted === "queue" && !/2.*7/.test(reading.line)) fail("the line gives neither the place nor the wait");
           if (!reading.line) fail("the place says nothing");
         };
@@ -51198,13 +51232,13 @@ describe("a lane's question is answered from its card (#5088)", () => {
             const visible = (element as HTMLElement).innerText;
             return {
               doing: element.getAttribute("data-doing"), dot: state.querySelector<HTMLElement>(".wk-head .bc-dot")!.dataset.doing,
-              words: state.querySelector<HTMLElement>(".wk-now")!.innerText,
+              words: state.querySelector<HTMLElement>(".wk-now")!.textContent,
               asked: visible.split(question.innerText.slice(0, 40)).length - 1,
               rawId: /(^|[^\p{L}])implement([^\p{L}]|$)/u.test(visible),
               questionBox: parseFloat(style.borderTopWidth) > 0 || !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(style.backgroundColor),
             };
           });
-          if (head.doing !== "ask" || head.dot !== "ask" || head.words !== `Implement: ${translate(lang, "cardState.you.plain")}`) failures.push(`${key} head «${head.words}» (${head.doing}, ${head.dot})`);
+          if (head.doing !== "ask" || head.dot !== "ask" || head.words !== `Implement ${translate(lang, "cardState.you.plain")}`) failures.push(`${key} head «${head.words}» (${head.doing}, ${head.dot})`);
           if (head.asked !== 1) failures.push(`${key} the card prints the question ${head.asked} times`);
           if (head.rawId) failures.push(`${key} the raw stage id is visible`);
           if (head.questionBox) failures.push(`${key} the question is drawn as a box`);

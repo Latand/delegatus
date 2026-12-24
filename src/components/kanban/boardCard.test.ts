@@ -20,7 +20,7 @@ import { summarizePipeline } from "./pipelineSummary";
 import { chainRoom } from "./StageChain";
 import { popoverPlace } from "./statePopover";
 import type { ChronologyEntry } from "./taskChronologyModel";
-import { edgeAbove, edgeBelow } from "./wholeLines";
+import { edgeAbove } from "./wholeLines";
 
 /*
  * The board card as data (docs/design/board-rewrite/README.md): where a lane
@@ -87,12 +87,14 @@ test("the chain stands on the stage at work, and on a place of its own wherever 
   expect(places(lane("running", "committing", "passed", { stateDetail: cpuQueueDetail(2, 7 * 60_000) }))).toEqual(["past:plan", "past:build", "here:cpu-queue", "ahead:review"]);
 });
 
-test("a paused lane says who paused it and how long ago, and its card is neither working nor asking", () => {
+test("a paused lane says for how long beside the pause and by whom after it, and its card is neither working nor asking", () => {
   const face = faceOf(card([lane("paused", "committing", "passed", { pausedAt: iso(12), pause: { at: iso(12), actor: { kind: "operator" } } } as unknown as Partial<Pipeline>)]));
   expect(face.doing).toBe("pause");
-  expect(plain(face.lane!.line)).toMatch(/^By you, 12m ago/);
+  expect([plain(face.lane!.stand), plain(face.lane!.line)]).toEqual(["Paused for 12m", "By you"]);
   /* A pause from before pauses kept their author says that nobody is on record. */
-  expect(plain(faceOf(card([lane("paused", "running", "running")])).lane!.line)).toMatch(/^No record of who paused it/);
+  const unknown = lane("paused", "running", "running", { pausedAt: iso(3) });
+  expect(["en", "uk"].map((locale) => { const { stand, line } = faceOf(card([unknown]), locale as "en" | "uk").lane!; return [plain(stand), plain(line)]; }))
+    .toEqual([["Paused for 3m", "No record of who paused it"], ["На паузі 3 хв", "Автор паузи невідомий"]]);
 });
 
 test("a finished builder says what holds its commit: the publication, or the CPU queue with the place and the wait", () => {
@@ -205,6 +207,36 @@ test("a stopped merge keeps its chain on the card, so the menu names it beside t
   expect(inside("swap")).not.toContain("close");
 });
 
+/** A lane that passed every stage and whose merge then stopped. */
+const mergeStop = (reason: string, owner: "seat" | null, extra: Partial<Pipeline> = {}): Pipeline => {
+  const stopped = lane("completed", "pending", "passed", { closedAt: iso(20), cursor: null, merge: { state: "blocked", prNumber: 12, reason, blockedAt: iso(10), updatedAt: iso(10), updates: [] }, ...extra } as unknown as Partial<Pipeline>);
+  if (owner) stopped.attentionRoute = { key: laneRouteKey(stopped, "lane-merge"), owner, seat: "conversation_seat" } as Pipeline["attentionRoute"];
+  return stopped;
+};
+
+test("a stopped merge is a short state, then its reason and whose turn it is, and the word stands once", () => {
+  const said = (reason: string, owner: "seat" | null, locale: "en" | "uk" = "en") => { const { stand, line } = faceOf(card([mergeStop(reason, owner)]), locale).lane!; return [plain(stand), plain(line)]; };
+  expect(said("conflict with the base branch", "seat")).toEqual(["Merge stopped 10m ago", "PR #12, conflict with the base branch. The orchestrator is on it"]);
+  expect(said("conflict with the base branch", "seat", "uk")).toEqual(["Мердж зупинено 10 хв тому", "PR #12, конфлікт з базовою гілкою. Оркестратор розбирається"]);
+  expect(said("conflict with the base branch", null)[1]).toBe("PR #12, conflict with the base branch");
+  /* GitHub's refusal keeps its own words, and a reason written as a sentence stays one. */
+  expect(said("GitHub refused the merge: head moved", null)[1]).toBe("PR #12, GitHub refused it: head moved");
+  expect(said("the refresh was closed; finish the resolution review before retrying the merge", "seat", "uk")[1]).toBe("PR #12. Оновлення закрили до злиття PR. Оркестратор розбирається");
+});
+
+test("the heading tells of a merge that stands stopped, so the news does not; one that went on stays news", () => {
+  const event = (kind: ChronologyEntry["kind"], minutesAgo: number) => ({ key: kind, kind, atMs: NOW - minutesAgo * 60_000, pipelineId: "lane" }) as unknown as ChronologyEntry;
+  const entries = [event("merge-queued", 20), event("merge-stopped", 10)];
+  expect(cardNews(entries, undefined, [mergeStop("conflict with the base branch", null)])).toEqual({ news: [], routine: 2 });
+  const merged = mergeStop("", null, { merge: { state: "merged", prNumber: 12, mergedAt: iso(1) } } as unknown as Partial<Pipeline>);
+  expect(cardNews(entries, undefined, [merged]).news.map((item) => item.key)).toEqual(["merge-stopped", "merge-queued"]);
+});
+
+test("a pipeline named as its task is «the task's pipeline» in the menu, and the others keep their names", () => {
+  const of = card([lane("running", "running", "running", { task: "A task" }), lane("paused", "running", "running", { id: "second", task: "Refund" })]);
+  expect(menu(of)[0]!.rows.map((row) => row.label)).toEqual([en("boardCard.taskLane"), "Refund"]);
+});
+
 test("a column's menu carries its width, the pin and the bulk hide, and never opens empty", () => {
   const column = { widen() {}, narrow() {}, keepWide() {}, hide() {}, showHidden() {} };
   const ids = (input: Partial<Parameters<typeof columnMenuGroups>[0]>) => columnMenuGroups({ t: en, width: null, hide: null, hidden: 0, ports: column, ...input })[0]!.rows.map((row) => row.id);
@@ -282,8 +314,6 @@ test("an edge moves to the gap between lines, never through one", () => {
   const lines = [line(100, 114), line(116, 130)];
   expect(edgeAbove(140, lines)).toBe(140);
   expect(edgeAbove(120, lines)).toBe(96);
-  expect(edgeBelow(108, lines)).toBe(134);
-  expect(edgeBelow(90, lines)).toBe(90);
 });
 
 test("the dot's popover takes empty space, else covers whole lines, and never the state it explains", () => {

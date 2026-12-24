@@ -13,6 +13,7 @@ import { laneState } from "./cardState";
 import type { KanbanCard } from "./kanbanModel";
 import { laneAnswerItems } from "./laneAnswerMenu";
 import { pipelineTitle } from "./PipelineSection";
+import { sameName } from "./taskWork";
 import { pipelineActionOptions, pipelineEnded, type PipelineActionKind, type PipelineActionOption } from "./stagesModel";
 
 /*
@@ -125,8 +126,10 @@ export function cardMenuGroups(input: CardMenuInput): MenuGroup[] {
   const open = card.pipelines.map((entry) => entry.pipeline).filter((pipeline) => laneState(pipeline).owner !== "done" && pipeline.stages.length);
   /* With several each has a row of its own name, and what can be done with it stands under that. */
   const several = open.length > 1;
+  /* A row that repeats the card's title would read as the task itself. */
+  const nameOf = (pipeline: Pipeline) => { const name = pipelineTitle(t, pipeline); return sameName(name, card.title) ? t("boardCard.taskLane") : name; };
   const lane = several
-    ? open.map((pipeline): MenuRow => ({ id: `lane:${pipeline.id}`, icon: Workflow, label: pipelineTitle(t, pipeline), inside: [...laneRows(input, pipeline).flatMap((row) => row.inside ?? [row]), ...(pipelineEnded(pipeline) ? [] : [closeRow(input, pipeline)])] }))
+    ? open.map((pipeline): MenuRow => ({ id: `lane:${pipeline.id}`, icon: Workflow, label: nameOf(pipeline), inside: [...laneRows(input, pipeline).flatMap((row) => row.inside ?? [row]), ...(pipelineEnded(pipeline) ? [] : [closeRow(input, pipeline)])] }))
     : lead && lead.stages.length ? laneRows(input, lead) : [];
   const groups: MenuGroup[] = [{ id: "lane", rows: [...lane, ...(input.extra ?? [])] }];
   if (card.task) {

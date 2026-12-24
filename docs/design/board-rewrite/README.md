@@ -9,8 +9,10 @@ built, and of where each function of the older card went.
 
 - **The chain is the largest thing after the title.** It is the lead pipeline's
   stages. The dot stands on the stage the run has got to, and the state is
-  written there. A paused lane stands at "Paused", says who paused it, and its
-  stage is quiet ahead of it. A builder that has finished stands at publishing,
+  written there. A paused lane stands at "Paused for 40 min", says who paused it
+  beside that, and its stage is quiet ahead of it. A stopped merge stands at
+  "Merge stopped 25 min ago", with the pull request, the reason and whose turn it
+  is beside it. A builder that has finished stands at publishing,
   or in the CPU queue with its place and wait. Only a stage that really runs
   looks active.
 - **The dot** is 8 px. Hover, focus or a press gives at most three short facts,
@@ -65,14 +67,18 @@ menu (attach a pull request, checks, review changes, whether it finishes the
 task). A pull request stands once, on its pipeline's row.
 
 The news names a stage as the list does and leaves out what the list already
-tells: a run that sent the work back has its own row there.
+tells: a run that sent the work back has its own row there, and a merge that
+stands stopped is in its pipeline's heading.
 
 ### Who worked
 
 Under the summary stands the work of the task's agents, pipelines first.
 
 - **Each pipeline is a fold** with its name, what it does now and how many
-  conversations it has. One that runs, publishes, waits in a queue or asks is
+  conversations it has. One without a name of its own is headed by its state: a
+  few bold words, then the reason in regular grey. The pipelines stand in the
+  order of the closed card and of the menu, those that are over last; a stopped
+  merge is not over. One that runs, publishes, waits in a queue or asks is
   open; with none moving, the one the card's state is about is. The others are a
   line each. A pipeline that starts to move opens by itself, and what the
   operator folded stays folded.
@@ -127,6 +133,14 @@ Three groups: the pipeline, the task, and what takes the card away. "Retry or
 skip", "Look" and "Move" open in place. A task with several pipelines that are
 not over names each of them in the first group, one that stopped at its merge
 too, and what can be done with a pipeline, closing it too, opens under its name.
+A pipeline named as its task is "The task's pipeline" there.
+
+The menu ends right after its last row in every state. A section opens under its
+row and the ones above it stay open while the window has room, so the row stays
+under the pointer. Without room only the pressed one is open, and the menu moves
+with the row as far as the window allows. What the menu's edge cuts of a line on
+a card behind it is painted over in that card's colour.
+
 A row is one short label. Why it cannot be chosen, or the conversation and branch
 "Pipeline from conversation" starts from, is in its tooltip. The groups are plain data (`cardMenu.ts`), and the phone's sheet
 draws the same ones.
@@ -190,7 +204,8 @@ One column at a time, the same card stood up in it (`PhoneCard.tsx` over
   the news shows the task's note and events that were written.
 - The summary, the progress estimate and a stage's result appear only when an
   agent wrote them.
-- A lane paused before pauses recorded their author says only "Paused".
+- A lane paused before pauses recorded their author says that no author is on
+  record.
 - A run of a stage has no subject on record: its conversation is titled after the
   task and the stage, so the row says the stage alone. A conversation outside a
   pipeline has its title.
@@ -216,8 +231,9 @@ two loose conversations, nine conversations over three days, two pipelines side 
 side and one of twenty runs. `-t "opened card's work"` draws them in either driver.
 
 They draw the board at 1440 and 1024 px, light and dark, in both languages, and
-fail on cut, covered or overlapping text, a menu or a flap that cuts a line, a
-second button in a column's header, a first or a work column that meets the
+fail on cut, covered or overlapping text, a menu or a flap that leaves part of a line in
+view, a menu that runs on under its last row, a state line that reads as an error
+message, a second button in a column's header, a first or a work column that meets the
 window's edge at rest, and a stage that looks active without working. The phone driver draws the same scenes at 390, 320 and 430 px:
 
 ```

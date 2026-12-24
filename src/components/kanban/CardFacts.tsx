@@ -13,6 +13,7 @@ import type { TaskNote, TaskSummary } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
 import { chronologyEntryText } from "./TaskChronology";
+import { laneMergeWord } from "@/components/pipelines/pipelineBlockModel";
 import { stageNames } from "@/components/pipelines/pipelineModel";
 
 import type { ChronologyEntry, ChronologyKind } from "./taskChronologyModel";
@@ -51,9 +52,15 @@ function sentBack(entry: ChronologyEntry, pipelines: readonly Pipeline[]): boole
   return Boolean(run?.decisionRequested) || sentBackTo(pipeline, entry.stageId, entry.attempt) !== null;
 }
 
+/** The pipeline's heading says that its merge stands stopped, since when and why, so neither the stop nor the wait before it is news. */
+function headed(entry: ChronologyEntry, pipelines: readonly Pipeline[]): boolean {
+  const pipeline = entry.kind === "merge-stopped" || entry.kind === "merge-queued" ? pipelines.find((candidate) => candidate.id === entry.pipelineId) : undefined;
+  return pipeline !== undefined && laneMergeWord(pipeline) === "stopped";
+}
+
 /** The newest events first, the agent's note among them, and how many ordinary ones stay untold. Pure. */
 export function cardNews(entries: readonly ChronologyEntry[], note: TaskNote | undefined, pipelines: readonly Pipeline[] = []): { news: CardNewsItem[]; routine: number } {
-  const told: CardNewsItem[] = entries.filter((entry) => NEWS.has(entry.kind) && !sentBack(entry, pipelines)).map((entry) => ({ key: entry.key, atMs: entry.atMs, text: null, entry }));
+  const told: CardNewsItem[] = entries.filter((entry) => NEWS.has(entry.kind) && !sentBack(entry, pipelines) && !headed(entry, pipelines)).map((entry) => ({ key: entry.key, atMs: entry.atMs, text: null, entry }));
   if (note) told.push({ key: "note", atMs: Date.parse(note.updatedAt), text: note.text, entry: null });
   const news = told.sort((a, b) => b.atMs - a.atMs).slice(0, NEWS_SHOWN);
   return { news, routine: entries.length - news.filter((item) => item.entry).length };

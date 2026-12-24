@@ -11,7 +11,8 @@ import type { Pipeline, PipelineStage, PipelineStageAttempt } from "@/lib/pipeli
 import { conversationFrameRole } from "@/lib/roleFrames";
 import type { FileEntry } from "@/lib/types";
 
-import { CARD_DRAWN, cardLanes, dayText, goingOn, haltName, laneFace, overdueText, spanText, type CardFace, type FaceWords, type LaneFace } from "./cardFace";
+import { CARD_DRAWN, cardLanes, dayText, goingOn, laneFace, overdueText, spanText, type CardFace, type FaceWords, type LaneFace } from "./cardFace";
+import { laneState } from "./cardState";
 import type { KanbanCard, KanbanFolded, KanbanMember } from "./kanbanModel";
 import { pipelineTitle } from "./PipelineSection";
 import { valuesOf } from "./stageIdentity";
@@ -57,13 +58,15 @@ export interface Talk {
   stage: { pipeline: Pipeline; stage: PipelineStage; latest: boolean } | null;
 }
 
+/** What a pipeline does now: a few words, and what there is to add to them. */
+export interface LaneNow { head: string; rest: string | null }
+
 export interface LaneWork {
   id: string;
   face: LaneFace;
   pipeline: Pipeline;
   name: string;
-  /** What the pipeline does now, in a few words. */
-  now: string;
+  now: LaneNow;
   over: boolean;
   /** Its runs and review rounds, newest first. */
   runs: Talk[];
@@ -72,7 +75,7 @@ export interface LaneWork {
 }
 
 export interface TaskWork {
-  /** Unfinished pipelines first, in the card's order. */
+  /** In the card's order, the ones the closed card draws a chain for before those that are over: a stopped merge is among the first. */
   lanes: LaneWork[];
   /** Conversations outside a pipeline, newest first. */
   loose: Talk[];
@@ -180,18 +183,19 @@ function runsOf(words: FaceWords, card: WorkCard, face: LaneFace, members: Reado
   return newestFirst(talks);
 }
 
-/** «Working on Build», «Paused, by you, 40 min ago», «PR #421 merged today». */
-export function laneNow({ t, locale }: Pick<FaceWords, "t" | "locale">, face: LaneFace): string {
+/** «Working on Build», «Paused for 40 min» and by whom, «Merge stopped 25 min ago» and why, «PR #421 merged today». */
+export function laneNow({ t, locale }: Pick<FaceWords, "t" | "locale">, face: LaneFace): LaneNow {
   const here = face.places.find((place) => place.at === "here");
-  if (!here) return face.line;
-  if (here.chip) {
-    const stage = stageNames(t, face.summary.pipeline).get(here.chip.stage.id) ?? here.chip.stage.id;
-    if (face.doing === "run") return t("taskWork.workingOn", { stage });
-    /* A line with a colon of its own follows the stage after a comma. */
-    return face.line ? `${stage}${face.line.includes(": ") ? "," : ":"} ${goingOn(face.line, locale)}` : stage;
-  }
-  const name = haltName(t, here);
-  return face.line ? `${name}, ${goingOn(face.line, locale)}` : name;
+  if (!here) return { head: face.line, rest: null };
+  if (!here.chip) return { head: face.stand ?? "", rest: goingOn(face.line, locale) || null };
+  const stage = stageNames(t, face.summary.pipeline).get(here.chip.stage.id) ?? here.chip.stage.id;
+  return face.doing === "run" ? { head: t("taskWork.workingOn", { stage }), rest: null } : { head: stage, rest: face.line || null };
+}
+
+/** The same on one line, after a pipeline's own name: a stage and a line without a colon of its own are joined by one. */
+export function nowLine({ locale }: Pick<FaceWords, "locale">, { now, face }: Pick<LaneWork, "now" | "face">): string {
+  if (!now.rest) return now.head;
+  return `${now.head}${face.stand !== null || now.rest.includes(": ") ? "," : ":"} ${goingOn(now.rest, locale)}`;
 }
 
 type WorkCard = Pick<KanbanCard, "task" | "pipelines" | "members" | "folded" | "past">;
@@ -252,7 +256,7 @@ export function taskWork(words: FaceWords, card: WorkCard, lead: LaneFace | null
       runs,
       ahead: ahead.map((place) => ({ stage: place.chip!.stage, name: names.get(place.chip!.stage.id) ?? place.chip!.stage.id })),
     };
-  }).sort((a, b) => Number(a.over) - Number(b.over));
+  }).sort((a, b) => Number(laneState(a.pipeline).owner === "done") - Number(laneState(b.pipeline).owner === "done"));
   const staged = new Set(lanes.flatMap((lane) => lane.runs.flatMap((talk) => (talk.identity ? [talk.identity] : []))));
   const loose = [...card.members, ...card.folded].filter((member) => !("stage" in member && member.stage) && !staged.has(conversationIdentity(member.file)) && !staged.has(member.file.path));
   return { lanes, loose: newestFirst(loose.map((member) => looseTalk(words, card, member))) };
