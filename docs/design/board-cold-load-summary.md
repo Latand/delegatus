@@ -219,6 +219,36 @@ All runs use one frozen copy of the work install's state. Nothing is measured ag
 
 **Acceptance.** Candidate first phone card ≤ 5,000 ms p50 cold, and below the base on every run. Decoded and gzip sizes are reported against the 1 MB figure. Server cold and warm board read are no slower than base p50 + 10%. Counts in step 1 equal on both sides. The [equivalence test](#tests-the-build-adds) passes on a fixture derived from the same copy's shape.
 
+### Result of the page, lane-row and first-screen work
+
+Measured 24 December 2026 on one synthetic state of the live size (7,000 tasks, 250 lanes, 1,000 conversations; the board carries 1,802 tasks and 222 lanes), with production builds of main `bfdfb09e85` and the branch `b0e2a89e3a`. One job on one machine opened the two sides in turn, and the side that went first changed with every pair. Each side served its own copy of the state at the same path, and the server that was not measured stood paused. Phone: 390×844, Ukrainian, CPU slowed four times, empty cache, five opens a side. Every figure is measured: the median, then the lowest and highest. The machine was busy throughout (load 34–78 on 16 CPUs), so the times are high on both sides.
+
+| Phone, seconds | main, 5 MB/s, 20 ms | branch, 5 MB/s, 20 ms | main, 200 kB/s, 150 ms | branch, 200 kB/s, 150 ms |
+|---|---:|---:|---:|---:|
+| Page download | 1.1 | 1.1 | 10.0 | 7.5 |
+| Page start until the catalog request | 1.8 | 1.3 | 2.1 | 1.6 |
+| Server until its first byte, board already built | 0.1 | 0.2 | 0.2 | 0.3 |
+| Catalog download | 0.7 | 0.5 | 12.0 | 6.8 |
+| Parse | 0.1 | 0.1 | 0.0 | 0.1 |
+| Working out and drawing the first card | 2.1 | 1.5 | 3.1 | 1.9 |
+| **First card on screen** | **6.5** (5.6–6.7) | **4.6** (4.3–5.5) | **27.4** (27.2–30.3) | **18.2** (17.2–19.4) |
+| Whole board drawn | 6.3 (5.5–6.7) | 5.5 (4.7–6.3) | 27.4 (26.8–30.1) | 20.0 (18.5–20.6) |
+
+Each row is its own median, so a column does not add up exactly. On main the whole board arrives with the first card, and the table takes the first card at the paint after it.
+
+| Compressed | main | branch |
+|---|---:|---:|
+| Page before the catalog request (Ukrainian) | 1.87 MB | 1.32 MB |
+| Catalog | 2.33 MB | 1.32 MB |
+
+An earlier job the same day, over the same generated state, on a quieter machine (load 12–27) and before the last merge with main, gave 4.2 → 3.6 s and 24.7 → 16.2 s.
+
+Desktop, 1440×900, no limits, 14 pairs: first card 4,950 → 4,346 ms, the branch faster in 13 pairs. A conversation opened by its link on the settled board shows its first row after 730 → 709 ms (478–1,276 and 482–1,825), the branch faster in 8 pairs, which at this load says no more than «not slower».
+
+**The server's first read.** With no saved copy of the board, the first read after a process start took 25–55 s in the quieter job and 78–85 s in the busy one, the same on both sides. Run from source with nothing else in the process, the build alone is 17–23 s. The process start and the first full scan and board build add up here, and this change does not touch them. #5529 is the separate change for it: it builds the first answer before a restarted server takes traffic. A start with no saved copy still needs the full scan and build.
+
+**What still stands before 5 s.** At 5 MB/s the median is under 5 s. At 200 kB/s it is not: the downloads of page and catalog take about 14 s of the 18 by themselves. The next cuts are the task rows (about two thirds of the compressed catalog, mostly text, notes and assignments) and the shared board code of the page.
+
 ## Tests the build adds
 
 All run by path through `scripts/gate-slot.sh` in isolated state (`HOME`, XDG, `TMPDIR`, `LLV_STATE_DIR`, closed `LLV_VIEWER_CONTROL_URL`).
