@@ -534,6 +534,72 @@ Sources A and B stay: the rounds are the forms themselves and drive delivery,
 waiting and review. The table is the one record of decisions for analysis; the
 rounds remain the live working copy of open forms.
 
+### 3.9 Orders: a decision that stands for the next seat
+
+**Why it is needed.** A chat decision was recorded, but no seat read it back.
+The curator reads chat only from the Legatus project's deliveries and may adopt
+chat evidence only into the Legatus scope. The learned-rule selection reserves
+room for operator-kept rules, never for decisions. The seat's standing note is
+free text that nothing compares with a decision, and everything except that
+note is off when learned memory is off. An order given to a project seat ended
+with that seat.
+
+An **order** is a chat decision recorded with `order`. Its words stay in
+`operator_decision_revisions`; the table `operator_orders` adds:
+
+| Field | Values |
+| --- | --- |
+| `scope` | `task` (one task), `project`, `machine` (every project of this installation) |
+| `term` | `task` (ends when the task is done), `date` (`until`; a date alone means through that day, by the machine's clock), `changed` (until the operator says otherwise) |
+| `about` | `money`, `deletion`, `publication`, `production`, `other`, or `runtime`: engine, model, effort and account, only a pointer to the role table |
+| `given_by` | `operator` or `member`; the installation's owner signed in as a member is the operator |
+
+A decision recorded without `order` is settled history and no seat starts with
+it. The term is never guessed towards longer: `project` or `machine` without
+`until` or a task needs `term: changed` said outright. Wishes about the present
+work have scope `task`.
+
+**In force** is computed at every read: not ended, `until` not passed, the task
+exists and is not `done`. A reopened task brings its orders back.
+
+**Ending.** The call records at once and lists under `related` the orders in
+force and the lines of the standing note that speak of the same subject
+(shared word beginnings, or the same `about`). The seat repeats the call with
+`ends`, and the named orders and note lines end in the transaction that writes
+the decision; a refusal writes nothing. Removed lines are kept in
+`operator_order_ended_notes`.
+
+- An order ends another only when it reaches at least as far and holds at least
+  as long. An exception for one task or until a date leaves the standing order,
+  and `related` marks that one `holdsOn`. `replaces` follows the same rule.
+- `ends` without `order` lifts what it names.
+- What nobody named stays in force. Lessons, curation and the learned-memory
+  switch have no path to an order.
+- A member's words give no machine order and end no order of the operator.
+- An order that ended does not return from the same message; it takes a new one.
+
+**At a start.** `learnedRulesForLaunchProfile` puts the orders in front of the
+learned rules, into `appendSystemPrompt` (Claude, Antigravity) or
+`developerInstructions` (Codex), which the engines keep through compaction. It
+does so for seats only: a stage under a seat's role name, a clean start and
+every other role get nothing. The learned-memory switch and the selection do
+not apply. The block holds at most 6,000 characters: money, deletion,
+publication and production first, then other prohibitions, then the rest, the
+standing before the passing and the newest first. When it does not fit, lines
+are shortened first; then the block says how many orders are left out, how many
+of them are restrictions and where the whole list is
+(`seat_tick_settings verbose:true`, `operatorOrders`). An unreadable list is
+said to be unreadable. Orders given during a session are not in its block; the
+block says to read them after a compaction.
+
+**In the seat panel** the operator sees the same list with dates and their
+words and strikes orders out with Save. Only the operator's own browser may.
+
+**Upgrade and rollback.** Both tables are new and created by the schema
+statements. An older release neither reads nor changes them, so its writes and
+the orders survive a rollback and the next upgrade. While it runs, its seats
+start without the orders.
+
 ## 4. Implementation lanes
 
 Each lane runs only the test files named here, with isolated `HOME`,
