@@ -26,7 +26,9 @@ the copy.
 - **The search** (`/`) narrows the cards as it is typed and lists what it finds
   under the field: projects, tasks that have no card here, and messages. Enter
   opens the marked row. The last row takes the words to the search window, which
-  has every message.
+  has every message. The tasks are the ones the board summary carries: a task
+  finished more than three days ago is found through its messages only
+  (`docs/design/board-cold-load-summary.md`, Deferred).
 - **Filter** picks the agents of one engine and shows or hides stopped work.
 - **A card** has the project, the age and the state dot, the title in full, and
   who works on it with their model. It names up to three agents; past that the

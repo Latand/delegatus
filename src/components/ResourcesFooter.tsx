@@ -1,5 +1,6 @@
 "use client";
 
+import { ChevronDown, ChevronUp } from "lucide-react";
 import { startTransition, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { modelDisplayName } from "@/lib/agent/models";
@@ -11,6 +12,7 @@ import type { ResourceSession, ResourcesPayload, ResourcesViewer } from "@/lib/t
 import { seatKey } from "@/lib/seatWords";
 
 import { X } from "./icons";
+import { MeterLine } from "./meters";
 import { fmtBytes } from "./resources/fmtBytes";
 import { BackgroundWorkSection } from "./resources/BackgroundWork";
 import { WorktreeDrilldown } from "./resources/WorktreeDrilldown";
@@ -188,10 +190,16 @@ export function resourcesStaleReason(t: TFunction, snap: ResourcesSnap): string 
   return captured ? t("resources.sessionsStaleDot", { age: fmtAge(Date.parse(captured) / 1000) }) : t("resources.sessionsUnavailable");
 }
 
-/** The phone's block of memory, load and swap bars; a press opens the per-session cleanup list. */
+/** The 16 px side edges of the Projects sheet's rows, which the phone's block stands on. */
+const SHEET_EDGE = "px-4";
+
+/** The phone's block at the foot of the Projects sheet. It rests as one line; a tap on it
+    opens the memory, load and swap readings above it, and a press on those opens the
+    per-session cleanup list. */
 export function ResourcesFooter() {
   const { t } = useLocale();
   const { snap, reload } = useResources();
+  const [unfolded, setUnfolded] = useState(false);
   const [open, setOpen] = useState(false);
   const [worktreesOpen, setWorktreesOpen] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -232,66 +240,52 @@ export function ResourcesFooter() {
   const loadPct = hasLoad ? (100 * system.loadAverage!) / system.cpuCores! : 0;
   const loadValues = hasLoad ? { load: system.loadAverage!.toFixed(1), cores: system.cpuCores! } : null;
   /* RAM and swap are each stated once, here: used of the total, with a bar of that share. */
+  const usedOf = (used: number, total: number) => t("resources.usedOfTotal", { used: fmtBytes(used), total: fmtBytes(total) });
   const usedOfInWords = (used: number, total: number) => t("resources.usedOfTotalInWords", { used: fmtBytes(used), total: fmtBytes(total) });
   const staleReason = resourcesStaleReason(t, snap);
+  const captured = system ? t("resources.captured", { age: fmtAge(Date.parse(system.capturedAt) / 1000) }) : null;
+  const reading = [
+    system ? `${t("resources.ram")} ${usedOfInWords(ramUsed, system.ramTotal)}` : t("resources.title"),
+    loadValues ? `${t("resources.cpu")} ${t("resources.cpuLoad", loadValues)}` : null,
+    system && system.swapTotal > 0 ? `${t("resources.swap")} ${usedOfInWords(system.swapUsed, system.swapTotal)}` : null,
+    system && viewer ? `${t("resources.viewer")} ${viewerAmount(viewer, t)}` : null,
+    captured,
+    staleReason,
+  ].filter(Boolean).join(" · ");
+  /* The dot follows the name it qualifies. */
+  const staleDot = staleReason ? <span className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-warning align-middle" data-testid="resources-stale-dot" title={staleReason} /> : null;
 
   return (
-    <div ref={panelRef} className="relative shrink-0 border-t border-border" data-resources-footer>
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-label={t("resources.openAria")}
-        onClick={() => setOpen((value) => !value)}
-        className="block w-full px-3.5 pb-2.5 pt-2 text-left hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-      >
-        {staleReason ? (
-          <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-warning" data-testid="resources-stale-dot" title={staleReason} />
-        ) : null}
-        {system ? (
-          <>
-            <MemoryRow
-              label={t("resources.ram")}
-              usedPercent={ramUsedPct}
-              color={ramColor(ramAvailPct)}
-              note={usedOfInWords(ramUsed, system.ramTotal)}
-            />
-            {loadValues ? (
-              <MemoryRow
-                label={t("resources.cpu")}
-                usedPercent={loadPct}
-                color={cpuColor(loadPct)}
-                note={t("resources.cpuLoad", loadValues)}
-              />
-            ) : null}
-            {system.swapTotal > 0 ? (
-              <MemoryRow
-                label={t("resources.swap")}
-                usedPercent={swapUsedPct}
-                color={swapColor(swapUsedPct)}
-                note={usedOfInWords(system.swapUsed, system.swapTotal)}
-              />
-            ) : null}
-            {viewer ? (
-              <span
-                className="mt-1.5 flex items-baseline justify-between"
-                data-testid="resources-viewer-line"
-                title={t("resources.viewerHint")}
-              >
-                <span className="text-[11px] font-semibold text-primary">{t("resources.viewer")}</span>
-                <span className="text-[11px] tabular-nums text-muted">{viewerAmount(viewer, t)}</span>
-              </span>
-            ) : null}
-            <span className="mt-1.5 block text-right text-[9.5px] tabular-nums text-muted">
-              {t("resources.captured", { age: fmtAge(Date.parse(system.capturedAt) / 1000) })}
-            </span>
-          </>
-        ) : (
-          <span className="text-[11px] font-semibold text-primary">{t("resources.title")}</span>
-        )}
-      </button>
-      {snap.data.servicePriority ? <div className="px-3.5 pb-2"><ServicePriorityLines priority={snap.data.servicePriority} /></div> : null}
-      {snap.data.memoryPressure ? <MemoryPressureLines pressure={snap.data.memoryPressure} /> : null}
-      {snap.data.diskPressure ? <DiskPressureNotice pressure={snap.data.diskPressure} /> : null}
+    <div ref={panelRef} className="relative shrink-0" data-resources-footer>
+      {/* The readings stand above their line, so the line stays under the thumb that opens and folds them. */}
+      {unfolded ? (
+        <div data-resources-readings="" className="max-h-[min(320px,40dvh)] overflow-y-auto overscroll-contain border-t border-border">
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-label={t("resources.openAria")}
+            title={reading}
+            onClick={() => setOpen((value) => !value)}
+            className={`block w-full ${SHEET_EDGE} py-1 text-left hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40`}
+          >
+            {system ? (
+              <>
+                <MeterLine label={<>{t("resources.ram")}{staleDot}</>} value={usedOf(ramUsed, system.ramTotal)} percent={ramUsedPct} color={ramColor(ramAvailPct)} />
+                {loadValues ? <MeterLine label={t("resources.cpu")} value={t("resources.cpuLoad", loadValues)} percent={loadPct} color={cpuColor(loadPct)} /> : null}
+                {system.swapTotal > 0 ? <MeterLine label={t("resources.swap")} value={usedOf(system.swapUsed, system.swapTotal)} percent={swapUsedPct} color={swapColor(swapUsedPct)} /> : null}
+                {viewer ? <span className="block" data-testid="resources-viewer-line" title={t("resources.viewerHint")}><MeterLine label={t("resources.viewer")} value={viewerAmount(viewer, t)} percent={null} color="var(--color-muted)" bar={false} /></span> : null}
+                <span data-meter-note="" className="block break-words pb-0.5 text-[10px] leading-[13px] text-muted">{captured}</span>
+              </>
+            ) : (
+              <MeterLine label={<>{t("resources.title")}{staleDot}</>} value={sessions.length} percent={null} color="var(--color-muted)" />
+            )}
+          </button>
+          {snap.data.servicePriority ? <div className={`${SHEET_EDGE} pb-1`}><ServicePriorityLines priority={snap.data.servicePriority} /></div> : null}
+          {snap.data.memoryPressure ? <MemoryPressureLines pressure={snap.data.memoryPressure} lines inset={SHEET_EDGE} /> : null}
+          {snap.data.diskPressure ? <DiskPressureNotice pressure={snap.data.diskPressure} lines inset={SHEET_EDGE} /> : null}
+        </div>
+      ) : null}
+      <SystemLine open={unfolded} onToggle={() => setUnfolded((value) => !value)} data={snap.data} stale={staleReason} />
       {open ? (
         <CleanupPanel
           sessions={sessions}
@@ -308,6 +302,49 @@ export function ResourcesFooter() {
       ) : null}
       {worktreesOpen ? <WorktreeDrilldown onClose={closeWorktrees} /> : null}
     </div>
+  );
+}
+
+/** The folded block: its name, memory and CPU as shares, and a dot when something
+    in the open readings needs attention: red past a meter's red threshold or on a
+    critically low disk, amber for every other warning. */
+function SystemLine({ open, onToggle, data, stale }: { open: boolean; onToggle: () => void; data: ResourcesPayload; stale: string | null }) {
+  const { t } = useLocale();
+  const { system, servicePriority: priority, memoryPressure: memory, diskPressure: disk } = data;
+  const ram = system ? (100 * (system.ramTotal - system.ramAvailable)) / system.ramTotal : null;
+  const load = system?.loadAverage !== undefined && system.cpuCores ? (100 * system.loadAverage) / system.cpuCores : null;
+  const swap = system && system.swapTotal > 0 ? (100 * system.swapUsed) / system.swapTotal : null;
+  const share = (name: string, percent: number) => `${name} ${Math.round(percent)}%`;
+  const meters = [ram === null ? null : ramColor(100 - ram), load === null ? null : cpuColor(load), swap === null ? null : swapColor(swap)];
+  const low = disk?.episode ? disk.volumes.filter((volume) => volume.level === "warning" || volume.level === "critical") : [];
+  /* What the line itself does not show, for the dot's spoken name. */
+  const unseen = [
+    swap !== null && swapColor(swap) !== "var(--color-muted)" ? share(t("resources.swap"), swap) : null,
+    priority?.warning ? t(priority.agents ? "resources.priorityWarning" : "resources.priorityContainerWarning") : null,
+    memory?.episode ? t("resources.memoryHigh") : null,
+    low.length ? t("resources.diskLow") : null,
+    stale,
+  ].filter((value): value is string => Boolean(value));
+  const level = meters.includes("var(--color-danger)") || low.some((volume) => volume.level === "critical") ? "danger"
+    : meters.includes("var(--color-warning)") || unseen.length ? "warning" : null;
+  const Arrow = open ? ChevronDown : ChevronUp;
+  return (
+    <button
+      type="button"
+      aria-expanded={open}
+      data-resources-fold=""
+      onClick={onToggle}
+      className={`flex h-11 w-full items-center gap-3 border-t border-border ${SHEET_EDGE} text-left active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40`}
+    >
+      {/* On the baseline, the 8 px dot is centred on the capitals and digits beside it. */}
+      <span className="flex min-w-0 flex-1 items-baseline gap-2">
+        <span className="truncate text-[11.5px] font-semibold text-primary">{t("nav.system")}</span>
+        {level ? <span data-resources-attention={level} role={unseen.length ? "img" : undefined} aria-label={unseen.join(" · ") || undefined} className={`h-2 w-2 shrink-0 rounded-full ${level === "danger" ? "bg-danger" : "bg-warning"}`} /> : null}
+      </span>
+      {ram === null ? null : <span className="shrink-0 text-[11px] tabular-nums text-muted">{share(t("resources.ram"), ram)}</span>}
+      {load === null ? null : <span className="shrink-0 text-[11px] tabular-nums text-muted">{share(t("resources.cpu"), load)}</span>}
+      <Arrow className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+    </button>
   );
 }
 
@@ -356,9 +393,9 @@ async function killSession(
 
 /** What the memory meters above do not say: how much `/tmp` holds, and,
     during a memory pressure episode, the crossed thresholds and the temp
-    cleanup that started. `inset` is the side padding; a caller with its own
-    edge passes none. */
-export function MemoryPressureLines({ pressure, inset = "px-3.5" }: { pressure: MemoryPressure; inset?: string }) {
+    cleanup that started. `inset` is the side padding; `lines` draws them on
+    the grid of the phone's meter lines. */
+export function MemoryPressureLines({ pressure, lines = false, inset = "" }: { pressure: MemoryPressure; lines?: boolean; inset?: string }) {
   const { t } = useLocale();
   const tmp = pressure.tmp;
   /* A tmpfs `/tmp` is memory: it is read against its size, with a bar. */
@@ -374,6 +411,16 @@ export function MemoryPressureLines({ pressure, inset = "px-3.5" }: { pressure: 
   ] : [];
   const color = pressure.episode && pressure.reasons.includes("tmp") ? "var(--color-warning)" : "var(--color-muted)";
   const state = pressure.episode ? "warning" : "ok";
+  if (lines) return (
+    <div role={warnings.length ? "status" : undefined} data-memory-pressure={state} className={`${inset} -mt-1 pb-1`}>
+      <span className="block" title={hint}>
+        <MeterLine label="/tmp" value={value} percent={inMemory ? share : null} color={color} bar={inMemory} />
+      </span>
+      {warnings.length ? (
+        <span data-meter-note="" className="block break-words text-[10px] leading-[13px] text-warning" title={t("resources.memorySweep")}>{t("resources.memoryHigh")}: {warnings.join(" · ")}</span>
+      ) : null}
+    </div>
+  );
   return (
     <div role={warnings.length ? "status" : undefined} data-memory-pressure={state} className={`${inset} pb-2 text-xs leading-relaxed`}>
       <div title={hint}>
@@ -441,8 +488,9 @@ export function lowDiskVolumes(pressure: DiskPressure | null | undefined): DiskV
 
 /** Low free space on a volume Delegatus writes to, while its episode lasts.
     `merged` names a filesystem once, whatever paths of it were read; `inset`
-    is the side padding. */
-export function DiskPressureNotice({ pressure, merged = false, inset = "px-3.5" }: { pressure: DiskPressure; merged?: boolean; inset?: string }) {
+    is the side padding; `lines` draws a meter line per volume, with the
+    details in its tooltip, on the grid of the phone's readings. */
+export function DiskPressureNotice({ pressure, merged = false, lines = false, inset = "" }: { pressure: DiskPressure; merged?: boolean; lines?: boolean; inset?: string }) {
   const { t } = useLocale();
   const low = merged ? lowDiskVolumes(pressure) : pressure.volumes.filter((volume) => volume.level === "warning" || volume.level === "critical");
   if (!pressure.episode || low.length === 0) return null;
@@ -454,6 +502,34 @@ export function DiskPressureNotice({ pressure, merged = false, inset = "px-3.5" 
   const consumers = rows.join(", ");
   const waiting = low.some((volume) => volume.level === "critical" && (volume.provisioning || volume.roles.includes("state")));
   const volumeText = (volume: DiskVolume) => `${volume.roles.map(role).join(" / ")}: ${t("resources.free", { amount: fmtBytes(volume.freeBytes ?? 0) })}`;
+  if (lines) {
+    const rest = [consumers ? `${t("resources.diskConsumers")} ${consumers}` : t("resources.diskMeasuring"), waiting ? t("resources.diskWaiting") : null].filter(Boolean).join(" · ");
+    return (
+      <div role="status" data-disk-pressure aria-label={[t("resources.diskLow"), ...low.map(volumeText), rest].join(" · ")} className={`${inset} -mt-1 pb-1`}>
+        {low.map((volume, index) => {
+          const critical = volume.level === "critical";
+          /* The bar fills by the share used, as RAM and swap do; the reading beside it names what is free. */
+          const usedShare = volume.totalBytes ? 100 - (100 * (volume.freeBytes ?? 0)) / volume.totalBytes : null;
+          return (
+            <span key={`${index}:${volume.roles.join("/")}`} className="block" data-disk-level={volume.level} title={[t("resources.diskLow"), volumeText(volume), rest].join(" · ")}>
+              <MeterLine
+                label={t("resources.disk")}
+                value={<span className={critical ? "text-danger" : "text-warning"}>{t("resources.free", { amount: fmtBytes(volume.freeBytes ?? 0) })}</span>}
+                percent={usedShare}
+                color={critical ? "var(--color-danger)" : "var(--color-warning)"}
+                bar={usedShare !== null}
+              />
+            </span>
+          );
+        })}
+        {rows.length ? (
+          <div className="block break-words text-[10px] leading-[13px] text-muted" title={t("resources.diskConsumersHint")}>
+            {rows.map(row => <div key={row}>{row}</div>)}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
   return (
     <div role="status" data-disk-pressure className={`${inset} pb-2 text-xs leading-relaxed text-warning`}>
       <strong className="block">{t("resources.diskLow")}</strong>

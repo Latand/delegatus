@@ -109,6 +109,7 @@ export function OverviewKanban({ projects, displayNames, files, tasks, flows, pi
   if (!loaded) return <PhoneKanbanSkeleton seat={false} />;
   return (
     <MobileKanban
+      displayedProjects={projects}
       project={OVERVIEW}
       overview={EVERY_PROJECT}
       cardFilter={cardHasLiveWork}

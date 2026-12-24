@@ -455,6 +455,18 @@ export interface ProjectCatalogEntry {
   recent?: boolean;
 }
 
+/** What the board summary left out (docs/design/board-cold-load-summary.md). */
+export interface BoardWindow {
+  /** ISO; done tasks finished before this and not carried are omitted. */
+  retainedAt: string;
+  /** Long free text on carried rows is clipped at this many characters. */
+  textClip: number;
+  /** Per project, the tasks not carried: how many, and a fingerprint of which
+      records at which revision, so a holder of one sees the set change even
+      when the count does not. */
+  omitted: Record<string, { tasks: number; set?: string }>;
+}
+
 export interface FilesResponse {
   /** One waiting prototype review per task, for the orchestrator notice and needs-you count. */
   prototypeReviewNotices?: import("@/lib/prototypeReview/types").PrototypeReviewNotice[];
@@ -463,6 +475,8 @@ export interface FilesResponse {
   seatDecisions?: import("@/lib/prototypeReview/types").PrototypeReviewNotice[];
   /** Board-only read: execution bodies remain on targeted full endpoints. */
   readProjection?: "board-summary";
+  /** Present on the board summary: the retention window and what it left out. */
+  boardWindow?: BoardWindow;
   files: FileEntry[];
   /** Rows added only to resolve the current deep-link pin, including closure. */
   pinOverlayPaths?: string[];
@@ -782,6 +796,62 @@ export interface LimitSample {
   remaining: number;
 }
 
+/** A sample as `limits_history` stores it and the Codex backfill reads it.
+    `resetsAt` is the provider's reset moment for the window this reading
+    belongs to, in Unix seconds. Null is a reading that says no window is open:
+    nothing used and no reset moment, which is how Claude answers between two
+    5-hour windows. Rows written before it existed lack it, and so does a
+    reading with usage but no reset moment: its window is unknown. The chart's
+    curve payload stays {@link LimitSample}. */
+export interface StoredLimitSample extends LimitSample {
+  resetsAt?: number | null;
+}
+
+/** What says a limit was hit: a reading at 100% used, or the provider
+    refusing a request (a Codex `usage_limit` event). */
+export type LimitHitSource = "reading" | "provider-event";
+
+/** The earliest moment a limit was seen as hit, and every source that says so. */
+export interface LimitHit {
+  at: number;
+  sources: LimitHitSource[];
+}
+
+/** One observed 5-hour window, reconstructed from the reset moments its
+    readings carried. All times are Unix seconds. */
+export interface FiveHourWindow {
+  /** `end − windowSeconds`: the nominal opening. */
+  start: number;
+  /** The provider's reset moment for this window. */
+  end: number;
+  /** `end`, or earlier when the next window began before it (an early reset). */
+  endedAt: number;
+  /** The highest share used among this window's readings, 0–100. */
+  usedPercent: number;
+  firstReadingAt: number;
+  lastReadingAt: number;
+  readings: number;
+  hit: LimitHit | null;
+}
+
+/** A stretch of the week where the 5-hour windows are unknown: nobody read the
+    account, or its readings carried no reset moment. */
+export interface FiveHourNoData {
+  from: number;
+  to: number;
+  reason: "no-readings" | "no-reset-moment";
+}
+
+/** The 5-hour windows inside one weekly window. Any time of the week covered
+    by neither a window nor a no-data span was read with no 5-hour window open. */
+export interface FiveHourGrid {
+  /** 18000, or the length a Codex window declared. */
+  windowSeconds: number;
+  /** Oldest first, each intersecting the weekly span read so far. */
+  windows: FiveHourWindow[];
+  noData: FiveHourNoData[];
+}
+
 /** A burndown series for one engine window (5h session or weekly). The ideal
     even-pace diagonal runs 100% at `windowStart` → 0% at `resetsAt`; the actual
     curve is `samples`, filtered to the current window. */
@@ -803,6 +873,12 @@ export interface BurndownSeries {
       current window (the quota was read, then the window rolled over). The chart
       tells "reset since the last reading" from "never observed" by it. */
   lastReading?: LimitSample | null;
+  /** Weekly series of a panel read only: the 5-hour windows of this week.
+      Absent from an older server and from a stored-only (sparkline) read;
+      null when the account reported no 5-hour window inside this week. */
+  fiveHour?: FiveHourGrid | null;
+  /** Weekly series of a panel read only: the weekly limit hits of this window. */
+  hits?: LimitHit[];
 }
 
 /** Both windows' burndown series for one engine. */

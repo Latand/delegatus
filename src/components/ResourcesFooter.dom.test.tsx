@@ -430,6 +430,110 @@ test("the System panel names the low volume, the largest consumers first, and th
   expect(element.querySelector("[data-disk-pressure]")).toBeNull();
 });
 
+test("the phone draws low disk space as grid lines, coloured by level", () => {
+  const GiB = 1024 ** 3;
+  const element = document.createElement("div");
+  document.body.append(element);
+  const root: Root = createRoot(element);
+  mounted.push(() => {
+    flushSync(() => { root.unmount(); });
+    element.remove();
+  });
+  const errors: unknown[][] = [];
+  const consoleError = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args); };
+  mounted.push(() => { console.error = consoleError; });
+  const pressure = {
+    at: "2026-10-06T10:05:00.000Z", episode: "2026-10-06T10:00:00.000Z", warningBytes: 10 * GiB, criticalBytes: 2 * GiB,
+    /* Two low volumes with the same roles, as two host temp views are: each keeps its own line. */
+    volumes: [
+      { roles: ["state", "worktrees"], freeBytes: 1.5 * GiB, totalBytes: 100 * GiB, level: "critical" as const },
+      { roles: ["temp"], freeBytes: 8 * GiB, totalBytes: 64 * GiB, level: "warning" as const },
+      { roles: ["temp"], freeBytes: 6 * GiB, level: "warning" as const },
+      { roles: ["repository"], freeBytes: 40 * GiB, level: "ok" as const },
+    ],
+    consumers: [
+      { kind: "state" as const, bytes: 2 * GiB, measuredAt: "2026-10-06T10:04:00.000Z" },
+      { kind: "worktrees" as const, bytes: 90 * GiB, measuredAt: "2026-10-06T10:04:00.000Z" },
+    ],
+  };
+  flushSync(() => { root.render(<DiskPressureNotice pressure={pressure} lines />); });
+  const notice = element.querySelector("[data-disk-pressure]")!;
+  expect(notice.getAttribute("role")).toBe("status");
+  expect(notice.getAttribute("aria-label")).toBe("Disk space low · State / Worktrees: 1.5 GiB free · Temp: 8.0 GiB free · Temp: 6.0 GiB free · Most space: Worktrees 90 GiB, State 2.0 GiB · New checkouts wait for space and retry automatically.");
+  const lines = [...notice.querySelectorAll<HTMLElement>("[data-disk-level]")];
+  expect(lines.map((line) => line.dataset.diskLevel)).toEqual(["critical", "warning", "warning"]);
+  expect(lines.map((line) => line.querySelector("[data-meter-label]")!.textContent)).toEqual(["Disk", "Disk", "Disk"]);
+  expect(lines.map((line) => line.querySelector("[data-meter-value]")!.textContent)).toEqual(["1.5 GiB free", "8.0 GiB free", "6.0 GiB free"]);
+  const rest = " · Most space: Worktrees 90 GiB, State 2.0 GiB · New checkouts wait for space and retry automatically.";
+  expect(lines.map((line) => line.title)).toEqual(["Disk space low · State / Worktrees: 1.5 GiB free", "Disk space low · Temp: 8.0 GiB free", "Disk space low · Temp: 6.0 GiB free"].map((title) => title + rest));
+  /* The bar is the used share of a volume whose size is known, as RAM's is (1.5 of 100 GiB free draws 99, 8 of 64 GiB free draws 88); a critical volume is red and a warning amber, the reading and the bar alike. */
+  expect(lines.map((line) => line.querySelector("[data-meter-bar]")?.getAttribute("data-meter-bar") ?? null)).toEqual(["99", "88", null]);
+  expect(lines.map((line) => line.querySelector("[data-meter-value] span")!.className)).toEqual(["text-danger", "text-warning", "text-warning"]);
+  expect(lines.slice(0, 2).map((line) => (line.querySelector("[data-meter-bar] span") as HTMLElement).style.backgroundColor)).toEqual(["var(--color-danger)", "var(--color-warning)"]);
+  expect([...notice.querySelectorAll("div[title] > div")].map(row => row.textContent)).toEqual(["Worktrees 90 GiB", "State 2.0 GiB"]);
+  /* Two volumes with the same roles are two keyed lines. */
+  expect(errors.filter((args) => String(args[0]).includes("same key"))).toEqual([]);
+  /* A warning admits new checkouts, so nothing waits; unmeasured consumers say so in the tooltip. */
+  flushSync(() => { root.render(<DiskPressureNotice pressure={{ ...pressure, volumes: [pressure.volumes[1]!], consumers: [] }} lines />); });
+  expect(element.querySelector<HTMLElement>("[data-disk-level]")!.title).toBe("Disk space low · Temp: 8.0 GiB free · Measuring Delegatus disk use…");
+  flushSync(() => { root.render(<DiskPressureNotice pressure={{ ...pressure, volumes: [pressure.volumes[3]!] }} lines />); });
+  expect(element.querySelector("[data-disk-pressure]")).toBeNull();
+});
+
+/* The Disk bar fills by used share like RAM and swap: a nearly full disk draws an almost full bar,
+   while the reading, the title and the aria-label keep naming the free space. */
+test("the phone's Disk bar fills by used share, the free-space texts unchanged", () => {
+  const GiB = 1024 ** 3;
+  const element = document.createElement("div");
+  document.body.append(element);
+  const root: Root = createRoot(element);
+  mounted.push(() => {
+    flushSync(() => { root.unmount(); });
+    element.remove();
+  });
+  const total = 460 * GiB;
+  const pressure: DiskPressure = {
+    at: "2026-12-01T10:05:00.000Z", episode: "2026-12-01T10:00:00.000Z",
+    warningBytes: 100 * GiB, criticalBytes: 2 * GiB, volumes: [], consumers: [],
+  };
+  const draw = (volume: DiskVolume) => {
+    flushSync(() => { root.render(<DiskPressureNotice pressure={{ ...pressure, volumes: [volume] }} lines />); });
+    const notice = element.querySelector<HTMLElement>("[data-disk-pressure]")!;
+    const line = notice.querySelector<HTMLElement>("[data-disk-level]")!;
+    const fill = line.querySelector<HTMLElement>("[data-meter-bar] span");
+    return {
+      notice,
+      line,
+      width: fill ? Number.parseFloat(fill.style.width) : null,
+      color: fill?.style.backgroundColor ?? null,
+      value: line.querySelector("[data-meter-value]")!.textContent,
+    };
+  };
+
+  const nearlyFull = draw({ roles: ["state"], totalBytes: total, freeBytes: 1.5 * GiB, level: "critical" });
+  expect(nearlyFull.width).toBeCloseTo(99.7, 1);
+  expect(nearlyFull.color).toBe("var(--color-danger)");
+  expect(nearlyFull.value).toBe("1.5 GiB free");
+  expect(nearlyFull.line.title).toContain("State: 1.5 GiB free");
+  expect(nearlyFull.notice.getAttribute("aria-label")).toContain("State: 1.5 GiB free");
+
+  const warning = draw({ roles: ["state"], totalBytes: total, freeBytes: 69 * GiB, level: "warning" });
+  expect(warning.width).toBeCloseTo(85, 0);
+  expect(warning.color).toBe("var(--color-warning)");
+  expect(warning.value).toBe("69 GiB free");
+  expect(warning.line.title).toContain("State: 69 GiB free");
+  expect(warning.notice.getAttribute("aria-label")).toContain("State: 69 GiB free");
+
+  /* A fuller disk draws a longer bar. */
+  expect(nearlyFull.width!).toBeGreaterThan(warning.width!);
+
+  /* A volume of unknown size draws no bar. */
+  const unsized = draw({ roles: ["state"], freeBytes: 1.5 * GiB, level: "critical" });
+  expect(unsized.line.querySelector("[data-meter-bar]")).toBeNull();
+  expect(unsized.value).toBe("1.5 GiB free");
+});
+
 test("volumes of one filesystem are named once, with the lowest reading and the worst level", () => {
   const GiB = 1024 ** 3;
   const pressure = (volumes: DiskVolume[]): DiskPressure => ({
@@ -451,8 +555,8 @@ test("volumes of one filesystem are named once, with the lowest reading and the 
 
 /* The memory meters state RAM and swap; this block adds /tmp and, during a
    pressure episode, the crossed thresholds and the cleanup it started. */
-{
-  test("the System block adds only the tmpfs /tmp and the memory pressure warning", () => {
+for (const lines of [false, true]) {
+  test(`the System block adds only the tmpfs /tmp and the memory pressure warning${lines ? ", as the phone's lines" : ""}`, () => {
     const GiB = 1024 ** 3;
     const element = document.createElement("div");
     document.body.append(element);
@@ -467,7 +571,7 @@ test("volumes of one filesystem are named once, with the lowest reading and the 
       ram: { usedBytes: 20 * GiB, totalBytes: 64 * GiB }, swap: { usedBytes: 4 * GiB, totalBytes: 32 * GiB },
       tmp: { usedBytes: GiB, totalBytes: 32 * GiB, tmpfs: true, view: "host" },
     };
-    flushSync(() => { root.render(<MemoryPressureLines pressure={calm} />); });
+    flushSync(() => { root.render(<MemoryPressureLines pressure={calm} lines={lines} />); });
     let block = element.querySelector<HTMLElement>("[data-memory-pressure]")!;
     expect(block.dataset.memoryPressure).toBe("ok");
     expect(block.getAttribute("role")).toBeNull();
@@ -475,7 +579,7 @@ test("volumes of one filesystem are named once, with the lowest reading and the 
 
     const hot: MemoryPressure = { ...calm, episode: calm.at, reasons: ["swap", "tmp"],
       swap: { usedBytes: 29 * GiB, totalBytes: 32 * GiB }, tmp: { ...calm.tmp!, usedBytes: 8 * GiB } };
-    flushSync(() => { root.render(<MemoryPressureLines pressure={hot} />); });
+    flushSync(() => { root.render(<MemoryPressureLines pressure={hot} lines={lines} />); });
     block = element.querySelector<HTMLElement>("[data-memory-pressure]")!;
     expect(block.dataset.memoryPressure).toBe("warning");
     expect(block.getAttribute("role")).toBe("status");
@@ -484,27 +588,69 @@ test("volumes of one filesystem are named once, with the lowest reading and the 
     expect(block.textContent).not.toContain("29 GiB");
     expect(block.textContent).not.toContain("RAM");
     const cleanup = "Temp cleanup of /tmp and /var/tmp runs now, at most every 15 minutes.";
-    expect(block.textContent).toContain(cleanup);
+    if (lines) expect(block.querySelector<HTMLElement>("[data-meter-note]")!.title).toBe(cleanup);
+    else expect(block.textContent).toContain(cleanup);
 
-    flushSync(() => { setLocale("uk"); root.render(<MemoryPressureLines pressure={hot} />); });
+    flushSync(() => { setLocale("uk"); root.render(<MemoryPressureLines pressure={hot} lines={lines} />); });
     block = element.querySelector<HTMLElement>("[data-memory-pressure]")!;
     for (const part of ["Тиск на пам'ять", "Swap зайнятий більше ніж на 50%", "/tmp займає в пам'яті понад 4 GB", "8.0 GiB / 32 GiB"]) expect(block.textContent).toContain(part);
 
     /* Only the crossed threshold is named; a disk-backed or unreadable /tmp says so and draws no bar. */
-    flushSync(() => { setLocale("en"); root.render(<MemoryPressureLines pressure={{ ...hot, reasons: ["swap"], tmp: { ...hot.tmp!, tmpfs: false } }} />); });
+    flushSync(() => { setLocale("en"); root.render(<MemoryPressureLines pressure={{ ...hot, reasons: ["swap"], tmp: { ...hot.tmp!, tmpfs: false } }} lines={lines} />); });
     block = element.querySelector<HTMLElement>("[data-memory-pressure]")!;
     expect(block.textContent).toContain("8.0 GiB on disk");
     expect(block.textContent).not.toContain("/tmp holds over");
     expect(block.querySelector("[data-meter-bar]")).toBeNull();
-    flushSync(() => { root.render(<MemoryPressureLines pressure={{ ...calm, tmp: null }} />); });
+    flushSync(() => { root.render(<MemoryPressureLines pressure={{ ...calm, tmp: null }} lines={lines} />); });
     expect(element.textContent).toContain("unreadable");
   });
 }
 
+test("the phone's block names why its memory reading is stale", async () => {
+  const realTimeout = globalThis.setTimeout;
+  const realFetch = globalThis.fetch;
+  /* The footer's first probe waits 1.5 s and the next 30 s; the test keeps the order and drops the wait. */
+  globalThis.setTimeout = ((handler: () => void, delay?: number) => realTimeout(handler, Math.min(delay ?? 0, 10))) as typeof setTimeout;
+  let polls = 0;
+  globalThis.fetch = (async () => {
+    polls += 1;
+    if (polls > 1) return new Response("{}", { status: 503 });
+    return Response.json({
+      system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 9 * 1024 ** 3, swapTotal: 8 * 1024 ** 3, swapUsed: 1024 ** 3, capturedAt: new Date().toISOString() },
+      sessions: [],
+    });
+  }) as unknown as typeof fetch;
+  const element = document.createElement("div");
+  document.body.append(element);
+  const root: Root = createRoot(element);
+  try {
+    flushSync(() => { root.render(<ResourcesFooter />); });
+    for (let waited = 0; waited < 100 && !element.querySelector("[data-resources-fold]"); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
+    flushSync(() => { element.querySelector<HTMLButtonElement>("[data-resources-fold]")!.click(); });
+    for (let waited = 0; waited < 100 && !element.querySelector('[data-testid="resources-stale-dot"]'); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
+
+    const dot = element.querySelector<HTMLElement>('[data-testid="resources-stale-dot"]')!;
+    expect(dot.title).toContain("resource data is stale");
+    expect(element.querySelector("[data-resources-readings] button")!.getAttribute("title")).toContain("resource data is stale");
+    /* Used of the total, once per resource: the bar beside it draws the same share. */
+    expect(element.querySelector("[data-resources-readings] button")!.getAttribute("title")).toContain("RAM 23 GiB of 32 GiB used");
+    expect(element.querySelector("[data-resources-readings] button")!.getAttribute("title")).toContain("Swap 1.0 GiB of 8.0 GiB used");
+    expect([...element.querySelectorAll("[data-meter-bar]")].map((bar) => bar.getAttribute("data-meter-bar"))).toEqual(["72", "13"]);
+    expect([...element.querySelectorAll("[data-meter-value]")].map((value) => value.textContent)).toEqual(["23 GiB / 32 GiB", "1.0 GiB / 8.0 GiB"]);
+    expect(element.textContent).not.toContain("9.0 GiB");
+    expect(element.querySelector("[data-meter-note]")!.textContent).toContain("captured");
+  } finally {
+    flushSync(() => { root.unmount(); });
+    element.remove();
+    globalThis.setTimeout = realTimeout;
+    globalThis.fetch = realFetch;
+  }
+});
+
 /* CPU load sits beside RAM in the phone's block: the one-minute load average against the core count. */
 {
   for (const locale of ["en", "uk"] as const) {
-    test(`the block shows CPU load beside RAM in ${locale}`, async () => {
+    test(`the open readings show CPU load beside RAM in ${locale}`, async () => {
       const realTimeout = globalThis.setTimeout;
       const realFetch = globalThis.fetch;
       globalThis.setTimeout = ((handler: () => void, delay?: number) => realTimeout(handler, Math.min(delay ?? 0, 10))) as typeof setTimeout;
@@ -523,7 +669,8 @@ test("volumes of one filesystem are named once, with the lowest reading and the 
       try {
         flushSync(() => { root.render(<ResourcesFooter />); });
         await wait();
-        const text = element.textContent ?? "";
+        flushSync(() => { element.querySelector<HTMLButtonElement>("[data-resources-fold]")!.click(); });
+        const text = element.querySelector("[data-resources-readings]")!.textContent ?? "";
         const word = locale === "en" ? "load 5.8 / 24" : "навантаження 5.8 / 24";
         expect(text).toContain(word);
         expect(text.indexOf("RAM")).toBeLessThan(text.indexOf("CPU"));
@@ -538,6 +685,94 @@ test("volumes of one filesystem are named once, with the lowest reading and the 
     });
   }
 }
+
+test("the CPU bar turns amber at 70% of the cores and red at the core count", async () => {
+  const realTimeout = globalThis.setTimeout;
+  const realFetch = globalThis.fetch;
+  globalThis.setTimeout = ((handler: () => void, delay?: number) => realTimeout(handler, Math.min(delay ?? 0, 10))) as typeof setTimeout;
+  setLocale("en");
+  const colourFor = async (loadAverage: number | null) => {
+    globalThis.fetch = (async () => Response.json({
+      system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 20 * 1024 ** 3, swapTotal: 0, swapUsed: 0, capturedAt: new Date().toISOString(), ...(loadAverage === null ? {} : { loadAverage, cpuCores: 10 }) },
+      sessions: [],
+    })) as unknown as typeof fetch;
+    const element = document.createElement("div");
+    document.body.append(element);
+    const root: Root = createRoot(element);
+    try {
+      flushSync(() => { root.render(<ResourcesFooter />); });
+      for (let waited = 0; waited < 100 && !element.querySelector("button"); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
+      flushSync(() => { element.querySelector<HTMLButtonElement>("[data-resources-fold]")!.click(); });
+      const lines = [...element.querySelectorAll("[data-meter-line]")];
+      const cpu = lines.find((line) => line.textContent?.includes("CPU"));
+      return cpu ? (cpu.querySelector("[data-meter-bar] span") as HTMLElement).style.backgroundColor : "absent";
+    } finally {
+      flushSync(() => { root.unmount(); });
+      element.remove();
+    }
+  };
+  try {
+    expect(await colourFor(6.9)).toBe("var(--color-muted)");
+    expect(await colourFor(7)).toBe("var(--color-warning)");
+    expect(await colourFor(10)).toBe("var(--color-danger)");
+    expect(await colourFor(25)).toBe("var(--color-danger)");
+    /* A host with no load average draws no CPU line at all. */
+    expect(await colourFor(null)).toBe("absent");
+  } finally {
+    globalThis.setTimeout = realTimeout;
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("the folded block is one line with its dot amber or red by the worst reading, and a tap opens and folds the readings", async () => {
+  const realTimeout = globalThis.setTimeout;
+  const realFetch = globalThis.fetch;
+  globalThis.setTimeout = ((handler: () => void, delay?: number) => realTimeout(handler, Math.min(delay ?? 0, 10))) as typeof setTimeout;
+  setLocale("en");
+  const GiB = 1024 ** 3;
+  const calm = { ramTotal: 16 * GiB, ramAvailable: 12 * GiB, swapTotal: 8 * GiB, swapUsed: GiB, loadAverage: 2, cpuCores: 8, capturedAt: new Date().toISOString() };
+  const fold = async (payload: Record<string, unknown>) => {
+    globalThis.fetch = (async () => Response.json({ sessions: [], system: calm, ...payload })) as unknown as typeof fetch;
+    const element = document.createElement("div");
+    document.body.append(element);
+    const root: Root = createRoot(element);
+    try {
+      flushSync(() => { root.render(<ResourcesFooter />); });
+      for (let waited = 0; waited < 100 && !element.querySelector("button"); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
+      const line = element.querySelector<HTMLButtonElement>("[data-resources-fold]")!;
+      const dot = line.querySelector<HTMLElement>("[data-resources-attention]");
+      const read = { level: dot?.dataset.resourcesAttention ?? "none", spoken: dot?.getAttribute("aria-label") ?? null, text: line.textContent };
+      expect(line.getAttribute("aria-expanded")).toBe("false");
+      expect(element.querySelector("[data-resources-readings]")).toBeNull();
+      flushSync(() => { line.click(); });
+      expect(line.getAttribute("aria-expanded")).toBe("true");
+      expect([...element.querySelectorAll("[data-resources-readings] [data-meter-label]")].map((label) => label.textContent).slice(0, 3)).toEqual(["RAM", "CPU", "Swap"]);
+      flushSync(() => { line.click(); });
+      expect(element.querySelector("[data-resources-readings]")).toBeNull();
+      return read;
+    } finally {
+      flushSync(() => { root.unmount(); });
+      element.remove();
+    }
+  };
+  const disk = (level: "warning" | "critical") => ({
+    diskPressure: { episode: "e", consumers: [], volumes: [{ roles: ["state"], level, freeBytes: GiB, totalBytes: 100 * GiB, volume: "v", provisioning: false }] },
+  });
+  try {
+    expect(await fold({})).toEqual({ level: "none", spoken: null, text: "SystemRAM 25%CPU 25%" });
+    expect((await fold({ system: { ...calm, ramAvailable: 3 * GiB } })).level).toBe("warning");
+    expect((await fold({ system: { ...calm, ramAvailable: GiB } })).level).toBe("danger");
+    expect((await fold({ system: { ...calm, loadAverage: 8 } })).level).toBe("danger");
+    expect(await fold({ system: { ...calm, swapUsed: 6 * GiB } })).toMatchObject({ level: "warning", spoken: "Swap 75%" });
+    expect(await fold({ servicePriority: { viewer: { cpu: 100, io: 100 }, agents: { cpu: 20, io: 20 }, warning: true } }))
+      .toMatchObject({ level: "warning", spoken: translate("en", "resources.priorityWarning") });
+    expect(await fold(disk("warning"))).toMatchObject({ level: "warning", spoken: translate("en", "resources.diskLow") });
+    expect((await fold(disk("critical"))).level).toBe("danger");
+  } finally {
+    globalThis.setTimeout = realTimeout;
+    globalThis.fetch = realFetch;
+  }
+});
 
 test.each(["en", "uk"] as const)("%s: the panel lists each background worker with its usage and how its jobs ended", (locale) => {
   setLocale(locale);

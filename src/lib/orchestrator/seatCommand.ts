@@ -1339,7 +1339,7 @@ async function runOrchestratorSeatRequest(
      could never be delivered and never stopped being pending. Measured here,
      before either begin, so no durable intent can exist for a mandate that
      cannot be delivered. */
-  const preflight = mandatePreflight(mandate, existingConversationId ? "existing" : "spawn", rawBody.roleParams);
+  const preflight = mandatePreflight(mandate, existingConversationId ? "existing" : "spawn", rawBody.roleParams, project);
   /* A retry of this key's own intent replays the bytes its first attempt
      admitted, which a later release's upgrade can push past the bound; it is
      reconciled and finished, never stranded. Begin enforces the refusal under
@@ -1424,7 +1424,7 @@ async function runOrchestratorSeatRequest(
       project,
       mandate,
       ...seatWorkspaceInput(adopted),
-      roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults()),
+      roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
       clientRequestId,
       mode: "existing",
       conversationId: target.conversationId,
@@ -1527,6 +1527,7 @@ async function runOrchestratorSeatRequest(
     engine: rawBody.engine,
     model: rawBody.model,
     effort: rawBody.effort,
+    project,
   });
   if (!resolvedRuntime.ok || !resolvedRuntime.value) {
     return { status: 400, body: { error: resolvedRuntime.ok ? "orchestrator runtime is unavailable" : resolvedRuntime.error, admission: "refused" } };
@@ -1554,7 +1555,7 @@ async function runOrchestratorSeatRequest(
     project,
     mandate,
     ...seatWorkspaceInput(seatWorkspace(project, admission, triggeredBy, incumbent)),
-    roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults()),
+    roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
     clientRequestId,
     mode: "spawn",
     engine: resolvedRuntime.value.config.engine,
@@ -2310,7 +2311,7 @@ function renderRotationMandate(
   reason: string | null,
 ): RotationMandate {
   const overhead = launchOverheadBytes("spawn", input.roleParams);
-  const roles = loadRoleDefinitionsOrDefaults();
+  const roles = loadRoleDefinitionsOrDefaults(input.project);
   const composed = composeSuccessorMandate({
     project: input.project,
     core,

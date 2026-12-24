@@ -1040,7 +1040,7 @@ describe("board timeline hybrid", () => {
   browserTest("real board and phone timeline, folds, zoom, history and empty states in every locale and theme", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const { timelineStorageKey } = await import("./boardTimelineStore");
     const out = path.resolve(".artifacts/board-timeline"); fs.mkdirSync(out, { recursive: true });
     const now = Date.parse("2026-10-26T13:20:00Z");
@@ -1108,7 +1108,7 @@ describe("board timeline hybrid", () => {
         for (const task of tasks.filter(task => lane.taskIds.includes(task.id)))
           task.assignments.push({ path: file.path, conversationId: id, panePid: null, state: "linked", error: null, at: iso(1) });
       }
-      return { ...filesReadSummary([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
+      return { ...boardSummaryLanes([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
     };
     let payload = records("en");
     const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(payload), "/api/tasks": () => Response.json({ tasks: payload.tasks }) });
@@ -1473,7 +1473,7 @@ describe("board timeline hybrid", () => {
   browserTest("chart follows touch, trackpad, wheel and key scrolling without jumps", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const label = process.env.LLV_TIMELINE_SCROLL_LABEL ?? "run";
     const evidence = process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts/board-timeline-scroll");
     const out = path.resolve(".artifacts/board-timeline-scroll"); fs.mkdirSync(out, { recursive: true }); fs.mkdirSync(evidence, { recursive: true });
@@ -1504,7 +1504,7 @@ describe("board timeline hybrid", () => {
         });
         return lane;
       });
-      return { ...filesReadSummary([], pipelines), files: [] as FileEntry[], tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
+      return { ...boardSummaryLanes([], pipelines), files: [] as FileEntry[], tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
     };
     let payload = records(30);
     const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(payload), "/api/tasks": () => Response.json({ tasks: payload.tasks }) });
@@ -1948,7 +1948,7 @@ const MANAGER_TITLES: Record<"en" | "uk", string[]> = {
 async function managerRecords(lang: "en" | "uk", mutate?: (spec: ManagerSpec) => ManagerSpec) {
   const { buildPipeline } = await import("@/lib/pipelines/store");
   const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-  const { filesReadSummary } = await import("@/lib/filesReadSummary");
+  const { boardSummaryLanes } = await import("@/lib/boardSummary");
   const hours = (ago: number) => new Date(MANAGER_NOW - ago * 3_600_000).toISOString();
   const tasks: BoardTask[] = [], pipelines: Pipeline[] = [], files: FileEntry[] = [];
   /** What each task's records say about when its work ran, for the expectations. */
@@ -2029,7 +2029,7 @@ async function managerRecords(lang: "en" | "uk", mutate?: (spec: ManagerSpec) =>
       }
     }
   }
-  return { payload: { ...filesReadSummary([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: MANAGER_NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, truth };
+  return { payload: { ...boardSummaryLanes([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: MANAGER_NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, truth };
 }
 
 describe("board timeline manager view", () => {
@@ -2949,7 +2949,7 @@ describe("board timeline attempt rows: open the conversation, show real working 
   async function records(lang: "en" | "uk") {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const iso = (ms: number) => new Date(ms).toISOString();
     const title = lang === "uk" ? "Графік: рядки спроб відкривають розмову" : "Chart: attempt rows open the conversation";
     const role = { roleId: "builder" as const };
@@ -2968,7 +2968,7 @@ describe("board timeline attempt rows: open the conversation, show real working 
     }
     const task = { id: "attempt-task", project: "atlas", text: title, status: "assigned", placement: "unplaced", createdAt: iso(ago(55)), updatedAt: iso(ago(1)),
       dueAt: iso(NOW + 8 * H), dueTz: "UTC", assignments: [{ path: file.path, conversationId: file.conversationId, panePid: null, state: "linked", error: null, at: iso(ago(1.5)) }] } as unknown as BoardTask;
-    return { payload: { ...filesReadSummary([], [lane]), files: [file], tasks: [task], pipelines: [lane], flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 1, smt: NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, task, lane };
+    return { payload: { ...boardSummaryLanes([], [lane]), files: [file], tasks: [task], pipelines: [lane], flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 1, smt: NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, task, lane };
   }
 
   browserTest("a stage row opens its conversation, and its working time is the sum of its turns, with the calendar span labelled apart; 1440 and 390, uk and en", async () => {
@@ -7240,6 +7240,42 @@ describe("self-update reload notice", () => {
       } finally { await context.close(); }
     } finally { await browser.close(); server.stop(); }
   }, 30_000);
+
+  browserTest("a task link the board cannot place keeps its notice clear of the release notice, in one type and border, at desktop widths", async () => {
+    const { captureShellNoticeFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureShellNoticeFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "shell-notices/desktop"), false);
+      expect(result.failures).toEqual([]);
+      /* 1440, 1000 and 700 px, en and uk, light and dark, each read failed, loading and gone. */
+      expect(result.frames).toBe(36);
+    } finally { await browser.close(); }
+  }, 300_000);
+
+  browserTest("the Hidden tray's older section takes keyboard focus on its first row or Retry, lists a task that joins at the same count as the retention start moves on, keeps its count, loading and failure lines unfilled under the pointer, and opens an older task and one from a hidden group as their cards in Done", async () => {
+    const { captureOlderTrayFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureOlderTrayFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "older-tray/desktop"));
+      expect(result.failures).toEqual([]);
+      /* en and uk, light and dark, each read after a keyboard open with the list answered and refused, at the
+         tray, under the pointer, while the list is read again, at its refusal, with the joined task, at the
+         refused record, the opened card, the task that is gone and the card that stands over its group's hide;
+         then the two keyboard opens again at 1000 px, en dark and uk light. */
+      expect(result.frames).toBe(48);
+    } finally { await browser.close(); }
+  }, 300_000);
+
+  browserTest("a conversation's link to a finished task past its retention lands on that task's row of the Hidden tray with the keyboard on its Show, from its own project and from another, with Done as it was and nothing written", async () => {
+    const { captureTaskLinkLandingFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureTaskLinkLandingFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "task-link-landing/desktop"));
+      expect(result.failures).toEqual([]);
+      /* 1000 px en dark and 1440 px uk light, from the task's project and from another, each read refused, landed and shown. */
+      expect(result.frames).toBe(12);
+    } finally { await browser.close(); }
+  }, 300_000);
 });
 
 /* #2594: the Updates dialog answers with the installation first. The dialog's
@@ -23531,6 +23567,15 @@ describe("task limit spend: token totals on the card and API prices in the popov
       };
     }, id);
     const covered = async (page: Page, id: string) => ({ ...(await coveredBox(page, id)), controls: await controlsCovered(page, id) });
+    /* Where the actions button of the card's column stands, and whether a press at its middle reaches it (a header scrolled off the window has none to press). */
+    const headerAt = (page: Page, id: string) => page.evaluate((id) => {
+      const buttons = document.querySelector(`[data-kanban-card="task:${id}"]`)!.closest(".column")!.querySelectorAll<HTMLElement>(".col-head button");
+      const button = buttons[buttons.length - 1]!;
+      const b = button.getBoundingClientRect();
+      const [x, y] = [b.left + b.width / 2, b.top + b.height / 2];
+      const shown = document.elementsFromPoint(x, y).includes(button);
+      return { top: b.top, pressable: !shown || button.contains(document.elementFromPoint(x, y)) };
+    }, id);
     const reveal = async (page: Page, id: string) => {
       const host = page.locator(card(id));
       if (!(await host.isVisible())) {
@@ -23587,9 +23632,14 @@ describe("task limit spend: token totals on the card and API prices in the popov
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
               /* The case: the marks on the window's bottom edge. */
               await page.locator(`[data-spend="${id}"]`).evaluate((element) => element.scrollIntoView({ block: "end", inline: "nearest" }));
+              const before = await headerAt(page, id);
               await page.locator(`[data-spend="${id}"]`).hover();
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
               const edge = await covered(page, id);
+              const header = await headerAt(page, id);
+              if (!header.pressable) failures.push(`${label} ${id} (bottom edge): the column's actions button cannot be pressed`);
+              /* The free corridor at 1440 is as wide as the compact popover: it fits there with the board left where it stood. */
+              if (id === "t-export" && width === 1440 && Math.abs(header.top - before.top) > 1) failures.push(`${label} ${id} (bottom edge): the board moved ${Math.round(before.top - header.top)} px to place the popover`);
               // A placement scroll may move another task under the stationary pointer.
               await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
               const opened = await page.locator("[data-spend-pop]").evaluateAll(nodes => nodes.map(n => n.getAttribute("data-spend-pop")));
@@ -28401,6 +28451,106 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
     } finally { await browser.close(); server.stop(); fs.rmSync(browserTmp, { recursive: true, force: true }); }
     fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
   }, 900_000);
+
+  browserTest("the operator's orders in the seat panel: listed, unfolded, struck out and saved at 1440 and 390, en and uk, light and dark", async () => {
+    /* docs/design/operator-decisions-table.md §3.9. Seven synthetic orders:
+       every reach and term, a two-word answer, and one more than the fold shows. */
+    const out = path.join(SHOTS, "orders");
+    fs.mkdirSync(out, { recursive: true });
+    const given = (day: number) => `2026-11-${String(day).padStart(2, "0")}T09:30:00.000Z`;
+    const base = { term: "changed" as const, about: "other" as const, givenBy: "operator" as const };
+    type Orders = NonNullable<NonNullable<import("@/lib/monitor/seatTickSettingsAnswer").SeatTickSettingsAnswer["orders"]>["items"]>;
+    const lists: Record<"en" | "uk", Orders> = {
+      en: [
+        { ...base, id: "o_000000000001", scope: "machine", givenAt: given(20), question: "Paid credits?", decision: "Never", quote: "Never spend paid credits on any project without asking me first, even when a limit is close." },
+        { ...base, id: "o_000000000002", scope: "task", term: "task", taskId: "t-1", task: "Rebuild the search index", givenAt: given(19), question: "How fast?", decision: "Quickly", quote: "Quickly, please" },
+        { ...base, id: "o_000000000003", scope: "project", term: "date", until: "2026-12-31T21:59:59.999Z", givenAt: given(18), question: "Posts?", decision: "None until the launch", quote: "No posts in the channel until the launch.", comment: "Answers to readers are fine." },
+        { ...base, id: "o_000000000004", scope: "project", givenBy: "member", givenAt: given(17), question: "Merge on Friday?", decision: "No merges on Friday afternoon", quote: "No merges on Friday afternoon." },
+        ...[5, 6, 7].map(n => ({ ...base, id: `o_00000000000${n}`, scope: "project" as const, givenAt: given(20 - n), question: `Report ${n}?`, decision: `Send report ${n} to the board every Monday`, quote: `Send report ${n} to the board every Monday.` })),
+      ],
+      uk: [
+        { ...base, id: "o_000000000001", scope: "machine", givenAt: given(20), question: "Платні кредити?", decision: "Ніколи", quote: "Не витрачай платні кредити в жодному проєкті, не спитавши мене, навіть коли ліміт майже вичерпано." },
+        { ...base, id: "o_000000000002", scope: "task", term: "task", taskId: "t-1", task: "Перебудувати пошуковий індекс", givenAt: given(19), question: "Як швидко?", decision: "Швидко", quote: "Швидко, будь ласка" },
+        { ...base, id: "o_000000000003", scope: "project", term: "date", until: "2026-12-31T21:59:59.999Z", givenAt: given(18), question: "Дописи?", decision: "Жодного до запуску", quote: "Жодних дописів у каналі до запуску.", comment: "Відповідати читачам можна." },
+        { ...base, id: "o_000000000004", scope: "project", givenBy: "member", givenAt: given(17), question: "Зливати в п'ятницю?", decision: "Після обіду в п'ятницю нічого не зливаємо", quote: "Після обіду в п'ятницю нічого не зливаємо." },
+        ...[5, 6, 7].map(n => ({ ...base, id: `o_00000000000${n}`, scope: "project" as const, givenAt: given(20 - n), question: `Звіт ${n}?`, decision: `Надсилай звіт ${n} на дошку щопонеділка`, quote: `Надсилай звіт ${n} на дошку щопонеділка.` })),
+      ],
+    };
+    let items: Orders = [];
+    /* One set of stamps per case: a record that moves between two reads drops the draft. */
+    let frozen = tickAnswer();
+    const sent: Record<string, unknown>[] = [];
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/monitor/seat-tick/settings": async (request: Request) => {
+        if (request.method === "PUT") {
+          const body = await request.json() as { strikeOrders?: string[] };
+          sent.push(body);
+          items = items.filter(order => !body.strikeOrders?.includes(order.id));
+        }
+        return Response.json({ ...frozen, at: new Date().toISOString(), orders: { items } });
+      },
+      "/api/roles": rolesAnswer,
+    });
+    const browserHome = process.env.PLAYWRIGHT_BROWSERS_PATH ? path.dirname(process.env.PLAYWRIGHT_BROWSERS_PATH) : os.tmpdir();
+    const browserTmp = fs.mkdtempSync(path.join(browserHome, "orders-"));
+    const browser = await chromium.launch({ ...LAUNCH, env: { ...process.env, TMPDIR: browserTmp } });
+    try {
+      for (const width of [1440, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390, name = `${width}-${lang}-${theme}`;
+        items = lists[lang];
+        frozen = tickAnswer();
+        const url = `${server.base}?scenario=seat-tick-cards&texts=${encodeURIComponent(btoa(unescape(encodeURIComponent(JSON.stringify(cardTexts(lang))))))}`;
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        const section = page.locator("[data-seat-tick-orders]");
+        const rows = page.locator("[data-seat-tick-order]");
+        const shoot = async (state: string) => {
+          const reading = await section.evaluate(node => {
+            node.scrollIntoView({ block: "start" });
+            const rects = [...node.querySelectorAll("p, button")].map(item => ({ name: item.textContent ?? "", rect: item.getBoundingClientRect() }));
+            const overlaps = rects.flatMap((left, a) => rects.slice(a + 1).filter(right => left.rect.left < right.rect.right - 0.5 && right.rect.left < left.rect.right - 0.5
+              && left.rect.top < right.rect.bottom - 0.5 && right.rect.top < left.rect.bottom - 0.5).map(right => `${left.name} × ${right.name}`));
+            return { overlaps, wide: rects.filter(({ rect }) => rect.left < -0.5 || rect.right > innerWidth + 0.5).map(item => item.name),
+              overflow: node.scrollWidth - node.clientWidth, page: document.documentElement.scrollWidth - innerWidth,
+              buttons: [...node.querySelectorAll("button")].map(button => button.getBoundingClientRect()).map(rect => ({ width: rect.width, height: rect.height })) };
+          });
+          expect(reading.overlaps, `${name}-${state} overlaps`).toEqual([]);
+          expect(reading.wide, `${name}-${state} leaves the window`).toEqual([]);
+          expect(Math.max(reading.overflow, reading.page), `${name}-${state} width`).toBeLessThanOrEqual(0);
+          if (phone) expect(reading.buttons.every(button => button.width >= 44 && button.height >= 44), `${name}-${state} phone targets`).toBe(true);
+          await page.screenshot({ path: path.join(out, `${name}-${state}.png`) });
+        };
+        try {
+          await page.waitForSelector('[data-phone-kanban-tab="inbox"], [data-open-seat-tick]', { state: "attached", timeout: 30_000 });
+          if (phone) {
+            await page.locator('[data-phone-kanban-tab="inbox"]').click();
+            await page.locator('[data-phone-kanban-column="inbox"] button', { hasText: /Tick|Тікер/ }).first().click();
+            await page.locator("[data-phone-task-tick-open]").click();
+          } else {
+            const fold = page.locator("[data-seat-collapse]");
+            if (await fold.count()) await fold.first().click();
+            await page.locator("[data-open-seat-tick]").click();
+          }
+          await section.waitFor({ timeout: 10_000 });
+          expect(await rows.count()).toBe(5);
+          expect(await rows.first().locator("[data-seat-tick-order-words]").textContent()).toContain(lists[lang][0]!.quote!);
+          await shoot("list");
+          await rows.nth(0).locator("[data-seat-tick-strike-order]").click();
+          await rows.nth(1).locator("[data-seat-tick-strike-order]").click();
+          await shoot("struck");
+          await page.locator("[data-seat-tick-orders-more]").click();
+          expect(await rows.count()).toBe(7);
+          await shoot("all");
+          const before = sent.length;
+          await page.locator("[data-seat-tick-save]").click();
+          await page.locator("[data-seat-tick-save]").waitFor({ state: "detached" });
+          expect(sent.slice(before)).toEqual([{ project: "atlas", strikeOrders: ["o_000000000001", "o_000000000002"] }]);
+          expect(await rows.count()).toBe(5);
+          await shoot("saved");
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); fs.rmSync(browserTmp, { recursive: true, force: true }); }
+  }, 300_000);
 
   browserTest("standing instructions fit the panel while edited, saved and reopened on desktop and phone", async () => {
     const { applySeatTickSettingsChange, defaultSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
@@ -43286,8 +43436,8 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
    * `<tag>-block.png`): the lines the state allows and no others, the answer
    * count and no answer of the log inside the block (they are listed in
    * «Answered for you»), every text range inside the block and the window,
-   * and no sideways scroll; where the opened block leaves the first form is
-   * recorded in `readings.json`, not judged.
+   * and no sideways scroll. Frame the waiting list between labels and controls
+   * while keeping the explanation and the answer log tab in view.
    *
    *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
    *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus autonomy block"
@@ -43395,16 +43545,54 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
           await page.waitForTimeout(300);
           const reading = await page.evaluate(() => {
             const root = document.querySelector<HTMLElement>("[data-legatus-autonomy]")!;
+            const column = document.querySelector<HTMLElement>("[data-legatus-column]")!;
+            const tab = column.querySelector<HTMLElement>('[data-decision-tab="answered"]')!;
+            const list = column.querySelector<HTMLElement>("[data-decision-list]")!;
+            // The phone scrolls the seat and forms together. Desktop scrolls only the list.
+            const pane = column.closest("[data-legatus-column-flow]") ? column.closest<HTMLElement>("[data-legatus-screen]")! : list;
+            const frame = pane.getBoundingClientRect();
+            const top = Math.max(0, frame.top);
+            const bottom = Math.min(innerHeight, frame.bottom);
+            const labels = (scope: Element) => {
+              const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+              const boxes = [];
+              for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                if (!node.textContent?.trim()) continue;
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                boxes.push({ text: node.textContent.trim().slice(0, 40), box: range.getBoundingClientRect() });
+              }
+              return boxes;
+            };
+            // Include native placeholder areas and the whole action beside each input.
+            const rows = () => [
+              ...labels(pane),
+              ...[...pane.querySelectorAll("input, textarea, button")].map((control) => ({
+                text: control.getAttribute("placeholder") || control.tagName, box: control.getBoundingClientRect(),
+              })),
+            ].filter(({ box }) => box.height > 0);
+            const crosses = (box: DOMRect, edge: number) => box.top < edge && box.bottom > edge;
+            // Search the full list on desktop. On phones the explanation scrolls with it.
+            const remaining = pane.scrollHeight - pane.clientHeight - pane.scrollTop;
+            const limit = pane === list ? remaining : Math.min(remaining, root.getBoundingClientRect().top - top);
+            const before = rows();
+            let dy = 0;
+            while (dy <= limit && before.some(({ box }) => crosses(box, top + dy) || crosses(box, bottom + dy))) dy++;
+            if (dy <= limit) pane.scrollTop += dy;
+            // Read back actual positions after browser scroll clamping and rounding.
             const rootBox = root.getBoundingClientRect();
-            /* Every text node's own range, so a fractional cut shows where an element's box would not. */
-            const cut: Array<{ text: string; left: number; right: number }> = [];
-            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-              if (!node.textContent?.trim()) continue;
-              const range = document.createRange();
-              range.selectNodeContents(node);
-              const box = range.getBoundingClientRect();
-              if (box.left < rootBox.left - 0.5 || box.right > rootBox.right + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) cut.push({ text: node.textContent.trim().slice(0, 40), left: Math.round(box.left), right: Math.round(box.right) });
+            const cut: string[] = [];
+            for (const { text, box } of rows()) {
+              if (crosses(box, top) || crosses(box, bottom)) cut.push(text);
+            }
+            for (const element of [root, tab]) {
+              const bounds = element.getBoundingClientRect();
+              if (!bounds.height || bounds.top < (pane === list ? 0 : top) || bounds.bottom > bottom ||
+                bounds.left < 0 || bounds.right > innerWidth) cut.push(element.tagName);
+              for (const { text, box } of labels(element)) {
+                if (box.left < bounds.left - 0.5 || box.right > bounds.right + 0.5 ||
+                  box.top < bounds.top - 0.5 || box.bottom > bounds.bottom + 0.5) cut.push(text);
+              }
             }
             return {
               mode: root.getAttribute("data-legatus-autonomy"),
@@ -43413,12 +43601,16 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
               count: root.querySelector("[data-legatus-answers-count]")?.getAttribute("data-legatus-answers-count") ?? null,
               answers: root.querySelectorAll("[data-legatus-answer]").length,
               text: root.textContent ?? "",
-              cut,
+              cut, frame: { top, bottom, scrollTop: pane.scrollTop },
+              skipRows: [...list.querySelectorAll("[data-prototype-question-skip]")].map((row) => {
+                const { top, bottom } = row.getBoundingClientRect();
+                return { top, bottom };
+              }),
               box: { left: Math.round(rootBox.left), right: Math.round(rootBox.right), width: Math.round(rootBox.width), height: Math.round(rootBox.height) },
               sideways: document.documentElement.scrollWidth - innerWidth,
             };
           });
-          /* Recorded, not judged: what the operator's own opening of the block leaves of the first form. */
+          /* Record how much of the form fits in the expanded capture. */
           const opened = await measureFit();
           readings[tag] = { arrival, ...reading, text: undefined, opened, pageErrors: openedPage.pageErrors };
           if (openedPage.pageErrors.length) fail(`page errors ${openedPage.pageErrors.join("; ")}`);
@@ -43428,7 +43620,7 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
           if (reading.count !== "7" || reading.answers !== 0) fail(`count ${reading.count}, answers listed in the block ${reading.answers}`);
           /* The log's questions (one wraps over several lines) belong to «Answered for you», never to the block. */
           for (const question of ["Which cache should the catalog use?", "Який кеш обрати для каталогу?", "Move the nightly rebuild", "Перенести нічне перевбудовування"]) if (reading.text.includes(question)) fail(`the block lists the log's answer «${question}»`);
-          if (reading.cut.length) fail(`text outside the block or the window ${JSON.stringify(reading.cut)}`);
+          if (reading.cut.length) fail(`clipped labels or controls ${JSON.stringify(reading.cut)}`);
           if (reading.sideways > 0) fail(`scrolls ${reading.sideways}px sideways`);
           await page.screenshot({ path: path.join(OUT, `${tag}-open.png`) });
           await block.screenshot({ path: path.join(OUT, `${tag}-block.png`) });
@@ -48533,7 +48725,8 @@ describe("the Settings window", () => {
 /* «Agent mapping» inside Settings (2026-12-02): each account state of the table, the answer arriving over the loading
    screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark.
    Since 2026-12-09 it also holds the banner withheld on a stale quota reading (`agent-mapping-stale-no-banner`) and the
-   confirmation before a row moves onto Antigravity (`agent-mapping-antigravity-confirm`); the phone's run is in
+   confirmation before a row moves onto Antigravity (`agent-mapping-antigravity-confirm`), and since 2026-12-24 a project's
+   own rows with an end date (`agent-mapping-project`); the phone's run is in
    `issue1671Evidence.browser.test.tsx`. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
    (`.artifacts` without it); `LLV_AGENT_MAPPING_ONLY=<substring,…>` reruns a subset. */
 describe("Agent mapping in Settings", () => {
@@ -53381,7 +53574,7 @@ describe("create a project by name alone", () => {
 describe("board summary attempt provenance", () => {
   browserTest("summary and full records render equal history and stage previews in both locales and themes", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const now = Date.parse("2026-11-03T10:00:00Z");
     const role = { roleId: "builder" as const, engine: "codex" as const, model: "gpt-5.6", effort: "high", access: "read-write" as const, promptScaffold: "Stage instructions remain available." };
     const lane = buildPipeline({
@@ -53405,15 +53598,52 @@ describe("board summary attempt provenance", () => {
     const tasks: BoardTask[] = [{ id: "summary-task", project: "atlas", text: lane.task, details: "Complete task detail.",
       status: "assigned", placement: "unplaced", assignments: [], createdAt: lane.createdAt, updatedAt: lane.createdAt }];
     const payload = (summary: boolean) => ({
-      files: [], tasks, flows: [], workflows: [], pipelines: summary ? filesReadSummary([], [lane]).pipelines : [lane],
+      files: [], tasks, flows: [], workflows: [], pipelines: summary ? boardSummaryLanes([], [lane]).pipelines.map(row => ({ ...row, boardRevision: carried })) : [lane],
       projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }],
       projectCwds: { atlas: "/fixture/atlas" },
     });
     let summary = false;
-    const out = path.resolve(".artifacts/board-summary-provenance");
+    let refuseNext = false;
+    let held: Promise<void> | null = null;
+    let releaseRead = () => {};
+    /* The revision the summary row carries and the one the lane read answers:
+       they differ while a lane has changed after the summary was built. */
+    let carried = "revision-a";
+    let stored = "revision-a";
+    let catalogAsked = 0;
+    let catalogHeld: Promise<void> | null = null;
+    let releaseCatalog = () => {};
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "board-summary-provenance");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/files": () => Response.json(payload(summary)), "/api/tasks": () => Response.json({ tasks }),
+      "/api/files": async () => { catalogAsked += 1; if (catalogHeld) await catalogHeld; return Response.json(payload(summary)); },
+      "/api/tasks": () => Response.json({ tasks }),
+      "/api/pipelines/summary-lane": async () => {
+        if (refuseNext) { refuseNext = false; return new Response(null, { status: 503 }); }
+        if (held) await held;
+        return Response.json({ pipeline: lane, revision: stored });
+      },
+    });
+    /* The lane read notice in the stages window: how near its text comes to the
+       window's and the screen's edges, its colour beside the theme's own, and
+       the Retry target. */
+    const laneNotice = (page: Page) => page.locator("[data-stages-sheet] [data-lane-read]").evaluate((notice) => {
+      const sheet = notice.closest("[data-stages-sheet]")!.getBoundingClientRect();
+      const range = document.createRange(); range.selectNodeContents(notice);
+      const drawn = [...range.getClientRects()].filter((rect) => rect.width >= 1 && rect.height >= 1);
+      const token = (name: string) => {
+        const probe = document.createElement("span"); probe.style.color = `var(${name})`; notice.parentElement!.append(probe);
+        const value = getComputedStyle(probe).color; probe.remove(); return value;
+      };
+      const style = getComputedStyle(notice); const retry = notice.querySelector("button")?.getBoundingClientRect();
+      return {
+        state: notice.getAttribute("data-lane-read"), text: (notice as HTMLElement).innerText.replace(/\n/g, " | "),
+        edge: Math.min(...drawn.flatMap((rect) => [rect.left - sheet.left, sheet.right - rect.right, rect.left, innerWidth - rect.right])),
+        height: notice.getBoundingClientRect().height, fontSize: style.fontSize, color: style.color,
+        danger: token("--color-danger"), muted: token("--color-muted"),
+        retry: retry ? { width: retry.width, height: retry.height } : null,
+        kind: notice.closest("[data-stages-sheet]")!.querySelector<HTMLElement>("header .kind")?.textContent ?? null,
+      };
     });
     const browser = await chromium.launch(LAUNCH);
     const readings: unknown[] = [];
@@ -53425,6 +53655,8 @@ describe("board summary attempt provenance", () => {
         } | undefined;
         for (const projected of [false, true]) {
           summary = projected;
+          refuseNext = projected;
+          carried = stored = "revision-a";
           const { page, context, pageErrors } = await openFixture(browser, "about:blank", { width, height: 900 }, theme, lang, "reduce", width === 390);
           try {
             await page.clock.setFixedTime(new Date(now));
@@ -53438,8 +53670,55 @@ describe("board summary attempt provenance", () => {
             await open.evaluate(element => (element as HTMLElement).click());
             const selector = width === 390 ? '[data-mobile2-pipeline="summary-lane"]' : "[data-stages-sheet]";
             await page.locator(selector).waitFor();
+            if (projected) {
+              const name = `${width}-${lang}-${theme}`;
+              const retry = page.locator('[data-stages-sheet] [data-lane-read="failed"] button');
+              await retry.waitFor({ timeout: 10000 });
+              /* A refused or held lane read leaves the stage tabs and the open stage's pane mounted. */
+              await page.locator('[data-stages-sheet] [data-tab-stage="build"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-stage]').first().waitFor({ timeout: 10000 });
+              const failed = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-failed.png") });
+              held = new Promise<void>((resolve) => { releaseRead = () => { held = null; resolve(); }; });
+              await retry.click();
+              await page.locator('[data-stages-sheet] [data-lane-read="loading"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-tab-stage="build"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-stage]').first().waitFor({ timeout: 10000 });
+              const loading = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-loading.png") });
+              /* The lane changed after the summary was built: the held read answers a
+                 newer revision than the row. That read succeeded, so the notice keeps
+                 waiting, with no error and no Retry, while the catalog it asked for is
+                 on its way; the row that catalog brings is read and drawn. */
+              stored = "revision-b";
+              const askedBefore = catalogAsked;
+              catalogHeld = new Promise<void>((resolve) => { releaseCatalog = () => { catalogHeld = null; resolve(); }; });
+              releaseRead();
+              for (const deadline = Date.now() + 10000; catalogAsked === askedBefore && Date.now() < deadline;) await page.waitForTimeout(20);
+              await page.waitForTimeout(100);
+              const waiting = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-waiting.png") });
+              const alerts = await page.locator('[data-stages-sheet] [role="alert"]').count();
+              carried = "revision-b";
+              releaseCatalog();
+              await page.locator("[data-stages-sheet] [data-lane-read]").waitFor({ state: "detached", timeout: 10000 });
+              readings.push({ name, failed, loading, waiting, catalogAsked: catalogAsked - askedBefore });
+              expect({ name, asked: catalogAsked > askedBefore, state: waiting.state, retry: waiting.retry, alerts, color: waiting.color })
+                .toEqual({ name, asked: true, state: "loading", retry: null, alerts: 0, color: waiting.muted });
+              /* Both states keep the window's inset; the failure reads as an error and the wait as a quiet line. */
+              expect({ name, edge: failed.edge >= 12, color: failed.color }).toEqual({ name, edge: true, color: failed.danger });
+              expect({ name, edge: loading.edge >= 12, color: loading.color, fontSize: loading.fontSize })
+                .toEqual({ name, edge: true, color: loading.muted, fontSize: failed.fontSize });
+              /* A finger gets a 44 px Retry; a mouse keeps the line compact. */
+              if (width === 390) expect({ name, retry: failed.retry!.width >= 44 && failed.retry!.height >= 44 }).toEqual({ name, retry: true });
+              else expect({ name, compact: failed.height < 44 }).toEqual({ name, compact: true });
+              /* The failure names the lane with the word of the badge above it. */
+              if (failed.kind) expect(failed.text.toLowerCase()).toContain(failed.kind.toLowerCase());
+            }
+            await page.locator('[data-stages-sheet] [data-tab-stage="build"]').click({ timeout: 10000 });
+            await page.locator('[data-stages-sheet] [data-stage="build"] [data-attempt="1"]').click();
+            await page.locator('[data-stages-sheet] [data-tab-stage="review"]').click();
             if (width !== 390) {
-              await page.locator('[data-stages-sheet] [data-stage="build"] [data-attempt="1"]').click();
               await page.locator("[data-draft-added] summary").click();
               expect(await page.locator("[data-draft-added] pre").innerText()).toContain("Stage instructions remain available.");
             }

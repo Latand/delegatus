@@ -443,7 +443,8 @@ export const SHOTS: ReadmeShot[] = [
     prepare: async (page) => {
       await foldOrchestrator(page);
       await page.waitForTimeout(500);
-      await clickLabel(page, "Claude accounts — switch or add");
+      /* Every account has a line of its own in the sidebar, and any of them opens the engine's panel. */
+      await page.locator('[data-engine-limits="claude"] [data-account-open]').first().click();
       await page.waitForSelector('[role="dialog"][aria-label="Claude accounts"]');
     },
     crop: cropTo('[role="dialog"][aria-label="Claude accounts"]'),

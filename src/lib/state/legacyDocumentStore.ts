@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { stateLockAttempt } from "./lockWait";
@@ -223,8 +224,10 @@ export class LegacyDocumentStore<D> {
    * One serialized read-modify-write. The callback reads the committed
    * document under the collection lease and returns the next one, or
    * `undefined` to write nothing. Only the rows that changed are written.
+   * `alongside` writes other tables of the same database in the same
+   * transaction; a throw there leaves the document as it was too.
    */
-  mutate<R>(filePath: string, mutate: (document: D) => { next: D | undefined; result: R }): R {
+  mutate<R>(filePath: string, mutate: (document: D) => { next: D | undefined; result: R }, alongside?: (db: Database, result: R) => void): R {
     return this.guard(() => {
       const collection = this.collection(filePath, "write")!;
       writeHookForTests?.(this.options.collection);
@@ -235,7 +238,7 @@ export class LegacyDocumentStore<D> {
         result = outcome.result;
         if (outcome.next === undefined) return { records: [] };
         return this.patch(committed, this.options.toRows(outcome.next));
-      });
+      }, alongside ? { afterPersist: db => alongside(db, result) } : {});
       return result!;
     });
   }

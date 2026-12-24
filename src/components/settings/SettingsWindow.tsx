@@ -135,6 +135,7 @@ function RolesSection({ phone, project, sub, go }: { phone: boolean; project: st
   if (sub?.id === "mapping") return (
     <AgentMappingPage
       phone={phone}
+      project={project}
       onConnect={(engine, row) => go({
         id: "accounts", arg: engine, title: t("onboarding.engines.heading"), parent: sub,
         /* The row's own action; once the engine has signed in it is gone, and the row's chosen engine takes the keyboard. */

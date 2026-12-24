@@ -266,6 +266,10 @@ export interface RuntimeRetirementClaim {
   process: import("@/lib/processIdentity").ProcessIdentity;
 }
 
+/** The longest reason a failed delivery or launch keeps: room for a refusal
+    code and the five processes it may name. */
+export const DELIVERY_REASON_LIMIT = 1_200;
+
 /** The journal's original refusal, retained beside the canonical settlement reason. */
 export interface RuntimeDeliveryFailure { status: "failed" | "rejected"; reason: string | null }
 export function normalizeRuntimeDeliveryFailure(value: unknown): RuntimeDeliveryFailure | undefined {

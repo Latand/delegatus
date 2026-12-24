@@ -2,7 +2,6 @@ import { FileTransactionAdmissionError, FileTransactionBusyError, withFileTransa
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
 import { decidePrototype } from "./decision";
-import { pruneLegatusDecisionLog } from "./legatusDecisionMarks";
 import { deliverPrototypeDecision } from "./deliveryWorker";
 import { PrototypeError } from "./input";
 import { decisionLock, findPrototypeRound, withPrototypeState } from "./store";
@@ -29,8 +28,6 @@ export const FORM_DEADLINE_IDLE_POLL_MS = 60_000;
 export const FORM_DEADLINE_MAX_WAIT_MS = FORM_DEADLINE_IDLE_POLL_MS;
 const FIRE_PAGE = 16;
 const BUSY_ROUND_RETRY_MS = 1_000;
-/** The Legatus decision log drops rows past 90 days at most this often, decisions or not. */
-export const LEGATUS_LOG_PRUNE_INTERVAL_MS = 60 * 60_000;
 
 export interface FormDeadlineClockPorts {
   now: () => number;
@@ -52,7 +49,7 @@ const productionPorts = (): FormDeadlineClockPorts => ({
   world: prototypeWorld,
 });
 
-interface ClockState { after?: ReturnType<typeof expiredFormDeadlines>[number]; ports?: FormDeadlineClockPorts; handle?: unknown; firing?: Promise<Array<{ reviewId: string; outcome: FormDeadlineOutcome }>>; prunedAt?: number }
+interface ClockState { after?: ReturnType<typeof expiredFormDeadlines>[number]; ports?: FormDeadlineClockPorts; handle?: unknown; firing?: Promise<Array<{ reviewId: string; outcome: FormDeadlineOutcome }>> }
 const KEY = Symbol.for("delegatus.formDeadlineClock");
 function clock(): ClockState {
   const holder = globalThis as typeof globalThis & { [KEY]?: ClockState };
@@ -110,10 +107,6 @@ export function runFormDeadlineClock(): Promise<Array<{ reviewId: string; outcom
     try {
       // A predecessor release left running beside its successor decides nothing.
       if (!ports.ownsTraffic()) { retry = FORM_DEADLINE_IDLE_POLL_MS; return results; }
-      if (state.prunedAt === undefined || ports.now() - state.prunedAt >= LEGATUS_LOG_PRUNE_INTERVAL_MS) {
-        state.prunedAt = ports.now();
-        await pruneLegatusDecisionLog(ports.now()).catch(error => console.error("[legatus log] prune failed", error instanceof Error ? error.message : String(error)));
-      }
       if (!legatusTimerSwitchOn() || !localLegatusSeat()) return results;
       const now = ports.now();
       const head = expiredFormDeadlines(now, FIRE_PAGE);
@@ -230,7 +223,6 @@ export async function resetFormDeadlineClockForTests(): Promise<void> {
   if (state.handle !== undefined) state.ports?.clearTimer(state.handle);
   state.handle = undefined;
   state.ports = undefined;
-  state.prunedAt = undefined;
   state.after = undefined;
   onFormDeadlineChange(() => {});
 }

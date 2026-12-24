@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { initializeStateCollections } from "@/lib/state/sqliteStateStore";
 import type { PrototypeDecision, PrototypeQuestion, PrototypeReviewRound } from "@/lib/prototypeReview/types";
+import { operatorDecisionSchema } from "./schema";
 
 export const CREATED = "2026-12-01T10:00:00.000Z";
 export const at = (minutes: number) => new Date(Date.parse(CREATED) + minutes * 60_000).toISOString();
@@ -75,4 +76,38 @@ export function decisionRows(db: Database, reviewId?: string): DecisionRow[] {
 
 export function count(db: Database, table: "operator_decisions" | "operator_decision_revisions"): number {
   return db.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${table}`).get()!.n;
+}
+
+/** Empty decision tables: the append-only trigger refuses a DELETE of a live
+    revision, so the tables are rebuilt. */
+export function resetDecisionTables(db: Database): void {
+  db.exec("DROP TABLE IF EXISTS operator_decision_revisions; DROP TABLE IF EXISTS operator_decisions; DROP TABLE IF EXISTS operator_decision_imports;");
+  for (const sql of operatorDecisionSchema) db.exec(sql);
+}
+
+/** Seeds a revision state no writer of a test can reach: the table itself refuses every UPDATE. */
+export function amendRevisions(db: Database, set: string, reviewId: string, questionId = "%"): void {
+  db.exec("DROP TRIGGER operator_decision_revisions_append_only");
+  try {
+    db.query(`UPDATE operator_decision_revisions SET ${set} WHERE form_revision = 1 AND decision_id IN
+      (SELECT id FROM operator_decisions WHERE review_id = ? AND question_id LIKE ?)`).run(reviewId, questionId);
+  } finally { for (const sql of operatorDecisionSchema) db.exec(sql); }
+}
+
+/** Legatus's first answer to a one-question form, as the projection stores it. */
+export function putLegatusAnswer(db: Database, answer: { reviewId: string; at: string; project: string; conversationId: string; ruleId?: string }): void {
+  const key = `form:${answer.reviewId}/place`;
+  db.query(`INSERT INTO operator_decisions(id, decision_key, kind, project, review_id, question_id, question, options_json, asked_at, form_title, question_index)
+    VALUES (?1, ?1, 'form', ?2, ?3, 'place', 'Where should this live?', '[{"label":"Existing review","recommended":true}]', ?4, 'Synthetic form', 0)`)
+    .run(key, answer.project, answer.reviewId, answer.at);
+  db.query(`INSERT INTO operator_decision_revisions(revision_key, decision_id, source, form_revision, answered_by, answered_via, outcome, choice_json,
+      chose_recommended, cited_rule_id, answered_at, recorded_at, answered_by_conversation_id)
+    VALUES (?1 || '@' || ?2, ?1, 'form', 1, 'legatus', 'legatus', 'chosen', '["Existing review"]', 1, ?3, ?2, ?2, ?4)`)
+    .run(key, answer.at, answer.ruleId ?? null, answer.conversationId);
+}
+
+/** `total` more forms Legatus answered at one time: `pr_` and the number, padded to 32 digits. */
+export const clonedReview = (n: number) => `pr_${String(n).padStart(32, "0")}`;
+export function cloneLegatusAnswers(db: Database, total: number, answer: Omit<Parameters<typeof putLegatusAnswer>[1], "reviewId">): void {
+  db.transaction(() => { for (let n = 1; n <= total; n += 1) putLegatusAnswer(db, { ...answer, reviewId: clonedReview(n) }); })();
 }

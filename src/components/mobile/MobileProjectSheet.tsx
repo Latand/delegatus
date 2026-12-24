@@ -315,13 +315,17 @@ export function MobileProjectSheet({
 
   return (
     /* The phone has no rail, so the rail's resources block rides at the foot of
-       the sheet that stands in for it: memory pressure, the agent hosts and
-       what Delegatus itself holds stay one tap away (#1817). */
+       the sheet that stands in for it, folded to one line so the list has the
+       sheet: memory pressure, the agent hosts and what Delegatus itself holds
+       open from that line (#1817). It stands flush under the list and on the
+       sheet's foot. The dividers and headings are dense, so five projects
+       stand whole on a 640 px page. */
     <MobileSheet
       name="projects"
       title={t("mobile2.projects.title")}
       onClose={onClose}
-      footer={<div className="-mx-4 min-w-0 flex-1"><ResourcesFooter /></div>}
+      tall
+      footer={<div className="-mx-4 -mb-1.5 -mt-2.5 min-w-0 flex-1"><ResourcesFooter /></div>}
     >
       {workspace && counts ? (
         <>
@@ -331,7 +335,7 @@ export function MobileProjectSheet({
             expanded={switchOpen}
             onToggle={() => setSwitchOpen((value) => !value)}
           />
-          <MobileSheetDivider />
+          <MobileSheetDivider dense />
         </>
       ) : null}
       <MobileSheetRow
@@ -371,7 +375,7 @@ export function MobileProjectSheet({
           />
         </>
       ) : null}
-      <MobileSheetDivider />
+      <MobileSheetDivider dense />
       {hint ? (
         <div data-mobile2-project-hint="" className="flex items-center gap-3 pl-4">
           <Hand className="h-[18px] w-[18px] shrink-0 text-secondary" aria-hidden />
@@ -391,7 +395,7 @@ export function MobileProjectSheet({
       {listHidden || sections ? null : crowned.map((summary) => row(summary))}
       {listHidden ? null : sections ? sections.map((section) => (
         <div key={section.workspace?.id ?? "unassigned"} data-mobile2-workspace-section={section.workspace?.id ?? "unassigned"}>
-          <MobileSheetSection count={section.rows.length}>
+          <MobileSheetSection dense count={section.rows.length}>
             {section.workspace ? <WorkspaceDot color={section.workspace.color} size={8} /> : null}
             <span className="min-w-0 truncate">{section.workspace ? section.workspace.name : t("workspaces.unassigned")}</span>
           </MobileSheetSection>
@@ -403,7 +407,7 @@ export function MobileProjectSheet({
       ) : null}
       {!loaded && !summaries.length ? <BoardRowsSkeleton variant="list" rows={4} className="flex-none" /> : null}
       {catalogFailures > 0 && !summaries.length ? <div className="px-4 py-3 text-ui font-semibold text-danger">{t("catalog.unreachable")}</div> : null}
-      <MobileSheetDivider />
+      <MobileSheetDivider dense />
       {archived.length ? (
         <MobileSheetRow
           icon={<Archive className="h-[18px] w-[18px]" aria-hidden />}

@@ -3370,6 +3370,36 @@ const mappingReturn = async (page: Page) => {
   if (ring.top < -0.5 || ring.bottom < -0.5 || ring.over) throw new Error(`the focus ring leaves its place: ${JSON.stringify(ring)}`);
   await noSidewaysScroll(page);
 };
+/* The open project's own rows: one written, one ended on a day, the machine's table untouched by either, and one cleared. */
+const mappingProject = async (page: Page) => {
+  await mappingAnswered(page);
+  const scope = (value: string) => page.locator("[data-mapping-scope] select").selectOption(value);
+  const model = (row: string) => page.locator(`[data-mapping-row='${row}'] select`).first();
+  const machine = await model("reviewer").inputValue();
+  await scope("project");
+  await page.locator("[data-mapping-scope='project']").waitFor();
+  await page.locator("[data-mapping-row='builder']").waitFor();
+  if (await page.locator("[data-mapping-own]").count()) throw new Error("a project with no row of its own shows one");
+  for (const row of ["reviewer", "builder"]) {
+    await page.locator(`[data-mapping-row='${row}'] :is([data-engine-segment='claude'], [data-engine-segment='codex'])[aria-checked='false']`).click();
+    await page.locator(`[data-mapping-own='${row}']`).waitFor();
+  }
+  const written = await model("reviewer").inputValue();
+  if (written === machine) throw new Error("the project's row did not change the model");
+  const day = "2099-01-31";
+  await page.locator("[data-mapping-until='reviewer']").fill(day);
+  await page.locator("[data-mapping-until='reviewer']").blur();
+  await scope("machine");
+  await page.locator("[data-mapping-scope='machine']").waitFor();
+  await page.locator("[data-mapping-row='reviewer']").waitFor();
+  if (await model("reviewer").inputValue() !== machine || await page.locator("[data-mapping-own]").count()) throw new Error("the project's row reached the table for all projects");
+  await scope("project");
+  await page.locator("[data-mapping-own='reviewer']").waitFor();
+  if (await model("reviewer").inputValue() !== written || await page.locator("[data-mapping-until='reviewer']").inputValue() !== day) throw new Error("the project's row is not what was written");
+  await page.locator("[data-mapping-clear='builder']").click();
+  await page.locator("[data-mapping-own='builder']").waitFor({ state: "detached" });
+  await noSidewaysScroll(page);
+};
 const MAPPING_FRAMES: SettingsFrame[] = [
   { surface: "window", name: "agent-mapping-section", scene: "mapping-connected", section: "roles", defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
   { surface: "window", name: "agent-mapping-loading", scene: "mapping-loading", section: "roles", absent: NOT_CONNECTED,
@@ -3400,6 +3430,8 @@ const MAPPING_FRAMES: SettingsFrame[] = [
       if ((await page.locator("[data-mapping-agy-rows]").innerText()).trim().length < 12) throw new Error("the confirmation names no row");
       await noSidewaysScroll(page);
     }, defining: "[data-mapping-agy-confirm]" },
+  /* A project's own row says so, names what all projects run, and carries its last day and the way back. */
+  { surface: "window", name: "agent-mapping-project", scene: "mapping-connected", section: "roles", absent: NOT_CONNECTED, steps: mappingProject, defining: "[data-mapping-own='reviewer']" },
   { surface: "window", name: "agent-mapping-back", scene: "mapping-connected", section: "roles", landed: true,
     steps: async (page) => { await mappingAnswered(page); await page.locator("[data-settings-back]").click(); await page.locator("[data-header-menu-page='roles']").waitFor(); },
     defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
@@ -6154,6 +6186,881 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
       if (pageErrors.length) failures.push(`${width}-${lang}-${theme}: page errors ${pageErrors.join("; ")}`);
     } finally { await context.close(); }
   }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
+}
+
+/**
+ * The shell's two notices drawn together: a `#task=` link to a task the board
+ * summary left out, while a release switch offers its reload. The task read is
+ * the driver's own: refused, then held, then answered with no task, so the
+ * link notice is read failed, loading and gone, each time beside the release
+ * notice. Neither may sit under the other or leave the screen, their text is
+ * one size, they share one border, and a finger gets 44 px targets. The phone
+ * runs the phone fixture over its Overview; the desktop runs the board's.
+ *
+ * A phone draws its column tabs right under the top bar, so there the notices
+ * stand in the page above that bar. Each phone reading hit-tests every column
+ * tab and taps one, first with the link notice alone, before the release
+ * switch is announced, and then beside the release notice.
+ */
+export async function captureShellNoticeFrames(browser: Browser, out: string, phone: boolean) {
+  fs.mkdirSync(out, { recursive: true });
+  let mode: "refuse" | "hold" | "gone" = "refuse";
+  let release = () => {};
+  const server = await serveEvidenceFixture(out, phone ? "src/components/mobile/issue1671Evidence.fixture.tsx" : undefined, {
+    "/api/files": () => Response.json({ files: [], tasks: [], pipelines: [], flows: [], workflows: [],
+      projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 1 }],
+      boardWindow: { retainedAt: "2026-11-01T00:00:00.000Z", textClip: 600, omitted: { atlas: { tasks: 1 } } } }),
+    "/api/tasks": async (request: Request) => {
+      if (!new URL(request.url).searchParams.has("id")) return Response.json({ tasks: [], nextCursor: null });
+      if (mode === "refuse") return new Response(null, { status: 503 });
+      if (mode === "hold") await new Promise<void>((resolve) => { release = resolve; });
+      return Response.json({ tasks: [] });
+    },
+  });
+  const url = `${server.base}?scenario=${phone ? "cold-summary&overview=1" : "board-timeline"}&self-update-reload=1#task=older`;
+  type Box = { left: number; top: number; right: number; bottom: number; width: number; height: number };
+  const read = (page: Page) => page.evaluate(() => {
+    const box = (element: Element | null) => {
+      if (!element) return null;
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height };
+    };
+    const size = (element: Element | null) => (element ? getComputedStyle(element).fontSize : null);
+    const border = (element: Element | null) => {
+      if (!element) return null;
+      const style = getComputedStyle(element);
+      return `${style.borderTopWidth} ${style.borderTopStyle} ${style.borderTopColor}`;
+    };
+    const link = document.querySelector("[data-task-link-notice]");
+    const reload = document.querySelector("[data-release-reload]");
+    const message = link?.querySelector("[data-task-read] .msg, p[data-task-read], [data-phone-task-gone]") ?? null;
+    const retry = link?.querySelector("[data-task-read] button") ?? null;
+    const close = link?.querySelector("[data-task-link-close]") ?? null;
+    const reloadButton = reload?.querySelector("button") ?? null;
+    /* A tab is reached when the point at the middle of the tab, and at the
+       middle of each of its texts, lands on the tab itself. */
+    const tabs = [...document.querySelectorAll("[data-phone-kanban-tab]")].map((tab) => {
+      const parts = [...tab.querySelectorAll("[data-phone-tab-label], [data-phone-tab-count]")];
+      const reached = [tab, ...parts].every((part) => {
+        const rect = part.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        return rect.width > 0 && rect.height > 0 && Boolean(hit && tab.contains(hit));
+      });
+      return { status: tab.getAttribute("data-phone-kanban-tab"), selected: tab.getAttribute("aria-selected") === "true", box: box(tab)!, parts: parts.length, reached };
+    });
+    return {
+      column: box(document.querySelector("[data-shell-notices]")), bar: box(document.querySelector("[data-mobile2-bar]")),
+      page: box(document.querySelector("[data-mobile2-screen]")), tabs,
+      screen: { width: innerWidth, height: innerHeight },
+      state: link?.querySelector("[data-task-read]")?.getAttribute("data-task-read") ?? (link?.querySelector("[data-phone-task-gone]") ? "gone" : null),
+      text: (link as HTMLElement | null)?.innerText.replace(/\n/g, " | ") ?? null,
+      link: box(link), reload: box(reload), message: box(message), retry: box(retry), close: box(close), reloadButton: box(reloadButton),
+      sizes: { message: size(message), retry: size(retry), close: size(close), reload: size(reload?.querySelector("span") ?? null), reloadButton: size(reloadButton) },
+      borders: { link: border(link), reload: border(reload), close: border(close) },
+    };
+  });
+  const readings: unknown[] = [];
+  const alone: unknown[] = [];
+  const failures: string[] = [];
+  try {
+    for (const width of phone ? [390, 320] : [1440, 1000, 700]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+      mode = "refuse";
+      const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+      /* The phone's column tabs under the notices: all of them on the screen
+         below the notice column, none under a notice, each answering at its
+         own middle and texts, and one tapped there and back. */
+      const checkTabs = async (tag: string, reading: Awaited<ReturnType<typeof read>>) => {
+        const { column, bar, page: screenBox, tabs, screen: view } = reading;
+        if (!column || !bar || !screenBox) {
+          failures.push(`${tag}: the notice column, the top bar or the screen is missing`);
+          return;
+        }
+        if (column.bottom > bar.top + 0.5) failures.push(`${tag}: the notice column ends at ${column.bottom}, over the top bar at ${bar.top}`);
+        if (screenBox.bottom > view.height + 0.5) failures.push(`${tag}: the screen ends at ${screenBox.bottom}, past the ${view.height} px viewport`);
+        if (tabs.filter((tab) => tab.status !== "timeline").length !== 4) failures.push(`${tag}: ${tabs.length} column tabs are drawn`);
+        const over = (a: Box, b: Box) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+        for (const tab of tabs) {
+          if (tab.box.top < column.bottom - 0.5) failures.push(`${tag}: the ${tab.status} tab starts at ${tab.box.top}, above the notice column's end at ${column.bottom}`);
+          if (tab.box.left < 0 || tab.box.right > view.width + 0.5 || tab.box.bottom > view.height) failures.push(`${tag}: the ${tab.status} tab leaves the screen`);
+          if (tab.box.height < 44) failures.push(`${tag}: the ${tab.status} tab is ${tab.box.height} px tall`);
+          if (!tab.parts || !tab.reached) failures.push(`${tag}: the ${tab.status} tab is covered`);
+          for (const [name, part] of Object.entries({ link: reading.link, reload: reading.reload })) {
+            if (part && over(part, tab.box)) failures.push(`${tag}: the ${name} notice is drawn over the ${tab.status} tab`);
+          }
+        }
+        const from = tabs.find((tab) => tab.selected && tab.status !== "timeline");
+        const to = tabs.find((tab) => !tab.selected && tab.status !== "timeline");
+        if (!from || !to) {
+          failures.push(`${tag}: no column tab is selected`);
+          return;
+        }
+        for (const status of [to.status, from.status]) {
+          await page.locator(`[data-phone-kanban-tab="${status}"]`).tap({ timeout: 5_000 });
+          await page.locator(`[data-phone-kanban-tab="${status}"][aria-selected="true"]`).waitFor({ timeout: 5_000 });
+        }
+      };
+      const check = async (state: "failed" | "loading" | "gone") => {
+        const tag = `${width}-${lang}-${theme}-${state}`;
+        const reading = await read(page);
+        readings.push({ tag, ...reading });
+        await page.screenshot({ path: path.join(out, `${tag}.png`) });
+        if (phone) await checkTabs(tag, reading);
+        const { link, reload, message, close, retry, reloadButton, screen: view } = reading;
+        if (reading.state !== state) failures.push(`${tag}: the link notice reads ${reading.state}`);
+        if (!link || !reload || !message || !close || !reloadButton) {
+          failures.push(`${tag}: a notice or one of its parts is missing`);
+          return;
+        }
+        /* Stacked under the top bar: the reload notice first, the link notice clear of it. */
+        if (link.top < reload.bottom) failures.push(`${tag}: the link notice starts at ${link.top}, above the release notice's end at ${reload.bottom}`);
+        for (const [name, part] of Object.entries({ link, reload }) as [string, Box][]) {
+          if (part.left < 0 || part.right > view.width || part.top < 0 || part.bottom > view.height) failures.push(`${tag}: the ${name} notice leaves the screen`);
+        }
+        const inside = (outer: Box, inner: Box) => inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5 && inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
+        for (const [name, part] of Object.entries({ message, close, ...(retry ? { retry } : {}) }) as [string, Box][]) {
+          if (!inside(link, part)) failures.push(`${tag}: ${name} leaves the link notice`);
+        }
+        if (!inside(reload, reloadButton)) failures.push(`${tag}: Reload leaves the release notice`);
+        if (state === "failed" && !retry) failures.push(`${tag}: the failed read offers no Retry`);
+        /* One UI text size for every message and action of both notices. */
+        const sizes = new Set(Object.entries(reading.sizes).filter(([name]) => name !== "retry" || retry).map(([, value]) => value));
+        if (sizes.size !== 1) failures.push(`${tag}: text sizes differ: ${JSON.stringify(reading.sizes)}`);
+        /* One border for both notices, and Close drawn as a bordered secondary button. */
+        if (reading.borders.link !== reading.borders.reload) failures.push(`${tag}: the notices' borders differ: ${reading.borders.link} and ${reading.borders.reload}`);
+        if (!reading.borders.link?.startsWith("1px solid")) failures.push(`${tag}: the link notice has border ${reading.borders.link}`);
+        if (!reading.borders.close?.startsWith("1px solid")) failures.push(`${tag}: Close has border ${reading.borders.close}`);
+        if (phone) {
+          for (const [name, part] of Object.entries({ close, reloadButton, ...(retry ? { retry } : {}) }) as [string, Box][]) {
+            if (part.height < 44 || (name !== "reloadButton" && part.width < 44)) failures.push(`${tag}: ${name} is ${part.width}x${part.height} on a phone`);
+          }
+        }
+      };
+      try {
+        await page.locator('[data-task-link-notice] [data-task-read="failed"] button').waitFor({ timeout: 15_000 });
+        await page.waitForFunction(() => {
+          const evidence = (window as unknown as { evidence?: { presenceReplies?: number; presence?: unknown[] } }).evidence;
+          return Boolean(evidence?.presenceReplies || evidence?.presence?.length);
+        });
+        if (phone) {
+          /* The link notice by itself, before the release switch is announced. */
+          const tag = `${width}-${lang}-${theme}-failed-alone`;
+          const reading = await read(page);
+          alone.push({ tag, ...reading });
+          await page.screenshot({ path: path.join(out, `${tag}.png`) });
+          if (reading.reload || !reading.link) failures.push(`${tag}: the link notice is not alone`);
+          await checkTabs(tag, reading);
+        }
+        await page.keyboard.press("Shift");
+        await page.locator("[data-release-reload]").waitFor({ timeout: 15_000 });
+        await check("failed");
+        mode = "hold";
+        await page.locator('[data-task-link-notice] [data-task-read="failed"] button').click();
+        await page.locator('[data-task-link-notice] [data-task-read="loading"]').waitFor({ timeout: 10_000 });
+        await check("loading");
+        mode = "gone";
+        release();
+        await page.locator("[data-task-link-notice] [data-phone-task-gone]").waitFor({ timeout: 10_000 });
+        await check("gone");
+        /* Close dismisses the link notice alone; the release notice stays with its Reload. */
+        await page.locator("[data-task-link-close]").click();
+        await page.locator("[data-task-link-notice]").waitFor({ state: "detached", timeout: 10_000 });
+        if (!(await page.locator("[data-release-reload] button").isVisible())) failures.push(`${width}-${lang}-${theme}: Close took the release notice away`);
+        if (pageErrors.length) failures.push(`${width}-${lang}-${theme}: page errors ${pageErrors.join("; ")}`);
+      } catch (error) {
+        failures.push(`${width}-${lang}-${theme}: ${error instanceof Error ? error.message.split("\n", 1)[0] : String(error)}`);
+        await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-stopped.png`) }).catch(() => {});
+      } finally {
+        release();
+        await context.close();
+      }
+    }
+  } finally { server.stop(); }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, alone, failures }, null, 2) + "\n");
+  return { frames: readings.length, alone: alone.length, failures };
+}
+
+/* A project board whose summary left three finished tasks out, past the
+   board's retention, for the two drivers below. The catalog names which tasks
+   it omits (`set`); `swap` replaces one of them with another at the same
+   count, as a task that leaves the list while another joins it. The list read
+   and the read of one task's record are each answered, held or refused as the
+   driver says. `carried` are the tasks the summary does carry: a phone draws
+   its columns only for a project that has one.
+
+   The task that joins finished half an hour after the retention start the
+   catalog opens with, and joins because that start moved one hourly step on.
+   The list route answers only tasks finished strictly before the bound it is
+   asked with, as the tasks route does, so the listing that finds it must ask
+   under the catalog's current bound. It finished in a group the operator had
+   hidden: its record carries that hide. */
+const OLDER_BOUNDS = ["2026-06-03T12:00:00.000Z", "2026-06-03T13:00:00.000Z"] as const;
+const OLDER_TITLES = { kept: "Reconcile the June invoices", gone: "Archive the May exports", left: "Close the April ledger", joined: "File the July returns" } as const;
+type OlderId = keyof typeof OLDER_TITLES;
+function olderBoard(carried: readonly unknown[] = []) {
+  const finished: Record<OlderId, string> = { joined: "2026-06-03T12:30:00.000Z", kept: "2026-06-03T00:00:00.000Z", gone: "2026-06-02T00:00:00.000Z", left: "2026-06-01T00:00:00.000Z" };
+  const row = (id: OlderId) => ({ id, project: "atlas", text: `${OLDER_TITLES[id]}\nmore`, status: "done", placement: "unplaced", assignments: [],
+    createdAt: "2026-05-01T00:00:00.000Z", updatedAt: finished[id], doneAt: finished[id],
+    ...(id === "joined" ? { groupHidden: { at: "2026-06-02T09:00:00.000Z", by: "operator", admitted: [] } } : {}) });
+  const records: Partial<Record<OlderId, string>> = { kept: "Matched against the ledger.", joined: "Filed with the July batch." };
+  const state = {
+    set: "set-1", ids: ["kept", "gone", "left"] as OlderId[], retainedAt: OLDER_BOUNDS[0] as string,
+    list: "answer" as "answer" | "hold" | "refuse", record: "answer" as "answer" | "hold" | "refuse",
+    release: () => {},
+  };
+  const gate = async (mode: "answer" | "hold" | "refuse") => {
+    if (mode === "hold") await new Promise<void>((resolve) => { state.release = resolve; });
+  };
+  const responses = {
+    "/api/files": () => Response.json({ files: [], tasks: carried, pipelines: [], flows: [], workflows: [], readProjection: "board-summary",
+      projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 1 }],
+      boardWindow: { retainedAt: state.retainedAt, textClip: 600, omitted: { atlas: { tasks: state.ids.length, set: state.set } } } }),
+    "/api/tasks": async (request: Request) => {
+      const params = new URL(request.url).searchParams;
+      const ids = params.getAll("id");
+      /* A page of the list, or the check of rows it already drew. */
+      if (params.has("status")) {
+        if (!ids.length) {
+          await gate(state.list);
+          if (state.list === "refuse") return new Response(null, { status: 503 });
+        }
+        const before = Date.parse(params.get("doneBefore") ?? "");
+        return Response.json({ tasks: state.ids.filter((id) => (!ids.length || ids.includes(id)) && Date.parse(finished[id]) < before).map(row), nextCursor: null });
+      }
+      /* One task's full record: `kept` and `joined` are still answered. */
+      await gate(state.record);
+      if (state.record === "refuse") return new Response(null, { status: 503 });
+      return Response.json({ tasks: state.ids.filter((id) => ids.includes(id) && records[id]).map((id) => ({ ...row(id), details: records[id], revision: `task-v1:${id}` })) });
+    },
+  };
+  return {
+    state, responses,
+    reset: () => { state.release(); Object.assign(state, { set: "set-1", ids: ["kept", "gone", "left"], retainedAt: OLDER_BOUNDS[0], list: "answer", record: "answer", release: () => {} }); },
+    /** `left` leaves the omitted tasks and `joined` joins them as the retention
+        start moves an hour on: the count stands. */
+    swap: () => Object.assign(state, { set: "set-2", ids: ["joined", "kept", "gone"], retainedAt: OLDER_BOUNDS[1] }),
+  };
+}
+/**
+ * A conversation's link to a finished task past the board's retention, on the
+ * desktop board. The summary leaves the task out, its id is one an older
+ * writer minted with a space on each side, and no card of it is drawn: its
+ * place is a row of the Hidden tray.
+ *
+ * The link is sent from the task's own project and from another one. The
+ * driver refuses the first read, so the shell's notice offers Retry with the
+ * tray closed and the page where it was, then answers the retry. The link
+ * must land on the task: the board of its project, the Hidden tray open under
+ * the control that leads to it, the task's row inside the tray and on the
+ * screen with its title, and the keyboard on that row's Show, reached at the
+ * button's middle. Done still holds its one card, no task was written and the
+ * browser stores what it stored before. Enter on the focused Show then stands
+ * the task's card in Done by one more read, again with nothing written.
+ *
+ * The link is the page's own event (`llv:mcp-navigate`), as a task chip in a
+ * conversation sends it; nothing is pressed by position or by label.
+ */
+export async function captureTaskLinkLandingFrames(browser: Browser, out: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const now = new Date("2026-06-10T12:00:00.000Z");
+  const titles = { work: "Prepare the quarterly export", done: "Publish the June summary", expired: "Archive the May exports", other: "Close the April ledger", elsewhere: "Review the border config" };
+  const row = (id: string, project: string, text: string, status: string, doneAt?: string) => ({ id, project, text: `${text}\nmore`, status, placement: "unplaced", assignments: [],
+    revision: `task-v1:${id.trim()}`, createdAt: "2026-05-01T00:00:00.000Z", updatedAt: doneAt ?? "2026-06-09T00:00:00.000Z", ...(doneAt ? { doneAt } : {}) });
+  const carried = [row("c1", "atlas", titles.work, "assigned"), row("c3", "atlas", titles.done, "done", "2026-06-10T09:00:00.000Z"), row("b1", "borealis", titles.elsewhere, "assigned")];
+  const omitted = [row(" o2 ", "atlas", titles.expired, "done", "2026-06-02T00:00:00.000Z"), row("o3", "atlas", titles.other, "done", "2026-06-01T00:00:00.000Z")];
+  const target = omitted[0]!;
+  const state = { record: "answer" as "answer" | "refuse", requests: [] as string[], writes: [] as string[] };
+  const server = await serveEvidenceFixture(out, undefined, {
+    "/api/files": () => Response.json({ files: [], tasks: carried, pipelines: [], flows: [], workflows: [], readProjection: "board-summary",
+      projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 2 }, { project: "borealis", displayName: "Borealis", conversations: 0, smt: 1 }],
+      boardWindow: { retainedAt: "2026-06-07T12:00:00.000Z", textClip: 600, omitted: { atlas: { tasks: omitted.length, set: "set-1" } } } }),
+    "/api/tasks": (request: Request) => {
+      if (request.method !== "GET") {
+        state.writes.push(`${request.method} ${new URL(request.url).search}`);
+        return new Response(null, { status: 500 });
+      }
+      const params = new URL(request.url).searchParams;
+      const ids = params.getAll("id");
+      /* A page of the tray's own list, or its check of rows it drew. */
+      if (params.has("status")) return Response.json({ tasks: omitted.filter((task) => !ids.length || ids.includes(task.id)), nextCursor: null });
+      state.requests.push(`byId:${ids.join("|")}`);
+      if (state.record === "refuse") return new Response(null, { status: 503 });
+      return Response.json({ tasks: omitted.filter((task) => ids.includes(task.id)).map((task) => ({ ...task, details: "Moved to cold storage." })) });
+    },
+  });
+  const read = (page: Page) => page.evaluate(() => {
+    const box = (element: Element | null) => {
+      if (!element) return null;
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+    };
+    /* The contrast of two drawn colours, as the browser resolves them. */
+    const contrast = (first: string, second: string) => {
+      const probe = document.createElement("canvas").getContext("2d")!;
+      const luminance = (colour: string) => {
+        probe.clearRect(0, 0, 1, 1);
+        probe.fillStyle = colour;
+        probe.fillRect(0, 0, 1, 1);
+        const [red, green, blue] = [...probe.getImageData(0, 0, 1, 1).data].map((value) => {
+          const share = value / 255;
+          return share <= 0.03928 ? share / 12.92 : ((share + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * red! + 0.7152 * green! + 0.0722 * blue!;
+      };
+      const [high, low] = [luminance(first), luminance(second)].sort((a, b) => b - a);
+      return (high! + 0.05) / (low! + 0.05);
+    };
+    const tray = document.querySelector(".hidden-tray");
+    const targetRow = tray?.querySelector("[data-tray-target]") ?? null;
+    const action = targetRow?.querySelector<HTMLElement>(".show") ?? null;
+    const actionBox = box(action);
+    const hit = actionBox ? document.elementFromPoint((actionBox.left + actionBox.right) / 2, (actionBox.top + actionBox.bottom) / 2) : null;
+    const notice = document.querySelector("[data-task-link-notice]");
+    /* What the browser keeps, less the two records any visit to a project
+       writes: the project on screen and the copy of its board a new document
+       paints from. A pinned task, a collapsed group or a sort would show here. */
+    const stored = Object.fromEntries(Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index)!)
+      .filter((key) => key !== "llvProject" && key !== "llvBoards").sort().map((key) => [key, localStorage.getItem(key)]));
+    return {
+      screen: { width: innerWidth, height: innerHeight }, hash: location.hash,
+      notice: notice?.querySelector("[data-task-read]")?.getAttribute("data-task-read") ?? (notice?.querySelector("[data-phone-task-gone]") ? "gone" : null),
+      retry: Boolean(notice?.querySelector("[data-task-read] button")),
+      tray: box(tray), trayHead: tray?.querySelector(".head")?.textContent ?? null,
+      target: targetRow ? { id: targetRow.getAttribute("data-hidden-task") ?? targetRow.getAttribute("data-hidden-group"), title: targetRow.querySelector(".title")?.textContent ?? null, box: box(targetRow) } : null,
+      action: action ? { text: action.textContent ?? "", box: actionBox, focused: document.activeElement === action, reached: Boolean(hit && action.contains(hit)),
+        ring: `${getComputedStyle(action).outlineStyle} ${getComputedStyle(action).outlineWidth}`, ringContrast: contrast(getComputedStyle(action).outlineColor, getComputedStyle(tray!).backgroundColor) } : null,
+      focus: document.activeElement ? `${document.activeElement.tagName.toLowerCase()}${document.activeElement.className ? `.${String(document.activeElement.className).split(" ")[0]}` : ""}` : null,
+      doneCards: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((element) => element.getAttribute("data-id")),
+      doneTitles: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card .title')].map((element) => element.textContent ?? ""),
+      hidden: document.querySelector('[data-bar="project"]')?.getAttribute("data-hidden-count") ?? null,
+      patches: (window as unknown as { evidence?: { taskPatches?: unknown[] } }).evidence?.taskPatches?.length ?? 0,
+      stored: JSON.stringify(stored),
+      pinned: Object.keys(stored).filter((key) => key.startsWith("llvTaskExpand:") && stored[key] !== "[]"),
+    };
+  });
+  const readings: unknown[] = [];
+  const failures: string[] = [];
+  try {
+    for (const look of [{ width: 1000, height: 700, lang: "en", theme: "dark" }, { width: 1440, height: 900, lang: "uk", theme: "light" }] as const) for (const from of ["atlas", "borealis"] as const) {
+      const name = `${from}-${look.width}-${look.lang}-${look.theme}`;
+      state.record = "answer";
+      state.requests.length = 0;
+      state.writes.length = 0;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline#p=${from}`, { width: look.width, height: look.height }, look.theme, look.lang, "reduce", false, 1, now);
+      const fail = (step: string, what: string) => failures.push(`${name}-${step}: ${what}`);
+      const shot = async (step: string) => {
+        const reading = await read(page);
+        readings.push({ tag: `${name}-${step}`, ...reading, requests: [...state.requests], writes: [...state.writes] });
+        await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+        return reading;
+      };
+      try {
+        /* The board of the project the link is sent from, with its own card drawn. */
+        await page.locator(`.card[data-id="task:${from === "atlas" ? "c1" : "b1"}"]`).waitFor({ timeout: 30_000 });
+        const before = await read(page);
+        if (before.tray) fail("before", "the Hidden tray is open before any link");
+
+        state.record = "refuse";
+        await page.evaluate((id) => { window.dispatchEvent(new CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id } })); }, target.id);
+        await page.locator('[data-task-link-notice] [data-task-read="failed"] button').waitFor({ timeout: 15_000 });
+        const refused = await shot("01-refused");
+        if (refused.tray || refused.target) fail("01-refused", "the tray opened on a refused read");
+        if (refused.hash !== `#p=${from}`) fail("01-refused", `the page moved to ${refused.hash}`);
+        if (state.requests.join() !== `byId:${target.id}`) fail("01-refused", `the reads were ${JSON.stringify(state.requests)}`);
+
+        state.record = "answer";
+        await page.locator('[data-task-link-notice] [data-task-read="failed"] button').click();
+        await page.locator(".hidden-tray [data-tray-target]").waitFor({ timeout: 10_000 });
+        await page.locator("[data-task-link-notice]").waitFor({ state: "detached", timeout: 10_000 });
+        const landed = await shot("02-landed");
+        if (landed.hash !== "#p=atlas") fail("02-landed", `the page stands on ${landed.hash}`);
+        if (landed.target?.id !== target.id || landed.target.title !== titles.expired) fail("02-landed", `the tray's target row is ${JSON.stringify(landed.target)}`);
+        if (!landed.action?.focused) fail("02-landed", `the keyboard is on ${landed.focus} while the row's Show should hold it`);
+        if (!landed.action?.reached) fail("02-landed", "the row's Show is covered at its middle");
+        /* The press on Retry was a pointer's: the ring is drawn all the same, and reads against the tray. */
+        if (landed.action?.ring !== "solid 2px") fail("02-landed", `the focused Show draws the ring ${landed.action?.ring}`);
+        else if (landed.action.ringContrast < 3) fail("02-landed", `the ring reads ${landed.action.ringContrast.toFixed(2)}:1 against the tray`);
+        const { tray, screen } = landed;
+        const rowBox = landed.target?.box;
+        if (!tray || !rowBox || rowBox.top < tray.top - 0.5 || rowBox.bottom > tray.bottom + 0.5 || rowBox.left < tray.left - 0.5 || rowBox.right > tray.right + 0.5) fail("02-landed", "the target row is outside the tray");
+        if (!tray || tray.left < 0 || tray.top < 0 || tray.right > screen.width + 0.5 || tray.bottom > screen.height + 0.5) fail("02-landed", "the tray leaves the screen");
+        if (landed.doneCards.join() !== "task:c3") fail("02-landed", `Done holds ${landed.doneCards.join() || "nothing"}`);
+        if (landed.hidden !== String(omitted.length)) fail("02-landed", `the bar counts ${landed.hidden} hidden`);
+        if (state.requests.join() !== `byId:${target.id},byId:${target.id}`) fail("02-landed", `the reads were ${JSON.stringify(state.requests)}`);
+        if (state.writes.length || landed.patches !== before.patches) fail("02-landed", `a task was written: ${JSON.stringify(state.writes)}, ${landed.patches - before.patches} patches`);
+        if (landed.stored !== before.stored) fail("02-landed", `the browser's stored values changed: ${landed.stored} from ${before.stored}`);
+        if (landed.pinned.length) fail("02-landed", `the link pinned ${landed.pinned.join()}`);
+
+        /* The focused action is the row's own Show: Enter stands the card in Done, by a read. */
+        await page.keyboard.press("Enter");
+        await page.locator(`.column[data-status="done"] .card[data-id="task:${target.id}"]`).waitFor({ timeout: 10_000 });
+        const shown = await shot("03-shown");
+        if ([...shown.doneCards].sort().join() !== [`task:${target.id}`, "task:c3"].sort().join()) fail("03-shown", `Done holds ${shown.doneCards.join()}`);
+        if (!shown.doneTitles.includes(titles.expired)) fail("03-shown", `Done reads ${shown.doneTitles.join(" | ")}`);
+        if (shown.tray) fail("03-shown", "the tray stayed open after Show");
+        if (state.writes.length || shown.patches !== before.patches) fail("03-shown", `Show wrote a task: ${JSON.stringify(state.writes)}, ${shown.patches - before.patches} patches`);
+        if (pageErrors.length) fail("page", pageErrors.join("; "));
+      } catch (error) {
+        fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
+        await shot("stopped").catch(() => {});
+      } finally {
+        await context.close();
+      }
+    }
+  } finally { server.stop(); }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
+}
+
+/** Ask the page for the catalog now instead of at its next poll. */
+const refreshCatalog = (page: Page) => page.evaluate(() => { window.dispatchEvent(new Event("llv:files-changed")); });
+
+/**
+ * The Hidden tray's «Finished earlier» section over a project board whose
+ * summary left three finished tasks out, past the board's retention.
+ *
+ * The count line, the loading line and the failure line say something and are
+ * no row to act on: each is read under the pointer and must keep its
+ * background, while a task row beside it takes the hover fill.
+ *
+ * With the tray open, one omitted task leaves and another joins at the same
+ * count. The section lists again from its first page: the driver holds that
+ * read, refuses it, then answers the retry, and the task that joined stands in
+ * the server's order with as many rows as the header counts.
+ *
+ * Show reads the task's full record and draws its card in Done. The driver
+ * refuses the first read, answers the retry, and answers the second task with
+ * nothing, so each step is read with its receipt: no card and no success line
+ * before a record stands, Retry beside a refused read, none beside a task that
+ * is gone.
+ *
+ * The task that joined finished in a group the operator had hidden. One Show
+ * on its row stands its own card in Done beside the first, and the success
+ * line follows that card.
+ *
+ * This tray holds only older tasks, so it opens with no row drawn. Opened
+ * from ⋯ with the keyboard, at 1440 and 1000 px, focus must land on the first
+ * Show once the list answers, on Retry when it is refused, and return to ⋯
+ * on Escape.
+ */
+export async function captureOlderTrayFrames(browser: Browser, out: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const titles = OLDER_TITLES;
+  const board = olderBoard();
+  const server = await serveEvidenceFixture(out, undefined, board.responses);
+  const read = (page: Page) => page.evaluate(() => {
+    const box = (element: Element | null) => {
+      if (!element) return null;
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+    };
+    const card = (id: string) => [...document.querySelectorAll<HTMLElement>(".card")].find((element) => element.getAttribute("data-id") === `task:${id}`) ?? null;
+    const kept = card("kept");
+    return {
+      screen: { width: innerWidth, height: innerHeight },
+      tray: Boolean(document.querySelector(".hidden-tray")),
+      rows: [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task")),
+      head: document.querySelector(".hidden-tray .head .n")?.textContent ?? null,
+      counted: document.querySelector("[data-older-count]")?.getAttribute("data-older-count") ?? null,
+      more: document.querySelector("[data-older-more]")?.getAttribute("data-older-more") ?? null,
+      failed: Boolean(document.querySelector("[data-older-failed]")),
+      kept: box(kept), column: kept?.closest<HTMLElement>(".column")?.dataset.status ?? null, title: kept?.querySelector(".title")?.textContent ?? null,
+      gone: Boolean(card("gone")),
+      joined: box(card("joined")), joinedColumn: card("joined")?.closest<HTMLElement>(".column")?.dataset.status ?? null,
+      doneCards: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((element) => element.getAttribute("data-id")),
+      hiddenGroups: [...document.querySelectorAll("[data-hidden-group]")].map((group) => group.getAttribute("data-hidden-group")),
+      receipts: [...document.querySelectorAll("[data-kanban-receipt]")].map((receipt) => ({
+        text: receipt.querySelector(".msg")?.textContent ?? "", action: receipt.querySelector(".act")?.textContent ?? null, box: box(receipt),
+      })),
+    };
+  });
+  const readings: unknown[] = [];
+  const failures: string[] = [];
+  try {
+    for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+      board.reset();
+      const name = `${lang}-${theme}`;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline`, { width: 1440, height: 900 }, theme, lang, "reduce");
+      const shot = async (step: string, extra: Record<string, unknown> = {}) => {
+        const reading = await read(page);
+        readings.push({ tag: `${name}-${step}`, ...reading, ...extra });
+        await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+        return reading;
+      };
+      const fail = (step: string, what: string) => failures.push(`${name}-${step}: ${what}`);
+      const openTray = async () => {
+        await page.locator("[data-bar-more]").click();
+        await page.locator("[data-bar-more-hidden]").click();
+        await page.locator(".hidden-tray [data-older-task]").first().waitFor({ timeout: 10_000 });
+      };
+      /* The background a tray line draws with the pointer away, and with the
+         pointer over its text (never over a button it holds). */
+      const background = (selector: string) => page.locator(selector).evaluate((element) => getComputedStyle(element).backgroundColor);
+      const hovered = async (selector: string) => {
+        await page.mouse.move(2, 2);
+        const rest = await background(selector);
+        await page.locator(`${selector} .t`).hover({ timeout: 5_000 });
+        return { rest, over: await background(selector) };
+      };
+      const receiptOf = (reading: Awaited<ReturnType<typeof read>>, title: string) => reading.receipts.filter((receipt) => receipt.text.includes(title));
+      try {
+        /* The catalog that names the project also carries the count the Hidden row is drawn from. */
+        await page.locator('[data-rail-row="atlas"]').waitFor({ timeout: 15_000 });
+        await olderTrayByKeyboard(page, board, shot, fail);
+        await openTray();
+        const listed = await shot("tray");
+        if (listed.rows.join() !== "kept,gone,left") fail("tray", `the section lists ${listed.rows.join()}`);
+        if (listed.kept || listed.receipts.length) fail("tray", "a card or a receipt is drawn before anything was asked");
+
+        /* The count line under the pointer keeps its background; a task row takes the fill. */
+        const taskRow = await hovered('.hidden-tray [data-older-task="gone"]');
+        const summary = await hovered(".hidden-tray [data-older-summary]");
+        await shot("hover", { summary, taskRow });
+        if (summary.over !== summary.rest) fail("hover", `the count line turns ${summary.over} from ${summary.rest} under the pointer`);
+        if (taskRow.over === taskRow.rest) fail("hover", `a task row keeps ${taskRow.rest} under the pointer`);
+
+        /* One task leaves and another joins at the same count, with the tray open:
+           the rows that stay are confirmed, and the list is read again, held here. */
+        board.swap();
+        board.state.list = "hold";
+        await refreshCatalog(page);
+        await page.locator('.hidden-tray [data-older-more="loading"]').waitFor({ timeout: 10_000 });
+        await page.waitForFunction(() => [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task")).join() === "kept,gone", undefined, { timeout: 10_000 });
+        const loadingLine = await hovered(".hidden-tray [data-older-more]");
+        const loading = await shot("loading", { loadingLine });
+        if (loading.rows.join() !== "kept,gone") fail("loading", `the section lists ${loading.rows.join()} while the list is read again`);
+        if (loadingLine.over !== loadingLine.rest) fail("loading", `the loading line turns ${loadingLine.over} from ${loadingLine.rest} under the pointer`);
+
+        /* That read refused: the rows that stand stay, with Retry on a line that takes no fill. */
+        board.state.list = "refuse";
+        board.state.release();
+        await page.locator(".hidden-tray [data-older-failed]").waitFor({ timeout: 10_000 });
+        const failedLine = await hovered(".hidden-tray [data-older-failed]");
+        const refusedList = await shot("failed", { failedLine });
+        if (refusedList.rows.join() !== "kept,gone") fail("failed", `the section lists ${refusedList.rows.join()} beside the refused read`);
+        if (failedLine.over !== failedLine.rest) fail("failed", `the failure line turns ${failedLine.over} from ${failedLine.rest} under the pointer`);
+
+        /* Retry lists the task that joined, in the server's order, and the section ends at its count. */
+        board.state.list = "answer";
+        await page.locator(".hidden-tray [data-older-failed] .show").click();
+        await page.locator('.hidden-tray [data-older-task="joined"]').waitFor({ timeout: 10_000 });
+        await page.locator(".hidden-tray [data-older-more]").waitFor({ state: "detached", timeout: 10_000 });
+        const joined = await shot("joined");
+        if (joined.rows.join() !== "joined,kept,gone") fail("joined", `the section lists ${joined.rows.join()}`);
+        if (joined.counted !== String(joined.rows.length) || !joined.head?.includes(String(joined.rows.length))) fail("joined", `${joined.rows.length} rows stand under a count of ${joined.counted} and the header ${joined.head}`);
+        if (joined.failed || joined.more !== null) fail("joined", "the section still shows a loading or a failure line");
+
+        /* A refused read: the tray closes, nothing is claimed, and Retry is offered. */
+        board.state.record = "refuse";
+        await page.locator('[data-older-task="kept"] .show').click();
+        await page.locator("[data-kanban-receipt] .act").waitFor({ timeout: 10_000 });
+        const refused = await shot("refused");
+        const refusal = receiptOf(refused, titles.kept);
+        if (refused.tray) fail("refused", "the tray stayed open");
+        if (refused.kept) fail("refused", "a card is drawn for a record that was not read");
+        if (refusal.length !== 1 || !refusal[0]!.action) fail("refused", `the receipts read ${JSON.stringify(refused.receipts)}`);
+
+        /* Retry reads the record: the card stands in Done, on the screen, and only then the board says so. */
+        board.state.record = "answer";
+        await page.locator("[data-kanban-receipt] .act").click();
+        await page.locator('.card[data-id="task:kept"]').waitFor({ timeout: 10_000 });
+        await page.waitForFunction((title) => [...document.querySelectorAll("[data-kanban-receipt]")].some((receipt) => !receipt.querySelector(".act") && (receipt.querySelector(".msg")?.textContent ?? "").includes(title)), titles.kept, { timeout: 10_000 });
+        const opened = await shot("opened");
+        const success = receiptOf(opened, titles.kept).filter((receipt) => !receipt.action);
+        if (opened.column !== "done") fail("opened", `the card stands in ${opened.column}`);
+        if (opened.title !== titles.kept) fail("opened", `the card reads ${opened.title}`);
+        if (!opened.kept || opened.kept.left < 0 || opened.kept.top < 0 || opened.kept.right > opened.screen.width || opened.kept.bottom > opened.screen.height) fail("opened", "the card is off the screen");
+        if (success.length !== 1 || success[0]!.text === refusal[0]?.text) fail("opened", `the receipts read ${JSON.stringify(opened.receipts)}`);
+        for (const receipt of opened.receipts) {
+          if (receipt.box && (receipt.box.left < 0 || receipt.box.right > opened.screen.width || receipt.box.bottom > opened.screen.height)) fail("opened", "a receipt leaves the screen");
+        }
+
+        /* A task the server no longer answers: said so, with no Retry and no card. */
+        await openTray();
+        const again = await read(page);
+        if (again.rows.join() !== "joined,gone") fail("gone", `the section lists ${again.rows.join()} beside the opened card`);
+        await page.locator('[data-older-task="gone"] .show').click();
+        await page.waitForFunction((title) => [...document.querySelectorAll("[data-kanban-receipt] .msg")].some((message) => (message.textContent ?? "").includes(title)), titles.gone, { timeout: 10_000 });
+        const gone = await shot("gone");
+        const absent = receiptOf(gone, titles.gone);
+        if (gone.gone) fail("gone", "a card is drawn for a task that is gone");
+        if (absent.length !== 1 || absent[0]!.action) fail("gone", `the receipts read ${JSON.stringify(gone.receipts)}`);
+        if (gone.column !== "done") fail("gone", "the opened card left its column");
+
+        /* The task that finished in a hidden group: one Show stands its own card in Done, counted once, and only then the board says so. */
+        await openTray();
+        const listedGroup = await read(page);
+        if (listedGroup.rows.join() !== "joined,gone" || listedGroup.hiddenGroups.length) fail("group", `the tray lists ${listedGroup.rows.join()} and the hidden groups ${listedGroup.hiddenGroups.join()}`);
+        await page.locator('[data-older-task="joined"] .show').click();
+        await page.locator('.card[data-id="task:joined"]').waitFor({ timeout: 10_000 });
+        await page.waitForFunction((title) => [...document.querySelectorAll("[data-kanban-receipt]")].some((receipt) => !receipt.querySelector(".act") && (receipt.querySelector(".msg")?.textContent ?? "").includes(title)), titles.joined, { timeout: 10_000 });
+        const group = await shot("group");
+        const shownGroup = receiptOf(group, titles.joined).filter((receipt) => !receipt.action);
+        if (group.joinedColumn !== "done") fail("group", `the card stands in ${group.joinedColumn}`);
+        if ([...group.doneCards].sort().join() !== "task:joined,task:kept") fail("group", `Done holds ${group.doneCards.join()}`);
+        if (!group.joined || group.joined.left < 0 || group.joined.top < 0 || group.joined.right > group.screen.width || group.joined.bottom > group.screen.height) fail("group", "the card is off the screen");
+        if (shownGroup.length !== 1) fail("group", `the receipts read ${JSON.stringify(group.receipts)}`);
+        if (group.tray) fail("group", "the tray stayed open");
+        if (pageErrors.length) fail("page", `page errors ${pageErrors.join("; ")}`);
+      } catch (error) {
+        fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
+        await page.screenshot({ path: path.join(out, `${name}-stopped.png`) }).catch(() => {});
+      } finally {
+        board.state.release();
+        await context.close();
+      }
+    }
+    /* The same keyboard open where the bar folds its controls into ⋯. */
+    for (const [lang, theme] of [["en", "dark"], ["uk", "light"]] as const) {
+      board.reset();
+      const name = `${lang}-${theme}-1000`;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline`, { width: 1000, height: 700 }, theme, lang, "reduce");
+      const shot = async (step: string, extra: Record<string, unknown> = {}) => {
+        const reading = await read(page);
+        readings.push({ tag: `${name}-${step}`, ...reading, ...extra });
+        await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+        return reading;
+      };
+      const fail = (step: string, what: string) => failures.push(`${name}-${step}: ${what}`);
+      try {
+        await page.locator('[data-rail-row="atlas"]').waitFor({ timeout: 15_000 });
+        await olderTrayByKeyboard(page, board, shot, fail);
+        if (pageErrors.length) fail("page", `page errors ${pageErrors.join("; ")}`);
+      } catch (error) {
+        fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
+        await page.screenshot({ path: path.join(out, `${name}-stopped.png`) }).catch(() => {});
+      } finally {
+        board.state.release();
+        await context.close();
+      }
+    }
+  } finally { server.stop(); }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
+}
+
+/** The Hidden tray opened from ⋯ with the keyboard alone, twice: with its
+    list answered and with it refused. Where focus rests is read each time,
+    and after Escape. Leaves the tray closed and the list answering. */
+async function olderTrayByKeyboard(
+  page: Page,
+  board: ReturnType<typeof olderBoard>,
+  shot: (step: string, extra?: Record<string, unknown>) => Promise<unknown>,
+  fail: (step: string, what: string) => void,
+) {
+  const focus = () => page.evaluate(() => {
+    const active = document.activeElement;
+    const tray = document.querySelector(".hidden-tray");
+    const row = active?.closest("[data-older-task]");
+    return {
+      on: !active || active === document.body ? "page"
+        : row && active.matches("button") ? `show:${row.getAttribute("data-older-task")}`
+        : active.closest("[data-older-failed]") && active.matches("button") ? "retry"
+        : active === tray ? "tray"
+        : active.hasAttribute("data-bar-more") ? "more" : active.tagName.toLowerCase(),
+      ring: active ? getComputedStyle(active).outlineStyle !== "none" : false,
+    };
+  });
+  const open = async (settled: string) => {
+    await page.locator("[data-bar-more]").focus();
+    await page.keyboard.press("Enter");
+    await page.locator("[data-bar-more-hidden]").focus();
+    await page.keyboard.press("Enter");
+    await page.locator(settled).first().waitFor({ timeout: 10_000 });
+  };
+  const escape = async (step: string) => {
+    await page.keyboard.press("Escape");
+    await page.locator(".hidden-tray").waitFor({ state: "detached", timeout: 5_000 });
+    const after = await focus();
+    if (after.on !== "more") fail(step, `Escape leaves focus on ${after.on}`);
+  };
+  /* The list answers: the first Show holds focus with no Tab pressed, and Enter is not needed to get there. */
+  await open(".hidden-tray [data-older-task]");
+  const answered = await focus();
+  await shot("keys", { focus: answered });
+  if (answered.on !== "show:kept") fail("keys", `after a keyboard open focus rests on ${answered.on}`);
+  if (!answered.ring) fail("keys", "the focused Show draws no focus ring");
+  await escape("keys");
+  /* The list is refused: Retry holds focus. */
+  board.state.list = "refuse";
+  await open(".hidden-tray [data-older-failed]");
+  const refused = await focus();
+  await shot("keys-refused", { focus: refused });
+  if (refused.on !== "retry") fail("keys-refused", `beside a refused list focus rests on ${refused.on}`);
+  await escape("keys-refused");
+  board.state.list = "answer";
+}
+
+/**
+ * The phone's Hidden tasks sheet, section «Finished earlier», over the same
+ * board at 390 and 320 px.
+ *
+ * With the sheet open, one omitted task leaves and another joins at the same
+ * count: the section lists again without being reopened, and stands with as
+ * many rows as the sheet counts.
+ *
+ * Show on an older row is a read of the task's record, as on the desktop
+ * tray. The driver holds that read, refuses it, then answers the retry: no
+ * receipt and no card while it is held, Retry beside the refusal, and the
+ * success line only together with the card in Done, on the screen, and a Done
+ * count one higher. A second task the server no longer answers is said to be
+ * gone, with no Retry and no card.
+ *
+ * The task that joined finished in a group the operator had hidden. One Show
+ * on its row stands its own card in Done, the count one higher again, and the
+ * success line follows that card.
+ */
+export async function captureOlderSheetFrames(browser: Browser, out: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const titles = OLDER_TITLES;
+  const board = olderBoard([{ id: "current", project: "atlas", text: "Prepare the August close", status: "assigned", placement: "unplaced", assignments: [],
+    revision: "task-v1:current", createdAt: "2026-11-20T00:00:00.000Z", updatedAt: "2026-11-20T00:00:00.000Z" }]);
+  const server = await serveEvidenceFixture(out, "src/components/mobile/issue1671Evidence.fixture.tsx", board.responses);
+  const read = (page: Page) => page.evaluate(() => {
+    const box = (element: Element | null) => {
+      if (!element) return null;
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+    };
+    const card = (id: string) => [...document.querySelectorAll<HTMLElement>("[data-phone-card]")].find((element) => element.getAttribute("data-phone-card") === `task:${id}`) ?? null;
+    const kept = card("kept");
+    const receipt = document.querySelector<HTMLElement>("[data-mobile2-receipt]");
+    return {
+      screen: { width: innerWidth, height: innerHeight },
+      sheet: document.querySelector("[data-mobile2-sheet='hidden']") ? (document.querySelector<HTMLElement>("[data-mobile2-sheet='hidden']")!.innerText.split("\n", 1)[0] ?? "") : null,
+      rows: [...document.querySelectorAll("[data-phone-older-row]")].map((row) => row.getAttribute("data-phone-older-row")),
+      counted: document.querySelector("[data-phone-older]")?.getAttribute("data-phone-older") ?? null,
+      more: document.querySelector("[data-phone-older-more]")?.getAttribute("data-phone-older-more") ?? null,
+      failed: Boolean(document.querySelector("[data-phone-older-failed]")),
+      kept: box(kept), column: kept?.closest<HTMLElement>("[data-phone-kanban-column]")?.getAttribute("data-phone-kanban-column") ?? null,
+      gone: Boolean(card("gone")),
+      joined: box(card("joined")), joinedColumn: card("joined")?.closest<HTMLElement>("[data-phone-kanban-column]")?.getAttribute("data-phone-kanban-column") ?? null,
+      hiddenGroups: [...document.querySelectorAll("[data-phone-hidden-row]")].map((group) => group.getAttribute("data-phone-hidden-row")),
+      active: document.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active") ?? null,
+      done: document.querySelector('[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.getAttribute("data-phone-tab-count") ?? null,
+      receipt: receipt ? { text: receipt.querySelector("span")?.textContent ?? "", error: receipt.hasAttribute("data-mobile2-receipt-error"),
+        action: receipt.querySelector("[data-mobile2-receipt-undo]")?.textContent ?? null, box: box(receipt) } : null,
+    };
+  });
+  const readings: unknown[] = [];
+  const failures: string[] = [];
+  try {
+    for (const width of [390, 320]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+      board.reset();
+      const name = `${width}-${lang}-${theme}`;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=cold-summary#p=atlas`, { width, height: 844 }, theme, lang, "reduce", true);
+      const shot = async (step: string) => {
+        const reading = await read(page);
+        readings.push({ tag: `${name}-${step}`, ...reading });
+        await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+        return reading;
+      };
+      const fail = (step: string, what: string) => failures.push(`${name}-${step}: ${what}`);
+      const openSheet = async () => {
+        await page.locator('[data-mobile2-open="menu"]').click();
+        await page.locator('[data-mobile2-open="hidden"]').click();
+        await page.locator("[data-phone-hidden-sheet] [data-phone-older-row]").first().waitFor({ timeout: 10_000 });
+      };
+      const show = (id: OlderId) => page.locator(`[data-phone-older-row="${id}"] [data-phone-older-show]`).click();
+      try {
+        await page.locator('[data-phone-kanban-tab="done"]').waitFor({ timeout: 15_000 });
+        /* The Hidden row of the menu is drawn from the count the catalog carries. */
+        await page.waitForFunction(() => performance.getEntriesByType("resource").some((entry) => entry.name.includes("/api/files")), undefined, { timeout: 15_000 });
+        await openSheet();
+        const listed = await shot("sheet");
+        const before = listed.done;
+        if (listed.rows.join() !== "kept,gone,left") fail("sheet", `the section lists ${listed.rows.join()}`);
+        if (listed.kept || listed.receipt) fail("sheet", "a card or a receipt is drawn before anything was asked");
+
+        /* One task leaves and another joins at the same count, with the sheet open. */
+        board.swap();
+        await refreshCatalog(page);
+        await page.locator('[data-phone-older-row="joined"]').waitFor({ timeout: 10_000 });
+        await page.locator("[data-phone-older-more]").waitFor({ state: "detached", timeout: 10_000 });
+        const joined = await shot("joined");
+        if (joined.rows.join() !== "joined,kept,gone") fail("joined", `the section lists ${joined.rows.join()}`);
+        if (joined.counted !== String(joined.rows.length) || !joined.sheet?.includes(String(joined.rows.length))) fail("joined", `${joined.rows.length} rows stand under a count of ${joined.counted} and the title ${joined.sheet}`);
+        if (joined.failed) fail("joined", "the section shows a failure line");
+
+        /* Show, with the read held: the sheet closes and nothing is claimed. */
+        board.state.record = "hold";
+        await show("kept");
+        await page.locator("[data-mobile2-sheet='hidden']").waitFor({ state: "detached", timeout: 10_000 });
+        await page.waitForTimeout(700);
+        const held = await shot("held");
+        if (held.receipt) fail("held", `a receipt reads ${held.receipt.text} while the record is not read`);
+        if (held.kept || held.done !== before) fail("held", `a card or a count of ${held.done} is drawn for a record that is not read`);
+
+        /* The read refused: said so with Retry, and still no card. */
+        board.state.record = "refuse";
+        board.state.release();
+        await page.locator("[data-mobile2-receipt] [data-mobile2-receipt-undo]").waitFor({ timeout: 10_000 });
+        const refused = await shot("refused");
+        if (!refused.receipt?.error || !refused.receipt.action || !refused.receipt.text.includes(titles.kept)) fail("refused", `the receipt reads ${JSON.stringify(refused.receipt)}`);
+        if (refused.kept || refused.done !== before) fail("refused", "a card is drawn for a record that was not read");
+
+        /* Retry reads the record: the card stands in Done, on the screen, with the count one higher, and only then the board says so. */
+        board.state.record = "answer";
+        await page.locator("[data-mobile2-receipt] [data-mobile2-receipt-undo]").click();
+        await page.waitForFunction((title) => {
+          const receipt = document.querySelector("[data-mobile2-receipt]");
+          return Boolean(receipt && !receipt.hasAttribute("data-mobile2-receipt-error") && (receipt.textContent ?? "").includes(title));
+        }, titles.kept, { timeout: 10_000 });
+        const atReceipt = await read(page);
+        if (!atReceipt.kept || atReceipt.column !== "done") fail("opened", "the success line is drawn without the card in Done");
+        /* The pager comes to rest on Done before the frame. */
+        await page.waitForFunction(() => {
+          const pager = document.querySelector<HTMLElement>("[data-phone-kanban-pager]");
+          const column = document.querySelector<HTMLElement>('[data-phone-kanban-column="done"]');
+          return Boolean(pager && column && Math.abs(column.getBoundingClientRect().left - pager.getBoundingClientRect().left) < 1);
+        }, undefined, { timeout: 10_000 });
+        const opened = await shot("opened");
+        if (opened.column !== "done" || opened.active !== "done") fail("opened", `the card stands in ${opened.column} with ${opened.active} on screen`);
+        if (Number(opened.done) !== Number(before) + 1) fail("opened", `Done counts ${opened.done} after ${before}`);
+        if (!opened.kept || opened.kept.left < -0.5 || opened.kept.top < 0 || opened.kept.right > opened.screen.width + 0.5 || opened.kept.bottom > opened.screen.height) fail("opened", `the card is off the screen: ${JSON.stringify(opened.kept)}`);
+        if (opened.receipt?.box && (opened.receipt.box.left < 0 || opened.receipt.box.right > opened.screen.width || opened.receipt.box.bottom > opened.screen.height)) fail("opened", "the receipt leaves the screen");
+        if (opened.receipt?.action) fail("opened", "the success line offers an action");
+
+        /* A task the server no longer answers: said so, with no Retry and no card. */
+        await page.locator("[data-mobile2-receipt]").waitFor({ state: "detached", timeout: 10_000 });
+        await openSheet();
+        const again = await read(page);
+        if (again.rows.join() !== "joined,gone") fail("gone", `the section lists ${again.rows.join()} beside the opened card`);
+        await show("gone");
+        await page.waitForFunction((title) => (document.querySelector("[data-mobile2-receipt]")?.textContent ?? "").includes(title), titles.gone, { timeout: 10_000 });
+        const gone = await shot("gone");
+        if (gone.gone) fail("gone", "a card is drawn for a task that is gone");
+        if (!gone.receipt?.error || gone.receipt.action) fail("gone", `the receipt reads ${JSON.stringify(gone.receipt)}`);
+        if (gone.column !== "done" || Number(gone.done) !== Number(before) + 1) fail("gone", "the opened card left Done or its count moved");
+
+        /* The task that finished in a hidden group: one Show stands its own card in Done, counted once, and only then the board says so. */
+        await page.locator("[data-mobile2-receipt]").waitFor({ state: "detached", timeout: 10_000 });
+        await openSheet();
+        const listedGroup = await read(page);
+        if (listedGroup.rows.join() !== "joined,gone" || listedGroup.hiddenGroups.length) fail("group", `the sheet lists ${listedGroup.rows.join()} and the hidden groups ${listedGroup.hiddenGroups.join()}`);
+        await show("joined");
+        await page.waitForFunction((title) => {
+          const receipt = document.querySelector("[data-mobile2-receipt]");
+          return Boolean(receipt && !receipt.hasAttribute("data-mobile2-receipt-error") && (receipt.textContent ?? "").includes(title));
+        }, titles.joined, { timeout: 10_000 });
+        const atGroupReceipt = await read(page);
+        if (!atGroupReceipt.joined || atGroupReceipt.joinedColumn !== "done") fail("group", "the success line is drawn without the card in Done");
+        const group = await shot("group");
+        if (group.joinedColumn !== "done" || group.active !== "done") fail("group", `the card stands in ${group.joinedColumn} with ${group.active} on screen`);
+        if (Number(group.done) !== Number(before) + 2) fail("group", `Done counts ${group.done} after ${before} and one opened card`);
+        if (!group.joined || group.joined.left < -0.5 || group.joined.top < 0 || group.joined.right > group.screen.width + 0.5 || group.joined.bottom > group.screen.height) fail("group", `the card is off the screen: ${JSON.stringify(group.joined)}`);
+        if (group.receipt?.action || group.receipt?.error) fail("group", `the receipt reads ${JSON.stringify(group.receipt)}`);
+        if (pageErrors.length) fail("page", `page errors ${pageErrors.join("; ")}`);
+      } catch (error) {
+        fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
+        await page.screenshot({ path: path.join(out, `${name}-stopped.png`) }).catch(() => {});
+      } finally {
+        board.state.release();
+        await context.close();
+      }
+    }
+  } finally { server.stop(); }
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
   return { frames: readings.length, failures };
 }

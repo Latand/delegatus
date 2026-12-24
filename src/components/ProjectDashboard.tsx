@@ -124,6 +124,10 @@ import { BAR_MENU_ROW, BarMenuGroup, BarMenuSection, BarMoreMenu, BarPanelToggle
 
 /** How long an opened node keeps its highlight ring on the scheme. */
 const HIGHLIGHT_MS = 1800;
+/** Sent on the window after `llvTaskFocus` was stored: the dashboard that is
+    drawn takes the focus at once when the task is its own. Without it the
+    focus waits for that dashboard's next render. */
+export const TASK_FOCUS_EVENT = "llv:task-focus";
 
 /* Stable empties for the layout inputs: a fresh `[]` per render re-lays-out
    the board (#1432). */
@@ -213,6 +217,12 @@ interface Props {
       The Viewer draws it over the place the operator is, with no history
       entry of its own for the project (#2105). */
   onOpenElsewhere?: (screen: MobileScreen, project: string) => void;
+  /** A task link a conversation carries names a task this catalog does not
+      hold: the board summary leaves older finished tasks out. The Viewer reads
+      that record and sends the link again once the catalog has it. It answers
+      whether it took the link: false when the catalog is complete and leaves
+      nothing to read, so the board's own lookup stands. */
+  onOpenTaskLink?: (id: string) => boolean;
 }
 
 /** Manual additions and removals of scheme nodes, persisted per project. */
@@ -380,6 +390,7 @@ function ProjectDashboardView({
   onOpenCatalogFile,
   onCloseFile,
   onOpenElsewhere,
+  onOpenTaskLink,
 }: Props) {
   const { t, locale } = useLocale();
   const isMobile = useIsMobile();
@@ -1007,6 +1018,11 @@ function ProjectDashboardView({
     () => (seatTaskIds.size ? projectTasks.filter((task) => !seatTaskIds.has(task.id)) : projectTasks),
     [projectTasks, seatTaskIds],
   );
+  /* Older finished tasks page into the Tasks list from the server; the seat's
+     own task stays out of them as it stays out of `faceTasks`. */
+  const olderSeatOnly = useCallback((task: BoardTask) => seatOnlyTask(task, allSeatRefs, pipelines)
+    || (task.project === project && seatOnlyTask(task, seatRefsForBoard, pipelines)),
+  [allSeatRefs, seatRefsForBoard, pipelines, project]);
   /** Open tasks as the phone menu's Tasks row counts them. */
   const openTaskCount = faceTasks.filter((task) => task.status !== "done").length;
   /* Compact default Kanban/status stacks: quiet placed cards fold off the
@@ -1127,14 +1143,17 @@ function ProjectDashboardView({
     mobileNav.push({ kind: "task", id });
   };
 
-  /* Opening a task by intent (panel row, cross-project jump, stack chip)
-     expands it back onto the canvas as a durable pin, then glides to it. */
-  const openTaskOnBoard = (id: string) => {
+  /* Opening a task by intent (a task chip, a stack chip, the prototype
+     review's jump) expands it back onto the canvas as a durable pin, then
+     glides to it. A link only goes to the task (`pin` false): the focus keeps
+     its card full-size while the operator is on it, and the stored pins of
+     the project stay as the operator left them. */
+  const openTaskOnBoard = (id: string, pin = true) => {
     if (isMobile) {
       openMobileTask(id);
       return;
     }
-    setTaskExpanded(id, true);
+    if (pin) setTaskExpanded(id, true);
     flashNode("task::" + id);
   };
 
@@ -1148,10 +1167,10 @@ function ProjectDashboardView({
 
   /* A task chip in the orchestrator's composer or on a sent message was
      clicked: open or frame that task on this board. A task of another project is not this board's to open. */
-  const openChipTask = useRef(openTaskOnBoard);
+  const openChipTask = useRef<(id: string) => void>(openTaskOnBoard);
   const projectTaskIds = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => { projectTaskIds.current = new Set(projectTasks.map((task) => task.id)); }, [projectTasks]);
-  useEffect(() => { openChipTask.current = openTaskOnBoard; });
+  useEffect(() => { openChipTask.current = (id) => openTaskOnBoard(id); });
   useEffect(() => onTaskChipOpen((request) => {
     if (request.project === project) openChipTask.current(request.id);
   }), [project]);
@@ -1236,12 +1255,20 @@ function ProjectDashboardView({
 
   /* A task link from another project switches the dashboard first; the
      glide target waits in sessionStorage until this project has the task. */
-  useEffect(() => {
+  const takeTaskFocus = () => {
     const pending = sessionStorage.getItem("llvTaskFocus");
     if (!pending || !projectTasks.some((task) => task.id === pending)) return;
     sessionStorage.removeItem("llvTaskFocus");
-    /* eslint-disable-next-line react-hooks/set-state-in-effect */
-    openTaskOnBoard(pending);
+    openTaskOnBoard(pending, false);
+  };
+  /* eslint-disable-next-line react-hooks/set-state-in-effect -- the focus is taken once, by the render that has its task */
+  useEffect(() => { takeTaskFocus(); });
+  /* A link to a task of the project already drawn changes nothing this board
+     renders for, so whoever stored the focus says so (`TASK_FOCUS_EVENT`). */
+  useEffect(() => {
+    const take = () => takeTaskFocus();
+    window.addEventListener(TASK_FOCUS_EVENT, take);
+    return () => window.removeEventListener(TASK_FOCUS_EVENT, take);
   });
 
   const openTask = (task: BoardTask) => {
@@ -1257,7 +1284,7 @@ function ProjectDashboardView({
       gotoProject(task.project);
       return;
     }
-    openTaskOnBoard(task.id);
+    openTaskOnBoard(task.id, false);
   };
 
   /* A pipeline link (an MCP call card's chip, #1695): the desktop Board reveals and focuses the card that holds
@@ -1272,11 +1299,28 @@ function ProjectDashboardView({
   useEffect(() => {
     const navigate = (rawEvent: Event) => {
       const detail = (rawEvent as CustomEvent<{ kind?: string; id?: string }>).detail;
-      const id = detail?.id?.trim();
+      const named = typeof detail?.id === "string" ? detail.id : "";
+      const id = named.trim();
       if (!id) return;
       if (detail.kind === "task") {
-        const task = tasks.find((candidate) => candidate.id === id);
-        if (task) openTask(task);
+        /* The id exactly as the link carries it names the task: the store
+           keeps ids older writers minted, surrounding whitespace included, and
+           such an id and its trimmed sibling are two tasks. A summary leaves
+           older tasks out, so an id the catalog lacks may still be one of
+           them: its record is asked for by that same id, and the link comes
+           back here once it is read. The trimmed id, which links written
+           before ids were compared exactly rely on, is looked up only when
+           nothing was asked: against a complete catalog an id it lacks names
+           no task. Under a summary the reader tries it itself, after the
+           server answered that the exact id is none. */
+        const exact = tasks.find((candidate) => candidate.id === named);
+        if (exact) {
+          openTask(exact);
+          return;
+        }
+        if (onOpenTaskLink?.(named)) return;
+        const trimmed = tasks.find((candidate) => candidate.id === id);
+        if (trimmed) openTask(trimmed);
         return;
       }
       if (detail.kind !== "pipeline") return;
@@ -2348,6 +2392,7 @@ function ProjectDashboardView({
              agents and its status, on the same stack as the board. A stage or
              an agent opens its conversation above it, and ‹ comes back here. */
           <MobileTaskScreen
+            catalogReady={loaded || cached}
             taskId={mobileTop.id}
             layout={pipelineLayout}
             project={project}
@@ -2647,6 +2692,7 @@ function ProjectDashboardView({
           project={project}
           projectName={projectName}
           tasks={faceTasks}
+          olderHidden={olderSeatOnly}
           files={files}
           initialView={mobileTaskSheetView}
           onClose={() => mobileNav.closeSheet()}

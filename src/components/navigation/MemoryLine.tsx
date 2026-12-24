@@ -36,8 +36,8 @@ function SystemDetails({ data, stale }: { data: ResourcesPayload; stale: string 
         {system ? <div className="text-right tabular-nums text-muted">{stale ?? t("resources.captured", { age: fmtAge(Date.parse(system.capturedAt) / 1000) })}</div> : null}
       </dl>
       {data.servicePriority ? <div className="pb-2"><ServicePriorityLines priority={data.servicePriority} spelled /></div> : null}
-      {data.memoryPressure ? <MemoryPressureLines pressure={data.memoryPressure} inset="" /> : null}
-      {data.diskPressure ? <DiskPressureNotice pressure={data.diskPressure} merged inset="" /> : null}
+      {data.memoryPressure ? <MemoryPressureLines pressure={data.memoryPressure} /> : null}
+      {data.diskPressure ? <DiskPressureNotice pressure={data.diskPressure} merged /> : null}
     </section>
   );
 }
