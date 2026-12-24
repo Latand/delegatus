@@ -156,7 +156,7 @@ import { EXACT_SKIP_CAPABILITY, servingControllerSupports } from "./controllerCa
 import { BACKGROUND_TASK_WAIT_DETAIL_PREFIX, describeBackgroundTasks, liveBackgroundTasks, stepBackgroundWait } from "./backgroundTasks";
 import { durableStageTurnEvidence, stageTurnEvidenceCurrent, type StageTurnEvidence } from "./durableEvidence";
 import { defaultStageFailEdge, FAIL_EDGE_BUDGET_SPENT_DETAIL, advanceFailEdgeBudgetSpent, failEdgeBudgetSpent, failEdgeExhaustion, failEdgeMaxRounds, failEdgeRoundsUsed, terminalAdvanceHandoff, terminalReviewBudgetSpent, terminalReviewPark, terminalReviewPendingFromAttempt } from "./failEdgeBudget";
-import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration } from "./git";
+import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration, fetchDeliveryBaseTip } from "./git";
 import {
   DEFAULT_FAIL_EDGE_ROUNDS,
   MAX_FAIL_EDGE_ROUNDS,
@@ -185,7 +185,7 @@ import { publicationDecisionQuestion, publicationRefusalHandoff, publicationRefu
 import { composeCloudStageInput } from "./cloudStageInput";
 import { createStageInputExec } from "./stageInputExec";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
-import { acceptedSkipInputHead, renderStagePrompt } from "./prompts";
+import { acceptedSkipInputHead, isMergerBatchStage, renderStagePrompt } from "./prompts";
 import { resolveStageTestGuidance } from "./testGuidance";
 import { PIPELINE_ROLE_IDS, pipelineRoleLookup, resolvePipelineRole, stageRuntimeIsExplicit, validatePipelineRoleParams, type PipelineRoleLookup } from "./roles";
 import { isReadOnlyLockedRole } from "@/lib/roles/locks";
@@ -5941,6 +5941,23 @@ function passedStageCustodyPark(pipeline: Pipeline, attempt: PipelineStageAttemp
   return pipeline.cursor?.state === "committing" && attempt?.state === "needs_decision"
     && attempt.verdict?.status === "pass" && (detail?.startsWith("settling the stage push:") === true
       || detail?.startsWith("stage push refused:") === true);
+}
+
+/** A merge stage that finds its pull request behind main merges main into the
+ * lane while it runs. Its stage Git guard refuses a branch push, so the
+ * controller publishes that merge once it is proven a clean integration, and
+ * the same attempt goes on to wait for checks and merge. */
+function runningMergeStageAttempt(pipeline: Pipeline): PipelineStageAttempt | null {
+  if (pipeline.state !== "running" || pipeline.cursor?.state !== "running" || pipeline.closedAt || pipeline.hiddenAt) return null;
+  const stage = currentStage(pipeline);
+  const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
+  if (!stage || !attempt || attempt.state !== "running" || attempt.verdict || attempt.completedAt) return null;
+  return isMergerBatchStage(stage, attempt.effectiveRole) ? attempt : null;
+}
+
+function mayPublishMergeStageIntegration(pipeline: Pipeline, attempt: PipelineStageAttempt, actor: PauseResumeActor | null): boolean {
+  if (actor?.kind === "agent" && actor.conversationId && actor.conversationId === attempt.conversationId) return true;
+  return mayAnswerPipelineDecision(pipeline, actor, "decision");
 }
 
 function awaitingPassedPublication(pipeline: Pipeline): boolean {
@@ -18928,6 +18945,62 @@ async function applyPipelinePatch(
     const moved = accepted !== pipeline.lastPassedCommit;
     const publicationFence = remoteActionFence(pipeline);
     const publicationEvidence = passedPublicationEvidence(pipeline);
+    const mergeAttempt = moved ? runningMergeStageAttempt(pipeline) : null;
+    if (mergeAttempt) {
+      // The same proof a parked passed stage's moved head needs, asked for by
+      // the running merge stage itself: a clean worktree at acceptedSha, the
+      // published head as its ancestor, and nothing added after the passed
+      // head but conflict-free merges of the delivery remote's main.
+      if (!mayPublishMergeStageIntegration(pipeline, mergeAttempt, actor)) {
+        return { error: "only the running merge stage's own conversation, the pipeline creator conversation, the project's current designated seat, or a direct user action can publish its main integration", status: 403 };
+      }
+      if (!/^[0-9a-f]{40}$/i.test(accepted)) return { error: "publication requires an exact accepted SHA", status: 400 };
+      const published = pipeline.publishedCommit;
+      if (!published || !/^[0-9a-f]{40}$/i.test(published)) {
+        return { error: "the lane has no published head to integrate main into; a merge stage publishes only a refresh of its published pull request", status: 409 };
+      }
+      const head = await currentPipelineBranchHead(pipeline, ports.exec);
+      if (!head.ok) return { error: head.error, status: 409 };
+      if (head.sha !== accepted) return { error: `worktree HEAD ${shortId(head.sha)} does not equal acceptedSha ${shortId(accepted)}`, status: 409 };
+      const status = await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv());
+      if (status.code !== 0 || status.stdout.trim()) return { error: status.code === 0
+        ? "the lane worktree has uncommitted changes; commit or remove them before publishing its main integration"
+        : "could not verify the lane worktree is clean", status: 409 };
+      const ancestor = await ports.exec("git", ["merge-base", "--is-ancestor", published, accepted], pipeline.worktreeDir, pipelineLiteralGitEnv());
+      if (ancestor.code !== 0) return { error: ancestor.code === 1
+        ? "the published head is not an ancestor of acceptedSha"
+        : "could not verify the published head is an ancestor of acceptedSha", status: 409 };
+      const main = await fetchDeliveryBaseTip(pipeline, ports.exec);
+      if (!main.ok) return { error: main.error, status: 409 };
+      const verified = await verifyPassedHeadIntegration(pipeline, pipeline.lastPassedCommit, accepted, ports.exec, main.sha);
+      if (!verified.ok) return { error: verified.error, status: 409 };
+      const conversationId = actor?.kind === "agent" ? actor.conversationId : null;
+      return scopedMutation(async (pipelines, persist) => {
+        const current = pipelines.find((item) => item.id === id);
+        if (!current) return { error: "pipeline not found", status: 404 };
+        if (legacyAction(current)) return STAGE_RETIREMENT;
+        if (current.delivery?.epoch !== pipeline.delivery?.epoch) return { error: "delivery changed before publication admission", status: 409 };
+        if (current.delivery && !current.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
+        const attempt = runningMergeStageAttempt(current);
+        if (!attempt || attempt.n !== mergeAttempt.n || attempt.conversationId !== mergeAttempt.conversationId
+          || remoteActionFence(current) !== publicationFence || current.publishedCommit !== published) {
+          return { error: "the lane changed during main integration verification; read it again", status: 409 };
+        }
+        const ownerError = current.delivery && deliveryOwnerError(current, pipelineDeliveryLookup({ ...current.delivery.target, active: true }));
+        if (ownerError) return { error: ownerError, status: 409 };
+        if (current.delivery?.operation?.state === "running") return { error: "publisher is still in flight; wait for it before publishing a new head", status: 409 };
+        if (!current.delivery) return { error: "the lane has no delivery claim to publish through", status: 409 };
+        // The pass key binds this attempt: when the stage later passes at this
+        // head, its settlement reuses the settled receipt and pushes nothing.
+        const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha: accepted, publishedSha: published }, true);
+        if (!reserved.ok) return { error: reserved.error, status: 409 };
+        deliveryJournal(current, "recovery", `merge stage ${current.cursor!.stageId} attempt ${attempt.n} asked to publish ${accepted}: `
+          + `a verified clean integration of origin/${current.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH} at ${verified.mainSha} over published ${published}`, conversationId);
+        await persist();
+        requestPipelineTick();
+        return { pipeline: current };
+      });
+    }
     const movedHead = req.acceptedSha === undefined && pipeline.state !== "paused"
       ? await movedRefusedPublicationHead(pipeline, ports) : null;
     let integration: PipelineStageAttempt["publicationIntegration"];
