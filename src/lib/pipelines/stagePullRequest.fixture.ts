@@ -23,11 +23,15 @@ async function fixture(task?: string, reviewBudget = false) {
   let title = p.task, body = "", prBase = "main";
   let prShape: "fork" | "head" | "ambiguous" | "closed" | "merged" | "branch" | "number" | undefined;
   let race: { call: number; kind: "pause" | "release" } | undefined;
+  let rowPatch: Record<string, unknown> = {};
+  let forge: ((args: string[]) => Promise<{ code: number; stdout: string; stderr: string } | undefined>) | undefined;
   f.h.ports.exec = async (command, args, cwd, env, options) => {
     // The fake forge's delivery repository is the native fixture origin.
     if (command === "git" && args[0] === "remote" && args[1] === "get-url" && args.at(-1) === REMOTE)
       return { code: 0, stdout: `${f.origin}\n`, stderr: "" };
     if (command === "gh") {
+      const answered = await forge?.(args);
+      if (answered) return answered;
       // Provenance observations are independent of the delivery guarantee.
       // Only count the controller's exact PR lookup/create/patch awaits here.
       if (args[1] !== "create" && args[1] !== "edit" && !isBodyPatch(args) && !args.some(arg => arg.includes("isCrossRepository")))
@@ -41,7 +45,7 @@ async function fixture(task?: string, reviewBudget = false) {
       }
       if (args[0] === "pr" && (args[1] === "list" || args[1] === "view")) {
         const row = { body, title, number: prShape === "number" ? 18 : 17, headRefName: prShape === "branch" ? "other-head" : p.branch, baseRefName: prBase, state: prShape === "closed" ? "CLOSED" : prShape === "merged" ? "MERGED" : "OPEN", isCrossRepository: prShape === "fork",
-          headRefOid: prShape === "head" ? "f".repeat(40) : await f.git(f.origin, "rev-parse", `refs/heads/${p.branch}`) };
+          headRefOid: prShape === "head" ? "f".repeat(40) : await f.git(f.origin, "rev-parse", `refs/heads/${p.branch}`), ...rowPatch };
         if (args[1] === "view") return { code: exists ? 0 : 1, stdout: exists ? JSON.stringify(row) : "", stderr: "" };
         const base = args.indexOf("--base");
         return { code: 0, stdout: JSON.stringify(exists && (base < 0 || args[base + 1] === row.baseRefName) && row.state === "OPEN"
@@ -87,6 +91,8 @@ async function fixture(task?: string, reviewBudget = false) {
   };
   return { ...f, calls, finish, commit, body: () => body, setBody: (value: string) => { body = value; }, setExpectedBody: (body: string) => { expectedBody = body; }, setPrShape: (shape: typeof prShape) => { exists = true; prShape = shape; }, setRace: (call: number, kind: "pause" | "release") => { race = { call, kind }; }, setMissing: () => { exists = false; }, setExisting: () => { exists = true; }, setRefused: (value = true) => { refuse = value; }, setLost: () => { loseResponse = true; },
     setPrBase: (base: string) => { prBase = base; },
+    setRowPatch: (patch: Record<string, unknown>) => { rowPatch = patch; },
+    setForge: (handler: typeof forge) => { forge = handler; },
     link: () => {
       const current = loadPipelines().find(lane => lane.id === f.id)!;
       current.delivery!.target.pr = 17;

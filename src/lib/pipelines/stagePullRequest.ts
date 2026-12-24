@@ -12,6 +12,8 @@ import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import { staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import type { ExecPort, ExecResult } from "@/lib/workflows/provision";
+import type { GithubRunner } from "@/lib/monitor/githubEvidence";
+import { readBatchLanding } from "@/lib/forge/batchLanding";
 import { pipelinePublicationTextSafe } from "./git";
 import { withoutFrameSection } from "./pullRequestFrames";
 import { pipelineArtifactsDir } from "./store";
@@ -189,7 +191,7 @@ const HEAD_RETRY_BUDGET_MS = 30_000;
 type HeadRetryTiming = { now(): number; sleep(ms: number): Promise<void> };
 export type StagePullRequestRecovery = { allowTerminalRefresh?: boolean; authorize?: () => boolean };
 
-type Found = { ok: true; number: number | null; body?: string; title?: string; gitEvidence?: true }
+type Found = { ok: true; number: number | null; body?: string; title?: string; gitEvidence?: true; landed?: true }
   | (Extract<StagePullRequestResult, { ok: false }> & { retryHead?: true; staleHead?: string; number?: number; unavailable?: true });
 
 function pullRequestReader(pipeline: Pipeline, delivery: NonNullable<Pipeline["delivery"]>, exec: ExecPort,
@@ -228,10 +230,33 @@ function pullRequestReader(pipeline: Pipeline, delivery: NonNullable<Pipeline["d
       pr?.baseRefName !== pipeline.baseBranch
         ? "baseRefName (expected the lane's baseBranch; correct the PR base before retrying)" : null,
     ].filter(Boolean);
+    // A merger stage lands the PR it publishes: plainly (MERGED) or through a
+    // merge batch, which closes the original after landing it. Either is the
+    // delivery, but only at the accepted head and with every other field
+    // matching. A closed PR needs the batch's own landing proof.
+    let landed = false;
+    if (mismatches.length === 1 && mismatches[0]!.startsWith("state (") && pr.headRefOid === acceptedHead) {
+      landed = pr.state === "MERGED";
+      if (pr.state === "CLOSED") {
+        const gh: GithubRunner = async ghArgs => {
+          const read = await exec("gh", ghArgs, pipeline.worktreeDir, undefined, { timeoutMs });
+          if (read.code !== 0) throw new Error("the merge-batch landing read failed");
+          return read.stdout;
+        };
+        try {
+          landed = !!await readBatchLanding(repository, pr.number, pipeline.baseBranch,
+            { head: acceptedHead, repoDir: pipeline.repoDir }, gh);
+        } catch {
+          return { ok: false, number: pr.number,
+            error: `the delivery pull request differs in ${mismatches[0]}; its merge-batch landing could not be verified` };
+        }
+      }
+      if (landed) mismatches.length = 0;
+    }
     if (mismatches.length) return { ok: false, number: Number.isSafeInteger(pr?.number) ? pr.number : linked,
       error: `the delivery pull request differs in ${mismatches.join(", ")}`,
       ...(mismatches.length === 1 && mismatches[0] === "headRefOid" ? { retryHead: true, staleHead: pr.headRefOid, number: pr.number } : {}) };
-    return { ok: true, number: pr.number,
+    return { ok: true, number: pr.number, ...(landed ? { landed } : {}),
       body: typeof pr.body === "string" ? pr.body : undefined, title: typeof pr.title === "string" ? pr.title : undefined };
   };
 }
@@ -255,6 +280,8 @@ export async function updateStagePullRequestTitle(pipeline: Pipeline, title: str
     true, repository, canonical(push).toLowerCase(), canonical);
   const found = await read(15_000);
   if (!found.ok) return found;
+  // A landed PR proves a delivery; its published title stays as it landed.
+  if (found.landed) return { ok: false, error: "the delivery pull request already landed; its title can only change while it is open" };
   if (found.title === undefined || found.body === undefined) return { ok: false, error: "incomplete pull request text" };
   if (found.title === title) return { ok: true };
   const combined = await inspectPullRequestText("title/body", `${title}\n${found.body}`);
