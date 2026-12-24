@@ -99,6 +99,7 @@ import { roleMemoryDeferralReason, RoleMemoryChanged, RoleMemoryPreparationDefer
 import { viewerMcpCheckTimedOut, viewerMcpLaunchFailed } from "./viewerMcpLaunch";
 import { AttemptTempStore, type AttemptTempOwner } from "./attemptTempRetention";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
+import { StoppingTree } from "./stoppingTree";
 import { roleMemoryRevisionToken, ROLE_MEMORY_CHANGED_MESSAGE } from "@/lib/memory/roleStore";
 import { cleanerAttemptMayStart } from "@/lib/cleaner/store";
 
@@ -133,6 +134,10 @@ export { STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS } from "./admissionBudget";
 const SPAWN_CUSTODY_WRITER_DEADLINE_MS = 5_000;
 /** A second tool check starts only when its whole reply budget still fits. */
 const VIEWER_MCP_RETRY_ROOM_MS = 30_000;
+/** How long the first engine's own processes, its MCP servers above all, may
+ * take to exit after it stopped. */
+const VIEWER_MCP_RETRY_EXIT_WAIT_MS = 10_000;
+const VIEWER_MCP_RETRY_EXIT_POLL_MS = 50;
 /** Ends a custody refusal raised before any engine process. */
 export const SPAWN_NOTHING_STARTED = "no engine process was started, so launching again as a new request is safe";
 export const READ_ONLY_STAGE_PERMISSION_PROFILE = "llv-read-only-stage";
@@ -3646,7 +3651,16 @@ export async function spawnStructuredConversation(
   let settlingUnstagedFailure = false;
   let setupCustodyActive = true;
   const setupCleanupEvidence: StructuredSetupCleanupEvidence = {};
+  /** The engine whose startup failed, followed from its last whole census. */
+  let stoppingEngine: StoppingTree | undefined;
+  /** What that engine started while it was stopping belongs to its receipt too. */
+  const recordLateSetupProcesses = () => {
+    if (!stoppingEngine) return;
+    stoppingEngine.observe();
+    mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupSurvivors: stoppingEngine.identities() });
+  };
   const confirmSetupCleanup = async () => {
+    recordLateSetupProcesses();
     if (foregroundAdmissionOwner && !await input.registry.deliveryWriteOrBusy({ label: "spawn.setup-cleanup", operationId }, () =>
       input.registry.confirmStructuredHostSetupCleanup(operationId, foregroundAdmissionOwner, setupCleanupEvidence)))
       throw new Error("structured setup exec custody evidence is unavailable");
@@ -3956,7 +3970,12 @@ export async function spawnStructuredConversation(
         cleanupCovered: (roots: readonly ProcessIdentity[]) => {
           mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: [...roots] });
         },
-        beforeStartupStop: () => captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence) }
+        beforeStartupStop: () => {
+          const readAt = performance.now();
+          captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence);
+          stoppingEngine?.end();
+          stoppingEngine = new StoppingTree([...setupCleanupEvidence.cleanupCovered ?? [], ...setupCleanupEvidence.cleanupSurvivors ?? []], { readAt });
+        } }
       : null;
     // Register cleanup evidence even if member authority was withdrawn while
     // the engine awaited its protocol identity. Evidence grants no publication.
@@ -3978,8 +3997,18 @@ export async function spawnStructuredConversation(
       const admitted = () => !durableSetupTimedOut && now() + VIEWER_MCP_RETRY_ROOM_MS <= mcpInitializeDeadline;
       if (!admitted()) return false;
       captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence);
+      const engine = stoppingEngine;
+      if (!engine) return false;
+      const waitUntil = now() + VIEWER_MCP_RETRY_EXIT_WAIT_MS;
+      let gone = false;
+      while (!(gone = engine.proven()) && !engine.unprovable() && now() < waitUntil && admitted()) {
+        engine.attend();
+        await (dependencies.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms))))(VIEWER_MCP_RETRY_EXIT_POLL_MS);
+        assertAdmissionCurrent();
+      }
+      recordLateSetupProcesses();
       if (!await input.registry.deliveryWriteOrBusy({ label: "spawn.setup-cleanup", operationId }, () =>
-        input.registry.confirmStructuredHostSetupCleanup(operationId, foregroundAdmissionOwner, setupCleanupEvidence))) return false;
+        input.registry.confirmStructuredHostSetupCleanup(operationId, foregroundAdmissionOwner, setupCleanupEvidence)) || !gone) return false;
       assertAdmissionCurrent();
       await input.authorize?.();
       if (!admitted()) return false;
@@ -3992,6 +4021,7 @@ export async function spawnStructuredConversation(
       // The confirmed evidence described only the first engine.
       for (const field of Object.keys(setupCleanupEvidence) as (keyof StructuredSetupCleanupEvidence)[]) delete setupCleanupEvidence[field];
       setupWaiter = undefined;
+      stoppingEngine = undefined;
       return true;
     };
     const startingHost = startHost().catch(async first => {

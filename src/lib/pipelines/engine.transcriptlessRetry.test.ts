@@ -242,3 +242,104 @@ for (const shape of ["role-memory", "unrecorded-delivery"] as const) {
     await expectRetained(f, "whole process tree was never confirmed");
   });
 }
+
+/** A host whose detached child is a script: `next` lets it start its second
+ * step in a session of its own, and `leaves` makes the script end right after. */
+async function hostWithScript(stopped: AgentRegistryEntry, rootExitMs: number, leaves = false) {
+  const go = path.join(fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "late-step-")), "go");
+  const script = `
+    const fs = require("node:fs"), { spawn } = require("node:child_process");
+    const wait = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(go)})) return;
+      clearInterval(wait);
+      const step = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+      step.unref();
+      fs.writeFileSync(${JSON.stringify(`${go}.tmp`)}, String(step.pid));
+      fs.renameSync(${JSON.stringify(`${go}.tmp`)}, ${JSON.stringify(`${go}.pid`)});
+      ${leaves ? "process.exit(0);" : "setInterval(() => {}, 1000);"}
+    }, 5);`;
+  const root = Bun.spawn([process.execPath, "-e", `
+    const child = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(script)}], { detached: true, stdio: "ignore" });
+    child.unref();
+    process.on("SIGTERM", () => setTimeout(() => process.exit(0), ${rootExitMs}));
+    console.log(child.pid);
+    setInterval(() => {}, 1000);
+  `], { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+  const reader = root.stdout.getReader();
+  const child = captureProcessIdentity(Number(new TextDecoder().decode((await reader.read()).value).trim()));
+  reader.releaseLock();
+  let step: ProcessIdentity | null = null;
+  cleanups.push(async () => {
+    if (root.exitCode === null) root.kill("SIGKILL");
+    await root.exited;
+    for (const identity of [child, step]) if (identity && processIdentityStatus(identity) === "alive") process.kill(identity.pid, "SIGKILL");
+    fs.rmSync(path.dirname(go), { recursive: true, force: true });
+  });
+  const process_ = captureProcessIdentity(root.pid);
+  agentRegistry().upsert({ ...stopped, status: "live", hostExitProcess: undefined, structuredTerminationSurvivors: undefined,
+    structuredTreeExit: undefined, structuredHost: { kind: "codex-app-server", endpoint: `stdio:${root.pid}`, process: process_,
+      eventCursor: 0, protocolVersion: null, writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
+  const row = () => agentRegistry().hostEntry(stopped.key)!;
+  return { root, process: process_, child, row,
+    next: async () => {
+      fs.writeFileSync(go, "");
+      for (let i = 0; i < 1_000 && !fs.existsSync(`${go}.pid`); i++) await Bun.sleep(5);
+      return step = captureProcessIdentity(Number(fs.readFileSync(`${go}.pid`, "utf8")));
+    },
+    stop: (dependencies: NonNullable<Parameters<typeof terminateStructuredHostTree>[1]>) => terminateStructuredHostTree({ kind: "structured",
+      pid: root.pid, startIdentity: process_.startIdentity!, bootEpoch: process_.bootEpoch!, engine: "codex", sessionId: stopped.key.sessionId,
+      conversationId: null, seat: false, turnBusy: false, owned: false, lastActiveAt: null }, {
+      terminateOwnedHost: async () => false,
+      persistCapturedTree: identities => agentRegistry().recordStructuredTerminationSurvivors(stopped.key, process_, identities),
+      ...dependencies,
+    }) };
+}
+
+for (const shape of ["role-memory", "unrecorded-delivery"] as const) {
+  for (const moment of ["while the captured tree is being written", "while the runtime releases the host"] as const) {
+    test(`a process started ${moment} is stopped before the launch is released (${shape})`, async () => {
+      let late!: ProcessIdentity;
+      const f = await failedLaunch("codex", shape, async stopped => {
+        const host = await hostWithScript(stopped, 300);
+        let written = 0;
+        expect(await host.stop(moment === "while the runtime releases the host" ? {
+          terminateOwnedHost: async () => {
+            process.kill(host.root.pid, "SIGTERM");
+            late = await host.next();
+            await host.root.exited;
+            return true;
+          },
+        } : {
+          persistCapturedTree: async identities => {
+            if (written++ === 0) late = await host.next();
+            return agentRegistry().recordStructuredTerminationSurvivors(stopped.key, host.process, identities);
+          },
+        })).toMatchObject({ ok: true });
+        await host.root.exited;
+        expect(processIdentityStatus(host.child)).toBe("dead");
+        return host.row();
+      });
+      expect(processIdentityStatus(late)).toBe("dead");
+      expect((await f.retry()).error).toBeUndefined();
+      for (let i = 0; i < 3; i++) { f.h.advanceWallClock(1_000); await tickPipelines([], f.h.ports); }
+      expect(f.replacements).toHaveLength(1);
+    });
+  }
+
+  test(`a captured process that started another one after its root died never releases the launch (${shape})`, async () => {
+    let late!: ProcessIdentity;
+    const f = await failedLaunch("codex", shape, async stopped => {
+      const host = await hostWithScript(stopped, 0, true);
+      // A stop recorded the tree and the process that ran it is gone.
+      expect(agentRegistry().recordStructuredTerminationSurvivors(stopped.key, host.process, [host.process, host.child])).toBe(true);
+      process.kill(host.root.pid, "SIGKILL");
+      await host.root.exited;
+      late = await host.next();
+      for (let i = 0; i < 1_000 && processIdentityStatus(host.child) !== "dead"; i++) await Bun.sleep(5);
+      expect(await host.stop({ retainedSurvivors: host.row().structuredTerminationSurvivors, retainedTreeStopped: true })).toMatchObject({ ok: true });
+      return host.row();
+    });
+    expect(processIdentityStatus(late)).toBe("alive");
+    await expectRetained(f, "whole process tree was never confirmed");
+  });
+}

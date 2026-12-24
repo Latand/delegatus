@@ -52,6 +52,27 @@ late request either finds the fence and is refused, or already owns the key, and
 then the next lookup reports its launch. A lookup by a seat successor writes no
 expiry fence.
 
+## A process tree is gone only when it was followed to its end
+
+A second tool check and a retried launch both start an engine in a worktree that
+an earlier engine used, so both need the earlier process tree proven gone. One
+read of that tree is no proof: a captured tool that runs on can start another
+process, and once the tool exits nothing names its child. `StoppingTree`
+(`src/lib/runtime/stoppingTree.ts`) walks the children of every live member from
+the last whole read until all have exited, about every 25 ms and across every
+wait of the stop. What it finds is recorded and stopped like the rest.
+
+There is no proof when a member exited more than half a second after its last
+walk, when the root was already dead before anyone read its tree, when a new
+process in the tree's control group had already lost its parent and left its
+process group, or after a Viewer restart. An emptied scope or PID namespace and
+a reboot remain proof by themselves. Only Linux can answer from the live process
+table, so elsewhere a retry waits for one of those and a slow tool check is not
+repeated.
+
+The second tool check waits up to ten seconds for the first engine's processes,
+as long as thirty seconds of the launch deadline remain for the check itself.
+
 ## The caller is authenticated before any fence is written
 
 A fence is terminal for its key. An unauthenticated caller must never be able to

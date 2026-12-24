@@ -1368,3 +1368,53 @@ test("an emptied scope confirms the tree of a root that exited on its own, a sco
     })).toEqual([confirmed]);
   }
 });
+
+test("a process started after the tree was read is recorded, then signalled, and belongs to the proof", async () => {
+  const recorded: number[][] = [];
+  expect(await treeEvidence(async host => {
+    const [root] = host.alive;
+    const parents = new Map([[root! + 1, root!]]);
+    expect(await host.stop({
+      ppidMap: () => new Map([...parents].filter(([pid]) => host.alive.has(pid))),
+      persistCapturedTree: identities => {
+        recorded.push(identities.map(identity => identity.pid - root!).sort());
+        if (recorded.length === 1) { host.alive.add(root! + 2); parents.set(root! + 2, root! + 1); }
+        else expect(host.sent).toEqual([]);
+        return true;
+      },
+    })).toMatchObject({ ok: true });
+    expect(host.sent.map(([pid]) => pid - root!).sort()).toEqual([0, 1, 2]);
+  })).toEqual([true]);
+  expect(recorded).toEqual([[0, 1], [0, 1, 2]]);
+});
+
+test("a late process whose record is refused is not signalled and gives no proof", async () => {
+  expect(await treeEvidence(async host => {
+    const [root] = host.alive;
+    const parents = new Map([[root! + 1, root!]]);
+    let writes = 0;
+    expect(await host.stop({
+      ppidMap: () => new Map(parents),
+      persistCapturedTree: () => {
+        host.alive.add(root! + 2);
+        parents.set(root! + 2, root! + 1);
+        return ++writes === 1;
+      },
+    })).toMatchObject({ ok: false, status: 409, error: "structured termination evidence could not be persisted" });
+    expect(host.sent).toEqual([]);
+  })).toEqual([]);
+});
+
+test("a process that exits while its identity is read does not refuse the stop", async () => {
+  expect(await treeEvidence(async host => {
+    const [root] = host.alive;
+    let leaving = false;
+    expect(await host.stop({
+      processIdentity: pid => {
+        if (leaving && pid === root! + 1) { host.alive.delete(pid); return null; }
+        return host.alive.has(pid) ? `${pid}:start` : null;
+      },
+      persistCapturedTree: () => { leaving = true; return true; },
+    })).toMatchObject({ ok: true });
+  })).toEqual([true]);
+});

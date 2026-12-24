@@ -1025,15 +1025,25 @@ const nativeSessionId = (index: number) => `00000000-0000-4000-8000-${String(ind
 
 describe.each(["codex", "claude"] as const)("a %s launch whose tool check is slow", engine => {
   /** A real engine process whose first `slow` generations never answer the tool check.
-      With `refused` every generation answers it with a final refusal. */
-  async function launch(slow: number, durableSetupTimeoutMs?: number, change?: (registry: AgentRegistry, launchId: string) => void, refused = false) {
+      With `refused` every generation answers it with a final refusal. `mcp` gives
+      each generation a child that needs a moment, or forever, to exit. */
+  async function launch(slow: number, durableSetupTimeoutMs?: number, change?: (registry: AgentRegistry, launchId: string) => void, refused = false,
+    mcp?: { exitsAfterMs: number | null; ownGroup: boolean }) {
     const cwd = fs.mkdtempSync(path.join(sandbox, `slow-tool-check-${engine}-`));
     const script = path.join(cwd, "engine.mjs"), generations = path.join(cwd, "generations"), inputs = path.join(cwd, "inputs.jsonl");
-    const transcript = path.join(cwd, "session.jsonl");
+    const transcript = path.join(cwd, "session.jsonl"), children = path.join(cwd, "children");
+    const leave = mcp?.exitsAfterMs == null ? "() => {}" : `() => setTimeout(() => process.exit(0), ${mcp.exitsAfterMs})`;
+    const child = `process.stdin.resume(); const leave = ${leave}; process.stdin.on("end", leave); process.on("SIGTERM", leave); setInterval(() => {}, 1000);`;
+    const running = (file: string) => !fs.existsSync(file) ? [] : fs.readFileSync(file, "utf8").trim().split("\n").map(Number)
+      .filter(pid => captureProcessIdentity(pid).startIdentity !== null);
+    const earlierChildren: number[] = [];
     fs.writeFileSync(script, `#!${process.execPath}
       import fs from "node:fs";
+      import { spawn } from "node:child_process";
       import { createInterface } from "node:readline";
       fs.appendFileSync(${JSON.stringify(generations)}, process.pid + "\\n");
+      if (${Boolean(mcp)}) fs.appendFileSync(${JSON.stringify(children)}, spawn(process.execPath, ["-e", ${JSON.stringify(child)}],
+        { detached: ${mcp?.ownGroup === true}, stdio: ["pipe", "ignore", "ignore"] }).pid + "\\n");
       const slow = fs.readFileSync(${JSON.stringify(generations)}, "utf8").trim().split("\\n").length <= ${slow};
       const viewer = ${refused} ? [{ name: "viewer", status: "needs-auth", error: "sign-in required", tools: [] }]
         : [{ name: "viewer", status: "connected", tools: [{ name: "stage_report" }] }];
@@ -1072,6 +1082,7 @@ describe.each(["codex", "claude"] as const)("a %s launch whose tool check is slo
         "prompt": "Synthetic launch fixture instruction", registry, client: runtimeClient(journal),
       }, { startHost: async () => {
         starts++;
+        earlierChildren.push(running(children).length);
         try {
           const host = engine === "codex"
             ? await CodexAppServerHost.start({ cwd, readProtocolVersion: () => "0.162.1", requestTimeoutMs: 2_000, eventStore, binary: script, persistentCallbacks: false })
@@ -1090,12 +1101,12 @@ describe.each(["codex", "claude"] as const)("a %s launch whose tool check is slo
         delivered++;
         fs.writeFileSync(artifactPath, "{}\n");
       } }).then(response => ({ response, error: null }), error => ({ response: null, error: String(error) }));
-      const pids = fs.readFileSync(generations, "utf8").trim().split("\n").map(Number);
-      return { ...outcome, starts, delivered, receipt: registry.spawnReceipt(launchId)!,
-        alive: pids.filter(pid => captureProcessIdentity(pid).startIdentity !== null).length,
+      return { ...outcome, starts, earlierChildren, delivered, receipt: registry.spawnReceipt(launchId)!,
+        alive: running(generations).length,
         worked: /"turn\/start"|"type":"user"/.test(fs.readFileSync(inputs, "utf8")) };
     } finally {
       for (const host of hosts) await host.release();
+      for (const pid of running(children)) process.kill(pid, "SIGKILL");
       registry.close();
       journal.close();
     }
@@ -1106,6 +1117,23 @@ describe.each(["codex", "claude"] as const)("a %s launch whose tool check is slo
     expect(f.error).toBeNull();
     expect(f).toMatchObject({ starts: 2, delivered: 1, alive: 1, worked: false });
     expect(f.receipt).toMatchObject({ state: "completed", error: null });
+  }, 30_000);
+
+  test.each([100, 1_000].flatMap(exitsAfterMs => [true, false].map(ownGroup => ({ exitsAfterMs, ownGroup }))))(
+    "waits for an MCP child that exits $exitsAfterMs ms after the stop (own group: $ownGroup)", async mcp => {
+      const f = await launch(1, undefined, undefined, false, mcp);
+      expect(f.error).toBeNull();
+      expect(f).toMatchObject({ starts: 2, earlierChildren: [0, 0], delivered: 1, alive: 1, worked: false });
+      expect(f.receipt).toMatchObject({ state: "completed", error: null });
+    }, 30_000);
+
+  test("is not repeated beside an MCP child that never exits", async () => {
+    // Six seconds of the deadline remain before the room for a second check is gone.
+    const f = await launch(1, 36_000, undefined, false, { exitsAfterMs: null, ownGroup: true });
+    expect(f.error).toContain("Viewer MCP launch failed");
+    expect(f.error).not.toContain("twice");
+    expect(f).toMatchObject({ starts: 1, earlierChildren: [0], delivered: 0, alive: 0, receipt: { state: "failed" } });
+    expect(f.receipt.hostSetup?.cleanupConfirmed).toBeUndefined();
   }, 30_000);
 
   test("fails with the reason once the second check is slow too", async () => {
