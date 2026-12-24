@@ -384,7 +384,7 @@ const shared = globalThis as typeof globalThis & {
 /** One pending next-pass read and how many requests wait on it. */
 type NextAtRead = { answer: Promise<string | null>; controller: AbortController; readers: number };
 const MAX_NEXT_READS = 32;
-const nextReads = shared.__llvCurationNextReads ??= new Map();
+const nextReads: Map<string, NextAtRead> = shared.__llvCurationNextReads ??= new Map();
 const summaries = shared.__llvCurationSummaries ??= new MeasuredCache("summaries", "memory/curation/store");
 function* curationStatusSteps(project: string, now = Date.now(), setting = effectiveCurationSetting(readSeatTickSettings(canonicalProject(project))), scopeRows?: readonly RoleMemoryScopeRow[], cacheSummary = true, fence?: CurationReadFence) {
   const collection = roleMemoryCollection();
