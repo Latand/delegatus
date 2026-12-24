@@ -876,6 +876,25 @@ test("an active seat mounts the REAL conversation column — feed and composer, 
   expect(confirmButton(host)).toBeNull();
 });
 
+for (const locale of ["en", "uk"] as const) {
+  test(`the desktop seat's composer asks what Legatus should do, and a project's seat what to do in the project (${locale})`, async () => {
+    setLocale(locale);
+    try {
+      seatStatus = { seat: activeSeat(), pending: null, exists: true };
+      const legatus = mount([{ ...orchestratorFile, project: "legatus:install-1" }]);
+      await settle();
+      flushSync(() => undefined);
+      expect((legatus.querySelector("textarea") as HTMLTextAreaElement).placeholder).toBe(locale === "uk" ? "що має зробити Легат?" : "what should Legatus get done?");
+      const project = mount([orchestratorFile]);
+      await settle();
+      flushSync(() => undefined);
+      expect((project.querySelector("textarea") as HTMLTextAreaElement).placeholder).toBe(locale === "uk" ? "що зробити в Atlas?" : "what should get done in Atlas?");
+    } finally {
+      setLocale("en");
+    }
+  });
+}
+
 test("the desktop panel opens an old seat from the single-record read", async () => {
   seatStatus = { seat: activeSeat(), pending: null, exists: true };
   const old = { ...orchestratorFile, project: "atlas-former" };

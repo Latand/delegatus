@@ -2622,6 +2622,7 @@ export const en = {
   "legatus.form.composer.askInParallelHint": "Starts Legatus's parallel self for this one message; Legatus keeps working. Ctrl+Shift+Enter",
   "legatus.form.composer.parallelIdleHint": "The seat is idle; sends this message directly. Ctrl+Shift+Enter",
   "legatus.form.composer.parallelSentDirectly": "Seat idle — sent directly.",
+  "legatus.form.composer.placeholderOrchestrator": "what should Legatus get done?",
   "legatus.form.dash.emptyStartHere": "Start here: Legatus — tell it what should get done.",
   "legatus.form.deputy.chipAria": "Scroll to Legatus's parallel self: {ask}",
   "legatus.form.deputy.participant": "Legatus · parallel self",
