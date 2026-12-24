@@ -109,6 +109,16 @@ export function tableForBoundWork(lookup: PipelineRoleLookup | null | undefined,
   };
 }
 
+/** The role table as an edit of a stage that keeps its engine reads it: a row of
+    another engine gives way to the stage's own runtime, as in `takeTableRuntime`. */
+export function tableForHeldEngine(lookup: PipelineRoleLookup | null | undefined, held: EffectivePipelineRole): PipelineRoleLookup | null | undefined {
+  if (!lookup) return lookup;
+  return (...args) => {
+    const row = lookup(...args);
+    return row && row.engine !== held.engine ? { ...row, engine: held.engine, model: held.model, effort: held.effort, serviceTier: undefined } : row;
+  };
+}
+
 function sameRole(left: PipelineStage["effectiveRole"], right: PipelineStage["effectiveRole"]): boolean {
   return (["engine", "model", "effort", "serviceTier", "preferredServiceTier"] as const).every((key) => (left[key] ?? null) === (right[key] ?? null));
 }

@@ -304,6 +304,69 @@ for (const cut of ["restart", "host-death", "limit"] as const) {
   });
 }
 
+/** The stage's host is gone past the grace with no word from it: each pass is one lost host and its rerun. */
+async function loseHost(h: Awaited<ReturnType<typeof runningLane>>, n: number): Promise<void> {
+  h.ports.conversationHostUnavailableSince = async (id) => id === `conversation_stage_${n}` ? new Date(Date.parse(h.ports.now()) - 10 * 60_000).toISOString() : null;
+  for (let pass = 0; pass < 3; pass += 1) await tickPipelines([], h.ports);
+}
+
+for (const [row, order] of Object.entries(ORDERS)) {
+  test(`a read-only stage whose host was lost runs again on its own runtime after the ${row}'s row changed; the next fresh round reads the table`, async () => {
+    const h = await runningLane();
+    order(NAMED);
+    await loseHost(h, 1);
+    await loseHost(h, 2);
+    expect(h.launches).toEqual([OLD, OLD, OLD]);
+    expect(attemptsOf("build").map((attempt) => attempt.state)).toEqual(["failed", "failed", "running"]);
+    expect(attemptsOf("build")[0]!.error).toContain("the read-only stage runs again on the same head");
+    await h.settle(3);
+    await h.settle(4, "fail");
+    expect(h.launches.slice(3)).toEqual([NAMED, NAMED]);
+  });
+}
+
+test("a rerun after a lost host takes the override accepted for the next attempt, and the rest from the work it repeats", async () => {
+  const h = await runningLane();
+  ORDERS.project(NAMED);
+  expect((await patchPipeline(h.id, { action: "override-stage", stageId: "build", effort: "low" }, h.ports)).error).toBeUndefined();
+  await loseHost(h, 1);
+  expect(h.launches).toEqual([OLD, { ...OLD, effort: "low" }]);
+});
+
+test("a rerun of a Claude stage after a lost host keeps its account", async () => {
+  changeRoleMapping({ builder: { config: NAMED } }, {});
+  const h = await runningLane();
+  await loseHost(h, 1);
+  expect(h.launches).toEqual([NAMED, NAMED]);
+  expect(attemptsOf("build")[1]).toMatchObject({ accountId: "account-a", claudeAccountKept: "account-a" });
+});
+
+/* The stage's engine is held by name, or by a named model, while its row moves to another engine. */
+for (const [held, first] of Object.entries({ engine: { engine: "claude" }, model: { model: "opus" } })) {
+  test(`a planned stage held by its ${held} takes a later effort override after its row moved to another engine`, async () => {
+    const h = harness();
+    changeRoleMapping({ builder: { config: NAMED } }, {});
+    const id = await create(h.ports, [{ id: "first" }, { id: "second" }]);
+    const override = (fields: object) => patchPipeline(id, { action: "override-stage", stageId: "second", ...fields } as never, h.ports);
+    expect((await override(first)).error).toBeUndefined();
+    changeRoleMapping({ builder: { config: NEW } }, {});
+    expect((await override({ effort: "low" })).error).toBeUndefined();
+    expect(namedStageRuntime(stageOf("second"))).toEqual({ engine: true, model: held === "model", effort: true });
+    await h.settle(1);
+    expect(h.launches).toEqual([NAMED, { ...NAMED, effort: "low" }]);
+  });
+}
+
+test("an override that replaces what held the engine reads the row again", async () => {
+  const h = harness();
+  changeRoleMapping({ builder: { config: NAMED } }, {});
+  const id = await create(h.ports, [{ id: "first" }, { id: "second", model: "opus" }]);
+  changeRoleMapping({ builder: { config: NEW } }, {});
+  expect((await patchPipeline(id, { action: "override-stage", stageId: "second", model: OLD.model }, h.ports)).error).toBeUndefined();
+  await h.settle(1);
+  expect(h.launches[1]).toEqual({ ...NEW, model: OLD.model });
+});
+
 for (const [row, order] of Object.entries(ORDERS)) {
   test(`a draft starts by the engine the ${row}'s row names now, not by the one it was planned on`, async () => {
     const h = harness();

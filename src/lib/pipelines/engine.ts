@@ -187,7 +187,7 @@ import { createStageInputExec } from "./stageInputExec";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { acceptedSkipInputHead, renderStagePrompt } from "./prompts";
 import { resolveStageTestGuidance } from "./testGuidance";
-import { takeTableRuntime, tableForBoundWork } from "./tableRuntime";
+import { namedStageRuntime, takeTableRuntime, tableForBoundWork, tableForHeldEngine } from "./tableRuntime";
 import { PIPELINE_ROLE_IDS, pipelineRoleLookup, resolvePipelineRole, stageRuntimeIsExplicit, validatePipelineRoleParams, type PipelineRoleLookup } from "./roles";
 import { isReadOnlyLockedRole } from "@/lib/roles/locks";
 import { stageMemoryForLaunch } from "@/lib/memory/roleStage";
@@ -8109,7 +8109,9 @@ async function waitForMemory(pipeline: Pipeline, stage: PipelineStage, attempt: 
  * A review, critique or verify stage that never answered produced no finding,
  * so its fail edge has nothing to route: firing it hands the builder an empty
  * failure. The stage cannot have changed the worktree, so it simply runs again
- * on the head it was bound to, as a fresh attempt with the same input. Bounded
+ * on the head it was bound to, as a fresh attempt with the same input. That
+ * attempt is reserved here, so it keeps the runtime of the work it repeats and
+ * takes only an accepted override, never a role row changed since. Bounded
  * by consecutive host losses of the same stage; past that the ordinary routing
  * applies, because a host that keeps dying is not a deploy.
  */
@@ -8135,6 +8137,8 @@ async function rerunHostLostReadOnlyStage(
   pipeline.state = "running";
   pipeline.stateDetail = attempt.error;
   setCursorState(pipeline, stage.id, "pending");
+  const rerun = await newAttempt(pipeline, stage, ports.now());
+  if (rerun) keepClaudeAccount(attempt, rerun);
   return true;
 }
 
@@ -20543,7 +20547,12 @@ async function applyPipelinePatch(
            the stage names comes from that work, so neither a switch now nor its
            recovery moves it to what the table says today. */
         const working = live && !resetRuntime && !["passed", "failed", "skipped"].includes(live.state) && !startsOnRoleTable(live);
-        const roleLookup = working ? tableForBoundWork(ports.roleLookup, runtimeOfWork(live, ports), req.engine ?? target.engine) : ports.roleLookup;
+        const table = working ? tableForBoundWork(ports.roleLookup, runtimeOfWork(live, ports), req.engine ?? target.engine) : ports.roleLookup;
+        /* What still names the stage's engine once this request is applied. A row
+           moved to another engine has no model for it, so the stage's own stands. */
+        const holdsEngine = !resetRuntime && (req.engine !== undefined ? req.engine === target.effectiveRole.engine
+          : namedStageRuntime({ ...target, ...(req.model !== undefined ? { model: undefined } : {}), ...(req.runtime !== undefined ? { runtime: undefined } : {}) }).engine);
+        const roleLookup = holdsEngine ? tableForHeldEngine(table, target.effectiveRole) : table;
         const resolved = resolvePipelineRole(
           {
             role: roleRef,
