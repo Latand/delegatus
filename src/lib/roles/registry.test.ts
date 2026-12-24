@@ -338,17 +338,18 @@ test("the visual-critic preset is read-only on Opus and judges only rendered fra
   expect(resolved.value.definition.name).toBe("Visual critic");
 });
 
-/* Visual judgement runs on Claude, never Codex: spawn_agent takes an edited
-   Claude runtime and refuses a Codex one. */
-test("spawning a visual critic takes a Claude runtime and refuses Codex", () => {
+test("the visual critic defaults to Claude and accepts every supported engine", () => {
   const plain = resolveSpawnRole({ role: "visual-critic" });
   if (!plain.ok) throw new Error(plain.error);
   expect(plain.value?.config).toEqual({ engine: "claude", model: "opus", effort: "high" });
   const edited = resolveSpawnRole({ role: "visual-critic", model: "fable", effort: "max" });
   if (!edited.ok) throw new Error(edited.error);
   expect(edited.value?.config).toEqual({ engine: "claude", model: "fable", effort: "max" });
-  expect(resolveSpawnRole({ role: "visual-critic", engine: "codex", model: "gpt-6.1-sol", effort: "high" })).toEqual({ ok: false, error: "visual-critic runs on claude only" });
-  expect(resolveRole("visual-critic", {}, { engine: "codex", model: "gpt-6.1-sol" })).toEqual({ ok: false, error: "visual-critic runs on claude only" });
+  expect(resolveSpawnRole({ role: "visual-critic", engine: "codex" })).toMatchObject({
+    ok: true, value: { config: { engine: "codex", model: "gpt-6.1-sol", effort: "high" }, explicitRuntime: true },
+  });
+  expect(resolveSpawnRole({ role: "visual-critic", engine: "antigravity" })).toMatchObject({ ok: true, value: { config: { engine: "antigravity" } } });
+  expect(resolveRole("visual-critic", {}, { engine: "codex", model: "opus" }).ok).toBe(false);
   const architect = resolveSpawnRole({ role: "architect", engine: "codex", model: "gpt-6.1-sol" });
   expect(architect.ok && architect.value?.config.engine).toBe("codex");
 });

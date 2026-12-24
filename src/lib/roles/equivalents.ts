@@ -22,11 +22,10 @@ import {
   CODEX_TERRA_MODEL,
 } from "@/lib/agent/models";
 
-import { lockedEngine } from "./locks";
 import type { RoleConfig, RoleEngine, RoleId, RoleVariantId } from "./types";
 
 /** One row of the agent mapping: a role, or one of its variants. */
-export type EquivalentRow = { roleId: RoleId; variant?: RoleVariantId };
+export type EquivalentRow = { roleId: RoleId; engineLock?: RoleEngine; variant?: RoleVariantId };
 
 // GPT-6 Luna misses details a fix or a cleanup needs, so it lands one tier up.
 const CODEX_TO_CLAUDE: Record<string, string> = {
@@ -135,11 +134,11 @@ export function equivalentModel(model: string, engine: RoleEngine): string {
 
 /** `config` moved onto `engine`: the row's approved runtime there, else the
     equivalent model and a clamped effort. A row locked to another engine
-    (ROLE_ENGINE_LOCKS) stays where it is. The memory cap does not depend on
+    stays where it is. The memory cap does not depend on
     the engine, so it moves with the row. */
 export function equivalentConfig(config: RoleConfig, engine: RoleEngine, row?: EquivalentRow): RoleConfig {
   if (config.engine === engine) return config;
-  const locked = lockedEngine(row?.roleId);
+  const locked = row?.engineLock;
   if (locked && locked !== engine) return config;
   const memory = config.agentMemoryMaxBytes != null ? { agentMemoryMaxBytes: config.agentMemoryMaxBytes } : {};
   const target = row ? ROW_TARGETS[engine][rowKey(row)] : undefined;
