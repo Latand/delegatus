@@ -204,7 +204,7 @@ import { matchesShortId, resolveShortId, shortId } from "@/lib/shortIds";
 import { pipelineStageRuntimeProfile, type PipelineStageRuntimeProfile } from "./stageSandbox";
 import { pipelineValidationError, type PipelineValidationViolation } from "./validation";
 import { firstRunsElsewhere, TASK_RUNS_ELSEWHERE } from "@/lib/links/linked";
-import { parkedCodexRefusal, parkedProviderError, pipelineAttemptMayBeWorking, pipelineAttemptReleased, pipelineHostHasLiveWork, pipelinePublicationHoldsHost, providerRecoveryTurnMatches, stageLaunchMatches } from "./hostRetirement";
+import { parkedCodexRefusal, parkedProviderError, runningCodexRefusal, pipelineAttemptMayBeWorking, pipelineAttemptReleased, pipelineHostHasLiveWork, pipelinePublicationHoldsHost, providerRecoveryTurnMatches, stageLaunchMatches } from "./hostRetirement";
 import { recordedAttemptReceipts, recordedHostHeld } from "@/lib/recordedChecks/store";
 import { recordedReportReceipts } from "@/lib/recordedChecks/reportGate";
 import { pipelineRecordRevalidator } from "./revalidation";
@@ -4830,6 +4830,7 @@ async function recoverProviderCut(
 
 /** An absent registry resident does not establish that a recorded pane exited. */
 async function stopStageForRecovery(target: PipelineStageHostRef, ports: PipelinePorts, options?: { onlyIfIdle: true;
+  operationId?: string; requireIdleEvidence?: true; expectedSessionId?: string; admissionGuard?: () => Promise<boolean>;
   providerRecovery?: import("@/lib/runtime/contracts").RuntimeProviderRecoveryRef }): Promise<PipelineStageStopResult> {
   const stopped = await ports.stopStageAgent(target, options?.onlyIfIdle ? options : { ...options, automatic: true });
   if (stopped.outcome !== "not-running" || !target.paneId) return stopped;
@@ -4983,15 +4984,24 @@ async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attemp
   if (!await confirmProviderCut()) return true;
   // The retirement callback validates the durable attempt independently.
   if (providerLimit) await persist();
-  const stopped = await stopStageForRecovery({ stageId: stage.id, attempt: attempt.n, launchId: attempt.launchId,
-    conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: attempt.paneId }, ports, providerLimit ? {
+  const host = { stageId: stage.id, attempt: attempt.n, launchId: attempt.launchId,
+    conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: attempt.paneId };
+  // The runtime admits a running refusal's stop only for its recorded launch.
+  // One owned operation per host reconciles a slow exit across passes.
+  const refusalOwnership = runningCodexRefusal(attempt) && host.launchId && attempt.sessionId && host.conversationId && host.agentPath
+    ? { operationId: terminalIdleStopKey(host), requireIdleEvidence: true as const, expectedSessionId: attempt.sessionId,
+      admissionGuard: providerCutAdmissionGuard(pipeline, attempt, host, ports, "running") } : null;
+  const stopped = await stopStageForRecovery(host, ports, providerLimit ? {
       onlyIfIdle: true, providerRecovery: { pipelineId: pipeline.id, stageId: stage.id, attempt: attempt.n,
-        turnTs: attempt.providerWait?.turnTs ?? 0, controlGeneration: pipeline.controlGeneration ?? null },
+        turnTs: attempt.providerWait?.turnTs ?? 0, controlGeneration: pipeline.controlGeneration ?? null,
+        ...(refusalOwnership ? { launchId: host.launchId! } : {}) },
+      ...refusalOwnership,
     } : undefined);
   if (!["stopped", "not-running"].includes(stopped.outcome)) {
     const now = ports.now();
     if (stopped.outcome === "unresolved") rememberUnresolvedTermination(attempt, stopped, now);
-    const stopReason = redactBounded("error" in stopped ? stopped.error : stopped.outcome, 300);
+    const stopReason = redactBounded("error" in stopped ? stopped.error
+      : "detail" in stopped && stopped.detail ? `${stopped.outcome} (${stopped.detail})` : stopped.outcome, 300);
     const reason = `stage recovery after ${condition.label} could not terminate its recorded host: ${stopReason}`;
     if (stopped.outcome === "unresolved" || bookControllerWaitRound(attempt, now, now, ports,
       { budgetMs: SPAWN_HOST_WAIT_BUDGET_MS, retryMaxMs: SPAWN_HOST_RETRY_MAX_MS }) === "exhausted") {
@@ -14708,26 +14718,28 @@ function idleStopMatchesAttempt(binding: IdleStopBinding, target: PipelineStageH
     && binding.sessionKey.engine === attempt.effectiveRole.engine && binding.sessionKey.sessionId === attempt.sessionId);
 }
 
-/** Revalidate the exact parked provider cut after every yielding admission read.
+/** Revalidate the exact provider cut after every yielding admission read: a
+ * parked refusal keeps its decision, a running one keeps its unanswered wait.
  * Runtime actuation still independently checks the current writer and idle row. */
-function parkedProviderAdmissionGuard(pipeline: Pipeline, attempt: PipelineStageAttempt, target: PipelineStageHostRef,
-  ports: PipelinePorts): () => Promise<boolean> {
+function providerCutAdmissionGuard(pipeline: Pipeline, attempt: PipelineStageAttempt, target: PipelineStageHostRef,
+  ports: PipelinePorts, mode: "parked" | "running"): () => Promise<boolean> {
   const conversationId = target.conversationId!;
   const agentPath = target.agentPath!;
   const providerWait = attempt.providerWait!;
+  const cutHeld = () => currentAttempt(pipeline, target.stageId) === attempt && attempt.providerWait === providerWait
+    && (mode === "parked" ? pipeline.stateDetail === attempt.error
+      : pipeline.state === "running" && runningCodexRefusal(attempt));
   return async () => {
     if (!ports.sourcePathAllowed(agentPath) || ports.conversationRegistered?.(conversationId) === false
       || ports.conversationDeliveryOutstanding?.(conversationId) !== false || recordedHostHeld(conversationId)
       || await ports.conversationAgentActive(conversationId) === true
-      || pipeline.cursor?.stageId !== target.stageId || pipeline.cursor.state !== "running"
-      || currentAttempt(pipeline, target.stageId) !== attempt || pipeline.stateDetail !== attempt.error) return false;
+      || pipeline.cursor?.stageId !== target.stageId || pipeline.cursor.state !== "running" || !cutHeld()) return false;
     const latest = await ports.durableTurnEvidence(attempt.effectiveRole.engine, agentPath, undefined,
       attemptEvidenceFloor(attempt), undefined, providerWait.turnTs);
     if (await ports.conversationAgentActive(conversationId) === true) return false;
     return ports.sourcePathAllowed(agentPath) && ports.conversationRegistered?.(conversationId) !== false
       && ports.conversationDeliveryOutstanding?.(conversationId) === false && !recordedHostHeld(conversationId)
-      && pipeline.cursor?.stageId === target.stageId && pipeline.cursor.state === "running"
-      && currentAttempt(pipeline, target.stageId) === attempt && pipeline.stateDetail === attempt.error
+      && pipeline.cursor?.stageId === target.stageId && pipeline.cursor.state === "running" && cutHeld()
       && stageTurnEvidenceCurrent(latest) === true
       && !(latest?.requestedCutOpen === false && latest.terminalProviderMessage?.ts === providerWait.turnTs)
       && providerRecoveryTurnMatches(attempt, latest, unixMs(ports.now()));
@@ -14795,7 +14807,7 @@ async function retireParkedRefusalHost(pipeline: Pipeline, attempt: PipelineStag
   const providerRecovery = { pipelineId: pipeline.id, stageId: target.stageId, attempt: target.attempt,
     turnTs: providerWait.turnTs, controlGeneration: pipeline.controlGeneration ?? null, launchId: target.launchId,
     sessionId, transcriptPath: agentPath };
-  const admissionGuard = parkedProviderAdmissionGuard(pipeline, attempt, target, ports);
+  const admissionGuard = providerCutAdmissionGuard(pipeline, attempt, target, ports, "parked");
   return await ports.stopStageAgent(target, { onlyIfIdle: true, requireIdleEvidence: true, expectedSessionId: sessionId,
     operationId, providerRecovery, admissionGuard });
 }
@@ -18433,7 +18445,7 @@ async function releaseParkedProviderHost(
     providerRecovery: { pipelineId: pipeline.id, stageId: stage.id, attempt: n,
       turnTs: providerWait.turnTs, controlGeneration: pipeline.controlGeneration ?? null,
       ...(parkedRefusal ? { launchId: launchId! } : {}) },
-    ...(parkedRefusal ? { admissionGuard: parkedProviderAdmissionGuard(pipeline, attempt, target, ports) } : {}),
+    ...(parkedRefusal ? { admissionGuard: providerCutAdmissionGuard(pipeline, attempt, target, ports, "parked") } : {}),
   });
   if (stopped.outcome === "unresolved") {
     rememberUnresolvedTermination(attempt, stopped, ports.now());
