@@ -12,8 +12,8 @@ import { ROLE_IDS } from "@/lib/roles/types";
 import { roleIsClean } from "../eligibility";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { swarmRulesForRole } from "../swarmPack";
-import { archivedRule, legacyDecisionPairs, mergeSurvivor, lettersAndDigits, mergedDecisionProvenance, operatorAccepted, scopeChars,
-  coversReach, heldBack, operatorHeld, operatorWordDate, ruleExpired, sameRule, withoutConflict } from "../roleConsolidate";
+import { archivedRule, legacyDecisionPairs, mergeSurvivor, lettersAndDigits, mergedDecisionProvenance, scopeChars,
+  coveredThrough, coversReach, heldBack, operatorHeld, operatorWordDate, ruleExpired, sameRule, withoutConflict } from "../roleConsolidate";
 import { ruleEnd, taskIdentifier } from "../roleStage";
 import { assertGenericRule, problemInput } from "../roleProblems";
 import { canonicalScope, joinMovedScopes, newRuleId, refreshLessonKnownValues, lessonKnownValuesFile, roleMemoryCollection, recoverCuratorWording, RoleMemoryRefusal, versionedRule, rulePrivacyHints } from "../roleStore";
@@ -180,13 +180,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     const placeholders: Record<string, string> = {};
     const requireCuratorEdit = (rule: RoleMemoryRule) => {
       if (rule.keptByOperatorAt) refuse("CURATE_KEPT", "the operator returned this rule; keep it whole and active");
-      if (operatorAccepted(rule)) refuse("CURATE_DECISION", "keep the operator decision active and whole; only the operator's word changes it");
-    };
-    // Its text, its level and its parts are the operator's too, including
-    // guidance taken from their messages.
-    const requireLesson = (rule: RoleMemoryRule) => {
-      requireCuratorEdit(rule);
-      if (operatorHeld(rule)) refuse("CURATE_DECISION", "the operator's rule keeps its words and its level; only the operator's word changes either");
+      if (operatorHeld(rule)) refuse("CURATE_DECISION", "keep the operator decision active and whole, with its words and its level; only the operator's word changes it");
     };
     const dispose = (id: string, protectedOperation = false) => {
       const rule = get(id);
@@ -246,7 +240,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       before.set(id, restored); work.set(id, { ...restored, scope: canonicalScope(row.scope), state: "active", sweepReviewedAt: undefined, reason: undefined, mergedInto: undefined, mergedAt: undefined, against: undefined, where: undefined }); touched.add(id);
     }
     for (const item of input.rewrite ?? []) {
-      const rule = get(item.id); requireLesson(rule); note(item.note);
+      const rule = get(item.id); requireCuratorEdit(rule); note(item.note);
       if (touched.has(item.id)) refuse("CURATE_PARTITION", "a rule has two text edits");
       work.set(item.id, { ...work.get(item.id)!, ...text(item.rule, item.why ?? rule.why), note: item.note }); touched.add(item.id);
     }
@@ -258,12 +252,12 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     };
     const moved = new Set<string>();
     for (const item of input.move ?? []) {
-      const rule = get(item.id); requireLesson(rule); target(item.to); note(item.note);
+      const rule = get(item.id); requireCuratorEdit(rule); target(item.to); note(item.note);
       if (moved.has(item.id) || dispositions.has(item.id)) refuse("CURATE_PARTITION", "a rule has two moves");
       work.set(item.id, { ...work.get(item.id)!, scope: item.to, movedFrom: rule.scope, note: note(item.note) }); moved.add(item.id); touched.add(item.id);
     }
     for (const item of input.split ?? []) {
-      const rule = dispose(item.id, true); requireLesson(rule); requireUncovered(item.id); note(item.note);
+      const rule = dispose(item.id, true); requireCuratorEdit(rule); requireUncovered(item.id); note(item.note);
       if (moved.has(item.id) || (input.rewrite ?? []).some(edit => edit.id === item.id) || item.parts.length < 2) refuse("CURATE_PARTITION", "split needs at least two parts and one source disposition");
       item.parts.forEach((part, index) => {
         target(part.to);
@@ -426,9 +420,21 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       const rule = active(item.id), until = ruleEnd(item.until, now); note(item.note);
       if (rule.keptByOperatorAt) refuse("CURATE_KEPT", "the operator returned this rule; keep it whole and active");
       if (rule.expiresAt && rule.expiresAt !== until) refuse("CURATE_TEMPORARY", "this rule already has an end date");
-      const covers = [...new Set((item.covers ?? []).map(id => active(id).id))];
+      // The answer adopted in this call is the evidence for its end. An earlier
+      // rule of the operator's has none here.
+      if (operatorHeld(rule) && rule.expiresAt !== until && !created.has(rule.id)) {
+        refuse("CURATE_DECISION", "only the operator's word ends their rule; keep it, or report it beside the rule it opposes with conflict {ids, note, statement, evidence}");
+      }
+      // A rule that left for this one in the same call would never come back.
+      if ([...dispositions].some(id => {
+        const left = work.get(id)!;
+        return before.get(id)!.state === "active" && (left.mergedInto === rule.id || left.against === rule.id) && left.expiresAt !== until && !ruleExpired(left, now!);
+      })) {
+        refuse("CURATE_TEMPORARY", "a temporary rule never takes the place of a lasting one; keep that rule active and name it in covers");
+      }
+      const covers = [...new Set((item.covers ?? []).flatMap(id => coveredThrough(active(id), now!, source).map(row => row.id)))];
       for (const id of covers) {
-        const standing = work.get(id)!;
+        const standing = active(id);
         if (id === rule.id || standing.scope !== rule.scope || coversReach(standing, rule.id, source)) refuse("CURATE_TEMPORARY", "a temporary rule covers another rule of its own scope");
         const older = operatorWordDate(standing, source, decisionWordDate), word = operatorWordDate(rule, source, decisionWordDate);
         if (older && !(word && word > older)) refuse("CURATE_DECISION", "only a newer operator word can stand in for an operator's rule");
@@ -491,7 +497,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       }
       const rules = ids.map(id => work.get(id)!);
       if (scopeChars(rules) > ROLE_MEMORY_BOUND) {
-        const protectedOverflow = rules.every(rule => operatorAccepted(rule) || rule.keptByOperatorAt);
+        const protectedOverflow = rules.every(operatorHeld);
         if (!protectedOverflow) refuse("CURATE_BOUND", "the resulting scope exceeds its character bound");
       }
       orders.set(item.scope, ids.slice().reverse());
@@ -509,7 +515,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         // A restore replays stored operator guidance, including wording which
         // predates the current authoring checks. Validate newly written text.
         const prior = before.get(id);
-        const replay = prior?.state === "archived" && (operatorAccepted(prior) || prior.keptByOperatorAt)
+        const replay = prior?.state === "archived" && operatorHeld(prior)
           && prior.rule === rule.rule && canonicalScope(prior.scope) === rule.scope;
         if (!replay) assertGenericRule(rule.rule, scopeKind(rule.scope));
       }

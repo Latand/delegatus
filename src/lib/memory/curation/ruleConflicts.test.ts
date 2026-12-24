@@ -2,6 +2,9 @@ import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { insertSeatRound } from "@/lib/prototypeReview/seatRounds";
+import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
+import { retainRules } from "../roleConsolidate";
 import { memoryProblemSignals } from "../roleProblems";
 import { leaveLessonForSeat } from "../roleStage";
 import { learnedRulesSnapshot, projectScope, projectView, restoreRule, roleMemoryCollection, roleScope } from "../roleStore";
@@ -50,6 +53,17 @@ const lesson = (text: string, said: number, scope = SCOPE) => put(text, said, {}
 /** A rule the operator settled on a form. */
 const decided = (text: string, said: number, scope = SCOPE) => put(text, said, { wordAt: day(said),
   source: { origin: "decision", project: PROJECT, reviewId: `pr_${String(made).padStart(32, "0")}`, author: "typed" } as never }, scope);
+/** A rule the operator gave in a message; no form stands behind it. */
+const told = (text: string, said: number) => put(text, said, { wordAt: day(said),
+  source: { origin: "decision", project: PROJECT, messageRef: `send-${made}`, author: "typed", roleId: null, fixRound: false } });
+/** The operator's form answer, waiting for a pass to adopt it. */
+function answered(comment: string, said: number): string {
+  const id = `pr_${"0".repeat(31)}1`;
+  insertSeatRound({ id, project: PROJECT, taskId: null, title: "Where reports go", createdAt: day(said), source: { conversationId: null }, publicationKey: "reports-form", inputDigest: "fixture", variants: [], questions: [],
+    decision: { at: day(said), revision: 1, chosen: [], answers: [], comment, decidedBy: { kind: "operator" } } } as unknown as PrototypeReviewRound);
+  return id;
+}
+const block = (now = at(30)) => learnedRulesSnapshot(PROJECT, "builder", Infinity, undefined, now).block;
 const pass = () => claimPass({ project: PROJECT, repoDir: root, now: START + 10 * DAY })!;
 const plan = (edits: Partial<CurationApply>, order: string[], scope = SCOPE): CurationApply => {
   const held = roleMemoryCollection()!.get(`s:${scope}`);
@@ -269,10 +283,17 @@ test("an operator answer that keeps both in their own situations frees the held 
 });
 
 test("a temporary word gets an end, covers the standing rule until then, and leaves it whole", () => {
-  const standing = decided(ALWAYS, 0), passing = decided(NEVER, 4), later = lesson("Keep reports of this week on the task alone.", 9);
-  const p = pass(), until = day(14);
-  expect(refusal(() => applyCuration(p, plan({ temporary: [{ id: later, until, covers: [standing], note }] }, [standing, passing, later]), at(1)))).toMatchObject({ code: "CURATE_DECISION" });
-  applyCuration(p, plan({ temporary: [{ id: passing, until, covers: [standing], note }] }, [standing, passing, later]), at(2));
+  const words = "Only until the release, keep reports on the task", form = answered(words, 9.9);
+  const standing = decided(ALWAYS, 0), later = lesson("Keep reports of this week on the task alone.", 9);
+  const p = pass(), until = day(14), passing = p.decisionEvidence!.find(ref => "reviewId" in ref && ref.reviewId === form)!.id;
+  const adoptDecision = [{ evidence: passing, quote: words, to: SCOPE, rule: NEVER, why, note }];
+  expect(refusal(() => applyCuration(p, plan({ temporary: [{ id: later, until, covers: [standing], note }] }, [standing, later]), at(1)))).toMatchObject({ code: "CURATE_DECISION" });
+  // The standing rule cannot leave for a rule that ends.
+  for (const edits of [
+    { archive: [{ id: standing, reason: "contradicted" as const, against: passing, note }] },
+    { merge: [{ into: passing, from: [standing], rule: NEVER, note }] },
+  ]) expect(refusal(() => applyCuration(p, plan({ adoptDecision, ...edits, temporary: [{ id: passing, until, note }] }, [passing, later]), at(1)))).toMatchObject({ code: "CURATE_TEMPORARY" });
+  applyCuration(p, plan({ adoptDecision, temporary: [{ id: `decision:${passing}`, until, covers: [standing], note }] }, [standing, passing, later]), at(2));
   expect(given(day(12))).toEqual([passing, later].sort());
   expect(given(day(14))).toEqual([standing, later].sort());
   expect(rule(standing)).toMatchObject({ state: "active", rule: ALWAYS });
@@ -282,6 +303,93 @@ test("a temporary word gets an end, covers the standing rule until then, and lea
   // Ended, it can leave the list like any stale rule.
   applyCuration(p, plan({ archive: [{ id: passing, reason: "stale", note }] }, [standing, later]), day(15));
   expect(given(day(16))).toEqual([standing, later].sort());
+});
+
+test("the curator cannot give an earlier operator's rule an end; a lesson can take one", () => {
+  const form = decided(ALWAYS, 0), message = told(NEVER, 2), own = lesson("Close the finished task before writing its report.", 3);
+  const p = pass(), until = day(14), revision = roleMemoryCollection()!.revision(), all = [form, message, own];
+  for (const id of [form, message]) {
+    const before = rule(id);
+    expect(refusal(() => applyCuration(p, plan({ temporary: [{ id, until, note }] }, all), at(1)))).toMatchObject({ code: "CURATE_DECISION" });
+    expect(rule(id)).toEqual(before);
+  }
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+  applyCuration(p, plan({ temporary: [{ id: own, until, note }] }, all), at(2));
+  expect(rule(own).expiresAt).toBe(until);
+  expect(given(day(15))).toEqual([form, message].sort());
+});
+
+test("an exception the curator puts over another also covers its standing rule", () => {
+  const standing = lesson(ALWAYS, 0), first = lesson(NEVER, 2), longer = lesson("Keep every report on the task until the release is out.", 4);
+  const p = pass(), all = [standing, first, longer];
+  applyCuration(p, plan({ temporary: [{ id: first, until: day(12), covers: [standing], note }] }, all), at(1));
+  applyCuration(p, plan({ temporary: [{ id: longer, until: day(14), covers: [first], note }] }, all), at(2));
+  for (const n of [11, 13]) expect(given(day(n))).toEqual([longer]);
+  expect(given(day(14))).toEqual([standing]);
+});
+
+test("a rule from the operator's message is as protected as one from a form", () => {
+  const word = told(ALWAYS, 0), own = lesson("Send finished reports to the channel of the project.", 6);
+  const p = pass(), revision = roleMemoryCollection()!.revision(), before = rule(word);
+  const role = roleScope(PROJECT, "builder"), moved = plan({ move: [{ id: word, to: role, note }] }, [own]);
+  moved.scopes.push({ scope: role, revision: 0, order: [word] });
+  const edits: CurationApply[] = [
+    ...(["stale", "task-specific", "budget"] as const).map(reason => plan({ archive: [{ id: word, reason, note }] }, [own])),
+    ...(["duplicate", "contradicted"] as const).map(reason => plan({ archive: [{ id: word, reason, against: own, note }] }, [own])),
+    plan({ problem: [{ id: word, note, ...report }] }, [own]),
+    plan({ rewrite: [{ id: word, rule: NEVER, note }] }, [word, own]),
+    plan({ merge: [{ into: own, from: [word], rule: NEVER, note }] }, [own]),
+    moved,
+  ];
+  for (const edit of edits) expect(refusal(() => applyCuration(p, edit, at(1)))).toMatchObject({ code: "CURATE_DECISION" });
+  const seat = { project: PROJECT, conversationId: "fixture-seat" };
+  expect(refusal(() => leaveLessonForSeat(seat, { rewrite: { id: word, rule: NEVER, why } }, at(1)))).toMatchObject({ code: "RULE_OPERATOR_DECISION" });
+  expect(rule(word)).toEqual(before);
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+  // Without a curator the emergency eviction takes the lesson, never the word.
+  const spare = lesson("Read the migration notes before changing a table.", 8);
+  expect(retainRules([word, own, spare].map(rule), at(2), new Set(), 10).active.map(row => row.id)).toEqual([word, spare]);
+});
+
+test("a lesson that takes in the operator's message rule carries its mark, date and protection from then on", () => {
+  const word = told(ALWAYS, 1), own = lesson("Send finished reports to the channel of the project.", 6);
+  const p = pass();
+  applyCuration(p, plan({ merge: [{ into: own, from: [word], rule: ALWAYS, note }] }, [own]), at(1));
+  const kept = () => {
+    expect(block()).toContain(`- [${own}] ${day(1).slice(0, 10)}* ${ALWAYS}`);
+    const revision = roleMemoryCollection()!.revision();
+    for (const edits of [{ archive: [{ id: own, reason: "stale" as const, note }] }, { rewrite: [{ id: own, rule: NEVER, note }] }]) {
+      expect(refusal(() => applyCuration(p, plan(edits, "archive" in edits ? [] : [own]), at(5)))).toMatchObject({ code: "CURATE_DECISION" });
+    }
+    expect(roleMemoryCollection()!.revision()).toBe(revision);
+  };
+  expect(rule(own).acceptedDecisionIds).toEqual([word]);
+  kept();
+  applyCuration(p, plan({}, [own]), at(6));
+  kept();
+  const said = "From now on keep the reports on the task";
+  leaveLessonForSeat({ project: PROJECT, conversationId: "fixture-seat" }, { lesson: { scope: "project", rule: NEVER, why, replaces: own }, operatorQuote: said }, at(9),
+    () => ({ text: said, at: at(8), messageRef: "fixture-message", conversationId: "fixture-seat" }));
+  expect(rule(own)).toMatchObject({ state: "archived", reason: "contradicted" });
+});
+
+test("an operator's message rule merged before ids were recorded still protects the rule that took it in", () => {
+  const own = lesson(ALWAYS, 6), word = told(ALWAYS, 1), reworded = told(NEVER, 1), other = lesson(NEVER, 5);
+  roleMemoryCollection()!.boundedPatch(8, tx => {
+    const scope = tx.get(`s:${SCOPE}`);
+    if (scope?.kind !== "scope") throw Error("missing scope");
+    tx.put({ ...rule(word), state: "merged", reason: "duplicate", mergedInto: own, mergedAt: day(7) });
+    // An agent had changed this one's words, so they are no longer the operator's.
+    tx.put({ ...rule(reworded), state: "merged", reason: "duplicate", mergedInto: other, mergedAt: day(7), revisedBy: { by: "agent", at: day(3) }, wordingRevision: { by: "agent", at: day(3) } });
+    tx.put({ ...rule(own), mergedFrom: [word] });
+    tx.put({ ...rule(other), mergedFrom: [reworded] });
+    tx.put({ ...scope, active: [own, other] });
+  });
+  expect(block()).toContain(`- [${own}] ${day(1).slice(0, 10)}* ${ALWAYS}`);
+  expect(block()).toContain(`- [${other}] ${day(5).slice(0, 10)} ${NEVER}`);
+  const p = pass();
+  expect(refusal(() => applyCuration(p, plan({ archive: [{ id: own, reason: "stale", note }] }, [other]), at(1)))).toMatchObject({ code: "CURATE_DECISION" });
+  applyCuration(p, plan({ archive: [{ id: other, reason: "stale", note }] }, [own]), at(1));
 });
 
 test("rules of two projects never merge, and an unconnected pair is left as it is", () => {

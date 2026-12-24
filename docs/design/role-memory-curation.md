@@ -45,7 +45,7 @@ describes the links and dates it uses.
 | --- | --- |
 | Same action, same situation, two operator words | Archives the older as `contradicted` against the newer. The server refuses the reverse. |
 | Two situations | Merges two lessons with `situations`, quoting each condition from the merged text, or keeps two rules joined by `link`. A merge that cannot show every condition is refused. |
-| A temporary word | Gives it an end with `temporary`; the standing rule it covers returns by itself. |
+| A temporary word | Gives it an end with `temporary`; the standing rule it covers returns by itself. An operator's rule takes an end only in the call that adopts it from its evidence. |
 | A lesson against the operator's word | Leaves both and records the pair. Every start says that the operator's word stands above a lesson. |
 | An operator's rule that another level seems to need | Leaves every rule at its level and reports the pair to the seat with `conflict`. |
 | Cannot tell | Leaves both texts and dates and records the pair with `conflict`. |
@@ -65,6 +65,13 @@ and merging therefore have their own guard in `apply.ts`:
 - An operator's rule keeps its words. A merge inside its scope must use the text
   of the operator's newest rule in that merge (`CURATE_DECISION`). The one-time
   recovery of known decision copies is exempt.
+- An operator's rule is a form answer, a message whose wording no agent has
+  changed, a rule returned to the list, or one that carries their quoted word or
+  a merged decision. `operatorHeld` decides this for the curator, a seat's
+  rewrite and the emergency eviction alike. The one-time archive recovery stays
+  limited to form decisions.
+- The curator never ends an earlier operator's rule (`CURATE_DECISION`). A rule
+  never leaves for one that gets an end in the same call (`CURATE_TEMPORARY`).
 
 Merges made before this guard are left as they are.
 

@@ -16,7 +16,7 @@ import { effectiveCurationSetting, readSeatTickSettings, seatTickSettingsPath } 
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature, StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 
 import { appendRule as appendWithPolicy, archivedRule, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, legacyAcceptedRules, pendingCorrection, sameRule, scopeChars,
-  closestRules, coversReach, duplicateRule, withoutConflict, mergeSurvivor, operatorHeld, operatorWordDate, ruleExpired, rulesInForce, wordDate } from "./roleConsolidate";
+  closestRules, coveredThrough, coversReach, duplicateRule, withoutConflict, mergeSurvivor, operatorHeld, operatorWordDate, ruleExpired, rulesInForce, wordDate } from "./roleConsolidate";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
@@ -536,8 +536,9 @@ function settleConflict(tx: RuleTransaction, settled: RoleMemoryRule): RoleMemor
 type RuleWriter = { origin: RuleSource["origin"]; operatorQuote?: OperatorQuote };
 /** Puts `successor` in force over one older rule of its scope. With an end
     date the older rule stays active and is covered until then; otherwise it is
-    archived, naming its successor, and `restoreRule` brings it back. */
-function replaceOlder(tx: RuleTransaction, held: RoleMemoryScopeRow, successor: RoleMemoryRule, olderId: string, writer: RuleWriter, now: string): { successor: RoleMemoryRule; archived: RoleMemoryRule | null } {
+    archived, naming its successor, and `restoreRule` brings it back.
+    `survivorId` is the active rule a repeated text merges into. */
+function replaceOlder(tx: RuleTransaction, held: RoleMemoryScopeRow, successor: RoleMemoryRule, olderId: string, writer: RuleWriter, now: string, survivorId = successor.id): { successor: RoleMemoryRule; archived: RoleMemoryRule | null } {
   const older = held.active.includes(olderId) ? readRuleForWrite(tx, olderId) : null;
   if (!older || older.versionOf || older.state !== "active" || older.id === successor.id) {
     const closest = closestReadableRuleIds(olderId, held.active.filter(id => id !== successor.id));
@@ -546,16 +547,21 @@ function replaceOlder(tx: RuleTransaction, held: RoleMemoryScopeRow, successor: 
   if (sameRule(older.rule, successor.rule)) throw new RoleMemoryRefusal("LESSON_INVALID", "the lesson repeats the rule it replaces");
   if (ruleExpired(successor, now)) throw new RoleMemoryRefusal("LESSON_INVALID", "the replacing rule has already reached its end date");
   const wordAt = writer.operatorQuote?.at ?? (writer.origin === "operator" ? now : undefined);
-  if (operatorHeld(older)) {
-    if (!wordAt) throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", operatorGuidanceRefusal(older, writer.origin === "seat", "replace"));
-    refuseOlderWord(older, wordAt);
+  // A longer exception also keeps out what the older one covered, so the
+  // operator's word is needed for each of those rules.
+  const lookup = (id: string) => tx.get(`r:${id}`);
+  const out = successor.expiresAt ? coveredThrough(older, now, lookup).map(row => row === older ? row : readRuleForWrite(tx, row.id)!) : [older];
+  const guarded = out.filter(operatorHeld);
+  for (const row of guarded) {
+    if (!wordAt) throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", operatorGuidanceRefusal(row, writer.origin === "seat", "replace"));
+    refuseOlderWord(row, wordAt);
   }
   const word = writer.operatorQuote ? { at: writer.operatorQuote.at, quote: writer.operatorQuote }
-    : wordAt && operatorHeld(older) ? { at: wordAt } : undefined;
+    : wordAt && guarded.length ? { at: wordAt } : undefined;
   const inForce: RoleMemoryRule = { ...(wordAt ? settleConflict(tx, successor) : successor), ...(word ? { operatorWord: word } : {}) };
   if (successor.expiresAt) {
-    if (coversReach(older, successor.id, id => tx.get(`r:${id}`))) throw new RoleMemoryRefusal("LESSON_INVALID", "the older rule already stands in for this one until its own end date");
-    return { successor: { ...inForce, covers: [...new Set([...(successor.covers ?? []), older.id])] }, archived: null };
+    if (out.some(row => row.id === survivorId) || coversReach(older, survivorId, lookup)) throw new RoleMemoryRefusal("LESSON_INVALID", "the older rule already stands in for this one until its own end date");
+    return { successor: { ...inForce, covers: [...new Set([...(successor.covers ?? []), ...out.map(row => row.id)])] }, archived: null };
   }
   return { successor: { ...inForce, replaces: [...new Set([...(successor.replaces ?? []), older.id])] },
     archived: { ...archivedRule(settleConflict(tx, older), now, "contradicted"), against: successor.id } };
@@ -678,7 +684,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       // A project seat may amend the operator's guidance on the operator's own
       // quoted word, which the caller verified against a delivered message.
       const seatQuote = input.source.origin === "seat" && input.operatorQuote ? input.operatorQuote : undefined;
-      if ((operatorAccepted(target) || target.keptByOperatorAt) && input.source.origin !== "operator" && !seatQuote) {
+      if (operatorHeld(target) && input.source.origin !== "operator" && !seatQuote) {
         throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", operatorGuidanceRefusal(target, input.source.origin === "seat"));
       }
       if (seatQuote) refuseOlderWord(target, seatQuote.at);
@@ -708,7 +714,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
         ...(lesson.until ? { expiresAt: lesson.until } : {}),
       };
       const { successor: incoming, archived: replaced } = lesson.replaces === undefined ? { successor: drafted, archived: null }
-        : replaceOlder(tx, current, drafted, lesson.replaces, { origin: input.source.origin, operatorQuote: input.operatorQuote }, now);
+        : replaceOlder(tx, current, drafted, lesson.replaces, { origin: input.source.origin, operatorQuote: input.operatorQuote }, now, active.find(row => duplicateRule(row, drafted))?.id);
       const remaining = active.filter(rule => rule.id !== replaced?.id);
       const outcome = appendWithPolicy(remaining, incoming, now, ROLE_MEMORY_BOUND, policyFor(scope));
       for (const changed of outcome.changed) tx.put(changed);
@@ -717,7 +723,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       const survivor = outcome.active.find(entry => entry.id === survivorId);
       if (survivorId !== incoming.id && survivor && lesson.replaces !== undefined) {
         tx.put({ ...survivor, ...(incoming.operatorWord ? { operatorWord: incoming.operatorWord } : {}),
-          ...(replaced ? { replaces: [...new Set([...(survivor.replaces ?? []), replaced.id])] } : { covers: [...new Set([...(survivor.covers ?? []), lesson.replaces])] }) });
+          ...(replaced ? { replaces: [...new Set([...(survivor.replaces ?? []), replaced.id])] } : { covers: [...new Set([...(survivor.covers ?? []), ...(incoming.covers ?? [])])] }) });
       }
       if (replaced) tx.put({ ...replaced, against: survivorId });
       const departed = [...(replaced ? [replaced.id] : []), ...outcome.archived];

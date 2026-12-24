@@ -409,6 +409,12 @@ const acceptedSourceSql = `((json_extract(src.value_json, '$.source.origin')='de
   OR json_type(src.value_json, '$.operatorWord') IS NOT NULL
   OR json_extract(src.value_json, '$.id') IN (SELECT value FROM json_each(?)))`;
 
+/** A row that carries the operator's own word, as `acceptedAtSource` reads it:
+ * a message decision counts too while no agent has changed its wording. The
+ * one-time archive sweep stays limited to form decisions. */
+const operatorSourceSql = `(${acceptedSourceSql} OR (json_extract(src.value_json, '$.source.origin')='decision'
+  AND COALESCE(json_extract(src.value_json, '$.wordingRevision.by'), json_extract(src.value_json, '$.revisedBy.by'), '') <> 'agent'))`;
+
 /** Called under the writer lease. Project only decision IDs from the committed
  * merge graph. Current writes carry their own inherited IDs on the survivor. */
 export function recoverDecisionAncestry(rule: RoleMemoryRule): RoleMemoryRule {
@@ -420,7 +426,7 @@ export function recoverDecisionAncestry(rule: RoleMemoryRule): RoleMemoryRule {
       SELECT src.value_json FROM ancestry CROSS JOIN state_rows src ON src.collection='role_memory' AND src.row_key=ancestry.key
       WHERE src.row_key <> ?
     )
-    SELECT json_extract(src.value_json, '$.id') AS id FROM sources src WHERE ${acceptedSourceSql}
+    SELECT json_extract(src.value_json, '$.id') AS id FROM sources src WHERE ${operatorSourceSql}
     UNION SELECT value AS id FROM sources src, json_each(src.value_json, '$.acceptedDecisionIds')
     ORDER BY id
   `).all(`r:${rule.id}`, `r:${rule.id}`, JSON.stringify(legacyAcceptedRules));

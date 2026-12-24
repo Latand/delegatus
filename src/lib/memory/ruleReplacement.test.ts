@@ -5,9 +5,11 @@ import path from "node:path";
 import { memoryDeliveries, type MemoryEngineStart } from "./deliveryLedger";
 import { chooseSource } from "./fixtures/source";
 import { learnedRulesForLaunchProfile } from "./roleLaunch";
-import { roleSelectionCollection } from "./roleSelection";
+import { memorySelection, prepareRoleSelection, roleSelectionCollection, selectionCandidate } from "./roleSelection";
+import { updatePreferences } from "@/lib/telemetry/store";
+import { swarmRulesForRole } from "./swarmPack";
 import { leaveCorrectionForRole, leaveLessonForConversation, leaveLessonForOperator, leaveLessonForSeat, type LessonAnswerArgs } from "./roleStage";
-import { learnedRulesSnapshot, leaveLessons, projectScope, projectView, recordLessonRequest, restoreRule, revertRule, roleMemoryCollection, roleScope } from "./roleStore";
+import { deleteRule, learnedRulesSnapshot, leaveLessons, projectScope, projectView, recordLessonRequest, restoreRule, revertRule, roleMemoryCollection, roleScope } from "./roleStore";
 import type { OperatorQuote, RoleMemoryRule } from "./roleTypes";
 
 const PROJECT = "replacement-project", OTHER = "another-project";
@@ -210,6 +212,51 @@ test("an exception covers only its own rule, and only from the operator's word w
   expect(given("builder", PROJECT, day(9)).sort()).toEqual([older, other].sort());
 });
 
+const LONGER = "Keep every report on the task until the release is out.";
+const during = (n: number) => given("builder", PROJECT, day(n));
+
+test("an exception that replaces another keeps the standing rule out until its own end", () => {
+  const standing = agent({ rule: OLDER }).id;
+  const first = agent({ rule: NEWER, replaces: standing, until: day(3) }, day(0)).id;
+  const second = agent({ rule: LONGER, replaces: first, until: day(5) }, day(1)).id;
+  for (const n of [2, 4]) expect(during(n)).toEqual([second]);
+  expect(during(5)).toEqual([standing]);
+});
+
+test("an exception over an ended one covers only what it names", () => {
+  const standing = agent({ rule: OLDER }).id;
+  const first = agent({ rule: NEWER, replaces: standing, until: day(1) }, day(0)).id;
+  const second = agent({ rule: LONGER, replaces: first, until: day(5) }, day(2)).id;
+  expect(during(3).sort()).toEqual([standing, second].sort());
+});
+
+test("a repeated text that merges into an active exception takes over the same cover, and never a circle", () => {
+  const standing = agent({ rule: OLDER }).id;
+  const first = agent({ rule: NEWER, replaces: standing, until: day(3) }, day(0)).id;
+  const held = agent({ rule: LONGER, until: day(5) }, day(0)).id;
+  expect(agent({ rule: LONGER, replaces: first, until: day(5) }, day(1)).mergedInto).toBe(held);
+  for (const n of [2, 4]) expect(during(n)).toEqual([held]);
+  expect(during(5)).toEqual([standing]);
+  // The active rule that this text repeats is already covering the one it names.
+  const revision = roleMemoryCollection()!.revision();
+  expect(refusal(() => agent({ rule: NEWER, replaces: held, until: day(3) }, day(1)))).toMatchObject({ code: "LESSON_INVALID" });
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+  expect(during(2)).toEqual([held]);
+});
+
+test("an agent's lesson cannot take over the cover of an operator's rule", () => {
+  const standing = agent({ rule: OLDER }).id;
+  const first = agent({ rule: NEWER, replaces: standing, until: day(3) }, day(0)).id;
+  roleMemoryCollection()!.boundedPatch(1, tx => { tx.put({ ...rule(standing), keptByOperatorAt: day(1) }); });
+  const revision = roleMemoryCollection()!.revision(), quote = "Until the release keep reports on the task";
+  const longer = answer({ rule: LONGER, replaces: first, until: day(5) });
+  expect(refusal(() => agent({ rule: LONGER, replaces: first, until: day(5) }, day(2)))).toMatchObject({ code: "RULE_OPERATOR_DECISION" });
+  expect(refusal(() => seat({ ...longer, operatorQuote: quote }, day(2), spoken(quote, day(0))))).toMatchObject({ code: "OPERATOR_WORD_OLDER" });
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+  const second = seat({ ...longer, operatorQuote: quote }, day(2), spoken(quote, day(2))).id;
+  expect(during(4)).toEqual([second]);
+});
+
 test("repeating an active rule while naming the older one puts that rule in force", () => {
   const older = agent({ rule: OLDER }).id, held = agent({ rule: NEWER }, day(1)).id;
   const repeated = agent({ rule: NEWER, replaces: older }, day(2));
@@ -296,6 +343,86 @@ test("a resumed attempt learns of an exception, and of the standing rule once th
   const ended = (await learnedRulesForLaunchProfile(profile, attempt(2)))!;
   expect(ended.startsWith(during)).toBe(true);
   expect(ended).toContain(`${saved.id} by ${older}`);
+});
+
+/** The rule lines of a block, by id. */
+const lines = (block: string) => Object.fromEntries([...block.matchAll(/^- \[([^\]]+)\] .*$/gmu)].map(found => [found[1], found[0]]));
+const notices = (block: string) => { const all = block.split("\n"); return [...all.slice(1, all.indexOf("")), all.at(-1)]; };
+const SPLIT = "r_00000000000000c1", ADOPTED = "r_00000000000000c2", MERGED = "r_00000000000000c3", SOURCE = "r_00000000000000c4";
+/** Rules whose stored row alone does not say when their word was given or that it is the operator's. */
+function inheritedRules(extra = 0): string {
+  const base = agent({ rule: OLDER }).id;
+  roleMemoryCollection()!.boundedPatch(16 + extra, tx => {
+    const row = rule(base), scope = tx.get(`s:${projectScope(PROJECT)}`);
+    if (scope?.kind !== "scope") throw Error("missing scope");
+    const put = (id: string, text: string, fields: Partial<RoleMemoryRule>) => tx.put({ ...row, id, rule: text, createdAt: day(6), changedAt: day(6), ...fields });
+    const form = { origin: "decision", project: PROJECT, reviewId: "pr_1", author: "typed", roleId: null, fixRound: false } as const;
+    put(SPLIT, "Name the reader of every finished report in its first line.", { splitFrom: base, splitAt: day(6) });
+    put(ADOPTED, "Ask before a finished report leaves this machine.", { source: form });
+    put(SOURCE, UNRELATED, { source: form, wordAt: day(2), state: "merged", reason: "duplicate", mergedInto: MERGED, mergedAt: day(7) });
+    put(MERGED, UNRELATED, { mergedFrom: [SOURCE] });
+    const filler = Array.from({ length: extra }, (_, n) => `r_${(0xd000 + n).toString(16).padStart(16, "0")}`);
+    filler.forEach((id, n) => put(id, `Check sample ${n} ${"\u754c".repeat(270)}`, {}));
+    // Best last: the filler is what a cut block loses first.
+    tx.put({ ...scope, active: [...filler, base, SPLIT, ADOPTED, MERGED] });
+  });
+  return base;
+}
+/** A block as the release before dates stored it. */
+const undated = (block: string) => block.replace(/^(- \[[^\]]+\] )\d{4}-\d{2}-\d{2}\*? /gmu, "$1").split("\n").filter(line => !line.startsWith("Each rule shows")).join("\n");
+
+test.each([["dated", false], ["frozen before the upgrade", true]])("a %s attempt that loses a rule keeps every other line and notice as first given", async (_name, old) => {
+  const base = inheritedRules();
+  setSystemTime(START + 8 * DAY);
+  let first = (await learnedRulesForLaunchProfile(profile, attempt()))!;
+  expect(lines(first)[SPLIT]).toContain(date(0));
+  expect(lines(first)[MERGED]).toContain(`${date(2)}* `);
+  if (old) {
+    first = undated(first);
+    const store = roleSelectionCollection()!;
+    try { store.boundedPatch(2, tx => tx.put({ ...tx.get(JSON.stringify(["resumed-lane", "build", 1]))!, block: first })); } finally { store.close(); }
+  }
+  deleteRule(base, day(8));
+  const resumed = (await learnedRulesForLaunchProfile(profile, attempt()))!;
+  const { [base]: gone, ...rest } = lines(first);
+  expect(gone).toContain(OLDER);
+  expect(lines(resumed)).toEqual(rest);
+  expect(notices(resumed)).toEqual(notices(first));
+  if (old) for (const line of Object.values(lines(resumed))) expect(line).not.toMatch(/\] \d{4}-/u);
+  expect(await learnedRulesForLaunchProfile(profile, attempt())).toBe(resumed);
+});
+
+test.each([["shadow", 0], ["oversized", 60]])("a stored %s row keeps the lines it delivers as first given", async (kind, extra) => {
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    inheritedRules(extra);
+    await prepareRoleSelection();
+    const key = attempt().attempt!, whole = selectionCandidate(key, start());
+    const chosen = [SPLIT, ADOPTED, MERGED];
+    const stored = kind === "shadow" ? { ...whole, shadow: true, selector: "bm25" as const, shadowIds: chosen, reason: "bm25" } : { ...whole, selector: "bm25" as const, mode: "bm25" as const, reason: "bm25" };
+    const store = roleSelectionCollection()!;
+    try { store.boundedPatch(2, tx => tx.put(stored)); } finally { store.close(); }
+    const resumed = (await learnedRulesForLaunchProfile(profile, attempt()))!, first = lines(whole.block), next = lines(resumed);
+    expect(Object.keys(next).length).toBeLessThan(Object.keys(first).length);
+    for (const id of chosen) expect(next[id]).toBe(first[id]);
+    for (const [id, line] of Object.entries(next)) expect(line).toBe(first[id]);
+    expect(notices(resumed)).toEqual(notices(whole.block));
+    expect(Buffer.byteLength(resumed)).toBeLessThanOrEqual(24_000);
+    expect(memorySelection(key)).toMatchObject({ shadow: false, block: resumed });
+  } finally { warn.mockRestore(); }
+});
+
+test("switching swarm rules off leaves the other lines of a frozen attempt as first given", async () => {
+  updatePreferences({ swarmRules: true });
+  inheritedRules();
+  const first = (await learnedRulesForLaunchProfile(profile, attempt()))!;
+  updatePreferences({ swarmRules: false });
+  const resumed = (await learnedRulesForLaunchProfile(profile, attempt()))!;
+  const swarm = new Set(swarmRulesForRole("builder").map(row => row.id));
+  expect(first).toContain("Swarm rules");
+  expect(resumed).not.toContain("Swarm rules");
+  expect(lines(resumed)).toEqual(Object.fromEntries(Object.entries(lines(first)).filter(([id]) => !swarm.has(id))));
+  expect(notices(resumed)).toEqual(notices(first));
 });
 
 test("a stored rule from before replacements existed reads and is delivered as it was", () => {

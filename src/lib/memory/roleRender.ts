@@ -28,6 +28,25 @@ export interface LearnedRulesReader {
   reader?: "operator";
   /** Delegatus mode: the engines' own memory is off for this start. */
   engineMemoryOff?: boolean;
+  /** A stored start rendered again with fewer rules. */
+  frozen?: FrozenBlock;
+}
+
+/** What a stored block told its agent, kept when some of its rules leave: the
+    notices above the first level and each rule's own line. */
+export interface FrozenBlock { notices: string[]; lines: ReadonlyMap<string, string> }
+export function frozenBlock(block: string): FrozenBlock | undefined {
+  const lines = block.split("\n"), first = lines.indexOf("");
+  if (first < 1 || !lines[0].startsWith(LEARNED_RULES_HEADING)) return undefined;
+  return { notices: lines.slice(1, first),
+    lines: new Map(lines.flatMap(line => { const id = /^- \[([^\]\s]+)\] /u.exec(line)?.[1]; return id ? [[id, line] as const] : []; })) };
+}
+/** A stored line is used only while it still holds the rule's text. Without
+    one the date of the word is unknown here, so none is shown. */
+function lineOf(rule: RoleMemoryRule, frozen?: FrozenBlock): string {
+  if (!frozen) return ruleLine(rule);
+  const line = frozen.lines.get(rule.id);
+  return line?.includes(rule.rule) ? line : `- [${rule.id}] ${rule.rule}`;
 }
 
 function roleTitle(roleId: string): string {
@@ -52,11 +71,12 @@ export function renderLearnedRules(scopes: readonly { scope: string; rules: read
 export function renderLearnedRulesSelection(scopes: readonly { scope: string; rules: readonly RoleMemoryRule[] }[], maxBytes = Infinity, reader: LearnedRulesReader = {}, protectedIds?: ReadonlySet<string>) {
   const selected = scopes.map(entry => ({ scope: entry.scope, rules: [...entry.rules] }));
   let block = renderBlock(selected, reader);
+  const line = (rule: RoleMemoryRule) => lineOf(rule, reader.frozen);
   let omitted = 0;
   while (utf8.encode(block).byteLength > maxBytes) {
     const optional = (rules: readonly RoleMemoryRule[]) => rules.filter(rule => !protectedIds?.has(rule.id));
     const largest = selected.filter(entry => optional(entry.rules).length).sort((a, b) =>
-      utf8.encode(optional(b.rules).map(ruleLine).join("\n")).byteLength - utf8.encode(optional(a.rules).map(ruleLine).join("\n")).byteLength)[0];
+      utf8.encode(optional(b.rules).map(line).join("\n")).byteLength - utf8.encode(optional(a.rules).map(line).join("\n")).byteLength)[0];
     if (!largest) throw new Error("learned-rule headings exceed the engine instruction limit");
     const index = largest.rules.findLastIndex(rule => !protectedIds?.has(rule.id));
     largest.rules.splice(index, 1);
@@ -120,9 +140,11 @@ function renderBlock(scopes: readonly { scope: string; rules: readonly RoleMemor
   const counts = [...(scopes.some((entry) => scopeKind(entry.scope) === "role") ? [`${count("role")} role`] : []), ...(scopes.some(entry => scopeKind(entry.scope) === "swarm") ? [`${count("swarm")} swarm`] : []), `${count("project")} project`, `${count("machine")} machine`].join(" · ");
   return [
     `${LEARNED_RULES_HEADING}: ${counts}`,
-    reader === "orchestrator" ? SEAT_NOTICE : reader === "maintainer" ? STAGE_NOTICE.replace("Earlier agents", "Earlier agents and this project's seat") : reader === "operator" ? OPERATOR_NOTICE : STAGE_NOTICE,
-    DATE_NOTICE,
-    ...scopes.flatMap((entry) => ["", scopeHeading(entry.scope), ...(scopeKind(entry.scope) === "swarm" ? [SWARM_NOTICE] : []), ...(entry.rules.length ? entry.rules.map(ruleLine) : ["- none yet"])]),
+    ...(options.frozen?.notices ?? [
+      reader === "orchestrator" ? SEAT_NOTICE : reader === "maintainer" ? STAGE_NOTICE.replace("Earlier agents", "Earlier agents and this project's seat") : reader === "operator" ? OPERATOR_NOTICE : STAGE_NOTICE,
+      DATE_NOTICE,
+    ]),
+    ...scopes.flatMap((entry) => ["", scopeHeading(entry.scope), ...(scopeKind(entry.scope) === "swarm" ? [SWARM_NOTICE] : []), ...(entry.rules.length ? entry.rules.map(rule => lineOf(rule, options.frozen)) : ["- none yet"])]),
     "",
     reader === "orchestrator" ? (options.engineMemoryOff ? SEAT_POINTER_DELEGATUS : SEAT_POINTER) : reader === "maintainer" ? MAINTAINER_POINTER : reader === "operator" ? OPERATOR_POINTER : LESSON_POINTER,
   ].join("\n");

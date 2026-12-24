@@ -61,7 +61,10 @@ their own conversation, or through the project seat with a verified
 
 **End dates.** `lesson.until` gives a rule an end. With `replaces`, the older
 rule stays active and is listed in `covers`; a start leaves it out until the end
-and delivers it again afterwards. Nothing is written when the time comes.
+and delivers it again afterwards. Nothing is written when the time comes. An
+exception that replaces another also covers what that one covered, so the standing
+rule waits for the later end; an operator's rule among them still needs the
+operator's newer word.
 
 **Dates.** A delivered line reads `- [id] YYYY-MM-DD text`, with `*` after the
 date for the operator's own word and the end in brackets for a temporary rule.
@@ -74,6 +77,9 @@ texts as before, so the upgrade makes no rule leave.
 **A resumed attempt** keeps its first text. When a rule in it has since been
 replaced or covered, or an exception in it has ended, one added line names that
 rule and the one that holds now. The frozen selection and its receipt do not change.
+When a rule was deleted, or the block has to be cut or loses its swarm rules, the
+remaining lines and notices stay exactly as first given, without a date where
+they had none.
 
 **Stored rows.** All of this lives in optional fields of rule rows. Rows from
 before need no migration, and an older release reads new rows: a replaced rule

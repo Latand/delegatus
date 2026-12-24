@@ -49,8 +49,12 @@ export function withDecisionAncestry(rule: RoleMemoryRule, lookup: RuleLookup): 
   return ids.size > (rule.acceptedDecisionIds?.length ?? 0) ? { ...rule, acceptedDecisionIds: [...ids] } : rule;
 }
 
+/** The rule itself came from the operator: a form answer, a message whose
+    wording no agent has changed since, or their quoted or typed word.
+    `operatorSourceSql` in roleViewSource.ts reads the same from stored rows. */
 function acceptedAtSource(rule: RoleMemoryRule): boolean {
-  return (rule.source.origin === "decision" && rule.source.reviewId !== undefined) || !!rule.operatorWord || legacyAcceptedRules.some(id => id === rule.id);
+  return rule.source.origin === "decision" && (rule.source.reviewId !== undefined || (rule.wordingRevision ?? rule.revisedBy)?.by !== "agent")
+    || !!rule.operatorWord || legacyAcceptedRules.some(id => id === rule.id);
 }
 
 export function operatorAccepted(rule: RoleMemoryRule): boolean {
@@ -60,8 +64,7 @@ export function operatorAccepted(rule: RoleMemoryRule): boolean {
 /** The operator's own word: guidance they accepted, returned, quoted or gave
     in a message. An agent's lesson never replaces it. */
 export function operatorHeld(rule: RoleMemoryRule): boolean {
-  return operatorAccepted(rule) || !!rule.keptByOperatorAt
-    || rule.source.origin === "decision" && (rule.wordingRevision ?? rule.revisedBy)?.by !== "agent";
+  return operatorAccepted(rule) || !!rule.keptByOperatorAt;
 }
 
 /** The day of a rule's original word. An edit moves `changedAt` and leaves
@@ -108,6 +111,21 @@ export const ruleExpired = (rule: Pick<RoleMemoryRule, "expiresAt">, now: string
     one holds back until the operator answers. */
 export function heldBack(rule: RoleMemoryRule, now: string): string[] {
   return ruleExpired(rule, now) ? [] : [...(rule.expiresAt ? rule.covers ?? [] : []), ...(rule.holdsOver ?? [])];
+}
+
+/** The active rules a new exception over `older` stands in for. An unexpired
+    exception hands on what it covers; otherwise the standing rule would return
+    beside the exception that took over. */
+export function coveredThrough(older: RoleMemoryRule, now: string, lookup: RuleLookup): RoleMemoryRule[] {
+  const found = [older];
+  for (const rule of found) {
+    if (!rule.expiresAt || ruleExpired(rule, now)) continue;
+    for (const id of rule.covers ?? []) {
+      const row = mergeSurvivor(id, lookup);
+      if (row?.state === "active" && !ruleExpired(row, now) && !found.some(item => item.id === row.id)) found.push(row);
+    }
+  }
+  return found;
 }
 
 /** The active rules an agent is given now. A rule that ended is out, and so is
@@ -256,7 +274,7 @@ export function retainRules(rules: readonly RoleMemoryRule[], at: string, protec
   const evidence = policy?.evidence(active);
   const newest = active.reduce((latest, rule) => rule.createdAt > latest.createdAt
     || rule.createdAt === latest.createdAt && rule.id > latest.id ? rule : latest, active[0]);
-  const candidates = active.filter(rule => rule.id !== newest?.id && !protectedIds.has(rule.id) && !rule.keptByOperatorAt && !operatorAccepted(rule) && !pendingCorrection(rule)).sort((a, b) => {
+  const candidates = active.filter(rule => rule.id !== newest?.id && !protectedIds.has(rule.id) && !operatorHeld(rule) && !pendingCorrection(rule)).sort((a, b) => {
     const left = evidence?.get(a.id), right = evidence?.get(b.id);
     return (left?.tasks ?? 0) - (right?.tasks ?? 0)
       || (left?.applied ?? 0) - (right?.applied ?? 0)
