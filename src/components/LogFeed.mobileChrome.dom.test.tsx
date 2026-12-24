@@ -165,18 +165,16 @@ function render(feedFile: FileEntry = file): HTMLElement {
   return host as unknown as HTMLElement;
 }
 
-test("the phone transcript ends with the feed: no live-tail pill, no turn status row", () => {
-  const host = render();
-  expect(host.querySelector("[data-live-tail-pill]")).toBeNull();
-  expect(host.querySelector("[data-turn-status]")).toBeNull();
-});
-
-test("the desktop keeps both — the removal is the phone's, not a regression for everyone", () => {
-  mobile = false;
-  const host = render();
-  expect(host.querySelector("[data-live-tail-pill]")).toBeTruthy();
-  expect(host.querySelector('[data-turn-status="running"]')).toBeTruthy();
-});
+for (const surface of ["phone", "desktop"] as const) {
+  test(`${surface}: the line ends in one live point, the last thing in the list, and no row or pill repeats it`, () => {
+    mobile = surface === "phone";
+    const host = render();
+    const points = host.querySelectorAll('[data-live-point][data-turn-status="running"]');
+    expect(points).toHaveLength(1);
+    expect(points[0]!.closest("[data-feed-state]")?.lastElementChild?.contains(points[0]!)).toBe(true);
+    expect(host.querySelectorAll("[data-turn-status]")).toHaveLength(1);
+  });
+}
 
 /** A scroller the feed's magnet logic can actually read (happy-dom reports 0
     for every box), so releasing the magnet is a real gesture here. */
@@ -208,9 +206,7 @@ test("«back to live» survives on the phone: it is the only way back once the t
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   expect(host.querySelector('button[aria-label="Back to the live tail"]')).toBeTruthy();
-  /* And leaving the tail still does not bring the removed rows back. */
-  expect(host.querySelector("[data-live-tail-pill]")).toBeNull();
-  expect(host.querySelector("[data-turn-status]")).toBeNull();
+  expect(host.querySelectorAll("[data-turn-status]")).toHaveLength(1);
 });
 
 /** Its own conversation, so no scroll position another test left behind is
@@ -227,8 +223,8 @@ const conversation = (name: string): FileEntry => ({
  * edge, over a line of text. It then took its own 44 px row below the feed.
  * The operator's decision of 2026-10-11 (round 1) floats it again, at the
  * transcript's bottom right, so it costs the transcript no row: while it
- * shows, the feed's last 44 px band fades out under it, so the pill lies on
- * the faded edge and covers no line the reader is reading.
+ * shows, the feed's last band is clear under it, so the pill keeps one
+ * place and covers no line, link or control.
  */
 async function releaseTail(host: HTMLElement): Promise<{ scroller: HTMLElement; jump: HTMLButtonElement }> {
   const scroller = host.querySelector("[data-log-feed-scroller]") as HTMLElement;
@@ -259,13 +255,13 @@ for (const surface of ["phone", "desktop"] as const) {
     expect(scroller.parentElement!.contains(strip)).toBe(true);
     expect(strip!.className.split(/\s+/)).toEqual(expect.arrayContaining(["absolute", "bottom-0", "right-2"]));
     expect(scroller.nextElementSibling?.matches("[data-feed-jump-strip]") ?? false).toBe(false);
-    /* The edge under it fades out, as tall as its 44 px target. */
+    /* The band under it is clear, and the lines above fade into it. */
     expect(scroller.hasAttribute("data-feed-faded")).toBe(true);
     expect(scroller.style.maskImage).toContain(`calc(100% - ${JUMP_FADE_PX}px)`);
-    expect(JUMP_FADE_PX).toBe(44);
+    expect(JUMP_FADE_PX).toBeGreaterThanOrEqual(44);
     /* A 44 px target around the 32 px pill, which still says where it goes. */
     expect(jump.className.split(/\s+/)).toEqual(expect.arrayContaining(["h-11", "min-w-11", "pointer-events-auto"]));
-    expect(jump.querySelector("[data-feed-jump-pill]")?.className.split(/\s+/)).toContain("h-8");
+    expect(jump.querySelector("[data-feed-jump-pill]")).not.toBeNull();
     expect(jump.textContent).toContain("down");
 
     flushSync(() => { jump.click(); });

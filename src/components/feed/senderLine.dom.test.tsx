@@ -9,7 +9,7 @@ import { structuredUserReference } from "@/lib/runtime/codexStructuredUserText";
 import { deliveryDedupToken, nativeQueueDeliveryKey } from "@/lib/runtime/deliveryDedup";
 import type { MessageSender } from "@/lib/team/contract";
 
-import { FeedItem } from "./FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, provenanceLookupFor } from "./messageProvenance";
 import type { Item } from "./parse";
 
@@ -63,7 +63,7 @@ test("a delivered Claude message names its member through the ledger's submissio
     messages: { "uuid-claude-1": { origin: "operator", submissionId: "sub-mira-1" } },
     senders: { "sub-mira-1": MIRA },
   }, [item]);
-  const container = render(<MessageProvenanceProvider value={lookup}><FeedItem item={item} /></MessageProvenanceProvider>);
+  const container = render(<MessageProvenanceProvider value={lookup}><TimelineItem item={item} /></MessageProvenanceProvider>);
   expect(container.querySelector("[data-user-bubble]")?.textContent).toContain("Review the auth seam again");
   expect(senderOf(container)).toEqual({ id: "m_mira", text: "Mira Koval" });
   expect(container.querySelector("[data-member-avatar]")?.getAttribute("data-member-avatar")).toBe("violet");
@@ -73,7 +73,7 @@ test("a structured Codex message names its member through the marker's delivery 
   const token = crypto.createHash("sha256").update("operation-oleh-1").digest("hex");
   const item = { kind: "user", ts: TS, text: "Check the Host pin too", structuredUserRef: structuredUserReference(token, true) } as Item;
   const lookup = provenanceLookupFor({ submissions: { [token]: "sub-oleh-1" }, senders: { "sub-oleh-1": OLEH } }, [item]);
-  const container = render(<MessageProvenanceProvider value={lookup}><FeedItem item={item} /></MessageProvenanceProvider>);
+  const container = render(<MessageProvenanceProvider value={lookup}><TimelineItem item={item} /></MessageProvenanceProvider>);
   expect(senderOf(container)).toEqual({ id: "m_oleh", text: "Oleh" });
 });
 
@@ -84,7 +84,7 @@ test("a queued Codex message names its member through its version's delivery tok
   const token = deliveryDedupToken(nativeQueueDeliveryKey("operation-queued-1", 2));
   const item = { kind: "user", ts: TS, text: "Then rerun the gate", structuredUserRef: structuredUserReference(token, true) } as Item;
   const lookup = provenanceLookupFor({ senders: { [token]: MIRA } }, [item]);
-  const container = render(<MessageProvenanceProvider value={lookup}><FeedItem item={item} /></MessageProvenanceProvider>);
+  const container = render(<MessageProvenanceProvider value={lookup}><TimelineItem item={item} /></MessageProvenanceProvider>);
   expect(senderOf(container)).toEqual({ id: "m_mira", text: "Mira Koval" });
   expect(lookup.submissionFor(token)).toBeNull();
 });
@@ -92,7 +92,7 @@ test("a queued Codex message names its member through its version's delivery tok
 test("a message nobody can name draws no sender line", () => {
   const item = { kind: "user", ts: TS, text: "sent before the team existed" } as Item;
   const lookup = provenanceLookupFor({ senders: { "sub-mira-1": MIRA } }, [item]);
-  const container = render(<MessageProvenanceProvider value={lookup}><FeedItem item={item} /></MessageProvenanceProvider>);
+  const container = render(<MessageProvenanceProvider value={lookup}><TimelineItem item={item} /></MessageProvenanceProvider>);
   expect(container.querySelector("[data-user-bubble]")).not.toBeNull();
   expect(senderOf(container)).toBeNull();
   expect(container.textContent).not.toContain("Unknown");
@@ -104,7 +104,7 @@ test("an agent's relay keeps its internal card and names no person", () => {
     messages: { "uuid-agent-1": { origin: "agent", senderRole: "reviewer", submissionId: "sub-agent-1" } },
     senders: {},
   }, [item]);
-  const container = render(<MessageProvenanceProvider value={lookup}><FeedItem item={item} /></MessageProvenanceProvider>);
+  const container = render(<MessageProvenanceProvider value={lookup}><TimelineItem item={item} /></MessageProvenanceProvider>);
   expect(container.textContent).toContain("Reviewer");
   expect(senderOf(container)).toBeNull();
 });

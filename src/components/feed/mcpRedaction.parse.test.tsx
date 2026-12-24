@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { FileEntry } from "@/lib/types";
-import { buildFeed } from "./parse";
 import { summarizeTool } from "./tools";
-import { ToolCard, ToolChips } from "./cards/ToolCard";
+import { callEvent, createItemsSession } from "./items";
+import type { CallItem } from "./items/types";
+import { RawLineProvider } from "./rawLine";
+import { CallDetailView } from "./timeline/CallDetail";
+import { Timeline } from "./timeline/Timeline";
 import { credentialSentinel, mcpArgumentCases, mcpArgumentLine } from "./__fixtures__/mcpRedaction";
 
 for (const engine of ["codex", "claude"] as const) {
@@ -15,19 +17,19 @@ for (const engine of ["codex", "claude"] as const) {
       expect(JSON.stringify(summary)).toContain("[redacted]");
     });
     for (const typed of engine === "codex" ? [false, true] : [false]) {
-      test(`${engine} ${typed ? "typed" : "call"} MCP parser and rendered disclosure redact case ${index}`, () => {
-        const file = { path: "/workspace/demo.jsonl", engine, fmt: engine } as FileEntry;
-        const items = buildFeed(file, [mcpArgumentLine(engine, args, "redaction", typed)], false, "").items;
-        const event = items.flatMap(item => item.kind === "tool" ? [item] : item.kind === "cmd-group" ? item.calls : [])[0];
-        expect(event).toBeDefined();
-        for (const open of [false, true]) {
-          const html = renderToStaticMarkup(<ToolCard event={{ ...event, open }} />);
-          expect(html).not.toContain(credentialSentinel);
-          if (open) expect(html).toContain("release notes");
-          // Whole markup includes summary/title attributes and disclosure body.
-          expect(renderToStaticMarkup(<ToolChips chips={event.chips} />)).not.toContain(credentialSentinel);
-        }
-        expect(JSON.stringify(event)).not.toContain(credentialSentinel);
+      test(`${engine} ${typed ? "typed" : "call"} MCP parser, row and opened detail redact case ${index}`, () => {
+        const line = mcpArgumentLine(engine, args, "redaction", typed);
+        const session = createItemsSession({ engine, fmt: engine, cwd: null, showSvc: false, lineFilter: "" });
+        const call = session.read([line], 0, { running: false }).items.find((item): item is CallItem => item.kind === "call")!;
+        expect(call).toBeDefined();
+        /* The opened detail reads the whole input from the transcript line. */
+        const detail = renderToStaticMarkup(<RawLineProvider value={() => line}><CallDetailView item={call} /></RawLineProvider>);
+        expect(detail).not.toContain(credentialSentinel);
+        expect(detail).toContain("release notes");
+        const row = renderToStaticMarkup(<Timeline entries={[{ key: "one", anchorKey: null, item: callEvent(call)! }]} />);
+        expect(row).toContain("data-call=");
+        expect(row).not.toContain(credentialSentinel);
+        expect(JSON.stringify([call, callEvent(call)])).not.toContain(credentialSentinel);
       });
     }
   }

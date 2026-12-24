@@ -18,7 +18,7 @@ import type { FeedEntry, Item } from "./parse";
 
 /** The row's own instant, or null when its record carries no usable timestamp. */
 export function transcriptInstant(item: Item): number | null {
-  const raw = item.kind === "cmd-group" ? (item.t1 ?? item.t0) : "ts" in item ? item.ts : undefined;
+  const raw = "ts" in item ? item.ts : undefined;
   if (typeof raw !== "string" || !raw) return null;
   const parsed = Date.parse(raw);
   return Number.isFinite(parsed) ? parsed : null;
