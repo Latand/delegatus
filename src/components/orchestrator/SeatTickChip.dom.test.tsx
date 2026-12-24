@@ -1512,6 +1512,21 @@ test("curation shows an interrupted run and its committed work", async () => {
   expect(last.querySelector('[role="status"]')).toBeNull();
 });
 
+test.each([
+  ["changed", "succeeded", null, null, "Changed rules", null], ["reviewed", "succeeded", null, null, "nothing to change", null],
+  ["unread", "failed", "rules-unread", "fixture read deadline", "Could not read the rules", "fixture read deadline"],
+  ["unread", "failed", "timed-out", null, "Could not read the rules", "run timed out"],
+  ["partial", "partial", "host-died", null, "Part of the work done", "the agent process stopped"],
+  ["not-started", "failed", "launch-refused", "fixture refusal", "Did not start", "launch refused: fixture refusal"],
+] as const)("curation: the last run tells how it ended (%s, %s, %s)", async (outcome, state, failure, detail, headline, cause) => {
+  getAnswer = curatorRecord({ lastRun: { id: "curate_outcome", state, outcome, claimedAt: ago(65), endedAt: ago(5), conversationId: null, failure, ...(detail ? { detail } : {}),
+    counts: { calls: 0, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } } });
+  const { root } = await mount(); await open(root);
+  const last = cGroup().querySelector('[data-seat-tick-curation-row="last"]')!;
+  expect(last.textContent).toContain(headline);
+  expect(last.querySelector('[role="status"]')?.textContent ?? null).toBe(cause);
+});
+
 test.each(["starting", "unknown"] as const)("curation: an open launch shows its state and reason (%s)", async state => {
   getAnswer = curatorRecord({ waitingOn: "live-run", live: { id: "curate_open", state: "launching", claimedAt: ago(5), endedAt: null, conversationId: null, failure: null,
     launch: { state, wait: state === "starting" ? "deployment" : null, deadlineAt: ago(1) } } });

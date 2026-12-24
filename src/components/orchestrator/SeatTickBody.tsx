@@ -1078,8 +1078,11 @@ function SeatTickCuration({ value, state, control, row, phone, now, locale, onOp
     "no-account": t("roleMemory.failure.noAccount"), "no-repository": t("roleMemory.failure.noRepository"),
     "launch-refused": t("roleMemory.failure.launchRefused"), "launch-failed": t("roleMemory.failure.launchFailed"),
     "launch-preparation": t("roleMemory.failure.launchPreparation"), "host-died": t("roleMemory.failure.hostDied"),
-    "turn-error": t("roleMemory.failure.turnError"),
+    "turn-error": t("roleMemory.failure.turnError"), "timed-out": t("roleMemory.failure.timedOut"),
   };
+  // The headline already says that the rules went unread; its cause is in the detail.
+  const failure = run?.failure === "rules-unread" ? run.detail ?? null
+    : run?.failure ? `${failures[run.failure] ?? run.failure}${run.detail ? `: ${run.detail}` : ""}` : null;
   const endedAt = run ? seatTickLocalTime(run.endedAt ?? run.claimedAt, now, locale) ?? t("seatTick.unknown") : null;
   const startedAt = running ? seatTickLocalTime(running.claimedAt, now, locale) : null;
   const nextAt = seatTickLocalTime(value.nextRunAt, now, locale);
@@ -1131,11 +1134,11 @@ function SeatTickCuration({ value, state, control, row, phone, now, locale, onOp
         <div className={`flex min-w-0 items-baseline gap-2 ${phone ? "min-h-6" : ""}`}>
           <span className="shrink-0 text-caption text-muted">{t("seatTick.maintenance.row.last")}</span>
           <span className="min-w-0 flex-1 break-words text-right text-ui text-primary">{run
-            ? t(run.state === "partial" ? "seatTick.curation.partial" : run.state === "succeeded" ? "seatTick.maintenance.status.done" : "seatTick.maintenance.status.failed", { time: endedAt ?? t("seatTick.unknown") })
+            ? t(run.outcome ? `seatTick.curation.outcome.${run.outcome}` : run.state === "partial" ? "seatTick.curation.partial" : run.state === "succeeded" ? "seatTick.maintenance.status.done" : "seatTick.maintenance.status.failed", { time: endedAt ?? t("seatTick.unknown") })
             : t(value.runsError ? "seatTick.unknown" : "seatTick.curation.never")}</span>
         </div>
         {counts ? <span data-seat-tick-curation-counts className="break-words text-right text-caption text-secondary">{counts}</span> : null}
-        {run?.failure ? <span role="status" className="break-words text-right text-caption text-warning">{failures[run.failure] ?? run.failure}{run.detail ? `: ${run.detail}` : ""}</span> : null}
+        {failure ? <span role="status" className="break-words text-right text-caption text-warning">{failure}</span> : null}
         {run?.conversationId ? <div className="flex min-w-0 flex-wrap justify-end gap-x-3">
           <a data-seat-tick-curation-conversation href={"#c=" + encodeURIComponent(run.conversationId)} onClick={onOpened}
             className={`${LINK} text-ui ${phone ? "min-h-11" : "h-7"}`}>{t("seatTick.curation.conversation")}<ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden /></a>
