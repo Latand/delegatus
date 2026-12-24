@@ -2582,6 +2582,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "legatus.form.composer.askInParallelHint": "Запускає паралельне я Легата для цього одного повідомлення; Легат працює далі. Ctrl+Shift+Enter",
   "legatus.form.composer.parallelIdleHint": "Легат вільний; надсилає повідомлення напряму. Ctrl+Shift+Enter",
   "legatus.form.composer.parallelSentDirectly": "Легат вільний — надіслано напряму.",
+  "legatus.form.composer.placeholderOrchestrator": "що має зробити Легат?",
   "legatus.form.dash.emptyStartHere": "Почни звідси: Легат — скажи йому, що треба зробити.",
   "legatus.form.deputy.chipAria": "Прокрутити до паралельного я Легата: {ask}",
   "legatus.form.deputy.participant": "Легат · паралельне я",
