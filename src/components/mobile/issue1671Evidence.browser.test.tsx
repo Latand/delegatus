@@ -5166,6 +5166,12 @@ browserTest("#2105: Back and the phone's screen history follow the path the oper
       await context.close();
     }
   };
+  /* A stage's conversation from the pipeline screen: its tab, then its own opener. */
+  const stageTalk = async (page: Page, lane: string, stage: string) => {
+    const screen = page.locator(`[data-mobile2-pipeline="${lane}"]`).last();
+    await screen.locator(`[data-tab-stage="${stage}"]`).click();
+    await screen.locator(`[data-open-conversation="${stage}"]`).click();
+  };
   const board = `${fixtureBase}/?kanban=1#p=atlas`;
   const boardShown = (page: Page) => page.waitForSelector('[data-phone-card="task:t-many"]', { timeout: 20_000 });
   try {
@@ -5208,7 +5214,7 @@ browserTest("#2105: Back and the phone's screen history follow the path the oper
       await step("pipeline", () => page.locator('[data-phone-task-lane="lane-many-review"] [data-open-stages]').click(), { screen: "pipeline", id: "lane-many-review", sheet: null });
       const taskScroll = await page.evaluate(() => (window as unknown as { taskScroll: number }).taskScroll);
       if (taskScroll < 40) fail(`the task screen was left at scroll ${taskScroll}, too close to the top to show a restore`);
-      await step("conversation", () => page.locator('[data-mobile2-pipeline="lane-many-review"] [data-stage-open="build"]').first().click(), { screen: "chat", sheet: null });
+      await step("conversation", () => stageTalk(page, "lane-many-review", "build"), { screen: "chat", sheet: null });
       await back("back-to-pipeline", { screen: "pipeline", id: "lane-many-review", sheet: null });
       await back("back-to-task", { screen: "task", id: "t-many", sheet: null }, "chevron");
       const restored = await page.evaluate(() => document.querySelector<HTMLElement>("[data-phone-task-body]")?.scrollTop ?? -1);
@@ -5246,7 +5252,7 @@ browserTest("#2105: Back and the phone's screen history follow the path the oper
       await step("pipeline", () => page.locator('[data-phone-task-lane="lane-many-review"] [data-open-stages]').click(), { screen: "pipeline", id: "lane-many-review", sheet: null });
       await step("pipeline-menu", () => page.locator('[data-mobile2-open="menu"]').first().click(), { screen: "pipeline", id: "lane-many-review", sheet: "menu" });
       await back("pipeline-menu-back", { screen: "pipeline", id: "lane-many-review", sheet: null });
-      const chat = await step("conversation", () => page.locator('[data-mobile2-pipeline="lane-many-review"] [data-stage-open="build"]').first().click(), { screen: "chat", sheet: null });
+      const chat = await step("conversation", () => stageTalk(page, "lane-many-review", "build"), { screen: "chat", sheet: null });
       await step("conversation-menu", () => page.locator('[data-mobile2-open="menu"]').first().click(), { screen: "chat", id: chat.id ?? undefined, sheet: "menu" });
       await back("conversation-menu-back", { screen: "chat", id: chat.id ?? undefined, sheet: null });
       await back("back-to-pipeline", { screen: "pipeline", id: "lane-many-review", sheet: null });
@@ -5327,7 +5333,7 @@ browserTest("#2105: Back and the phone's screen history follow the path the oper
       await step("task-reload", () => page.reload(), { screen: "task", id: "t-many", sheet: null });
       await step("pipeline", () => page.locator('[data-phone-task-lane="lane-many-review"] [data-open-stages]').click(), { screen: "pipeline", id: "lane-many-review", sheet: null });
       await step("pipeline-reload", () => page.reload(), { screen: "pipeline", id: "lane-many-review", sheet: null });
-      const chat = await step("conversation", () => page.locator('[data-mobile2-pipeline="lane-many-review"] [data-stage-open="build"]').first().click(), { screen: "chat", sheet: null });
+      const chat = await step("conversation", () => stageTalk(page, "lane-many-review", "build"), { screen: "chat", sheet: null });
       await step("conversation-reload", () => page.reload(), { screen: "chat", id: chat.id ?? undefined, sheet: null });
       await back("back-to-pipeline", { screen: "pipeline", id: "lane-many-review", sheet: null });
       await back("back-to-task", { screen: "task", id: "t-many", sheet: null });
@@ -5350,7 +5356,7 @@ browserTest("#2105: Back and the phone's screen history follow the path the oper
       await step("lane-sheet-reload", () => page.reload(), { screen: "task", id: "t-many", sheet: null });
       if ((await sheetEntry(page)) !== null) fail(`after a reload the lane sheet's entry is still the tab's: ${await sheetEntry(page)}`);
       await step("pipeline", () => page.locator('[data-phone-task-lane="lane-many-pill"] [data-open-stages]').click(), { screen: "pipeline", id: "lane-many-pill", sheet: null });
-      await step("stage-sheet", () => page.locator("[data-stage-configure]").first().click(), { screen: "pipeline", id: "lane-many-pill", sheet: "stage" });
+      await step("stage-sheet", () => page.locator("[data-mobile2-pipeline-body] [data-pane-menu]").first().click(), { screen: "pipeline", id: "lane-many-pill", sheet: "stage" });
       await step("stage-sheet-reload", () => page.reload(), { screen: "pipeline", id: "lane-many-pill", sheet: null });
       if ((await sheetEntry(page)) !== null) fail(`after a reload the stage sheet's entry is still the tab's: ${await sheetEntry(page)}`);
       await back("pipeline-back", { screen: "task", id: "t-many", sheet: null });
@@ -5381,7 +5387,7 @@ browserTest("#2105: Back and the phone's screen history follow the path the oper
       length = await entries(page);
       await step("pipeline-reload", () => page.reload(), { screen: "pipeline", id: "lane-favicon", sheet: null });
       if ((await entries(page)) !== length) fail(`a reload on the pipeline grew the history from ${length} to ${await entries(page)}`);
-      const chat = await step("conversation", () => page.locator('[data-mobile2-pipeline="lane-favicon"] [data-stage-open="implement"]').first().click(), { screen: "chat", sheet: null });
+      const chat = await step("conversation", () => stageTalk(page, "lane-favicon", "implement"), { screen: "chat", sheet: null });
       length = await entries(page);
       await step("conversation-reload", () => page.reload(), { screen: "chat", id: chat.id ?? undefined, sheet: null });
       if ((await entries(page)) !== length) fail(`a reload on the conversation grew the history from ${length} to ${await entries(page)}`);
@@ -5400,7 +5406,7 @@ browserTest("#2105: Back and the phone's screen history follow the path the oper
       await walk(name, async ({ page, step, back, fail }) => {
         await step("board", async () => { await page.goto(url); await overviewShown(page); }, { screen: "board", sheet: null });
         await step("task", () => openPhoneTask(page, "t-favicon"), { screen: "task", id: "t-favicon", sheet: null });
-        const chat = await step("conversation", () => page.locator('[data-phone-task-lane="lane-favicon"] button[data-stage="implement"]').first().click(), { screen: "chat", sheet: null });
+        const chat = await step("conversation", () => page.locator('[data-phone-task-lane="lane-favicon"] [data-stage-open="implement"]').first().click(), { screen: "chat", sheet: null });
         let length = await entries(page);
         await step("task-link", () => link(page, "task", "t-many"), { screen: "task", id: "t-many", sheet: null });
         if ((await entries(page)) !== length + 1) fail(`a task link wrote ${(await entries(page)) - length} entries`);
