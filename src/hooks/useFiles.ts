@@ -125,6 +125,14 @@ export interface FilesData {
       them (#2072). Every paint records it; nothing older than what is on
       screen is painted, so a board that went back in time shows here. */
   builtGeneration?: number;
+  /** The server serves the last completed scan because the newest one reached
+      a memory or time limit. Absent once a scan completes. */
+  scanWarning?: "memory-cap" | "time-cap";
+}
+
+function scanWarningOf(response: Response): FilesData["scanWarning"] {
+  const value = response.headers.get("x-llv-files-warning");
+  return value === "memory-cap" || value === "time-cap" ? value : undefined;
 }
 
 const HEALTHY_SYSTEM = {};
@@ -243,7 +251,9 @@ class ParkedRetry extends Error {
 }
 
 function equalValue(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  // The board protocol preserves untouched subtrees. Even a one-row patch
+  // otherwise serializes the entire launch map twice on the input thread.
+  return left === right || JSON.stringify(left) === JSON.stringify(right);
 }
 
 function patchRows<T>(previous: readonly T[], incoming: readonly T[], keyOf: (value: T) => string): T[] {
@@ -946,6 +956,7 @@ export function createFilesClientCache(
     ...(Array.isArray(parsed.pipelines) ? { pipelines: data.pipelines } : {}),
     ...(Array.isArray(parsed.workflows) ? { workflows: data.workflows } : {}),
     ...(Array.isArray(parsed.tasks) ? { tasks: data.tasks } : {}),
+    ...(parsed.launchRoutes ? { launchRoutes: data.launchRoutes } : {}),
   });
 
   const legacyScopes = new Set<string>();
@@ -1067,6 +1078,11 @@ export function createFilesClientCache(
       if (built && snapshot.builtGeneration !== built.generation) {
         snapshot = { ...snapshot, builtGeneration: built.generation };
       }
+      if (snapshot.scanWarning !== scanWarningOf(response)) {
+        const { scanWarning: _previous, ...rest } = snapshot;
+        const warning = scanWarningOf(response);
+        snapshot = warning ? { ...rest, scanWarning: warning } : rest;
+      }
       appliedGeneration = generation;
       shownBuilt = built;
       rememberRepresentation(url, snapshot, representation.etag, representation.raw, built);
@@ -1123,6 +1139,7 @@ export function createFilesClientCache(
     const incoming = {
       ...parsedData,
       ...(built ? { builtGeneration: built.generation } : {}),
+      ...(scanWarningOf(response) ? { scanWarning: scanWarningOf(response) } : {}),
       ...(provisional ? { loaded: false, cached: true, scopeCertified: false } : {}),
     };
     if (filesBuiltBefore(built, shownBuilt)) {

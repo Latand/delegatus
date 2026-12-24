@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 
+import { cloneMethodPayload } from "../externalRelay/cloneMethods";
+import { cloneMethodLimits, cloneMethodRights } from "../externalRelay/cloneMethods.fixture";
 import { renderPlain, renderReport, sectionLines } from "./reportRender";
 import { renderTelegram } from "./telegramReport";
 
@@ -29,7 +31,22 @@ test("line 1 is the emoji, the bold name and kind and the time; line 2 the summa
   expect(lines[2]).toBe("<blockquote expandable>✅ <b>На проді</b>");
   expect(html.match(/<blockquote/g)).toHaveLength(1);
   expect(html.endsWith("</blockquote>")).toBe(true);
-  expect(html).toContain("\n\n🛠 <b>В роботі</b>\n• документ RRSI (PR 2222)");
+  expect(html).toContain("\n────────\n🛠 <b>В роботі</b>\n• документ RRSI (PR 2222)");
+});
+
+test.each([1, 2])("carries separators only between the %i sections on both routes", count => {
+  const text = renderTelegram({ ...cut, sections: cut.sections.slice(0, count) });
+  const params = { text, parse_mode: "HTML" as const };
+  const clone = cloneMethodPayload("sendMessage", params, { ...params, client_key: "report", chat_id: 1, silent: false },
+    cloneMethodLimits(), cloneMethodRights());
+  expect(clone?.input).toMatchObject(params);
+  const quote = text.split("<blockquote expandable>")[1]!.split("</blockquote>")[0]!;
+  const blocks = quote.split("\n────────\n");
+  expect(blocks).toHaveLength(count);
+  for (const block of blocks) {
+    expect(block.split("\n")[0]).toContain("<b>");
+    expect(block.split("\n").at(-1)).toStartWith("• ");
+  }
 });
 
 test("no link and no URL is ever emitted; known pull requests read PR N and an issue stays #N", () => {

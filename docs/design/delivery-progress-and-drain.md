@@ -722,6 +722,17 @@ not list. For each one it now reads the reservation:
   conversation's migration phase;
 - otherwise: `wake-lost` and a migration tick, as today.
 
+The tick is the only thing that claims a send its own request left `assigned`
+(a host recovery in progress, a claim refused behind an earlier admission), so
+a Viewer always registers one. With `LLV_ACCOUNT_CONTROLLER_DISABLED=1` it is
+the held-delivery drain (`src/lib/accounts/migration/heldDeliveryDrain.ts`), a
+`reconcileMigrations` pass with `deliveryOnly`, which claims, delivers,
+reconciles and cancels orphans but never advances, rolls back or cleans up a
+switch. A process with no tick registered records the lost wake as such, so its
+receipt says the send can only be fenced and sent again. On 2026-12-16 the
+switch had removed the tick with the rest of the controller, and every send to
+one idle seat waited behind an unclaimed one until its settlement deadline.
+
 ### A5. The drain records what it decides, and leaves the acting record alone
 
 A genuine P13 rearm clears the ended executor before any new queue execution
@@ -1252,7 +1263,12 @@ has its ending outside the request:
   preflight and its reservation is recorded `switching-accounts` before its
   ending is awaited, so the accepted send has its record during the lock wait;
   a written ending settles it `failed`, a refused one keeps the recorded hold
-  (round 8). The commit fails a held injection with the
+  (round 8). The request then answers 503 with the operation id and an
+  unconfirmed delivery (#4889): an injection is reported accepted only after
+  its writer acknowledged it. A resend of the same key while the switch is
+  pending names that same operation: unconfirmed while its reservation is
+  unsettled, its recorded ending once it settled. Changed text under a failed
+  key is refused with nothing reserved. The commit fails a held injection with the
   injection reason (`registry.ts:1446`, `NOT_CARRIED_DELIVERY_REASONS`), and a
   rollback returns it to its own thread, so it is never replayed into the
   successor's. The first revision's extra drain guard for this case is cut: it

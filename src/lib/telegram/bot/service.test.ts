@@ -17,6 +17,7 @@ const { FakeBotTransport, fakeBotToken, ok, refused, unreachable } = await impor
 const { createBotApiTransport, saveBotToken, telegramBotTokenPath } = await import("./transport");
 const { statePath } = await import("@/lib/configDir");
 const { documentBytesSecret, documentSecret } = await import("./documents");
+const { DOCUMENT_MAX_BYTES } = await import("./contracts");
 const { retainProviderRedactionSecrets } = await import("@/lib/accounts/providerSecretRedaction");
 
 import type { TgUpdate } from "./store";
@@ -127,6 +128,20 @@ test("connect requires a bot, stores the token owner-only, and never returns it"
   const serialized = JSON.stringify(status) + JSON.stringify(service.listChats());
   expect(serialized).not.toContain(TOKEN_TAIL);
   expect(serialized).not.toContain(String(BOT_ID));
+});
+
+test("the poller sends team sign-in replies with literal names and code", async () => {
+  const code = String(123456);
+  const names = "[Person](https://example.org) [Owner](tg://user?id=5)";
+  const reply = `Sign-in code ${code} for ${names} <b>Team</b>`;
+  service = newService({ signInHook: () => reply });
+  const privateChat = { id: 700000606, type: "private", first_name: "Person" };
+  transport.script("sendMessage", ok({ message_id: 2, date: T0 }));
+  await connectWithChats([said(privateChat, 1, 1, "/start fixture-code")]);
+
+  expect(transport.callsOf("sendMessage").map(call => call.params)).toEqual([
+    { chat_id: privateChat.id, text: reply },
+  ]);
 });
 
 test("poll-loop sign-in refusal settles asynchronously while SQLite is busy", async () => {
@@ -280,6 +295,21 @@ test("allowlist refusal: unknown chat, no alias, not allowed, left chat — and 
   expect(listed.find((chat) => chat.chat === "lounge")).toMatchObject({ postAllowed: false, postRefusal: expect.stringContaining("not allowed posting") });
   expect(listed.find((chat) => chat.chat === "old-project")).toMatchObject({ member: false, postAllowed: false });
   expect(service.listChats().chats.map((chat) => chat.chat)).not.toContain("old-project");
+});
+
+test("posting switched on with no alias is enough: the chat gets one and agents send by it and by id", async () => {
+  await connectWithChats([joined(TEAM, 1)]);
+  const status = service.setChat(String(TEAM.id), "", true);
+  expect(status.chats).toEqual([expect.objectContaining({ chatId: String(TEAM.id), alias: "team-reports", postAllowed: true, postable: true })]);
+  transport.script("sendMessage", ok({ message_id: 90, date: T0 + 100 }));
+  transport.script("sendMessage", ok({ message_id: 91, date: T0 + 100 }));
+  const send = (chat: string) => service.send({ conversationId: "conversation_writer", clientRequestId: `auto-${chat}`, chat, text: "hello" });
+  expect(await send("team-reports")).toMatchObject({ chat: "team-reports", chatId: String(TEAM.id) });
+  expect(await send(String(TEAM.id))).toMatchObject({ chatId: String(TEAM.id) });
+  expect(service.listChats().chats).toEqual([expect.objectContaining({ chat: "team-reports", postAllowed: true, postRefusal: null })]);
+  /* Clearing the name while posting is on keeps posting on. */
+  const cleared = service.setChat(String(TEAM.id), "", true);
+  expect(cleared.chats[0]).toMatchObject({ alias: "team-reports", postAllowed: true, postable: true });
 });
 
 test("with no bot connected the reads answer honestly and the send is refused", async () => {
@@ -701,6 +731,127 @@ test("a document under the default root goes out as multipart sendDocument, is s
   expect(await service.send({ conversationId: "conversation_writer", clientRequestId: "doc-1", chat: "team-reports", text: "x" })).toMatchObject({ messageIds: [91], alreadySent: false });
 });
 
+const mp4 = Buffer.from(fs.readFileSync(path.join(import.meta.dir, "../../externalRelay/fixtures/media/valid-video.mp4.b64"), "utf8"), "base64");
+
+test("MP4 uses video rights and streams with the same caption and receipt across chat migration", async () => {
+  await allowedTeam();
+  const file = documentFile(path.join(HANDOFF, "clip.MP4"), mp4);
+  const document = { path: file, filename: "Preview.mp4", caption: "<b>Preview</b>" };
+  const extra = { format: "html", topicId: 3, replyToMessageId: 1, silent: true };
+  transport.handlers.getChatMember = () => ok({ status: "restricted", is_member: true, can_send_documents: false, can_send_videos: true });
+  const migrated = "-1000000000909";
+  transport.script("sendVideo", refused(400, "Chat upgraded", { migrateToChatId: migrated }), ok({ message_id: 93, date: T0 + 100 }));
+  expect(await sendDocument(document, extra)).toMatchObject({ chatId: migrated, messageIds: [93], parts: 1,
+    attributedTo: { conversationId: "conversation_writer" }, alreadySent: false });
+  expect(await sendDocument(document, extra)).toMatchObject({ messageIds: [93], alreadySent: true });
+  const calls = transport.callsOf("sendVideo");
+  expect(calls.map(call => call.params.chat_id)).toEqual([TEAM.id, Number(migrated)]);
+  for (const { params } of calls) {
+    expect(params).toMatchObject({ supports_streaming: true, caption: document.caption, parse_mode: "HTML",
+      message_thread_id: 3, reply_parameters: { message_id: 1 }, disable_notification: true });
+    expect(params).not.toHaveProperty("document");
+    const video = params.video as File;
+    expect(video.name).toBe(document.filename);
+    expect(video.type).toBe("video/mp4");
+    expect(Buffer.from(await video.arrayBuffer())).toEqual(mp4);
+  }
+  expect(transport.callsOf("sendDocument")).toHaveLength(0);
+});
+
+test.each([
+  ["a video", "clip.mp4", "sendVideo", { video: { file_id: "v" } }, "video"],
+  ["a document", "clip.mp4", "sendVideo", { document: { file_id: "d" } }, "document"],
+  ["an animation, which also carries document", "clip.mp4", "sendVideo", { animation: { file_id: "a" }, document: { file_id: "a" } }, "animation"],
+  ["nothing named", "clip.mp4", "sendVideo", {}, "video"],
+  ["a document", "summary.pdf", "sendDocument", { document: { file_id: "d" } }, "document"],
+  ["a video", "summary.pdf", "sendDocument", { video: { file_id: "v" } }, "video"],
+  ["nothing named", "summary.pdf", "sendDocument", {}, "document"],
+] as const)("a file that came back as %s (%s by %s) reads back under that kind", async (_label, name, method, media, kind) => {
+  await allowedTeam();
+  const file = documentFile(path.join(HANDOFF, name), method === "sendVideo" ? mp4 : "%PDF-1.7\n%fixture\n");
+  transport.script(method, ok({ message_id: 95, date: T0 + 100, ...media }));
+  await sendDocument({ path: file });
+  expect(service.readMessages({ chat: "team-reports" }).messages[0]).toMatchObject({ messageId: 95, direction: "out", kind, filename: name });
+});
+
+test("an MP4 stored as a document before this rule stays readable and unchanged", async () => {
+  await allowedTeam();
+  const store = productionTelegramBotDependencies().openStore();
+  try {
+    store.claimSend("document:conversation_writer", "earlier", String(TEAM.id), NOW);
+    store.completeSend({ callerKey: "document:conversation_writer", clientRequestId: "earlier", chatId: String(TEAM.id), conversationId: "conversation_writer", now: NOW,
+      sent: [{ messageId: 60, date: T0 + 50, text: null, replyToMessageId: null, topicId: null, kind: "document", filename: "earlier.mp4" }] });
+  } finally { store.close(); }
+  transport.script("sendVideo", ok({ message_id: 95, date: T0 + 100, video: { file_id: "v" } }));
+  const file = documentFile(path.join(HANDOFF, "clip.mp4"), mp4);
+  await sendDocument({ path: file });
+  expect(await service.sendDocument({ conversationId: "conversation_writer", clientRequestId: "earlier", chat: "team-reports", document: { path: file } }))
+    .toMatchObject({ alreadySent: true, messageIds: [60] });
+  expect(service.readMessages({ chat: "team-reports" }).messages.slice(0, 2)).toMatchObject([
+    { messageId: 95, kind: "video", filename: "clip.mp4" }, { messageId: 60, kind: "document", filename: "earlier.mp4" }]);
+});
+
+test("a photo and each album item read back as what Telegram made of them", async () => {
+  await allowedTeam();
+  const image = { path: await validImage("made-of.jpg", "jpeg"), caption: "" };
+  const send = (clientRequestId: string, count: number) => service.sendMedia({ conversationId: "conversation_writer", clientRequestId, chat: "team-reports", images: Array(count).fill(image) });
+  transport.script("sendPhoto", ok({ message_id: 70, date: T0 + 100, photo: [{ file_id: "p" }] }), ok({ message_id: 71, date: T0 + 101, document: { file_id: "d" } }));
+  await send("as-photo", 1);
+  await send("as-document", 1);
+  transport.script("sendMediaGroup", ok([{ message_id: 72, date: T0 + 102, photo: [{ file_id: "p" }] },
+    { message_id: 73, date: T0 + 103, document: { file_id: "d" } }, { message_id: 74, date: T0 + 104 }]));
+  await send("album", 3);
+  expect(service.readMessages({ chat: "team-reports" }).messages.slice(0, 5).map(message => [message.messageId, message.kind]))
+    .toEqual([[74, "photo"], [73, "document"], [72, "photo"], [71, "document"], [70, "photo"]]);
+});
+
+test("a retried legacy media claim that came back as a document stays apart from a text under the same key", async () => {
+  await allowedTeam();
+  const store = productionTelegramBotDependencies().openStore();
+  try {
+    store.claimSend("conversation_writer", "media:legacy", String(TEAM.id), NOW);
+    store.failSend("conversation_writer", "media:legacy", "telegram_failed", []);
+  } finally { store.close(); }
+  transport.script("sendPhoto", ok({ message_id: 80, date: T0 + 100, document: { file_id: "d" } }));
+  const photo = { conversationId: "conversation_writer", clientRequestId: "legacy", chat: "team-reports", images: [{ path: await validImage("legacy.jpg", "jpeg"), caption: "" }] };
+  expect(await service.sendMedia(photo)).toMatchObject({ messageIds: [80], alreadySent: false });
+  transport.script("sendMessage", ok({ message_id: 81, date: T0 + 101 }));
+  expect(await service.send({ conversationId: "conversation_writer", clientRequestId: "media:legacy", chat: "team-reports", text: "x" }))
+    .toMatchObject({ messageIds: [81], alreadySent: false });
+  expect(await service.sendMedia(photo)).toMatchObject({ messageIds: [80], alreadySent: true });
+});
+
+test("MP4 requires a signature and matching type, keeps caption guards and skips the text scan up to 20 MiB", async () => {
+  await allowedTeam();
+  const file = documentFile(path.join(HANDOFF, "clip.mp4"), "ftyp in the wrong position");
+  const code = async (document: unknown) => (await refusal(() => sendDocument(document))).code;
+  expect(await code({ path: file })).toBe("document_type");
+  const bytes = Buffer.concat([mp4, Buffer.from(`\n${FORGE_TOKEN}\n`)]);
+  expect(documentBytesSecret(bytes)).toMatchObject({ secretClass: "api_token" });
+  fs.writeFileSync(file, bytes);
+  expect(await code({ path: file, filename: "clip.pdf" })).toBe("document_type");
+  expect(await code({ path: documentFile(path.join(HANDOFF, "clip.txt"), bytes), filename: "clip.mp4" })).toBe("document_type");
+  expect(await code({ path: file, caption: FORGE_TOKEN })).toBe("document_secret");
+  expect(await code({ path: file, caption: "a".repeat(1025) })).toBe("text_too_long");
+  fs.truncateSync(file, 20 * 1024 * 1024 + 1);
+  expect(await code({ path: file })).toBe("document_too_large");
+  expect(transport.callsOf("sendVideo")).toHaveLength(0);
+  expect(transport.callsOf("sendDocument")).toHaveLength(0);
+  fs.truncateSync(file, DOCUMENT_MAX_BYTES);
+  transport.script("sendVideo", ok({ message_id: 94, date: T0 + 100 }));
+  await sendDocument({ path: file, caption: "a".repeat(1024) });
+  expect((transport.callsOf("sendVideo")[0]!.params.video as File).size).toBe(20 * 1024 * 1024);
+});
+
+test("document rights alone cannot send video", async () => {
+  await allowedTeam();
+  transport.script("getChatMember", ok({ status: "restricted", is_member: true, can_send_documents: true, can_send_videos: false }));
+  const file = documentFile(path.join(HANDOFF, "clip.mp4"), mp4);
+  expect(await refusal(() => sendDocument({ path: file }))).toMatchObject({ code: "not_enough_rights" });
+  expect(transport.callsOf("sendVideo")).toHaveLength(0);
+  expect(transport.callsOf("sendDocument")).toHaveLength(0);
+});
+
 test("the shown filename defaults to the file's own name and a caption is optional", async () => {
   await allowedTeam();
   const pdf = documentFile(path.join(HANDOFF, "q3", "summary.pdf"), "%PDF-1.7\n%fixture\n");
@@ -709,6 +860,8 @@ test("the shown filename defaults to the file's own name and a caption is option
   const params = transport.callsOf("sendDocument")[0]!.params;
   expect((params.document as File).name).toBe("summary.pdf");
   expect((params.document as File).type).toBe("application/pdf");
+  expect(params).not.toHaveProperty("supports_streaming");
+  expect(transport.callsOf("sendVideo")).toHaveLength(0);
   expect(params).not.toHaveProperty("caption");
   expect(params).not.toHaveProperty("parse_mode");
   expect(service.readMessages({ chat: "team-reports" }).messages[0]).toMatchObject({ kind: "document", text: null, filename: "summary.pdf" });
@@ -1498,9 +1651,19 @@ test("plain sends keep invalid web authorities visible and link an IPv6 destinat
 
 test("plain sends expose both addresses for a different host and link same-host and ordinary labels", async () => {
   await allowedTeam();
-  const literal = "[https://bank.example](https://other.example) [bank.example/path](https://other.example)";
-  const sameHost = "https://example.org/x";
   const url = "https://example.org";
+  const withUserInfo = new URL(url);
+  withUserInfo.username = "member";
+  const literal = [
+    "[https://bank.example](https://other.example)",
+    "[bank.example/path](https://other.example)",
+    "[Official site: bank.example](https://evil.example)",
+    `[Sources: example.org, www.bank.example](${url})`,
+    `[Visit https://bank.example/path](${url})`,
+    `[example.org](${withUserInfo.href})`,
+    `[site](${url.replace("://", "://@")})`,
+  ].join("\n");
+  const sameHost = "Official site: example.org “https://EXAMPLE.org/docs/file.md”、“https://example.org”";
   const text = `${literal} ${sameHost} site 1`;
   transport.script("sendMessage", ok({ message_id: 84, date: T0 }));
   await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "link-label-host",
@@ -1510,6 +1673,41 @@ test("plain sends expose both addresses for a different host and link same-host 
     { type: "text_link", offset: text.lastIndexOf("site"), length: 4, url },
     { type: "text_link", offset: text.length - 1, length: 1, url },
   ] });
+});
+
+test("plain sends keep quoted URLs with conflicting hosts literal", async () => {
+  await allowedTeam();
+  const text = "[Sources: “https://example.org/docs”、“https://bank.example”](https://example.org)";
+  transport.script("sendMessage", ok({ message_id: 85, date: T0 }));
+  await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "quoted-link-host", text });
+  expect(transport.callsOf("sendMessage").map(call => call.params)).toEqual([{ chat_id: TEAM.id, text }]);
+});
+
+test("plain sends link indented list items and prose while keeping indented code literal", async () => {
+  await allowedTeam();
+  const url = "https://example.org";
+  const link = `[docs](${url})`;
+  const cases = [
+    { source: `- a\n    - ${link}`, text: "- a\n    - docs",
+      entities: [{ type: "text_link", offset: 10, length: 4, url }] },
+    { source: "Intro\n    [x](tg://user?id=5)", text: "Intro\n    x",
+      entities: [{ type: "text_mention", offset: 10, length: 1, user: { id: 5 } }] },
+    { source: "😀 Intro\n\t[𐐷x](tg://user?id=5)", text: "😀 Intro\n\t𐐷x",
+      entities: [{ type: "text_mention", offset: 10, length: 3, user: { id: 5 } }] },
+    { source: `1. a\n\n    - ${link}\nOutside\n\n    ${link}\n\t${link}`,
+      text: `1. a\n\n    - docs\nOutside\n\n    ${link}\n\t${link}`,
+      entities: [{ type: "text_link", offset: 12, length: 4, url }] },
+    { source: `    ${link}\n\t${link}`, text: `    ${link}\n\t${link}` },
+    { source: `Outside\n \t\n    ${link}`, text: `Outside\n \t\n    ${link}` },
+    { source: "* * *\n\n    [x](tg://user?id=5)", text: "* * *\n\n    [x](tg://user?id=5)" },
+    { source: `-\t- -\r\n\r\n\t${link}`, text: `-\t- -\r\n\r\n\t${link}` },
+  ];
+  for (const [index, { source, text, entities }] of cases.entries()) {
+    transport.script("sendMessage", ok({ message_id: 130 + index, date: T0 }));
+    await service.send({ chat: "team-reports", conversationId: null, clientRequestId: `indented-link-${index}`, text: source });
+    expect(transport.callsOf("sendMessage").at(-1)!.params)
+      .toEqual({ chat_id: TEAM.id, text, ...(entities ? { entities } : {}) });
+  }
 });
 
 test("splitting moves a whole linked label to the next part and keeps a surrogate pair together", async () => {
@@ -1562,4 +1760,40 @@ test("documents, photos and each album item carry native caption entities", asyn
   expect(JSON.parse(String(transport.callsOf("sendMediaGroup")[0]!.params.media))).toEqual([
     { type: "photo", media: "attach://photo0", ...siteCaption }, { type: "photo", media: "attach://photo1", ...personCaption },
   ]);
+});
+
+/* ---- group intake through a paired clone ---------------------------------- */
+
+test("the group intake switch turns on only for a group the paired owner belongs to, and always turns off", async () => {
+  const asked: string[] = [];
+  let wakes = 0;
+  let membership: "member" | "not_member" | "unavailable" = "not_member";
+  service = newService({ ownerGroupMembership: async (chatId) => { asked.push(chatId); return membership; }, wakeGroupIntake: () => { wakes++; } });
+  const PERSON = { id: SENDER.id, type: "private", first_name: "Person" };
+  await connectWithChats([joined(TEAM, 1), said(PERSON, 2, 5)]);
+  const team = String(TEAM.id);
+  const intakeOf = (status: Awaited<ReturnType<typeof service.setGroupIntake>>, chatId: string) => status.chats.find((chat) => chat.chatId === chatId)?.intake;
+
+  expect((await refusal(() => service.setGroupIntake(String(PERSON.id), true))).code).toBe("intake_not_owner_group");
+  expect((await refusal(() => service.setGroupIntake("-1000000000999", true))).code).toBe("chat_unknown");
+  expect(asked).toEqual([]);
+  expect(service.status().chats.find((chat) => chat.chatId === String(PERSON.id))?.intake).toBeUndefined();
+  expect(intakeOf(service.status(), team)).toEqual({ enabled: false, lastReadAt: null, reason: null });
+
+  expect((await refusal(() => service.setGroupIntake(team, true))).code).toBe("intake_not_owner_group");
+  membership = "unavailable";
+  expect((await refusal(() => service.setGroupIntake(team, true))).code).toBe("intake_unavailable");
+  expect(intakeOf(service.status(), team)?.enabled).toBe(false);
+  expect(wakes).toBe(0);
+
+  membership = "member";
+  expect(intakeOf(await service.setGroupIntake(team, true), team)).toEqual({ enabled: true, lastReadAt: null, reason: null });
+  expect(asked).toEqual([team, team, team]);
+  expect(wakes).toBe(1);
+
+  /* Off asks nothing, whatever Celestia would answer now. */
+  membership = "unavailable";
+  expect(intakeOf(await service.setGroupIntake(team, false), team)?.enabled).toBe(false);
+  expect(asked).toHaveLength(3);
+  expect(wakes).toBe(2);
 });

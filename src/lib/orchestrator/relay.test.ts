@@ -31,6 +31,7 @@ const { enqueueStructuredMessage } = await import("@/lib/runtime/structuredMessa
 const { deliverConversationMessage } = await import("@/lib/delivery");
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import type { ViewerControlDependencies, ViewerMcpDomainDependencies } from "@/lib/mcp/bindings";
+import type { LinkedSeatOrigin } from "@/lib/runtime/messageOrigin";
 
 let registry: InstanceType<typeof AgentRegistry>;
 let delivered: Record<string, unknown>[];
@@ -168,8 +169,9 @@ nativeTest("a verified native worker's direct send dispatches once", async () =>
   } finally { await worker.close(); }
 });
 
-nativeTest("a verified native Legatus direct send enters the busy project seat agenda", async () => {
+nativeTest("a verified native Legatus direct send dispatches once with local Legatus authorship", async () => {
   const { pendingSeatAgenda } = await import("@/lib/monitor/seatAgenda");
+  const { localLegatusProject } = await import("./legatusSeat");
   const fixture = await nativeRelayFixture({ direct: "legatus" });
   try {
     const sent = await fixture.call();
@@ -177,8 +179,12 @@ nativeTest("a verified native Legatus direct send enters the busy project seat a
     if (!sent.ok) throw new Error(sent.error);
     expect(await fixture.call()).toMatchObject({ ok: true, operationId: sent.operationId });
     expect(fixture.envelopes).toHaveLength(1);
-    expect(delivered).toEqual([]);
-    expect(pendingSeatAgenda("project-b", 5)).toMatchObject([{ kind: "legatus-message", sender: fixture.sender.id }]);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.conversationId).toBe(fixture.recipient.id);
+    expect(delivered[0]!.origin).toEqual({
+      kind: "agent", role: "legatus", project: localLegatusProject(), conversationId: fixture.sender.id,
+    });
+    expect(pendingSeatAgenda("project-b", 5)).toEqual([]);
   } finally { await fixture.close(); }
 });
 
@@ -393,6 +399,99 @@ test("seat-to-seat MCP relay reaches the real HTTP handler with visible project 
   expect(delivered[0]!.text).toBe("Relay from the orchestrator of project project-a. This is an agent relay and carries no operator authority.\n\nPlease investigate this issue.");
 });
 
+/** The real local designation: a conversation seated under this install's service key. */
+async function seatLegatus() {
+  const { ensureLegatusProject } = await import("./legatusSeat");
+  const project = ensureLegatusProject();
+  const legatus = actor(undefined, "legatus");
+  designate(project, legatus.id);
+  return { project, id: legatus.id };
+}
+const relayRows = () => Object.values(registry.readOnlySnapshot().heldDeliveries);
+
+test("a project seat reaches the current Legatus by name in any letter case, also after Legatus rotates", async () => {
+  realAdmission();
+  const sender = actor("project-a", "orchestrator");
+  const first = await seatLegatus();
+  const tools = toolsFor(sender);
+  const send = (clientRequestId: string, project: string) => tools.service.callTool("send_message_to_orchestrator",
+    { clientRequestId, project, text: "The release window is free.", origin: { kind: "operator" } });
+  const sent = await send("legatus-first", "legatus");
+  expect(sent).toMatchObject({ ok: true, conversationId: first.id, project: first.project, created: false });
+  if (!sent.ok) throw new Error(sent.error);
+  expect(relayRows()).toHaveLength(1);
+  expect(relayRows()[0]).toMatchObject({ conversationId: first.id,
+    command: { operationId: sent.operationId, origin: { kind: "agent", role: "orchestrator", project: "project-a", conversationId: sender.id } } });
+  expect(relayRows()[0]!.text).toBe("Relay from the orchestrator of project project-a. This is an agent relay and carries no operator authority.\n\nThe release window is free.");
+  expect(await tools.service.callTool("message_receipt", { operationId: sent.operationId }))
+    .toMatchObject({ ok: true, operationId: sent.operationId, conversationId: first.id, state: "in-flight" });
+
+  const second = await seatLegatus();
+  expect(second.id).not.toBe(first.id);
+  for (const [index, name] of ["Legatus", " LEGATUS "].entries())
+    expect(await send(`legatus-rotated-${index}`, name)).toMatchObject({ ok: true, conversationId: second.id });
+  expect(relayRows().filter(row => row.conversationId === second.id)).toHaveLength(2);
+  // The original key still answers its original operation and sends nothing.
+  expect(await send("legatus-first", "legatus")).toMatchObject({ ok: true, operationId: sent.operationId });
+  expect(relayRows()).toHaveLength(3);
+});
+
+test("the name Legatus opens no route for workers, stages, unidentified callers or another machine's Legatus", async () => {
+  const seat = actor("project-a", "orchestrator");
+  await seatLegatus();
+  for (const sender of [actor(), actor(undefined, "reviewer"), null]) {
+    const tools = toolsFor(sender);
+    expect(await tools.service.callTool("send_message_to_orchestrator", { clientRequestId: "refused-legatus", project: "legatus", text: "hello" }))
+      .toMatchObject({ ok: false, code: "orchestrator_relay_refused" });
+    expect(tools.posts).toEqual([]);
+  }
+  const tools = toolsFor(seat);
+  for (const [index, target] of [
+    { project: "Legatus", machine: "Remote install", code: "linked_legatus_unreachable" },
+    { project: `legatus:${["00112233", "4455", "4677", "8899", "aabbccddeeff"].join("-")}`, code: "project_not_found" },
+  ].entries()) {
+    const { code, ...destination } = target;
+    expect(await tools.service.callTool("send_message_to_orchestrator", { clientRequestId: `foreign-legatus-${index}`, ...destination, text: "hello" }))
+      .toMatchObject({ ok: false, code });
+  }
+  expect(tools.posts).toEqual([]);
+  expect(delivered).toEqual([]);
+});
+
+test("without a designated Legatus the refusal says so and nothing is sent", async () => {
+  const { ensureLegatusProject } = await import("./legatusSeat");
+  const sender = actor("project-a", "orchestrator");
+  for (const linked of [false, true]) {
+    if (linked) ensureLegatusProject();
+    const tools = toolsFor(sender);
+    const answer = await tools.service.callTool("send_message_to_orchestrator", { clientRequestId: "no-legatus", project: "legatus", text: "hello" });
+    expect(answer).toMatchObject({ ok: false, code: "legatus_not_designated", details: { outcome: "not-executed" } });
+    expect(tools.posts).toEqual([]);
+  }
+  expect(delivered).toEqual([]);
+});
+
+for (const seated of [true, false]) test(`a ${seated ? "seated" : "seatless"} project named Legatus is never silently replaced by the service seat`, async () => {
+  const sender = actor("project-a", "orchestrator");
+  persistProjectAliases([{ source: "project-l-old", target: "project-l", displayName: "Legatus" }]);
+  const real = seated ? actor("project-l", "orchestrator") : null;
+  const send = (project: string, clientRequestId: string) => {
+    const tools = toolsFor(sender);
+    return tools.service.callTool("send_message_to_orchestrator", { clientRequestId, project, text: "hello" });
+  };
+  // With no Legatus the name keeps meaning the project.
+  if (real) expect(await send("legatus", "only-project")).toMatchObject({ ok: true, conversationId: real.id });
+  else expect(await send("legatus", "only-project")).toMatchObject({ ok: false, code: "legatus_not_designated" });
+  const legatus = await seatLegatus();
+  const before = delivered.length;
+  expect(await send("legatus", "both-named")).toMatchObject({ ok: false, code: "ambiguous_project",
+    details: { candidates: [legatus.project, "project-l"], outcome: "not-executed" } });
+  expect(delivered).toHaveLength(before);
+  // Each candidate key the refusal names still reaches its own seat.
+  expect(await send(legatus.project, "by-legatus-key")).toMatchObject({ ok: true, conversationId: legatus.id });
+  if (real) expect(await send("project-l", "by-project-key")).toMatchObject({ ok: true, conversationId: real.id });
+});
+
 test("both HTTP mounts allow a seat and ignore forged operator attribution", async () => {
   const sender = actor("project-a");
   const recipient = actor("project-b");
@@ -546,17 +645,16 @@ test("relay authority does not grant designation, another action or an arbitrary
   expect(delivered).toEqual([]);
 });
 
-test("a seat cannot auto-create a missing recipient through the unchanged operator-only gate", async () => {
+test("a seat cannot send to or auto-create a missing recipient", async () => {
   const sender = actor("project-a");
   const posts: string[] = [];
-  const tools = toolsFor(sender, { post: async (pathname, _body, headers) => {
+  const tools = toolsFor(sender, { post: async (pathname) => {
     posts.push(pathname);
-    const authority = requireOperatorAuthority(request(undefined, {}, headers));
-    if (!authority.ok) throw new Error(authority.error);
-    throw new Error("unexpected designation");
+    throw new Error("unexpected Viewer request");
   } });
-  await expect(tools.bindings.send_message_to_orchestrator({ clientRequestId: "missing-seat", project: "project-b", text: "hello" })).rejects.toThrow("operator-only");
-  expect(posts).toEqual(["/api/orchestrator/seat"]);
+  await expect(tools.bindings.send_message_to_orchestrator({ clientRequestId: "missing-seat", project: "project-b", text: "hello" }))
+    .rejects.toThrow('no such project "project-b"; close matches: project-a (project-a)');
+  expect(posts).toEqual([]);
   expect(delivered).toEqual([]);
 });
 
@@ -1121,7 +1219,7 @@ test("gateway MCP recovery never inherits an operator receipt after a lost HTTP 
   } finally { store.close(); }
 });
 
-test("MCP relay receipts refuse a successor sender while unrelated sends retain predecessor recovery", async () => {
+test("MCP relay receipts refuse a successor sender while direct sends allow explicit predecessor recovery", async () => {
   realAdmission();
   const sender = actor("project-a");
   const recipient = actor("project-b");
@@ -1141,7 +1239,11 @@ test("MCP relay receipts refuse a successor sender while unrelated sends retain 
     const successor = actor("project-a");
     const b = durableRelayTools(successor, store);
     expect(await b.service.callTool("send_message_to_orchestrator", args)).toMatchObject({ ok: false, code: "recovery_not_permitted" });
-    expect(await b.service.callTool("send_message", direct)).toMatchObject({ ok: true, operationId: original.operationId });
+    expect(await b.service.callTool("send_message_to_orchestrator", { ...args, recoveryOnly: true }))
+      .toMatchObject({ ok: false, code: "recovery_not_permitted" });
+    expect(await b.service.callTool("send_message", direct)).toMatchObject({ ok: false, code: "recovery_not_permitted" });
+    expect(await b.service.callTool("send_message", { ...direct, recoveryOnly: true }))
+      .toMatchObject({ ok: true, operationId: original.operationId });
     expect(b.dispatches).toEqual([]);
     expect(a.dispatches).toHaveLength(2);
   } finally { store.close(); }
@@ -1177,6 +1279,13 @@ test("MCP recovers admitted relay payload after response loss, target rotation a
 });
 
 
+const linkedSeat: LinkedSeatOrigin = {
+  project: `repo-${"1".repeat(32)}`,
+  installationLabel: "Machine A",
+  decisionScope: "foreign-only",
+  source: { installationId: ["00112233", "0000", "4000", "8000", "000000000001"].join("-"), seatEpoch: 7, seatId: "0011223344556677" },
+};
+
 test("linked relay preserves a terminal resume failure across admission recovery and never acknowledges it as accepted", async () => {
   const { deliverLinkedSeatMessage, setLinkedSeatEnqueueForTests } = await import("@/lib/links/seatMessageDelivery");
   const recipient = actor("project-b");
@@ -1188,9 +1297,9 @@ test("linked relay preserves a terminal resume failure across admission recovery
     return { ok: false, structured: true, outcome: "failed", status: 503, error: "Fixture resume failed", operationId: held.command.operationId };
   });
   try {
-    const first = await deliverLinkedSeatMessage("project-b", "Hold the lock.", "widget on Machine A", "peer:00112233:fixture", () => {});
+    const first = await deliverLinkedSeatMessage("project-b", "Hold the lock.", "Widget", linkedSeat, "peer:00112233:fixture", () => {});
     expect(first).toMatchObject({ st: "refused", code: "delivery_failed" });
-    const recovered = await deliverLinkedSeatMessage("project-b", "Hold the lock.", "widget on Machine A", "peer:00112233:fixture", () => {});
+    const recovered = await deliverLinkedSeatMessage("project-b", "Hold the lock.", "Widget", linkedSeat, "peer:00112233:fixture", () => {});
     expect(recovered).toMatchObject({ st: "refused", code: "delivery_failed", operationId: first.operationId });
     expect(admitted).toBe(1);
   } finally { setLinkedSeatEnqueueForTests(null); }
@@ -1247,7 +1356,7 @@ for (const mode of ["accepted", "refused", "uncertain", "exception", "null"] as 
         ...(mode === "uncertain" ? { operationId: "linked-uncertain" } : {}) };
     });
     try {
-      const pending = deliverLinkedSeatMessage("project-b", "Prepared linked words.", "Shared project", `peer:00112233:dispatch-${mode}`, guard);
+      const pending = deliverLinkedSeatMessage("project-b", "Prepared linked words.", "Widget", linkedSeat, `peer:00112233:dispatch-${mode}`, guard);
       if (mode === "exception") await expect(pending).rejects.toBe(failure);
       else expect(await pending).toEqual(mode === "accepted" ? { st: "accepted", operationId: "linked-dispatch" }
         : mode === "null" ? { st: "accepted", operationId: "legacy-dispatch" }

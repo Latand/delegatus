@@ -13,6 +13,7 @@ fs.mkdirSync(process.env.TMPDIR, { recursive: true });
 
 const {
   applySeatTickSettingsChange,
+  autoRotateMaxAgeHours,
   checkpointSeatTickSettingsRollbackMirrorForDemotion,
   defaultSeatTickSettings,
   effectiveSeatTickSettings,
@@ -474,6 +475,26 @@ test("auto-rotation requires a reason from every agent, attributes changes and s
   expect(gateway.ok).toBe(true);
   const file = settingsFile(); writeSeatTickSettings(PROJECT, armed, file);
   expect(readSeatTickSettings(PROJECT, file).autoRotate).toEqual(armed.autoRotate);
+});
+
+test("auto-rotation age limit: default six hours, bounded, zero turns it off, null restores the default", () => {
+  const armed = settingsOf(change(defaultSeatTickSettings(PROJECT), { autoRotate: { enabled: true, why: "operator asked for periodic rotation" } }));
+  expect(armed.autoRotate?.maxAgeHours).toBeUndefined();
+  expect(autoRotateMaxAgeHours(armed.autoRotate)).toBe(6);
+  const twelve = change(armed, { autoRotate: { maxAgeHours: "12", why: "operator chose twelve hours" } });
+  expect(settingsOf(twelve).autoRotate).toMatchObject({ enabled: true, thresholdPercent: 50, maxAgeHours: 12 });
+  expect(autoRotateMaxAgeHours(settingsOf(change(armed, { autoRotate: { maxAgeHours: 500, why: "too long" } })).autoRotate)).toBe(168);
+  const off = settingsOf(change(armed, { autoRotate: { maxAgeHours: 0, why: "operator turned the age rule off" } }));
+  expect(autoRotateMaxAgeHours(off.autoRotate)).toBe(0);
+  const kept = change(off, { autoRotate: { maxAgeHours: "soon", why: "malformed" } });
+  expect(kept.ok).toBe(true);
+  expect(autoRotateMaxAgeHours(settingsOf(kept).autoRotate)).toBe(0);
+  // Changing the threshold alone keeps the stored age limit.
+  expect(settingsOf(change(settingsOf(twelve), { autoRotate: { thresholdPercent: 70, why: "operator" } })).autoRotate?.maxAgeHours).toBe(12);
+  const restored = settingsOf(change(settingsOf(twelve), { autoRotate: { maxAgeHours: null, why: "operator restored the default" } }));
+  expect(restored.autoRotate?.maxAgeHours).toBeUndefined();
+  const file = settingsFile(); writeSeatTickSettings(PROJECT, settingsOf(twelve), file);
+  expect(readSeatTickSettings(PROJECT, file).autoRotate).toEqual(settingsOf(twelve).autoRotate);
 });
 
 

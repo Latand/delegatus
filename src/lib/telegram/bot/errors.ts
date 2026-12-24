@@ -1,6 +1,6 @@
 import { types } from "node:util";
 import { isTelegramBotErrorCode, RETRYABLE_TELEGRAM_BOT_CODES, TELEGRAM_BOT_ERROR_TEXT, type TelegramBotErrorCode, type TelegramBotRefusal } from "./contracts";
-import type { BotCallResult } from "./transport";
+import type { BotCallResult, CloneOutcomeReason } from "./transport";
 
 /* The production build compiles this module more than once: the
    instrumentation bundle (which creates the shared bot service on globalThis
@@ -42,16 +42,33 @@ const LOCAL_CLONE_FAILURE_TEXT: Partial<Record<TelegramBotErrorCode, string>> = 
   photo_invalid: "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.",
 });
 
+/** Fixed explanations for clone relay outcomes, each with the advice that
+    can make progress from that state. A retry under the same key is offered
+    only where the relay can still settle it. */
+const CLONE_OUTCOME_TEXT: Record<CloneOutcomeReason, string> = Object.freeze({
+  key_pending: "Celestia still has the earlier send under this clientRequestId in flight; retry with the same clientRequestId in a minute",
+  key_uncertain: "Celestia could not learn whether Telegram posted the send under this clientRequestId and keeps that key uncertain for 24 hours. Check the chat; if the post is not there, send it again under a new clientRequestId",
+  key_taken: "Celestia holds this clientRequestId for different content (the file, caption or text changed since the first attempt), so the first attempt may already be posted. Check the chat; send changed content under a new clientRequestId",
+  front_end_too_large: "The clone relay's front end refused the upload as too large (HTTP 413) before Celestia received it, so nothing was posted. Send a smaller file",
+});
+
+/** The fixed reason a trusted clone classification carries, if any. */
+export function cloneOutcomeText(result: BotCallResult): string | null {
+  const reason = !result.ok ? result.classified?.reason : undefined;
+  return reason ? CLONE_OUTCOME_TEXT[reason] : null;
+}
+
 /** Classify the provider response and expose only controlled messages. */
 export function sendFailure(result: Extract<BotCallResult, { ok: false }>): TelegramBotError {
   if (result.classified) {
     const { code } = result.classified;
     const seconds = result.retryAfterSeconds;
     const localMessage = LOCAL_CLONE_FAILURE_TEXT[code];
-    const message = localMessage && result.description === localMessage ? localMessage
+    const message = cloneOutcomeText(result)
+      ?? (localMessage && result.description === localMessage ? localMessage
       : code === "rate_limited" ? `Celestia is rate-limiting sends; retry after ${seconds ?? 1} s`
       : code === "send_uncertain" ? "Celestia could not confirm the send; keep the same send key to avoid a duplicate"
-        : TELEGRAM_BOT_ERROR_TEXT[code];
+        : TELEGRAM_BOT_ERROR_TEXT[code]);
     return new TelegramBotError(code, message, seconds === null ? {} : { retryAfterSeconds: seconds });
   }
   if (result.kind === "unreachable") return new TelegramBotError("network_failed", "Telegram could not be reached, so nothing was sent");

@@ -10,6 +10,8 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { projectTitle } from "@/lib/displayNames";
 import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
+import { parseOperatorState } from "@/lib/runtime/operatorMessageState";
+import { operatorMessageDelivery } from "@/lib/runtime/operatorMessageDelivery";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { requestWorkspaceScope, workspaceRoute } from "@/lib/team/workspaceRoute";
 
@@ -39,7 +41,21 @@ async function workspaceGET(req: NextRequest) {
   }) : null;
   /* No standing alarm for the designated seat: nothing to review, and nothing disclosed. */
   if (!view) return NextResponse.json({ error: "no unconfirmed messages are recorded for this seat" }, { status: 404, headers });
-  return NextResponse.json(view, { headers });
+  const operators = view.rows.filter(row => row.sender.kind === "operator");
+  const readings = await operatorMessageDelivery(agentRegistry(), operators.map(row => ({
+    conversationId: view.conversationId, operationId: row.operationId,
+  })));
+  const current = orchestratorSeatFor(project).active;
+  if (current?.conversationId !== view.conversationId || current.seatEpoch !== view.seatEpoch)
+    return NextResponse.json({ error: "The reviewed seat changed" }, { status: 409, headers });
+  for (const [index, row] of operators.entries()) {
+    const reading = readings[index];
+    row.delivery = parseOperatorState(reading);
+  }
+  // The alarm's aggregate includes unlisted and evicted records. Report a
+  // separate, exact count for the page whose evidence we could inspect.
+  const unconfirmedListed = view.rows.filter(row => row.sender.kind === "agent" || row.delivery?.state === "unknown").length;
+  return NextResponse.json({ ...view, unconfirmedListed }, { headers });
 }
 
 /** Acknowledge one reviewed row using its operation id and the review's seat identity. */

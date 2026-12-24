@@ -5,6 +5,7 @@ import { MessageCircleQuestionMark, TriangleAlert } from "lucide-react";
 import { openPrototypeReview } from "@/hooks/usePrototypeReview";
 import { useLocale } from "@/lib/i18n";
 
+import { NearestDeadline, noticeTimers, timerDeadline } from "@/components/decisions/AnswerTimer";
 import { usePrototypeNoticesFor } from "./prototypeReviewStore";
 
 /** Where the seat's «Потрібні ви» column is put away (the folded desktop
@@ -27,8 +28,10 @@ export function PrototypeNoticeChip({ project, compact = false }: { project: str
   if (!first) return null;
   const open = () => openPrototypeReview({ ...first.target, from: "notice" });
   const count = waiting.length;
+  /* The phone card's chip names the list and leaves the number to the bar's mark while it carries a deadline. */
+  const carriesDeadline = compact && count > 0 && noticeTimers(waiting).some((timer) => timerDeadline(timer) !== null);
   const word = count
-    ? t("decisions.waiting", { count })
+    ? carriesDeadline ? t("decisions.tab") : t("decisions.waiting", { count })
     : t(compact ? "proto.notice.undeliveredShort" : "proto.notice.undelivered");
   const label = count
     ? `${word}: ${first.title}. ${t(first.asks === "questions" ? "proto.notice.answer" : "proto.notice.open")}`
@@ -48,6 +51,7 @@ export function PrototypeNoticeChip({ project, compact = false }: { project: str
           <span className="inline-flex h-8 items-center gap-1 rounded-full bg-accent-soft px-2 text-label font-semibold tabular-nums text-accent">
             <Mark className="h-4 w-4 shrink-0" aria-hidden />
             <span data-prototype-notice-chip-word="" className="whitespace-nowrap">{word}</span>
+            {count ? <NearestDeadline timers={noticeTimers(waiting)} /> : null}
           </span>
         </button>
       </div>
@@ -65,6 +69,7 @@ export function PrototypeNoticeChip({ project, compact = false }: { project: str
     >
       <Mark className="h-3.5 w-3.5 shrink-0" aria-hidden />
       <span data-prototype-notice-chip-word="" className="whitespace-nowrap">{word}</span>
+      {count ? <NearestDeadline timers={noticeTimers(waiting)} /> : null}
     </button>
   );
 }

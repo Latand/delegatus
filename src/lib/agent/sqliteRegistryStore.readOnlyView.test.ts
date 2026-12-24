@@ -27,6 +27,15 @@ afterEach(() => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
+/** Drop every journal entry but the newest, as retention does to a reader that fell behind. */
+function trimJournal(filename: string): void {
+  const db = new Database(filename);
+  try {
+    const last = db.query<{ seq: number }, []>("SELECT MAX(seq) AS seq FROM registry_changes").get()!.seq;
+    db.query("DELETE FROM registry_changes WHERE seq < ?").run(last);
+  } finally { db.close(); }
+}
+
 function fixture() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-registry-readonly-view-"));
   directories.push(directory);
@@ -453,10 +462,9 @@ test("real registry parse-cache counters follow replacement, deletion and retain
   reader.mutate(file => { delete file.conversations[conversation.id]; }, false);
   reader.readOnlySnapshot();
   expect(totals().count).toBeLessThan(loaded.count);
-  const retained = totals();
   reader.close();
-  // A closed store still owns its parsed rows while someone retains the store.
-  expect(totals()).toEqual(retained);
+  // Retaining the closed store must not pin its mutable parse cache.
+  expect(totals()).toEqual(initial);
 });
 
 test("JSON views equal the mutable reader, keep prior results immutable, and recover after a refused read", () => {
@@ -614,7 +622,9 @@ test("a prepared reader cooperatively rebuilds its view after a peer archives a 
     } finally { syncSnapshot.mockRestore(); }
     const preparationSlices = performanceSpans.snapshot(started).records.filter(record =>
       record.kind === "sync" && ["registry.prepare.slice", "registry.headers"].includes(performanceSites[record.site]!));
-    expect(preparationSlices.length).toBeGreaterThan(1);
+    /* It yielded before its first slice (above); the replay of one archive
+       move can then finish within a single measured slice. */
+    expect(preparationSlices.length).toBeGreaterThan(0);
     expect(Object.keys(snapshot.file.receipts).filter(id => id.startsWith("archived-receipt-"))).toHaveLength(512);
     expect(Object.keys(snapshot.file.receipts).filter(id => id.startsWith("archived-receipt-")))
       .toEqual(Array.from({ length: 512 }, (_, index) => `archived-receipt-${index}`));
@@ -880,7 +890,7 @@ test("prepared readers reuse immutable archive projections and refresh a new arc
 });
 
 test("projection handoff stops within a slice when its last caller cancels", async () => {
-  const { open, kept } = fixture();
+  const { open, kept, filename } = fixture();
   const writer = open(), reader = open();
   const seed = writer.readOnlySnapshot().file.receipts[kept]!;
   writer.mutate(file => {
@@ -902,11 +912,17 @@ test("projection handoff stops within a slice when its last caller cancels", asy
       yield item;
     }
   } });
-  // More commits than a preparation replays in one step, so it hands the
-  // projections to a new reader.
-  for (let commit = 0; commit <= 256; commit++) {
-    writer.mutate(file => { file.receipts[kept]!.error = commit < 256 ? `generation ${commit}` : "next generation"; }, false);
+  // A journal that no longer reaches the published view hands the
+  // projections to a new reader. (A burst the journal still names is
+  // replayed on the published reader and copies nothing.)
+  for (let commit = 0; commit < 256; commit++) {
+    writer.mutate(file => {
+      const launchId = `cancel-burst-${commit}`;
+      file.receipts[launchId] = { ...structuredClone(seed), launchId, error: `generation ${commit}` };
+    }, false);
   }
+  writer.mutate(file => { file.receipts[kept]!.error = "next generation"; }, false);
+  trimJournal(filename);
   try {
     await expect(reader.prepareReadOnlySnapshot(controller.signal)).rejects.toThrow("projection caller cancelled");
     expect(copied).toBeGreaterThan(0);
@@ -1308,7 +1324,8 @@ test("the store's parse cache stays its own: the view shares no object with it, 
       const visit = (value: unknown) => {
         if (value === null || typeof value !== "object") return;
         if (viewObjects.has(value)) shared.push(value);
-        expect(Object.isFrozen(value)).toBe(false);
+        /* Freezing the view freezes none of these. (Under test the cache
+           freezes its own parses, to prove nothing writes to them.) */
         for (const child of Object.values(value)) visit(child);
       };
       visit(row);
@@ -2079,4 +2096,111 @@ test("a refresh lists an owner synthesized from a delivery in the order a whole 
   const refreshed = Object.keys(reader.readOnlySnapshot().file.deliveryOperationOwners);
   expect(refreshed).toEqual(Object.keys(open().readOnlySnapshot().file.deliveryOperationOwners));
   expect(refreshed.indexOf("operation-first")).toBeLessThan(refreshed.indexOf("operation-second"));
+});
+
+test("owner replay discards raw keys even if a held delivery still synthesizes the owner", () => {
+  const { open, filename, delivery } = fixture();
+  const reader = open();
+  const key = delivery.command.operationId;
+  const before = reader.readOnlySnapshot().file;
+  const raw = (reader as unknown as { rowCache: Map<string, Map<string, unknown>> }).rowCache.get("deliveryOperationOwners")!;
+  expect(raw.has(key)).toBe(true);
+  const peer = new Database(filename);
+  try {
+    peer.query("DELETE FROM registry_rows WHERE collection='deliveryOperationOwners' AND row_key=?").run(key);
+    const synthesized = reader.readOnlySnapshot().file;
+    expect(synthesized.deliveryOperationOwners[key]?.deliveryId).toBe(delivery.id);
+    expect(raw.has(key)).toBe(false);
+    peer.query("DELETE FROM registry_rows WHERE collection='heldDeliveries' AND row_key=?").run(delivery.id);
+    expect(reader.readOnlySnapshot().file.deliveryOperationOwners[key]).toBeUndefined();
+    expect(before.deliveryOperationOwners[key]?.deliveryId).toBe(delivery.id);
+    expect(synthesized.deliveryOperationOwners[key]?.deliveryId).toBe(delivery.id);
+    expect(open().readOnlySnapshot().file.deliveryOperationOwners[key]).toBeUndefined();
+  } finally { peer.close(); }
+});
+
+test("bulk reads bound mutable parses while retaining frozen receipts and evicting oversized replacements", () => {
+  const { open, kept, initial, filename } = fixture();
+  for (let i = 0; i < 300; i++) {
+    const launchId = `bulk-${i}`;
+    initial.receipts[launchId] = { ...initial.receipts[kept]!, launchId };
+  }
+  const store = open();
+  const before = store.readOnlySnapshot().file;
+  const cache = (store as unknown as { rowCache: Map<string, Map<string, unknown>> }).rowCache.get("receipts")!;
+  expect(cache.size).toBeLessThanOrEqual(256);
+  expect(cache.has("bulk-299")).toBe(true);
+  expect(Object.isFrozen(before.receipts["bulk-0"])).toBe(true);
+  const peer = new Database(filename);
+  try {
+    peer.query("UPDATE registry_rows SET value_json=json_set(value_json,'$.error',?) WHERE collection='receipts' AND row_key='bulk-299'")
+      .run("x".repeat(2 ** 21));
+    const after = store.readOnlySnapshot().file;
+    expect(after.receipts["bulk-299"]?.error?.length).toBe(2 ** 21);
+    expect(after.receipts["bulk-0"]).toBe(before.receipts["bulk-0"]);
+    expect(cache.has("bulk-299")).toBe(false);
+    const frozen = cacheSizes().caches.find(entry => entry.name === "frozen.receipts");
+    expect(frozen?.count).toBeGreaterThanOrEqual(300);
+    expect(frozen?.bytes).toBeGreaterThan(4 * 1024 * 1024);
+    expect(open().readOnlySnapshot().file.receipts["bulk-299"]).toEqual(after.receipts["bulk-299"]);
+  } finally { peer.close(); }
+});
+
+test("startup claims revalidate the last pending send under the writer and preserve independent work", async () => {
+  const { structuredStartupAdoptionFilter } = await import("@/lib/runtime/startup");
+  const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-claim-"));
+  directories.push(directory);
+  const filename = path.join(directory, "registry.json");
+  const registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
+  const peer = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    const artifactPath = path.join(directory, "idle.jsonl");
+    const conversation = registry.ensureConversation("codex", artifactPath, null);
+    const key = { engine: "codex" as const, sessionId: conversation.generations[0]!.id };
+    registry.upsert({ key, artifactPath, cwd: directory, accountId: null,
+      launchProfile: emptyLaunchProfile({ cwd: directory }), status: "idle", host: null,
+      structuredHost: { kind: "codex-app-server", endpoint: "fake:idle", process: null,
+        eventCursor: 0, protocolVersion: "test", writerClaimEpoch: 0, activeTurnRef: null,
+        pendingAttention: [], activeFlags: [] },
+      claimEpoch: 0, claimOwner: null, pendingAction: null });
+    const send = registry.holdDelivery(conversation.id, "pending", "pending-send");
+    const signals = { hostedRunningConversationIds: new Set<string>(),
+      pendingOperationConversationIds: new Set<string>(),
+      pendingCodexContinuationConversationIds: new Set<string>(), admittedMessages: new Map() };
+    const snapshot = registry.readOnlySnapshot();
+    const entry = snapshot.entries["codex:" + key.sessionId]!;
+    const eligible = await structuredStartupAdoptionFilter(registry, signals, snapshot);
+    expect(eligible(entry)).toBe(true);
+    const requiredDelivery = eligible.requiredDelivery(entry, false);
+    expect(requiredDelivery).toBe(conversation.id);
+    expect(peer.recordDeliveryOutcome(send.id, "delivered", null, "delivered").state).toBe("delivered");
+    const owner = { pid: process.pid, startIdentity: null };
+    expect(registry.claimStructuredHost(key, owner, { requiredDelivery })).toBeNull();
+    expect(registry.readOnlySnapshot().entries["codex:" + key.sessionId]?.claimEpoch).toBe(0);
+    signals.pendingOperationConversationIds.add(conversation.id);
+    expect(eligible.requiredDelivery(entry, false)).toBeUndefined();
+    peer.holdDelivery(conversation.id, "new", "another-send");
+    expect(registry.claimStructuredHost(key, owner, { requiredDelivery })?.claimEpoch).toBe(1);
+  } finally { peer.close(); registry.close(); }
+});
+
+test.each([0, false])("a legacy operation %j replays by delivery id and leaves later owners readable", value => {
+  const { open, filename, delivery, initial } = fixture();
+  const next = structuredClone(initial.deliveryOperationOwners[delivery.command.operationId]!);
+  next.command.operationId = "later";
+  initial.deliveryOperationOwners.later = next;
+  const reader = open();
+  const first = reader.readOnlySnapshot().file;
+  const db = new Database(filename);
+  try {
+    db.query("DELETE FROM registry_rows WHERE collection='deliveryOperationOwners' AND row_key=?").run(delivery.command.operationId);
+    db.query("UPDATE registry_rows SET value_json=json_set(value_json,'$.command.operationId',json(?)) WHERE collection='heldDeliveries' AND row_key=?")
+      .run(JSON.stringify(value), delivery.id);
+    const replay = reader.readOnlySnapshot().file;
+    expect(replay.heldDeliveries[delivery.id]?.command.operationId).toBe(delivery.id);
+    expect(replay.deliveryOperationOwners[delivery.id]?.deliveryId).toBe(delivery.id);
+    expect(replay.deliveryOperationOwners.later).toEqual(first.deliveryOperationOwners.later);
+    expect(replay.deliveryOperationOwners).toEqual(open().readOnlySnapshot().file.deliveryOperationOwners);
+  } finally { db.close(); }
 });

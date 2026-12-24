@@ -241,8 +241,6 @@ export function ActivityCountingDrawer({ context, focusHosts, onClose }: { conte
   );
 }
 
-const PRICE_SOURCE_NAMES = ["Anthropic", "OpenAI"] as const;
-
 /** The drawer opened from the Tokens tab: its coverage, what a count is,
     and the dated price table behind the estimate. */
 export function TokensCountingDrawer({ ctx, onClose }: { ctx: TokenCtx; onClose(): void }) {
@@ -281,10 +279,10 @@ export function TokensCountingDrawer({ ctx, onClose }: { ctx: TokenCtx; onClose(
       ) : null}
       <p className="mt-1.5">
         {t("activity.tokens.drawer.sources")}{" "}
-        {PRICE_SOURCES.map((url, index) => (
+        {PRICE_SOURCES.map(({ name, url }, index) => (
           <span key={url}>
             {index > 0 ? ", " : null}
-            <a href={url} target="_blank" rel="noreferrer" className="font-semibold text-accent underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:inline-flex max-sm:min-h-11 max-sm:items-center">{PRICE_SOURCE_NAMES[index]}</a>
+            <a href={url} target="_blank" rel="noreferrer" className="font-semibold text-accent underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:inline-flex max-sm:min-h-11 max-sm:items-center">{name}</a>
           </span>
         ))}
       </p>

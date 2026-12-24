@@ -10,16 +10,20 @@ import postcss from "postcss";
 import sharp from "sharp";
 
 import { translate } from "@/lib/i18n";
+import { stateDir } from "@/lib/configDir";
+import { frameRecorder } from "@/lib/pipelines/frameReceipts";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { isOperatorOwnedDirectory } from "@/lib/stateOwnership";
 import { taskIconNodes } from "@/lib/tasks/taskIconNodes";
 import { stubVoiceDevices as stubVoiceDevicesForSettings } from "@/test-helpers/voiceDevicesStub";
+import { envClass } from "../../../scripts/gate-runner/env-classes";
 import { createGateSandbox } from "../../../scripts/local-gate";
 
 /** Native transport evidence projected through the production composer in
  * both canonical browser drivers. Operation IDs are preserved from capture. */
 export async function captureNativeReceiptFrames(browser: Browser, out: string, input: string, widths: number[]) {
   fs.mkdirSync(out, { recursive: true });
-  const served = await serveEvidenceFixture(out, "src/components/conversation/conversationWindowEvidence.fixture.tsx");
+  const served = await serveEvidenceFixture(out, "src/components/conversation/conversationWindowEvidence.fixture.tsx", {}, { outsideData: true });
     type Observation = { phase: string; admission: string; entries: {
       text: string; images: unknown[]; receipt: import("@/components/runtime/runtimeModel").RuntimeReceipt;
     }[] };
@@ -260,11 +264,50 @@ async function closeAll(scope: CaseScope) {
   }));
 }
 
+/* A lane's frames go into a public pull request only with proof that a driver
+   took them of its fixture (docs/design/pull-request-frames.md). The record is
+   written for a page one of this process's own fixture servers served. A run
+   that reads the operator's state, or a file its caller named, records none. */
+const recorder = (() => {
+  const evidence = process.env.LLV_EVIDENCE_DIR;
+  const listed = evidence ? frameRecorder(process.cwd(), evidence, Bun.main) : null;
+  if (!listed || isOperatorOwnedDirectory(stateDir())) return null;
+  const callerFile = Object.keys(process.env).some((name) => process.env[name] && envClass(name) === "input-path" && !name.endsWith("_BINARY"));
+  return callerFile ? null : listed;
+})();
+const recordedOrigins = new Map<string, (bytes: Uint8Array) => void>();
+let recording = false;
+
+/* Every page and locator shares one Playwright class, so a single hook on the
+   first page covers each way a case takes a frame. */
+function recordFrames(browser: Browser): Browser {
+  if (!recorder || recording) return browser;
+  const newContext = browser.newContext.bind(browser);
+  browser.newContext = async (...args) => {
+    const context = await newContext(...args);
+    context.once("page", (first) => {
+      if (recording) return;
+      recording = true;
+      for (const [prototype, pageOf] of [[Object.getPrototypeOf(first), (self: unknown) => self as Page],
+        [Object.getPrototypeOf(first.locator("html")), (self: unknown) => (self as Locator).page()]] as const) {
+        const screenshot = prototype.screenshot as (...options: unknown[]) => Promise<Buffer>;
+        prototype.screenshot = async function (this: unknown, ...options: unknown[]) {
+          const bytes = await screenshot.apply(this, options);
+          recordedOrigins.get(URL.parse(pageOf(this).url())?.origin ?? "")?.(bytes);
+          return bytes;
+        };
+      }
+    });
+    return context;
+  };
+  return browser;
+}
+
 /* The drivers launch through this, so the case that opened a browser can close it. */
 export const caseChromium = {
-  launch: (...args: Parameters<typeof chromium.launch>) => owned(() => chromium.launch(...args), (browser) => browser.close()),
+  launch: (...args: Parameters<typeof chromium.launch>) => owned(async () => recordFrames(await chromium.launch(...args)), (browser) => browser.close()),
   launchServer: (...args: Parameters<typeof chromium.launchServer>) => owned(() => chromium.launchServer(...args), (server) => server.kill()),
-  connect: (wsEndpoint: string, options?: ConnectOptions) => owned(() => chromium.connect(wsEndpoint, options), (browser) => browser.close()),
+  connect: (wsEndpoint: string, options?: ConnectOptions) => owned(async () => recordFrames(await chromium.connect(wsEndpoint, options)), (browser) => browser.close()),
 };
 
 export function browserCaseDeadline(declared: number): number {
@@ -847,8 +890,9 @@ export async function serveEvidenceFixture(
   outDir: string,
   entryFixture = "src/components/kanban/issue1695Evidence.fixture.tsx",
   responses: Record<string, unknown> = {},
-  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1" } = {},
+  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1"; /** The case fills the fixture from a file outside the repository. */ outsideData?: boolean } = {},
 ): Promise<{ base: string; stop: () => void }> {
+  const record = options.outsideData ? undefined : recorder?.fixture(entryFixture);
   const { entry, css } = await buildEvidenceAssets(outDir, entryFixture, options);
   const server = Bun.serve({
     hostname: options.hostname ?? "127.0.0.1",
@@ -878,9 +922,12 @@ export async function serveEvidenceFixture(
       );
     },
   });
-  adopt(() => server.stop(true));
   const hostname = options.hostname === "::1" ? "[::1]" : "127.0.0.1";
-  return { base: `http://${hostname}:${server.port}/`, stop: () => server.stop(true) };
+  const origin = `http://${hostname}:${server.port}`;
+  if (record) recordedOrigins.set(origin, record);
+  const stop = () => { recordedOrigins.delete(origin); return server.stop(true); };
+  adopt(stop);
+  return { base: `${origin}/`, stop };
 }
 
 export async function openFixture(
@@ -2501,123 +2548,6 @@ export async function capturePrototypeAlignment(page: Page, scope: string) {
 }
 
 
-/** Fish Audio model choices in the real message controls, without provider calls. */
-export async function captureFishAudioMenu(browser: Browser, mobile: boolean): Promise<void> {
-  const { expect } = await import("bun:test");
-  const os = await import("node:os");
-  const out = path.join(os.homedir(), "Pictures/delegatus-review/fish-audio");
-  fs.mkdirSync(out, { recursive: true });
-  const fish = { id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro-free", voice: "default", cap: 4000, freeUntil: "2026-11-30", freeEnded: false };
-  const speech = { backend: "fishaudio", lockedByEnv: false, options: [
-    { id: "openai", available: false, keyPath: "$CONFIG/openai-api-key", model: "gpt-4o-mini-tts", voice: "alloy", cap: 4000 },
-    { id: "elevenlabs", available: false, keyPath: "$CONFIG/elevenlabs-api-key", model: "eleven_v4_turbo", voice: "default", cap: 4000 },
-    { id: "soniox", available: false, keyPath: "$CONFIG/soniox-api-key", model: "tts-rt-v2", voice: "Adrian", cap: 4000 }, fish,
-  ] };
-  const server = await serveEvidenceFixture(path.resolve(".artifacts/fish-audio", mobile ? "phone" : "desktop"), mobile ? "src/components/mobile/issue1671Evidence.fixture.tsx" : undefined, { "/api/tts/backend": speech });
-  const readings: unknown[] = [];
-  try {
-    for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const width of mobile ? [320, 390] : [1440, 1000]) {
-      const height = width === 320 ? 640 : mobile ? 844 : width === 1000 ? 700 : 900;
-      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${mobile ? "fast-tts=1&runtime=structured#c=conversation_running" : "scenario=fast-tts#c=conversation_export-impl"}`, { width, height }, scheme, locale, "reduce", mobile);
-      try {
-        const current = structuredClone(speech);
-        const saves: unknown[] = [];
-        await page.route("**/api/tts/backend", async (route) => {
-          if (route.request().method() === "POST") {
-            const body = route.request().postDataJSON(); saves.push(body);
-            current.options = current.options.map((option) => option.id === "fishaudio" ? { ...option, model: body.model } : option);
-          }
-          await route.fulfill({ json: current });
-        });
-        await page.route("**/api/tts/voices?*", async (route) => route.fulfill({ json: { backend: "fishaudio", voices: [], truncated: false, selected: { id: "default", name: null, known: true } } }));
-        await page.route("**/api/tts", async (route) => {
-          if (route.request().method() !== "POST") { await route.fallback(); return; }
-          await route.fulfill({ status: 403, json: { error: "provider refused", code: "fishaudio-free-refused" } });
-        });
-        const control = page.locator(mobile ? '[data-mobile-message-actions] [data-tts-trigger]' : '[data-kanban-reader="conversation_export-impl"] [data-tts-header]').last();
-        await control.waitFor({ timeout: 20000 });
-        // The first navigation may already have read the fixture response; the menu refresh is authoritative.
-        await control.click({ button: "right" });
-        const menu = page.locator("[data-tts-menu]"); await menu.waitFor();
-        const group = menu.getByRole("group").filter({ hasNot: page.locator("input") });
-        expect(await group.getByRole("menuitemradio").count()).toBe(2);
-        expect(await menu.locator("[data-tts-provider]").count()).toBe(4);
-        expect(await menu.textContent()).toContain(locale === "en" ? "free until" : "безкоштовно до");
-        expect(await menu.textContent()).not.toMatch(/left click|лівий клік/);
-        expect(await menu.getByRole("menuitemradio").filter({ hasText: "Fish Audio" }).first().textContent()).toBe("Fish Audio");
-        const prefix = `${mobile ? "phone" : "desktop"}-${width}-${locale}-${scheme}`;
-        const readGeometry = () => menu.evaluate((node) => {
-          const menu = node.getBoundingClientRect();
-          const controls = [...node.querySelectorAll<HTMLButtonElement>("button")].map((button) => { const box = button.getBoundingClientRect(); return { label: button.textContent?.trim(), left: box.left, right: box.right, top: box.top, bottom: box.bottom, height: box.height, width: box.width }; });
-          return { left: menu.left, right: menu.right, top: menu.top, bottom: menu.bottom, background: getComputedStyle(node).backgroundColor, sideways: node.scrollWidth > node.clientWidth, controls };
-        });
-        for (const state of ["free", "paid", "ended"] as const) {
-          const models = group.getByRole("menuitemradio");
-          if (state === "paid") {
-            await models.nth(1).click(); await menu.waitFor({ state: "hidden" });
-            expect(saves).toEqual([{ backend: "fishaudio", model: "s2.1-pro" }]);
-            await control.click({ button: "right" }); await menu.waitFor();
-            expect(await models.nth(1).getAttribute("aria-checked")).toBe("true");
-            expect(await menu.textContent()).toContain(locale === "en" ? "Cyrillic letters cost about twice" : "вдвічі дорожче");
-            expect(await menu.textContent()).not.toContain("UTF-8");
-          }
-          if (state === "ended") {
-            current.options = current.options.map((option) => option.id === "fishaudio" ? { ...option, model: "s2.1-pro-free", freeEnded: true } : option);
-            await page.keyboard.press("Escape"); await control.click({ button: "right" }); await menu.waitFor();
-            await page.waitForFunction((label) => document.querySelector("[data-tts-menu]")?.textContent?.includes(label), locale === "en" ? "free period ended" : "безкоштовний період закінчився");
-          }
-          await models.nth(1).scrollIntoViewIfNeeded();
-          const geometry = await readGeometry();
-          expect(geometry.left).toBeGreaterThanOrEqual(0); expect(geometry.right).toBeLessThanOrEqual(width);
-          expect(geometry.top).toBeGreaterThanOrEqual(0); expect(geometry.bottom).toBeLessThanOrEqual(height);
-          expect(geometry.sideways).toBe(false); expect(geometry.background).not.toBe("rgba(0, 0, 0, 0)");
-          const modelBoxes = geometry.controls.slice(-2);
-          expect(modelBoxes[0]!.bottom).toBeLessThanOrEqual(modelBoxes[1]!.top);
-          expect(modelBoxes[1]!.bottom).toBeLessThanOrEqual(geometry.bottom);
-          if (mobile) for (const box of modelBoxes) { expect(box.height).toBeGreaterThanOrEqual(44); expect(box.width).toBeGreaterThanOrEqual(44); }
-          await page.screenshot({ path: path.join(out, `${prefix}-${state}.png`) });
-          const text = (await menu.textContent()) ?? "";
-          // The selection is marked on the chosen model row only, the ended state promises no free read, and the provider has one name.
-          expect(text).not.toMatch(/\.\./); expect(text).not.toContain("fishaudio ·");
-          expect(await menu.getByRole("menuitemradio").first().evaluate((node) => node.className.includes("bg-accent/10"))).toBe(false);
-          if (state === "ended") { expect(text).not.toMatch(/No charge|Без оплати/); expect(text).not.toMatch(/Right-click|правою кнопкою/); }
-          const alertFrame = state === "free" ? "alert-refused" : state === "ended" ? "alert-ended" : null;
-          let alertReading: unknown = null;
-          if (alertFrame) {
-            await page.keyboard.press("Escape"); await menu.waitFor({ state: "hidden" });
-            await control.click();
-            const alert = page.locator("[data-tts-alert]"); await alert.first().waitFor({ timeout: 8000 }); await page.waitForTimeout(200);
-            expect(await alert.count()).toBe(1);
-            const words = await alert.evaluate((node) => ({ text: node.textContent ?? "", wordBreak: getComputedStyle(node).wordBreak, overflowWrap: getComputedStyle(node).overflowWrap, sideways: node.scrollWidth > node.clientWidth }));
-            expect(words.wordBreak).not.toBe("break-all"); expect(words.sideways).toBe(false); expect(words.text).not.toMatch(/HTTP|\.\./);
-            expect(words.text).toMatch(mobile ? /Press and hold|Затисніть/ : /Right-click|правою кнопкою/);
-            if (mobile) expect(words.text).not.toMatch(/Right-click|правою кнопкою/);
-            await page.screenshot({ path: path.join(out, `${prefix}-${alertFrame}.png`) });
-            alertReading = words;
-            await page.keyboard.press("Escape"); await alert.waitFor({ state: "detached" });
-            if (state === "free") { await control.click({ button: "right" }); await menu.waitFor(); }
-          }
-          readings.push({ width, height, locale, scheme, state, geometry, alert: alertReading });
-        }
-        if (mobile) {
-          current.options = current.options.map((option) => option.id === "fishaudio" ? { ...option, available: false } : option);
-          const prefix = `phone-${width}-${locale}-${scheme}`;
-          await control.click({ button: "right" }); await menu.waitFor();
-          await page.waitForFunction(() => /Fish Audio API|API-ключ Fish Audio/.test(document.querySelector("[data-tts-menu]")?.textContent ?? ""));
-          await page.keyboard.press("Escape"); await menu.waitFor({ state: "hidden" });
-          await control.click();
-          const alert = page.locator("[data-tts-alert]"); await alert.waitFor({ timeout: 8000 }); await page.waitForTimeout(200);
-          expect(await alert.count()).toBe(1); expect(await alert.textContent()).toContain("fishaudio-api-key");
-          await page.screenshot({ path: path.join(out, `${prefix}-alert-missing.png`) });
-        }
-        expect(pageErrors).toEqual([]);
-      } finally { await context.close(); }
-    }
-    fs.mkdirSync("evidence/fish-audio", { recursive: true });
-    fs.writeFileSync(`evidence/fish-audio/${mobile ? "phone" : "desktop"}.json`, JSON.stringify({ driver: mobile ? "src/components/mobile/issue1671Evidence.browser.test.tsx" : "src/components/kanban/kanbanBoard.browser.test.tsx", readings }, null, 2) + "\n");
-  } finally { server.stop(); }
-}
-
 /** Read-aloud provider voice choices, rendered by both existing surface drivers. */
 export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolean): Promise<void> {
   const { expect } = await import("bun:test");
@@ -2626,7 +2556,7 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
   fs.mkdirSync(out, { recursive: true });
   const server = await serveEvidenceFixture(path.resolve(".artifacts/read-aloud-voice", mobile ? "phone" : "desktop"), mobile ? "src/components/mobile/issue1671Evidence.fixture.tsx" : undefined);
   const readings: unknown[] = [];
-  const states = ["loaded", "filtered", "typed-unlisted", "loading", "failed", "unconfigured", "locked", "fish-jarvis", "selected-unknown", "long-selected-name", "alert-voice-not-found"] as const;
+  const states = ["loaded", "filtered", "typed-unlisted", "loading", "failed", "unconfigured", "locked", "selected-unknown", "long-selected-name", "alert-voice-not-found"] as const;
   try {
     for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const width of mobile ? [320, 390] : [1440, 1000]) {
       const height = mobile ? (width === 320 ? 640 : 844) : width === 1000 ? 700 : 900;
@@ -2637,11 +2567,10 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
       let listCalls = 0; let synthesisCalls = 0; const saves: unknown[] = [];
       let release: (() => void) | undefined;
       let controlsReachable: { provider: boolean; voiceInput: boolean } | undefined;
-      const speech = () => ({ backend: state === "fish-jarvis" ? "fishaudio" : "elevenlabs", lockedByEnv: false, options: [
+      const speech = () => ({ backend: "elevenlabs", lockedByEnv: false, options: [
         { id: "openai", available: false, keyPath: "$CONFIG/openai-api-key", model: "gpt-4o-mini-tts", voice: "alloy", cap: 4000 },
         { id: "elevenlabs", available: state !== "unconfigured", keyPath: "$CONFIG/elevenlabs-api-key", model: "eleven_v4_turbo", voice: state === "selected-unknown" || state === "alert-voice-not-found" ? "unknown-voice" : "voice-0", voiceLockedByEnv: state === "locked", cap: 4000 },
         { id: "soniox", available: false, keyPath: "$CONFIG/soniox-api-key", model: "tts-rt-v2", voice: "Adrian", cap: 4000 },
-        { id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro", voice: "public-jarvis", cap: 4000 },
       ] });
       try {
         await page.route("**/api/tts/backend", async (route) => {
@@ -2652,8 +2581,7 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
           listCalls++;
           if (state === "loading") await new Promise<void>((resolve) => { release = resolve; });
           if (state === "failed") { await route.fulfill({ status: 502, json: { error: "Missing voices_read permission", code: "provider-refused" } }); return; }
-          const fish = state === "fish-jarvis";
-          await route.fulfill({ json: { backend: fish ? "fishaudio" : "elevenlabs", voices: fish ? [{ id: "public-jarvis", name: "Jarvis", own: false }] : voices(), truncated: false, selected: { id: fish ? "public-jarvis" : state === "selected-unknown" ? "unknown-voice" : "voice-0", name: fish ? "Jarvis" : state === "selected-unknown" ? null : state === "long-selected-name" ? longVoiceName : "Delegatus", known: state !== "selected-unknown" } } });
+          await route.fulfill({ json: { backend: "elevenlabs", voices: voices(), truncated: false, selected: { id: state === "selected-unknown" ? "unknown-voice" : "voice-0", name: state === "selected-unknown" ? null : state === "long-selected-name" ? longVoiceName : "Delegatus", known: state !== "selected-unknown" } } });
         });
         await page.route("**/api/tts", async (route) => {
           if (route.request().method() !== "POST") { await route.fallback(); return; }
@@ -2728,7 +2656,6 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
           }
           if (state === "unconfigured") expect(listCalls).toBe(beforeCalls);
           if (state === "locked") expect(await input.count()).toBe(0);
-          if (state === "fish-jarvis") { expect(await menu.textContent()).toContain("s2.1-pro · Jarvis"); expect(reading.providerRows.join(" ")).not.toContain("voice-0"); }
           if (state === "loaded") expect(reading.providerRows.join(" ")).not.toContain("Delegatus ·");
           if (state === "selected-unknown") expect(await group.getByRole("alert").textContent()).toContain("unknown-voice");
           await page.screenshot({ path: path.join(out, `${prefix}.png`) });
@@ -3239,6 +3166,11 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
   { surface: "telegram", name: "chat-ok", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-posts-as]" },
   { surface: "telegram", name: "chat-refused", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000303"'), defining: "[data-telegram-delivery='refused']", absent: /switch posting on|увімкніть дописи/ },
   { surface: "telegram", name: "chat-clone", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-bot='Nova']" },
+  /* Storing a group's messages through its paired clone: off, on with its last read, refused, and refused at the switch. */
+  { surface: "telegram", name: "chat-intake-off", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-intake][aria-checked=false]" },
+  { surface: "telegram", name: "chat-intake-on", scene: "telegram-intake", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-intake][aria-checked=true]", absent: /intake_|rate_limited/ },
+  { surface: "telegram", name: "chat-intake-refused", scene: "telegram-intake-refused", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-intake-refused]", absent: /rate_limited/ },
+  { surface: "telegram", name: "chat-intake-not-owner", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000202"'); await page.locator("[data-telegram-chat-intake]").click(); }, defining: "[data-telegram-failure='intake_not_owner_group']" },
   { surface: "telegram", name: "chat-no-suggestion", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000505"'), defining: "[data-telegram-chat-alias]" },
   { surface: "telegram", name: "chat-post-refused", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000101"'); await page.locator("[data-telegram-chat-test]").click(); }, defining: "[data-telegram-failure]" },
   { surface: "telegram", name: "chat-long-title", scene: "telegram-long", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-chat-name]" },
@@ -5854,14 +5786,12 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
  * Then its action is clicked and the RESULT is read where the operator would
  * see it: Replace must leave the rotate draft drawn, on screen and not covered
  * (a draft present in the page but hidden by a folded seat fails), on the seat
- * the alarm names; Review must list exactly the fixture's unconfirmed messages
- * by their operation ids, whole on the screen. Nothing may be written (no
- * rotate, send or designation request). The clock is fixed at 2026-12-05
- * 10:00 UTC. A second set renders the Ukrainian counts 1 and 5 (`alarmCount=`),
- * the plural forms the default fixture's 2 and 3 never reach. A third renders,
- * in both languages, the review's rest past its three rows: none of it kept,
- * one kept beside one gone, and two kept (`alarmBeyond=`), each cause in its own words.
- * A fourth opens Legatus's screen with an incident open (`legatus=incident`)
+ * the alarm names. Nothing may be written (no rotate, send or designation
+ * request). The clock is fixed at 2026-12-05 10:00 UTC. `alarm=recovered`, a
+ * seat that responds with messages left unconfirmed, must draw no panel on any
+ * of the surfaces. A second set renders the Ukrainian counts 1 and 5
+ * (`alarmCount=`), the plural forms the default fixture's 2 never reaches. A
+ * third opens Legatus's screen with an incident open (`legatus=incident`)
  * while its recovery is lost: the incident section stays drawn and the seat's
  * word says «unresponsive», never the incident's word above the alarm.
  */
@@ -5871,54 +5801,63 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
   const readings: Record<string, unknown> = {};
   const failures: string[] = [];
   const alarms = ["unfinished", "failed", "recovered"] as const;
-  const action = { unfinished: "replace", failed: "replace", recovered: "review" } as const;
   /* The desktop's narrow case is the 1000 × 700 window the requirement names. */
   const heightOf = (width: number) => phone ? 844 : width <= 1000 ? 700 : 900;
-  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; beyond?: number; incident?: boolean };
+  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; incident?: boolean };
   const cases: Case[] = [];
   for (const alarm of alarms) for (const seat of ["project", "legatus", "board", "overview"] as const) for (const width of widths)
     for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const)
       cases.push({ name: `${phone ? "phone" : "desktop"}-${seat}-${alarm}-${width}-${lang}-${theme}`, alarm, seat, width, lang, theme });
-  for (const alarm of ["failed", "recovered"] as const) for (const count of [1, 5])
+  for (const alarm of ["failed"] as const) for (const count of [1, 5])
     cases.push({ name: `${phone ? "phone" : "desktop"}-project-${alarm}-count${count}-${widths.at(-1)}-uk-light`, alarm, seat: "project", width: widths.at(-1)!, lang: "uk", theme: "light", count });
-  for (const lang of ["uk", "en"] as const) for (const beyond of lang === "uk" ? [1, 2] : [0, 1, 2])
-    cases.push({ name: `${phone ? "phone" : "desktop"}-project-recovered-count5-beyond${beyond}-${widths.at(-1)}-${lang}-light`, alarm: "recovered", seat: "project", width: widths.at(-1)!, lang, theme: "light", count: 5, beyond });
   for (const lang of ["uk", "en"] as const)
     cases.push({ name: `${phone ? "phone" : "desktop"}-legatus-incident-unfinished-${widths.at(-1)}-${lang}-light`, alarm: "unfinished", seat: "legatus", width: widths.at(-1)!, lang, theme: "light", incident: true });
-  for (const { name, alarm, seat, width, lang, theme, count, beyond, incident } of cases) {
+  for (const { name, alarm, seat, width, lang, theme, count, incident } of cases) {
     if (only.length && !only.some((term) => name.includes(term))) continue;
     const alarmSeat = seat === "project" ? "project" : "legatus";
-    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=${incident ? "incident" : "normal"}&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}${beyond ? `&alarmBeyond=${beyond}` : ""}`,
+    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=${incident ? "incident" : "normal"}&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}`,
       { width, height: heightOf(width) }, theme, lang, "reduce", phone, 1, new Date("2026-12-05T10:00:00Z"));
     const fail = (what: string) => failures.push(`${name}: ${what}`);
     try {
       const page = opened.page;
+      /* A seat that responds draws no panel, so its frame waits for the surface itself. */
+      const settled = alarm === "recovered";
+      const seen = (surface: string, drawn: string) => page.waitForSelector(settled ? surface : drawn, { timeout: 20_000 });
       if (phone) {
         await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
         if (seat === "legatus") {
           await page.click('[data-mobile2-open="projects"]');
           await page.click("[data-mobile2-legatus]");
-          await page.waitForSelector("[data-legatus-screen] [data-seat-recovery-alarm]", { timeout: 20_000 });
+          await seen("[data-legatus-screen] [data-mobile2-seat-card]", "[data-legatus-screen] [data-seat-recovery-alarm]");
         } else if (seat === "overview") {
           await page.click('[data-mobile2-open="projects"]');
           await page.click('[data-mobile2-project="__overview__"]');
-          await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
-        } else if (seat === "board") await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
-        else await page.waitForSelector("[data-mobile2-seat-card] [data-seat-recovery-alarm]", { timeout: 20_000 });
+          await seen("[data-mobile2-bar]", '[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]');
+        } else if (seat === "board") await seen("[data-mobile2-bar]", '[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]');
+        else await seen("[data-mobile2-seat-card]", "[data-mobile2-seat-card] [data-seat-recovery-alarm]");
       } else {
         await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
         const toast = page.locator("[data-attention-toast-dismiss]");
         if (await toast.count()) await toast.first().click();
         if (seat === "legatus") {
           await page.click("[data-attention-count]");
-          await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+          await seen("[data-legatus-screen] [data-legatus-seat]", "[data-legatus-screen] [data-legatus-seat] [data-seat-recovery-alarm]");
         } else if (seat === "overview") {
           await page.click("[data-rail-overview]");
-          await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
-        } else if (seat === "board") await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
-        else await page.waitForSelector("[data-kanban-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+          await seen("[data-rail-overview]", '[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]');
+        } else if (seat === "board") await seen("[data-rail-overview]", '[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]');
+        else await seen("[data-kanban-seat]", "[data-kanban-seat] [data-seat-recovery-alarm]");
       }
       await page.waitForTimeout(600);
+      if (settled) {
+        /* The messages carry their own state in the conversation and the composer counts them. */
+        await page.screenshot({ path: path.join(out, `${name}.png`) });
+        const panels = await page.evaluate(() => document.querySelectorAll('[data-seat-recovery-alarm], [data-seat-unconfirmed-review]').length);
+        readings[name] = { panels };
+        if (panels) fail(`${panels} panels drawn for a seat that responds`);
+        if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+        continue;
+      }
       const read = () => page.evaluate(() => {
         const alarm = document.querySelector<HTMLElement>("[data-seat-recovery-alarm]")!;
         const box = alarm.getBoundingClientRect();
@@ -5964,7 +5903,6 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
       const incidentShown = incident ? await page.evaluate(() => Boolean(document.querySelector("[data-legatus-screen] [data-legatus-incident] [data-legatus-incident-what]")?.textContent?.trim())) : null;
       if (incident && !incidentShown) fail("the incident section is missing beside the lost recovery");
       if (incident && reading.statusWord === null) fail("no status word is drawn beside the incident and the alarm");
-      const wantsKind = action[alarm];
       const subject = seat === "project" ? "orchestrator" : "legatus";
       if (reading.alarms !== 1) fail(`${reading.alarms} alarms drawn`);
       if (reading.role !== "alert") fail(`role ${reading.role}`);
@@ -5981,21 +5919,19 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
       if (reading.textCut) fail("a text line is cut by the alarm's frame");
       if (reading.textUnderButton) fail("text runs under the button");
       if (!reading.buttonUncovered) fail("something is drawn over the button");
-      if (reading.action?.kind !== wantsKind) fail(`the action is ${reading.action?.kind}, wanted ${wantsKind}`);
+      if (reading.action?.kind !== "replace") fail(`the action is ${reading.action?.kind}, wanted replace`);
       if (reading.action && phone && reading.action.height < 44) fail(`the button is ${reading.action.height} px tall`);
-      const expectedLabel = wantsKind === "review" ? translate(lang, "seatAlarm.review")
-        : translate(lang, subject === "legatus" ? "seatAlarm.replace.legatus" : "seatAlarm.replace.orchestrator");
+      const expectedLabel = translate(lang, subject === "legatus" ? "seatAlarm.replace.legatus" : "seatAlarm.replace.orchestrator");
       if (reading.action?.label !== expectedLabel) fail(`the label is «${reading.action?.label}»`);
       /* The status word beside a lost seat says so; a working or finished word there contradicts the alarm. */
       const unresponsive = translate(lang, "orchPanel.badgeUnresponsive");
-      if (alarm !== "recovered" && reading.statusWord !== null && reading.statusWord !== unresponsive) fail(`the status word is «${reading.statusWord}» beside a silent seat`);
+      if (reading.statusWord !== null && reading.statusWord !== unresponsive) fail(`the status word is «${reading.statusWord}» beside a silent seat`);
       if (count) {
-        const want = alarm === "recovered" ? translate(lang, "seatAlarm.unconfirmed", { count }) : translate(lang, "seatAlarm.queue", { count });
+        const want = translate(lang, "seatAlarm.queue", { count });
         if (!reading.lines.includes(want)) fail(`the count ${count} does not read «${want}»: ${JSON.stringify(reading.lines)}`);
       }
       // The click: open the existing flow and send nothing.
       await page.click("[data-seat-recovery-action]");
-      if (wantsKind === "review") await page.waitForSelector('[data-seat-unconfirmed-review="read"], [data-seat-unconfirmed-review="failed"]', { timeout: 10_000 }).catch(() => undefined);
       await page.waitForTimeout(900);
       const after = await page.evaluate(() => {
         const visible = (element: Element | null) => {
@@ -6011,7 +5947,6 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
         };
         const confirm = document.querySelector("[data-orchestrator-confirm]");
         const form = confirm?.closest("form") ?? null;
-        const rows = [...document.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")];
         return {
           draft: visible(form), draftOnLegatus: Boolean(form?.closest("[data-legatus-screen]")),
           /* The status word drawn with the opened draft: the panel's header, or the phone sheet's. */
@@ -6019,51 +5954,17 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
             ?.querySelector("[data-orchestrator-badge], [data-mobile2-seat-badge]")?.textContent?.trim() ?? null,
           draftSeatTitle: form?.closest("[data-orchestrator-panel], [data-testid=\"mobile-orchestrator-sheet\"], [role=\"dialog\"]")?.querySelector("strong")?.textContent ?? null,
           alarmStill: Boolean(document.querySelector("[data-seat-recovery-alarm]")),
-          review: document.querySelector("[data-seat-unconfirmed-review]")?.getAttribute("data-seat-unconfirmed-review") ?? null,
-          rows: rows.map((row) => {
-            const acknowledge = row.querySelector<HTMLButtonElement>("[data-seat-unconfirmed-acknowledge]");
-            return { id: row.getAttribute("data-seat-unconfirmed-row"), text: row.innerText.replace(/\s+/g, " ").trim(), box: visible(row),
-              acknowledge: acknowledge && { label: acknowledge.textContent?.trim(), height: acknowledge.getBoundingClientRect().height, shown: visible(acknowledge)?.shown } };
-          }),
-          notListed: visible(document.querySelector("[data-seat-unconfirmed-not-listed]")),
-          notListedText: document.querySelector("[data-seat-unconfirmed-not-listed]")?.textContent ?? null,
-          notKept: visible(document.querySelector("[data-seat-unconfirmed-not-kept]")),
-          notKeptText: document.querySelector("[data-seat-unconfirmed-not-kept]")?.textContent ?? null,
           writes: (window as unknown as { __fixtureWrites: Array<{ method: string; path: string }> }).__fixtureWrites,
         };
       });
       await page.screenshot({ path: path.join(out, `${name}-after.png`) });
-      if (wantsKind === "replace") {
-        if (!after.draft?.shown) fail("Replace did not draw the rotate draft");
-        else if (!after.draft.onScreen || !after.draft.uncovered) fail(`the rotate draft is not visible on the screen ${JSON.stringify(after.draft)}`);
-        if (seat !== "project" && !after.draftOnLegatus && !phone) fail("Legatus's Replace opened a draft outside Legatus's seat");
-        if (after.draftWord !== null && after.draftWord !== unresponsive) fail(`the draft's status word is «${after.draftWord}» for a silent seat`);
-      } else {
-        const tag = seat === "project" ? "delegatus" : "legatus";
-        const total = count ?? 3;
-        const want = Array.from({ length: Math.min(total, 3) }, (_, index) => `op_fixture_${tag}_unconfirmed_${index + 1}`);
-        if (after.review !== "read") fail(`the review did not read: ${after.review}`);
-        if (JSON.stringify(after.rows.map((row) => row.id)) !== JSON.stringify(want)) fail(`the review lists ${JSON.stringify(after.rows.map((row) => row.id))}, wanted ${JSON.stringify(want)}`);
-        const hidden = after.rows.filter((row) => !row.box?.onScreen || !row.box.uncovered);
-        if (hidden.length) fail(`unconfirmed rows not on screen: ${hidden.map((row) => row.id).join(", ")}`);
-        const label = translate(lang, "seatAlarm.list.acknowledge");
-        for (const row of after.rows) {
-          if (!row.acknowledge?.shown || row.acknowledge.label !== label || (phone && row.acknowledge.height < 44))
-            fail(`the acknowledgement for ${row.id} is missing, mistranslated or below the touch target`);
-        }
-        /* The rest past the three rows: kept-but-unlisted and gone, each in its own words. */
-        const notListed = Math.min(beyond ?? 0, Math.max(0, total - 3));
-        const notKept = Math.max(0, total - 3) - notListed;
-        const wantListed = notListed ? translate(lang, "seatAlarm.list.notListed", { count: notListed }) : null;
-        const wantKept = notKept ? translate(lang, "seatAlarm.list.notKept", { count: notKept }) : null;
-        if (after.notListedText !== wantListed) fail(`the unlisted rest reads «${after.notListedText}», wanted «${wantListed}»`);
-        if (after.notKeptText !== wantKept) fail(`the rest no longer kept reads «${after.notKeptText}», wanted «${wantKept}»`);
-        for (const [what, box] of [["unlisted rest", after.notListed], ["rest no longer kept", after.notKept]] as const)
-          if (box && (!box.onScreen || !box.uncovered)) fail(`the ${what} is not whole on the screen ${JSON.stringify(box)}`);
-      }
+      if (!after.draft?.shown) fail("Replace did not draw the rotate draft");
+      else if (!after.draft.onScreen || !after.draft.uncovered) fail(`the rotate draft is not visible on the screen ${JSON.stringify(after.draft)}`);
+      if (seat !== "project" && !after.draftOnLegatus && !phone) fail("Legatus's Replace opened a draft outside Legatus's seat");
+      if (after.draftWord !== null && after.draftWord !== unresponsive) fail(`the draft's status word is «${after.draftWord}» for a silent seat`);
       const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat|seat\/unconfirmed)$|\/api\/(send|spawn)/.test(write.path));
       if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
-      readings[name] = { ...reading, ...(incident ? { incidentShown } : {}), click: { kind: wantsKind, ...after } };
+      readings[name] = { ...reading, ...(incident ? { incidentShown } : {}), click: { kind: "replace", ...after } };
       if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
     } catch (error) {
       fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
@@ -6256,4 +6157,107 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
   }
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
   return { frames: readings.length, failures };
+}
+
+/**
+ * The answer timer's folded rows (docs/design/legatus/build-plan.md, slice 6),
+ * read inside the page for the kanban and phone drivers alike: every folded
+ * row under `scope` that carries a timer chip, with its whole title and chip
+ * measured from text ranges against the row, the scope and the visible band
+ * (under the phone's pinned bar when there is one). Self-contained, so
+ * `page.evaluate` can ship it.
+ */
+export function readTimerFoldedRows(scope: string) {
+  const root = document.querySelector<HTMLElement>(scope);
+  const frame = root?.getBoundingClientRect();
+  const bar = document.querySelector("[data-mobile2-bar]")?.getBoundingClientRect();
+  const top = Math.max(0, bar?.bottom ?? 0, frame?.top ?? 0);
+  const bottom = Math.min(innerHeight, frame?.bottom ?? innerHeight);
+  const rects = (node: Node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0); };
+  const inside = (rect: DOMRect, box: { left: number; right: number; top: number; bottom: number }) =>
+    rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+  const rows = [...(root?.querySelectorAll<HTMLElement>("[data-decision-row]") ?? [])].filter((row) => row.querySelector("[data-timer-chip]"));
+  return rows.map((row) => {
+    const box = row.getBoundingClientRect();
+    const title = row.querySelector<HTMLElement>("[data-decision-row-title]");
+    const chip = row.querySelector<HTMLElement>("[data-timer-chip]")!;
+    const titleRects = title ? rects(title) : [];
+    const chipRects = rects(chip);
+    const band = { left: frame?.left ?? 0, right: frame?.right ?? innerWidth, top, bottom };
+    return {
+      title: title?.textContent ?? "",
+      chip: chip.textContent?.trim() ?? "",
+      tone: chip.getAttribute("data-timer-chip"),
+      lines: new Set(titleRects.map((rect) => Math.round(rect.top))).size,
+      /* A one-line clamp leaves scrollWidth past clientWidth; an ellipsis is drawn, never in the text. */
+      clipped: Boolean(title && (title.scrollWidth > title.clientWidth + 0.5 || title.scrollHeight > title.clientHeight + 0.5)),
+      titleWhole: titleRects.length > 0 && titleRects.every((rect) => inside(rect, box) && inside(rect, band)),
+      chipWhole: chipRects.length > 0 && chipRects.every((rect) => inside(rect, box) && inside(rect, band)),
+      overlap: titleRects.some((a) => chipRects.some((b) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5)),
+      pulsing: getComputedStyle(chip.querySelector("[data-timer-ring]") ?? chip).animationName !== "none",
+    };
+  });
+}
+
+/** Whether every text range of `selector`'s element sits on one line (their vertical
+    centres agree, so a smaller badge on the same line still counts), and inside the viewport. */
+export function readOneLine(selector: string) {
+  const node = document.querySelector<HTMLElement>(selector);
+  if (!node) return null;
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  const rects = [...range.getClientRects()].filter((rect) => rect.width > 0);
+  const centres = rects.map((rect) => (rect.top + rect.bottom) / 2);
+  return {
+    text: node.textContent?.trim() ?? "",
+    oneLine: rects.length > 0 && Math.max(...centres) - Math.min(...centres) < 3,
+    inView: rects.every((rect) => rect.left >= -0.5 && rect.right <= innerWidth + 0.5),
+  };
+}
+
+/** What of the voice companion is drawn, and how much of it stands over each surface it must keep off and over what
+    the page shows there: its lines of text and its pictures. Read by what the surfaces are (a header, the form that
+    holds the message field), not by the companion's own list. */
+export async function readVoiceOverlap(page: Page) {
+  return page.evaluate(() => {
+    /* What a scrolling ancestor cuts away is not on screen. */
+    const cut = (node: Element, box: DOMRect) => {
+      let left = box.left, top = box.top, right = box.right, bottom = box.bottom;
+      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+        const style = getComputedStyle(parent);
+        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+        const clip = parent.getBoundingClientRect();
+        left = Math.max(left, clip.left); top = Math.max(top, clip.top); right = Math.min(right, clip.right); bottom = Math.min(bottom, clip.bottom);
+      }
+      return right - left < 1 || bottom - top < 1 ? [] : [{ x: Math.round(left), y: Math.round(top), width: Math.round(right - left), height: Math.round(bottom - top) }];
+    };
+    const drawn = (node: Element) => node.checkVisibility?.({ checkVisibilityCSS: true, checkOpacity: true }) !== false;
+    const boxes = (nodes: Iterable<Element>) => [...nodes].flatMap((node) => (drawn(node) ? cut(node, node.getBoundingClientRect()) : []));
+    const parts = boxes(document.querySelectorAll("[data-voice-companion] .vc-block, [data-voice-companion] .vc-shape, [data-phone-voice-head]"));
+    const own = (node: Element) => node.closest("[data-voice-companion], [data-phone-voice]") !== null;
+    const covered = (rects: ReturnType<typeof boxes>) => Math.round(rects.reduce((sum, box) => sum + parts.reduce((area, part) => {
+      const width = Math.min(box.x + box.width, part.x + part.width) - Math.max(box.x, part.x);
+      const height = Math.min(box.y + box.height, part.y + part.height) - Math.max(box.y, part.y);
+      return area + (width > 0 && height > 0 ? width * height : 0);
+    }, 0), 0));
+    const over = (selector: string) => covered(boxes([...document.querySelectorAll(selector)].filter((node) => !own(node))));
+    const lines: ReturnType<typeof boxes> = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const parent = node.parentElement;
+      if (!parent || !node.nodeValue?.trim() || parent.closest("style, script, .sr-only") || own(parent)) continue;
+      /* A wrapper with `display: contents` has no box of its own and reads as hidden. */
+      let shown: Element = parent;
+      while (shown.parentElement && getComputedStyle(shown).display === "contents") shown = shown.parentElement;
+      if (!drawn(shown)) continue;
+      range.selectNodeContents(node);
+      for (const line of range.getClientRects()) lines.push(...cut(parent, line).filter((rect) => rect.width > 1 && rect.height > 1));
+    }
+    return {
+      parts,
+      over: { header: over("header, [data-legatus-lines]"), controls: over("button, a[href], textarea, input, select"), composer: over("form:has([data-composer-field])"), forms: over("[data-decision-column]"),
+        text: covered(lines), pictures: over("svg, img") },
+    };
+  });
 }

@@ -20,6 +20,8 @@ import { StructuredAnswerError, StructuredSendRefusedError } from "./engineHost"
 import type { DeliveryTimingMark, DeliveryTimingObserver, FirstDispatchEvidence } from "./engineHost";
 import { basename } from "node:path";
 import os from "node:os";
+import { videoAttachmentRoots, videoDigestRoot } from "./videoAttachmentIntake";
+import { digestVideo, MAX_VIDEO_FRAMES, probeVideo, videoDigestText, videoPathsInText, videoToolInstruction, videoToolPath } from "@/lib/videoInput";
 import { isNonblockingCodexQuestion } from "./codexAttention";
 import { CodexPinnedProtocol, installedCodexVersion, resolveCodexProtocol, type CodexSchemaGenerator } from "@/lib/accounts/codexPinnedProtocol";
 import { parseAppServerMessage } from "@/lib/accounts/codexAppServerProtocol";
@@ -48,7 +50,7 @@ import { STRUCTURED_HOST_STAMP_ENV, structuredHostStamp } from "@/lib/scanner/pr
 import { viewerMcpTransportForLaunch } from "@/lib/agent/spawnPolicy";
 import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { headlessCodexThreadConfig } from "@/lib/codexHeadlessConfig";
-import { codexSubagentConfig, readCodexFeatures } from "@/lib/agent/codexSpawnPolicy";
+import { codexAppServerFeatureArgs, codexSubagentConfig, codexVideoAppArgs, codexVideoAppModel, codexVideoAppThreadConfig, readCodexFeatures } from "@/lib/agent/codexSpawnPolicy";
 import { codexProcessCleanupArgs, codexProcessCleanupConfig } from "@/lib/agent/processCleanupPolicy";
 import { nativeCodexActivityMethod } from "./codexSubagentDetection";
 import { codexMemoryHookArgs, codexMemoryHookConfig, installCodexMemoryHook } from "@/lib/memory/hook";
@@ -109,6 +111,7 @@ import {
   attachRuntimeEvents,
   boundMap,
   HostEventWindow,
+  refillBeforeSend,
   type RuntimeEventSubscriber,
 } from "./hostEventWindow";
 import {
@@ -617,6 +620,21 @@ function turnIdFromParams(params: JsonObject): string | null {
 function terminalStatus(value: unknown): "completed" | "interrupted" | "error" {
   return value === "completed" ? "completed" : value === "interrupted" ? "interrupted" : "error";
 }
+
+/** The catalog entry's `inputModalities` for this model (`text`, `image`, `audio`). */
+function modelInputModalities(value: unknown, requestedModel: string | undefined): string[] {
+  const models = record(value)?.data;
+  if (!Array.isArray(models)) return [];
+  const candidates = models.map(record).filter((model): model is JsonObject => model !== null);
+  const selected = requestedModel
+    ? candidates.find((model) => stringField(model, "id") === requestedModel || stringField(model, "model") === requestedModel)
+    : candidates.find((model) => model.isDefault === true);
+  return Array.isArray(selected?.inputModalities) ? selected.inputModalities.filter((item): item is string => typeof item === "string") : [];
+}
+
+const CODEX_VIDEO_VIEW_TOOL = "video_understanding.video_view";
+const VIDEO_DELIVERY_BUDGET_MS = 90_000;
+const MAX_VIDEOS_PER_MESSAGE = 4;
 
 function modelSupportsImageInput(value: unknown, requestedModel: string | undefined): boolean {
   const models = record(value)?.data;
@@ -1452,6 +1470,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private readonly tierAccountHome?: string;
   private engineStatus: "active" | "idle" | "unhosted" | "dead" = "idle";
   private activeFlags: string[] = [];
+  /** The launch kept the Video Understanding app (codexVideoAppArgs). */
+  private videoAppLaunched = false;
+  /** Whether `codex_apps` lists `video_understanding.video_view`; read once, on the first video. */
+  private videoToolPresence: Promise<boolean> | null = null;
   /** Image capability learned from `model/list`. An RPC fault leaves the
       value unknown, keeps admission fail-closed, and schedules discovery on
       the next image send. */
@@ -1626,10 +1648,17 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (!options.allowSubagents) subagentFeatures.plugins = granted.length > 0;
     /* Clean launches and the installation's Delegatus choice disable native memory. */
     if (engineMemoryOff(options) || options.nativeMemoryEnabled === false) subagentFeatures.memories = false;
+    /* A GPT-6.3 Astra session keeps the one Video Understanding app; every
+       other app stays off (codexVideoAppArgs). */
+    const videoApp = !options.socketOwner && options.allowSubagents !== true && !options.ownerRelayHandoffOnly
+      && codexVideoAppModel(options.model);
+    if (videoApp) { delete subagentFeatures.apps; delete subagentFeatures.connectors; }
+    const featureArgs = codexAppServerFeatureArgs(subagentFeatures, features);
     const args = [
       "-c", `agents.enabled=${options.allowSubagents === true}`,
       ...(options.allowSubagents === true ? [] : ["-c", 'approvals_reviewer="user"']),
-      ...Object.entries(subagentFeatures).flatMap(([name, enabled]) => ["-c", `features.${name}=${enabled}`]),
+      ...featureArgs.config,
+      ...(videoApp ? codexVideoAppArgs() : []),
       ...cleanupArgs,
       ...(memoryHook ? codexMemoryHookArgs(memoryHook, (questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome)).hooks.state) : []),
       ...(options.fileAuthCredentials ? ["-c", "cli_auth_credentials_store=file"] : []),
@@ -1640,6 +1669,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         ]
         : []),
       "app-server",
+      ...featureArgs.disable,
       "--enable",
       "realtime_conversation",
     ];
@@ -1690,6 +1720,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       throw error;
     }
     const provisional = new CodexAppServerHost(child, { threadId: threadId ?? "pending", path: null }, options);
+    provisional.videoAppLaunched = videoApp;
     provisional.gateCheckRoot = child instanceof CodexSocketTransport
       ? socketGateCheckRoot({ endpoint: child.endpoint, process: { pid: child.pid,
         startIdentity: child.startIdentity, bootEpoch: child.bootEpoch } }, options.socketOwner ? undefined : gateCheckLaunchBinding)
@@ -1759,11 +1790,16 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         : null;
       // A reconnected listener keeps its verified launch root across Viewer restarts.
       config.shell_environment_policy = agentCodexPublicationPolicy(configRead.config?.shell_environment_policy,
-        options.env ?? process.env, provisional.gateCheckRoot);
+        options.env ?? process.env, provisional.gateCheckRoot, childEnv);
       const cleanup = questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome);
       if (questionPolicy) config.tools = questionPolicy.tools;
       Object.assign(config.features as Record<string, unknown>, cleanup.features);
       if (options.ownerRelayHandoffOnly) Object.assign(config.features as Record<string, unknown>, OWNER_HANDOFF_DISABLED_FEATURES);
+      if (provisional.videoAppLaunched) {
+        const video = codexVideoAppThreadConfig();
+        Object.assign(config.features as Record<string, unknown>, video.features);
+        config.apps = video.apps;
+      }
       const memoryConfig = memoryHook ? codexMemoryHookConfig(memoryHook) : null;
       config.hooks = { ...cleanup.hooks, ...memoryConfig,
         state: { ...cleanup.hooks.state, ...memoryConfig?.state } };
@@ -1923,6 +1959,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private async verifyPluginGrant(granted: readonly string[], config: JsonObject): Promise<void> {
     const configured = new Set(Object.keys(record(config.mcp_servers) ?? {}));
     const allowed = new Set(grantedPluginServerNames(granted));
+    /* The launch enabled only the Video Understanding connector, which Codex
+       serves as `codex_apps`. */
+    if (this.videoAppLaunched) allowed.add("codex_apps");
     let listed: unknown;
     try {
       listed = await this.rpc("mcpServerStatus/list", { threadId: this.identity.threadId, detail: "toolsAndAuthOnly" });
@@ -2027,11 +2066,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       queue,
       prepare: async (entry, version) => {
         if (version.images.length && this.imageInputSupport !== "supported") throw new StructuredSendRefusedError("image input capability is unavailable");
+        const video = await this.videoInputItems(version.text);
         return [
           ...version.images.map(image => ({ type: "localImage" as const, path: this.resolveImagePath(image) })),
           { type: "text", text: await encodeCodexStructuredUserText(version.text,
-            version.images.length ? version.contentDigest : undefined, version.selectedContext, version.origin ?? { kind: "operator" },
+            version.images.length || video.length ? version.contentDigest : undefined, version.selectedContext, version.origin ?? { kind: "operator" },
             codexDeliveryDedup(nativeQueueDeliveryKey(entry.entryId, version.revision))) },
+          ...video,
         ];
       },
       evidence: (entry) => this.nativeQueueEvidence(entry),
@@ -2302,11 +2343,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       throw new StructuredSendRefusedError("stale-turn");
     }
     if (this.hasBlockingAttention()) throw new StructuredSendRefusedError("blocking attention must be answered before steering");
+    const video = await this.videoInputItems(normalized.content.text);
     const input = [
       ...normalized.content.images.map(image => ({ type: "localImage", path: this.resolveImagePath(image) })),
       { type: "text", text: await encodeCodexStructuredUserText(normalized.content.text,
-        normalized.content.images.length > 0 ? normalized.contentDigest : undefined,
+        normalized.content.images.length > 0 || video.length > 0 ? normalized.contentDigest : undefined,
         normalized.selectedContext, normalized.origin, codexDeliveryDedup(normalized.id)) },
+      ...video,
     ];
     if (this.dead || this.releasing || this.released || !this.writerFenceAllowsActuation()) {
       throw new StructuredSendRefusedError("stale-generation");
@@ -2354,7 +2397,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
 
   async send(entry: QueueEntry, firstDispatch?: FirstDispatchEvidence, authorizeDispatch?: () => void, observeTiming?: DeliveryTimingObserver): Promise<DeliveryReceipt> {
     const refill = this.dead || this.releasing || this.released ? undefined : this.refillEventWindow();
-    if (refill) await refill;
+    if (refill) await refillBeforeSend(refill, "codex");
     if (this.dead || this.releasing || this.released || !this.writerFenceAllowsActuation()) {
       return { outcome: "rejected", reason: "dead-host" };
     }
@@ -2401,13 +2444,17 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (entry.expectedTurnId !== undefined && entry.expectedTurnId !== currentTurn) {
       return { outcome: "rejected", reason: "stale-turn" };
     }
+    /* Videos the message names: the Video Understanding instruction, or key
+       frames, audio and a note (videoInput.ts). After the marked text, so the
+       marker stays first; the digest then proves the payload. */
+    const video = await this.videoInputItems(normalized.content.text);
     const input = [
       ...normalized.content.images.map((image) => ({ type: "localImage", path: this.resolveImagePath(image) })),
       {
         type: "text",
         text: await encodeCodexStructuredUserText(
           normalized.content.text,
-          normalized.content.images.length > 0 ? normalized.contentDigest : undefined,
+          normalized.content.images.length > 0 || video.length > 0 ? normalized.contentDigest : undefined,
           /* Persist the selected card before dispatch; the rollout carries
              its immutable handle for tools and the transcript badge. */
           normalized.selectedContext,
@@ -2416,6 +2463,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
           codexDeliveryDedup(normalized.id),
         ),
       },
+      ...video,
     ];
     mark("codex-input-ready");
     if (this.dead || this.releasing || this.released || !this.writerFenceAllowsActuation()) {
@@ -4619,6 +4667,71 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       status,
       ...(advertisedFlags.length > 0 ? { activeFlags: [...advertisedFlags] } : {}),
     });
+  }
+
+  /** Whether this session's `codex_apps` lists `video_understanding.video_view`.
+      Depends on the account (absent on some plans), so it is read from the
+      live session; a failed read is retried on the next video. */
+  private async hasVideoTool(): Promise<boolean> {
+    if (!this.videoAppLaunched) return false;
+    this.videoToolPresence ??= (async () => {
+      const result = record(await this.rpc("mcpServerStatus/list", {
+        threadId: this.identity.threadId, detail: "toolsAndAuthOnly",
+        ...(this.protocol.hasRequestField("mcpServerStatus/list", "serverName") ? { serverName: "codex_apps" } : {}),
+      }, Math.min(this.requestTimeoutMs, 15_000)));
+      const entries = Array.isArray(result?.data) ? result.data : [];
+      return entries.some(entry => stringField(entry, "name") === "codex_apps"
+        && Object.hasOwn(record(record(entry)?.tools) ?? {}, CODEX_VIDEO_VIEW_TOOL));
+    })().catch(() => false);
+    const present = await this.videoToolPresence;
+    if (!present) this.videoToolPresence = null;
+    return present;
+  }
+
+  /**
+   * Native input for the videos a delivered message names under the inbox or
+   * the relay originals (videoInput.ts). With the Video Understanding app the
+   * model is told to watch the file itself; otherwise it receives key frames
+   * (under its image capability), the audio track (when the model takes audio)
+   * or a local transcript, and a note naming whatever is missing. Never throws:
+   * a video that cannot be processed leaves the message as it was.
+   */
+  private async videoInputItems(text: string): Promise<NativeQueueInput[]> {
+    let files: string[];
+    try { files = videoPathsInText(text, videoAttachmentRoots()); } catch { return []; }
+    if (!files.length) return [];
+    const deadlineAt = Date.now() + VIDEO_DELIVERY_BUDGET_MS;
+    const items: NativeQueueInput[] = [];
+    try {
+      const model = this.currentImageModel();
+      const modalities = modelInputModalities(this.modelCatalog, model);
+      const cacheRoot = videoDigestRoot();
+      const tool = codexVideoAppModel(model) && await this.hasVideoTool();
+      for (const file of files.slice(0, MAX_VIDEOS_PER_MESSAGE)) {
+        const probed = await probeVideo(file);
+        if (probed.kind === "not-video") continue;
+        if (probed.kind === "unavailable") {
+          items.push({ type: "text", text: `\n[Video ${file} was not processed: ${probed.reason}. Open it by its path.]` });
+          continue;
+        }
+        if (tool) {
+          const toolPath = await videoToolPath(file, cacheRoot, deadlineAt);
+          if (toolPath) { items.push({ type: "text", text: `\n${videoToolInstruction(file, probed.probe, toolPath)}` }); continue; }
+        }
+        const audio = modalities.includes("audio") && probed.probe.hasAudio;
+        const digest = await digestVideo(file, probed.probe, {
+          maxFrames: this.imageInputSupport === "supported" ? MAX_VIDEO_FRAMES : 0,
+          audio, transcribe: !audio, cacheRoot, deadlineAt,
+        });
+        if (!tool && codexVideoAppModel(model)) digest.notes.unshift("The Video Understanding app is not available to this session, so key frames are attached instead.");
+        items.push(...digest.frames.map(frame => ({ type: "localImage" as const, path: frame.path })));
+        if (digest.audioPath) items.push({ type: "localAudio" as const, path: digest.audioPath });
+        items.push({ type: "text", text: `\n${videoDigestText(digest, { audioAttached: Boolean(digest.audioPath) })}` });
+      }
+    } catch (error) {
+      items.push({ type: "text", text: `\n[Attached video could not be processed: ${safeError(error)}. Open it by its path.]` });
+    }
+    return items;
   }
 
   private currentImageModel(): string | undefined {

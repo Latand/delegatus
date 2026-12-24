@@ -66,12 +66,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The full supported window: batch PRs into main, nightly runs, main pushes
+  # and dispatch. An ordinary PR gates on the newest reviewed pin, which its
+  # own native jobs read at the head without waiting for this job.
   codex-versions:
+    if: github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'batch/'))
     runs-on: ubuntu-latest
     timeout-minutes: 2
     outputs:
       versions: ${{ steps.versions.outputs.versions }}
-      latest: ${{ steps.versions.outputs.latest }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
@@ -93,7 +96,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bun -e 'import { SUPPORTED_CODEX_VERSIONS } from "./src/lib/accounts/codexVersions.ts"; console.log(`versions=${JSON.stringify(SUPPORTED_CODEX_VERSIONS)}`); console.log(`latest=${JSON.stringify(SUPPORTED_CODEX_VERSIONS.slice(0, 1))}`)' >> "$GITHUB_OUTPUT"
+          bun -e 'import { SUPPORTED_CODEX_VERSIONS } from "./src/lib/accounts/codexVersions.ts"; console.log(`versions=${JSON.stringify(SUPPORTED_CODEX_VERSIONS)}`)' >> "$GITHUB_OUTPUT"
 
   native-queue-campaign:
     needs: [codex-versions]
@@ -121,7 +124,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ steps.pin.outputs.version }}
-      - run: bun install --frozen-lockfile
+      - run: node scripts/ci-install.mjs
       - name: Install the pinned native Codex fixture CLI
         run: npm install --prefix "$RUNNER_TEMP/native-codex" --no-save --ignore-scripts @openai/codex@${{ matrix.codex }}
       - name: Exercise cold resume and native queue dispatch
@@ -139,17 +142,18 @@ jobs:
           grep -q '1 pass' "$scratch/result.log"
           grep -q '0 fail' "$scratch/result.log"
 
+
+  # The window's native contracts, split into three shards per supported pin.
   native-codex-runtime:
     needs: [codex-versions]
-    if: github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign
+    if: (github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign) && (github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'batch/')))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        # Ordinary PRs gate on the newest reviewed pin. Batch PRs into main,
-        # nightly runs, main pushes and dispatch retain the whole window.
-        codex: ${{ fromJSON((github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'batch/'))) && needs.codex-versions.outputs.versions || needs.codex-versions.outputs.latest) }}
+        codex: ${{ fromJSON(needs.codex-versions.outputs.versions) }}
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
@@ -166,7 +170,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: ${{ steps.pin.outputs.version }}
-      - run: bun install --frozen-lockfile
+      - run: node scripts/ci-install.mjs
       - name: Install a supported native Codex fixture CLI
         run: npm install --prefix "$RUNNER_TEMP/native-codex" --no-save --ignore-scripts @openai/codex@${{ matrix.codex }}
       - name: Require the pinned interpreter
@@ -182,8 +186,232 @@ jobs:
           fi
           bun --revision
       - name: Verify native queue, history, status and inherited Voice contracts
-        run: bun scripts/verify-native-codex-runtime.ts "$RUNNER_TEMP/native-codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
+        env:
+          SHARD: ${{ matrix.shard }}/3
+        run: bun scripts/verify-native-codex-runtime.ts "$RUNNER_TEMP/native-codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex" --shard "$SHARD"
 
+  # An ordinary PR gates on the newest reviewed pin, read at the PR head, so
+  # its shards start with every other job instead of after a resolver job.
+  native-codex-latest:
+    name: native-codex-latest (shard ${{ matrix.shard }})
+    if: github.event_name == 'pull_request' && !(github.base_ref == 'main' && startsWith(github.head_ref, 'batch/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Resolve the image's Bun pin
+        id: pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t pins < <(grep -oE 'npm install -g bun@[0-9]+\.[0-9]+\.[0-9]+' Dockerfile | sed 's/.*bun@//' | sort -u)
+          test "${#pins[@]}" -eq 1
+          printf 'version=%s\n' "${pins[0]}" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ steps.pin.outputs.version }}
+      - run: node scripts/ci-install.mjs
+      - name: Resolve the newest reviewed Codex pin
+        id: codex
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(bun -e 'import { SUPPORTED_CODEX_VERSIONS } from "./src/lib/accounts/codexVersions.ts"; console.log(SUPPORTED_CODEX_VERSIONS[0])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Install a supported native Codex fixture CLI
+        run: npm install --prefix "$RUNNER_TEMP/native-codex" --no-save --ignore-scripts @openai/codex@${{ steps.codex.outputs.version }}
+      - name: Require the pinned interpreter
+        shell: bash
+        env:
+          EXPECTED_BUN: ${{ steps.pin.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(bun --version)"
+          if [[ "$actual" != "$EXPECTED_BUN" ]]; then
+            echo "expected bun $EXPECTED_BUN, got $actual" >&2
+            exit 1
+          fi
+          bun --revision
+      - name: Verify native queue, history, status and inherited Voice contracts
+        env:
+          SHARD: ${{ matrix.shard }}/3
+        run: bun scripts/verify-native-codex-runtime.ts "$RUNNER_TEMP/native-codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex" --shard "$SHARD"
+
+  # The runtime checks that need no Viewer build start beside the build
+  # instead of ahead of it.
+  runtime-controls:
+    if: github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Resolve the Bun pin this commit ships
+        id: pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t pins < <(grep -oE 'npm install -g bun@[0-9]+\.[0-9]+\.[0-9]+' Dockerfile | sed 's/.*bun@//' | sort -u)
+          if [[ ${#pins[@]} -ne 1 ]]; then
+            echo "the Dockerfile must carry exactly one Bun version, found: ${pins[*]:-none}" >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "${pins[0]}" >> "$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ steps.pin.outputs.version }}
+
+      - name: Require the pinned interpreter
+        shell: bash
+        env:
+          EXPECTED_BUN: ${{ steps.pin.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(bun --version)"
+          if [[ "$actual" != "$EXPECTED_BUN" ]]; then
+            echo "expected bun $EXPECTED_BUN, got $actual" >&2
+            exit 1
+          fi
+          bun --revision
+
+      - name: Install dependencies
+        run: node scripts/ci-install.mjs
+
+      # A check is evidence only if it can go red, and "it goes red, I ran it"
+      # is the claim three rounds of #1248 could not attribute to anything.
+      # These are the tests that hold the two verdicts: an empty target list is
+      # a failure rather than a clean sweep of nothing, every way the rehearsal
+      # can be let down produces `ok: false`, and no step of this job can fail
+      # without failing the job. `privacy-publication` verifies its own gate the
+      # same way, in the same job, before it trusts what the gate then says.
+      - name: Verify the runtime checks fail when they should
+        shell: bash
+        env:
+          LLV_PR_CI_CONTROL: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          # The refusal subjects are synthetic; they need no Viewer build.
+          # Keep both verdicts before accepting the rest of the runtime job.
+          bun scripts/verify-bun-runtime-controls.ts > "$RUNNER_TEMP/red-controls.log" 2>&1 &
+          controls_pid=$!
+          trap 'if kill -0 "$controls_pid" 2>/dev/null; then kill "$controls_pid"; fi; wait "$controls_pid"' EXIT
+          held=(
+            scripts/bun-runtime-workflow.test.ts
+            scripts/verify-viewer-runtime.test.ts
+            src/runtime-host/hostRehearsal.test.ts
+            src/runtime-host/hostRehearsalRun.test.ts
+            src/runtime-host/journalStartup.test.ts
+            src/runtime-host/deploymentProxy.test.ts
+          )
+          # Validate every path, then require passing tests in each file.
+          bun scripts/ci-test.ts "${held[@]}" 2>&1 | tee "$RUNNER_TEMP/held.log"
+          if ! wait "$controls_pid"; then
+            cat "$RUNNER_TEMP/red-controls.log"
+            exit 1
+          fi
+          trap - EXIT
+          cat "$RUNNER_TEMP/red-controls.log"
+
+      - name: Verify Claude stream-json delivery
+        shell: bash
+        run: |
+          set -euo pipefail
+          verify_claude_delivery() (
+            version="$1"
+            selection="$2"
+            scratch="$(mktemp -d "$RUNNER_TEMP/claude-queue.XXXXXXXX")"
+            npm install --prefix "$scratch/cli" --no-save --ignore-scripts "@anthropic-ai/claude-code-linux-x64@$version"
+            export LLV_CLAUDE_BINARY="$scratch/cli/node_modules/@anthropic-ai/claude-code-linux-x64/claude"
+            export HOME="$scratch/home" TMPDIR="$scratch/tmp" XDG_CONFIG_HOME="$scratch/config" LLV_STATE_DIR="$scratch/state"
+            mkdir -p "$HOME" "$TMPDIR" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR"
+            export LLV_TEST_STARTUP_HOME="$HOME" LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1
+            [[ "$("$LLV_CLAUDE_BINARY" --version)" == "$version (Claude Code)" ]]
+            bun scripts/ci-test.ts src/lib/runtime/claudeStreamBrokerHost.nativeQueue.test.ts -- -t "$selection"
+          )
+          verify_claude_delivery 2.1.337 'loopback API: (combined-replay|guarded-delivery|serialized-delivery|restart|interruption)$'
+          # Native membership, ambiguity and restart coverage follows the newest admitted version.
+          admitted=$(bun -e 'import { CLAUDE_NATIVE_DELIVERY_VERSIONS } from "./src/lib/runtime/claudeNativeDelivery.ts"; console.log(CLAUDE_NATIVE_DELIVERY_VERSIONS.at(-1))')
+          verify_claude_delivery "$admitted" 'combined B/C boundary|loopback API: native-enabled|native-ambiguous|native Viewer delivery-controller process restart'
+
+      - name: Verify deployment handoff adoption
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "$RUNNER_TEMP/handoff.XXXXXXXX")"
+          export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" LLV_STATE_DIR="$scratch/state" TMPDIR="$scratch/tmp"
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
+          bun scripts/ci-test.ts src/runtime-host/candidateLiveHandoff.test.ts -- --timeout=60000
+
+      - name: Verify cleaner filesystem isolation on the current Codex pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(bun -e 'import { SUPPORTED_CODEX_VERSIONS } from "./src/lib/accounts/codexVersions.ts"; console.log(SUPPORTED_CODEX_VERSIONS[0])')
+          npm install --prefix "$RUNNER_TEMP/cleaner-codex" --no-save --ignore-scripts "@openai/codex@$version"
+          # Ubuntu's AppArmor policy otherwise prevents the sandbox from starting.
+          if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          scratch="$(mktemp -d "$RUNNER_TEMP/cleaner-sandbox.XXXXXX")"
+          mkdir -p "$scratch/home" "$scratch/config" "$scratch/state" "$scratch/tmp"
+          export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" LLV_STATE_DIR="$scratch/state" TMPDIR="$scratch/tmp"
+          export LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1 LLV_GATE_RUNNER=off LLV_CLEANER_SANDBOX_TEST=1
+          export LLV_CLEANER_SANDBOX_BINARY="$RUNNER_TEMP/cleaner-codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
+          bun test src/lib/agent/spawnCommand.cleaner.test.ts
+
+      - name: Enforce MCP answer size budgets on an isolated board
+        env:
+          HOME: ${{ runner.temp }}/mcp-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/mcp-config
+          LLV_STATE_DIR: ${{ runner.temp }}/mcp-state
+          TMPDIR: ${{ runner.temp }}/mcp-tmp
+        run: |
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
+          bun scripts/ci-test.ts src/lib/mcp/answerSizes.test.ts
+
+      # The README capture rules drive Chrome against their own stub pages and
+      # need no Viewer build, so they run here beside the build. The layout
+      # check over the built Viewer stays in the build job.
+      - name: Check README capture rules in Chrome
+        env:
+          HOME: ${{ runner.temp }}/readme-rules-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/readme-rules-config
+          LLV_STATE_DIR: ${{ runner.temp }}/readme-rules-state
+          TMPDIR: ${{ runner.temp }}/readme-rules-tmp
+          LLV_VIEWER_CONTROL_URL: http://127.0.0.1:1
+          # Hosted runners have no Delegatus user systemd manager.
+          DELEGATUS_AGENT_CPU: "off"
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
+          CHROME_BIN="$(command -v google-chrome)"
+          export CHROME_BIN
+          "$CHROME_BIN" --version
+          bash scripts/gate-slot.sh bun scripts/ci-test.ts scripts/capture-readme-media.test.ts
+
+      # The other process. Two runtime-host generations under the same
+      # interpreter, one singleton-fence succession driven to completion, and
+      # both endpoints held through a bounded observation window while half the
+      # callers walk away mid-answer — the write that took production down.
+      # A host that cannot boot, cannot take the fence, or cannot hold what it
+      # took exits non-zero here. It runs the host from source, not the build.
+      - name: Rehearse the runtime host under the pinned Bun
+        run: bun scripts/verify-runtime-host.ts
+
+  # The Viewer half: one build and pack, then every check that needs the built
+  # Viewer or its package runs at once.
   bun-runtime:
     if: github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign
     runs-on: ubuntu-latest
@@ -237,97 +465,15 @@ jobs:
           bun --revision
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: node scripts/ci-install.mjs
 
-
-      # A check is evidence only if it can go red, and "it goes red, I ran it"
-      # is the claim three rounds of #1248 could not attribute to anything.
-      # These are the tests that hold the two verdicts: an empty target list is
-      # a failure rather than a clean sweep of nothing, every way the rehearsal
-      # can be let down produces `ok: false`, and no step of this job can fail
-      # without failing the job. `privacy-publication` verifies its own gate the
-      # same way, in the same job, before it trusts what the gate then says.
-      - name: Verify the runtime checks fail when they should
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The refusal subjects are synthetic; they need no Viewer build.
-          # Keep both verdicts before accepting the rest of the runtime job.
-          bun scripts/verify-bun-runtime-controls.ts > "$RUNNER_TEMP/red-controls.log" 2>&1 &
-          controls_pid=$!
-          trap 'if kill -0 "$controls_pid" 2>/dev/null; then kill "$controls_pid"; fi; wait "$controls_pid"' EXIT
-          held=(
-            scripts/bun-runtime-workflow.test.ts
-            scripts/verify-viewer-runtime.test.ts
-            src/runtime-host/hostRehearsal.test.ts
-            src/runtime-host/hostRehearsalRun.test.ts
-            src/runtime-host/journalStartup.test.ts
-            src/runtime-host/deploymentProxy.test.ts
-          )
-          # Validate every path, then require passing tests in each file.
-          bun scripts/ci-test.ts "${held[@]}" 2>&1 | tee "$RUNNER_TEMP/held.log"
-          if ! wait "$controls_pid"; then
-            cat "$RUNNER_TEMP/red-controls.log"
-            exit 1
-          fi
-          trap - EXIT
-          cat "$RUNNER_TEMP/red-controls.log"
-
-      - name: Verify Claude stream-json delivery
-        shell: bash
-        run: |
-          set -euo pipefail
-          verify_claude_delivery() (
-            version="$1"
-            selection="$2"
-            scratch="$(mktemp -d "$RUNNER_TEMP/claude-queue.XXXXXXXX")"
-            npm install --prefix "$scratch/cli" --no-save --ignore-scripts "@anthropic-ai/claude-code-linux-x64@$version"
-            export LLV_CLAUDE_BINARY="$scratch/cli/node_modules/@anthropic-ai/claude-code-linux-x64/claude"
-            export HOME="$scratch/home" TMPDIR="$scratch/tmp" XDG_CONFIG_HOME="$scratch/config" LLV_STATE_DIR="$scratch/state"
-            mkdir -p "$HOME" "$TMPDIR" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR"
-            export LLV_TEST_STARTUP_HOME="$HOME" LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1
-            [[ "$("$LLV_CLAUDE_BINARY" --version)" == "$version (Claude Code)" ]]
-            bun scripts/ci-test.ts src/lib/runtime/claudeStreamBrokerHost.nativeQueue.test.ts -- -t "$selection"
-          )
-          verify_claude_delivery 2.1.337 'loopback API: (combined-replay|guarded-delivery|serialized-delivery|restart|interruption)$'
-          # Keep native membership and restart coverage on a wire-proven version.
-          verify_claude_delivery 2.1.334 'combined B/C boundary|loopback API: native-enabled|native Viewer delivery-controller process restart'
-
-      - name: Verify deployment handoff adoption
-        shell: bash
-        run: |
-          set -euo pipefail
-          scratch="$(mktemp -d "$RUNNER_TEMP/handoff.XXXXXXXX")"
-          export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" LLV_STATE_DIR="$scratch/state" TMPDIR="$scratch/tmp"
-          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
-          bun scripts/ci-test.ts src/runtime-host/candidateLiveHandoff.test.ts -- --timeout=60000
-
-      # Cache compiler work only; every run still builds and verifies its own
-      # output. Dependency, interpreter and build-config changes fence reuse.
-      - name: Verify cleaner filesystem isolation on the current Codex pin
-        shell: bash
-        run: |
-          set -euo pipefail
-          version=$(bun -e 'import { SUPPORTED_CODEX_VERSIONS } from "./src/lib/accounts/codexVersions.ts"; console.log(SUPPORTED_CODEX_VERSIONS[0])')
-          npm install --prefix "$RUNNER_TEMP/cleaner-codex" --no-save --ignore-scripts "@openai/codex@$version"
-          # Ubuntu's AppArmor policy otherwise prevents the sandbox from starting.
-          if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          scratch="$(mktemp -d "$RUNNER_TEMP/cleaner-sandbox.XXXXXX")"
-          mkdir -p "$scratch/home" "$scratch/config" "$scratch/state" "$scratch/tmp"
-          export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" LLV_STATE_DIR="$scratch/state" TMPDIR="$scratch/tmp"
-          export LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1 LLV_GATE_RUNNER=off LLV_CLEANER_SANDBOX_TEST=1
-          export LLV_CLEANER_SANDBOX_BINARY="$RUNNER_TEMP/cleaner-codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
-          bun test src/lib/agent/spawnCommand.cleaner.test.ts
-
+      # Reuse compiler work only for matching source and build inputs. A
+      # prefix fallback can restore the previous PR revision on every retry.
       - name: Cache Next compiler work
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: .next/cache
           key: next-runtime-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.version }}-${{ hashFiles('bun.lock', 'next.config.*', 'tsconfig*.json') }}-${{ hashFiles('src/**', 'package.json', 'scripts/build-mcp.ts') }}
-          restore-keys: |
-            next-runtime-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.version }}-${{ hashFiles('bun.lock', 'next.config.*', 'tsconfig*.json') }}-
 
       # The same environment the image's build stage sets. NODE_ENV belongs to
       # the build and not to the install above, which needs the dev
@@ -339,90 +485,183 @@ jobs:
           NEXT_PUBLIC_RUNTIME_UI: "1"
           # Match gate-slot's heap budget before Node starts Next's Webpack build.
           NODE_OPTIONS: --max-old-space-size=11264
+          # On a pull request the required `typecheck` check types the whole
+          # repository with Next's generated route types, so the build skips
+          # its second pass over the same program. Other events keep it.
+          LLV_NEXT_BUILD_TYPES: ${{ github.event_name == 'pull_request' && 'off' || '' }}
         # npm's prepack builds the Viewer and the standalone runtime together.
         run: npm pack --pack-destination "$RUNNER_TEMP"
 
-      - name: Install the packed package and discover MCP tools and audio
-        env:
-          HOME: ${{ runner.temp }}/package-home
-          XDG_CONFIG_HOME: ${{ runner.temp }}/package-config
-          LLV_STATE_DIR: ${{ runner.temp }}/package-state
-          TMPDIR: ${{ runner.temp }}/package-tmp
-          LLV_VIEWER_CONTROL_URL: http://127.0.0.1:1
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
-          tarballs=("$RUNNER_TEMP"/delegatus-cli-*.tgz)
-          test "${#tarballs[@]}" -eq 1
-          bash scripts/gate-slot.sh bun scripts/npm-package-smoke.mjs --mcp-assets "${tarballs[0]}"
-
+      # Each check keeps its own home, configuration, state and temp roots and
+      # its own log. All of them finish, and any one of them failing fails the
+      # step, with every log printed.
       # Reuse the production build on every PR: seeded stores and rendered
       # surfaces have too many transitive dependencies for a safe path list.
-      - name: Check README seed and frame layout
-        env:
-          HOME: ${{ runner.temp }}/readme-home
-          XDG_CONFIG_HOME: ${{ runner.temp }}/readme-config
-          LLV_STATE_DIR: ${{ runner.temp }}/readme-state
-          TMPDIR: ${{ runner.temp }}/readme-tmp
-          LLV_VIEWER_CONTROL_URL: http://127.0.0.1:1
-          # Hosted runners have no Delegatus user systemd manager.
-          DELEGATUS_AGENT_CPU: "off"
+      # Hosted Ubuntu includes Chrome and its system libraries. Installing them
+      # again made this runtime check depend on Ubuntu apt mirrors.
+      # The serve check loads every compiled server runtime — among them
+      # `app-page.runtime.prod.js`, the module whose load failure answered 500
+      # on every route — then requires GET / to answer 200, and round-trips a
+      # masked Codex socket frame above ws's 48-byte `bufferutil` cut-over
+      # through a built route's module graph. Bundled ws threw
+      # `b.mask is not a function` there in production while every other
+      # check stayed green.
+      - name: Verify the built Viewer and its package
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
-          # Hosted Ubuntu includes Chrome and its system libraries. Installing
-          # them again made this runtime check depend on Ubuntu apt mirrors.
-          CHROME_BIN="$(command -v google-chrome)"
-          export CHROME_BIN
-          "$CHROME_BIN" --version
-          bash scripts/gate-slot.sh bun scripts/ci-test.ts scripts/capture-readme-media.test.ts
-          time bash scripts/gate-slot.sh bun scripts/capture-readme-media.ts --check-layout
+          isolate() {
+            export HOME="$RUNNER_TEMP/$1-home" XDG_CONFIG_HOME="$RUNNER_TEMP/$1-config"
+            export LLV_STATE_DIR="$RUNNER_TEMP/$1-state" TMPDIR="$RUNNER_TEMP/$1-tmp"
+            export LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1
+            mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
+          }
+          package() {
+            set -euo pipefail
+            isolate package
+            shopt -s nullglob
+            tarballs=("$RUNNER_TEMP"/delegatus-cli-*.tgz)
+            test "${#tarballs[@]}" -eq 1
+            bash scripts/gate-slot.sh bun scripts/npm-package-smoke.mjs --mcp-assets "${tarballs[0]}"
+          }
+          readme() {
+            set -euo pipefail
+            isolate readme
+            # Hosted runners have no Delegatus user systemd manager.
+            export DELEGATUS_AGENT_CPU=off
+            CHROME_BIN="$(command -v google-chrome)"
+            export CHROME_BIN
+            "$CHROME_BIN" --version
+            bash scripts/gate-slot.sh bun scripts/capture-readme-media.ts --check-layout
+          }
+          serve() {
+            set -euo pipefail
+            bun scripts/verify-viewer-runtime.ts
+            bun scripts/verify-viewer-runtime.ts --codex-socket
+          }
+          checks=(package readme serve)
+          pids=()
+          for check in "${checks[@]}"; do
+            ( "$check" ) > "$RUNNER_TEMP/check-$check.log" 2>&1 &
+            pids+=("$!")
+          done
+          failed=0
+          for index in "${!checks[@]}"; do
+            status=0
+            wait "${pids[$index]}" || status=$?
+            echo "::group::${checks[$index]} exited $status"
+            cat "$RUNNER_TEMP/check-${checks[$index]}.log"
+            echo "::endgroup::"
+            if (( status != 0 )); then failed=1; fi
+          done
+          exit "$failed"
 
-      - name: Enforce MCP answer size budgets on an isolated board
+  # The change-selected tests, packed into parallel shards so the required
+  # verdict keeps pace with the runtime jobs. runtime-gate needs every shard.
+  pull-request-tests:
+    name: pull-request-tests (shard ${{ matrix.shard }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 140
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Fetch the pull request's merge base
         env:
-          HOME: ${{ runner.temp }}/mcp-home
-          XDG_CONFIG_HOME: ${{ runner.temp }}/mcp-config
-          LLV_STATE_DIR: ${{ runner.temp }}/mcp-state
-          TMPDIR: ${{ runner.temp }}/mcp-tmp
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
         run: |
-          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
-          bun scripts/ci-test.ts src/lib/mcp/answerSizes.test.ts
+          set -euo pipefail
+          [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA"
+          merge_base="$(gh api "repos/$GITHUB_REPOSITORY/compare/$PR_BASE_SHA...${PR_HEAD_SHA}?per_page=1" --jq .merge_base_commit.sha)"
+          [[ "$merge_base" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$merge_base" != "$PR_HEAD_SHA" ]]; then
+            git fetch --no-tags --depth=1 origin "$merge_base"
+          fi
+          # Shared sample clones copy reachable refs, not FETCH_HEAD. Keep the
+          # exact event merge base reachable before the comparator makes them.
+          git update-ref refs/heads/pipeline-test-base "$merge_base"
+          printf 'PR_MERGE_BASE=%s\n' "$merge_base" >> "$GITHUB_ENV"
+          printf 'PR head %s, event base %s, merge base %s\n' "$PR_HEAD_SHA" "$PR_BASE_SHA" "$merge_base"
 
-      # Loads every compiled server runtime — `app-page.runtime.prod.js` among
-      # them, the module whose load failure answered 500 on every route — then
-      # serves the build and requires GET / to answer 200. Exit status is the
-      # verdict, so a module that will not load, or a document that never
-      # arrives, fails this job.
-      - name: Load and serve the build under the pinned Bun
-        run: bun scripts/verify-viewer-runtime.ts
+      - name: Resolve the image's Bun pin
+        id: pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t pins < <(grep -oE 'npm install -g bun@[0-9]+\.[0-9]+\.[0-9]+' Dockerfile | sed 's/.*bun@//' | sort -u)
+          test "${#pins[@]}" -eq 1
+          printf 'version=%s\n' "${pins[0]}" >> "$GITHUB_OUTPUT"
 
-      # The Codex socket transport as the compiled Viewer runs it: taken out of
-      # a built route's module graph, launched against a stub app-server on a
-      # private unix socket, and made to round-trip a masked frame above ws's
-      # 48-byte `bufferutil` cut-over. Bundled ws threw `b.mask is not a
-      # function` there in production while every check above stayed green.
-      - name: Round-trip a Codex socket frame through the built Viewer
-        run: bun scripts/verify-viewer-runtime.ts --codex-socket
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.3
+      - name: Keep the interpreter required by the privacy fixture generator
+        shell: bash
+        run: |
+          set -euo pipefail
+          generator="$RUNNER_TEMP/privacy-generator-bun"
+          cp "$(command -v bun)" "$generator"
+          test "$("$generator" --version)" = 1.3.3
+          printf 'LLV_PRIVACY_GENERATOR_BUN=%s\n' "$generator" >> "$GITHUB_ENV"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ steps.pin.outputs.version }}
+      - name: Cache Bun install downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.bun/install/cache
+          key: bun-pr-tests-${{ runner.arch }}-${{ steps.pin.outputs.version }}-${{ hashFiles('bun.lock') }}
+      - name: Install dependencies
+        run: node scripts/ci-install.mjs
 
-      # The other process. Two runtime-host generations under the same
-      # interpreter, one singleton-fence succession driven to completion, and
-      # both endpoints held through a bounded observation window while half the
-      # callers walk away mid-answer — the write that took production down.
-      # A host that cannot boot, cannot take the fence, or cannot hold what it
-      # took exits non-zero here.
-      - name: Rehearse the runtime host under the pinned Bun
-        run: bun scripts/verify-runtime-host.ts
+      - name: Run the pull request test selection
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LLV_GATE_TEST_RUNNERS: "4"
+          LLV_GATE_RUNNER: "off"
+          DELEGATUS_AGENT_CPU: "off"
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: bun scripts/ci-pr-tests.ts "$PR_HEAD_SHA" "$PR_MERGE_BASE" --shard "$SHARD"
+
 
   runtime-gate:
-    needs: [bun-runtime, native-codex-runtime]
-    # The separate manual queue campaign intentionally skips both normal jobs.
+    needs: [runtime-controls, bun-runtime, native-codex-runtime, native-codex-latest, pull-request-tests]
+    # The separate manual queue campaign intentionally skips the normal jobs.
     # Every PR still receives this verdict, including failed/cancelled parents.
     if: always() && (github.event_name != 'workflow_dispatch' || !inputs.native_queue_campaign)
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
-      - name: Require both runtime verdicts
+      - name: Require runtime and pull request test verdicts
         env:
+          CONTROLS_RESULT: ${{ needs.runtime-controls.result }}
           BUN_RESULT: ${{ needs.bun-runtime.result }}
           CODEX_RESULT: ${{ needs.native-codex-runtime.result }}
-        run: test "$BUN_RESULT" = success && test "$CODEX_RESULT" = success
+          CODEX_LATEST_RESULT: ${{ needs.native-codex-latest.result }}
+          PR_TEST_RESULT: ${{ needs.pull-request-tests.result }}
+          # The same condition that runs the window instead of the newest pin.
+          NATIVE_WINDOW: ${{ (github.event_name != 'pull_request' || (github.base_ref == 'main' && startsWith(github.head_ref, 'batch/'))) && '1' || '0' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$CONTROLS_RESULT" = success
+          test "$BUN_RESULT" = success
+          if [[ "$NATIVE_WINDOW" == 1 ]]; then
+            test "$CODEX_RESULT" = success
+          else
+            test "$CODEX_LATEST_RESULT" = success
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$PR_TEST_RESULT" = success
+          fi

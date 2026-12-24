@@ -741,7 +741,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
        decisions wait (variant 3 of docs/design/operator-decision-forms.md):
        it opens the sheet with «Рішення» and «Звіти». */
     <div key={activeNode.file.path} data-testid="mobile-focused-pane" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      {holdsSeat ? <DecisionStripLine count={openDecisions} onOpen={() => openOperatorDecisions({ project })} touch /> : null}
+      {holdsSeat ? <DecisionStripLine count={openDecisions} onOpen={() => openOperatorDecisions({ project })} touch project={project} /> : null}
       <ConversationRoleScope value={frameRole}>
         <BranchPane
           file={activeNode.file}

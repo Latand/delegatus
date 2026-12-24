@@ -6,10 +6,10 @@ import path from "node:path";
 
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import type { DeliveryOperationOwner, RegistryFile } from "@/lib/agent/registry";
-import { killedBackgroundWorkNotice } from "@/lib/pipelines/backgroundTasks";
+import { backgroundWorkDescriptions, killedBackgroundWorkNotice } from "@/lib/pipelines/backgroundTasks";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
-import { initializeStateCollections, SqliteStateCollection, stateEvidenceVersion } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateEvidenceVersion, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
 import { writeJsonDurably, fsyncPath } from "@/lib/state/durableJson";
 import { FileTransactionAdmissionError, FileTransactionBusyError, withFileTransaction, withFileTransactionAsync, withFileTransactionAttempt, withFileTransactionSync } from "@/lib/state/fileTransaction";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
@@ -75,6 +75,11 @@ export interface InterruptionStage {
   stageId: string | null;
   attempt: number | null;
 }
+
+/** The boundary of a cut made by stopping a seat's orphaned engine over the
+    background work it still held. Its turn had ended, so its continuation is a
+    report of what was cut and a newer message does not replace it. */
+export const ORPHAN_STOP_BOUNDARY = "orphan-stop";
 
 /** Why a cut of a pipeline stage's conversation is owed no continuation. */
 export const STAGE_CUT_RESOLUTION = "a pipeline stage: its controller retries the attempt";
@@ -206,19 +211,58 @@ function cutSource(directory: string, rebindUnderFence = false): CutSource | nul
     || typeof source.databaseIdentity !== "string" || typeof source.pendingStamp !== "string") unavailableRecipientCuts();
   const databaseIdentity = databaseFileIdentity(cutDatabase(directory));
   if (source.databaseIdentity === databaseIdentity) return source;
-  // Linux may assign a new device number to the same disk at boot. Require the
-  // marker and both witnesses to agree on the new device, with only that field
-  // changing. A separately mounted database or journal cannot satisfy this.
-  const previous = /^(\d+):(\d+)$/.exec(source.databaseIdentity);
-  if (process.platform !== "linux" || !previous || databaseIdentity !== `${stat.dev}:${previous[2]}`) unavailableRecipientCuts();
   const pending = fs.statSync(`${directory}.pending.jsonl`, { bigint: true, throwIfNoEntry: false });
-  if (!pending || pending.dev !== stat.dev || source.pendingStamp !== stampOf(pending, previous[1])
-    || !predateLinuxBoot(stat.ctimeNs, pending.ctimeNs)) unavailableRecipientCuts();
+  if (!pending || !databaseIdentity || (!renumberedDisk(source, stat, pending, databaseIdentity)
+    && !copiedStateDirectory(directory, source, stat, pending, databaseIdentity))) unavailableRecipientCuts();
   const rebound = { ...source, databaseIdentity, pendingStamp: stampOf(pending) };
-  // Readers compare live device numbers for the rest of the operation. A
-  // fenced writer can also retire the old device numbers for rollback.
+  // Readers compare live file identities for the rest of the operation. A
+  // fenced writer can also retire the old identities for rollback.
   if (rebindUnderFence) writeJsonDurably(directory, rebound);
   return rebound;
+}
+
+/** Linux may assign a new device number to the same disk at boot. Require the
+ * marker and both witnesses to agree on the new device, with only that field
+ * changing. A separately mounted database or journal cannot satisfy this. */
+function renumberedDisk(source: CutSource, marker: fs.BigIntStats, pending: fs.BigIntStats, databaseIdentity: string): boolean {
+  const previous = /^(\d+):(\d+)$/.exec(source.databaseIdentity);
+  return process.platform === "linux" && !!previous && databaseIdentity === `${marker.dev}:${previous[2]}`
+    && pending.dev === marker.dev && source.pendingStamp === stampOf(pending, previous[1])
+    && predateLinuxBoot(marker.ctimeNs, pending.ctimeNs);
+}
+
+/** A host move or a restore copies the whole state directory, so every file
+ * gets a new inode and possibly a new device, and its times may or may not
+ * survive. Content proves it is the same journal: the database holds the
+ * witness its cutover recorded for this marker's epoch, the marker, database
+ * and journal share one device, and the journal moved with the database (a
+ * database swapped on its own leaves the journal where it was) at the size
+ * the marker recorded. */
+function copiedStateDirectory(directory: string, source: CutSource, marker: fs.BigIntStats, pending: fs.BigIntStats,
+  databaseIdentity: string): boolean {
+  const recorded = /^(\d+):(\d+):(\d+):-?\d+:-?\d+$/.exec(source.pendingStamp);
+  return !!recorded && databaseIdentity.startsWith(`${marker.dev}:`) && pending.dev === marker.dev
+    && `${recorded[1]}:${recorded[2]}` !== `${pending.dev}:${pending.ino}` && recorded[3] === String(pending.size)
+    && stateCollectionsInitialized(cutDatabase(directory), [cutWitness(directory, source.epoch)]);
+}
+
+/** An empty collection named by the marker's epoch, committed with the cutover
+ * and never changed. A byte copy of the database keeps it; another
+ * installation's database or a different cutover cannot hold it. */
+function cutWitness(directory: string, epoch: string): StateCollectionSeed<unknown> {
+  return { collection: `interruption_source:${path.basename(directory)}:${epoch}`, schemaVersion: 1,
+    migrationId: "interruption-source-witness-v1", loadRecords: () => [], key: () => "" };
+}
+
+/** Sources cut before the witness existed gain it from a startup owner that
+ * already proved the database by its file identity. Only a later move needs
+ * it, so a fenced or busy database leaves it for the next startup. */
+function recordCutWitness(directory: string, source: CutSource): void {
+  const witness = cutWitness(directory, source.epoch);
+  if (databaseFileIdentity(cutDatabase(directory)) !== source.databaseIdentity
+    || stateCollectionsInitialized(cutDatabase(directory), [witness])) return;
+  try { initializeStateCollections(cutDatabase(directory), [witness]); }
+  catch (error) { console.warn("[interruption obligations] source witness deferred to a later startup", String(error)); }
 }
 
 function predateLinuxBoot(markerCtime: bigint, pendingCtime: bigint): boolean {
@@ -428,7 +472,9 @@ export async function initializeRecipientInterruptionIndex(directory: string, op
     return withFileTransactionAsync(`${directory}.pending.jsonl`, "interruption index initialization is busy", () => {
       check();
       readRecipientInterruptionEvidence(directory, []);
-      writeJsonDurably(sourceIntent(directory), { ...cutSource(directory, true)!, sealed: true });
+      const sealed = cutSource(directory, true)!;
+      writeJsonDurably(sourceIntent(directory), { ...sealed, sealed: true });
+      recordCutWitness(directory, sealed);
     }, admission());
   }
   await withFileTransactionAsync(`${directory}.pending.jsonl`, "interruption index initialization is busy", async () => {
@@ -452,7 +498,9 @@ export async function initializeRecipientInterruptionIndex(directory: string, op
           withCutRows(directory, rows => rows.interruptionRecipients([], RECIPIENT_RECORD_LIMIT));
         }
         check();
-        writeJsonDurably(sourceIntent(directory), { ...cutSource(directory, true)!, sealed: true });
+        const rebound = cutSource(directory, true)!;
+        writeJsonDurably(sourceIntent(directory), { ...rebound, sealed: true });
+        recordCutWitness(directory, rebound);
         return;
       }
     }
@@ -488,7 +536,9 @@ export async function initializeRecipientInterruptionIndex(directory: string, op
       // the expression index's bounded unknown bucket instead.
       withCutRows(directory, rows => rows.interruptionRecipients([], RECIPIENT_RECORD_LIMIT));
       check();
-      writeJsonDurably(sourceIntent(directory), { ...cutSource(directory)!, sealed: true });
+      const sealed = cutSource(directory)!;
+      writeJsonDurably(sourceIntent(directory), { ...sealed, sealed: true });
+      recordCutWitness(directory, sealed);
       return;
     }
     if (intent) {
@@ -533,7 +583,7 @@ export async function initializeRecipientInterruptionIndex(directory: string, op
     initializeStateCollections(cutDatabase(directory), [{
       collection: cutCollection(directory), schemaVersion: 2, migrationId: "interruption-source-v2",
       loadRecords: () => records, key: record => (record as InterruptionObligation).id,
-    }]);
+    }, cutWitness(directory, epoch)]);
     withCutRows(directory, rows => rows.replaceSync(records));
     // Existing guard consumers keep their native cursors and cut pointers.
     // Publish those before the source marker, under the same journal fence.
@@ -622,6 +672,8 @@ export function submittedContinuationOutcome(
     as a severed turn — and must still owe one continuation. */
 function coversSameCut(existing: InterruptionObligation, input: InterruptionObligationInput): boolean {
   if (existing.conversationId !== input.conversationId || existing.hostKey !== input.hostKey) return false;
+  // Background work cut after the turn ended is no part of that turn's own cut.
+  if (existing.boundary === ORPHAN_STOP_BOUNDARY || input.boundary === ORPHAN_STOP_BOUNDARY) return false;
   // A checkout census proves a more specific boundary for a standalone
   // assignment. Its reader reconciles any ordinary pre-stop release record.
   if (input.boundary.startsWith("checkout-merger:") && existing.reason === "viewer-release" && !existing.seat && !existing.stage) return false;
@@ -1445,7 +1497,7 @@ export function interruptionObligationDirectory(registryFilename: string): strin
  * more than the Viewer knows: background or external work may have survived
  * the handover, so it asks for inspection before anything is re-run.
  */
-export function interruptionContinuationText(obligation: InterruptionObligation, checkoutBatchDirectory?: string): string {
+export function interruptionContinuationText(obligation: InterruptionObligation, checkoutBatchDirectory?: string, backgroundDescriptions: readonly string[] = []): string {
   if (obligation.boundary.startsWith("checkout-merger:")) {
     return [
       "Checkout handover interrupted your standalone merger assignment. Reconcile the original batch under your existing assignment.",
@@ -1471,13 +1523,22 @@ export function interruptionContinuationText(obligation: InterruptionObligation,
       "You were re-hosted automatically; resume that turn.",
     ];
   const background = obligation.checkpoint.backgroundTasks ?? [];
-  const waiting = background.length === 0 ? [] : [killedBackgroundWorkNotice(background)];
+  const waiting = background.length === 0 ? [] : [killedBackgroundWorkNotice(background, backgroundDescriptions)];
   return [
     ...opening,
     ...waiting,
     "Inspect your transcript and your preserved work (files, worktree status, commits) to find where the turn stopped.",
     "Re-run any interrupted operation whose result you do not have; background or external work may or may not have survived, so check it before relying on it.",
-    "Run long commands in the foreground.",
+    obligation.engine === "claude"
+      ? "Run a long command in the background with its output in a log file: automatic recovery leaves such a command running across a restart."
+      : "Run long commands in the foreground.",
     "If you own a pipeline stage, finish it through stage_report.",
   ].join(" ");
+}
+
+/** What each background command of the cut was, read from the transcript that
+    started it. The records are append-only, so a retry composes the same text. */
+export async function interruptionBackgroundDescriptions(obligation: InterruptionObligation): Promise<string[]> {
+  const names = obligation.checkpoint.backgroundTasks ?? [];
+  return names.length > 0 ? backgroundWorkDescriptions(obligation.path, names) : [];
 }

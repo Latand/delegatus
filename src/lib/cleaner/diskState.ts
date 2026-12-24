@@ -11,8 +11,14 @@ export type DiskCleanerPass = {
   mode: "on" | "dry-run";
   startedAt: number;
   before: CleanerSpace[];
+  /** Only the automatic host-wide pass can bind other projects' scratch. */
+  scratchScope?: "installation";
   scratchCursor?: string;
   deferredAt?: number;
+  /** The scratch walk paused at its cursor after pages that removed nothing. */
+  yieldedAt?: number;
+  /** Consecutive scratch pages of this walk that removed nothing. */
+  scratchIdlePages?: number;
   evidenceSlices?: number;
   pressureLevels?: Record<string, "ok" | "warning" | "critical" | "unknown">;
   /** `owners` checks the process inventory before anything is walked. */
@@ -20,6 +26,9 @@ export type DiskCleanerPass = {
   /** Walking time spent across deferred and resumed invocations. */
   activeMs?: number;
   kept?: CleanerHold[];
+  /** Candidates the protected-path list held, by class, across the pass. Each
+   * one and its reason is in that class's deletion plan ledger. */
+  skippedProtected?: Partial<Record<"release" | "evidence" | "attempt-temp", number>>;
   errors?: number;
   errorFallback?: CleanerErrorFallback[];
   journalUnavailable?: true;
@@ -59,11 +68,11 @@ export function readDiskCleanerPass(): DiskCleanerPass | null {
   }
 }
 
-export function diskCleanerAllowed(id: string, expected?: Pick<DiskCleanerPass, "project" | "mode">) {
+export function diskCleanerAllowed(id: string, expected?: Pick<DiskCleanerPass, "project" | "mode" | "scratchScope">) {
   const currentMode = diskCleanerMode(process.env);
   if (!currentMode || !viewerReleaseOwnsTraffic()) return false;
   const pass = readDiskCleanerPass();
   return pass?.id === id && !pass.finished
     && pass.mode === currentMode
-    && (!expected || pass.project === expected.project && pass.mode === expected.mode);
+    && (!expected || pass.project === expected.project && pass.mode === expected.mode && pass.scratchScope === expected.scratchScope);
 }

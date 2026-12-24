@@ -10,6 +10,7 @@ import { CLAUDE_LOGIN_SOURCE, readAccountSource, writeAccountSource } from "./ac
 import { darwinProcessArgv } from "@/lib/proc/darwinArgv";
 import { darwinProcessIdentity } from "@/lib/proc/darwinIdentity";
 import { AccountMutationBusyError, withAccountMutationLock, withAccountMutationLockAsync } from "./accountMutation";
+import { showAccountAfterSignIn, signedInAccountIsHidden } from "./inactiveAccounts";
 
 import { readClaudeCredentials } from "./claudeCredentials";
 import type { LoginOperationSummary, LoginPhase, LoginResult } from "./contracts";
@@ -637,6 +638,8 @@ export class ClaudeLoginSupervisor {
         if (timer) this.ports.clearTimeout(timer);
         this.timers.delete(id);
         if (current.accountId) {
+          /* A hidden account signed in from the «Неактивні» group returns to work at once. */
+          if (signedInAccountIsHidden("claude", current.accountId)) await showAccountAfterSignIn("claude", current.accountId);
           try { await this.ports.observeSignedIn(current.accountId); }
           catch { console.warn("Claude login completed, but its account observation failed"); }
         }
