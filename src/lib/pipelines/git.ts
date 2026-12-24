@@ -1764,6 +1764,14 @@ export async function resetPipelineStage(pipeline: Pipeline, exec: ExecPort): Pr
   return { ok: true, sha: pipeline.lastPassedCommit };
 }
 
+const DIRTY_PIPELINE_WORKTREE = "the pipeline worktree has uncommitted changes; choose whether to commit or discard them before retrying";
+
+/** Whether a stored refusal is the dirty-checkout one. Records written before
+ * the text lost its last word still say "retrying review". */
+export function dirtyPipelineWorktree(error: string): boolean {
+  return error === DIRTY_PIPELINE_WORKTREE || error === `${DIRTY_PIPELINE_WORKTREE} review`;
+}
+
 /** Returns the clean checked-out SHA only when this worktree still owns its
     persisted branch. Review evidence must name this exact revision. */
 export async function currentPipelineBranchHead(pipeline: Pipeline, exec: ExecPort): Promise<PipelineGitResult> {
@@ -1794,7 +1802,7 @@ async function cleanPipelineCheckout(pipeline: Pipeline, exec: ExecPort, exact =
   const status = (await literalExec("git", ["status", "--porcelain",
     ...(exact ? ["--untracked-files=normal", "--ignore-submodules=none"] : []), "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], pipeline.worktreeDir));
   if (status.code !== 0) return failure("checking the pipeline worktree", status);
-  if (status.stdout.trim()) return { ok: false, error: "the pipeline worktree has uncommitted changes; choose whether to commit or discard them before retrying review" };
+  if (status.stdout.trim()) return { ok: false, error: DIRTY_PIPELINE_WORKTREE };
   const branch = (await literalExec("git", ["branch", "--show-current"], pipeline.worktreeDir));
   if (branch.code !== 0) return failure("checking the pipeline branch", branch);
   const checkedOut = branch.stdout.trim();
@@ -1872,6 +1880,32 @@ export async function currentPipelineRemoteBranchHead(pipeline: Pipeline, exec: 
   if (!remote.ok) return { ok: false, error: remote.error, transient: networkFailureIsTransient(remote.error) };
   if (!/^[0-9a-f]{40}$/i.test(remote.sha)) return { ok: false, error: "the remote pipeline branch has no exact commit SHA", transient: false };
   return { ok: true, sha: remote.sha };
+}
+
+/** Why a reviewed head cannot replace the lane's passed commit: it must keep
+ * every commit the delivery branch holds now and the one last recorded as
+ * published. An absent branch has published nothing. The publisher repeats
+ * the fast-forward check when it pushes. */
+export async function publishedHistoryRefusal(pipeline: Pipeline, accepted: string, exec: ExecPort): Promise<string | null> {
+  const git = withLiteralGitObjects(exec);
+  const remote = pipeline.delivery?.target.remote || "origin";
+  const branchRef = pipeline.delivery?.target.branch || `refs/heads/${pipeline.branch}`;
+  // Naming the ref twice selects the exact-ref parser: ls-remote also matches
+  // branches that merely end in this name.
+  const tip = await readRemotePipelineBranch(pipeline, exec, "reading the delivery branch", branchRef);
+  if (!tip.ok) return `${tip.error}; nothing was accepted, repeat publish once the delivery remote answers`;
+  if (tip.sha && (await git("git", ["cat-file", "-e", `${tip.sha}^{commit}`], pipeline.worktreeDir)).code !== 0) {
+    const fetched = await git("git", ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", remote, branchRef],
+      pipeline.worktreeDir, undefined, { timeoutMs: 10_000 });
+    if (fetched.code !== 0) return "could not fetch the delivery branch; nothing was accepted, repeat publish once the delivery remote answers";
+  }
+  for (const published of new Set([tip.sha, pipeline.publishedCommit])) {
+    if (!published) continue;
+    const kept = await git("git", ["merge-base", "--is-ancestor", published, accepted], pipeline.worktreeDir);
+    if (kept.code === 1) return `acceptedSha drops commit ${published}, which is already published on the delivery branch; merge ${published} into the lane worktree and use publish with the new clean HEAD, or use resolve-decision to continue in a fresh attempt; both tips are preserved`;
+    if (kept.code !== 0) return `could not verify that acceptedSha keeps published commit ${published}; use resolve-decision to continue in a fresh attempt; both tips are preserved`;
+  }
+  return null;
 }
 
 export type PipelinePublishResult = PipelinePublicationResult;

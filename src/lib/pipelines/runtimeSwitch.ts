@@ -37,7 +37,9 @@ export function runtimeSwitchControlAcknowledgement(result: StructuredControlRes
 }
 
 const OPEN = new Set(["requested", "cutting", "switching", "continuing"]);
-const BUDGET = 10 * 60_000;
+/** One budget bounds a switch and, separately, the cleanup its retry owes. */
+export const RUNTIME_SWITCH_BUDGET_MS = 10 * 60_000;
+const BUDGET = RUNTIME_SWITCH_BUDGET_MS;
 export const openRuntimeSwitch = (attempt: PipelineStageAttempt) => attempt.runtimeSwitches?.find(item => OPEN.has(item.phase));
 export const pendingRuntimeSwitchRetry = (attempt: PipelineStageAttempt) => attempt.runtimeSwitches?.find(item => item.retry && !item.retry.completedAt);
 

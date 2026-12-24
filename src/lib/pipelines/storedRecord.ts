@@ -184,12 +184,14 @@ function isRuntimeSwitches(value: unknown): boolean {
     && seat(item.from) && seat(item.to)
     && typeof item.from.conversationId === "string" && textOrNull(item.from.launchId) && textOrNull(item.from.sessionId) && textOrNull(item.from.agentPath)
     && typeof item.to.accountId === "string" && typeof item.to.accountPinned === "boolean"
+    && (item.to.accountFallback === undefined || item.to.accountFallback === true)
     && ["cutAt", "continuedAt", "settledAt", "stopDispatchedAt"].every(key => item[key] === undefined || typeof item[key] === "string" && Number.isFinite(Date.parse(item[key])))
     && (item.reconfigureNoop === undefined || typeof item.reconfigureNoop === "boolean")
     && (item.retry === undefined || item.retry && typeof item.retry.reason === "string" && item.retry.reason.length <= 2000
       && typeof item.retry.requestedAt === "string" && Number.isFinite(Date.parse(item.retry.requestedAt))
       && (item.retry.completedAt === undefined || typeof item.retry.completedAt === "string" && Number.isFinite(Date.parse(item.retry.completedAt)))
       && (item.retry.operatorStoppedAt === undefined || typeof item.retry.operatorStoppedAt === "string" && Number.isFinite(Date.parse(item.retry.operatorStoppedAt)))
+      && (item.retry.blockedAt === undefined || typeof item.retry.blockedAt === "string" && Number.isFinite(Date.parse(item.retry.blockedAt)))
       && (item.retry.pendingReason === undefined || typeof item.retry.pendingReason === "string" && item.retry.pendingReason.length <= 2000))
     && (item.rollback === undefined || typeof item.rollback === "boolean")
     && (item.continuationKey === undefined || typeof item.continuationKey === "string")
@@ -211,6 +213,7 @@ function isStageSuspension(value: unknown): boolean {
     && (suspension.stoppedAt === undefined || dated(suspension.stoppedAt))
     && (suspension.stopRevision === undefined || Number.isSafeInteger(suspension.stopRevision) && (suspension.stopRevision as number) >= 0)
     && (suspension.operatorStoppedAt === undefined || dated(suspension.operatorStoppedAt))
+    && (suspension.hostResident === undefined || suspension.hostResident === true)
     && (suspension.retryRequestedAt === undefined || dated(suspension.retryRequestedAt))
     && (suspension.hold === undefined || isSuspensionHold(suspension.hold));
 }
@@ -386,6 +389,7 @@ function isAttempt(value: unknown, index: number): boolean {
     isStageSuspension(attempt.suspension) &&
     (attempt.accountHolds === undefined || Array.isArray(attempt.accountHolds) && attempt.accountHolds.every(isSuspensionHold)) &&
     (attempt.runtimeEvidenceSince === undefined || typeof attempt.runtimeEvidenceSince === "string" && Number.isFinite(Date.parse(attempt.runtimeEvidenceSince))) &&
+    (attempt.fallbackAccountId === undefined || typeof attempt.fallbackAccountId === "string") &&
     (attempt.runtimeAccountPin === undefined || isNullableString(attempt.runtimeAccountPin)) &&
     (attempt.claudeAccountKept === undefined || typeof attempt.claudeAccountKept === "string") &&
     (attempt.memoryCap === undefined || normalizeAgentMemoryCap(attempt.memoryCap) !== null) &&
@@ -869,7 +873,8 @@ function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> 
       && /^[0-9a-f]{40}$/i.test(delivery.pendingPullRequestRefresh.sha)
       && Number.isSafeInteger(delivery.pendingPullRequestRefresh.number) && delivery.pendingPullRequestRefresh.number > 0
       && typeof delivery.pendingPullRequestRefresh.summary === "string" && delivery.pendingPullRequestRefresh.summary.length <= 60 * 1024
-      && (delivery.pendingPullRequestRefresh.kind === undefined || delivery.pendingPullRequestRefresh.kind === "review-pass")
+      && (delivery.pendingPullRequestRefresh.kind === undefined || delivery.pendingPullRequestRefresh.kind === "review-pass"
+        || delivery.pendingPullRequestRefresh.kind === "fix-review")
       && (delivery.pendingPullRequestRefresh.nextAttemptAt === undefined || Number.isFinite(Date.parse(delivery.pendingPullRequestRefresh.nextAttemptAt)))))
     && (delivery.pendingFirstPullRequest === undefined || Boolean(delivery.pendingFirstPullRequest
       && Number.isSafeInteger(delivery.pendingFirstPullRequest.epoch) && delivery.pendingFirstPullRequest.epoch === delivery.epoch

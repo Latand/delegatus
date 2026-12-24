@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { installPipelineControllerIndex } from "@/lib/state/pipelineControllerIndex";
-import { closeAndDrain, expect, finishReported, fs, loadPipelines, patchPipeline, path, realWorktreeLane, test, tickPipelines } from "./engine.fixture";
+import { closeAndDrain, engineModule, expect, finishReported, fs, loadPipelines, patchPipeline, path, realWorktreeLane, test, tickPipelines } from "./engine.fixture";
 
 const stages = [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null }];
 const commit = ["commit", "--no-verify", "--allow-empty", "-m", "Fixture stage commit"];
@@ -90,6 +90,33 @@ test.each(["failed launch", "pass", "fail", "park", "close"] as const)("hand-set
     expect(denied.stderr).toContain("run or retry the stage");
     expect(denied.stderr).toContain("skip-stage accepts an existing head");
     expect(denied.stderr).toContain("Do not set LLV_STAGE_GIT_RECEIPT or LLV_STAGE_GIT_WORKTREE by hand");
+  } finally { f.cleanup(); }
+});
+
+test("a provider cut keeps the binding, so the work its agent finishes later is committed and accepted", async () => {
+  const f = await lane();
+  try {
+    f.h.ports.conversationGeneration = () => ({ engine: "codex", model: f.attempt().effectiveRole.model, effort: f.attempt().effectiveRole.effort,
+      serviceTier: null, accountId: f.attempt().accountId ?? null, sessionId: "session-1", agentPath: "/codex/stage-1.jsonl" });
+    f.h.setConversationActive(false);
+    const text = "Provider refused the turn";
+    const ts = Date.parse(f.h.ports.now());
+    f.h.durableTurns.set("/codex/stage-1.jsonl", { turn: "terminal", message: { text, ts }, terminalProviderMessage: { text, ts, errorClass: "other" } });
+    await tickPipelines([], f.h.ports);
+    expect(f.current()).toMatchObject({ state: "needs_decision", stateDetail: expect.stringContaining("stage cut by provider error") });
+
+    const committed = await f.agentGit(commit);
+    expect(committed.code, committed.stderr).toBe(0);
+    const head = await f.head();
+    expect(f.markers()).toEqual([head]);
+    const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Finished after the cut" },
+      { kind: "agent", role: "builder", conversationId: f.attempt().conversationId! }, f.h.ports);
+    expect(report.error).toBeUndefined();
+    await tickPipelines([finishReported(f.h, "/codex/stage-1.jsonl", "pass", "Finished")], f.h.ports);
+    await tickPipelines([], f.h.ports);
+    expect(f.attempt().state).toBe("passed");
+    expect(f.current().lastPassedCommit).toBe(head);
+    expect((await f.agentGit(commit)).stderr).toContain("binding is retired");
   } finally { f.cleanup(); }
 });
 

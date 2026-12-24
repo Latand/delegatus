@@ -431,6 +431,11 @@ interface SuccessfulKillBoundary {
   eventSeq: number;
 }
 
+function urgentSeatSend(effect: DeliveryEffect): boolean {
+  return effect.kind === "send" && effect.policy === "steer-or-queue" && effect.turnId === undefined
+    && effect.origin?.kind === "agent" && effect.origin.urgent === true;
+}
+
 function isControlEffect(effect: DeliveryEffect): effect is ControlEffect | CompactEffect {
   return effect.kind === "answer" || effect.kind === "interrupt" || effect.kind === "kill" || effect.kind === "compact";
 }
@@ -1301,6 +1306,7 @@ export class StructuredDeliveryQueue {
       const rightReconfigure = isReconfigureEffect(right);
       return Number(rightControl) - Number(leftControl)
         || Number(rightReconfigure) - Number(leftReconfigure)
+        || Number(urgentSeatSend(right)) - Number(urgentSeatSend(left))
         || (leftReconfigure && rightReconfigure
           ? right.eventSeq - left.eventSeq
           : left.eventSeq - right.eventSeq);
@@ -2128,7 +2134,7 @@ export class StructuredDeliveryQueue {
     const readHold = () => conversationId ? this.port.switchHold?.(conversationId) ?? null : null;
     let hold = readHold();
     const canCoalesce = (effect: DeliveryEffect): boolean => {
-      if (effect.kind !== "send") return false;
+      if (effect.kind !== "send" || urgentSeatSend(effect)) return false;
       const host = this.resolveHost(effect.conversationId);
       return !effect.operationId.startsWith(CHECKOUT_MERGER_OPERATION_PREFIX) && !effect.onlyIfIdle && (effect.turnId === undefined || effect.turnId === null)
         && ["queue", "steer-or-queue", "interrupt-active"].includes(effect.policy ?? "")
@@ -2749,7 +2755,10 @@ export class StructuredDeliveryQueue {
       const followUpJoinsRunningTurn = steerOrQueue && host.supportsQueuedSend !== true
         && host.sendWaitsForRunningTurn === true && host.acceptsInputDuringTurn === true
         && effect.origin?.role !== "owner-relay" && !legatusRelay;
-      const joinsRunningTurn = nativeJoinsRunningTurn || ((waitsForTurn && effect.origin?.kind === "operator" || followUpJoinsRunningTurn)
+      // Claude can accept one live input even without the native batch
+      // protocol; an urgent seat send reuses its tool-boundary write and echo
+      // confirmation.
+      const joinsRunningTurn = nativeJoinsRunningTurn || ((urgentSeatSend(effect) || waitsForTurn && effect.origin?.kind === "operator" || followUpJoinsRunningTurn)
         && host.acceptsInputDuringTurn === true && effect.kind === "send"
         && effect.policy !== "context-or-queue"
         && effect.turnId === undefined && !effect.onlyIfIdle && !canCoalesce(effect)

@@ -411,7 +411,9 @@ export type PipelineRuntimeSwitch = {
   /** The Turbo episode that asked for this switch, when it did. */
   turbo?: string;
   from: PipelineRuntimeSeat & { conversationId: string; launchId: string | null; sessionId: string | null; agentPath: string | null };
-  to: PipelineRuntimeSeat & { accountPinned: boolean };
+  to: PipelineRuntimeSeat & { accountPinned: boolean;
+    /** The account is one the project keeps as a fallback. */
+    accountFallback?: true };
   phase: "requested" | "cutting" | "switching" | "continuing" | "committed" | "rolled-back" | "failed" | "superseded";
   cutAt?: string; continuedAt?: string; settledAt?: string; outcome?: string;
   /** handoff only: written before the switch asks the runtime to stop its
@@ -420,7 +422,11 @@ export type PipelineRuntimeSwitch = {
   rollback?: boolean;
   reconfigureNoop?: boolean;
   /** Withdraws this attempt's execution authority before any teardown. */
-  retry?: { requestedAt: string; reason: string; completedAt?: string; pendingReason?: string; operatorStoppedAt?: string };
+  retry?: { requestedAt: string; reason: string; completedAt?: string; pendingReason?: string; operatorStoppedAt?: string;
+    /** Cleanup could not be proven within its budget, or an operator stop
+        withdrew it. The old attempt stays fenced and nothing polls it; only an
+        explicit retry-stage opens a fresh cleanup window. */
+    blockedAt?: string };
   continuationKey?: string;
   continuationDispatch?: { key: string; at: string };
   launch?: { clientAttemptId: string; launchId: string | null; conversationId: string | null };
@@ -450,9 +456,14 @@ export type PipelineStageAttempt = {
   executionRuntime?: "local" | "cloud" | "cloud-then-local";
   /** Stop custody for pause or account evacuation. A replacement keeps this checkout. */
   suspension?: { reason: "pause" | "account"; detail: string; requestedAt: string; stoppedAt?: string; stopRevision?: number; operatorStoppedAt?: string;
+    /** The host was up when the pause asked for its stop, so its exit is the
+        pause's own and resume continues the stage. */
+    hostResident?: true;
     /** Explicit retry binds the current stage after stop and delivery settlement. */
     retryRequestedAt?: string;
     hold?: PipelineAccountHold };
+  /** Controller decision recorded when resume confirms this attempt's host exit. */
+  pausedHostExit?: string;
   /** Holds an account suspension of this attempt confirmed, kept when the
       attempt, never launched, launches again on another account. */
   accountHolds?: PipelineAccountHold[];
@@ -502,6 +513,9 @@ export type PipelineStageAttempt = {
   paneId: string | null;
   /** Account that owns this launch. Optional for records written before #1371. */
   accountId?: string | null;
+  /** Set to `accountId` when the launch landed on an account the project keeps
+      as a fallback; stale once `accountId` differs. */
+  fallbackAccountId?: string;
   /** Usage-limit history for this attempt. Claude checks each account's fresh
       capacity before excluding it again; `limitedAt` dates that observation and
       `turnId` keeps one delivery key per terminal limit turn. `engine` names
@@ -717,6 +731,8 @@ export type PipelineStageAttempt = {
   stageCommitWait?: { retryAt: string; detail: string; failures: number };
   /** Mechanical retries retain this attempt, its accepted head and receipts. */
   settlementAdmissionRetry?: { retryAt: string; failures: number };
+  /** A refused call stays counted until its original receipt is reconciled. */
+  snapshotLaunchRetry?: { failures: number; requestKey: string; requestIndex: number; receiptPending?: true };
   spawnInterruptionRetry?: { retryAt: string; failures: number };
   /** The one verdict the controller asked this attempt for (#1756). Written
       when a completed turn carried no verdict the reader could accept:
@@ -1159,7 +1175,7 @@ export type PipelineDelivery = {
   pullRequestRefusal?: { epoch: number; sha: string; number: number | null; head: string | null; reason: string };
   /** Body refresh deferred while Git proved publication. A review pass can
       replace only an existing marked result for an older head. */
-  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; kind?: "review-pass"; nextAttemptAt?: string };
+  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; kind?: "review-pass" | "fix-review"; nextAttemptAt?: string };
   /** A Git-verified pass handed off to review while the forge could not list
       its first PR. The controller retries discovery/creation from this pass. */
   pendingFirstPullRequest?: { epoch: number; sha: string; stageId: string; attempt: number };
