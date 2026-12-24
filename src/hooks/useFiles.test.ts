@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
 
 import { createFilesClientCache, filesApiUrl, filesPollCadence, filesRequestHeaders, type FilesData } from "./useFiles";
+import { TASK_READ_TIMEOUT_MS } from "./boundedRead";
 import { memoryFilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
+import { FILES_AUTHORITY_HEADER, filesAuthorityStamp } from "@/lib/filesAuthority";
 import { buildPipeline } from "@/lib/pipelines/store";
 import { laneRouteKey, laneRouteNow } from "@/lib/attention/routeTypes";
+import type { BoardTask, TaskAssignment } from "@/lib/tasks/types";
 import type { Pipeline } from "@/lib/pipelines/types";
 
 const creationPipeline = (id: string) => buildPipeline({ id, project: "project-a", task: "Accepted work",
@@ -194,7 +197,7 @@ test("an ID read materializes once and reload retains its locator until a certif
   const pipeline = creationPipeline("queued-stored");
   let catalog = false;
   const cache = createFilesClientCache(async url => url.startsWith("/api/pipelines/")
-    ? Response.json({ pipeline }) : Response.json({ files: [], pipelines: catalog ? [pipeline] : [] }, { headers: { ETag: catalog ? '"new"' : '"old"' } }),
+    ? Response.json({ pipeline }) : Response.json({ files: [], pipelines: catalog ? [pipeline] : [] }, { headers: { ETag: catalog ? '"new"' : '"old"', [FILES_AUTHORITY_HEADER]: filesAuthorityStamp(owner.owner, owner.signature) } }),
   { authority: () => owner, creationStore: () => storage });
   await cache.revalidate();
   const intent = cache.reserveCreation()!;
@@ -1297,4 +1300,849 @@ test("a stalled snapshot transaction never accumulates persistence retries", asy
     expect(writes).toBeLessThanOrEqual(2);
     expect(cache.creationCards()[0]?.id).toBe(pipeline.id);
   } finally { release(); globalThis.setTimeout = original; cache.dispose(); }
+});
+
+/* Card open on the board summary (docs/design/board-cold-load-summary.md):
+   the full record of an opened card stands in for its summary row exactly
+   while both carry the same revision. */
+function summaryTask(id: string, revision: string, extra: Record<string, unknown> = {}) {
+  return { id, project: "project-a", status: "done", text: `Task ${id}`, placement: "unplaced", assignments: [],
+    createdAt: "2030-01-01T00:00:00Z", updatedAt: "2030-01-01T00:00:00Z", revision, omitted: { details: true }, ...extra };
+}
+function summaryLane(id: string, boardRevision: string) {
+  return { ...creationPipeline(id), project: "project-a", stateDetail: "Projected detail", boardRevision, omitted: { texts: true } };
+}
+
+function summaryCache(bodies: { summary: () => unknown; tasks?: (url: string) => Response | Promise<Response>; pipeline?: (url: string) => Response | Promise<Response> }, authority?: () => { owner: string; signature: string } | null) {
+  const requests: string[] = [];
+  let etag = 0;
+  const cache = createFilesClientCache(async (url) => {
+    requests.push(url);
+    if (url.startsWith("/api/tasks")) return bodies.tasks!(url);
+    if (url.startsWith("/api/pipelines/")) return bodies.pipeline!(url);
+    return Response.json(bodies.summary(), { headers: { ETag: `"summary-${++etag}"` } });
+  }, authority ? { authority } : {});
+  return { cache, requests };
+}
+
+test("a full task record replaces its summary row only while the revisions match, and keeps the summary's derivations", async () => {
+  let rows = [summaryTask("task-1", "task-v1:r1")];
+  const full = { ...summaryTask("task-1", "task-v1:r1", { project: "stored-project", status: "assigned", details: "Agent context" }) } as Record<string, unknown>;
+  delete full.omitted;
+  const { cache, requests } = summaryCache({
+    summary: () => ({ files: [], tasks: rows, pipelines: [], flows: [], workflows: [], readProjection: "board-summary" }),
+    tasks: () => Response.json({ tasks: [full] }),
+  });
+  try {
+    await cache.revalidate();
+    expect(cache.read().tasks[0]!.details).toBeUndefined();
+    expect(await cache.readTaskRecord("task-1")).toBe(true);
+    expect(requests).toContain("/api/tasks?id=task-1");
+    const shown = cache.read().tasks[0]!;
+    expect(shown.details).toBe("Agent context");
+    expect(shown.omitted).toBeUndefined();
+    // The summary decided the project (catalog remap) and the status (finished work).
+    expect(shown.project).toBe("project-a");
+    expect(shown.status).toBe("done");
+    // A publish that changes no task keeps the composed rows, so the board does not re-derive.
+    const published: unknown[] = [];
+    const stop = cache.subscribe((data) => published.push(data.tasks));
+    cache.applySpawnedConversation({ path: "spawn:launch-one", project: "project-a" } as never);
+    cache.applySpawnedConversation({ path: "spawn:launch-two", project: "project-a" } as never);
+    stop();
+    expect(published.length).toBeGreaterThanOrEqual(2);
+    expect(published.at(-1)).toBe(published.at(-2));
+    // A newer summary row displaces the full record until it is read again.
+    rows = [summaryTask("task-1", "task-v1:r2")];
+    await cache.revalidate();
+    expect(cache.read().tasks[0]!.details).toBeUndefined();
+    expect(cache.read().tasks[0]!.omitted).toEqual({ details: true });
+  } finally { cache.dispose(); }
+});
+
+test("a full lane record replaces its summary row while its revision matches the summary's board revision", async () => {
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [], pipelines: [summaryLane("lane-1", "rev-1")], flows: [], workflows: [], readProjection: "board-summary" }),
+    pipeline: () => Response.json({ ok: true, pipeline: { ...creationPipeline("lane-1"), project: "stored-project", spec: "Full specification" }, revision: "rev-1" }),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readPipelineRecord("lane-1")).toBe(true);
+    const shown = cache.read().pipelines[0]!;
+    expect(shown.spec).toBe("Full specification");
+    expect(shown.omitted).toBeUndefined();
+    expect(shown.boardRevision).toBeUndefined();
+    expect(shown.project).toBe("project-a");
+    expect(shown.stateDetail).toBe("Projected detail");
+  } finally { cache.dispose(); }
+  const stale = summaryCache({
+    summary: () => ({ files: [], tasks: [], pipelines: [summaryLane("lane-1", "rev-2")], flows: [], workflows: [], readProjection: "board-summary" }),
+    pipeline: () => Response.json({ ok: true, pipeline: { ...creationPipeline("lane-1"), spec: "Older full record" }, revision: "rev-1" }),
+  });
+  try {
+    await stale.cache.revalidate();
+    // Another revision than the row's: answered, never drawn, and no failed read.
+    expect(await stale.cache.readPipelineRecord("lane-1")).toBe("overtaken");
+    expect(stale.cache.read().pipelines[0]!.spec).toBeUndefined();
+    expect(stale.cache.read().pipelines[0]!.omitted).toEqual({ texts: true });
+  } finally { stale.cache.dispose(); }
+});
+
+test("the left-out tasks a lane's conversations link stay on its row through the full lane record and through a write's echo", async () => {
+  let linked: Record<string, string[]> | undefined = { "project-a": ["older-1"] };
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [], flows: [], workflows: [], readProjection: "board-summary",
+      pipelines: [{ ...summaryLane("lane-1", "rev-1"), ...(linked ? { boardLinkedTaskIds: linked } : {}) }] }),
+    pipeline: () => Response.json({ ok: true, pipeline: { ...creationPipeline("lane-1"), spec: "Full specification" }, revision: "rev-1" }),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readPipelineRecord("lane-1")).toBe(true);
+    // The stored lane carries no such list: only the summary names those tasks.
+    expect(cache.read().pipelines[0]).toMatchObject({ spec: "Full specification", boardLinkedTaskIds: { "project-a": ["older-1"] } });
+    // A write's echo is the stored lane too, and stands in for the row until a later scan.
+    cache.applyPipeline({ ...creationPipeline("lane-1"), project: "project-a", task: "Renamed lane" } as never, true);
+    expect(cache.read().pipelines[0]).toMatchObject({ task: "Renamed lane", boardLinkedTaskIds: { "project-a": ["older-1"] } });
+    // The summary's next list replaces the one the echo was given.
+    linked = { "project-a": ["older-2"] };
+    await cache.revalidate();
+    expect(cache.read().pipelines[0]!.boardLinkedTaskIds).toEqual({ "project-a": ["older-2"] });
+  } finally { cache.dispose(); }
+});
+
+test("a slow detail read cannot hold up a newer revision or replace its contents", async () => {
+  let revision = "r1";
+  let finish!: (response: Response) => void;
+  const answer = (version: string) => Response.json({
+    tasks: [summaryTask("item", version, { omitted: undefined, details: version })],
+  });
+  const { cache, requests } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("item", revision)], pipelines: [], flows: [], workflows: [] }),
+    tasks: () => revision === "r1" ? new Promise(resolve => { finish = resolve; }) : answer(revision),
+  });
+  try {
+    await cache.revalidate();
+    const old = cache.readTaskRecord("item");
+    revision = "r2";
+    await cache.revalidate();
+    const current = cache.readTaskRecord("item");
+    expect(current).not.toBe(old);
+    expect(await current).toBe(true);
+    finish(answer("r1"));
+    expect(await old).toBe("overtaken");
+    expect(cache.read().tasks[0]?.details).toBe("r2");
+    expect(requests.filter(url => url.startsWith("/api/tasks"))).toHaveLength(2);
+  } finally { finish(answer("r1")); cache.dispose(); }
+});
+
+test("a detail reply for another revision leaves the row partial and is reported as overtaken, never as a failed read", async () => {
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("item", "r2")], pipelines: [], flows: [], workflows: [] }),
+    tasks: () => Response.json({ tasks: [summaryTask("item", "r1", { omitted: undefined, details: "obsolete" })] }),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("item")).toBe("overtaken");
+    expect(cache.read().tasks[0]?.details).toBeUndefined();
+    expect(cache.read().tasks[0]?.omitted).toEqual({ details: true });
+  } finally { cache.dispose(); }
+});
+
+test("a full record newer than its catalog row waits for the catalog: nothing is drawn over the older row, and the row's own revision reads it", async () => {
+  let catalog = "r1";
+  let stored = "r2";
+  const { cache, requests } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("item", `task-v1:${catalog}`)], pipelines: [summaryLane("lane", `lane-${catalog}`)], flows: [], workflows: [] }),
+    tasks: () => Response.json({ tasks: [summaryTask("item", `task-v1:${stored}`, { omitted: undefined, details: `Details ${stored}` })] }),
+    pipeline: () => Response.json({ revision: `lane-${stored}`, pipeline: { ...creationPipeline("lane"), project: "project-a", spec: `Spec ${stored}` } }),
+  });
+  const reads = (prefix: string) => requests.filter(url => url.startsWith(prefix)).length;
+  try {
+    await cache.revalidate();
+    // The task and the lane changed after this catalog was built.
+    expect(await cache.readTaskRecord("item")).toBe("overtaken");
+    expect(await cache.readPipelineRecord("lane")).toBe("overtaken");
+    expect(cache.read().tasks[0]).toMatchObject({ revision: "task-v1:r1", omitted: { details: true } });
+    expect(cache.read().tasks[0]?.details).toBeUndefined();
+    expect(cache.read().pipelines[0]).toMatchObject({ boardRevision: "lane-r1", omitted: { texts: true } });
+    // Retry under the same row answers the same, and still draws nothing.
+    expect(await cache.readTaskRecord("item", true)).toBe("overtaken");
+    expect(await cache.readPipelineRecord("lane", true)).toBe("overtaken");
+    expect(cache.read().tasks[0]?.details).toBeUndefined();
+    // The catalog carries the newer rows: the same reads are accepted.
+    catalog = "r2";
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("item")).toBe(true);
+    expect(await cache.readPipelineRecord("lane")).toBe(true);
+    expect(cache.read().tasks[0]).toMatchObject({ revision: "task-v1:r2", details: "Details r2" });
+    expect(cache.read().tasks[0]?.omitted).toBeUndefined();
+    expect(cache.read().pipelines[0]).toMatchObject({ spec: "Spec r2" });
+    expect(cache.read().pipelines[0]?.omitted).toBeUndefined();
+    expect([reads("/api/tasks"), reads("/api/pipelines/")]).toEqual([3, 3]);
+    // A record that changed again is overtaken again; the drawn one is displaced only by its own row.
+    stored = "r3";
+    catalog = "r3";
+    await cache.revalidate();
+    stored = "r4";
+    expect(await cache.readTaskRecord("item")).toBe("overtaken");
+    expect(cache.read().tasks[0]).toMatchObject({ revision: "task-v1:r3", omitted: { details: true } });
+  } finally { cache.dispose(); }
+});
+
+test("a refused, malformed or foreign full answer stays a failed read beside the overtaken one", async () => {
+  let task: () => Response = () => new Response(null, { status: 403 });
+  let lane: () => Response = () => new Response(null, { status: 403 });
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("item", "task-v1:r1")], pipelines: [summaryLane("lane", "lane-r1")], flows: [], workflows: [] }),
+    tasks: () => task(),
+    pipeline: () => lane(),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("item")).toBe(false);
+    expect(await cache.readPipelineRecord("lane")).toBe(false);
+    // A summary row in place of the full record, a record with no revision, another record's answer.
+    task = () => Response.json({ tasks: [summaryTask("item", "task-v1:r2")] });
+    expect(await cache.readTaskRecord("item", true)).toBe(false);
+    task = () => Response.json({ tasks: [summaryTask("item", undefined as never, { omitted: undefined, details: "No revision" })] });
+    expect(await cache.readTaskRecord("item", true)).toBe(false);
+    task = () => Response.json({ tasks: [summaryTask("other", "task-v1:r2", { omitted: undefined, details: "Another task" })] });
+    expect(await cache.readTaskRecord("item", true)).toBe(false);
+    lane = () => Response.json({ revision: "lane-r2", pipeline: { ...creationPipeline("other"), project: "project-a" } });
+    expect(await cache.readPipelineRecord("lane", true)).toBe(false);
+    lane = () => Response.json({ pipeline: { ...creationPipeline("lane"), project: "project-a" } });
+    expect(await cache.readPipelineRecord("lane", true)).toBe(false);
+    lane = () => Response.json({ revision: "lane-r2", pipeline: summaryLane("lane", "lane-r2") });
+    expect(await cache.readPipelineRecord("lane", true)).toBe(false);
+    expect(cache.read().tasks[0]?.omitted).toEqual({ details: true });
+    expect(cache.read().pipelines[0]?.omitted).toEqual({ texts: true });
+  } finally { cache.dispose(); }
+});
+
+test("a failed or refused full read leaves the summary row and says so", async () => {
+  let answer: () => Response = () => new Response("unavailable", { status: 503 });
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("task-1", "task-v1:r1")], pipelines: [], flows: [], workflows: [] }),
+    tasks: () => answer(),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("task-1")).toBe(false);
+    answer = () => { throw new Error("offline"); };
+    expect(await cache.readTaskRecord("task-1")).toBe(false);
+    expect(await cache.readTaskRecord("absent")).toBe(false);
+    answer = () => Response.json({ tasks: [] });
+    expect(await cache.readTaskRecord("absent")).toBe("missing");
+    expect(await cache.readTaskRecord("task-1")).toBe(false);
+    expect(cache.read().tasks[0]!.omitted).toEqual({ details: true });
+  } finally { cache.dispose(); }
+});
+
+test("a task the summary left out is carried for this document once read, and one read runs per record at a time", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let reads = 0;
+  const older = summaryTask("older", "task-v1:old", { details: "Old details" }) as Record<string, unknown>;
+  delete older.omitted;
+  let carried = false;
+  const boardWindow = { retainedAt: "2030-01-02T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 120, set: "00000000000000a1" }, "project-b": { tasks: 7, set: "00000000000000b1" } } };
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], boardWindow, tasks: [summaryTask("task-1", "task-v1:r1"), ...(carried ? [older] : [])], pipelines: [], flows: [], workflows: [] }),
+    tasks: () => { reads++; return Response.json({ tasks: [older] }); },
+  });
+  try {
+    await cache.revalidate();
+    const first = cache.readTaskRecord("older");
+    const second = cache.readTaskRecord("older");
+    expect(second).toBe(first);
+    release();
+    await gate;
+    expect(await first).toBe(true);
+    expect(reads).toBe(1);
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1", "older"]);
+    const adjusted = cache.readBoardWindow();
+    expect(adjusted?.omitted).toEqual({ "project-a": { tasks: 119, set: "00000000000000a1" }, "project-b": { tasks: 7, set: "00000000000000b1" } });
+    expect(cache.readBoardWindow()).toBe(adjusted);
+    expect(cache.read().boardWindow).toEqual(boardWindow);
+    // A new catalog naming the same omitted set authorizes ID-only work again by one check; the open record stays meanwhile.
+    await cache.revalidate();
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1", "older"]);
+    for (let turn = 0; turn < 8; turn++) await Promise.resolve();
+    expect(reads).toBe(2);
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1", "older"]);
+    expect(cache.readBoardWindow()?.omitted["project-a"]?.tasks).toBe(119);
+    carried = true;
+    await cache.revalidate();
+    expect(cache.readBoardWindow()).toEqual(boardWindow);
+  } finally { cache.dispose(); }
+});
+
+test("Show counts a paged task once through overlay rollback, confirmation and a direct read", async () => {
+  const boardWindow = { retainedAt: "2030-01-02T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 120, set: "00000000000000a1" } } };
+  const older: import("@/lib/tasks/types").BoardTask = {
+    ...summaryTask("paged", "task-v1:paged"), status: "done", placement: "unplaced", omitted: undefined,
+  };
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], boardWindow, tasks: [], pipelines: [], flows: [], workflows: [] }),
+    tasks: () => Response.json({ tasks: [older] }),
+  });
+  const check = (present: boolean) => {
+    expect(cache.read().tasks.map(row => row.id)).toEqual(present ? [older.id] : []);
+    expect(cache.readBoardWindow()?.omitted["project-a"]?.tasks).toBe(present ? 119 : 120);
+    expect(cache.read().boardWindow).toEqual(boardWindow);
+  };
+  try {
+    await cache.revalidate();
+    check(false);
+    cache.applyTask(older, false);
+    check(true);
+    cache.revertTask(older.id);
+    check(false);
+    cache.applyTask(older);
+    check(true);
+    await cache.revalidate();
+    check(false);
+    expect(await cache.readTaskRecord(older.id)).toBe(true);
+    cache.applyTask(older);
+    check(true);
+    // The opened record carries the confirmed row on; it still counts once.
+    await cache.revalidate();
+    check(true);
+  } finally { cache.dispose(); }
+});
+
+test("the hydrated map holds 32 records of each kind and drops the least recently read", async () => {
+  const ids = Array.from({ length: 34 }, (_, index) => `task-${index}`);
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: ids.map(id => summaryTask(id, `task-v1:${id}`)), pipelines: [], flows: [], workflows: [] }),
+    tasks: (url) => {
+      const id = new URL(url, "http://localhost").searchParams.get("id")!;
+      const row = summaryTask(id, `task-v1:${id}`, { details: `Details ${id}` }) as Record<string, unknown>;
+      delete row.omitted;
+      return Response.json({ tasks: [row] });
+    },
+  });
+  try {
+    await cache.revalidate();
+    for (const id of ids) expect(await cache.readTaskRecord(id)).toBe(true);
+    const hydrated = cache.read().tasks.filter(task => task.details).map(task => task.id);
+    expect(hydrated).toEqual(ids.slice(2));
+  } finally { cache.dispose(); }
+});
+
+test("a sign-in change clears hydrated records and drops a full read answered after it", async () => {
+  let owner: { owner: string; signature: string } | null = { owner: "member-a", signature: "a" };
+  let deliver!: (response: Response) => void;
+  const full = summaryTask("task-1", "task-v1:r1", { details: "Member A's context" }) as Record<string, unknown>;
+  delete full.omitted;
+  let reads = 0;
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("task-1", "task-v1:r1")], pipelines: [], flows: [], workflows: [] }),
+    tasks: () => {
+      reads++;
+      if (reads === 1) return Response.json({ tasks: [full] });
+      if (reads === 2) return new Promise<Response>(resolve => { deliver = resolve; });
+      return Response.json({ tasks: [{ ...full, details: "Member C's context" }] });
+    },
+  }, () => owner);
+  try {
+    cache.refreshCreationAuthority();
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("task-1")).toBe(true);
+    expect(cache.read().tasks[0]?.details).toBe("Member A's context");
+    owner = { owner: "member-b", signature: "b" };
+    cache.refreshCreationAuthority();
+    expect(cache.read().tasks).toEqual([]);
+    await cache.revalidate();
+    expect(cache.read().tasks[0]!.details).toBeUndefined();
+    const late = cache.readTaskRecord("task-1");
+    owner = { owner: "member-c", signature: "c" };
+    cache.refreshCreationAuthority();
+    await cache.revalidate();
+    const current = cache.readTaskRecord("task-1");
+    expect(current).not.toBe(late);
+    expect(await current).toBe(true);
+    deliver(Response.json({ tasks: [full] }));
+    expect(await late).toBe(false);
+    expect(cache.read().tasks[0]?.details).toBe("Member C's context");
+  } finally { cache.dispose(); }
+});
+
+test("the board window is normalized beside the summary and a malformed one omits nothing", async () => {
+  let window: unknown = { retainedAt: "2030-01-01T00:00:00.000Z", textClip: 600, omitted: { "project-a": { tasks: 3 }, broken: { tasks: -1 } } };
+  const { cache } = summaryCache({ summary: () => ({ files: [], tasks: [], pipelines: [], flows: [], workflows: [], boardWindow: window }) });
+  try {
+    await cache.revalidate();
+    expect(cache.read().boardWindow).toEqual({ retainedAt: "2030-01-01T00:00:00.000Z", textClip: 600, omitted: { "project-a": { tasks: 3 } } });
+    window = { retainedAt: "never", textClip: 600, omitted: {} };
+    await cache.revalidate();
+    expect(cache.read().boardWindow).toBeUndefined();
+  } finally { cache.dispose(); }
+});
+
+test("an omitted task follows the catalog project and expires on replacement, deletion and revoked scope", async () => {
+  let allowed = true;
+  const full = (revision: string) => ({ ...summaryTask("old", revision), omitted: undefined, details: revision, project: "source" });
+  let response = () => Promise.resolve(Response.json({ tasks: [full("v1")] }));
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [], pipelines: [], projectAliases: { source: "target" },
+      boardWindow: { retainedAt: "2030-02-01T00:00:00Z", textClip: 600, omitted: allowed ? { target: { tasks: 1 } } : {} } }),
+    tasks: () => response(),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    expect(cache.read().tasks[0]?.project).toBe("target");
+    expect(cache.readBoardWindow()?.omitted.target?.tasks).toBe(0);
+    response = async () => Response.json({ tasks: [full("v2")] });
+    cache.applyTask({ ...full("v2"), project: "target" } as BoardTask);
+    await cache.revalidate();
+    await settled();
+    expect(cache.read().tasks).toMatchObject([{ revision: "v2", project: "target" }]);
+    response = async () => Response.json({ tasks: [] });
+    await cache.revalidate();
+    await settled();
+    expect(cache.read().tasks).toEqual([]);
+    expect(await cache.readTaskRecord("old")).toBe("missing");
+    let release!: (answer: Response) => void;
+    response = () => new Promise(resolve => { release = resolve; });
+    const pending = cache.readTaskRecord("old");
+    allowed = false;
+    await cache.revalidate();
+    release(Response.json({ tasks: [full("v1")] }));
+    // Its project left the catalog while the read was out: nothing to show.
+    // The server still answers the task, so this is told apart from its answer
+    // that the id is no task: a caller that would try another id next must not.
+    expect(await pending).toBe("withheld");
+    response = async () => Response.json({ tasks: [full("v2")] });
+    expect(await cache.readTaskRecord("old")).toBe("withheld");
+    expect(cache.read().tasks).toEqual([]);
+    // No task by that id any more: the server's own answer.
+    response = async () => Response.json({ tasks: [] });
+    expect(await cache.readTaskRecord("old")).toBe("missing");
+  } finally { cache.dispose(); }
+});
+
+test("opening a task keeps reconciled and appended assignments in their projected positions", async () => {
+  const assignment = (conversationId: string, state: TaskAssignment["state"] = "linked"): TaskAssignment => ({
+    conversationId, state, path: null, panePid: null, error: null, at: "2030-01-01T00:00:00Z",
+  });
+  const projected = [assignment("successor"), assignment("handoff", "handoff")];
+  const history = assignment("history");
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("task", "r", { assignments: projected,
+      omitted: { details: true, assignments: 1, positions: [0, 2] } })] }),
+    tasks: () => Response.json({ tasks: [summaryTask("task", "r", { omitted: undefined, details: "Body",
+      assignments: [assignment("retired"), history] })] }),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("task")).toBe(true);
+    expect(cache.read().tasks[0]?.assignments).toEqual([projected[0], history, projected[1]]);
+  } finally { cache.dispose(); }
+});
+
+test("33 lane reads settle at capacity, retain routing and restore attempt content by identity", async () => {
+  const lanes = Array.from({ length: 33 }, (_, index) => ({
+    ...summaryLane("lane-" + index, "r"), restored: true, attentionRoute: { owner: "seat" },
+    runs: [{ stageId: "build", attempts: [{ n: 2, agentPath: "current" }] }],
+  }));
+  const { cache, requests } = summaryCache({
+    summary: () => ({ files: [], pipelines: lanes }),
+    pipeline: url => Response.json({ revision: "r", pipeline: {
+      ...creationPipeline(url.split("/").at(-1)!), runs: [{ stageId: "build", attempts: [{ n: 2, agentPath: "old", output: "Body" }] }],
+    } }),
+  });
+  try {
+    await cache.revalidate();
+    await Promise.all(lanes.map(lane => cache.readPipelineRecord(lane.id)));
+    const partial = cache.read().pipelines.filter(row => row.omitted);
+    expect(partial).toHaveLength(1);
+    expect(await cache.readPipelineRecord(partial[0]!.id)).toBe(false);
+    expect(requests.filter(url => url.startsWith("/api/pipelines/"))).toHaveLength(33);
+    expect(await cache.readPipelineRecord(partial[0]!.id, true)).toBe(true);
+    expect(cache.read().pipelines.find(row => row.id === partial[0]!.id)).toMatchObject({
+      restored: true, attentionRoute: { owner: "seat" },
+      runs: [{ stageId: "build", attempts: [{ n: 2, agentPath: "current", output: "Body" }] }],
+    });
+  } finally { cache.dispose(); }
+});
+
+test("a full read of a carried task or lane that is never answered fails at the shared deadline and Retry sends a new request", async () => {
+  /* The read deadline, fired by hand. */
+  const originalSetTimeout = globalThis.setTimeout;
+  const deadlines: Array<() => void> = [];
+  globalThis.setTimeout = ((run: () => void, ms?: number) => {
+    if (ms === TASK_READ_TIMEOUT_MS) { deadlines.push(run); return 0 as unknown as ReturnType<typeof setTimeout>; }
+    return originalSetTimeout(run, ms);
+  }) as typeof setTimeout;
+  const full = { ...summaryTask("task", "task-v1:r1", { details: "Body" }), omitted: undefined };
+  const signals: Record<string, AbortSignal[]> = { task: [], lane: [] };
+  let answers = false;
+  const cache = createFilesClientCache(async (url, init) => {
+    if (url.startsWith("/api/files")) return Response.json({ files: [], tasks: [summaryTask("task", "task-v1:r1")], pipelines: [summaryLane("lane", "lane-r1")] }, { headers: { ETag: '"board"' } });
+    const kind = url.startsWith("/api/tasks") ? "task" : "lane";
+    signals[kind]!.push(init!.signal!);
+    if (!answers) {
+      // Headers for the lane, then a body that never ends; nothing at all for the task.
+      if (kind === "lane") return new Response(new ReadableStream({ start() {} }), { headers: { "content-type": "application/json" } });
+      return new Promise<Response>(() => {});
+    }
+    return kind === "task" ? Response.json({ tasks: [full] }) : Response.json({ revision: "lane-r1", pipeline: creationPipeline("lane") });
+  });
+  try {
+    await cache.revalidate();
+    const settledReads = { task: null as unknown, lane: null as unknown };
+    const task = cache.readTaskRecord("task");
+    const lane = cache.readPipelineRecord("lane");
+    void task.then(ok => { settledReads.task = ok; });
+    void lane.then(ok => { settledReads.lane = ok; });
+    await settled();
+    // A second opening of the same record joins the read in flight.
+    expect(cache.readTaskRecord("task")).toBe(task);
+    expect(cache.readPipelineRecord("lane")).toBe(lane);
+    expect(settledReads).toEqual({ task: null, lane: null });
+    expect(deadlines).toHaveLength(2);
+    expect([signals.task!.length, signals.lane!.length]).toEqual([1, 1]);
+    expect([signals.task![0]!.aborted, signals.lane![0]!.aborted]).toEqual([false, false]);
+    for (const fire of deadlines.splice(0)) fire();
+    expect(await task).toBe(false);
+    expect(await lane).toBe(false);
+    expect([signals.task![0]!.aborted, signals.lane![0]!.aborted]).toEqual([true, true]);
+    expect(cache.read().tasks[0]?.omitted).toEqual({ details: true });
+    expect(cache.read().pipelines[0]?.omitted).toEqual({ texts: true });
+    // Retry is a new request, and its answer is shown.
+    answers = true;
+    expect(await cache.readTaskRecord("task", true)).toBe(true);
+    expect(await cache.readPipelineRecord("lane", true)).toBe(true);
+    expect([signals.task!.length, signals.lane!.length]).toEqual([2, 2]);
+    expect(cache.read().tasks[0]?.details).toBe("Body");
+    expect(cache.read().pipelines[0]?.omitted).toBeUndefined();
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    cache.dispose();
+  }
+});
+
+/** Let every read already answered run its course. */
+const settled = async () => { for (let turn = 0; turn < 40; turn++) await Promise.resolve(); };
+
+/* An older task opened by id has no catalog row (docs/design/board-cold-load-summary.md). */
+const OLD_LINKS = { links: [{ key: "owner/repo#7", kind: "issue", repository: "owner/repo", number: 7, url: "https://example.test/7", source: "manual", via: ["manual"], state: null, checkedAt: null }], noPr: false };
+function olderBoard(unrelated: () => string) {
+  const old = { ...summaryTask("old", "task-v1:old", { details: "Body" }), omitted: undefined };
+  const state = { set: "0000000000000001", answer: (): Promise<Response> => Promise.resolve(Response.json({ tasks: [old], workLinks: { old: OLD_LINKS } })) };
+  const { cache, requests } = summaryCache({
+    summary: () => ({ files: [], tasks: [], pipelines: [], flows: [], workflows: [], projectDisplayNames: { unrelated: unrelated() },
+      boardWindow: { retainedAt: "2030-02-01T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 1, set: state.set } } } }),
+    tasks: () => state.answer(),
+  });
+  return { cache, requests, state, old };
+}
+
+test("an in-flight older-task read survives unrelated catalog updates and issues no second request", async () => {
+  let title = "one";
+  const { cache, requests, state } = olderBoard(() => title);
+  try {
+    await cache.revalidate();
+    let release!: (answer: Response) => void;
+    state.answer = () => new Promise(resolve => { release = resolve; });
+    const first = cache.readTaskRecord("old");
+    title = "two";
+    await cache.revalidate();
+    const second = cache.readTaskRecord("old");
+    title = "three";
+    await cache.revalidate();
+    expect(requests.filter(url => url.startsWith("/api/tasks"))).toHaveLength(1);
+    state.answer = () => Promise.resolve(Response.json({ tasks: [{ ...summaryTask("old", "task-v1:old", { details: "Body" }), omitted: undefined }] }));
+    release(Response.json({ tasks: [{ ...summaryTask("old", "task-v1:old", { details: "Body" }), omitted: undefined }], workLinks: { old: OLD_LINKS } }));
+    expect(await first).toBe(true);
+    expect(await second).toBe(true);
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["old"]);
+    expect(cache.read().workLinks.tasks.old).toEqual(OLD_LINKS as never);
+    // The catalog moved while it was out: one follow-up check, never an overlapping one.
+    await Promise.resolve(); await Promise.resolve();
+    expect(requests.filter(url => url.startsWith("/api/tasks")).length).toBeLessThanOrEqual(2);
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["old"]);
+  } finally { cache.dispose(); }
+});
+
+test("an open older task stays through unrelated updates, follows a replacement and leaves on a deletion or revocation", async () => {
+  let title = "one";
+  const { cache, requests, state, old } = olderBoard(() => title);
+  const reads = () => requests.filter(url => url.startsWith("/api/tasks")).length;
+  const settle = settled;
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    // An unrelated change: the open record stays while one check runs.
+    let release!: (answer: Response) => void;
+    state.answer = () => new Promise(resolve => { release = resolve; });
+    title = "two";
+    await cache.revalidate();
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["old"]);
+    expect(cache.read().workLinks.tasks.old).toBeDefined();
+    title = "three";
+    state.set = "0000000000000002";
+    await cache.revalidate();
+    expect(reads()).toBe(2);
+    const replaced = { tasks: [{ ...old, revision: "task-v1:replaced", details: "New body" }], workLinks: {} };
+    state.answer = () => Promise.resolve(Response.json(replaced));
+    release(Response.json(replaced));
+    await settle();
+    expect(reads()).toBe(3);
+    // A replacement revision replaces the record, one more check follows for the update that arrived meanwhile.
+    expect(cache.read().tasks[0]?.details).toBe("New body");
+    expect(cache.read().workLinks.tasks.old).toBeUndefined();
+    // A failed check after an update elsewhere proves nothing.
+    state.answer = () => Promise.resolve(new Response("busy", { status: 503 }));
+    title = "four";
+    await cache.revalidate();
+    await settle();
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["old"]);
+    // An authoritative answer without the task removes it.
+    state.answer = () => Promise.resolve(Response.json({ tasks: [] }));
+    title = "five";
+    await cache.revalidate();
+    await settle();
+    expect(cache.read().tasks).toEqual([]);
+  } finally { cache.dispose(); }
+});
+
+test("an older-task read held while its project's set moves is asked again before anything is drawn", async () => {
+  const { cache, requests, state, old } = olderBoard(() => "same");
+  const reads = () => requests.filter(url => url.startsWith("/api/tasks")).length;
+  for (const outcome of ["gone", "refused", "unavailable", "replaced"] as const) {
+    let release!: (answer: Response) => void;
+    state.answer = () => new Promise(resolve => { release = resolve; });
+    await cache.revalidate();
+    const before = reads();
+    const first = cache.readTaskRecord("old");
+    const second = cache.readTaskRecord("old");
+    const sent = release;
+    state.set = `moved-${outcome}`;
+    await cache.revalidate();
+    sent(Response.json({ tasks: [old], workLinks: { old: OLD_LINKS } }));
+    await settled();
+    // The answer that preceded the move draws nothing while the next one is out.
+    expect(cache.read().tasks).toEqual([]);
+    expect(reads()).toBe(before + 2);
+    release(outcome === "gone" ? Response.json({ tasks: [] })
+      : outcome === "refused" ? new Response("refused", { status: 403 })
+      : outcome === "unavailable" ? new Response("busy", { status: 503 })
+      : Response.json({ tasks: [{ ...old, revision: "task-v1:next", details: "Next body" }] }));
+    expect(await first).toBe(outcome === "gone" ? "missing" : outcome === "replaced");
+    expect(await second).toBe(await first);
+    expect(cache.read().tasks.map(task => task.details)).toEqual(outcome === "replaced" ? ["Next body"] : []);
+    expect(reads()).toBe(before + 2);
+  }
+  cache.dispose();
+});
+
+test("an older task whose project's set keeps moving under its read ends unread after a bounded number of requests", async () => {
+  const { cache, requests, state, old } = olderBoard(() => "same");
+  try {
+    await cache.revalidate();
+    let move = 0;
+    state.answer = async () => {
+      state.set = `move-${++move}`;
+      await cache.revalidate();
+      return Response.json({ tasks: [old] });
+    };
+    expect(await cache.readTaskRecord("old")).toBe(false);
+    expect(cache.read().tasks).toEqual([]);
+    expect(requests.filter(url => url.startsWith("/api/tasks"))).toHaveLength(3);
+  } finally { cache.dispose(); }
+});
+
+test("a check that fails after the open task's set moved closes the record, and one that a move overtakes confirms nothing", async () => {
+  const { cache, state, old } = olderBoard(() => "same");
+  const open = () => cache.read().tasks.map(task => task.id);
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    state.answer = () => Promise.resolve(new Response("busy", { status: 503 }));
+    state.set = "moved";
+    await cache.revalidate();
+    await settled();
+    expect(open()).toEqual([]);
+    expect(cache.read().workLinks.tasks.old).toBeUndefined();
+
+    state.answer = () => Promise.resolve(Response.json({ tasks: [old] }));
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    const releases: Array<(answer: Response) => void> = [];
+    state.answer = () => new Promise(resolve => { releases.push(resolve); });
+    state.set = "moved-again";
+    await cache.revalidate();
+    state.set = "moved-once-more";
+    await cache.revalidate();
+    releases.shift()!(Response.json({ tasks: [old] }));
+    await settled();
+    expect(releases).toHaveLength(1);
+    releases.shift()!(new Response("busy", { status: 503 }));
+    await settled();
+    expect(open()).toEqual([]);
+  } finally { cache.dispose(); }
+});
+
+/* The catalog replaced the project's omitted set and kept its count (one older
+   task left the reader's reach as another joined). What an opened record
+   showed before that is not shown again until a current read confirms it. */
+for (const scope of ["global", "pinned"] as const) {
+  for (const outcome of ["confirmed", "replaced", "gone", "refused", "unavailable", "stalled"] as const) {
+    test(`an open older task and its links leave the ${scope} scope when its set is replaced, and a check that ends ${outcome} decides`, async () => {
+      const { cache, requests, state, old } = olderBoard(() => "same");
+      const pin = scope === "pinned" ? "/sessions/synthetic.jsonl" : null;
+      const reads = () => requests.filter(url => url.startsWith("/api/tasks")).length;
+      const shown = () => [null, "/sessions/synthetic.jsonl"].map(path => {
+        const data = cache.readScope(path);
+        return [data.tasks.map(task => [task.id, task.details]), Boolean(data.workLinks.tasks.old)];
+      });
+      const open = [[["old", "Body"]], true];
+      const closed = [[], false];
+      const published: Array<[string[], boolean]> = [];
+      const originalSetTimeout = globalThis.setTimeout;
+      try {
+        await cache.revalidate();
+        await cache.revalidate(pin);
+        expect(await cache.readTaskRecord("old")).toBe(true);
+        await settled();
+        expect(shown()).toEqual([open, open]);
+        const before = reads();
+        let release!: (answer: Response) => void;
+        state.answer = () => new Promise(resolve => { release = resolve; });
+        if (outcome === "stalled") {
+          /* The read deadline, fired by hand: the request never answers. */
+          const deadlines: Array<() => void> = [];
+          globalThis.setTimeout = ((run: () => void, ms?: number) => {
+            if (ms === TASK_READ_TIMEOUT_MS) { deadlines.push(run); return 0 as unknown as ReturnType<typeof setTimeout>; }
+            return originalSetTimeout(run, ms);
+          }) as typeof setTimeout;
+          state.answer = () => new Promise(() => {});
+          release = () => { expect(deadlines).toHaveLength(1); for (const fire of deadlines.splice(0)) fire(); };
+        }
+        const stop = cache.subscribe(data => published.push([data.tasks.map(task => task.id), Boolean(data.workLinks.tasks.old)]), pin);
+        state.set = "0000000000000002";
+        await cache.revalidate(pin);
+        // The publish of the accepted catalog already carries neither, in either scope.
+        expect(published.at(-1)).toEqual([[], false]);
+        expect(shown()).toEqual([closed, closed]);
+        expect(cache.read().tasks).toEqual([]);
+        expect(reads()).toBe(before + 1);
+        // However long the check takes, and through further unrelated publishes.
+        await settled();
+        cache.applyTask({ ...old, id: "other", project: "project-b" } as unknown as BoardTask, false);
+        cache.revertTask("other");
+        expect(shown()).toEqual([closed, closed]);
+        expect(published.every(([tasks, links]) => !tasks.includes("old") && !links)).toBe(true);
+        const next = { ...old, revision: "task-v1:next", details: "Next body" };
+        state.answer = () => Promise.resolve(Response.json({ tasks: [outcome === "replaced" ? next : old], workLinks: { old: OLD_LINKS } }));
+        release(outcome === "confirmed" ? Response.json({ tasks: [old], workLinks: { old: OLD_LINKS } })
+          : outcome === "replaced" ? Response.json({ tasks: [next], workLinks: { old: OLD_LINKS } })
+          : outcome === "gone" ? Response.json({ tasks: [] })
+          : outcome === "refused" ? new Response("refused", { status: 403 })
+          : new Response("busy", { status: 503 }));
+        await settled();
+        const after = outcome === "confirmed" ? open : outcome === "replaced" ? [[["old", "Next body"]], true] : closed;
+        expect(shown()).toEqual([after, after]);
+        expect(published.at(-1)).toEqual(after === closed ? [[], false] : [["old"], true]);
+        // One check decided it: nothing is asked twice.
+        expect(reads()).toBe(before + 1);
+        stop();
+      } finally {
+        globalThis.setTimeout = originalSetTimeout;
+        cache.dispose();
+      }
+    });
+  }
+}
+
+test("a catalog that sends no fingerprint of its omitted set fences an open older task on every accepted body", async () => {
+  const old = { ...summaryTask("old", "task-v1:old", { details: "Body" }), omitted: undefined };
+  let answer = (): Promise<Response> => Promise.resolve(Response.json({ tasks: [old], workLinks: { old: OLD_LINKS } }));
+  let title = "one";
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [], pipelines: [], flows: [], workflows: [], projectDisplayNames: { unrelated: title },
+      boardWindow: { retainedAt: "2030-02-01T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 1 } } } }),
+    tasks: () => answer(),
+  });
+  const shown = () => [cache.read().tasks.map(task => task.id), Boolean(cache.read().workLinks.tasks.old)];
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    expect(shown()).toEqual([["old"], true]);
+    let release!: (answer: Response) => void;
+    answer = () => new Promise(resolve => { release = resolve; });
+    title = "two";
+    await cache.revalidate();
+    // The same count proves nothing about which tasks it counts.
+    expect(shown()).toEqual([[], false]);
+    release(Response.json({ tasks: [old], workLinks: { old: OLD_LINKS } }));
+    await settled();
+    expect(shown()).toEqual([["old"], true]);
+  } finally { cache.dispose(); }
+});
+
+test("an older task its confirmed write moved to another project waits for a current answer there", async () => {
+  const { cache, state, old } = olderBoard(() => "same");
+  const moved = { ...old, project: "project-b", revision: "task-v1:moved", updatedAt: "2030-01-03T00:00:00Z" } as unknown as BoardTask;
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    let release!: (answer: Response) => void;
+    state.answer = () => new Promise(resolve => { release = resolve; });
+    cache.acceptTaskEcho(moved);
+    // Its answer was read under project-a's set; project-b's has not confirmed it.
+    expect(cache.read().tasks).toEqual([]);
+    release(Response.json({ tasks: [] }));
+    await settled();
+    expect(cache.read().tasks).toEqual([]);
+    expect(cache.read().workLinks.tasks.old).toBeUndefined();
+  } finally { cache.dispose(); }
+});
+
+test("the publish that shows an older task already carries its links in both scopes", async () => {
+  const { cache } = olderBoard(() => "same");
+  const seen: Array<[boolean, boolean, boolean]> = [];
+  const note = (data: FilesData) => { if (data.tasks.some(task => task.id === "old")) seen.push([data === cache.readScope(), Boolean(data.workLinks.tasks.old), Boolean(cache.readScope().workLinks.tasks.old)]); };
+  try {
+    await cache.revalidate();
+    const stop = cache.subscribe(note);
+    cache.watch(() => { note(cache.read()); note(cache.readScope()); });
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every(([, links, scoped]) => links && scoped)).toBe(true);
+    expect(cache.readScope().workLinks).toBe(cache.readScope().workLinks);
+    stop?.();
+  } finally { cache.dispose(); }
+});
+
+test("a saved edit updates the opened older task in place and an earlier check cannot undo it", async () => {
+  const { cache, state, old } = olderBoard(() => "same");
+  const row = () => cache.read().tasks.find(task => task.id === "old");
+  const history = [{ conversationId: "conversation-1", state: "linked" }];
+  const saved = { ...old, assignments: history, details: "Edited body", revision: "task-v1:edited", updatedAt: "2030-01-03T00:00:00Z" } as unknown as BoardTask;
+  try {
+    await cache.revalidate();
+    state.answer = () => Promise.resolve(Response.json({ tasks: [{ ...old, assignments: history }], workLinks: { old: OLD_LINKS } }));
+    expect(await cache.readTaskRecord("old")).toBe(true);
+    let release!: (answer: Response) => void;
+    state.answer = () => new Promise(resolve => { release = resolve; });
+    await cache.revalidate();
+    const early = release;
+    cache.acceptTaskEcho(saved);
+    expect(row()).toMatchObject({ details: "Edited body", assignments: history });
+    expect(cache.read().workLinks.tasks.old).toEqual(OLD_LINKS as never);
+    early(Response.json({ tasks: [{ ...old, assignments: history }], workLinks: { old: OLD_LINKS } }));
+    await settled();
+    expect(row()).toMatchObject({ details: "Edited body" });
+    release(Response.json({ tasks: [saved], workLinks: { old: OLD_LINKS } }));
+    await settled();
+    expect(row()).toMatchObject({ details: "Edited body", assignments: history });
+    expect(cache.read().workLinks.tasks.old).toEqual(OLD_LINKS as never);
+    // An echo older than the record, and one of a task nobody opened, change nothing.
+    cache.acceptTaskEcho(old as unknown as BoardTask);
+    cache.acceptTaskEcho({ ...saved, id: "unopened" });
+    expect(cache.read().tasks.map(task => [task.id, task.details])).toEqual([["old", "Edited body"]]);
+  } finally { cache.dispose(); }
 });

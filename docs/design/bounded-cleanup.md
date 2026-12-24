@@ -52,6 +52,17 @@ whole file within its request, which ends within the worker's 60-second cap,
 so an hour leaves sixty such windows. `LLV_TEMP_SWEEP=off` and `dry-run`
 apply to it too.
 
+Bodies normally travel through memory instead: the same names, in
+`/dev/shm/delegatus-files-<uid>-<hash of the results directory>`
+(`src/lib/scanner/filesResponseHandover.ts`). The state directory takes over
+for a body when there is no tmpfs, less than 1 GiB of memory is available, the
+directory would pass 512 MiB, or the write fails. Memory is not left to the
+hourly pass alone: the Viewer removes a stopped worker's files as the worker
+goes, a worker whose Viewer died removes both processes' files, and every write
+first removes files over 60 seconds old whose writer is proven gone. The hourly
+pass covers the memory directory with the same guards and reports both
+directories together.
+
 Nothing in `steps.ts` or `package.ts` deletes a build cache or a release.
 `package.ts` creates `releasesDir/npm-<version>` containers (`:81`) that no
 path ever removes.
