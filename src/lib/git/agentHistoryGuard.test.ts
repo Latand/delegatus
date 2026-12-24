@@ -905,6 +905,29 @@ test("only naming HEAD in a repository being created passes unchecked", () => {
   } finally { f.close(); }
 });
 
+/* Git 2.46 added `symref-update`; an older Git here still covers it through the hook. */
+test.each([["a branch", false], ["a detached HEAD", true]] as const)("pointing %s at an older branch cannot drop another author's commits", (_name, detached) => {
+  const f = fixture();
+  try {
+    f.ok(["branch", "old"]);
+    const other = { ...f.machine, GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z",
+      GIT_AUTHOR_NAME: "Fixture Author", GIT_AUTHOR_EMAIL: ["fixture", "example.invalid"].join("@") };
+    f.ok(["commit", "--allow-empty", "-m", "second"], other);
+    f.ok(["commit", "--allow-empty", "-m", "third"], other);
+    if (detached) f.ok(["checkout", "-q", "--detach"]);
+    const tip = f.ok(["rev-parse", "HEAD"]);
+    const ref = detached ? "HEAD" : "refs/heads/main";
+    const result = hook(f, "prepared", `${tip} ref:refs/heads/old ${ref}\n`, f.root, path.join(f.root, ".git"));
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain("refusing to rewrite a commit");
+    const update = Bun.spawnSync(["git", "update-ref", "--no-deref", "--stdin"], { cwd: f.root, env: f.env,
+      stdin: Buffer.from(`symref-update ${ref} refs/heads/old oid ${tip}\n`), stdout: "pipe", stderr: "pipe" });
+    expect(update.exitCode).not.toBe(0);
+    expect(f.ok(["rev-parse", ref])).toBe(tip);
+    expect(f.ok(["rev-list", "--count", ref])).toBe("3");
+  } finally { f.close(); }
+});
+
 test("leaving a detached HEAD for a branch is not a history rewrite", () => {
   const f = fixture();
   try {

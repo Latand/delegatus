@@ -282,8 +282,9 @@ if [ "$hook" = reference-transaction ]; then
   if [ "\${1:-}" = prepared ]; then
     hook_parent=$PPID
     printf '%s\\n' "$input" | while read -r old new ref; do
-      # A symbolic value names a branch and creates no commit.
-      case "$new" in ref:*) continue ;; esac
+      # Only a repository still being created takes a symbolic value unchecked.
+      # Elsewhere it can point a branch at an older tip and drop commits.
+      [ -z "$unfinished_git_dir" ] || continue
       case "$ref" in
         refs/heads/*) ;;
         HEAD) git symbolic-ref -q HEAD >/dev/null && continue ;;
