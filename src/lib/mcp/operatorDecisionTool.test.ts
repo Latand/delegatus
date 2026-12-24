@@ -117,7 +117,7 @@ test("the lines around the operator's words from Telegram are refused, and the w
   for (const quote of ["its media is not supported", "Operator reply from Telegram", "bridge ref=7"]) {
     expect(await call({ quote })).toMatchObject({ ok: false, code: "quote_agent_authored" });
   }
-  say(seat, "bridge_d_telegram_dm_task_0", relayTaskBody("task-one", "Rebuild the index tonight."));
+  say(seat, "bridge_d_telegram_dm_task_0", relayTaskBody("task-one", "Rebuild the index tonight.", "owner"));
   expect(await call({ quote: "Work on the existing board task" })).toMatchObject({ ok: false, code: "quote_agent_authored" });
   expect(rows()).toEqual([]);
   say(seat, "bridge_d_telegram_words_0", telegramReplyBody("Ship it on Friday.\nNot earlier.", 8));

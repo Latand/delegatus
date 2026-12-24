@@ -676,7 +676,7 @@ test("an old restriction and a fresh order hold on urgent wakes: whole when new,
     holds(first);
     const count = readOrdersInForce(DESTINATION, options.now!).length;
     expect(first.match(/^- o_/gmu)).toHaveLength(count);
-    const line = `Operator's orders in force: ${count}, list `;
+    const line = `Orders in force: ${count}, list `;
     expect(first).toContain(line);
 
     // Shown already: the number and the version alone.

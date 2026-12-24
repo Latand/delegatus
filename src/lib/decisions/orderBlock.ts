@@ -45,8 +45,8 @@ export const orderLines = (orders: readonly OperatorOrder[]): string[] =>
 export const orderListVersion = (orders: readonly OperatorOrder[]): string =>
   createHash("sha256").update(orderLines(orders).join("\n")).digest("hex").slice(0, 8);
 
-const HEAD = "## Orders of the operator in force when this session started";
-export const ORDER_RULES = "They stand above the standing note and learned rules, and no lesson ends one. Of two orders on one subject the narrower or time-limited one applies where it reaches; the wider one holds everywhere else and again afterwards.";
+const HEAD = "## Orders in force when this session started: the operator's, and a member's where the line says so";
+export const ORDER_RULES = "They stand above the standing note and learned rules, and no lesson ends one. A member's order never loosens or replaces an order of the operator, whatever its reach or term: where they conflict, the operator's applies. Otherwise, of two orders on one subject the narrower or time-limited one applies where it reaches; the wider one holds everywhere else and again afterwards.";
 const RECORD = "Record a new order with record_operator_decision, field order; name in ends the orders and note lines the operator's words end.";
 const READ = "seat_tick_settings verbose:true lists every order in force now as operatorOrders";
 /** Said at a start and in a wake whose list could not be read. */

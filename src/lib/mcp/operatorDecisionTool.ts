@@ -6,7 +6,7 @@ import { statePath } from "@/lib/configDir";
 import { ChatDecisionRefusal, findQuotedMessage, recordChatDecision, type AgentText } from "@/lib/decisions/chatDecision";
 import { orderBound } from "@/lib/decisions/orderBlock";
 import { openOrderTasks, orderTask, readOrdersInForce } from "@/lib/decisions/orderReads";
-import { clipped, mayEnd, noteLineId, orderTerms, orderText, ordersReadable, recordOrder, sameSubject, type OrderRecord, type OrderRequest, type OrderTerms, type OperatorOrder } from "@/lib/decisions/orders";
+import { clipped, mayEnd, noteLineId, operatorHolds, orderTerms, orderText, ordersReadable, recordOrder, sameSubject, type OrderRecord, type OrderRequest, type OrderTerms, type OperatorOrder } from "@/lib/decisions/orders";
 import { readSeatTickSettings, readSeatTickSettingsFile, removeSeatNoteLines, seatNotesIn, type SeatTickSettingsActor } from "@/lib/monitor/seatTickSettings";
 import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
 import { canonicalProject } from "@/lib/projects/aliases";
@@ -101,7 +101,7 @@ function noteLines(project: string, everywhere: boolean, reaches: (project: stri
   return notes.flatMap(([owner, note]) => (note?.split("\n") ?? []).filter(line => line.trim()).map(line => ({ id: noteLineId(owner, line), project: owner, line })));
 }
 
-function relatedTo(own: OperatorOrder | null, terms: OrderTerms | null, words: string, orders: readonly OperatorOrder[], notes: readonly NoteLine[]) {
+function relatedTo(own: OperatorOrder | null, terms: OrderTerms | null, givenBy: OperatorOrder["givenBy"], words: string, orders: readonly OperatorOrder[], notes: readonly NoteLine[]) {
   const ranked = <T,>(items: readonly T[], text: (item: T) => string) => items.map((item, index) => ({ item, index, score: sameSubject(words, text(item)) }))
     .filter(entry => entry.score > 0).sort((a, b) => b.score - a.score || a.index - b.index).map(entry => entry.item);
   const others = orders.filter(order => order.id !== own?.id);
@@ -111,7 +111,7 @@ function relatedTo(own: OperatorOrder | null, terms: OrderTerms | null, words: s
   const lines = ranked(endable, note => note.line);
   return {
     orders: matching.slice(0, RELATED_LIMIT).map(order => ({ id: order.id, scope: order.scope, ...(order.taskId ? { taskId: order.taskId } : {}), term: order.term, ...(order.until ? { until: order.until } : {}),
-      givenAt: order.givenAt, order: clipped(`${order.question} ${order.decision}`, LINE_LIMIT), ...(terms && !mayEnd(terms, order) ? { holdsOn: true } : {}) })),
+      givenAt: order.givenAt, order: clipped(`${order.question} ${order.decision}`, LINE_LIMIT), ...(operatorHolds(order, givenBy) || (terms && !mayEnd(terms, order)) ? { holdsOn: true } : {}) })),
     noteLines: lines.slice(0, RELATED_LIMIT).map(note => ({ id: note.id, ...(terms?.scope === "machine" ? { project: note.project } : {}), line: clipped(note.line, LINE_LIMIT) })),
     notShown: { orders: others.length - Math.min(matching.length, RELATED_LIMIT), noteLines: endable.length - Math.min(lines.length, RELATED_LIMIT) },
   };
@@ -139,6 +139,8 @@ export function recordOperatorDecisionBinding(ports: OperatorDecisionPorts): Mcp
       const store = existingTeamStore();
       const author = store?.messageAuthors([message.clientMessageId]).get(message.clientMessageId);
       const answeredBy = author ? "member" : "operator";
+      // The installation's owner signs in as a member; their words are the operator's.
+      const givenBy = () => author && store?.member(author.memberId)?.role !== "owner" ? "member" : "operator";
       const filename = statePath("state.sqlite");
       if (!fs.existsSync(filename)) throw new ChatDecisionRefusal("decisions_table_unavailable", "Delegatus has not prepared the decisions table yet; retry shortly");
       const request = args.order as OrderRequest | undefined;
@@ -154,8 +156,7 @@ export function recordOperatorDecisionBinding(ports: OperatorDecisionPorts): Mcp
           options: args.options as string[] | undefined, recommendation: optional(args.recommendation), comment: optional(args.comment), replaces: optional(args.replaces),
           separateFrom: args.separateFrom as string[] | undefined }, recordedAt);
         const order: OrderRecord = readable ? recordOrder(db, { decisionId: recorded.decisionId, terms, ends: ends.filter(id => !id.startsWith("note:")),
-          // The installation's owner signs in as a member; their words are the operator's.
-          givenBy: author && store?.member(author.memberId)?.role !== "owner" ? "member" : "operator", recordedAt, endedNotes, reaches: seat.reaches }) : { order: null, ended: [] };
+          givenBy: givenBy(), recordedAt, endedNotes, reaches: seat.reaches }) : { order: null, ended: [] };
         withinBound?.();
         return { recorded, order };
       };
@@ -167,7 +168,7 @@ export function recordOperatorDecisionBinding(ports: OperatorDecisionPorts): Mcp
       const answer = { ...recorded, project, message: { conversationId, messageRef: message.messageRef, at: message.at } };
       if (!request && !ends.length) return { ...answer, order: null, ...(order.ended.length ? { ended: order.ended } : {}), next: "Recorded as a settled decision; the next seat does not start with it. When the operator meant it to hold for later work too, call again with order." };
       const inForce = readOrdersInForce(project);
-      const related = relatedTo(inForce.find(held => held.id === order.order?.id) ?? null, terms, [args.question, args.decision, args.comment, message.quote].filter(Boolean).join("\n"),
+      const related = relatedTo(inForce.find(held => held.id === order.order?.id) ?? null, terms, givenBy(), [args.question, args.decision, args.comment, message.quote].filter(Boolean).join("\n"),
         inForce, noteLines(project, terms?.scope === "machine", seat.reaches));
       const open = related.orders.some(held => !held.holdsOn) || related.noteLines.length > 0;
       return { ...answer, order: order.order, ended: [...order.ended, ...endedLineIds], related,

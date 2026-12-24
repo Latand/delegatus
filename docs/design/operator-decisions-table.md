@@ -585,8 +585,21 @@ the decision; a refusal writes nothing. An order ends by the decision's
 - `ends` without `order` lifts what it names.
 - What nobody named stays in force. Lessons, curation and the learned-memory
   switch have no path to an order.
-- A member's words give no machine order and end no order of the operator.
+- A member's words give no machine order and end no order of the operator;
+  `related` marks those `holdsOn` whatever their reach and term.
+- A member's order never loosens or replaces an order of the operator, whatever
+  its reach or term: where they conflict, the operator's applies. The start
+  block and the full list in a wake say so, and mark each member's order.
+  Otherwise, of two orders on one subject the narrower or time-limited one
+  applies where it reaches.
 - An order that ended does not return from the same message; it takes a new one.
+
+**Requests from Telegram.** A task sent in a private chat with the relay bot
+carries the operator's origin only when the installation's owner wrote it. A
+trusted requester's task is delivered as the owner relay's handoffs are, with
+an agent origin, and gives no decision and no order. Earlier releases stamped
+both alike and under one header, so a message with that header counts as
+nobody's words.
 
 **The bound is checked when an order is saved.** A seat's block holds at most
 6,000 characters. A write that leaves some seat's block above that and larger

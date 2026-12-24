@@ -86,14 +86,17 @@ export function bridgeDirectiveBody(instruction: string, trailer?: BridgeTrailer
     keeps the operator's origin. `operatorWords.ts` reads them as composed text. */
 export const TELEGRAM_REPLY_HEADER = "Operator reply from Telegram:";
 export const TELEGRAM_REPLY_WITHOUT_TEXT = "A non-text reply to this report arrived in Telegram; its media is not supported.";
-export const RELAY_TASK_HEADER = "Owner request via the Telegram relay. Work on the existing board task ";
+export const RELAY_TASK_HEADER = "Request of the installation's owner via the Telegram relay. Work on the existing board task ";
+/** The header until 2026-12-24, the same for the owner and a trusted requester: it proves neither. */
+export const UNPROVED_RELAY_TASK_HEADER = "Owner request via the Telegram relay. Work on the existing board task ";
+const REQUESTER_TASK_HEADER = "Request of a trusted requester via the Telegram relay. They are not the installation's owner; act within this project's scope. Work on the existing board task ";
 
 /** The operator's Telegram reply to a report; null for a photo or a sticker without words. */
 export function telegramReplyBody(text: string | null, ref: number): string {
   return bridgeDirectiveBody(`${TELEGRAM_REPLY_HEADER}\n\n${text ?? TELEGRAM_REPLY_WITHOUT_TEXT}`, { ref });
 }
 
-/** The owner's request from a Telegram chat, handed over with the task made for it. */
-export function relayTaskBody(taskId: string, request: string): string {
-  return bridgeDirectiveBody(`${RELAY_TASK_HEADER}${taskId}.\n\nRequest: ${JSON.stringify(request)}`);
+/** A request from a Telegram chat, handed over with the task made for it. */
+export function relayTaskBody(taskId: string, request: string, from: "owner" | "requester"): string {
+  return bridgeDirectiveBody(`${from === "owner" ? RELAY_TASK_HEADER : REQUESTER_TASK_HEADER}${taskId}.\n\nRequest: ${JSON.stringify(request)}`);
 }

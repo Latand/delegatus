@@ -36,7 +36,8 @@ export function seatTickOrders(ports: SeatOrderPorts, project: string, conversat
   try { compaction = ports.seatCompaction?.(conversationId) ?? null; }
   catch { /* Not knowing shows the list whole. */ }
   const version = orderListVersion(orders);
-  const count = `Operator's orders in force: ${orders.length}, list ${version}`;
+  const members = orders.filter(order => order.givenBy === "member").length;
+  const count = `Orders in force: ${orders.length}, list ${version}${members ? `, ${members} of them from a member and not the operator` : ""}`;
   const shown = `${version}:${compaction ?? "unknown"}`;
   if (!orders.length) return { lines: [`${count}.`], shown };
   return compaction !== null && shown === shownBefore

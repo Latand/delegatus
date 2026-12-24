@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { agentRegistry } from "@/lib/agent/registry";
+import { agentRegistry, deliveryRegistryEntriesForKey } from "@/lib/agent/registry";
 import { bridgeDirectiveId, relayTaskBody } from "@/lib/bridge/directive";
 import { statePath } from "@/lib/configDir";
 import { dispatchConversationMessage } from "@/lib/conversation/messageDispatch";
@@ -74,7 +74,9 @@ export function dmTaskTrigger(request: ExternalRelayRequest) {
   return /^\/task(?:\s|$)/iu.test(text) || createCard.test(imperative) || projectWork.test(imperative) ? trigger : null;
 }
 
-function liveScope(relay: PairedRelay, request: ExternalRelayRequest): { project: string | null; choices: boolean } | null {
+/** Null project: the installation's owner. A trusted requester has one granted project. */
+type LiveScope = { project: string | null; choices: boolean };
+function liveScope(relay: PairedRelay, request: ExternalRelayRequest): LiveScope | null {
   const { relays } = readRelayStore();
   const paired = relays.find(item => item.id === relay.id && item.credential === relay.credential);
   const target = paired?.targets.find(item => item.id === request.target_id);
@@ -235,9 +237,8 @@ async function recoverPendingDelivery(identity: string, relays: PairedRelay[], d
     };
     if (!allowed()) return;
     if (receipt.phase === "creating") writeRelayFile(file, { ...receipt, phase: "created" });
-    const instruction = relayTaskBody(taskId, requestContext.trigger.text);
     const key = bridgeDirectiveId(`telegram_dm_${identity}`, 0);
-    if (await deliver(receipt.project, key, instruction, allowed)) {
+    if (await submitTask(receipt.project, key, taskId, requestContext.trigger.text, () => liveScope(relay, request), allowed, deliver)) {
       writeRelayFile(file, { ...receipt, phase: "submitted" });
       removePendingDelivery(identity);
     }
@@ -288,6 +289,22 @@ export async function submitDirective(project: string, key: string, text: string
   });
   if (selected.result.ok) return true;
   return provedNotAdmitted(selected.result) ? false : null;
+}
+
+/** Hands the task to the seat as who asked for it: only the owner's request has
+ * the operator's origin, and it is refused when that tier is gone at admission.
+ * A retry repeats the send its key already holds, so that a new release or
+ * another tier between two attempts does not send the request twice. */
+async function submitTask(project: string, key: string, taskId: string, text: string, scope: () => LiveScope | null,
+  allowed: () => boolean, deliver = submitDirective): Promise<boolean | null> {
+  const registry = agentRegistry().readOnlySnapshot();
+  const held = deliveryRegistryEntriesForKey(registry, "heldDeliveries", key)[0]?.[1];
+  const sent = deliveryRegistryEntriesForKey(registry, "deliveryOperationOwners", key)[0]?.[1];
+  const words = held?.text ?? sent?.evidenceText, author = (held ?? sent)?.command.origin;
+  const send: { text: string; origin: MessageOrigin } = words && author ? { text: words, origin: author }
+    : scope()?.project === null ? { text: relayTaskBody(taskId, text, "owner"), origin: { kind: "operator" } }
+      : { text: relayTaskBody(taskId, text, "requester"), origin: { kind: "agent", role: "owner-relay" } };
+  return deliver(project, key, send.text, () => allowed() && (send.origin.kind !== "operator" || scope()?.project === null), send.origin);
 }
 
 export async function answerDmTask(
@@ -435,12 +452,11 @@ export async function answerDmTask(
     if (result !== "created") return leaseHeld() ? answer(copy[result]) : null;
     if (!alreadyCreated) writeRelayFile(file, { ...next, phase: "created" });
     if (!projectAllowed(selected)) return leaseHeld() ? answer(copy.denied) : null;
-    const instruction = relayTaskBody(taskId, text);
     let submitted = prior.phase === "submitted";
     // A durable receipt makes this safe to retry with the same operation
     // identity when admission fails transiently before the claim completes.
     for (let attempt = 0; !submitted && attempt < 2; attempt++)
-      submitted = await submitDirective(selected, key, instruction, () => projectAllowed(selected)).catch(() => false) === true;
+      submitted = await submitTask(selected, key, taskId, text, live, () => projectAllowed(selected)).catch(() => false) === true;
     if (submitted && prior.phase !== "submitted") {
       writeRelayFile(file, { ...next, phase: "submitted" });
       removePendingDelivery(identity);

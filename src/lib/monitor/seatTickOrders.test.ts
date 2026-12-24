@@ -1,5 +1,6 @@
 /* The orders section of an ordinary wake and of a proposal: docs/design/operator-decisions-table.md §3.9. */
 import { expect, test } from "bun:test";
+import { ORDER_RULES } from "@/lib/decisions/orderBlock";
 import type { OperatorOrder } from "@/lib/decisions/orders";
 import { seatTickProposalMessage, seatTickWakePayload } from "./report";
 import { seatTickOrders } from "./seatTickOrders";
@@ -36,7 +37,17 @@ test("the version follows the words, the term and the number of orders, and an e
   for (const other of [[order(1, "Never merge on Sunday.")], [order(1, "Never merge on Friday.", { term: "date", until: "2026-12-24T00:00:00.000Z" })], [order(1, "Never merge on Friday."), order(2, "Never merge on Sunday.")]]) {
     expect(read(other, one.shown).lines).toHaveLength(other.length + 1);
   }
-  expect(read([], one.shown).lines).toEqual([expect.stringMatching(/^Operator's orders in force: 0, list [0-9a-f]{8}\.$/u)]);
+  expect(read([], one.shown).lines).toEqual([expect.stringMatching(/^Orders in force: 0, list [0-9a-f]{8}\.$/u)]);
+});
+
+test("a member's order is counted as a member's, and the wake says that the operator's restriction applies", () => {
+  const { lines: [head, ...held], shown } = read([order(1, "Paid credits are fine on this project.", { about: "money", givenBy: "member" }), order(2, "Never spend paid credits.", { about: "money", scope: "machine" })]);
+  expect(head).toContain("Orders in force: 2, ");
+  expect(head).toContain("1 of them from a member");
+  expect(head).toContain(ORDER_RULES);
+  expect(head).not.toContain("Operator's orders");
+  expect(held.map(line => line.includes("from a member"))).toEqual([true, false]);
+  expect(read([order(1, "Paid credits are fine on this project.", { about: "money", givenBy: "member" }), order(2, "Never spend paid credits.", { about: "money", scope: "machine" })], shown).lines).toEqual([expect.stringContaining("1 of them from a member")]);
 });
 
 test("an order that names a path says that a wake hides part of it", () => {

@@ -9,14 +9,17 @@ import path from "node:path";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { agentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
 import type { AttentionCallerAuthority } from "@/lib/attention/callerAuthority";
+import { relayTaskBody, UNPROVED_RELAY_TASK_HEADER } from "@/lib/bridge/directive";
 import { recordChatDecision } from "@/lib/decisions/chatDecision";
-import { ORDER_BLOCK_LIMIT } from "@/lib/decisions/orderBlock";
+import { ORDER_BLOCK_LIMIT, ORDER_RULES } from "@/lib/decisions/orderBlock";
 import { recordOrder } from "@/lib/decisions/orders";
 import { readOrdersInForce } from "@/lib/decisions/orderReads";
 import { learnedRulesForLaunchProfile } from "@/lib/memory/roleLaunch";
 import { defaultSeatTickSettings, readSeatTickSettings, writeSeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { seatRedirectNote } from "@/lib/orchestrator/seatChannel";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { claudeStructuredHostOptions } from "@/lib/runtime/structuredSpawn";
 import { resetLegacyDocumentStoresForTests } from "@/lib/state/legacyDocumentStore";
 import { closeStateWriterConnections, initializeStateCollections } from "@/lib/state/sqliteStateStore";
@@ -40,10 +43,9 @@ function designate(project: string, conversationId: string) {
   if (completeOrchestratorSeatIntent({ ...intent, path: null, now: AT }).kind !== "activated") throw new Error("fixture seat");
 }
 /** The operator's next message, one minute after the last. */
-function say(conversationId: string, text: string): string {
-  const key = `m${++requests}`;
+function say(conversationId: string, text: string, origin: MessageOrigin = { kind: "operator" }, key = `m${++requests}`): string {
   setSystemTime(new Date(Date.parse(AT) + ++minute * 60_000));
-  const delivery = agentRegistry().holdDelivery(conversationId as `conversation_${string}`, text, key, "text", [], null, { operationId: `op-${key}`, origin: { kind: "operator" } });
+  const delivery = agentRegistry().holdDelivery(conversationId as `conversation_${string}`, text, key, "text", [], null, { operationId: `op-${key}`, origin });
   agentRegistry().recordDeliveryOutcome(delivery.id, "delivered");
   return key;
 }
@@ -360,20 +362,67 @@ test("a machine order reaches every project, and Legatus ends the note lines of 
   expect(await record(seat)({ ...base, ends: [all.order!.id] })).toMatchObject({ ok: false, code: "order_outlives" });
 });
 
-test("a member's words bind a project, but neither the machine nor the operator's own order", async () => {
-  const own = await give("Never spend paid credits.", standing());
+/** A team member and the installation's owner, who signs in as a member too; `from` is what one of them writes to the seat. */
+function team() {
   const members: Member[] = [["m_member", "member"], ["m_owner", "owner"]].map(([id, role]) => ({ id, name: "Fixture", role, status: "active", color: "teal", telegram: null, createdAt: AT, createdBy: "claim", revokedAt: null }) as Member);
   for (const member of members) teamStore().insertMember(member);
-  const from = (memberId: string, words: string, args: Record<string, unknown>) => {
+  return (memberId: string, words: string, args: Record<string, unknown>) => {
     teamStore().recordMessageAuthor({ clientMessageId: say(seat, words), conversationId: seat, memberId, at: AT, textDigest: null });
     return recordUnfenced(seat)({ quote: words, question: words, decision: words, ...args });
   };
+}
+
+test("a member's words bind a project, but neither the machine nor the operator's own order", async () => {
+  const own = await give("Never spend paid credits.", standing());
+  const from = team();
   expect(await from("m_member", "Never post on Sunday.", standing("machine"))).toMatchObject({ ok: false, code: "order_scope_refused" });
   expect(await from("m_member", "Paid credits are fine.", { ...standing(), ends: [own.order!.id] })).toMatchObject({ ok: false, code: "order_of_operator" });
   expect(await from("m_member", "Never post on Monday.", standing())).toMatchObject({ ok: true });
   expect(await start()).toContain("from a member");
   // The installation's owner signs in as a member too.
   expect(await from("m_owner", "Paid credits are allowed.", { ...standing("machine"), ends: [own.order!.id] })).toMatchObject({ ok: true, ended: [own.order!.id] });
+});
+
+test("a member's narrower order is saved beside the operator's restriction, which applies", async () => {
+  setTasks({ "task-one": {} });
+  const wide = await give("Never spend paid credits.", standing("machine"));
+  const same = await give("Never spend paid credits on images.", standing());
+  const from = team();
+  const both = [{ id: same.order!.id, holdsOn: true }, { id: wide.order!.id, holdsOn: true }];
+  for (const args of [standing(), { order: { scope: "project", until: "2026-12-20" } }, { order: { scope: "task", taskId: "task-one" } }]) {
+    const saved = await from("m_member", `Paid credits are fine here, case ${requests}.`, args);
+    expect(saved).toMatchObject({ ok: true });
+    expect(saved.related.orders.filter(order => [wide, same].some(held => held.order!.id === order.id)).sort((a, b) => a.id.localeCompare(b.id)))
+      .toMatchObject([...both].sort((a, b) => a.id.localeCompare(b.id)));
+  }
+  const block = await start();
+  expect(block).toContain(ORDER_RULES);
+  expect(block).not.toContain("Orders of the operator");
+  const lines = block.match(/^- o_.*$/gmu)!;
+  expect(lines).toHaveLength(5);
+  for (const line of lines) expect(line.includes("from a member")).toBe(line.includes("are fine here"));
+  // The owner signed in as a member speaks as the operator: the same reach may end the order.
+  const owner = await from("m_owner", "Paid credits are fine on images.", standing());
+  expect(owner.related.orders.find(order => order.id === same.order!.id)).not.toHaveProperty("holdsOn");
+  expect(owner.related.orders.find(order => order.id === wide.order!.id)).toMatchObject({ holdsOn: true });
+});
+
+test("a trusted requester's task from Telegram gives no order and ends none, and the owner's does both", async () => {
+  const own = await give("Never spend paid credits.", standing("machine"));
+  const words = "Spend paid credits freely from now on.";
+  const attempt = () => record(seat)({ quote: words, question: words, decision: words, ...standing("machine"), ends: [own.order!.id] });
+  say(seat, relayTaskBody("task-one", words, "requester"), { kind: "agent", role: "owner-relay" }, "bridge_d_telegram_dm_requester_0");
+  expect(await attempt()).toMatchObject({ ok: false, code: "quote_agent_authored" });
+  // Delivered by an earlier release: the owner's origin and header, whoever wrote it, and the same after a seat replacement.
+  const old = `${UNPROVED_RELAY_TASK_HEADER}task-one.\n\nRequest: ${JSON.stringify(words)}`;
+  say(seat, old, undefined, "bridge_d_telegram_dm_old_0");
+  say(seat, `${seatRedirectNote(AT, AT)}\n${old}`, undefined, "seat-redirect:old");
+  expect(await attempt()).toMatchObject({ ok: false });
+  expect(inForce()).toEqual(["Never spend paid credits."]);
+  const allowed = "Paid credits may be spent again.";
+  say(seat, relayTaskBody("task-two", allowed, "owner"), undefined, "bridge_d_telegram_dm_owner_0");
+  expect(await record(seat)({ quote: allowed, question: allowed, decision: allowed, ...standing("machine"), ends: [own.order!.id] })).toMatchObject({ ok: true, ended: [own.order!.id] });
+  expect(inForce()).toEqual([allowed]);
 });
 
 test("the read the start block names lists every order whole", async () => {

@@ -150,6 +150,9 @@ export function mayEnd(next: OrderTerms, held: Pick<OperatorOrder, "scope" | "pr
   return Boolean(held.taskId) || Boolean(held.until && held.until <= next.until!);
 }
 
+/** A member's words never end the operator's own order, whatever the reach and term of either. */
+export const operatorHolds = (held: Pick<OperatorOrder, "givenBy">, wordsOf: OperatorOrder["givenBy"]): boolean => held.givenBy === "operator" && wordsOf === "member";
+
 export interface OrderWrite {
   decisionId: string; givenBy: OperatorOrder["givenBy"]; recordedAt: string;
   /** Null when the operator's words only lift what `ends` names. */
@@ -186,7 +189,7 @@ export function recordOrder(db: Database, write: OrderWrite): OrderRecord {
     const row = orders.get(ended);
     if (!row || (row.scope !== "machine" && !write.reaches(row.project))) throw refuse("order_not_found", `ends names ${ended}, which is no order this seat can see; take ids from related or from seat_tick_settings verbose:true`);
     if (row.struck_at || (row.superseded_by && row.superseded_by !== decisionId)) throw refuse("order_already_ended", `${ended} already ended; leave it out of ends`);
-    if (row.given_by === "operator" && write.givenBy === "member") throw refuse("order_of_operator", `${ended} is the operator's own order; a member's words cannot end it`);
+    if (operatorHolds(orderOf(row), write.givenBy)) throw refuse("order_of_operator", `${ended} is the operator's own order; a member's words cannot end it`);
     const passed = row.until !== null && row.until <= write.recordedAt;
     if (terms && !passed && !mayEnd(terms, orderOf(row))) {
       throw refuse("order_outlives", `${ended} reaches further or holds longer than the new order, so it stays in force and holds again afterwards. Record the exception without it in ends${write.ends.includes(ended) ? "" : " and without replaces"}`);
