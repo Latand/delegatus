@@ -619,11 +619,11 @@ async function stopStalledClaudeHost(
     withdrawCapturedTree: () => write(() => {
       if (capture) registry.withdrawStructuredTerminationSurvivors(key, process, capture, source);
     }),
-    retireRegistryEntry: (target, expected, confirmed, expectedCustody, confirmedScope) => write(() => {
+    retireRegistryEntry: (target, expected, confirmed, expectedCustody, confirmedScope, treeConfirmed) => write(() => {
       const claimOwner = entry()?.claimOwner;
       if (claimOwner === undefined || authorize() || !expectedCustody) return false;
       return registry.terminateStructuredHost(target, expected, confirmed,
-        { ...expectedCustody, claimOwner }, confirmedScope);
+        { ...expectedCustody, claimOwner }, confirmedScope, treeConfirmed);
     }),
   });
   if (!outcome.ok) {

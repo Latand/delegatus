@@ -8,6 +8,7 @@ import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
 import { heapAttribution } from "@/lib/heapAttribution";
 import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity";
 import { hostExitProcess, observeHostExit, readHostExit, recordHostStop, withHostStopOrigin } from "./hostExit";
+import { captureStructuredSetupBeforeStop } from "./structuredSetupCustody";
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
 import { memoryField, memoryKillText } from "./agentMemoryState";
 import { CLAUDE_CHILD_EXITED, claudeHostEndText, HOST_END_REASON_MAX_CHARS, type HostEndCause } from "./hostEndCause";
@@ -1632,6 +1633,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       return host;
     } catch (error) {
       try {
+        captureStructuredSetupBeforeStop();
         await withHostStopOrigin({ path: "claude-startup-cleanup", operationId: host.identity.sessionId }, () => host.release());
       } catch (cleanupError) {
         throw new StructuredHostAdoptionCleanupError(safeError(error), host, { cause: cleanupError });
@@ -2477,6 +2479,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   setWriterFence(fence: () => boolean): void { this.writerFence = fence; }
+
+  /** Whether this host signalled its child after the listener below recorded
+      the child's whole tree. An exit the host did not cause proves no tree. */
+  capturedTreeSignalled(): boolean {
+    return this.treeCaptured && this.terminationStarted && !this.memoryCell?.fatalMemoryExit;
+  }
 
   /** Told, before this host's first stop signal, which processes its child
       had started (#2790). A tool that left the child's process group outlives
@@ -4144,7 +4152,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     // Capture admission can await a durable registry writer. Recheck the
     // caller's retirement authority after that boundary, immediately before
     // closing stdin or signalling the native process.
-    if (this.releaseGuard && await this.releaseGuard()) return false;
+    if (this.releaseGuard && await this.releaseGuard()) {
+      // The child runs on and can start more: a later stop reads its tree again.
+      this.treeCaptured = false;
+      return false;
+    }
     if (!this.releaseFenceHolds()) return false;
     this.clearCaptureRetry();
     let withdrawEof: (() => void) | undefined;

@@ -96,8 +96,10 @@ import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAU
 import { STAGED_RECOVERY_PREFIX, stagedLaunchRecovery, type StagedLaunchRecovery } from "./stagedRecovery";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { roleMemoryDeferralReason, RoleMemoryChanged, RoleMemoryPreparationDeferred, withCurrentRoleMemory, withoutStoredLessonsAsync } from "@/lib/memory/privacy";
+import { viewerMcpCheckTimedOut, viewerMcpLaunchFailed } from "./viewerMcpLaunch";
 import { AttemptTempStore, type AttemptTempOwner } from "./attemptTempRetention";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
+import { StoppingTree } from "./stoppingTree";
 import { roleMemoryRevisionToken, ROLE_MEMORY_CHANGED_MESSAGE } from "@/lib/memory/roleStore";
 import { cleanerAttemptMayStart } from "@/lib/cleaner/store";
 
@@ -130,6 +132,12 @@ export { STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS } from "./admissionBudget";
 /** How long one setup custody write waits, off the event loop, for another
  * registry writer: the same before and after native exec. */
 const SPAWN_CUSTODY_WRITER_DEADLINE_MS = 5_000;
+/** A second tool check starts only when its whole reply budget still fits. */
+const VIEWER_MCP_RETRY_ROOM_MS = 30_000;
+/** How long the first engine's own processes, its MCP servers above all, may
+ * take to exit after it stopped. */
+const VIEWER_MCP_RETRY_EXIT_WAIT_MS = 10_000;
+const VIEWER_MCP_RETRY_EXIT_POLL_MS = 50;
 /** Ends a custody refusal raised before any engine process. */
 export const SPAWN_NOTHING_STARTED = "no engine process was started, so launching again as a new request is safe";
 export const READ_ONLY_STAGE_PERMISSION_PROFILE = "llv-read-only-stage";
@@ -3643,7 +3651,16 @@ export async function spawnStructuredConversation(
   let settlingUnstagedFailure = false;
   let setupCustodyActive = true;
   const setupCleanupEvidence: StructuredSetupCleanupEvidence = {};
+  /** The engine whose startup failed, followed from its last whole census. */
+  let stoppingEngine: StoppingTree | undefined;
+  /** What that engine started while it was stopping belongs to its receipt too. */
+  const recordLateSetupProcesses = () => {
+    if (!stoppingEngine) return;
+    stoppingEngine.observe();
+    mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupSurvivors: stoppingEngine.identities() });
+  };
   const confirmSetupCleanup = async () => {
+    recordLateSetupProcesses();
     if (foregroundAdmissionOwner && !await input.registry.deliveryWriteOrBusy({ label: "spawn.setup-cleanup", operationId }, () =>
       input.registry.confirmStructuredHostSetupCleanup(operationId, foregroundAdmissionOwner, setupCleanupEvidence)))
       throw new Error("structured setup exec custody evidence is unavailable");
@@ -3952,6 +3969,12 @@ export async function spawnStructuredConversation(
         },
         cleanupCovered: (roots: readonly ProcessIdentity[]) => {
           mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: [...roots] });
+        },
+        beforeStartupStop: () => {
+          const readAt = performance.now();
+          captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence);
+          stoppingEngine?.end();
+          stoppingEngine = new StoppingTree([...setupCleanupEvidence.cleanupCovered ?? [], ...setupCleanupEvidence.cleanupSurvivors ?? []], { readAt });
         } }
       : null;
     // Register cleanup evidence even if member authority was withdrawn while
@@ -3963,9 +3986,58 @@ export async function spawnStructuredConversation(
     };
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
     const mcpInitializeDeadline = Math.min(durableSetupDeadline, admissionDeadline ?? Infinity);
-    const startingHost = withStructuredSetupCustody(setupCustody, () => dependencies.startHost
+    const startHost = () => withStructuredSetupCustody(setupCustody, () => dependencies.startHost
       ? dependencies.startHost(input, capability, mcpInitializeDeadline)
       : defaultStartHost(input, capability, {}, receipt => { memoryDelivery = receipt; }, mcpInitializeDeadline));
+    /* No message was admitted before the tool check, so a check that a busy
+       machine made slow may run once more. The first engine's whole tree must
+       be proven gone first: two hosts of one launch would share a worktree. */
+    const readyForSecondToolCheck = async (): Promise<boolean> => {
+      if (!foregroundAdmissionOwner || input.receipt.purpose !== "launch" || resumeSessionId || adoptionClaim) return false;
+      const admitted = () => !durableSetupTimedOut && now() + VIEWER_MCP_RETRY_ROOM_MS <= mcpInitializeDeadline;
+      if (!admitted()) return false;
+      captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence);
+      const engine = stoppingEngine;
+      if (!engine) return false;
+      const waitUntil = now() + VIEWER_MCP_RETRY_EXIT_WAIT_MS;
+      let gone = false;
+      while (!(gone = engine.proven()) && !engine.unprovable() && now() < waitUntil && admitted()) {
+        engine.attend();
+        await (dependencies.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms))))(VIEWER_MCP_RETRY_EXIT_POLL_MS);
+        assertAdmissionCurrent();
+      }
+      recordLateSetupProcesses();
+      if (!await input.registry.deliveryWriteOrBusy({ label: "spawn.setup-cleanup", operationId }, () =>
+        input.registry.confirmStructuredHostSetupCleanup(operationId, foregroundAdmissionOwner, setupCleanupEvidence)) || !gone) return false;
+      assertAdmissionCurrent();
+      await input.authorize?.();
+      if (!admitted()) return false;
+      await input.registry.deliveryWriteOrBusy({ label: "spawn.begin-host-setup", operationId }, () => {
+        assertAdmissionCurrent();
+        // The original setup deadline still applies to both engines.
+        const startedAt = Date.parse(input.registry.spawnReceipt(operationId)?.hostSetupStartedAt ?? "");
+        input.registry.beginStructuredHostSetup(operationId, foregroundAdmissionOwner, Number.isFinite(startedAt) ? startedAt : now());
+      });
+      // The confirmed evidence described only the first engine.
+      for (const field of Object.keys(setupCleanupEvidence) as (keyof StructuredSetupCleanupEvidence)[]) delete setupCleanupEvidence[field];
+      setupWaiter = undefined;
+      stoppingEngine = undefined;
+      return true;
+    };
+    const startingHost = startHost().catch(async first => {
+      if (!viewerMcpCheckTimedOut(first) || first instanceof StructuredHostAdoptionCleanupError) throw first;
+      const ready = await readyForSecondToolCheck().catch(error => {
+        spawnDiagnosticErrorFor(input.receipt.clientAttemptId, "[spawn] the tool check was not retried", {
+          launchId: input.receipt.launchId, error: structuredSpawnFailureReason(error) });
+        return false;
+      });
+      if (!ready) throw first;
+      try { return await startHost(); }
+      catch (second) {
+        if (!viewerMcpLaunchFailed(second) || second instanceof StructuredHostAdoptionCleanupError) throw second;
+        throw new Error(`${(second as Error).message}; the launch tried the tool check twice`);
+      }
+    });
     void startingHost.then(async (lateHost) => {
       if (!durableSetupTimedOut) { nativeSetupPending = false; return; }
       try {

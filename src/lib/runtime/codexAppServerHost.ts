@@ -6,6 +6,7 @@ import { heapAttribution } from "@/lib/heapAttribution";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation } from "./engineHost";
 import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity";
 import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin, type HostStopDiagnostic } from "./hostExit";
+import { captureStructuredSetupBeforeStop } from "./structuredSetupCustody";
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
 import { engineMemoryOff } from "@/lib/memory/source";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
@@ -1909,6 +1910,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       // Cleanup retains authority over this attempt's child after launch custody ends.
       provisional.openingAuthority = undefined;
       try {
+        captureStructuredSetupBeforeStop();
         await withHostStopOrigin({ path: "codex-startup-cleanup", operationId: provisional.identity.threadId }, () => provisional.release());
       } catch (cleanupError) {
         throw new StructuredHostAdoptionCleanupError(safeError(error), provisional, { cause: cleanupError });

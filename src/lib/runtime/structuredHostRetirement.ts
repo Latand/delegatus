@@ -40,6 +40,7 @@ import {
   structuredDeliveryPublicationState,
 } from "./structuredDeliveryController";
 import {
+  structuredTreeWasStopped,
   terminateStructuredHostTree,
   type StructuredHostTerminationOutcome,
 } from "./structuredHostControl";
@@ -1439,7 +1440,7 @@ function seatStanding(
 }
 
 /** A capture adds stop custody without reopening the native turn.
- * Keep the global whole-entry CAS revision intact and admit only these three
+ * Keep the global whole-entry CAS revision intact and admit only these four
  * fields when reusing this sweep's already verified central evidence. */
 function sameRetirementEvidence(
   entry: RegistryFile["entries"][string],
@@ -1447,7 +1448,7 @@ function sameRetirementEvidence(
 ): boolean {
   const inputs = (value: typeof entry) => {
     const { updatedAt: _updated, structuredTerminationSurvivors: _survivors,
-      structuredTerminationCaptureId: _capture, ...rest } = value;
+      structuredTerminationCaptureId: _capture, structuredTreeExit: _exit, ...rest } = value;
     return rest;
   };
   return isDeepStrictEqual(inputs(entry), inputs(original));
@@ -2056,7 +2057,10 @@ export async function runStructuredHostRetirementSweep(
       const retired = registry.terminateStructuredHost(observed.key, expected, retained, {
         process: expected, claimOwner: current.claimOwner, claimEpoch: observed.claimEpoch,
         writerClaimEpoch: observed.structuredHost?.writerClaimEpoch ?? null,
-      }, capture && scope !== null && recordedAgentScope(current.structuredHost) === null ? null : scope);
+      }, capture && scope !== null && recordedAgentScope(current.structuredHost) === null ? null : scope,
+      // This root exited on its own unless a stop signalled its captured tree.
+      // The scope, when there is one, was seen empty above.
+      scope !== null || structuredTreeWasStopped(expected));
       if (retired) return { status: "gone" };
       // Another writer can win after our read and before the registry CAS.
       // A lost CAS proves no cleanup failure until its current custody is read.

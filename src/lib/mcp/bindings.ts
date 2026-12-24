@@ -1194,7 +1194,7 @@ export interface ViewerMcpDomainDependencies {
   sendSettlementPorts?(): SendSettlementPorts;
   /** #1582: a read-only-looking admission check that may return a refusal only
       after the downstream route atomically fences the exact request. */
-  validateSpawnAdmission?(body: Record<string, unknown>, context?: McpToolCallContext): Promise<Record<string, unknown>>;
+  validateSpawnAdmission?(body: Record<string, unknown>, context?: McpToolCallContext, expired?: boolean): Promise<Record<string, unknown>>;
   /** Server-derived predecessor identities of the caller's active project seat.
       The caller cannot supply this lineage. */
   recoveryPredecessors?(project: string, conversationId: string): readonly string[];
@@ -1671,8 +1671,8 @@ export const productionDomainDependencies: ViewerMcpDomainDependencies = {
     return curatorRecoveryGuard(conversationId ?? "");
   },
   readSpawnAdmissionFence,
-  validateSpawnAdmission: (body, context) => productionViewerControlDependencies().post(
-    "/api/spawn/validate",
+  validateSpawnAdmission: (body, context, expired) => productionViewerControlDependencies().post(
+    expired ? "/api/spawn/validate?expired=1" : "/api/spawn/validate",
     body,
     spawnControlHeaders(),
     context,
@@ -9834,12 +9834,17 @@ async function recoverSend(
   };
 }
 
+/** How long a dispatched launch may take to reserve its receipt before a
+ * lookup closes it. Closing earlier would refuse a launch that is only slow. */
+const SPAWN_ADMISSION_EXPIRY_MS = 120_000;
+
 async function recoverSpawn(
   binding: McpRequestBinding,
   legacy: boolean,
   dependencies: ViewerMcpDomainDependencies,
   args?: McpToolArgs,
   context?: McpToolCallContext,
+  fenceAdmission = true,
 ): Promise<McpRecoveryEvidence> {
   const key = legacy ? spawnAttemptId(binding.clientRequestId) : binding.downstreamKey;
   const unknown = (reason = RECOVERY_ABSENT_REASON): McpRecoveryEvidence => ({
@@ -9891,12 +9896,13 @@ async function recoverSpawn(
       if (existingFence.requestDigest === requestDigest || existingFence.requestDigest === unstampedDigest) return fencedEvidence(existingFence);
       return unknown("the downstream admission fence contradicts the bound request");
     }
+    const expired = fenceAdmission && Date.now() - Date.parse(binding.claimedAt) >= SPAWN_ADMISSION_EXPIRY_MS;
     // A durable fence settles any request; only the probe needs a named role.
-    if (typeof args.role !== "string" || !args.role.trim() || !dependencies.validateSpawnAdmission) return unknown();
+    if (!expired && (typeof args.role !== "string" || !args.role.trim()) || !dependencies.validateSpawnAdmission) return unknown();
     if (launcherRefused) return unknown("the deployer launcher could not be verified for the spawn admission probe");
     let probe: Record<string, unknown>;
     try {
-      probe = await dependencies.validateSpawnAdmission(body, context);
+      probe = await (expired ? dependencies.validateSpawnAdmission(body, context, true) : dependencies.validateSpawnAdmission(body, context));
     } catch (error) {
       return unknown(`the spawn admission fence could not be established (${error instanceof Error ? error.message : String(error)})`);
     }
@@ -10076,7 +10082,7 @@ export function viewerMcpRecoverableTools(
         requireMcpDeployerCaller(args, binding.target.project, domainDependencies);
         requireMcpDeployerConfirmation(args);
       },
-      recover: (binding, options) => recoverSpawn(binding, options.legacy, domainDependencies, options.args, options.context),
+      recover: (binding, options) => recoverSpawn(binding, options.legacy, domainDependencies, options.args, options.context, options.fenceAdmission),
     },
     send_message_to_orchestrator: {
       currentCaller: () => recoveryCaller(domainDependencies, true),
