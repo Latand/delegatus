@@ -180,7 +180,7 @@ export const HANDOFF_BOARD_REPORT_POINTER = "The board maintenance report, a sep
     without re-deriving the rest. */
 export interface HandoffParts {
   header: string[];
-  /** Shorter predecessor instructions when the link needs the room. */
+  /** Shorter predecessor instructions when the history or the link needs the room. */
   compactHeader?: string[];
   tasks: string | null;
   notes: string | null;
@@ -216,8 +216,8 @@ function renderMandate(core: string, history: string | null, handoff: HandoffPar
   ].join("\n\n");
 }
 
-/** Measure what the successor receives. Drop history before shortening fresh
- * notes. A preview is deliverable only together with its complete file link. */
+/** Measure what the successor receives. Shorten the header before dropping
+ * history, and drop history before shortening fresh notes. A preview is deliverable only together with its complete file link. */
 export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   const core = normalizeLineEndings(input.core);
   const history = input.history === null ? null : normalizeMarkers(input.history);
@@ -226,8 +226,9 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
     tasks: input.handoff.tasks === null ? null : normalizeMarkers(input.handoff.tasks),
     notes: input.handoff.notes,
   };
-  const measure = (historyBody: string | null, notes: string | null, kept: number | null): ComposeOutcome => {
-    const mandate = renderMandate(core, historyBody, handoff, notes);
+  const compactHeader = input.handoff.compactHeader?.map(normalizeMarkers);
+  const measure = (historyBody: string | null, notes: string | null, kept: number | null, header = handoff.header): ComposeOutcome => {
+    const mandate = renderMandate(core, historyBody, { ...handoff, header }, notes);
     const delivered = input.deliver(mandate);
     const bytes = byteLength(delivered);
     if (bytes > input.budgetBytes || (notes && !delivered.includes(notesBlock(notes)))) {
@@ -239,11 +240,16 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   if (!notes || notes.length <= INLINE_NOTE_LIMIT) {
     const full = measure(history, notes, null);
     if (full.kind === "fits") return full;
+    // The compact header says the same in fewer words; it goes before the history does.
+    if (history !== null && compactHeader) {
+      const compact = measure(history, notes, null, compactHeader);
+      if (compact.kind === "fits") return compact;
+    }
     const fresh = history === null ? full : measure(null, notes, null);
     if (!notes || fresh.kind === "fits") return fresh;
   }
   const link = seatTextLink(handoffTextPath(input.project, notes));
-  if (input.handoff.compactHeader) handoff.header = input.handoff.compactHeader.map(normalizeMarkers);
+  if (compactHeader) handoff.header = compactHeader;
   const points = Array.from(notes.slice(0, 512)).slice(0, 256);
   if (history && notes.length > INLINE_NOTE_LIMIT) {
     const withHistory = measure(history, points.join("") + "…" + link, points.length);

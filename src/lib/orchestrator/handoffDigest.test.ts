@@ -310,6 +310,26 @@ test("compose drops history first and budgets the complete link with the preview
   expect(refused.kind).toBe("too_large");
 });
 
+test("compose shortens the header before it drops the history", () => {
+  const handoff = { header: ["h".repeat(600)], compactHeader: ["short header"], tasks: null, notes: "park the exporter lane" };
+  const compose = (budgetBytes: number, history: string | null = "a digest") =>
+    composeSuccessorMandate({ project: "proj-a", core: "core", history, handoff, budgetBytes, deliver: mandate => mandate });
+  const roomy = compose(4_000);
+  if (roomy.kind !== "fits") throw new Error("the whole handoff should fit");
+  expect(roomy.mandate).toContain(handoff.header[0]!);
+
+  const tight = compose(roomy.bytes - 1);
+  expect(tight).toMatchObject({ kind: "fits", historyDropped: false, notesTruncatedTo: null });
+  expect(tight.kind === "fits" && splitMandate(tight.mandate).history).toBe("a digest");
+  expect(tight.kind === "fits" && tight.mandate).toContain("short header");
+  expect(tight.kind === "fits" && tight.mandate).not.toContain(handoff.header[0]!);
+
+  // When even that leaves the history no room, it goes and the full header stays.
+  const long = compose(roomy.bytes - 1, "d".repeat(1_000));
+  expect(long).toMatchObject({ kind: "fits", historyDropped: true, notesTruncatedTo: null });
+  expect(long.kind === "fits" && long.mandate).toContain(handoff.header[0]!);
+});
+
 /* Invented identity material, one literal per prohibited class, assembled so
    no id-shaped or account-shaped value enters a public artifact. */
 const FIXTURE_ID = `conversation_${"7".repeat(8)}-${"7".repeat(4)}-4${"7".repeat(3)}-8${"7".repeat(3)}-${"7".repeat(12)}`;
