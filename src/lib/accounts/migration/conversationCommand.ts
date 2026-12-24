@@ -190,7 +190,7 @@ export async function applyConversationMigration(
         status: 409,
         body: {
           error: projectAccountRefusalDetail(
-            { kind: "exhausted", resetsAt: null, allowedAccountIds: selection.allowedAccountIds },
+            { kind: "exhausted", resetsAt: null, allowedAccountIds: selection.allowedAccountIds, ...(selection.reserve ? { reserve: selection.reserve } : {}) },
             conversation.engine,
             project ?? "",
           ),

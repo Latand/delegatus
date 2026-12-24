@@ -127,6 +127,9 @@ export async function resolveHealthySpawnAccount(
   model?: string | null,
   serviceTier?: { id: string; model: string; required: boolean },
   ranking?: ProjectSpawnRequest["ranking"],
+  /** The operator named `requested` themselves, so their account reserve does
+      not refuse it; an agent's named account is refused past the reserve. */
+  options: { reserveExempt?: boolean } = {},
 ): Promise<HealthySpawnAccountResolution> {
   if (engine === "antigravity") {
     return antigravityAccountForSpawn(requested ?? null);
@@ -229,7 +232,7 @@ export async function resolveHealthySpawnAccount(
     throw new ProjectAccountRefusedError(automatic, engine, project, appliedTier ? `serviceTier ${appliedTier} is offered by: ${labels}` : undefined);
   }
   if (named !== null) {
-    const pinned = selectProjectAccount({ ...selectionInput, requestedId: named, requestedChoice: "explicit" });
+    const pinned = selectProjectAccount({ ...selectionInput, requestedId: named, requestedChoice: "explicit", reserveExempt: options.reserveExempt === true });
     /* `explicit` cannot answer `not_allowed`, so what is left here is a
        malformed id — refused for what it is, in the one wording. */
     if (pinned.kind !== "available") throw new ProjectAccountRefusedError(pinned, engine, project);
@@ -818,6 +821,7 @@ export const accountManager: AccountManager = {
       bindings: accountProjectBindings(),
       requestedId: request.requestedId,
       requireCapacity: request.requireCapacity,
+      reserveExempt: request.reserveExempt === true,
       ranking: request.ranking,
       model: request.model,
       /* The caller's continuity hint outranks the engine's routing as an

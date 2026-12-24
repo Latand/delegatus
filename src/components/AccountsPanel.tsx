@@ -27,9 +27,13 @@ import { AccountRowOpening, revealRow } from "./AccountRowOpening";
 import { AccountSparkline, useWeeklySeries } from "./AccountSparkline";
 import { BurndownPanel } from "./BurndownPanel";
 import { AccountSpendCredits, paidSpendingActive, showsCreditsBlock } from "./AccountSpendCredits";
+import { AccountReserveControls, AccountReserveLine, reserveHoldNote } from "./AccountReserve";
 import { AccountRemovalRefusal, liveWorkHref, refusalText } from "./AccountRemovalRefusal";
 import { AccountCleanupFailed, AccountCleanupResult, AccountRemovalSummary, ArchivePath, HiddenAccountOffer } from "./AccountRemovalSummary";
 import { AccountStatusDot, type AccountDotTone } from "./AccountStatusDot";
+import { parseProjectAccountsView } from "./projectAccountsView";
+import { saveProjectAccountSetting, type ProjectAccountChange, type ProjectAccountRole } from "./projectAccountSettingsClient";
+import { Select } from "@/components/ui/Select";
 import { ChevronDown, ChevronRight, EyeOff, Loader2, PencilLine, RotateCw, SquareTerminal, Trash2, X, Zap } from "./icons";
 import { AccountRowsSkeleton } from "./skeletons";
 import { receipts as tabReceipts, type ReceiptStore } from "./mobile/MobileReceipt";
@@ -300,7 +304,7 @@ function WindowLines({ account, facts, now, engine, wide, chart }: { account: Ac
 }
 
 /** What the row says at rest besides its name and numbers: one fact per line, and only when there is something to act on or to know. */
-function RowNotes({ account, facts, now, open }: { account: AccountOption; facts: RowFacts; now: number; open: boolean }) {
+function RowNotes({ account, facts, now, open, ceilingNote = null }: { account: AccountOption; facts: RowFacts; now: number; open: boolean; ceilingNote?: string | null }) {
   const { t } = useLocale();
   const s = useSizes();
   const lines: { key: string; ink: string; text: string }[] = [];
@@ -314,6 +318,7 @@ function RowNotes({ account, facts, now, open }: { account: AccountOption; facts
   if (facts.stale && !refreshNamesIt) lines.push({ key: "stale", ink: "text-muted", text: formatQuotaAsOf(facts.observedAt, undefined, now * 1000) ?? t("accounts.limitsStale") });
   if (account.provider && facts.status === "error") lines.push({ key: "credential", ink: "font-semibold text-danger", text: t("accounts.provider.credentialError") });
   if (account.provider && facts.status !== "error") lines.push({ key: "provider", ink: "text-muted", text: t("accounts.provider.limitsUnknown") });
+  if (ceilingNote) lines.push({ key: "ceiling", ink: "text-muted", text: ceilingNote });
   return <>{lines.map((line) => <p key={line.key} data-account-note={line.key} data-account-line className={`break-words ${s.line} ${line.ink}`}>{line.text.charAt(0).toUpperCase() + line.text.slice(1)}</p>)}</>;
 }
 
@@ -684,6 +689,8 @@ type RowSurface = {
   receipts?: ReceiptStore;
   /** The phone's way into an account's burndown chart; the desktop dialog has the footer's. */
   chart?: { openId: string | null; toggle: (accountId: string) => void };
+  /** The project this list is read in: its roles and weekly ceilings are set in each open row. */
+  project?: ProjectAccountContext;
 };
 
 export type AccountSignIn = {
@@ -763,12 +770,24 @@ function AccountRow({ account, engine, quota, surface }: {
   // The form shows only while its row is open; what was typed stays in the editor.
   const providerFormOpen = providerOpen && open;
   const word = facts.status === "pending" ? t("accounts.pendingLogin") : t(account.provider && facts.health === "error" ? "accounts.provider.credentialError" : AUTH_HEALTH_KEY[facts.health]);
-  const tone: AccountDotTone = facts.status === "pending" ? "pending" : facts.health === "authenticated" ? "success" : facts.health === "unknown" ? "muted" : facts.health === "signed_out" ? "warning" : "danger";
+  /* A reserve that holds new work now turns a quiet dot amber; its words are the popover's own line. */
+  const reserveHold = reserveHoldNote(account.reserve, now, t);
+  const healthTone: AccountDotTone = facts.status === "pending" ? "pending" : facts.health === "authenticated" ? "success" : facts.health === "unknown" ? "muted" : facts.health === "signed_out" ? "warning" : "danger";
+  const tone: AccountDotTone = reserveHold && (healthTone === "success" || healthTone === "muted") ? "warning" : healthTone;
   const claudeLoginShown = engine === "claude" && !account.provider && account.login != null
     && (NONTERMINAL_CLAUDE_LOGIN_PHASES.has(account.login.phase) || account.login.result?.status === "failure");
   const canSignIn = facts.status === "needsSignIn" && mobileSignInAvailable(engine, account) && !claudeLoginShown;
   const challenge = engine === "codex" ? account.deviceAuth ?? (signIn.challenge?.accountId === account.id ? signIn.challenge.deviceAuth : null) : null;
   const creditsOn = facts.credits && account.spendCredits === true;
+  /* A weekly ceiling the latest reading has reached, said once on the row and again in the dot's popover. */
+  const over = account.overCeiling;
+  const ceilingNote = over
+    ? t(over.resetsAt === null ? "projectAccounts.ceilingReachedNoReset" : "projectAccounts.ceilingReached", {
+      ceiling: over.ceiling, used: Math.round(over.usedPercent), time: over.resetsAt === null ? "" : formatResetClock(over.resetsAt, now),
+    })
+    : null;
+  const dotNote = [nextChosen ? t("accounts.nextForUnpinned") : null,
+    nextChosen && account.ceilingsIgnored ? t("projectAccounts.allOver") : null, ceilingNote].filter(Boolean).join(" · ") || null;
   return (
     <SizesContext.Provider value={s}>
       <div
@@ -795,7 +814,8 @@ function AccountRow({ account, engine, quota, surface }: {
             word={word}
             tone={tone}
             plan={planLabel(account.plan ?? quota.plan, t)}
-            note={nextChosen ? t("accounts.nextForUnpinned") : null}
+            note={dotNote}
+            hold={reserveHold}
             phone={phone}
           />
           <RowToggle ref={toggleRef} account={account} active={isActive} open={open} onToggle={toggle} />
@@ -807,7 +827,8 @@ function AccountRow({ account, engine, quota, surface }: {
         </div>
         <div data-account-below className={`flex flex-col gap-0.5 ${s.indent} ${s.below} empty:hidden`}>
           <WindowLines account={account} facts={facts} now={now} engine={engine} wide={wide} chart={surface.chart} />
-          <RowNotes account={account} facts={facts} now={now} open={open} />
+          <RowNotes account={account} facts={facts} now={now} open={open} ceilingNote={ceilingNote} />
+          <AccountReserveLine account={account} open={open} className={s.line} />
           {engine === "codex" ? <AccountSpendCredits account={account} state={state} quota={quota} phone={phone} column={s.column(wide)} className={`${s.line} ${s.credits}`} /> : null}
           <ResetLine account={account} state={state} facts={facts} now={now} receipts={receipts} />
           {challenge ? (
@@ -817,6 +838,10 @@ function AccountRow({ account, engine, quota, surface }: {
             ? <ClaudeLoginRow key={account.login?.operationId ?? account.id} account={account} state={state} loginBusy={loginBusy} headSignIn={canSignIn} inRow />
             : null}
           <AccountRowOpening open={open} phone={phone} onOpened={() => { if (rowRef.current) revealRow(rowRef.current); }}>
+            {/* What spending credits does stays under the credits switch, ahead of the row's settings. */}
+            {creditsOn ? <p data-account-line data-account-credits-note className={`break-words ${s.line} text-muted`}>{t("accounts.spendCreditsOnShort")}</p> : null}
+            {surface.project ? <ProjectAccountLines account={account} engine={engine} context={surface.project} accountCount={state.accounts.length} phone={phone} /> : null}
+            {!account.provider ? <AccountReserveControls account={account} engine={engine} state={state} phone={phone} className={s.line} /> : null}
             {/* The separate way to make an account the default, only where it can become one. */}
             {!isActive && facts.usable ? (
               <button
@@ -834,7 +859,6 @@ function AccountRow({ account, engine, quota, surface }: {
                 {t("accounts.makeDefault")}
               </button>
             ) : null}
-            {creditsOn ? <p data-account-line className={`break-words ${s.line} text-muted`}>{t("accounts.spendCreditsOnShort")}</p> : null}
             {engine === "codex" ? <NoResetsFact account={account} facts={facts} /> : null}
             {!account.provider && account.authPresent ? <RefreshLine account={account} state={state} facts={facts} receipts={receipts} engine={engine} chart={surface.chart} /> : null}
             {removal.armed ? null : <ToolActions account={account} state={state} facts={facts} removal={removal} onProvider={() => setProviderOpen(true)}
@@ -961,7 +985,106 @@ export type ProjectAccountContext = {
   allowed: { accountId: string; label: string }[];
   carrying: { accountId: string; label: string }[];
   outsidePool: { accountId: string; label: string; at: string; actor: "operator" | "agent" }[];
+  /** Reserve accounts of the pool; every other allowed account is primary. */
+  fallbackIds?: string[];
+  /** Ceilings set on this project, per account; an account without one has the default. */
+  storedCeilings?: Record<string, number>;
+  ceilings?: Record<string, number>;
+  overCeiling?: { accountId: string; window: string; usedPercent: number; ceiling: number; resetsAt: number | null }[];
+  /** Every allowed account is over its ceiling, so the least used one is next. */
+  ceilingsIgnored?: boolean;
+  /** Called after a setting is saved, so the view that fed this context reads again. */
+  onChanged?: () => void;
 };
+
+const CEILING_CHOICES = [90, 80, 70, 50, 100] as const;
+
+/** An account's role in the project: unrestricted means every account is primary, and an account outside a fenced pool is off. */
+function projectRoleOf(context: ProjectAccountContext, accountId: string): ProjectAccountRole {
+  if (!context.restricted) return "primary";
+  if (!context.allowed.some((account) => account.accountId === accountId)) return "off";
+  return context.fallbackIds?.includes(accountId) ? "fallback" : "primary";
+}
+
+/** The two lines of an open row in a project panel: the account's role there and its weekly ceiling. */
+function ProjectAccountLines({ account, engine, context, accountCount, phone }: {
+  account: AccountOption;
+  engine: "claude" | "codex";
+  context: ProjectAccountContext;
+  accountCount: number;
+  phone: boolean;
+}) {
+  const { t } = useLocale();
+  const s = useSizes();
+  const role = projectRoleOf(context, account.id);
+  const stored = context.storedCeilings?.[account.id];
+  /* What was just chosen shows until the re-read carries it; a re-read that
+     changed the stored values retires it. */
+  const [pending, setPending] = useState<{ change: ProjectAccountChange; role: ProjectAccountRole; stored: number | undefined } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const live = pending && pending.role === role && pending.stored === stored ? pending.change : null;
+  const shownRole = live?.role ?? role;
+  const shownCeiling = live && "ceiling" in live ? live.ceiling ?? null : stored ?? null;
+  const allowedCount = context.restricted ? context.allowed.length : accountCount;
+  const last = role !== "off" && allowedCount <= 1;
+  const save = async (change: ProjectAccountChange) => {
+    setFailed(false);
+    setSaving(true);
+    setPending({ change, role, stored });
+    const result = await saveProjectAccountSetting({ project: context.project, engine, accountId: account.id, ...change });
+    setSaving(false);
+    if (!result.ok) {
+      setFailed(true);
+      setPending(null);
+      return;
+    }
+    context.onChanged?.();
+  };
+  const choices = shownCeiling !== null && !(CEILING_CHOICES as readonly number[]).includes(shownCeiling)
+    ? [...CEILING_CHOICES, shownCeiling].sort((a, b) => b - a)
+    : [...CEILING_CHOICES];
+  const control = phone ? "min-h-11" : "";
+  return (
+    <div data-project-account-lines={account.id} className="flex flex-col gap-1">
+      <label className={`flex flex-wrap items-center gap-x-2 gap-y-1 ${s.line}`}>
+        <span className="text-muted">{t("projectAccounts.role")}</span>
+        <Select
+          data-project-account-role={account.id}
+          aria-label={t("projectAccounts.roleAria", { label: account.label })}
+          value={shownRole}
+          disabled={saving}
+          className={control}
+          onChange={(event) => void save({ role: event.target.value as ProjectAccountRole })}
+        >
+          <option value="primary">{t("projectAccounts.rolePrimary")}</option>
+          <option value="fallback">{t("projectAccounts.roleFallback")}</option>
+          <option value="off" disabled={last}>{t("projectAccounts.roleOff")}</option>
+        </Select>
+      </label>
+      <label className={`flex flex-wrap items-center gap-x-2 gap-y-1 ${s.line}`}>
+        <span className="text-muted">{t("projectAccounts.ceiling")}</span>
+        <Select
+          data-project-account-ceiling={account.id}
+          aria-label={t("projectAccounts.ceilingAria", { label: account.label })}
+          value={shownCeiling === null ? "default" : String(shownCeiling)}
+          disabled={saving || shownRole === "off"}
+          className={control}
+          onChange={(event) => void save({ ceiling: event.target.value === "default" ? null : Number(event.target.value) })}
+        >
+          <option value="default">{t("projectAccounts.ceilingDefault")}</option>
+          {choices.map((value) => (
+            <option key={value} value={String(value)}>
+              {value === 100 ? t("projectAccounts.ceilingNone") : t("projectAccounts.ceilingValue", { value })}
+            </option>
+          ))}
+        </Select>
+      </label>
+      {last ? <p data-project-account-last className={`break-words ${s.line} text-muted`}>{t("projectAccounts.lastAllowed")}</p> : null}
+      {failed ? <p role="alert" data-project-account-failed className={`break-words ${s.line} text-danger`}>{t("projectAccounts.saveFailed")}</p> : null}
+    </div>
+  );
+}
 
 /** Project pool detail formerly painted as one chip per account in the primary
     toolbar. It now lives inside the engine panel, where full labels and the
@@ -1614,7 +1737,12 @@ export function AccountsPanel({
 
   const rows = accounts.map((account) => ({
     account: projectContext
-      ? { ...account, nextChosen: projectContext.nextChosenAccountId != null && account.id === projectContext.nextChosenAccountId }
+      ? {
+        ...account,
+        nextChosen: projectContext.nextChosenAccountId != null && account.id === projectContext.nextChosenAccountId,
+        overCeiling: projectContext.overCeiling?.find((item) => item.accountId === account.id),
+        ceilingsIgnored: projectContext.ceilingsIgnored === true,
+      }
       : account,
     quota: quotaOverride?.accountId === active && account.id === active ? quotaOverride.quota : accountQuota(account, quotaNow),
   })).sort((a, b) => Number(b.account.nextChosen === true) - Number(a.account.nextChosen === true)
@@ -1624,7 +1752,7 @@ export function AccountsPanel({
   const wideLabels = rows.some(({ quota }) => quota.tiers.length > 0);
   const surface: RowSurface = {
     state, now: quotaNow, wide: wideLabels, phone, openId, setOpenId, loginBusy, signIn, makeDefault,
-    focusId: focusAccountId,
+    focusId: focusAccountId, project: projectContext,
   };
 
   return (
@@ -1967,7 +2095,7 @@ function PhoneBurndown({ engine, account, reading, onClose }: { engine: "claude"
   );
 }
 
-function MobileEngineSection({ state, now, focusAccountId, receipts }: { state: EngineAccountsState; now: number; focusAccountId: string | null; receipts: ReceiptStore }) {
+function MobileEngineSection({ state, now, focusAccountId, receipts, project }: { state: EngineAccountsState; now: number; focusAccountId: string | null; receipts: ReceiptStore; project?: ProjectAccountContext }) {
   const { t } = useLocale();
   const { engine, accounts, active, notice, status } = state;
   const engineName = engineDisplay(engine);
@@ -1998,7 +2126,7 @@ function MobileEngineSection({ state, now, focusAccountId, receipts }: { state: 
   const signIn = useAccountSignIn(state, receipts);
   const surface: RowSurface = {
     state, now, wide: accounts.some((account) => accountQuota(account, now).tiers.length > 0), phone: true,
-    openId, setOpenId, loginBusy, signIn, makeDefault, receipts, focusId: focusAccountId,
+    openId, setOpenId, loginBusy, signIn, makeDefault, receipts, focusId: focusAccountId, project,
     chart: {
       openId: chartId,
       toggle: (accountId) => {
@@ -2073,7 +2201,7 @@ function MobileEngineSection({ state, now, focusAccountId, receipts }: { state: 
 }
 
 /** The screen's body over given engine states — the shape the tests drive. */
-export function MobileAccountsBody({ engines, now, focusAccountId = null, receipts = tabReceipts, nextChosenAccountIds }: {
+export function MobileAccountsBody({ engines, now, focusAccountId = null, receipts = tabReceipts, nextChosenAccountIds, projectContexts }: {
   engines: EngineAccountsState[];
   /** Unix seconds the reset ETAs and staleness are read against. */
   now: number;
@@ -2082,19 +2210,28 @@ export function MobileAccountsBody({ engines, now, focusAccountId = null, receip
   receipts?: ReceiptStore;
   /** The project route's shared selector result, keyed by engine. */
   nextChosenAccountIds?: Partial<Record<"claude" | "codex", string | null>>;
+  /** The project's roles and ceilings per engine: each open row then sets them. */
+  projectContexts?: Partial<Record<"claude" | "codex", ProjectAccountContext>>;
 }) {
   const projected = nextChosenAccountIds
-    ? engines.map((state) => ({
-        ...state,
-        accounts: state.accounts.map((account) => ({
-          ...account,
-          nextChosen: nextChosenAccountIds[state.engine] === account.id,
-        })),
-      }))
+    ? engines.map((state) => {
+        const context = projectContexts?.[state.engine];
+        return {
+          ...state,
+          accounts: state.accounts.map((account) => ({
+            ...account,
+            nextChosen: nextChosenAccountIds[state.engine] === account.id,
+            ...(context ? {
+              overCeiling: context.overCeiling?.find((item) => item.accountId === account.id),
+              ceilingsIgnored: context.ceilingsIgnored === true,
+            } : {}),
+          })),
+        };
+      })
     : engines;
   return (
     <div data-mobile2-accounts-body className="flex flex-col pb-5 pt-1">
-      {projected.map((state) => <MobileEngineSection key={state.engine} state={state} now={now} focusAccountId={focusAccountId} receipts={receipts} />)}
+      {projected.map((state) => <MobileEngineSection key={state.engine} state={state} now={now} focusAccountId={focusAccountId} receipts={receipts} project={projectContexts?.[state.engine]} />)}
     </div>
   );
 }
@@ -2109,7 +2246,8 @@ export function ProjectAwareMobileAccountsBody({ engines, now, project, focusAcc
   focusAccountId?: string | null;
   receipts?: ReceiptStore;
 }) {
-  const [nextChoice, setNextChoice] = useState<{ key: string; ids: Partial<Record<"claude" | "codex", string | null>> } | null>(null);
+  const [nextChoice, setNextChoice] = useState<{ key: string; ids: Partial<Record<"claude" | "codex", string | null>>; contexts: Partial<Record<"claude" | "codex", ProjectAccountContext>> } | null>(null);
+  const [refreshEpoch, setRefreshEpoch] = useState(0);
   const key = project ? JSON.stringify([project, now, ...engines.map((state) => [state.engine, state.identityVersion, state.limitsVersion,
     state.accounts.map((account) => [account.id, account.authPresent, account.authHealth, account.loginState])])]) : "";
   useEffect(() => {
@@ -2131,15 +2269,34 @@ export function ProjectAwareMobileAccountsBody({ engines, now, project, focusAcc
             if (typeof id === "string" || id === null) ids[engine] = id;
           }
         }
-        if (live) setNextChoice({ key, ids });
+        /* The same view feeds each open row's project lines. */
+        const parsed = parseProjectAccountsView(payload);
+        const contexts: Partial<Record<"claude" | "codex", ProjectAccountContext>> = {};
+        for (const block of parsed?.engines ?? []) {
+          contexts[block.engine] = {
+            project: parsed!.project,
+            nextChosenAccountId: block.nextChosenAccountId,
+            restricted: block.restricted,
+            allowed: block.allowed,
+            carrying: block.carrying,
+            outsidePool: block.outsidePool,
+            fallbackIds: block.fallbackIds,
+            storedCeilings: block.storedCeilings,
+            ceilings: block.ceilings,
+            overCeiling: block.overCeiling,
+            ceilingsIgnored: block.ceilingsIgnored,
+            onChanged: () => setRefreshEpoch((current) => current + 1),
+          };
+        }
+        if (live) setNextChoice({ key, ids, contexts });
       } catch {
         // Keep account rows usable when the project view is unavailable.
       }
     })();
     return () => { live = false; };
-  }, [key, project]);
+  }, [key, project, refreshEpoch]);
   const ids = nextChoice?.key === key && project ? nextChoice.ids : undefined;
-  return <MobileAccountsBody engines={engines} now={now} focusAccountId={focusAccountId} receipts={receipts} nextChosenAccountIds={ids} />;
+  return <MobileAccountsBody engines={engines} now={now} focusAccountId={focusAccountId} receipts={receipts} nextChosenAccountIds={ids} projectContexts={nextChoice?.key === key && project ? nextChoice.contexts : undefined} />;
 }
 
 /** The screen the shell mounts under its bar: both engines' stores, the

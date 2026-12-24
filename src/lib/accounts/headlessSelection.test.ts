@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import type { DurableQuotaObservation } from "./migration/contracts";
-import { accountQuotaVerdict, seatQuotaTriggerUsedPercent, seatQuotaUsedPercent, selectHeadlessAccount } from "./headlessSelection";
+import { accountQuotaVerdict, seatQuotaTriggerUsedPercent, seatQuotaUsedPercent, selectHeadlessAccount, selectLeastUsedAccount } from "./headlessSelection";
 
 const NOW = Date.parse("2026-07-12T10:00:00.000Z");
 
@@ -305,4 +305,52 @@ test("headless selection honours a fresh reached-limit reading that carries no p
   expect(selectHeadlessAccount([accounts[0]!], [{ ...bare, limitReached: false }], "default", [], NOW)).toEqual({ kind: "available", accountId: "default" });
   expect(selectHeadlessAccount([accounts[0]!], [bare], "default", [], NOW + 5 * 60_000)).toEqual({ kind: "available", accountId: "default" });
   expect(selectHeadlessAccount([accounts[0]!], [{ ...bare, provenance: { source: "cache", reason: "quota-probe-failed", staleSince: null } }], "default", [], NOW)).toEqual({ kind: "available", accountId: "default" });
+});
+
+/** A weekly-window reading, `ageMs` old, with the session optional. */
+function weekly(accountId: string, used: number, options: { reset?: number | null; ageMs?: number; session?: number; engine?: "claude" | "codex" } = {}): DurableQuotaObservation {
+  const at = new Date(NOW - (options.ageMs ?? 1_000)).toISOString();
+  const resetsAt = options.reset === undefined ? RESET : options.reset;
+  return {
+    engine: options.engine ?? "codex", accountId, authenticated: true, authCheckedAt: at, observedAt: at,
+    limits: { session: options.session === undefined ? null : { usedPercent: options.session, resetsAt: RESET },
+      weekly: { usedPercent: used, resetsAt }, plan: "pro", capturedAt: Math.floor((NOW - (options.ageMs ?? 1_000)) / 1_000) },
+    provenance: { source: "live", reason: null, staleSince: null }, bootId: "boot-ceiling",
+  };
+}
+
+const DAY_MS = 86_400_000;
+
+test("room under the weekly ceiling decides the 25 percent tier and the reset order", () => {
+  const sooner = weekly("default", 72, { reset: RESET });
+  const later = weekly("spare", 50, { reset: RESET + DAY_MS / 1_000 });
+  // At 100 both have adequate room, so the sooner reset goes first.
+  expect(selectHeadlessAccount(accounts, [sooner, later], "spare", [], NOW)).toEqual({ kind: "available", accountId: "default" });
+  // Under a 95 ceiling the 72 percent account has 23 left, below the tier, so the roomier one leads.
+  expect(selectHeadlessAccount(accounts, [sooner, later], "default", [], NOW, null, undefined, undefined, undefined, () => 95))
+    .toEqual({ kind: "available", accountId: "spare" });
+});
+
+test("the least used account takes the work when every account is over its ceiling", () => {
+  const samples = [weekly("default", 97), weekly("spare", 96)];
+  expect(selectLeastUsedAccount(accounts, samples, "default", [], NOW)).toBe("spare");
+  // Older readings count the same.
+  expect(selectLeastUsedAccount(accounts, [weekly("default", 97, { ageMs: 2 * DAY_MS }), weekly("spare", 98, { ageMs: 3 * DAY_MS })], null, [], NOW)).toBe("default");
+});
+
+test("least used ties break on session room, then routing preference, then id", () => {
+  expect(selectLeastUsedAccount(accounts, [weekly("default", 96, { session: 80 }), weekly("spare", 96, { session: 30 })], null, [], NOW)).toBe("spare");
+  expect(selectLeastUsedAccount(accounts, [weekly("default", 96), weekly("spare", 96)], "spare", [], NOW)).toBe("spare");
+  expect(selectLeastUsedAccount(accounts, [weekly("default", 96), weekly("spare", 96)], null, [], NOW)).toBe("default");
+  // A retry's already attempted account comes last.
+  expect(selectLeastUsedAccount(accounts, [weekly("default", 96), weekly("spare", 99)], null, ["default"], NOW)).toBe("spare");
+});
+
+test("least used never takes an exhausted, guarded or signed-out account", () => {
+  const guarded = weekly("default", 99);
+  guarded.limits!.credits = { hasCredits: true, balance: "10", unlimited: false };
+  expect(selectLeastUsedAccount(accounts, [guarded, weekly("spare", 99, { ageMs: 6 * 60_000 })], null, [], NOW)).toBe("spare");
+  expect(selectLeastUsedAccount(accounts, [weekly("default", 100), weekly("spare", 100, { ageMs: 2 * DAY_MS })], null, [], NOW)).toBeNull();
+  expect(selectLeastUsedAccount([{ id: "default", authPresent: false }], [weekly("default", 10)], null, [], NOW)).toBeNull();
+  expect(selectLeastUsedAccount([{ id: "default", authPresent: true }], [{ ...weekly("default", 10), authenticated: false }], null, [], NOW)).toBeNull();
 });

@@ -1,6 +1,7 @@
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import { AUTO_BALANCE_THRESHOLD, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import type { QuotaWindowKey } from "@/lib/types";
+import { accountReserveStatuses, type ReserveStatus } from "./accountReserve";
 
 /** A healthy successor account for a one-click reseat (issue #97). */
 export interface ReseatTarget {
@@ -57,7 +58,7 @@ export type ProjectReseatSelection =
   /** The project is bound and none of the accounts it allows has headroom.
       The caller REPORTS this; the idle account next door is not a candidate,
       and reseating onto it is the boundary crossing the binding prevents. */
-  | { kind: "fenced"; allowedAccountIds: string[] };
+  | { kind: "fenced"; allowedAccountIds: string[]; reserve?: { accountIds: string[]; reason: string } };
 
 /**
  * The same choice as `chooseReseatTarget`, fenced by the project's allowed set.
@@ -76,14 +77,22 @@ export function chooseProjectReseatTarget(
   now = Date.now(),
   model?: string | null,
   fallbackAccountIds: readonly string[] = [],
+  /** The operator's reserve verdicts; omitted reads the installed reserves. */
+  reserves?: ReadonlyMap<string, ReserveStatus>,
 ): ProjectReseatSelection {
-  const candidates = allowedAccountIds === null
+  const engine = observations[0]?.engine;
+  const held = reserves ?? (engine ? accountReserveStatuses(engine, accounts.map(account => account.id), observations, now, model) : new Map<string, ReserveStatus>());
+  /* An account past the operator's reserve is no successor: a reseat is new work there. */
+  const candidates = (allowedAccountIds === null
     ? accounts
-    : accounts.filter((account) => allowedAccountIds.includes(account.id));
+    : accounts.filter((account) => allowedAccountIds.includes(account.id))).filter(account => !held.get(account.id)?.blocks);
   const target = chooseReseatTarget(currentAccountId, observations, candidates.filter(account => !fallbackAccountIds.includes(account.id)), now, model)
     ?? chooseReseatTarget(currentAccountId, observations, candidates, now, model);
   if (target) return { kind: "target", target };
-  return allowedAccountIds === null
-    ? { kind: "none" }
-    : { kind: "fenced", allowedAccountIds: [...allowedAccountIds] };
+  const reserved = [...held.values()].filter(status => status.blocks && status.accountId !== currentAccountId
+    && (allowedAccountIds === null || allowedAccountIds.includes(status.accountId)))
+    .sort((left, right) => left.accountId.localeCompare(right.accountId));
+  const reserve = reserved.length ? { reserve: { accountIds: reserved.map(status => status.accountId), reason: reserved.map(status => status.reason).join("; ") } } : {};
+  if (allowedAccountIds === null) return reserved.length ? { kind: "fenced", allowedAccountIds: accounts.map(account => account.id), ...reserve } : { kind: "none" };
+  return { kind: "fenced", allowedAccountIds: [...allowedAccountIds], ...reserve };
 }

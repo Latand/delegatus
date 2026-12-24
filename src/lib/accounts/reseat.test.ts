@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 
-import { chooseReseatTarget } from "./reseat";
+import { chooseProjectReseatTarget, chooseReseatTarget } from "./reseat";
+import type { ReserveStatus } from "./accountReserve";
 
 const NOW = Date.parse("2026-07-10T18:00:00.000Z");
 
@@ -59,4 +60,20 @@ test("stale, unauthenticated, thresholded, or unknown accounts never qualify", (
   expect(chooseReseatTarget("limited", [
     observation("removed-account", 10),
   ], ACCOUNTS, NOW)).toBeNull();
+});
+
+test("a reseat never moves work onto an account past the operator's reserve, and the refusal names it", () => {
+  const observations = [observation("limited", 100), observation("backup", 40), observation("spare", 10)];
+  const status = (accountId: string): ReserveStatus => ({
+    engine: "codex", accountId, shape: "ceiling", percent: 85, daytime: null, active: true, usedPercent: 88, resetsAt: null,
+    pacePerDay: null, todaySpend: null, blocks: true, until: null,
+    reason: `codex account ${accountId} is at 88% of its weekly window, past the operator's reserve that stops new work at 85%`,
+  });
+  const held = (...ids: string[]) => new Map(ids.map(id => [id, status(id)] as const));
+  expect(chooseProjectReseatTarget("limited", observations, ACCOUNTS, null, NOW, null, [], held())).toMatchObject({ kind: "target", target: { accountId: "spare" } });
+  expect(chooseProjectReseatTarget("limited", observations, ACCOUNTS, null, NOW, null, [], held("spare"))).toMatchObject({ kind: "target", target: { accountId: "backup" } });
+  const fenced = chooseProjectReseatTarget("limited", observations, ACCOUNTS, ["limited", "backup", "spare"], NOW, null, [], held("spare", "backup"));
+  expect(fenced).toMatchObject({ kind: "fenced", reserve: { accountIds: ["backup", "spare"] } });
+  /* An unbound project with every successor held back reports the reserve instead of "none". */
+  expect(chooseProjectReseatTarget("limited", observations, ACCOUNTS, null, NOW, null, [], held("spare", "backup"))).toMatchObject({ kind: "fenced", reserve: { accountIds: ["backup", "spare"] } });
 });

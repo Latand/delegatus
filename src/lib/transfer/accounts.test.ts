@@ -7,7 +7,7 @@ import zlib from "node:zlib";
 import { activeClaudeAccountId, createManagedClaudeAccount, listClaudeAccounts } from "@/lib/accounts/claude";
 import { activeCodexAccountId, createManagedCodexAccount, listCodexAccounts, setActiveCodexAccount } from "@/lib/accounts/codex";
 import { CODEX_ACCOUNTS_SOURCE, readAccountSource, writeAccountSource } from "@/lib/accounts/accountsStore";
-import { accountProjectBindings, allowedAccountIdsForProject, bindAccountToProject } from "@/lib/accounts/projectBindings";
+import { accountProjectBindings, allowedAccountIdsForProject, bindAccountToProject, setAccountProjectBinding } from "@/lib/accounts/projectBindings";
 import { createManagedCopilotAccount } from "@/lib/accounts/copilot";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import * as copilotModels from "@/lib/agent/copilotModels";
@@ -679,4 +679,34 @@ describe("a Copilot account's check", () => {
     const empty = await within(here, () => verifyImportedAccount(row, { list: async () => [account], now: checkClock, readCopilotCatalog: async () => ({ ok: true as const, models: 0 }), select: async (_engine, id) => { selected.push(id); } }));
     expect([empty.state, empty.detail, selected]).toEqual(["read_failed", "no-models", []]);
   }, 60_000);
+});
+
+describe("weekly ceilings in transfers", () => {
+  test("a ceiling travels with its binding and lands on the remapped account", async () => {
+    const from = await target("ceiling-source");
+    const bytes = await within(from, async () => {
+      createManagedCodexAccount("Primary", { id: "source-primary" });
+      createManagedCodexAccount("Reserve", { id: "source-reserve" });
+      expect(setAccountProjectBinding("codex", "source-reserve", REPOSITORY, { role: "fallback", ceiling: 80 }, ["source-primary", "source-reserve"], () => NOW).ok).toBe(true);
+      return (await exportTransferBundle({ now: new Date(NOW), exportId: "ceiling-export", product: "test", env: {}, sections: ["accounts"], accounts: accountExporter("ceiling-export", { identity: async () => null }) })).bytes;
+    });
+    const decoded = await decodeBundle(bytes);
+    expect(decoded.records.find(row => row.k === `accounts|binding:codex:source-reserve:${REPOSITORY}`)?.v).toMatchObject({ fallback: true, ceiling: 80 });
+    expect(decoded.records.find(row => row.k === `accounts|binding:codex:source-primary:${REPOSITORY}`)?.v).not.toHaveProperty("ceiling");
+    const here = await target("ceiling-target");
+    const plan = await within(here, () => previewTransferImport(bytes));
+    await within(here, () => applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions }));
+    await within(here, () => {
+      const reserve = importedAccountRows().find(row => row.sourceId === "source-reserve")!.targetId!;
+      expect(accountProjectBindings().find(row => row.accountId === reserve)).toMatchObject({ fallback: true, ceiling: 80 });
+    });
+  }, 60_000);
+
+  test("an incoming ceiling outside 1 to 100 is refused before it can be written", () => {
+    const base = { engine: "codex", accountId: "source-reserve", project: REPOSITORY };
+    const key = `binding:codex:source-reserve:${REPOSITORY}`;
+    expect(validAccountRecord(key, { ...base, ceiling: 90 })).toBe(true);
+    expect(validAccountRecord(key, base)).toBe(true);
+    for (const ceiling of [0, 101, 1.5, "90", null, {}]) expect(validAccountRecord(key, { ...base, ceiling })).toBe(false);
+  });
 });

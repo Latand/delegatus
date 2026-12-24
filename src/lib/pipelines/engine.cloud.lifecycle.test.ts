@@ -559,6 +559,44 @@ for (const [id, refuseHook, exhaustedWriter, diffOutage, lateWriter] of [["build
   } finally { await settlePipelineControllerJobs(); fs.rmSync(native.root, { recursive: true, force: true }); }
 }, 30_000);
 
+test("a Cloud builder whose account crosses the operator's reserve after submission still applies its diff", async () => {
+  const native = await realProvisioningRepo("cloud-reserve");
+  try {
+    const { repo, root, git, realExec } = native;
+    fs.writeFileSync(path.join(repo, "existing.txt"), "before\n");
+    await git(repo, "add", "."); await git(repo, "commit", "-m", "base");
+    const origin = path.join(root, "origin.git");
+    await git(root, "init", "--bare", "--initial-branch=main", origin);
+    await git(repo, "remote", "add", "origin", origin); await git(repo, "push", "origin", "main");
+    const { h, submits } = await fixture();
+    h.ports.exec = realExec;
+    const { realProvisionExec } = await import("./git"); h.ports.provisionExec = realProvisionExec;
+    const cloudBuilder = { ...stage, id: "builder", role: { roleId: "builder" }, access: "read-write", prompt: "Implement {{task}} from {{prev.output}}" };
+    await create(h.ports, [cloudBuilder] as never, { publication: "remote-branch", repoDir: repo });
+    setCodexCloudEnvironmentId(lane().project, "env-fixture");
+    h.ports.cloudClient!.readDiff = async () => [
+      "diff --git a/existing.txt b/existing.txt", "--- a/existing.txt", "+++ b/existing.txt", "@@ -1 +1 @@", "-before", "+after", "",
+    ].join("\n");
+    await submitted(h);
+    expect(submits).toHaveLength(1);
+    // The task's account now sits past the operator's reserve: a new launch there is refused.
+    const available = h.ports.resolveProjectSpawn!;
+    const requests: { requestedId?: string | null; reserveExempt?: boolean }[] = [];
+    h.ports.resolveProjectSpawn = (engine, request) => {
+      requests.push({ requestedId: request.requestedId, reserveExempt: request.reserveExempt });
+      return request.reserveExempt ? available(engine, request) : { kind: "exhausted", resetsAt: null, allowedAccountIds: ["cloud-account"],
+        reserve: { accountIds: ["cloud-account"], reason: "codex account cloud-account is at 90% of its weekly window, into the 15% the operator keeps for its reset" } };
+    };
+    for (let i = 0; i < 10 && lane().state === "running"; i++) await step(h);
+    expect({ state: lane().state, detail: lane().stateDetail, error: attempt().error }).toMatchObject({ state: "completed" });
+    expect(await git(lane().worktreeDir, "show", "HEAD:existing.txt")).toBe("after");
+    expect(attempt().cloud?.patch?.applied).toBe(true);
+    // Every account check after submission was continuity for the submitted task.
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests.every(request => request.reserveExempt === true && request.requestedId === "cloud-account")).toBe(true);
+  } finally { await settlePipelineControllerJobs(); fs.rmSync(native.root, { recursive: true, force: true }); }
+}, 30_000);
+
 async function provisionHostedProject(h: ReturnType<typeof harness>) {
   const record = await provisionBeforeDispatch(h);
   record.delivery!.target.remote = "https://github.com/sample/project.git";

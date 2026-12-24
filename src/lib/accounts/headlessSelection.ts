@@ -15,8 +15,13 @@ export type HeadlessAccountSelection =
 
 type SelectableAccount = { id: string; authPresent: boolean };
 
+/** The weekly ceiling an account answers to, when the caller enforces one. */
+export type CeilingOf = (accountId: string) => number;
+
 type Capacity =
-  | { kind: "available"; remaining: number; resetsAt: number | null }
+  /** `room` is the headroom under the weekly ceiling (and under 100 on the
+      session); it equals `remaining` when no ceiling is enforced. */
+  | { kind: "available"; remaining: number; room: number; resetsAt: number | null }
   /** `passedResetsAt`: every exhausted window named a reset and the latest
       has already passed, though the reading is still fresh. */
   | { kind: "exhausted"; resetsAt: number | null; passedResetsAt?: number; observedAt?: number }
@@ -75,7 +80,7 @@ function exhaustedCapacity(windows: LimitWindow[], nowSeconds: number): Extract<
 }
 
 function capacity(observation: DurableQuotaObservation | undefined, now: number, model?: string | null,
-  paidCredits = false, ranking?: AccountCapacityRanking): Capacity {
+  paidCredits = false, ranking?: AccountCapacityRanking, ceiling?: number): Capacity {
   if (!observation) return { kind: "unknown" };
   const observedAt = Date.parse(observation.observedAt);
   const authCheckedAt = Date.parse(observation.authCheckedAt ?? "");
@@ -129,7 +134,7 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
      preserving the account as a fallback while its next probe is pending. */
   if (!authFresh || (!observationFresh && !copilotTranscript)) return { kind: "unknown" };
   if (observation.authenticated !== true) return { kind: "unknown" };
-  if (paidCredits && !ranking) return { kind: "available", remaining: 0, resetsAt: null };
+  if (paidCredits && !ranking) return { kind: "available", remaining: 0, room: 0, resetsAt: null };
   /* The provider's own word that the limit is reached holds without a window
      to read beside it (a workspace member's reading can carry none); it names
      no reset, and holds only while the live reading is fresh. */
@@ -140,9 +145,9 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   /* A tier weekly (issues #1358, #1796) gates an unattended spawn like the
      general week does, but only the tier the spawn's own model draws on
      (issue #1431); an unstated model resolves to the launch default. */
-  const windows = gatingWindows(observation.engine, observation.limits, model)
-    .map((entry) => entry.value)
-    .filter((window) => window !== null && window !== undefined);
+  const gated = gatingWindows(observation.engine, observation.limits, model)
+    .filter((entry) => entry.value !== null && entry.value !== undefined);
+  const windows = gated.map((entry) => entry.value!);
   if (!windows.length || windows.some(window => !validWindow(window))) {
     return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
   }
@@ -153,6 +158,9 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
         && window.resetsAt <= nowSeconds && quotaWindowTime(window, observedAt) <= window.resetsAt * 1_000);
   })) return { kind: "unknown" };
   const remaining = Math.min(...windows.map((window) => 100 - window.usedPercent));
+  /* Headroom measured under the weekly ceiling; the session keeps 100. */
+  const rooms = gated.map((entry) => (ceiling !== undefined && entry.window !== "session" ? ceiling : 100) - entry.value!.usedPercent);
+  const room = Math.min(...rooms);
   const exhaustedWindows = windows.filter((window) => window.usedPercent >= 100);
   /* Copilot writes a new monthly snapshot after model calls. Stale partial
      balances become unknown; a stale 100% window with a future reset remains a
@@ -171,8 +179,8 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   /* The provider's own word that the limit is reached outranks windows that
      still show room; it holds only while the reading is fresh, like they do. */
   if (remaining > 0 && !reached) {
-    const binding = windows.filter((window) => 100 - window.usedPercent === remaining);
-    return { kind: "available", remaining, resetsAt: binding.every((window) => window.resetsAt !== null && window.resetsAt > nowSeconds)
+    const binding = windows.filter((_window, index) => rooms[index] === room);
+    return { kind: "available", remaining, room, resetsAt: binding.every((window) => window.resetsAt !== null && window.resetsAt > nowSeconds)
       ? Math.max(...binding.map((window) => window.resetsAt!)) : null };
   }
   if (copilotTranscript && exhaustedWindows.some((window) => window.resetsAt === null || window.resetsAt <= nowSeconds)) return { kind: "unknown" };
@@ -222,12 +230,16 @@ export function selectHeadlessAccount(
   paidCredits?: (accountId: string) => boolean,
   ranking?: AccountCapacityRanking,
   fallbackIds: ReadonlySet<string> = new Set(),
+  /** Weekly ceilings: room is measured under them for the 25 % tier, the reset
+      order and the headroom ranking. Accounts already over theirs are removed by
+      the caller before the pool arrives; omitted leaves every measure at 100. */
+  ceilingOf?: CeilingOf,
 ): HeadlessAccountSelection {
   const byAccount = new Map(observations.map((observation) => [observation.accountId, observation]));
   const excluded = new Set(excludedIds);
   const candidates = accounts
     .filter((account) => account.authPresent)
-    .map((account) => ({ account, capacity: capacity(byAccount.get(account.id), now, model, paidCredits?.(account.id), ranking) }))
+    .map((account) => ({ account, capacity: capacity(byAccount.get(account.id), now, model, paidCredits?.(account.id), ranking, ceilingOf?.(account.id)) }))
     .filter((candidate) => candidate.capacity.kind !== "unavailable");
   if (!candidates.length) return { kind: "unavailable" };
   if (ranking === "seat") {
@@ -249,14 +261,14 @@ export function selectHeadlessAccount(
       for (const attempted of [false, true]) {
         const tier = pool.filter(candidate => excluded.has(candidate.account.id) === attempted);
         const available = tier.flatMap(candidate => candidate.capacity.kind === "available" ? [{ ...candidate.capacity, account: candidate.account }] : []);
-        const adequate = available.filter(candidate => candidate.remaining > AUTO_BALANCE_THRESHOLD);
+        const adequate = available.filter(candidate => candidate.room > AUTO_BALANCE_THRESHOLD);
         const resetOrder = adequate.length > 0 && adequate.every(candidate => candidate.resetsAt !== null);
         available.sort((left, right) => {
-          const leftAdequate = left.remaining > AUTO_BALANCE_THRESHOLD;
-          const rightAdequate = right.remaining > AUTO_BALANCE_THRESHOLD;
+          const leftAdequate = left.room > AUTO_BALANCE_THRESHOLD;
+          const rightAdequate = right.room > AUTO_BALANCE_THRESHOLD;
           return Number(rightAdequate) - Number(leftAdequate)
             || (resetOrder && leftAdequate && rightAdequate ? left.resetsAt! - right.resetsAt! : 0)
-            || right.remaining - left.remaining
+            || right.room - left.room
             || Number(right.account.id === preferredId) - Number(left.account.id === preferredId)
             || left.account.id.localeCompare(right.account.id);
         });
@@ -278,4 +290,48 @@ export function selectHeadlessAccount(
   }
   const resets = candidates.flatMap((candidate) => candidate.capacity.kind === "exhausted" && candidate.capacity.resetsAt !== null ? [candidate.capacity.resetsAt] : []);
   return { kind: "exhausted", resetsAt: resets.length ? Math.min(...resets) : null };
+}
+
+/**
+ * The least used account by its weekly reading, for the step after every
+ * allowed account is over its weekly ceiling: ceilings are then ignored, and
+ * the account with the most weekly room left takes the work. Spent, guarded
+ * and signed-out accounts never qualify; an unknown reading counts as 0 used.
+ */
+export function selectLeastUsedAccount(
+  accounts: SelectableAccount[],
+  observations: DurableQuotaObservation[],
+  preferredId: string | null | undefined,
+  excludedIds: string[],
+  now = Date.now(),
+  model?: string | null,
+  paidCredits?: (accountId: string) => boolean,
+): string | null {
+  const byAccount = new Map(observations.map((observation) => [observation.accountId, observation]));
+  const excluded = new Set(excludedIds);
+  const ranked = accounts
+    .filter((account) => account.authPresent)
+    .flatMap((account) => {
+      const sample = byAccount.get(account.id);
+      const verdict = capacity(sample, now, model, paidCredits?.(account.id));
+      if (verdict.kind === "exhausted" || verdict.kind === "unavailable") return [];
+      const windows = sample ? gatingWindows(sample.engine, sample.limits, model) : [];
+      /* Usage only rises until a window's reset, so a reading at 100 % with its
+         reset ahead is spent however old it is: never the least used. */
+      const nowSeconds = Math.floor(now / 1_000);
+      if (windows.some(({ value }) => value && value.usedPercent >= 100 && Number.isSafeInteger(value.resetsAt) && value.resetsAt! > nowSeconds)) return [];
+      const weekly = windows.flatMap(({ window, value }) => window !== "session" && value && Number.isFinite(value.usedPercent) ? [value.usedPercent] : []);
+      const session = windows.find(({ window }) => window === "session")?.value;
+      return [{
+        account,
+        used: weekly.length ? Math.max(...weekly) : 0,
+        sessionRoom: session && Number.isFinite(session.usedPercent) ? 100 - session.usedPercent : 100,
+      }];
+    })
+    .sort((left, right) => Number(excluded.has(left.account.id)) - Number(excluded.has(right.account.id))
+      || left.used - right.used
+      || right.sessionRoom - left.sessionRoom
+      || Number(right.account.id === preferredId) - Number(left.account.id === preferredId)
+      || left.account.id.localeCompare(right.account.id));
+  return ranked[0]?.account.id ?? null;
 }

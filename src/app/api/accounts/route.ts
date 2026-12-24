@@ -20,7 +20,8 @@ import { projectAliasSnapshot } from "@/lib/projects/aliases";
 import { accountProjection, currentObservation, liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { AUTO_BALANCE_THRESHOLD } from "@/lib/accounts/migration/quotaPolicy";
 import type { MigrationEngine } from "@/lib/accounts/migration/contracts";
-import { selectProjectAccount } from "@/lib/accounts/projectSelection";
+import { projectCeilingView, selectProjectAccount } from "@/lib/accounts/projectSelection";
+import { accountReserves, accountReserveStatuses } from "@/lib/accounts/accountReserve";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -169,9 +170,30 @@ export async function GET() {
     });
     return selected.kind === "available" ? selected.accountId : null;
   };
+  /* The install-wide view applies the default weekly ceiling: which accounts
+     the latest readings put over it, and whether the next pick ignores
+     ceilings because every allowed account is. */
+  const ceilingsFor = (engine: "claude" | "codex", accounts: readonly { id: string; authPresent: boolean }[], next: string | null) => {
+    if (!bindings) return { over: new Map<string, { window: string; usedPercent: number; ceiling: number; resetsAt: number | null }>(), ignored: false };
+    const observations = Object.values(snapshot.quotaObservations[engine]);
+    const selected = selectProjectAccount({
+      project: null, engine, accounts, observations, bindings,
+      preferredId: snapshot.engineRouting[engine].activeAccountId ?? (engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId()), now,
+    });
+    const view = projectCeilingView({ project: null, engine, accounts, observations, bindings, now,
+      ceilingsIgnored: selected.kind === "available" && selected.ceilingsIgnored === true && selected.accountId === next });
+    return { over: new Map(view.overCeiling.map(({ accountId, ...breach }) => [accountId, breach] as const)), ignored: view.ceilingsIgnored };
+  };
   const codexNextChosen = selectNext("codex", codexAccountList);
   const claudeAccountList = listClaudeAccounts();
   const claudeNextChosen = selectNext("claude", claudeAccountList);
+  const codexCeilings = ceilingsFor("codex", codexAccountList, codexNextChosen);
+  const claudeCeilings = ceilingsFor("claude", claudeAccountList, claudeNextChosen);
+  /* The operator's reserve per account: its setting, the pace and today's
+     spend, and whether it refuses new work now. */
+  const reserveRecord = accountReserves();
+  const codexReserves = accountReserveStatuses("codex", codexAccountList.map(account => account.id), Object.values(codexObservations), now, null, reserveRecord);
+  const claudeReserves = accountReserveStatuses("claude", claudeAccountList.map(account => account.id), Object.values(claudeObservations), now, null, reserveRecord);
   const codexLogins = managedCodexRuntime().peekLogins(codexAccountList);
   const codexAccounts = codexAccountList.map((account) => {
     const projection = accountProjection(codexObservations[account.id], account.authPresent, now);
@@ -183,6 +205,9 @@ export async function GET() {
       label: account.label,
       spendCredits: account.spendCredits === true,
       ...(codexNextChosen ? { nextChosen: codexNextChosen === account.id } : {}),
+      ...(codexCeilings.over.has(account.id) ? { overCeiling: codexCeilings.over.get(account.id) } : {}),
+      ...(codexCeilings.ignored && codexNextChosen === account.id ? { ceilingsIgnored: true } : {}),
+      ...(codexReserves.has(account.id) ? { reserve: codexReserves.get(account.id) } : {}),
       kind: account.kind,
       authPresent: account.authPresent,
       loginPending: compatibilityPending || login.state === "pending",
@@ -212,6 +237,9 @@ export async function GET() {
       id: account.id,
       label: account.label,
       ...(claudeNextChosen ? { nextChosen: claudeNextChosen === account.id } : {}),
+      ...(claudeCeilings.over.has(account.id) ? { overCeiling: claudeCeilings.over.get(account.id) } : {}),
+      ...(claudeCeilings.ignored && claudeNextChosen === account.id ? { ceilingsIgnored: true } : {}),
+      ...(claudeReserves.has(account.id) ? { reserve: claudeReserves.get(account.id) } : {}),
       kind: account.kind,
       ...(account.provider ? { provider: account.provider } : {}),
       authPresent: account.authPresent,

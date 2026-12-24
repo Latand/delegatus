@@ -24,3 +24,16 @@ test.each(["pool", "missing", "auth", "auth-age", "age", "future", "source", "we
   if (kind === "invalid") sample.limits!.weekly!.usedPercent = NaN;
   expect(proactiveAccountReserveError(sample.accountId, pool, kind === "missing" ? undefined : sample, now)).toBeString();
 });
+
+test("the operator's account reserve refuses proactive work by its reason, and a reserve that does not block admits it", () => {
+  const sample = proactiveObservation();
+  const status = (blocks: boolean) => new Map([[sample.accountId, {
+    engine: "codex" as const, accountId: sample.accountId, shape: "pace" as const, percent: 5, daytime: null, active: true,
+    usedPercent: 20, resetsAt: null, pacePerDay: 3, todaySpend: blocks ? 4 : 1, blocks, until: null,
+    reason: blocks ? "codex account account-limited spent 4 points of its weekly window today, past the operator's daily pace of 3 that keeps 5% for its reset" : null,
+  }]]);
+  expect(proactiveAccountReserveError(sample.accountId, [sample.accountId], sample, now, null, status(false))).toBeNull();
+  expect(proactiveAccountReserveError(sample.accountId, [sample.accountId], sample, now, null, status(true))).toContain("operator's reserve");
+  // The installed record is read when no verdicts are passed; an isolated state has none.
+  expect(proactiveAccountReserveError(sample.accountId, [sample.accountId], sample, now)).toBeNull();
+});
