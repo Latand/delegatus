@@ -200,7 +200,7 @@
   :root:not([data-theme="light"]) :is(.focus-visible\:ring-danger\/30, .focus-visible\:ring-danger\/40, .focus-visible\:ring-danger\/50):focus-visible { --tw-ring-color: var(--color-danger); }
   :root:not([data-theme="light"]) :is(.focus-visible\:ring-warning\/40, .focus-visible\:ring-warning\/50):focus-visible { --tw-ring-color: var(--color-warning); }
   :root:not([data-theme="light"]) .focus-within\:ring-info\/40:focus-within { --tw-ring-color: var(--color-info); }
-  :root:not([data-theme="light"]) .kb :focus-visible:not(:where(.reader-host *, .seat *, .kb-lead *, .bar-slot *)),
+  :root:not([data-theme="light"]) .kb :focus-visible:not(:where(.reader-host *, .seat *, .bar-slot *)),
   :root:not([data-theme="light"]) .composer-ghost:focus-visible,
   :root:not([data-theme="light"]) button[data-composer-send]:focus-visible { --tw-ring-color: transparent; }
   /* A filled accent action draws its solid ring flush around an accent fill,
@@ -431,7 +431,7 @@
 :root[data-theme="dark"] :is(.focus-visible\:ring-danger\/30, .focus-visible\:ring-danger\/40, .focus-visible\:ring-danger\/50):focus-visible { --tw-ring-color: var(--color-danger); }
 :root[data-theme="dark"] :is(.focus-visible\:ring-warning\/40, .focus-visible\:ring-warning\/50):focus-visible { --tw-ring-color: var(--color-warning); }
 :root[data-theme="dark"] .focus-within\:ring-info\/40:focus-within { --tw-ring-color: var(--color-info); }
-:root[data-theme="dark"] .kb :focus-visible:not(:where(.reader-host *, .seat *, .kb-lead *, .bar-slot *)),
+:root[data-theme="dark"] .kb :focus-visible:not(:where(.reader-host *, .seat *, .bar-slot *)),
 :root[data-theme="dark"] .composer-ghost:focus-visible,
 :root[data-theme="dark"] button[data-composer-send]:focus-visible { --tw-ring-color: transparent; }
 /* A filled accent action draws its solid ring flush around an accent fill,

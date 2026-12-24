@@ -4415,6 +4415,9 @@ describe("board poll delta equivalence", () => {
 });
 
 describe("Overview incremental catalog", () => {
+  /* The first task's card, in the Overview and on its project's board; the second form is the Overview of the revisions before
+     docs/design/navigation-rewrite, which a baseline bundle may still draw. */
+  const CATALOG_CARD = "[data-card='task:catalog-0'], .card[data-id='task:catalog-0']";
   browserTest("measures changed files payloads with the rendered catalog unchanged", async () => {
     const out = path.resolve(".artifacts/overview-performance");
     fs.mkdirSync(out, { recursive: true });
@@ -4444,7 +4447,7 @@ describe("Overview incremental catalog", () => {
             Object.assign(window, { overviewLongTasks: timings });
           });
           await page.goto(`${server.base}?scenario=overview-performance&cards=closed`);
-          await page.locator(card("catalog-0")).waitFor({ timeout: 30_000 });
+          await page.locator(CATALOG_CARD).first().waitFor({ timeout: 30_000 });
           await page.waitForTimeout(1500);
           type TraceEvent = { name: string; ph: string; ts: number; dur?: number; pid: number; tid: number; args?: { name?: string } };
           const trace: TraceEvent[] = [];
@@ -4474,10 +4477,10 @@ describe("Overview incremental catalog", () => {
               && event.ph === "X" && /(?:^|::)RunTask$/.test(event.name) && event.ts + (event.dur ?? 0) > mark.ts && event.ts < end).map(event => (event.dur ?? 0) / 1000));
           });
           fs.writeFileSync(path.join(out, `${variant}-trace.json`), JSON.stringify(trace));
-          const output = await page.locator("[data-kanban-board]").innerText();
-          const geometry = await page.locator("[data-kanban-board]").evaluate(board => [...board.querySelectorAll(".card[data-id]")].map(element => {
+          const output = await page.locator("[data-overview]").innerText();
+          const geometry = await page.locator("[data-overview]").evaluate(board => [...board.querySelectorAll("[data-card]")].map(element => {
             const rect = element.getBoundingClientRect();
-            return { id: element.getAttribute("data-id"), x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+            return { id: element.getAttribute("data-card"), x: rect.x, y: rect.y, width: rect.width, height: rect.height };
           }));
           readings.push({ variant, browser: browser.version(), viewport: VIEWPORT, catalog: { projects: 194, conversations: 1071, tasks: 1331, pipelines: 1071 }, samples: samples.map((sample, i) => ({ ...sample, longestTaskMs: longestTasks[i] })), renderedText: output, geometry });
           fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
@@ -4519,9 +4522,14 @@ describe("Overview incremental catalog", () => {
       for (let round = 0; round < 8; round++) for (const variant of !baseline ? ["candidate"] : round % 2 ? ["candidate", "baseline"] : ["baseline", "candidate"]) {
         const { context, page, pageErrors } = await openFixture(browser, "about:blank", VIEWPORT, "light", "en", "reduce");
         try {
-          if (variant === "baseline") await page.route("**/app.js", (route) => route.fulfill({ path: baseline!, contentType: "text/javascript" }));
+          if (variant === "baseline") {
+            await page.route("**/app.js", (route) => route.fulfill({ path: baseline!, contentType: "text/javascript" }));
+            /* Its own stylesheet, when one lies beside the bundle. */
+            const style = path.join(path.dirname(baseline!), "style.css");
+            if (fs.existsSync(style)) await page.route("**/style.css", (route) => route.fulfill({ path: style, contentType: "text/css" }));
+          }
           await page.goto(`${server.base}?scenario=overview-performance&cards=closed&size=40x300`);
-          await page.locator(card("catalog-0")).waitFor({ timeout: 30_000 });
+          await page.locator(CATALOG_CARD).first().waitFor({ timeout: 30_000 });
           await page.locator("[data-rail-project='catalog-39']").waitFor({ state: "attached" });
           await page.waitForTimeout(1_000);
           const timed = await page.evaluate(async () => {
@@ -4538,7 +4546,8 @@ describe("Overview incremental catalog", () => {
               await new Promise((resolve) => setTimeout(resolve, 150));
               return took;
             };
-            const cards = () => [...document.querySelectorAll("[data-kanban-board] .card[data-id^='task:catalog-']")].map((element) => Number(element.getAttribute("data-id")!.slice("task:catalog-".length)) % 40);
+            const ids = () => [...document.querySelectorAll("[data-kanban-board] .card[data-id^='task:catalog-'], [data-overview] [data-card^='task:catalog-']")].map((element) => element.getAttribute("data-id") ?? element.getAttribute("data-card")!);
+            const cards = () => ids().map((id) => Number(id.slice("task:catalog-".length)) % 40);
             const open: number[] = [], overview: number[] = [];
             for (let at = 1; at <= 6; at++) {
               open.push(await press(`[data-rail-project='catalog-${at}']`, () => { const shown = cards(); return shown.length > 0 && shown.every((project) => project === at); }));
@@ -8489,8 +8498,8 @@ describe("#1695 K1+K2 kanban board", () => {
         menuHeight: menu ? Math.round(menu.getBoundingClientRect().height) : 0,
         tileWidth: tile ? Math.round(tile.getBoundingClientRect().width) : null,
       } : null,
-      /* The Overview's pill, or the count a project's bar carries for its Hidden row of ⋯. */
-      hiddenCount: board.querySelector("[data-hidden-pill] .count")?.textContent ?? board.querySelector("header.bar[data-hidden-count]")?.getAttribute("data-hidden-count") ?? null,
+      /* The count a project's bar carries for its Hidden row of ⋯. */
+      hiddenCount: board.querySelector("header.bar[data-hidden-count]")?.getAttribute("data-hidden-count") ?? null,
       cards: board.querySelectorAll(".card[data-id]").length,
       pipelineSections: board.querySelectorAll(".pblock").length,
     };
@@ -13626,7 +13635,7 @@ describe("#1802 folding the rail footer and the orchestrator seat", () => {
   }, 300_000);
 });
 
-describe("#1820 the Overview is the project board over every project", () => {
+describe("#1820 the phone's Overview is the project board over every project", () => {
   /*
    * Rendered evidence for #1820: the real Viewer on its Overview, over
    * `issue1695Evidence.fixture.tsx?scenario=issue1820` — three invented
@@ -13636,14 +13645,14 @@ describe("#1820 the Overview is the project board over every project", () => {
    *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=$(which google-chrome-stable) \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx
    *
-   * What only a browser settles, and is gated here, at a desktop and a phone
-   * viewport:
+   * What only a browser settles, and is gated here on the phone, and for the
+   * first run on the desktop too (the desktop's Overview has its own case,
+   * "where to go, what waits there"):
    *   - the Overview draws the kanban board's own columns, not a grid of
    *     project cards and not a column per project;
    *   - the cards in them come from three projects at once, each carrying its
    *     own project's display name, and no canonical project key is drawn;
-   *   - a card with nobody working on it is absent from every column, and the
-   *     column head says how many of its cards are shown;
+   *   - a card with nobody working on it is absent from every column;
    *   - what needs one project to write into — «+ Task», «+ Agent», the
    *     orchestrator seat — is drawn nowhere;
    *   - `?scenario=issue1820-quiet` — projects and tasks, nobody working —
@@ -13730,7 +13739,7 @@ describe("#1820 the Overview is the project board over every project", () => {
     };
   });
 
-  browserTest("#1820: the Overview draws one board of working cards from three projects, each labelled with its own", async () => {
+  browserTest("#1820: the phone's Overview draws one board of working cards from three projects, each labelled with its own", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     fs.mkdirSync(EVIDENCE, { recursive: true });
     const server = await serveEvidenceFixture(OUT);
@@ -13840,8 +13849,10 @@ describe("#1820 the Overview is the project board over every project", () => {
 
     try {
       for (const viewport of VIEWPORTS) {
-        await board(viewport);
-        await quiet(viewport);
+        if (viewport.width < 640) {
+          await board(viewport);
+          await quiet(viewport);
+        }
         await empty(viewport);
       }
     } finally {
@@ -17325,8 +17336,8 @@ describe("#2072 one pipeline block, desktop and phone", () => {
   }, 900_000);
 });
 
-describe("#2102 task icons on the desktop board and the Overview", () => {
-  /* Every card of the pipeline-block scenario and of the Overview, with some
+describe("#2102 task icons on the desktop board", () => {
+  /* Every card of the pipeline-block scenario, with some
      tasks carrying a stored icon (`&icons=1`), at 1440 and 1080 px, in en and
      uk, light and dark. Each icon is lucide's own drawing, served the way the
      Viewer serves it. Gated per card: the icon is the head's first box and has
@@ -17376,7 +17387,7 @@ describe("#2102 task icons on the desktop board and the Overview", () => {
   type IconReading = { cards: number; loaded: number; sources: Record<"stored" | "suggested" | "default", number>; problems: unknown[]; offsets: number[] };
   const iconsDrawn = () => [...document.querySelectorAll("[data-kanban-board] .card .task-icon [data-task-icon]")].every((element) => element.querySelector("svg"));
 
-  browserTest("icons lead every card's title without taking its room, on the board and the Overview, at 1440 and 1080 px, en and uk, light and dark; the picker searches and writes", async () => {
+  browserTest("icons lead every card's title without taking its room, on the board, at 1440 and 1080 px, en and uk, light and dark; the picker searches and writes", async () => {
     const out = path.resolve(".artifacts/task-icons");
     const pngDir = process.env.TASK_ICONS_PNG_DIR ?? "/var/tmp/llv-task-icons-evidence";
     fs.mkdirSync(out, { recursive: true });
@@ -17388,7 +17399,6 @@ describe("#2102 task icons on the desktop board and the Overview", () => {
     const seatFolded = `try { localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { atlas: true }, placement: "top", width: null })); } catch {}`;
     const surfaces = [
       { name: "board", query: "?scenario=pipeline-block&icons=1", ready: '[data-kanban-board] .card[data-id="task:t-upload"]' },
-      { name: "overview", query: "?scenario=issue1820&icons=1", ready: '[data-kanban-board] .card[data-id="task:t-ledger"]' },
     ] as const;
     try {
       for (const surface of surfaces) {
@@ -20585,13 +20595,11 @@ describe("#2166 the desktop leads with the orchestrator", () => {
     const title = range(band.querySelector("h2"));
     const text = range(band.querySelector("p"));
     const button = band.querySelector<HTMLElement>("[data-overview-orchestrator-create]")!.getBoundingClientRect();
-    const firstColumn = document.querySelector<HTMLElement>("[data-kanban-board] section.column")?.getBoundingClientRect() ?? null;
     const page = band.parentElement!.getBoundingClientRect();
     return {
       band: { left: round(box.left), right: round(box.right), top: round(box.top), height: round(box.height) },
-      columnLeft: firstColumn ? round(firstColumn.left) : null,
-      /* The page the band and the columns stand in: the band keeps the same
-         edge on both sides of it. */
+      /* The page the band stands in: the band keeps the columns' 16 px on
+         both sides of it. */
       pageLeft: round(page.left),
       pageRight: round(page.right),
       insets: {
@@ -20664,7 +20672,7 @@ describe("#2166 the desktop leads with the orchestrator", () => {
         const label = `overview-band-${frame.label}`;
         const opened = await openFixture(browser, `${server.base}?scenario=orchestrator-first-overview`, viewport, "light", frame.lang);
         try {
-          await opened.page.waitForSelector("[data-kanban-board] section.column", { state: "attached", timeout: 30_000 });
+          await opened.page.waitForSelector("[data-overview]", { state: "attached", timeout: 30_000 });
           if (!BEFORE) await opened.page.waitForSelector("[data-overview-orchestrator-band]", { state: "visible", timeout: 15_000 });
           await opened.page.waitForTimeout(700);
           const reading = await readBand(opened.page);
@@ -20672,7 +20680,7 @@ describe("#2166 the desktop leads with the orchestrator", () => {
           readings[label] = reading;
           if (!BEFORE) {
             if (!reading) throw new Error("no band on an install with no seat");
-            if (!near(reading.band.left, reading.columnLeft)) failures.push(`${label}: the band starts at ${reading.band.left}, the columns at ${reading.columnLeft}`);
+            if (!near(reading.band.left - reading.pageLeft, 16)) failures.push(`${label}: the band starts ${reading.band.left - reading.pageLeft} px into the page, the columns at 16`);
             if (!near(reading.band.left - reading.pageLeft, reading.pageRight - reading.band.right)) failures.push(`${label}: the band's edges differ, ${reading.band.left - reading.pageLeft} left and ${reading.pageRight - reading.band.right} right`);
             const { insets } = reading;
             if (!near(insets.pictureLeft, 12) || !near(insets.buttonRight, 12)) failures.push(`${label}: side insets ${insets.pictureLeft} / ${insets.buttonRight}`);
@@ -29796,8 +29804,7 @@ describe("task motion and waiting reasons", () => {
 describe("needs-you filter: the board dims every card that does not wait on the operator", () => {
   /* The `needs-filter` scenario (docs/design/needs-me-filter.md): six cards on
      one board — a conversation that asks, a lane parked on a decision, a lane
-     whose decision was dismissed, and two that wait on no one — plus the
-     Overview (`issue1820`, where a conversation asks in another project), and
+     whose decision was dismissed, and two that wait on no one — plus
      a finished card that folds its outside conversations into one line. At
      1440×900 the funnel and the F key; at 390×844 the funnel in the ⚠ sheet's
      header; the last case walks 1440, 1000, 700 and 390 px in en and uk. Every reading is the production stylesheet's computed style, in
@@ -30000,36 +30007,6 @@ describe("needs-you filter: the board dims every card that does not wait on the 
         expect(await filterAttr(page), "F arms nothing").toBe(false);
         for (const id of [...LIT, ...DIM]) expect((await cardReading(page, card(id)))!.opacity, `${id} stays at full strength`).toBe(1);
         await page.screenshot({ path: path.join(SHOTS, "board-desktop-1440-light-en-nothing-waits.png") });
-        expect(pageErrors).toEqual([]);
-      } finally { await context.close(); }
-    } finally { await browser.close(); server.stop(); }
-  }, 300_000);
-
-  browserTest("Overview 1440: the filter dims the cards of every project that do not wait", async () => {
-    fs.mkdirSync(SHOTS, { recursive: true });
-    const out = path.resolve(".artifacts/needs-filter-bundle");
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch(LAUNCH);
-    try {
-      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=issue1820`, VIEWPORT, "light", "en");
-      try {
-        await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
-        await page.waitForSelector("[data-attention-filter]", { timeout: 10_000 });
-        await clearStage(page);
-        await page.waitForTimeout(600);
-        await page.screenshot({ path: path.join(SHOTS, "overview-desktop-1440-light-en-filter-off.png") });
-        await pressF(page);
-        await page.mouse.move(0, 0);
-        await page.waitForTimeout(700);
-        expect(await filterAttr(page), "F turns the Overview's filter on").toBe(true);
-        const cards = await page.evaluate(() => [...document.querySelectorAll("[data-kanban-board] .card")].map((el) => ({
-          waits: el.hasAttribute("data-attention"), opacity: Number(getComputedStyle(el).opacity),
-        })));
-        await page.screenshot({ path: path.join(SHOTS, "overview-desktop-1440-light-en-filter-on.png") });
-        expect(cards.some((entry) => entry.waits), "a card in some project waits").toBe(true);
-        expect(cards.some((entry) => !entry.waits), "a card in some project does not").toBe(true);
-        for (const entry of cards) expect(entry.opacity, entry.waits ? "a waiting card stays lit" : "a quiet card recedes").toBeCloseTo(entry.waits ? 1 : DIM_OPACITY.light, 2);
         expect(pageErrors).toEqual([]);
       } finally { await context.close(); }
     } finally { await browser.close(); server.stop(); }
@@ -38397,9 +38374,9 @@ describe("creating a new agent: the composer alone, and the conversation after S
   }, 3_600_000);
 });
 
-describe("the sidebar: where to go, what waits there, what the machine has left", () => {
+describe("the sidebar and the Overview: where to go, what waits there, what the machine has left", () => {
   /*
-   * Rendered evidence for the built sidebar (docs/design/navigation-rewrite/README.md):
+   * Rendered evidence for the built sidebar and Overview (docs/design/navigation-rewrite/README.md):
    * the real Viewer over `issue1695Evidence.fixture.tsx` with the invented projects of
    * `?rail=few|many`, at 1440x900 and 1280x720, light and dark, en and uk, in every
    * state its controls reach.
@@ -38407,13 +38384,17 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
    *   LLV_KANBAN_BROWSER_TEST=1 SIDEBAR_FRAMES_DIR=<a directory outside the checkout> \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "where to go"
    *
-   * Each frame fails when a word of the sidebar or of an opened window is cut by a box, a
+   * The Overview's states are drawn over the approved prototype's own fleet (`?rail=fleet`,
+   * `overviewFleet.fixture.ts`), so a frame here and the prototype's frame show the same work.
+   *
+   * Each frame fails when a word of the sidebar, the Overview or an opened window is cut by a box, a
    * scroll edge or the window; when half a row shows; when the line under a list counts
    * other rows than the hidden ones; when a popover comes within 4 px of a word it does not
-   * hold, or covers its own trigger; when the page scrolls. SIDEBAR_FRAMES_ONLY narrows a
+   * hold, or covers its own trigger; when the page scrolls; when two cards of the Overview
+   * touch, a word there has less contrast than 4.5, or its numbers and the sidebar's differ. SIDEBAR_FRAMES_ONLY narrows a
    * run to the frames a pattern matches, and then writes no readings;
    * SIDEBAR_FRAMES_PARALLEL sets how many frames are shot at once (4). Frames are never
-   * committed; the readings go to `evidence/navigation-rewrite/sidebar.json`.
+   * committed; the readings go to `evidence/navigation-rewrite/sidebar.json` and `overview.json`.
    */
   const OUT = path.resolve(process.env.SIDEBAR_FRAMES_DIR?.trim() || ".artifacts/navigation-sidebar");
   const ONLY = process.env.SIDEBAR_FRAMES_ONLY?.trim() ? new RegExp(process.env.SIDEBAR_FRAMES_ONLY.trim()) : null;
@@ -38441,6 +38422,8 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
     hidden?: boolean;
     /** The list has no board beside it yet. */
     bare?: boolean;
+    /** The Overview is on the page: its words are read as the sidebar's are. */
+    overview?: boolean;
     check?: (page: Page, say: Say) => Promise<string[]>;
   }
 
@@ -38560,6 +38543,89 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
     },
   ];
 
+  /* The Overview, in every scene of the approved prototype and in what the prototype did not draw. */
+  const O = "[data-overview]";
+  const fleet = (scene = "busy") => `rail=fleet&railview=overview&railaccounts=2&load=calm&fleet=${scene}`;
+  const find = (words: string | ((say: Say, lang: Lang) => string)) => async (page: Page, say: Say) => {
+    const lang = await page.evaluate(() => localStorage.getItem("llv_lang")) as Lang;
+    await page.fill("[data-overview-search]", typeof words === "string" ? words : words(say, lang));
+    await page.waitForTimeout(650);
+  };
+  const unfold = async (page: Page) => { await page.click("[data-stopped-fold]"); await page.waitForSelector("[data-column='stopped'] [data-card]"); await page.mouse.move(700, 880); };
+  /** The column's numbers, the sidebar's rows and the cards say one thing. */
+  const agree = async (page: Page) => page.evaluate(() => {
+    const count = (selector: string) => Number(document.querySelector(selector)?.textContent?.match(/\d+/)?.[0] ?? 0);
+    const rows = [...document.querySelectorAll("nav [data-rail-live]")];
+    const working = rows.reduce((sum, row) => sum + Number(row.textContent!.match(/\d+/)?.[0] ?? 0), 0);
+    const live = count("[data-column='live'] [data-column-count] [aria-hidden]"), forms = count("[data-column='form'] [data-column-count] [aria-hidden]"), told = count("[data-rail-legatus] [data-rail-count]");
+    const wrong: string[] = [];
+    if (live !== working) wrong.push(`${live} agents in the column, ${working} in the sidebar`);
+    if (forms !== told) wrong.push(`${forms} forms in the column, ${told} beside Legatus`);
+    if (document.querySelectorAll("[data-column='form'] [data-card]").length !== forms) wrong.push(`${forms} forms and another number of cards`);
+    return wrong;
+  });
+  const OVERVIEW_STATES: readonly State[] = ([
+    { name: "overview", query: fleet(), shows: "[data-column='live'] [data-card]", check: async (page) => [...await agree(page), ...(await page.locator("[data-column='live'] [data-card]").count() === 14 ? [] : ["the prototype's 14 cards are not all drawn"])] },
+    { name: "overview-empty-column", query: fleet("empty-column"), shows: "[data-column='form'] [data-column-empty]", check: agree },
+    { name: "overview-nobody", query: fleet("idle"), shows: "[data-overview-empty] [data-column='stopped']" },
+    { name: "overview-stopped", query: fleet(), shows: "[data-column='stopped'] [data-card]", act: unfold },
+    { name: "overview-card-dot", query: fleet(), shows: HINT, act: async (page) => { await page.hover("[data-card='task:fleet-photos'] [data-hint]"); await page.waitForSelector(HINT); }, check: async (page) => { const text = await page.locator(HINT).innerText(); return text.includes("photo-thumbnails") ? [] : [`the dot does not name the copy: «${text}»`]; } },
+    { name: "overview-filter", query: fleet(), shows: "[data-drop-menu]", window: "[data-drop-menu]", act: async (page) => { await page.click("[data-overview-filter]"); await page.waitForSelector("[data-drop-menu]"); } },
+    { name: "overview-filtered", query: fleet(), shows: "[data-column='live'] [data-card]", act: async (page) => { await page.click("[data-overview-filter]"); await page.click("[data-drop-choice='codex']"); }, check: async (page, say) => [
+      ...(await page.locator("[data-column='live'] [data-card]").count() === 5 ? [] : ["the filter does not leave the five Codex agents"]),
+      /* Two forms wait and the filter hides them: the column may not claim there are none. */
+      ...(await page.locator("[data-column='form'] [data-column-empty]").innerText() === say("overview.noMatch") ? [] : ["a column emptied by the filter says there is no work"]),
+    ] },
+    { name: "overview-hidden", query: fleet(), hidden: true, shows: "[data-rail-restore]", act: async (page) => { await page.click("[data-rail-hide]"); await page.waitForSelector("[data-rail-restore]"); await page.mouse.move(700, 880); } },
+    { name: "overview-found", query: fleet(), shows: "[data-overview-found]", window: "[data-overview-found]", act: find("api") },
+    { name: "overview-found-tasks", query: fleet(), shows: "[data-found^='task:']", window: "[data-overview-found]", act: find((_, lang) => (lang === "uk" ? "відповід" : "answers")) },
+    { name: "overview-found-nothing", query: fleet(), shows: "[data-overview-empty]", act: find("zzz") },
+    { name: "overview-found-error", query: `${fleet()}&found=error`, shows: "[data-found='retry']", window: "[data-overview-found]", act: find("api") },
+    { name: "overview-crowd", query: fleet("crowd"), shows: "[data-below]", check: agree },
+    { name: "overview-crowd-end", query: fleet("crowd"), shows: "[data-column='live'] [data-card]", act: async (page) => { await page.locator("[data-column='live'] [data-whole-rows]").evaluate((list) => list.scrollTo(0, list.scrollHeight)); await page.waitForTimeout(400); } },
+    { name: "overview-crowd-stopped", query: fleet("crowd"), shows: "[data-column='stopped'] [data-card]", act: unfold },
+    { name: "overview-keyboard", query: fleet(), shows: "[data-card-title]:focus-visible", act: async (page) => {
+      await page.locator("[data-overview-filter]").focus();
+      await page.keyboard.press("Tab");
+      for (const key of ["ArrowRight", "ArrowDown", "ArrowDown"]) await page.keyboard.press(key);
+    } },
+    { name: "overview-forty", query: fleet("forty"), shows: "[data-rail-search]", check: agree },
+    { name: "overview-forty-found", query: fleet("forty"), shows: "[data-rail-found]", act: async (page) => { await page.click("[data-rail-search]"); await page.keyboard.type("co"); await page.waitForSelector("[data-rail-found]"); } },
+    { name: "overview-forty-nothing", query: fleet("forty"), shows: "[data-rail-nothing]", act: async (page) => { await page.click("[data-rail-search]"); await page.keyboard.type("zzz"); await page.waitForSelector("[data-rail-nothing]"); } },
+    { name: "overview-project", query: "rail=fleet&railaccounts=2&load=calm", shows: "[data-kanban-board]" },
+    { name: "overview-loading", query: "rail=few&railview=overview&railstate=loading", bare: true, shows: "[data-overview-skeleton]" },
+    { name: "overview-unreachable", query: "rail=few&railview=overview&railstate=unreachable", bare: true, shows: "[data-overview-bar]" },
+  ] satisfies State[]).map((state) => ({ ...state, overview: state.name !== "overview-project" }));
+
+  /** What only the Overview promises: cards that keep apart, words that can be read, a bar of one line. */
+  const auditOverview = (page: Page) => page.evaluate((root) => {
+    const problems: string[] = [];
+    const page = document.querySelector<HTMLElement>(root);
+    if (!page) return problems;
+    const cards = [...page.querySelectorAll<HTMLElement>("article[data-card]")].map((card) => ({ id: card.dataset.card!, box: card.getBoundingClientRect() }));
+    for (const [at, one] of cards.entries()) for (const other of cards.slice(at + 1)) {
+      if (one.box.left < other.box.right + 4 && other.box.left < one.box.right + 4 && one.box.top < other.box.bottom + 4 && other.box.top < one.box.bottom + 4) problems.push(`${one.id} touches ${other.id}`);
+    }
+    const bar = page.querySelector<HTMLElement>("[data-overview-bar]")!;
+    if (Math.round(bar.getBoundingClientRect().height) !== 48) problems.push(`the bar is ${bar.getBoundingClientRect().height} px high`);
+    const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    const rgba = (color: string) => { paint.clearRect(0, 0, 1, 1); paint.fillStyle = color; paint.fillRect(0, 0, 1, 1); return [...paint.getImageData(0, 0, 1, 1).data]; };
+    const light = ([r, g, b]: number[]) => { const [x, y, z] = [r!, g!, b!].map((value) => { const part = value / 255; return part <= 0.03928 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4; }); return 0.2126 * x! + 0.7152 * y! + 0.0722 * z!; };
+    const walker = document.createTreeWalker(page, NodeFilter.SHOW_TEXT);
+    const read = new Set<Element>();
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const owner = node.parentElement!;
+      if (read.has(owner) || !node.textContent?.trim() || owner.closest(".sr-only, svg")) continue;
+      read.add(owner);
+      let back = [255, 255, 255, 255];
+      for (let box: Element | null = owner; box; box = box.parentElement) { const color = rgba(getComputedStyle(box).backgroundColor); if (color[3]! > 250) { back = color; break; } }
+      const [one, two] = [light(rgba(getComputedStyle(owner).color)), light(back)].sort((a, b) => b - a) as [number, number];
+      const contrast = (one + 0.05) / (two + 0.05);
+      if (contrast < 4.5) problems.push(`«${node.textContent.trim().slice(0, 40)}» has a contrast of ${contrast.toFixed(2)}`);
+    }
+    return [...new Set(problems)];
+  }, O);
+
   /** Reads one frame: what is cut, which rows are halved, what a popover stands on. */
   const audit = (page: Page, roots: string[], clear: string | null, among: string) => page.evaluate(({ roots, clear, among }) => {
     const problems: string[] = [];
@@ -38603,6 +38669,9 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
       const listed = [...list.querySelectorAll<HTMLElement>("[data-snap]")].map((row) => ({ box: row.getBoundingClientRect(), counted: row.dataset.counted !== undefined }));
       const half = listed.filter(({ box }) => box.top < edge.bottom - 1 && box.bottom > edge.bottom + 1 || box.top < edge.top - 1 && box.bottom > edge.top + 1);
       if (half.length) problems.push(`${half.length} rows of a list show by half`);
+      const last = listed.at(-1);
+      const tallest = Math.max(...listed.map(({ box }) => box.height));
+      if (list.scrollTop > 0 && last && edge.bottom - last.box.bottom > tallest + 8) problems.push(`a list scrolled to its end leaves ${Math.round(edge.bottom - last.box.bottom)} px empty`);
       const hidden = listed.filter(({ box, counted }) => counted && box.top >= edge.bottom - 1).length;
       const said = Number(/\d+/.exec(list.parentElement?.querySelector("[data-below]")?.textContent ?? "0")?.[0] ?? 0);
       if (hidden !== said) problems.push(`the line under a list says ${said} more, ${hidden} are hidden`);
@@ -38635,14 +38704,14 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
     };
   }, { roots, clear, among });
 
-  browserTest("every state fits, says itself and hides nothing, at two sizes, in both schemes and languages", async () => {
+  const shootAll = async (states: readonly State[], record: string) => {
     fs.mkdirSync(OUT, { recursive: true });
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-sidebar-")));
     const browser = await chromium.launch(LAUNCH);
     const failures: string[] = [];
     const readings: Record<string, unknown>[] = [];
     try {
-      const jobs = STATES.flatMap((state) => SIZES.flatMap((size) => (["light", "dark"] as const).flatMap((scheme) => (["en", "uk"] as const).map((lang) => ({
+      const jobs = states.flatMap((state) => SIZES.flatMap((size) => (["light", "dark"] as const).flatMap((scheme) => (["en", "uk"] as const).map((lang) => ({
         state, size, scheme, lang, frame: `${state.name}-${size.width}-${scheme}-${lang}`,
       }))))).filter(({ frame }) => !ONLY || ONLY.test(frame));
       const shoot = async ({ state, size, scheme, lang, frame }: (typeof jobs)[number]) => {
@@ -38658,8 +38727,9 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
           await state.act?.(page, say);
           await page.waitForTimeout(350);
           await page.screenshot({ path: path.join(OUT, `${frame}.png`) });
-          const { problems, rail, main } = await audit(page, [RAIL, ...(state.window ? [state.window] : [])], state.clear ?? state.beside ?? null, state.beside ? RAIL : "body");
+          const { problems, rail, main } = await audit(page, [RAIL, ...(state.overview ? [O] : []), ...(state.window ? [state.window] : [])], state.clear ?? state.beside ?? null, state.beside ? RAIL : "body");
           problems.forEach(fail);
+          if (state.overview) (await auditOverview(page)).forEach(fail);
           if (state.hidden ? rail : rail?.width !== 240) fail(`the sidebar is ${rail?.width ?? "absent"} px wide`);
           const shown = await page.locator(state.shows).evaluateAll((all) => all.filter((element) => {
             const box = element.getBoundingClientRect();
@@ -38682,15 +38752,278 @@ describe("the sidebar: where to go, what waits there, what the machine has left"
     } finally {
       await browser.close();
       server.stop();
-      fs.writeFileSync(path.join(OUT, "failures.txt"), `${failures.join("\n")}\n`);
+      fs.writeFileSync(path.join(OUT, `${record}-failures.txt`), `${failures.join("\n")}\n`);
     }
     if (!ONLY) {
       readings.sort((one, other) => String(one.frame).localeCompare(String(other.frame)));
       fs.mkdirSync("evidence/navigation-rewrite", { recursive: true });
-      fs.writeFileSync("evidence/navigation-rewrite/sidebar.json", `${JSON.stringify({ values: "invented", readings, failures }, null, 1)}\n`);
+      fs.writeFileSync(`evidence/navigation-rewrite/${record}.json`, `${JSON.stringify({ values: "invented", readings, failures }, null, 1)}\n`);
     }
     expect(failures).toEqual([]);
-  }, 1_800_000);
+  };
+
+  browserTest("every state of the sidebar fits, says itself and hides nothing, at two sizes, in both schemes and languages", () => shootAll(STATES, "sidebar"), 1_800_000);
+  /* docs/design/needs-attention.md §6: an agent's request is a notice, and only
+     the operator's press moves the screen. The press ends on what is drawn —
+     the parent card holding the conversation, its words in the window — and
+     Back ends on the screen it left. */
+  browserTest("request_attention opens the agent's conversation in its card, and Back returns to the screen it left", async () => {
+    type Ask = { evidence: Evidence & { askEvents: string[]; raiseAsk(path: string, reason: string, origin?: string): void } };
+    const out = path.join(OUT, "attention");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-attention-")));
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const TARGET = "/repo/fleet-stock.jsonl";
+    try {
+      await Promise.all(([[1440, 900, "dark", "uk"], [1280, 720, "light", "en"]] as const).map(async ([width, height, scheme, lang]) => {
+        const name = `${width}-${scheme}-${lang}`;
+        const fail = (text: string) => failures.push(`${name}: ${text}`);
+        const home = `${server.base}?scenario=tier-limits&rail=fleet&railaccounts=2&load=calm&railview=overview`;
+        const { context, page, pageErrors } = await openFixture(browser, home, { width, height }, scheme, lang, "reduce");
+        /** What the screen shows: the page, the conversations open on it, and what presence tells `operator_snapshot`. */
+        const where = () => page.evaluate(() => {
+          const posts = (window as unknown as Ask).evidence.presence;
+          const focused = posts[posts.length - 1]?.focusedPath ?? null;
+          const readers = [...document.querySelectorAll<HTMLElement>("[data-kanban-reader]")].filter((reader) => reader.getClientRects().length).map((reader) => reader.dataset.kanbanReader);
+          return { overview: Boolean(document.querySelector("[data-overview]")), legatus: Boolean(document.querySelector("[data-legatus-screen]")), project: document.querySelector("[data-rail-project][aria-current]")?.getAttribute("data-rail-project") ?? null, readers, focused, hash: location.hash };
+        });
+        type Where = Awaited<ReturnType<typeof where>>;
+        const reach = async (wanted: (now: Where) => boolean, what: string) => {
+          const until = Date.now() + 12_000;
+          for (;;) {
+            const now = await where();
+            if (wanted(now)) return now;
+            if (Date.now() > until) { fail(`${what}: ${JSON.stringify(now)}`); await page.screenshot({ path: path.join(out, `${name}-failed.png`) }); return now; }
+            await page.waitForTimeout(100);
+          }
+        };
+        const same = (one: Where, other: Where) => one.overview === other.overview && one.legatus === other.legatus && one.project === other.project && one.focused === other.focused;
+        const shown = (now: Where) => now.focused === TARGET && now.readers.includes("conversation_fleet-stock");
+        /** The conversation as it is drawn: the card's agent window, whose list names the card, wholly on the page, its words under the pointer. */
+        const readable = () => page.evaluate(() => {
+          const reader = [...document.querySelectorAll<HTMLElement>('[data-kanban-reader="conversation_fleet-stock"]')].find((entry) => entry.getClientRects().length);
+          if (!reader) return "no conversation is drawn";
+          const list = document.querySelector<HTMLElement>("[data-agent-window]");
+          if (!list || !/Залишки на складі не збігаються|Stock counts differ/.test(list.innerText)) return "the window does not name the card";
+          const box = reader.getBoundingClientRect();
+          if (box.left < -1 || box.top < -1 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1) return `it reaches past the window: ${JSON.stringify(box)}`;
+          const words = [...reader.querySelectorAll<HTMLElement>("*")].filter((entry) => entry.getBoundingClientRect().height > 8 && getComputedStyle(entry).visibility === "visible" && /Перша половина готова|The first half is done/.test(entry.textContent ?? "")).at(-1);
+          if (!words) return "its last answer is not drawn";
+          const line = words.getBoundingClientRect();
+          const hit = document.elementFromPoint(line.left + Math.min(20, line.width / 2), line.top + line.height / 2);
+          if (!hit || !(words.contains(hit) || hit.contains(words))) return `its last answer is covered by ${hit?.className}`;
+          return parseFloat(getComputedStyle(words).fontSize) >= 12 ? null : "its words are under 12 px";
+        });
+        const raise = (origin?: string) => page.evaluate(([target, reason, from]) => (window as unknown as Ask).evidence.raiseAsk(target!, reason!, from), [TARGET, lang === "uk" ? "Прайси імпортуються, перегляньте перші рядки" : "The import works, please look at the first rows", origin] as const);
+        /* From four screens: the Overview, Legatus's, another project with a conversation open, and the same project with another card open. */
+        const leaveFrom: Array<[string, (now: Where) => boolean, () => Promise<void>]> = [
+          ["overview", (now) => now.overview, async () => {}],
+          ["legatus", (now) => now.legatus, async () => { await page.click("[data-rail-legatus]"); }],
+          ["other-project", (now) => now.focused === "/repo/fleet-webhook.jsonl", async () => { await page.click('[data-rail-project="harbor"]'); await page.locator('[data-id="task:fleet-webhook"] [data-stage="reviewer"]').first().click(); }],
+          ["same-project", (now) => now.focused === "/repo/fleet-prices.jsonl", async () => { await page.keyboard.press("Escape"); await page.click('[data-rail-project="parts"]'); await page.locator('[data-id="task:fleet-prices"] [data-stage="builder"]').first().click(); }],
+        ];
+        try {
+          await page.waitForSelector("[data-overview-board]", { timeout: 20_000 });
+          await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
+          for (const [from, there, stand] of leaveFrom) {
+            await stand();
+            const before = await reach(there, `${from}: the screen to leave`);
+            await page.waitForTimeout(500);
+            await raise();
+            const notice = page.locator('[data-sound-caption="your-move"]:not([data-leaving])').last();
+            await notice.waitFor({ timeout: 15_000 });
+            await page.waitForTimeout(400);
+            if (!same(await where(), before)) fail(`${from}: the request moved the screen to ${JSON.stringify(await where())}`);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-1-asked.png`) });
+            await notice.click();
+            const opened = await reach(shown, `${from}: the press did not open the conversation`);
+            await page.waitForTimeout(600);
+            const problem = await readable();
+            if (problem) fail(`${from}: ${problem}`);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-2-opened.png`) });
+            await page.goBack();
+            const after = await reach((now) => same(now, before), `${from}: Back did not return to ${JSON.stringify(before)}`);
+            await page.waitForTimeout(400);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-3-back.png`) });
+            readings[`${name}-${from}`] = { before, opened, after };
+          }
+          /* The operator's own command follows at once and leaves its own way back. */
+          await page.goto("about:blank");
+          await page.goto(home);
+          await page.waitForSelector("[data-overview-board] [data-card='task:fleet-stock']");
+          const before = await reach((now) => now.overview, "command: the Overview");
+          await raise("operator");
+          const opened = await reach(shown, "command: the screen did not follow");
+          const chip = page.locator("[data-agent-window] [data-testid='attention-return']");
+          await chip.waitFor({ timeout: 10_000 });
+          await page.waitForTimeout(600);
+          const problem = await readable();
+          if (problem) fail(`command: ${problem}`);
+          await page.screenshot({ path: path.join(out, `${name}-command-opened.png`) });
+          await chip.click();
+          const after = await reach((now) => same(now, before), "command: the way back did not return");
+          readings[`${name}-command`] = { before, opened, after, events: await page.evaluate(() => (window as unknown as Ask).evidence.askEvents) };
+          if (pageErrors.length) fail(pageErrors.join(" | "));
+        } catch (error) {
+          fail((error as Error).message.split("\n").slice(0, 3).join(" "));
+          await page.screenshot({ path: path.join(out, `${name}-failed.png`) }).catch(() => {});
+        } finally { await context.close(); }
+      }));
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ readings, failures }, null, 1)}\n`);
+    expect(failures).toEqual([]);
+  }, 300_000);
+
+  /* docs/design/navigation-rewrite/README.md, «Dropped and moved functions»:
+     each row that moved is pressed where it now lives, and what it did before
+     is read back from the page. */
+  browserTest("every function the redesign moved works in its new place", async () => {
+    const out = path.join(OUT, "moved");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-moved-")));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    const tried: string[] = [];
+    try {
+      await Promise.all(([[1440, 900, "dark", "uk"], [1280, 720, "light", "en"]] as const).map(async ([width, height, scheme, lang]) => {
+        const say: Say = (key, params) => translate(lang as Lang, key, params);
+        const home = `${server.base}?scenario=tier-limits&rail=fleet&railaccounts=2&load=calm&railview=overview`;
+        const { context, page, pageErrors } = await openFixture(browser, home, { width, height }, scheme, lang, "reduce");
+        page.setDefaultTimeout(8_000);
+        const start = async () => { await page.goto("about:blank"); await page.goto(home); await see("[data-overview-board]"); };
+        const see = (selector: string) => page.locator(selector).first().waitFor({ state: "visible" });
+        const gone = (selector: string) => page.locator(selector).first().waitFor({ state: "detached" });
+        const overview = async () => { await page.click("[data-rail-overview]"); await see("[data-overview-board]"); };
+        const search = async (words: string) => { await page.keyboard.press("/"); await page.waitForSelector("[data-overview-search]:focus"); await page.fill("[data-overview-search]", words); await page.waitForTimeout(650); };
+        const openProject = () => page.locator("nav [data-rail-project][aria-current='page']").getAttribute("data-rail-project");
+        const expectProject = async (project: string) => { await page.waitForSelector(`nav [data-rail-project='${project}'][aria-current='page']`); await see("[data-kanban-board]"); };
+        const steps: Array<[string, () => Promise<void>]> = [
+          ["S2 hide and restore by B", async () => { await page.keyboard.press("b"); await see("[data-rail-restore]"); await page.keyboard.press("b"); await see("nav [data-rail-project]"); }],
+          ["S4 the list's search opens a project", async () => {
+            /* The list fits the taller window, which has no magnifier. */
+            if (!await page.locator("[data-rail-search]").count()) { if (height < 900) throw new Error("the list does not fit and has no search"); return; }
+            await page.click("[data-rail-search]");
+            await page.keyboard.type("loom");
+            await page.waitForSelector("[data-rail-found='loom'][aria-selected='true']");
+            await page.keyboard.press("Enter");
+            await expectProject("loom");
+            await overview();
+          }],
+          ["S5 a new project from the folder control", async () => { await page.click("[data-testid='rail-create-project']"); await see("[data-create-project-form] input"); await page.keyboard.press("Escape"); await gone("[data-nav-window='new-project']"); }],
+          ["S11 the dot's popover names the questions", async () => {
+            await page.hover(dot("harbor"));
+            await see(HINT);
+            const text = await page.locator(HINT).innerText();
+            if (!/^1 (форма|form) .*3 (агенти|agents)/.test(text)) throw new Error(`it says «${text}»`);
+            await page.mouse.move(width / 2, height - 10);
+          }],
+          ["S12, S13 the row's menu archives, the filter's Archive restores", async () => {
+            /* A scroll closes an open menu, so the row is brought into view first. */
+            await page.locator("[data-rail-project='pebble']").scrollIntoViewIfNeeded();
+            await page.waitForTimeout(400);
+            await page.hover("[data-rail-project='pebble']");
+            await page.click("[data-rail-row-menu='pebble']");
+            await page.click("[data-row-menu-item='archive']");
+            await page.click("[data-row-menu-confirm='archive']");
+            await gone("nav [data-rail-project='pebble']");
+            await page.click("[data-rail-filter]");
+            await page.getByRole("menuitemradio", { name: say("nav.archive") }).click();
+            await see("[data-rail-archived] [data-rail-project='pebble']");
+            await page.hover("[data-rail-project='pebble']");
+            await page.click("[data-rail-row-menu='pebble']");
+            await page.click("[data-row-menu-item='unarchive']");
+            /* Its last project restored, the archive gives way to the whole list. */
+            await gone("[data-rail-archived]");
+            await see("nav [data-rail-project='pebble']");
+          }],
+          ["S16 the memory line opens the cleanup window", async () => { await page.click("[data-memory-line]"); await see("[data-system-details]"); await page.keyboard.press("Escape"); await gone("[data-system-details]"); }],
+          ["S17, S18 an account's line opens its panel and chart", async () => {
+            await page.locator("[data-account-open]").first().click();
+            await see("[data-engine-panel='claude'] [role='dialog']");
+            await page.locator("[data-account-open-chart]").first().click();
+            await see("[data-burndown-dialog]");
+            await page.keyboard.press("Escape");
+            await gone("[data-burndown-dialog]");
+            if (await page.locator("[data-engine-panel='claude']").count()) { await page.keyboard.press("Escape"); await gone("[data-engine-panel='claude'] [role='dialog']"); }
+          }],
+          ["S19 Telegram in the settings", async () => { await page.click("[data-rail-menu]"); await page.click("[data-rail-menu-settings]"); await see("[data-settings-window]"); await page.click("[data-settings-section-row='telegram']"); await page.locator("[data-telegram-account-row] button, button[data-telegram-account-row]").first().click(); await see("[data-telegram-account-page]"); await start(); }],
+          ["O2 the one field finds a message", async () => { await search("api"); await page.locator("[data-found^='message:']").first().click(); await page.waitForFunction(() => location.hash.startsWith("#f=")); await start(); }],
+          ["O2 and every message with the words", async () => {
+            await search("api");
+            await page.click("[data-found='all-messages']");
+            await see("[data-global-search]");
+            if (await page.inputValue("[data-search-input]") !== "api") throw new Error("the search window lost the words");
+            await page.keyboard.press("Escape");
+            await gone("[data-global-search]");
+          }],
+          ["O5 the one field finds a project and a task", async () => {
+            await overview();
+            await search("api");
+            await page.keyboard.press("Enter");
+            await expectProject("harbor");
+            await overview();
+            await search(lang === "uk" ? "стислі відповіді" : "compressed answers");
+            await page.locator("[data-found^='task:']").first().click();
+            await expectProject("harbor");
+            await page.waitForFunction(() => { const box = document.querySelector("[data-id='task:fleet-h4']")?.getBoundingClientRect(); return Boolean(box && box.top < innerHeight && box.bottom > 0); });
+            await overview();
+          }],
+          ["O6 the filter by agent and by stopped work", async () => {
+            await page.click("[data-overview-filter]");
+            await page.click("[data-drop-choice='codex']");
+            await page.waitForFunction(() => document.querySelectorAll("[data-column='live'] [data-card]").length === 5);
+            await page.click("[data-overview-filter]");
+            await page.click("[data-drop-choice='all']");
+            await page.click("[data-overview-filter]");
+            await page.click("[data-drop-choice='stopped']");
+            await gone("[data-column='stopped']");
+            await page.click("[data-overview-filter]");
+            await page.click("[data-drop-choice='stopped']");
+            await see("[data-column='stopped']");
+          }],
+          ["O7, O8, O11 a card opens on its project's board, which has the rest", async () => {
+            await page.click("[data-card='task:fleet-typos'] [data-card-title]");
+            await expectProject("parts");
+            await page.waitForFunction(() => { const box = document.querySelector("[data-id='task:fleet-typos']")?.getBoundingClientRect(); return Boolean(box && box.top < innerHeight && box.bottom > 0); });
+            for (const status of ["inbox", "done"]) if (!await page.locator(`.column[data-status='${status}'] .card`).count()) throw new Error(`the board has no ${status} card`);
+            if (!await page.locator("[data-id='task:fleet-typos'] [data-rename]").count()) throw new Error("the card has no rename");
+            await overview();
+          }],
+          ["O1 a stop leads to its board", async () => { await page.click("[data-stopped-fold]"); await page.click("[data-column='stopped'] [data-card='task:fleet-pdf']"); await expectProject("loom"); await overview(); }],
+          ["O4 the questions stand on Legatus's row", async () => { await page.click("[data-rail-legatus]"); await see("[data-legatus-screen]"); await overview(); }],
+          ["O16, S8 New agent starts work from the Overview", async () => {
+            await page.click("[data-rail-new-agent]");
+            await see("[data-nav-window='new-agent']");
+            await page.waitForSelector("[data-start-question]:focus");
+            await page.keyboard.type("Why is the stock wrong?");
+            await page.waitForSelector("[data-start-agent]:not([disabled])");
+            await page.keyboard.press("Escape");
+            await gone("[data-nav-window='new-agent']");
+          }],
+        ];
+        await see("[data-overview-board]");
+        await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
+        for (const [step, act] of steps) {
+          try {
+            await act();
+            tried.push(`${width}-${scheme}-${lang}: ${step}`);
+          } catch (error) {
+            failures.push(`${width}-${scheme}-${lang}: ${step}: ${(error as Error).message.split("\n").slice(0, 3).join(" ")} (in ${await openProject().catch(() => null) ?? "the Overview"})`);
+            await page.screenshot({ path: path.join(out, `${width}-${step.split(" ")[0]!.replace(",", "")}.png`) });
+            await start().catch(() => {});
+          }
+        }
+        if (pageErrors.length) failures.push(`${width}: ${pageErrors.join(" | ")}`);
+        await context.close();
+      }));
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "tried.json"), `${JSON.stringify({ tried: tried.sort(), failures }, null, 1)}\n`);
+    expect(failures).toEqual([]);
+  }, 300_000);
+
+  browserTest("every state of the Overview fits, says itself and hides nothing, at two sizes, in both schemes and languages", () => shootAll(OVERVIEW_STATES, "overview"), 1_800_000);
 });
 
 describe("disk warning destinations", () => {
@@ -40362,11 +40695,10 @@ describe("sidebar and board count working agents by one rule", () => {
    * The sidebar row said 38 working while the board said 12 for the same
    * project at the same moment (2026-10-07). Both now read `isWorkingAgent`:
    * the selected project's sidebar row and the board header show one number,
-   * the Overview's top line is the sum of the rows, the In progress column counts the
+   * the Overview's In progress column says the sum of the rows, the board's own column counts the
    * same agents on its own cards, and the phone's project list says the
-   * desktop's number in the same green ● style. On the Overview the top line
-   * says who is working, and the attention island alone says who needs you,
-   * with the rail's Overview row 👤.
+   * desktop's number in the same green ● style. The Overview's Needs you column
+   * and the Legatus row say one number of open forms.
    * Desktop 1440 and phone 390, English and Ukrainian.
    *
    *   LLV_KANBAN_BROWSER_TEST=1 bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "one rule"
@@ -40413,29 +40745,24 @@ describe("sidebar and board count working agents by one rule", () => {
           await desk.page.screenshot({ path: path.join(out, `${lang}-1440.png`) });
           readings.push({ lang, width: 1440, ...read, sum });
 
-          /* The Overview says who is working once, on its top line, and who needs you once,
-             in the attention island, whose number is the rail's Overview row 👤. */
+          /* The Overview says who is working and how many forms wait in the heads of its columns:
+             the sum of the sidebar's rows, and the number beside Legatus. */
           await desk.page.locator("aside[data-project-rail] [data-rail-overview]").click();
-          await desk.page.waitForSelector(".bar[data-bar='overview']", { timeout: 20_000 });
+          await desk.page.waitForSelector("[data-overview-board]", { timeout: 20_000 });
           await desk.page.waitForTimeout(500);
           const overview = await desk.page.evaluate(() => {
             const text = (element: Element | null | undefined) => element?.textContent ?? null;
             return {
               railNeeds: text(document.querySelector("aside[data-project-rail] [data-rail-legatus] [data-rail-count]")),
-              topLine: text(document.querySelector("h1")?.nextElementSibling),
-              summary: text(document.querySelector(".bar[data-bar='overview'] .summary")),
-              island: text(document.querySelector("[data-attention-island] [data-attention-count] .tabular-nums")),
-              column: text(document.querySelector("[data-kanban-board] [data-status='assigned'] .col-head .live .ct")),
+              forms: text(document.querySelector("[data-column='form'] [data-column-count] .sr-only")),
+              working: text(document.querySelector("[data-column='live'] [data-column-count] .sr-only")),
+              cards: document.querySelectorAll("[data-column='form'] [data-card]").length,
             };
           });
-          const working = sum;
-          expect(overview.topLine).toContain(translate(lang, "overview.agentsWorkingIn", { count: working, projects: translate(lang, "overview.projects", { count: read.rows.filter((row) => count(row.live) > 0).length }) }));
-          expect(overview.summary).not.toContain(translate(lang, "kanban.overviewWorking", { count: working }));
+          expect(overview.working).toBe(translate(lang, "nav.agentsWorking", { count: sum }));
           expect(count(overview.railNeeds)).toBeGreaterThan(0);
-          expect(count(overview.island)).toBe(count(overview.railNeeds));
-          expect(overview.summary).not.toContain(translate(lang, "kanban.overviewNeeds", { count: count(overview.railNeeds) }));
-          expect(overview.summary).toBe(translate(lang, "kanban.overviewTasks", { count: count(overview.summary) }));
-          if (overview.column) expect(overview.column).toBe(translate(lang, "kanban.columnWorking", { count: count(overview.column) }));
+          expect(overview.forms).toBe(translate(lang, "nav.formsWaitForYou", { count: count(overview.railNeeds) }));
+          expect(overview.cards).toBe(count(overview.railNeeds));
           await desk.page.screenshot({ path: path.join(out, `${lang}-1440-overview.png`) });
           expect(desk.pageErrors).toEqual([]);
           readings.push({ lang, width: 1440, surface: "overview", ...overview });

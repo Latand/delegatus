@@ -20,7 +20,8 @@ const WORDS = {
  * A list that scrolls what does not fit and never shows half a row: its height
  * is cut back to the last whole `[data-snap]`, and a line under it says how
  * many more projects, tasks or accounts there are. Only rows that also carry
- * `data-counted` are counted; a heading or another line is not.
+ * `data-counted` are counted; a heading or another line is not. Room after the
+ * last row lets the list end on a whole row at its top too.
  */
 export function WholeRows({ children, of, className = "", onOverflow }: {
   children: ReactNode;
@@ -34,6 +35,7 @@ export function WholeRows({ children, of, className = "", onOverflow }: {
   const inner = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState<number | null>(null);
   const [below, setBelow] = useState<number | null>(null);
+  const [tail, setTail] = useState(0);
   const told = useRef(onOverflow);
   useEffect(() => { told.current = onOverflow; });
   const read = useCallback(() => {
@@ -41,18 +43,23 @@ export function WholeRows({ children, of, className = "", onOverflow }: {
     const list = inner.current;
     if (!room || !list) return;
     /* Layout positions, which a row gliding to its new place does not change. */
-    const rows = [...list.querySelectorAll<HTMLElement>("[data-snap]")].map((row) => ({ end: row.offsetTop + row.offsetHeight, counted: row.dataset.counted !== undefined }));
+    const rows = [...list.querySelectorAll<HTMLElement>("[data-snap]")].map((row) => ({ start: row.offsetTop, end: row.offsetTop + row.offsetHeight, counted: row.dataset.counted !== undefined }));
     const full = room.clientHeight;
-    const overflows = (rows.at(-1)?.end ?? 0) > full + 1;
+    const last = rows.at(-1)?.end ?? 0;
+    const overflows = last > full + 1;
     told.current?.(overflows);
     if (!overflows) {
       setHeight(null);
       setBelow(null);
+      setTail(0);
       return;
     }
+    const rest = rows.find(({ start }) => last - start <= full - BELOW);
+    setTail(rest ? rest.start + full - BELOW - last : 0);
     const top = list.scrollTop;
     const whole = rows.findLast(({ end }) => end > top && end - top <= full - BELOW);
-    const next = whole ? Math.ceil(whole.end - top) : full - BELOW;
+    /* With the last row on screen the list keeps its whole height: cut to that row, it could scroll on and lose the rows above. */
+    const next = whole && whole.end < last ? Math.ceil(whole.end - top) : full - BELOW;
     setHeight(next);
     const hidden = rows.filter(({ end }) => end > top + next + 1);
     setBelow(hidden.length ? hidden.filter(({ counted }) => counted).length : null);
@@ -75,6 +82,7 @@ export function WholeRows({ children, of, className = "", onOverflow }: {
         onScroll={read}
       >
         {children}
+        {tail ? <div aria-hidden style={{ height: tail }} /> : null}
       </div>
       {below !== null ? (
         <button
@@ -90,4 +98,23 @@ export function WholeRows({ children, of, className = "", onOverflow }: {
       ) : null}
     </div>
   );
+}
+
+/** The list above in a box as tall as its rows, up to `room` pixels: for a list that stands on its own, with nothing above it to fill. */
+export function FitRows({ children, of, room, className = "" }: { children: ReactNode; of: keyof typeof WORDS; room: () => number; className?: string }) {
+  const outer = useRef<HTMLDivElement>(null);
+  const [height, setHeight] = useState<number>();
+  const most = useRef(room);
+  useEffect(() => { most.current = room; });
+  const read = useCallback(() => {
+    const rows = outer.current?.querySelectorAll<HTMLElement>("[data-snap]");
+    const last = rows?.[rows.length - 1];
+    if (last) setHeight(Math.min(Math.ceil(last.offsetTop + last.offsetHeight), Math.floor(most.current())));
+  }, []);
+  useLayoutEffect(() => {
+    read();
+    window.addEventListener("resize", read);
+    return () => window.removeEventListener("resize", read);
+  }, [read, children]);
+  return <div ref={outer} className={`flex min-h-0 flex-col ${className}`} style={{ height }}><WholeRows of={of}>{children}</WholeRows></div>;
 }

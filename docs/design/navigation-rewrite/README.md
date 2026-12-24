@@ -3,8 +3,8 @@
 The desktop's left sidebar and the Overview of all projects, drawn anew. Three
 variants were prototyped; the operator chose the first, the state board, with
 one addition (search in the project list) and a new order of the projects. This
-file is the record of that choice. The sidebar is built
-(`src/components/navigation/`); the Overview follows on the same parts.
+file is the record of that choice. Both are built in
+`src/components/navigation/` on the same parts.
 
 The phone keeps its own navigation and is not part of this.
 
@@ -17,8 +17,27 @@ with its count and a chevron; it has no buttons and says that the orchestrator
 is handling it.
 
 Empty columns speak only for themselves. The whole view says that nobody works
-only when no agent works in any project. A card from a worktree stands under its
-parent project; the popover of its dot names the copy.
+only when no agent works in any project. A column the search or the filter has
+emptied says that nothing matches, and claims nothing about the work. A card
+from a worktree stands under its parent project; the popover of its dot names
+the copy.
+
+- **The bar** is 48 px: the name, one search field and one Filter menu.
+- **The search** (`/`) narrows the cards as it is typed and lists what it finds
+  under the field: projects, tasks that have no card here, and messages. Enter
+  opens the marked row. The last row takes the words to the search window, which
+  has every message.
+- **Filter** picks the agents of one engine and shows or hides stopped work.
+- **A card** has the project, the age and the state dot, the title in full, and
+  who works on it with their model. It names up to three agents; past that the
+  rest are a number. The whole card is one press, and it opens on its project's
+  board.
+- **The keyboard.** Arrow keys walk the cards as they lie; Home and End go to
+  the first and the last.
+
+`useOverviewWork.ts` turns the tasks, pipelines and conversations into cards
+through the project board's own card model, so a card's state is the board's.
+`workState.ts` is the one place where that state becomes a column.
 
 Cost: a project's cards are spread over the board, and rows move as work moves.
 
@@ -83,8 +102,9 @@ project's board has them.
 
 A working agent is one whose turn is running now; a form is one the operator
 has not answered. `src/components/navigation/fleet.ts` counts both, per project
-and in all, once per snapshot. The sidebar reads it, and the Overview reads the
-same object. The dots (`StateDot.tsx`), their words (`stateWords.ts`) and the
+and in all, once per snapshot, with the stopped tasks. The sidebar reads it, and
+the Overview reads the same object. In progress counts the agents, so a task
+with three of them is one card and three in the number. The dots (`StateDot.tsx`), their words (`stateWords.ts`) and the
 popover (`Hint.tsx`) are shared parts too, as is the menu that opens under a
 control (`DropMenu.tsx`) and the list that stops at whole rows
 (`WholeRows.tsx`).
@@ -123,7 +143,15 @@ control (`DropMenu.tsx`) and the list that stops at whole rows
 | O13–O15 | first run, no projects, loading and failure states | kept as they are |
 | O16 | no way to start work from the Overview | New agent in the sidebar |
 
-The S rows are built; the O rows are the Overview's.
+## An agent's request
+
+A press on an agent's notice (`request_attention`) opens the conversation in the
+agent window of its card, from the Overview, Legatus's screen or any board, and
+Back returns to the screen it was pressed on, with the conversation that was
+open there. On the phone the notices sheet does the same with a full screen.
+A command of the operator's own moves the screen at once and leaves a way back;
+while an agent window covers the board, that control stands at the foot of the
+window's list, in words.
 
 ## What the product cannot show as drawn
 
@@ -142,8 +170,12 @@ LLV_KANBAN_BROWSER_TEST=1 bash scripts/gate-slot.sh bun test \
   src/components/kanban/kanbanBoard.browser.test.tsx -t "where to go, what waits there"
 ```
 
-The case draws every state of the sidebar at 1440×900 and 1280×720, in light and
-dark, English and Ukrainian, over invented projects. It fails on cut words, half
-rows, a count that does not match the rows below it, a popover within 4 px of a
-word, and a page that scrolls sideways. `SIDEBAR_FRAMES_ONLY=<pattern>` narrows
-it to some states; frames go to `SIDEBAR_FRAMES_DIR` and are not committed.
+The first case draws every state of the sidebar at 1440×900 and 1280×720, in
+light and dark, English and Ukrainian, over invented projects. A second does the
+same for the Overview, a third presses every moved function in its new place,
+and a fourth follows an agent's request there and back (its phone twin is
+`request_attention on the phone` in `issue1671Evidence.browser.test.tsx`). They
+fail on cut words, half rows, a count that does not match the rows below it, a
+popover within 4 px of a word, and a page that scrolls sideways.
+`SIDEBAR_FRAMES_ONLY=<pattern>` narrows them to some states; frames go to
+`SIDEBAR_FRAMES_DIR` and are not committed.

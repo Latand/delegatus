@@ -353,15 +353,16 @@ async function refreshFeed(): Promise<void> {
   });
 }
 
-/** Drives the real palette: `/` opens it, a keystroke lands in its field, and
-    the rendered row is clicked — the operator's own path to a selection. */
+/** Drives the real search: `/` opens the palette, or goes to the Overview's own
+    field, a keystroke lands in it, and the found message is clicked — the
+    operator's own path to a selection. */
 async function findAndSelect(host: HTMLElement, query: string): Promise<void> {
   await act(async () => {
     dispatch(dom as unknown as EventTarget, new dom.KeyboardEvent("keydown", { key: "/", bubbles: true, cancelable: true }));
   });
-  const input = host.ownerDocument.querySelector("[data-search-input]") as HTMLInputElement | null
-    ?? document.querySelector("[data-search-input]") as HTMLInputElement | null;
-  if (!input) throw new Error("the search palette did not open");
+  const input = document.querySelector<HTMLInputElement>("[data-search-input]") ?? host.querySelector<HTMLInputElement>("[data-overview-search]");
+  if (!input) throw new Error("no search opened");
+  const result = '[data-search-result], [data-overview-found] [data-found^="message:"]';
   await act(async () => {
     /* react-dom decided whether native `input` events drive onChange when it
        was first imported — before any window existed here. Focusing and adding
@@ -372,8 +373,8 @@ async function findAndSelect(host: HTMLElement, query: string): Promise<void> {
     dispatch(input, new dom.KeyboardEvent("keydown", { key: "a", bubbles: true }));
   });
   /* Past the 250ms debounce and the answer. */
-  expect(await waitFor(() => document.querySelector("[data-search-result]") !== null)).toBe(true);
-  const row = document.querySelector("[data-search-result]") as HTMLElement;
+  expect(await waitFor(() => document.querySelector(result) !== null)).toBe(true);
+  const row = document.querySelector(result) as HTMLElement;
   await act(async () => {
     dispatch(row, new dom.MouseEvent("click", { bubbles: true, cancelable: true }));
   });
@@ -1082,3 +1083,23 @@ test("closing a conversation the address does not name leaves the address alone"
 function parseState(state: unknown): unknown {
   return state && typeof state === "object" && "llvFocus" in state ? (state as Record<string, unknown>).llvFocus : null;
 }
+
+test("a press on an agent's notice opens its conversation in the card, whichever screen it was pressed on", async () => {
+  /* `request_attention` moves nothing by itself; the notice's click does. */
+  const { ringAgentNotice } = await import("@/components/attention/agentNotice");
+  const { resetSoundCaptionsForTests } = await import("@/lib/audio/captions");
+  Object.assign(globalThis, { getComputedStyle: dom.getComputedStyle.bind(dom) });
+  const row = fileEntry({ path: PATH_ONLY_PATH, name: "path-only-conversation.jsonl", project: TARGET_PROJECT, title: "The conversation the agent points at" });
+  stubFetch(() => [otherRow, row]);
+  const host = await mountViewer();
+  expect(openOnBoard(host, PATH_ONLY_PATH)).toBeNull();
+
+  await act(async () => ringAgentNotice({ id: "attention_test", origin: "root-agent", reason: "Please look here", target: { kind: "conversation", path: PATH_ONLY_PATH }, frameAtCreation: { project: TARGET_PROJECT, rect: { x: 0, y: 0, w: 0, h: 0 }, boardRevision: null } } as never));
+  const notice = () => document.querySelector<HTMLElement>('[data-sound-caption="your-move"]');
+  expect(await waitFor(() => notice() !== null)).toBe(true);
+  await act(async () => { dispatch(notice()!, new dom.MouseEvent("click", { bubbles: true, cancelable: true })); });
+
+  expect(await waitFor(() => openOnBoard(host, PATH_ONLY_PATH) !== null)).toBe(true);
+  expect(dom.localStorage.getItem("llvProject")).toBe(TARGET_PROJECT);
+  act(() => resetSoundCaptionsForTests());
+});

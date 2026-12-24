@@ -43,7 +43,7 @@ const POP_MAX_WIDTH = 320;
 const POP_WINDOW_EDGE = 8;
 
 /** Outlined controls whose box, not only their words, stays clear, by POP_INSET above and below: stage chips, buttons and chips. */
-const CARD_OUTLINED = ".pb-pill, .btn, .project-chip, .origin-chip";
+const CARD_OUTLINED = ".pb-pill, .btn, .origin-chip";
 
 /** What the bubble must not cover in its card: every line of words, every icon, the bar and every outlined control. */
 function cardInk(card: Element, line: Element): { rect: DOMRect; stateWords: boolean }[] {

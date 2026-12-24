@@ -97,6 +97,7 @@ import { ProjectDashboard, queueColumnOpen } from "./ProjectDashboard";
 import { TaskToastHost } from "./tasks/taskToast";
 import { buildProjectSummaries, isChildConversation, OVERVIEW, projectKey, railProjectOrder } from "./projectModel";
 import { readFleet } from "./navigation/fleet";
+import type { OverviewTarget } from "./navigation/useOverviewWork";
 import { NewAgentHost } from "./navigation/NewAgentWindow";
 import { Sidebar } from "./navigation/Sidebar";
 import { SidebarRestoreContext } from "./navigation/SidebarRestore";
@@ -211,6 +212,12 @@ const STALE_FOCUS_REPLAY_MS = 8_000;
     opening it: a link the plain catalog answers opens well inside this, so a
     fast open never flashes the notice. */
 const LINK_PENDING_NOTICE_MS = 1_000;
+
+/** The Overview's own search field, while the Overview is on screen. */
+const overviewField = () => document.querySelector<HTMLInputElement>("[data-overview-search]");
+
+/** Marks the history entry of Legatus's screen. */
+const LEGATUS_ENTRY = "llvLegatus";
 
 /** How long the unknown-fragment notice stays up before it dismisses itself.
     The stale-conversation notice never self-dismisses: an unresolved deep link
@@ -504,13 +511,22 @@ function ViewerApp() {
      the phone, and it unmounts on close so every open starts on «my messages»
      with an empty query. */
   const [searchOpen, setSearchOpen] = useState(false);
+  /* What the Overview's own field asked before it handed over to the palette. */
+  const [searchAsked, setSearchAsked] = useState("");
   /* On the phone the palette covers the screen like any sheet, so it is one
      history entry and Back closes it (#2105). */
   const phoneSheet = useSyncExternalStore(mobileNav.subscribe, () => mobileNav.getState().sheet, () => null);
   const openSearch = useCallback(() => {
     if (phoneRef.current.mobile) mobileNav.openSheet("search");
-    else setSearchOpen(true);
+    else {
+      setSearchAsked("");
+      setSearchOpen(true);
+    }
   }, [mobileNav]);
+  const searchMessages = useCallback((query: string) => {
+    setSearchAsked(query);
+    setSearchOpen(true);
+  }, []);
   const closeSearch = useCallback(() => {
     if (phoneRef.current.mobile) mobileNav.closeSheet();
     else setSearchOpen(false);
@@ -649,6 +665,7 @@ function ViewerApp() {
         setProject(phoneProject);
         localStorage.setItem(PROJECT_KEY, phoneProject);
       }
+      if (!phone) setLegatusOpen(Boolean((event.state as Record<string, unknown> | null)?.[LEGATUS_ENTRY]));
       const entry = parseFocusHistoryState(event.state);
       if (!entry) return;
       /* The browser has already applied this traversal's URL, so the fragment
@@ -727,6 +744,8 @@ function ViewerApp() {
   const openLegatus = useCallback(() => {
     applyProject(OVERVIEW);
     recordProjectNavigation(projectUrl(OVERVIEW));
+    /* Legatus's screen shares the Overview's address, so its entry says which of the two Back returns to. */
+    if (!phoneRef.current.mobile) window.history.replaceState({ [LEGATUS_ENTRY]: true }, "");
     setLegatusOpen(true);
   }, [applyProject]);
   /* «Needs you» from any screen: the Legatus screen, its column on «Needs you». */
@@ -876,16 +895,26 @@ function ViewerApp() {
     return onAccountPanelRequest(() => getMobileNav().push({ kind: "accounts" }));
   }, [isMobile]);
 
-  /* A file open (overview card, deep link) becomes a column of its project.
-     One deliberate gesture, one typed history entry: the card focus record
-     carries the project, so no separate project entry is written. */
+  /* A press on an agent's notice, a question's toast or a started agent opens
+     the conversation in its card on its project's board. One deliberate
+     gesture, one typed history entry: the card focus record carries the
+     project, so no separate project entry is written, and Back returns to the
+     screen it left. */
   const openFile = useCallback(
     (file: FileEntry) => {
       const key = projectKey(file);
+      /* An agent's conversation opened from its stage writes no entry of its
+         own: the one the tab stands on takes its name before it is left. The
+         phone's screens have entries of their own. */
+      const left = viewBus.getSlice().focusedPath;
+      const from = left && left !== file.path && !phoneRef.current.mobile ? filesRef.current.find((entry) => entry.path === left) : undefined;
+      if (from) recordFocusNavigation(from, projectKey(from), { restore: true });
       queueColumnOpen(key, file.path, isChildConversation(file));
       applyProject(key);
       recordFocusNavigation(file, key);
       setOpenNonce((value) => value + 1);
+      focusNonceRef.current += 1;
+      setFocusRequest({ path: file.path, nonce: focusNonceRef.current, catalog: false });
     },
     [applyProject],
   );
@@ -1150,7 +1179,7 @@ function ViewerApp() {
   /* One count for every surface (navigation-rewrite/README.md, «One count»):
      the sidebar's rows and dots, the Overview, the phone's sheet and the
      Legatus screen read the forms and the working agents of this reading. */
-  const fleet = useMemo(() => readFleet(files, clock, boardWaits), [files, clock, boardWaits]);
+  const fleet = useMemo(() => readFleet(files, clock, boardWaits, pipelines, closingPipelines), [files, clock, boardWaits, pipelines, closingPipelines]);
   const needsYouByProject = fleet.formsByProject;
   /* The sidebar's system group (docs/design/legatus/build-plan.md, slice 4):
      Legatus, with the forms waiting across projects, and New agent. The phone's
@@ -1440,9 +1469,10 @@ function ViewerApp() {
   /* The filter is offered while anything on the board on screen waits on
      the operator; a parked lane lights no card, so it offers nothing. Scoped
      to the board, so it never offers to dim a board where nothing would stay
-     lit. The boards read it from one attribute on <main> (globals.css), so
+     lit. The desktop's Overview has a column for what waits and no filter.
+     The boards read it from one attribute on <main> (globals.css), so
      flipping it re-renders none of them. */
-  const needsOnlyAvailable = (project === OVERVIEW ? boardLit : projectEntries).length > 0;
+  const needsOnlyAvailable = (project === OVERVIEW ? isMobile || legatusShown ? boardLit : [] : projectEntries).length > 0;
   /* eslint-disable-next-line react-hooks/set-state-in-effect */
   useEffect(() => {
     if (!needsOnlyAvailable) setNeedsOnly(false);
@@ -1514,6 +1544,27 @@ function ViewerApp() {
     [project, applyProject, requestFocus, openPrototypeEntry, focusLane],
   );
 
+  /* A card, a stop or a found task of the Overview: its own project's board,
+     with the work in view (docs/design/navigation-rewrite/README.md). */
+  const openOverviewWork = useCallback((target: OverviewTarget) => {
+    switch (target.kind) {
+      case "forms": openNeedsYou(); return;
+      case "lane": focusLane(target.id, target.project); return;
+      case "conversation":
+        applyProject(target.project);
+        requestFocus(target.file.path);
+        return;
+      case "seat":
+        selectProject(target.project);
+        expandKanbanSeat(target.project);
+        return;
+      case "task":
+        /* The dashboard brings the task into view once its data is there. */
+        sessionStorage.setItem("llvTaskFocus", target.id);
+        selectProject(target.project);
+    }
+  }, [openNeedsYou, focusLane, applyProject, requestFocus, selectProject]);
+
   useEffect(() => {
     /* N and F are desktop keys (D4/D6): a phone has no hardware keys, and the
        filter has its own funnel in the ⚠ sheet there. */
@@ -1526,7 +1577,9 @@ function ViewerApp() {
       return ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(el.tagName) || el.isContentEditable;
     };
     const onDown = (event: KeyboardEvent) => {
-      if (typing(event.target)) return;
+      /* A pressed control keeps the focus: from there `/` still goes to the Overview's field, and every other key is the control's. */
+      const field = event.key === "/" && (event.target as HTMLElement | null)?.tagName === "BUTTON" ? overviewField() : null;
+      if (typing(event.target) && !field) return;
       /* A window of the sidebar covers the page: its keys wait. */
       if (document.querySelector("[data-nav-window]")) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -1549,7 +1602,10 @@ function ViewerApp() {
         /* No Ctrl/Cmd chord: this app has none, and the `typing()` guard above
            already keeps the key quiet inside the search field itself. */
         event.preventDefault();
-        openSearch();
+        /* The Overview has a field of its own, which reads the messages too. */
+        const own = overviewField();
+        if (own) own.focus();
+        else openSearch();
       }
     };
     window.addEventListener("keydown", onDown);
@@ -1623,9 +1679,8 @@ function ViewerApp() {
     [allFiles],
   );
 
-  /* On a project the island is the last item of the board's one header row;
-     on the Overview it keeps the fixed top-right anchor over that bar's right
-     reserve. A press opens the Legatus screen with its column on «Needs you»
+  /* On a project the island is the last item of the board's one header row.
+     The Overview has none: its first column holds the questions. A press opens the Legatus screen with its column on «Needs you»
      (docs/design/legatus/build-plan.md, slice 4, variant 2). The
      island renders in the zero state too — muted and inert — so the corner
      always answers "what needs me?" (issue #963). In the row the funnel is
@@ -1833,16 +1888,17 @@ function ViewerApp() {
               </>
             );
           }
-          /* With no bar slot the island is fixed to the corner. The Overview
-             keeps its 40px title row above its board bar, so top-12 parks it
-             in that bar's reserve, clear of the row; a leaf with no bar at
-             all (the relay's chats) keeps it at the top. */
+          /* A page with no bar slot. The Overview says who waits in its own
+             column, so a toast stands alone there, under its 48 px bar; the
+             Legatus screen and the relay's chats keep the island in the corner. */
+          const overview = project === OVERVIEW && !legatusShown;
+          if (overview && !toast) return null;
           return (
             <div
-              className={`pointer-events-none fixed ${project === OVERVIEW ? "top-12 gap-2" : "top-2 gap-4"} z-50 flex flex-col items-end text-[15px] leading-normal`}
+              className={`pointer-events-none fixed ${overview ? "top-14" : project === OVERVIEW ? "top-12 gap-2" : "top-2 gap-4"} z-50 flex flex-col items-end text-[15px] leading-normal`}
               style={{ right: 16 }}
             >
-              {attentionBadge(false)}
+              {overview ? null : attentionBadge(false)}
               {toast}
             </div>
           );
@@ -1870,20 +1926,23 @@ function ViewerApp() {
             pipelines={pipelines}
             workflows={workflows}
             archivedProjects={archivedProjects}
-            /* The Overview draws the kanban board over every project (#1820).
-               Its inputs are the ones this component already polls — one
-               tasks payload for every project, the resolved flows, the
-               pipelines — so the page adds no request and no loop. */
+            /* Its inputs are the ones this component already polls, so the page
+               adds no request and no loop. */
             tasks={tasks}
             flows={flows}
             loaded={loaded}
             cached={cached}
             placesKnown={loaded && scopeCertified && !pendingHash}
             now={clock}
-            needsYouCounts={needsYouByProject}
+            fleet={fleet}
+            waits={boardWaits}
+            projectCwds={projectCwds}
             catalogFailures={catalogFailures}
             onSelectProject={selectProject}
             onOpenSearch={openSearch}
+            onSearchMessages={searchMessages}
+            onOpenWork={openOverviewWork}
+            onOpenMessage={openSearchResult}
             mobileShell={mobileShell}
             onOpenConversation={openOverOverview}
             workspace={workspaceState}
@@ -1974,7 +2033,7 @@ function ViewerApp() {
           until the header button or `/` opens it, and a selected row leaves
           through the app's own `#f=` deep link so the conversation opens in the
           standard surface with its composer. */}
-      {(isMobile ? phoneSheet === "search" : searchOpen) ? <GlobalSearch mobile={isMobile} onClose={closeSearch} onOpen={openSearchResult} /> : null}
+      {(isMobile ? phoneSheet === "search" : searchOpen) ? <GlobalSearch mobile={isMobile} asked={isMobile ? undefined : searchAsked} onClose={closeSearch} onOpen={openSearchResult} /> : null}
       {/* #875: the ONE document preview surface. Transcript artifact links
           publish to its bus from anywhere in the feed; it renders nothing until
           one opens, and its state is pure same-document React state — no hash,

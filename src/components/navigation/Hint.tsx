@@ -21,10 +21,11 @@ export type HintPlace = (trigger: HTMLElement, panel: Size) => HintBox;
 /**
  * A small mark that says itself in words on hover, focus or a press. `place`
  * puts the words where they hide nothing they explain: `besideRow` for a row
- * of the sidebar. The whole sentence is the mark's accessible name.
+ * of the sidebar, `overFoot` for a card of the Overview. The whole sentence is the mark's accessible name.
  */
 export function Hint({ text, label, place, children, className = "", tabIndex }: {
-  text: string;
+  /** One line, or a few short ones. */
+  text: string | readonly string[];
   /** Whose mark it is; it starts the accessible name. */
   label: string;
   place: HintPlace;
@@ -35,6 +36,8 @@ export function Hint({ text, label, place, children, className = "", tabIndex }:
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
+  const lines = typeof text === "string" ? [text] : text;
+  const words = lines.join(". ");
   const [open, setOpen] = useState(false);
   const [box, setBox] = useState<HintBox | null>(null);
   const placed = useRef(place);
@@ -42,7 +45,7 @@ export function Hint({ text, label, place, children, className = "", tabIndex }:
   useEffect(() => { placed.current = place; });
   useLayoutEffect(() => {
     if (open && trigger.current && panel.current) setBox(placed.current(trigger.current, panel.current.getBoundingClientRect()));
-  }, [open, text]);
+  }, [open, words]);
   useEffect(() => {
     if (!open) return;
     /* A list that scrolls or a window that changes size leaves the words beside nothing. */
@@ -68,7 +71,7 @@ export function Hint({ text, label, place, children, className = "", tabIndex }:
         type="button"
         data-hint=""
         tabIndex={tabIndex}
-        aria-label={`${label}: ${text}`}
+        aria-label={`${label}: ${words}`}
         aria-describedby={open ? id : undefined}
         className={`relative grid shrink-0 place-items-center rounded-full before:absolute before:-inset-2 before:content-[''] ${FOCUS} ${className}`}
         onPointerEnter={() => setOpen(true)}
@@ -94,7 +97,7 @@ export function Hint({ text, label, place, children, className = "", tabIndex }:
             className={`pointer-events-none fixed ${Z.tooltip} w-max whitespace-nowrap rounded-control border border-strong bg-raised px-2 py-[3px] text-label leading-[14px] text-primary shadow-2`}
             style={box ? { left: box.left, top: box.top, minWidth: box.width } : { left: 0, top: 0, visibility: "hidden" }}
           >
-            {text}
+            {lines.map((line) => <span key={line} className="block">{line}</span>)}
           </div>
         </>,
         document.body,
@@ -164,4 +167,14 @@ export const besideRow = (selector: string): HintPlace => (trigger, { width, hei
   if (top < middle && top + height > middle) return { left, top };
   const end = top + height / 2;
   return { left, top, lead: { left: row.right, width: left - row.right, top: Math.min(middle, end), height: Math.abs(end - middle), down: end > middle } };
+};
+
+/** Over the foot of its own card, clear of the title: a card's words are read from its title, and no other card loses any. */
+export const overFoot: HintPlace = (trigger, { width, height }) => {
+  const card = trigger.closest<HTMLElement>("[data-card]") ?? trigger;
+  const box = card.getBoundingClientRect();
+  const title = card.querySelector("[data-card-title]")?.getBoundingClientRect() ?? box;
+  const row = card.querySelector("[data-card-foot]")?.lastElementChild?.getBoundingClientRect() ?? box;
+  const left = Math.max(CLEAR, Math.min(box.left + 4, window.innerWidth - width - CLEAR));
+  return { left, top: Math.max(title.bottom + CLEAR, Math.round(row.top + (row.height - height) / 2)), width: box.right - 4 - left };
 };

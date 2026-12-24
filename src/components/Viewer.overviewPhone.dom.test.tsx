@@ -551,6 +551,22 @@ test("Forward and a reload bring a conversation back over the Overview", async (
 });
 
 
+/* An agent's `request_attention` lights the notices button. Its sheet opens
+   from every phone screen, and a press on the row leads to the conversation. */
+test("a press on an agent's notice opens its conversation over the Overview, and ‹ comes back", async () => {
+  const { publishNotices } = await import("@/components/attention/phoneNotices");
+  const host = await mountOverview();
+  await act(async () => publishNotices([{ id: "attention_mesh", reason: "Please look at the caches", target: { kind: "conversation", path: MESH_LOOSE }, contextLabel: null, raisedBy: null, createdAt: iso(5) } as never]));
+  await tap(host.querySelector('[data-mobile2-open="notices"]'));
+  await until(() => Boolean(dom.document.querySelector("[data-mobile2-notice-open]")));
+  await tap(dom.document.querySelector("[data-mobile2-notice-open]") as unknown as Element);
+  await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+  await back(host);
+  await until(() => Boolean(host.querySelector("[data-phone-kanban]")));
+  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }]);
+  await act(async () => publishNotices([]));
+});
+
 /* A search result lands through the hash, as `openSearchResult` sends it.
    On the phone's Overview it opens over the Overview like every other
    conversation: ‹ comes back to the Overview, which stays the project. */

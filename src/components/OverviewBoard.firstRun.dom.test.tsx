@@ -12,6 +12,7 @@ import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
 import { MOBILE_LAYOUT_QUERY, mobileLayoutViewport } from "@/lib/attention/eligibility";
 
 import { getMobileNav } from "./mobile/mobileNav";
+import { readFleet } from "./navigation/fleet";
 import { OverviewBoard } from "./OverviewBoard";
 
 /*
@@ -104,6 +105,7 @@ function renderBoard(extra: Partial<React.ComponentProps<typeof OverviewBoard>> 
         workflows={[]}
         archivedProjects={new Set()}
         now={2_000}
+        fleet={readFleet(extra.files ?? [], 2_000, [])}
         onSelectProject={() => {}}
         {...extra}
       />,
@@ -167,24 +169,21 @@ for (const width of [1440, 390]) {
   });
 }
 
-test("a board with projects on it renders the kanban, never the first-run panel", () => {
+test("a page with projects on it renders the board, never the first-run panel", () => {
   const host = renderBoard({ files: [fileEntry()] });
   expect(panel(host)).toBeNull();
   expect(createButton(host)).toBeNull();
-  /* #1820: the Overview's board IS the project board, over every project. */
-  expect(host.querySelector("[data-kanban-board]")).not.toBeNull();
+  expect(host.querySelector("[data-overview]")).not.toBeNull();
 });
 
 test("an installation whose only project is archived is not a first run", () => {
-  /* The header says «1 archived» two rows up: a panel titled «No projects yet»
-     under it would contradict the same screen. Archived projects are still
-     projects — the first-run panel waits for an installation with none. */
+  /* Archived projects are still projects, listed in the sidebar's archive: the
+     first-run panel waits for an installation with none. */
   const host = renderBoard({ files: [fileEntry()], archivedProjects: new Set(["atlas"]) });
   expect(panel(host)).toBeNull();
   expect(createButton(host)).toBeNull();
   expect(host.textContent).not.toContain(en["overview.firstRunTitle"]);
-  expect(host.textContent).toContain(en["overview.archived"].replace("{count}", "1"));
-  expect(host.querySelector("[data-kanban-board]")).toBeNull();
+  expect(host.querySelector("[data-overview]")).toBeNull();
 });
 
 test("an unreachable catalog keeps its failure notice instead of the first-run panel", () => {

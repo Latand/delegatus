@@ -3034,7 +3034,6 @@ function readHeader() {
       needsYou: Boolean(chip && visible(chip)),
       /* What the row no longer holds. */
       viewSwitch: shown("[data-project-view-tabs], [data-view-tab]"),
-      hiddenPill: shown("[data-hidden-pill]"),
       createButtons: shown("[data-new-task], [data-new-agent]"),
       funnel: shown("[data-attention-filter]"),
       reasonChips: shown(".reason-filter"),
@@ -3201,7 +3200,7 @@ async function headerMain(): Promise<void> {
         const row = reading.inRow;
         must(row.status && row.search && row.filter && row.create && row.orchestrator && row.recentAgents && row.more, `${tag}: the row is missing a control: ${JSON.stringify(row)}`);
         must(!row.viewSwitch, `${tag}: the Board | Conversations switch is in the row`);
-        must(!row.hiddenPill && !row.createButtons && !row.funnel && !row.reasonChips, `${tag}: the row still holds ${JSON.stringify({ hiddenPill: row.hiddenPill, createButtons: row.createButtons, funnel: row.funnel, reasonChips: row.reasonChips })}`);
+        must(!row.createButtons && !row.funnel && !row.reasonChips, `${tag}: the row still holds ${JSON.stringify({ createButtons: row.createButtons, funnel: row.funnel, reasonChips: row.reasonChips })}`);
         must(!/undo|redo|скасувати|повторити/i.test(reading.texts), `${tag}: the bar still names undo or redo`);
         must(reading.tasksPanel === 0, `${tag}: ${reading.tasksPanel} Tasks panel controls or panels on the page`);
         const fit = (reading.fit ?? "").split(" ").filter(Boolean);
@@ -4386,17 +4385,6 @@ async function seedSeats(project: string): Promise<{ live: SeatSeed; retired: Se
   return { live: seeds[2]!, retired: [seeds[1]!, seeds[0]!] };
 }
 
-/** What the board says it is NOT drawing: the hidden pill's count and the
-    tasks its tray names as off the board. A seat task must appear in neither
-    (#1841) — the tray is where the Overview used to list every seat. */
-function readHiddenTray() {
-  const pill = document.querySelector("[data-hidden-pill]");
-  return {
-    count: Number(pill?.getAttribute("data-count") ?? "-1"),
-    tasks: [...document.querySelectorAll("[data-hidden-task]")].map((row) => row.querySelector(".title")?.textContent?.trim() ?? ""),
-  };
-}
-
 /** The board as the seat cases read it. */
 function readSeatBoard() {
   const box = (element: Element | null) => {
@@ -4585,39 +4573,14 @@ async function seatsMain(which: SeatCase): Promise<void> {
         await page.keyboard.press("Escape");
         await page.waitForTimeout(200);
 
-        /* A band the board draws for nobody is not an off-board task either:
-           the hidden tray names no seat, on the project's board and on the
-           Overview, which spans every project and reads every project's
-           seats. */
-        const tray = async (where: string) => {
-          const closed = await page.evaluate(readHiddenTray);
-          if (closed.count > 0) {
-            await page.click("[data-hidden-pill]");
-            await page.waitForTimeout(250);
-          }
-          const open = await page.evaluate(readHiddenTray);
-          const named = seatTitles.filter((title) => open.tasks.includes(title));
-          must(named.length === 0, `${tag} ${where}: the hidden tray names ${named.join(" | ")}`);
-          if (closed.count > 0) {
-            await page.keyboard.press("Escape");
-            await page.waitForTimeout(150);
-          }
-          return open;
-        };
-        entry.hidden = await tray("board");
-
+        /* The Overview spans every project and reads every project's seats: none of their tasks has a card there. */
         await page.goto(`${baseUrl}/#p=${encodeURIComponent("__overview__")}`, { waitUntil: "domcontentloaded" });
-        await page.waitForSelector('[data-kanban-board] header.bar[data-bar="overview"]', { timeout: 60_000 });
+        await page.waitForSelector("[data-overview]", { timeout: 60_000 });
         await page.waitForTimeout(2_500);
-        const overview = await page.evaluate(readSeatBoard);
+        const overviewCards = await page.evaluate(() => [...document.querySelectorAll("[data-overview] [data-card-title]")].map((title) => title.textContent?.trim() ?? ""));
         await page.screenshot({ path: path.join(OUT_DIR, `${tag}-overview.png`) });
-        const overviewCards = overview.columns.flatMap((column) => column.cards);
-        must(overview.columns.every((column) => column.seatCards === 0), `${tag} overview: a seat conversation is drawn in ${overview.columns.filter((column) => column.seatCards).map((column) => column.status).join(", ")}`);
-        must(seatTitles.every((title) => !overviewCards.includes(title)), `${tag} overview: a seat card is on the board (${overviewCards.join(" | ")})`);
-        entry.overview = {
-          columns: overview.columns.map((column) => ({ status: column.status, cards: column.cards, seatCards: column.seatCards })),
-          hidden: await tray("overview"),
-        };
+        must(seatTitles.every((title) => !overviewCards.includes(title)), `${tag} overview: a seat's task is on the board (${overviewCards.join(" | ")})`);
+        entry.overview = { cards: overviewCards };
       }
 
       if (which === "seat-placement") {
@@ -4743,18 +4706,7 @@ async function seatsMain(which: SeatCase): Promise<void> {
         await page.waitForTimeout(2_000);
         const reloaded = await page.evaluate(readSeatBoard);
         must(wideOnes(reloaded).join() === "blocked", `${tag}: after a reload, wide is ${wideOnes(reloaded).join()}`);
-        /* The Overview keeps its fixed shares with the project's pin stored: no
-           width controls, Assigned the wide one, every column head on one line. */
-        await page.goto(`${baseUrl}/#p=${encodeURIComponent("__overview__")}`, { waitUntil: "domcontentloaded" });
-        await page.waitForSelector('[data-kanban-board] header.bar[data-bar="overview"]', { timeout: 60_000 });
-        await page.waitForTimeout(2_000);
-        const overview = await page.evaluate(readSeatBoard);
-        await page.screenshot({ path: path.join(OUT_DIR, `${tag}-overview.png`) });
-        must(overview.columns.every((column) => column.widthControls === 0 && column.wide === null), `${tag} overview: width controls draw (${overview.columns.map((column) => `${column.status} ${column.widthControls}`).join(", ")})`);
-        must(share(overview, "assigned") > share(overview, "blocked"), `${tag} overview: Assigned ${share(overview, "assigned")}px beside Blocked ${share(overview, "blocked")}px`);
-        const oneLine = Math.min(...overview.columns.map((column) => column.headHeight));
-        must(overview.columns.every((column) => column.headHeight <= oneLine + 1), `${tag} overview: a column head wraps (${overview.columns.map((column) => `${column.status} ${column.headHeight}`).join(", ")})`);
-        entry.states = { default: base.columns, doneWide: doneWide.columns, blockedPinned: pinned.columns, reloaded: reloaded.columns, overview: overview.columns };
+        entry.states = { default: base.columns, doneWide: doneWide.columns, blockedPinned: pinned.columns, reloaded: reloaded.columns };
       }
       report[tag] = entry;
       await context.close();

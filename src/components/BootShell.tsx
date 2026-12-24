@@ -9,6 +9,7 @@ import { DelegatusMark } from "./brand/BrandMark";
 import { kanbanColumnTracks, type KanbanLayoutMode } from "./kanban/kanbanLayout";
 import { SEAT_HEIGHT_VERSION, SEAT_SHORT_WINDOW, SEAT_STORAGE_KEY } from "./kanban/kanbanSeatStore";
 import { OVERVIEW } from "./projectModel";
+import { OverviewColumnsSkeleton } from "./navigation/OverviewSkeleton";
 import { SIDEBAR_HIDDEN_STORAGE_KEY } from "./navigation/storedChoice";
 import { SKELETON_BAR, SkeletonRow, TITLE_SKELETON_BAR } from "./skeletons";
 
@@ -49,8 +50,7 @@ function Bar({ width, height }: { width: string; height: number }) {
 }
 
 const MODES: readonly KanbanLayoutMode[] = ["wide", "narrow", "scroll", "tabs"];
-const TRACKS = Object.fromEntries(MODES.map((mode) => [mode, kanbanColumnTracks(mode, { overview: false, wide: null, reading: new Set() })]));
-const OVERVIEW_TRACKS = Object.fromEntries(MODES.map((mode) => [mode, kanbanColumnTracks(mode, { overview: true, wide: null, reading: new Set() })]));
+const TRACKS = Object.fromEntries(MODES.map((mode) => [mode, kanbanColumnTracks(mode, { wide: null, reading: new Set() })]));
 const COLUMNS = ["inbox", "assigned", "blocked", "done"] as const;
 const COLUMN_CARDS: Record<(typeof COLUMNS)[number], number> = { inbox: 2, assigned: 1, blocked: 0, done: 0 };
 
@@ -92,8 +92,8 @@ if(t){r.style.setProperty("--boot-name",JSON.stringify(t.replace(/[\\n\\r]+/g," 
 var hidden=g(${JSON.stringify(SIDEBAR_HIDDEN_STORAGE_KEY)})==="hidden";if(hidden)r.setAttribute("data-boot-rail","hidden");
 var w=window.innerWidth-(hidden?0:240),md=w>=1400?"wide":w>=1200?"narrow":w>=768?"scroll":"tabs";
 r.setAttribute("data-boot-mode",md);
-var tr=(ov?${JSON.stringify(OVERVIEW_TRACKS)}:${JSON.stringify(TRACKS)})[md];if(tr)for(var k in tr)r.style.setProperty(k,tr[k]);
-if(!ov){var rc={};try{rc=JSON.parse(g(${JSON.stringify(SEAT_STORAGE_KEY)})||"{}")||{}}catch(e){}
+if(!ov){var tr=${JSON.stringify(TRACKS)}[md];if(tr)for(var k in tr)r.style.setProperty(k,tr[k]);
+var rc={};try{rc=JSON.parse(g(${JSON.stringify(SEAT_STORAGE_KEY)})||"{}")||{}}catch(e){}
 var c=rc.collapsed&&typeof rc.collapsed[p]==="boolean"?rc.collapsed[p]:${SEAT_SHORT_WINDOW}>window.innerHeight;
 if(c)r.setAttribute("data-boot-seat-folded","");else if(rc.heightV===${SEAT_HEIGHT_VERSION}&&typeof rc.height==="number")r.style.setProperty("--seat-h",rc.height+"px")}
 }catch(e){}})();`;
@@ -186,14 +186,16 @@ function DeskShell() {
           <h1 data-boot-title="" className="min-w-12 truncate text-[13.5px] font-bold" />
           <span data-boot-title-bar="" aria-hidden className={`h-3 w-24 ${TITLE_SKELETON_BAR}`} />
         </div>
-        <div data-boot-overview-only="" className="flex h-10 shrink-0 items-center gap-2.5 border-b border-border bg-card px-4">
-          <h1 className="min-w-0 shrink truncate text-[13.5px] font-bold"><Label k="rail.overview" /></h1>
+        <div data-boot-overview-only="" role="status" aria-busy="true" className="flex min-h-0 flex-1 flex-col">
+          <header className="flex h-12 shrink-0 items-center border-b border-border bg-card px-4"><h1 className="text-title font-semibold"><Label k="nav.overview" /></h1></header>
+          <span className="sr-only"><Label k="dash.loadingBoard" /></span>
+          <OverviewColumnsSkeleton needs={<Label k="overview.needs" />} progress={<Label k="overview.inProgress" />} />
         </div>
-        <div className="kb">
+        <div data-boot-project-only="" className="kb">
           <div role="status" aria-busy="true" className="kb-body">
             <span className="sr-only"><Label k="dash.loadingBoard" /></span>
             <div className="kb-page">
-              <section data-boot-seat="" data-boot-project-only="" className="seat" aria-hidden>
+              <section data-boot-seat="" className="seat" aria-hidden>
                 <div className="seat-head">
                   <span className="h-6 w-6 shrink-0 rounded-full bg-sunken" />
                   <span className="text-[13px] font-semibold text-primary"><Label k="orchPanel.title" /></span>

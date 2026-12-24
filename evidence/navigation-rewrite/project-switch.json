@@ -10,13 +10,13 @@
   "readings": {
     "baseline": {
       "presses": 48,
-      "openProjectMedianMs": 140,
-      "openOverviewMedianMs": 203
+      "openProjectMedianMs": 65,
+      "openOverviewMedianMs": 83
     },
     "candidate": {
       "presses": 48,
-      "openProjectMedianMs": 133,
-      "openOverviewMedianMs": 201
+      "openProjectMedianMs": 54,
+      "openOverviewMedianMs": 46
     }
   }
 }

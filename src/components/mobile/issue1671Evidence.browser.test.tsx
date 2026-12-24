@@ -4359,7 +4359,7 @@ const readOverviewCards = (page: Page) => page.evaluate(() => {
   return {
     projects: [...column.querySelectorAll<HTMLElement>("[data-phone-card]")].map((card) => card.querySelector("[data-phone-card-project]")?.textContent ?? null),
     keyShown: /repo-[0-9a-f]{8,}/.test(board.textContent ?? ""),
-    desktop: [...document.querySelectorAll("[data-kanban-board], [data-kanban-search], [data-hidden-pill], [data-kanban-reader]")].length,
+    desktop: [...document.querySelectorAll("[data-kanban-board], [data-kanban-search], [data-overview], [data-kanban-reader]")].length,
   };
 });
 
@@ -8728,6 +8728,101 @@ describe("an unused voice head and an agent's request on the phone", () => {
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+});
+
+describe("request_attention on the phone", () => {
+  /*
+   * The phone twin of the request_attention case in `kanbanBoard.browser.test.tsx`, over the same fleet at 390 × 844 in
+   * uk dark and en light. The request lights the notices button and moves nothing. A press on its row opens the agent's
+   * conversation as the whole screen, which presence then names, and ‹ returns to the screen under it: the Overview, or
+   * another conversation. Frames go to `$LLV_EVIDENCE_DIR/navigation-attention/phone/`.
+   */
+  browserTest("a press on the notice opens the agent's conversation, and ‹ returns to the screen it left", async () => {
+    type Ask = { evidence: { presence: Array<{ mode: string; focusedPath: string | null }>; raiseAsk(path: string, reason: string): void } };
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "navigation-attention", "phone");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-attention-phone-")), "src/components/kanban/issue1695Evidence.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const TARGET = "/repo/fleet-stock.jsonl", OTHER = "/repo/fleet-notes.jsonl";
+    try {
+      await Promise.all(([["uk", "dark"], ["en", "light"]] as const).map(async ([lang, theme]) => {
+        const name = `390-${theme}-${lang}`;
+        const fail = (text: string) => failures.push(`${name}: ${text}`);
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fleet&railview=overview`, { width: 390, height: 844 }, theme, lang, "reduce", true);
+        const where = () => page.evaluate(() => {
+          const posts = (window as unknown as Ask).evidence.presence;
+          const chat = document.querySelector('[data-mobile2-screen="chat"]');
+          return { screen: document.querySelector("[data-mobile2-screen]")?.getAttribute("data-mobile2-screen") ?? null, board: !chat && Boolean(document.querySelector("[data-phone-kanban]")),
+            title: document.querySelector("[data-mobile2-bar]")?.textContent ?? null, focused: posts[posts.length - 1]?.focusedPath ?? null };
+        });
+        type Where = Awaited<ReturnType<typeof where>>;
+        const reach = async (wanted: (now: Where) => boolean, what: string) => {
+          const until = Date.now() + 12_000;
+          for (;;) {
+            const now = await where();
+            if (wanted(now)) return now;
+            if (Date.now() > until) { fail(`${what}: ${JSON.stringify(now)}`); await page.screenshot({ path: path.join(out, `${name}-failed.png`) }); return now; }
+            await page.waitForTimeout(100);
+          }
+        };
+        const same = (one: Where, other: Where) => one.screen === other.screen && one.board === other.board && one.focused === other.focused;
+        try {
+          await page.waitForSelector("[data-phone-kanban]", { timeout: 20_000 });
+          for (const from of ["overview", "conversation"] as const) {
+            if (from === "conversation") {
+              await page.locator('[data-phone-kanban-tab="inbox"]').click();
+              const card = page.locator(`[data-phone-card-agent="${OTHER}"]`).first();
+              await card.scrollIntoViewIfNeeded();
+              await card.click();
+            }
+            const before = await reach((now) => (from === "overview" ? now.board : now.focused === OTHER), `${from}: the screen to leave`);
+            await page.waitForTimeout(500);
+            await page.evaluate(([target, reason]) => (window as unknown as Ask).evidence.raiseAsk(target!, reason!), [TARGET, lang === "uk" ? "Залишки не збігаються, перегляньте таблицю" : "The stock differs, please look at the table"] as const);
+            const button = page.locator('[data-mobile2-bar] [data-mobile2-open="notices"]');
+            await button.waitFor({ timeout: 15_000 });
+            await page.waitForTimeout(400);
+            if (!same(await where(), before)) fail(`${from}: the request moved the screen to ${JSON.stringify(await where())}`);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-1-asked.png`) });
+            await button.click();
+            const row = page.locator('[data-mobile2-notice-open="conversation"]').first();
+            await row.waitFor({ timeout: 5_000 });
+            await page.waitForTimeout(400);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-2-notice.png`) });
+            await row.click();
+            const opened = await reach((now) => now.screen === "chat" && now.focused === TARGET, `${from}: the press did not open the conversation`);
+            await page.waitForTimeout(800);
+            const problem = await page.evaluate(() => {
+              const feed = [...document.querySelectorAll<HTMLElement>("[data-log-feed-scroller]")].find((entry) => entry.getClientRects().length);
+              if (!feed) return "no conversation is drawn";
+              const box = feed.getBoundingClientRect();
+              if (box.width < innerWidth - 24 || box.height < innerHeight / 3) return `the conversation has ${Math.round(box.width)} × ${Math.round(box.height)} px`;
+              const words = [...feed.querySelectorAll<HTMLElement>("*")].filter((entry) => entry.getBoundingClientRect().height > 8 && getComputedStyle(entry).visibility === "visible" && /Перша половина готова|The first half is done/.test(entry.textContent ?? "")).at(-1);
+              if (!words) return "its last answer is not drawn";
+              const line = words.getBoundingClientRect();
+              const hit = document.elementFromPoint(line.left + 20, line.top + line.height / 2);
+              if (!hit || !(words.contains(hit) || hit.contains(words))) return `its last answer is covered by ${hit?.className}`;
+              return line.right > innerWidth ? "its last answer reaches past the screen" : null;
+            });
+            if (problem) fail(`${from}: ${problem}`);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-3-opened.png`) });
+            await page.click("[data-mobile2-back]");
+            const after = await reach((now) => same(now, before), `${from}: ‹ did not return to ${JSON.stringify(before)}`);
+            await page.waitForTimeout(400);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-4-back.png`) });
+            readings[`${name}-${from}`] = { before, opened, after };
+          }
+          if (pageErrors.length) fail(pageErrors.join(" | "));
+        } catch (error) {
+          fail((error as Error).message.split("\n").slice(0, 3).join(" "));
+          await page.screenshot({ path: path.join(out, `${name}-failed.png`) }).catch(() => {});
+        } finally { await context.close(); }
+      }));
+      fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ readings, failures }, null, 1)}\n`);
     } finally { await browser.close(); server.stop(); }
     expect(failures).toEqual([]);
   }, 300_000);

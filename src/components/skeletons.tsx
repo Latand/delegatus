@@ -228,14 +228,13 @@ export function KanbanColumnsSkeleton({ mode, style, status = true }: { mode: Ka
  * sits where the seat will be (at this browser's height, fold state and
  * placement), the columns take the tracks `kanbanColumnTracks` gives the real
  * board at this width, and the heads carry their real names. The bar above is
- * the dashboard's own and is not drawn here.
- *
- * `overview` leaves the seat out, as the cross-project board does.
+ * the dashboard's own and is not drawn here. The Overview has a shape of its own
+ * (`navigation/OverviewSkeleton.tsx`).
  */
-export function KanbanSkeleton({ project = null, overview = false }: { project?: string | null; overview?: boolean }) {
+export function KanbanSkeleton({ project = null }: { project?: string | null }) {
   const { t } = useLocale();
   const seat = useKanbanSeat(project ?? "");
-  const withSeat = !overview && project !== null;
+  const withSeat = project !== null;
   const side = withSeat && seat.placement === "side";
   const rootRef = useRef<HTMLDivElement>(null);
   /* The real board picks its mode from its measured width; so does this one,
@@ -251,7 +250,7 @@ export function KanbanSkeleton({ project = null, overview = false }: { project?:
     observer.observe(node);
     return () => observer.disconnect();
   }, [side, seat.width]);
-  const tracks = kanbanColumnTracks(mode, { overview, wide: null, reading: new Set() });
+  const tracks = kanbanColumnTracks(mode, { wide: null, reading: new Set() });
   const seatStyle = side
     ? (seat.collapsed ? undefined : ({ "--seat-w": `${seat.width}px` } as CSSProperties))
     : seat.height !== null && !seat.collapsed ? ({ "--seat-h": `${seat.height}px` } as CSSProperties) : undefined;

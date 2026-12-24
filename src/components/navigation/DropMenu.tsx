@@ -16,6 +16,8 @@ export interface DropChoice {
   lead?: ReactNode;
   /** A line above it sets it apart from the rows before it. */
   rule?: boolean;
+  /** A switch of its own among the choices of one kind. */
+  toggle?: boolean;
 }
 
 const ROW = 30;
@@ -27,7 +29,7 @@ const BELOW = 30;
 const ENOUGH = 220;
 
 /** A short list of choices that drops from the control that names the current one. */
-export function DropMenu({ anchor, label, choices, onPick, onClose, width = 220, of = "project" }: {
+export function DropMenu({ anchor, label, choices, onPick, onClose, width = 220, of = "project", align = "left" }: {
   anchor: HTMLElement;
   label: string;
   choices: readonly DropChoice[];
@@ -37,6 +39,8 @@ export function DropMenu({ anchor, label, choices, onPick, onClose, width = 220,
   width?: number;
   /** What the rows are, for the count under a list cut by the window. */
   of?: "project" | "agent";
+  /** Which edge of the control the list keeps to. */
+  align?: "left" | "right";
 }) {
   const panel = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
@@ -60,7 +64,7 @@ export function DropMenu({ anchor, label, choices, onPick, onClose, width = 220,
   }
   useEffect(() => {
     const rows = panel.current;
-    (rows?.querySelector<HTMLElement>("[aria-checked=true]") ?? rows?.querySelector<HTMLElement>("[role=menuitemradio]"))?.focus();
+    (rows?.querySelector<HTMLElement>("[aria-checked=true]") ?? rows?.querySelector<HTMLElement>("[data-drop-choice]"))?.focus();
     const down = (event: PointerEvent) => {
       if (!panel.current?.contains(event.target as Node) && !anchor.contains(event.target as Node)) close.current(false);
     };
@@ -80,7 +84,7 @@ export function DropMenu({ anchor, label, choices, onPick, onClose, width = 220,
       onClose(true);
       return;
     }
-    const rows = [...(panel.current?.querySelectorAll<HTMLElement>("[role=menuitemradio]") ?? [])];
+    const rows = [...(panel.current?.querySelectorAll<HTMLElement>("[data-drop-choice]") ?? [])];
     const at = rows.indexOf(document.activeElement as HTMLElement);
     const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: rows.length - 1 }[event.key]
       /* A letter moves to the next row that starts with it. */
@@ -98,7 +102,7 @@ export function DropMenu({ anchor, label, choices, onPick, onClose, width = 220,
       data-drop-menu=""
       onKeyDown={onKeyDown}
       className={`fixed ${Z.popover} flex flex-col rounded-control border border-border bg-raised p-1 shadow-2`}
-      style={{ width, height: cut ? height : undefined, left: Math.max(8, Math.min(box.left, window.innerWidth - width - 8)), ...(upward ? { bottom: window.innerHeight - box.top + 4 } : { top: box.bottom + 4 }) }}
+      style={{ width, height: cut ? height : undefined, left: Math.max(8, Math.min(align === "right" ? box.right - width : box.left, window.innerWidth - width - 8)), ...(upward ? { bottom: window.innerHeight - box.top + 4 } : { top: box.bottom + 4 }) }}
     >
       <WholeRows of={of}>
         <div role="menu" aria-label={label}>
@@ -106,7 +110,7 @@ export function DropMenu({ anchor, label, choices, onPick, onClose, width = 220,
             <button
               key={choice.id}
               type="button"
-              role="menuitemradio"
+              role={choice.toggle ? "menuitemcheckbox" : "menuitemradio"}
               tabIndex={-1}
               aria-checked={choice.checked}
               data-snap=""

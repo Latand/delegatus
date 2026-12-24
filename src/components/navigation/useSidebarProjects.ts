@@ -27,6 +27,14 @@ export interface SidebarProjectsInput {
 
 const NO_NAMES: Readonly<Record<string, string>> = {};
 
+/** Each project's folder: the catalog's, else the last one known. */
+export function projectRoots(projectCatalog: readonly ProjectCatalogEntry[], projectCwds: Readonly<Record<string, string>> = NO_NAMES): Map<string, string> {
+  const known = new Map<string, string>();
+  for (const entry of projectCatalog) if (entry.projectRoot) known.set(entry.project, entry.projectRoot);
+  for (const [project, cwd] of Object.entries(projectCwds)) if (!known.has(project)) known.set(project, cwd);
+  return known;
+}
+
 /** Every project a person can go to, with the folder of each and the place that tells namesakes apart: the sidebar's list and the New agent window's picker. */
 export function useSidebarProjects({ files, now, projectCatalog, projectDisplayNames = NO_NAMES, pipelines, workflows, projectCwds, fleet }: SidebarProjectsInput) {
   const summaries = useMemo(
@@ -34,12 +42,7 @@ export function useSidebarProjects({ files, now, projectCatalog, projectDisplayN
       .filter(({ project }) => !isLegatusProject(project)),
     [files, now, workflows, projectCatalog, pipelines, projectDisplayNames, fleet],
   );
-  const roots = useMemo(() => {
-    const known = new Map<string, string>();
-    for (const entry of projectCatalog) if (entry.projectRoot) known.set(entry.project, entry.projectRoot);
-    for (const [project, cwd] of Object.entries(projectCwds ?? {})) if (!known.has(project)) known.set(project, cwd);
-    return known;
-  }, [projectCatalog, projectCwds]);
+  const roots = useMemo(() => projectRoots(projectCatalog, projectCwds), [projectCatalog, projectCwds]);
   const places = useMemo(() => projectNamesakePlaces(summaries, roots), [summaries, roots]);
   return { summaries, roots, places };
 }

@@ -1,7 +1,11 @@
+import type { Pipeline } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 
+import { attentionReason } from "../attention";
 import { attentionEntryProject, needsYouHolds, type MobileAttentionEntry } from "../attention/attentionQueue";
+import { projectKey } from "../projectModel";
 import { workingAgentCounts } from "../workingAgents";
+import { laneStopNow, type StopHolder } from "./workState";
 
 /*
  * The one count behind the sidebar and the Overview
@@ -16,11 +20,25 @@ export interface ProjectFleet {
   forms: number;
   /** Agents whose turn is running now (`isWorkingAgent`). */
   working: number;
-  /** Lanes and conversations that stopped and wait for their orchestrator. */
+  /** Tasks and conversations whose work stopped (`Fleet.stops`). */
   stopped: number;
 }
 
+/** Work that stopped: one task's lanes together, or one conversation of its own. */
+export interface FleetStop {
+  id: string;
+  project: string;
+  holder: StopHolder;
+  /** Unix seconds; null when nothing says since when. */
+  since: number | null;
+  /** The lane that stopped, or the conversation. */
+  lane?: Pipeline;
+  file?: FileEntry;
+}
+
 export interface Fleet extends ProjectFleet {
+  /** Everything `stopped` counts, the latest stop first. */
+  stops: readonly FleetStop[];
   byProject: ReadonlyMap<string, ProjectFleet>;
   /** Forms by project, the shape the phone's sheet and the panels read. */
   formsByProject: ReadonlyMap<string, number>;
@@ -33,8 +51,42 @@ export type StateTone = "form" | "live" | "stopped" | "quiet";
 
 const NOTHING: ProjectFleet = { forms: 0, working: 0, stopped: 0 };
 
-/** Reads the fleet from the board's one queue of waits and the files the browser holds. */
-export function readFleet(files: readonly FileEntry[], now: number, waits: readonly MobileAttentionEntry[]): Fleet {
+const EMPTY: readonly never[] = [];
+
+/** Every stop, once: lanes by the project board's own state, then the conversations that belong to none of them. */
+function readStops(files: readonly FileEntry[], now: number, waits: readonly MobileAttentionEntry[], lanes: readonly Pipeline[], closing: ReadonlySet<string>): FleetStop[] {
+  const stops = new Map<string, FleetStop>();
+  const staged = new Set<string>();
+  for (const lane of lanes) {
+    const stop = closing.has(lane.id) ? null : laneStopNow(lane);
+    if (!stop) continue;
+    for (const run of lane.runs) for (const attempt of run.attempts) {
+      if (attempt.agentPath) staged.add(attempt.agentPath);
+      if (attempt.conversationId) staged.add(attempt.conversationId);
+    }
+    const task = lane.taskIds?.[0];
+    const id = task ? `task:${task}` : `lane:${lane.id}`;
+    const since = stop.sinceMs === null ? null : stop.sinceMs / 1000;
+    const known = stops.get(id);
+    if (!known || (since ?? 0) > (known.since ?? 0)) stops.set(id, { id, project: lane.project, holder: stop.holder, since, lane });
+  }
+  const conversation = (file: FileEntry, project: string, holder: StopHolder, since: number) => {
+    if (staged.has(file.path) || (file.conversationId && staged.has(file.conversationId))) return;
+    const id = `conversation:${file.conversationId ?? file.path}`;
+    if (!stops.has(id)) stops.set(id, { id, project, holder, since, file });
+  };
+  for (const entry of waits) if (entry.kind === "conversation") conversation(entry.item.file, entry.item.project, "nobody", entry.item.since);
+  /* What its orchestrator already has leaves the board's queue of waits. */
+  for (const file of files) {
+    if (file.attentionRoute?.owner !== "seat") continue;
+    const reason = attentionReason(file, now);
+    if (reason && !reason.dismissal && reason.route?.owner === "seat") conversation(file, projectKey(file), "seat", reason.since);
+  }
+  return [...stops.values()].sort((a, b) => (b.since ?? 0) - (a.since ?? 0) || a.id.localeCompare(b.id));
+}
+
+/** Reads the fleet from the board's one queue of waits, the lanes and the files the browser holds. */
+export function readFleet(files: readonly FileEntry[], now: number, waits: readonly MobileAttentionEntry[], lanes: readonly Pipeline[] = EMPTY, closing: readonly string[] = EMPTY): Fleet {
   const byProject = new Map<string, ProjectFleet>();
   const formsByProject = new Map<string, number>();
   const total: ProjectFleet = { ...NOTHING };
@@ -49,17 +101,16 @@ export function readFleet(files: readonly FileEntry[], now: number, waits: reado
     total.working += count;
   }
   for (const entry of waits) {
+    if (!needsYouHolds(entry)) continue;
     const project = attentionEntryProject(entry);
-    if (needsYouHolds(entry)) {
-      of(project).forms += 1;
-      total.forms += 1;
-      formsByProject.set(project, (formsByProject.get(project) ?? 0) + 1);
-    } else if (entry.kind === "conversation" || entry.kind === "pipeline") {
-      of(project).stopped += 1;
-      total.stopped += 1;
-    }
+    of(project).forms += 1;
+    total.forms += 1;
+    formsByProject.set(project, (formsByProject.get(project) ?? 0) + 1);
   }
-  return { ...total, byProject, formsByProject, workingByProject };
+  const stops = readStops(files, now, waits, lanes, new Set(closing));
+  for (const { project } of stops) of(project).stopped += 1;
+  total.stopped = stops.length;
+  return { ...total, stops, byProject, formsByProject, workingByProject };
 }
 
 export function fleetOf(fleet: Fleet, project: string): ProjectFleet {
