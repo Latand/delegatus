@@ -13,6 +13,17 @@ const requireRuntime = createRequire(import.meta.url);
 const git = promisify(execFile);
 const stat = (name: string) => fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
 const identity = (entry: fs.BigIntStats) => `${entry.dev}:${entry.ino}:${entry.birthtimeNs}`;
+class ScratchExcludeError extends Error {}
+
+function excludeFailureCause(error: unknown): string {
+  if (error instanceof ScratchExcludeError) return error.message;
+  const { code, killed } = (error ?? {}) as { code?: string | number; killed?: boolean };
+  if (typeof code === "number") return `Git repository lookup failed (exit ${code})`;
+  if (killed) return "Git repository lookup timed out";
+  if (code && ["EACCES", "EBUSY", "EEXIST", "EIO", "EISDIR", "ELOOP", "EMFILE", "ENOENT",
+    "ENOSPC", "ENOTDIR", "EPERM", "EROFS"].includes(code)) return code;
+  return "repository exclude update failed";
+}
 
 async function writeScratchExclude(checkout: string) {
   if (!stat(path.join(checkout, ".git"))) return;
@@ -21,26 +32,26 @@ async function writeScratchExclude(checkout: string) {
     cwd: checkout, timeout: 5_000, env: { ...process.env, GIT_DIR: path.resolve(checkout, ".git"), GIT_COMMON_DIR: undefined },
   });
   const common = stdout.replace(/\r?\n$/, "");
-  if (!path.isAbsolute(common)) throw new Error("invalid repository exclude path");
+  if (!path.isAbsolute(common)) throw new ScratchExcludeError("invalid repository exclude path");
   const info = path.join(common, "info"), file = path.join(info, "exclude");
   fs.mkdirSync(info, { recursive: true });
-  if (!stat(info)?.isDirectory()) throw new Error("invalid repository info directory");
+  if (!stat(info)?.isDirectory()) throw new ScratchExcludeError("invalid repository info directory");
   const existing = stat(file);
-  if (existing && (!existing.isFile() || Number(existing.nlink) !== 1)) throw new Error("invalid repository exclude file");
+  if (existing && (!existing.isFile() || Number(existing.nlink) !== 1)) throw new ScratchExcludeError("invalid repository exclude file");
   const fd = fs.openSync(file, constants.O_APPEND | constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o666);
   try {
     const entry = fs.fstatSync(fd);
-    if (!entry.isFile() || entry.nlink !== 1) throw new Error("invalid repository exclude file");
+    if (!entry.isFile() || entry.nlink !== 1) throw new ScratchExcludeError("invalid repository exclude file");
     const until = performance.now() + 5_000;
     let lock;
     while (!(lock = tryLockFenceExclusive({ filename: file, fd }))) {
-      if (performance.now() >= until) throw new Error("repository exclude file busy");
+      if (performance.now() >= until) throw new ScratchExcludeError("repository exclude file busy");
       await delay(10);
     }
     try {
       const linked = stat(file);
       if (!linked?.isFile() || Number(linked.nlink) !== 1 || linked.ino !== fs.fstatSync(fd, { bigint: true }).ino
-        || !stat(info)?.isDirectory()) throw new Error("repository exclude file changed");
+        || !stat(info)?.isDirectory()) throw new ScratchExcludeError("repository exclude file changed");
       const current = fs.readFileSync(fd, "utf8");
       if (!current.split(/\r?\n/).includes(excludeRule)) {
         fs.writeSync(fd, (current && !current.endsWith("\n") ? "\n" : "") + excludeRule + "\n");
@@ -53,8 +64,8 @@ async function excludeScratch(checkout: string): Promise<boolean> {
   try {
     await writeScratchExclude(checkout);
     return true;
-  } catch {
-    // Recovery can still remove owned directories. New work stays at its seed.
+  } catch (error) {
+    console.warn(`[dependency scratch] Could not update Git exclude for ${JSON.stringify(checkout)} (${excludeFailureCause(error)})`);
     return false;
   }
 }
@@ -176,21 +187,32 @@ export async function resumeDependencyScratch(checkout: string, claim: string) {
 
 export async function recoverDependencyScratch(checkout: string, permit: () => void | Promise<void>, preserveClaim?: string) {
   if (!stat(checkout)?.isDirectory()) return;
+  let excluded = true;
   if (stat(path.join(checkout, ".git")) && (await fs.promises.readdir(checkout)).some(name => name.startsWith(dependencyScratchPrefix))) {
     await permit();
-    await excludeScratch(checkout);
+    excluded = await excludeScratch(checkout);
   }
-  const root = await registry(checkout);
-  if (!stat(root)?.isDirectory()) return;
-  for (const name of await fs.promises.readdir(root)) {
-    const claim = /^([\w-]+)\.lease$/.exec(name)?.[1];
-    if (!claim || claim === preserveClaim) continue;
-    const lease = claimLease(root, checkout, claim, false);
-    if (!lease) continue;
-    try {
-      await permit();
-      await lease.remove();
-    } finally { lease.close(); }
+  try {
+    const root = await registry(checkout);
+    if (!stat(root)?.isDirectory()) return;
+    for (const name of await fs.promises.readdir(root)) {
+      const claim = /^([\w-]+)\.lease$/.exec(name)?.[1];
+      if (!claim || claim === preserveClaim) continue;
+      const lease = claimLease(root, checkout, claim, false);
+      if (!lease) continue;
+      try {
+        await permit();
+        await lease.remove();
+      } finally { lease.close(); }
+    }
+  } finally {
+    if (!excluded) {
+      const entries = await fs.promises.readdir(checkout, { withFileTypes: true }).catch(() => undefined);
+      const remaining = entries?.find(entry => entry.name.startsWith(dependencyScratchPrefix) && entry.isDirectory());
+      if (remaining) {
+        console.warn(`[dependency scratch] Recovery left ${JSON.stringify(remaining.name)} in ${JSON.stringify(checkout)} without a verified Git exclude rule. The directory may be visible to Git.`);
+      }
+    }
   }
 }
 

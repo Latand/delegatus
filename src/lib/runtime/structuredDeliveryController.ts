@@ -41,7 +41,7 @@ import { handoffQueue } from "./handoffQueueStore";
 import { blockingHostActivityFlags } from "./hostActivityFlags";
 import { runtimeIdleKillMatches } from "./contracts";
 import { settleNativeQueueEntry } from "./nativeQueueSettlement";
-import { conversationActorRunning, recordObservedWait, recordWait, restoreMissingRecordsAsync } from "./recordWait";
+import { conversationActorRunning, recordObservedWait, recordWait, restoreMissingRecordsThrough } from "./recordWait";
 
 /** How many times a failed switch's hold is asked for before it is given up
     and logged; each attempt waits up to the registry's lock deadline. */
@@ -94,7 +94,7 @@ import {
   withInterruptionObligationAdmission,
   type InterruptionObligation, type InterruptionObligationStore,
 } from "./interruptionObligations";
-import { structuredHostKillRefFromRegistry, terminateStructuredHostTree } from "./structuredHostControl";
+import { stopConversationReleasedScopes, structuredHostKillRefFromRegistry, terminateStructuredHostTree } from "./structuredHostControl";
 import { publishFilesRevision } from "./filesRevision";
 import { setStructuredDeliveryKick } from "./structuredDeliverySignal";
 import { confirmJournalDelivery, deliveryRouteOf, fencePendingSends, journalVerdict, mirrorSettledReceiptsAsync, SEND_DISCARDED_REASON, sendIsSettled, settleDueSends, settleEchoedSend } from "./sendSettlement";
@@ -167,6 +167,18 @@ const DELIVERY_DRAIN_MAX_BACKOFF_MS = 1_000;
     to reconcile. */
 const DELIVERY_WATCHDOG_MS = 1_000;
 const GUARD_RETRY_LOG_INTERVAL_MS = 60_000;
+/** A send whose recipient's startup proof stays refused this long settles
+    `failed` with {@link STARTUP_RECIPIENT_UNAVAILABLE}: never handed to the
+    engine, so a resend is safe and a seat tick can raise a fresh wake. */
+export const STARTUP_RECIPIENT_REFUSAL_BOUND_MS = 5 * 60_000;
+/** A refused startup proof is renewed against the current state this long
+    after the refusal, and then at most this often, while the startup pass
+    that issued it has not moved on. */
+export const STARTUP_RECIPIENT_RENEW_INTERVAL_MS = 15_000;
+/** Operations one conversation's refused proof keeps a refusal window for. */
+const STARTUP_RECIPIENT_REFUSAL_CAPACITY = 256;
+export const STARTUP_RECIPIENT_UNAVAILABLE =
+  "recipient startup authority stayed unavailable; the message was not handed to the engine and is safe to resend";
 /** How often accepted sends past their settlement deadline are ended with no
     reader asking (incident 2026-10-06). */
 const DELIVERY_SETTLEMENT_SWEEP_MS = 15_000;
@@ -925,7 +937,8 @@ export async function bindStructuredDeliveryQueue(
     /** How long a native queue canonical read may stay unanswered before a
         pass logs it and starts its replacement; tests shorten it. */
     nativeReconcileDeadlineMs?: number;
-    /** The clock behind that deadline; tests pass their own. */
+    /** The clock behind that deadline and the startup proof's refusal
+        window; tests pass their own. */
     now?: () => number;
   } = {},
 ): Promise<void> {
@@ -951,8 +964,15 @@ export async function bindStructuredDeliveryQueue(
   let startupRecoveryReady = !startupPending;
   const startupRecipientGuards = new Map<string, {
     check: () => void;
-    refreshForRetry?: () => Promise<void>;
+    refreshForRetry?: (options?: { force?: boolean }) => Promise<void>;
     stale?: boolean;
+    /** When the proof was first refused, and when it was last renewed
+        against the current state; both clear once it holds again. */
+    staleSince?: number;
+    renewedAt?: number;
+    /** First refusal of each operation under this proof, by this process. A
+        restart starts every window again, with a proof it prepares itself. */
+    refusedSince?: Map<string, number>;
   }>();
   let deferredStartupConversations = new Set<string>();
   let deferUnselected = false;
@@ -988,12 +1008,31 @@ export async function bindStructuredDeliveryQueue(
     return seatRecipientVerdict(conversationIdsResolvingTo(snapshot, lookup.canonicalConversationId(conversationId as ViewerConversationId)),
       id => lookup.canonicalConversationId(id as ViewerConversationId));
   };
-  const authorizeAccountDispatch = (conversationId: string) => {
+  const authorizeAccountDispatch = (conversationId: string, operationId: string) => {
     const guard = startupRecipientGuards.get(conversationId);
     if (guard) {
-      try { guard.check(); guard.stale = false; }
-      catch {
+      try {
+        guard.check();
+        guard.stale = false;
+        guard.staleSince = guard.renewedAt = undefined;
+        guard.refusedSince = undefined;
+      } catch {
         guard.stale = true;
+        /* The 15.12 deploy: a proof that never renewed deferred one send for
+           hours, and the seat tick kept its wake outstanding behind it. Each
+           operation gets a bounded window; past it the send ends before the
+           engine is called, so its receipt says it can be sent again. */
+        const now = nativeNow();
+        guard.staleSince ??= now;
+        const refused = guard.refusedSince ??= new Map();
+        const since = refused.get(operationId);
+        if (since === undefined) {
+          if (refused.size >= STARTUP_RECIPIENT_REFUSAL_CAPACITY) refused.delete(refused.keys().next().value!);
+          refused.set(operationId, now);
+        } else if (now - since >= STARTUP_RECIPIENT_REFUSAL_BOUND_MS) {
+          refused.delete(operationId);
+          throw new StructuredSendRefusedError(STARTUP_RECIPIENT_UNAVAILABLE);
+        }
         throw new StructuredDispatchDeferredError("recipient startup authority changed before dispatch");
       }
     }
@@ -1031,7 +1070,7 @@ export async function bindStructuredDeliveryQueue(
       if (verdict.kind === "revoked") throw new StructuredSendRefusedError(verdict.reason);
       if (verdict.kind === "unknown") throw new StructuredDispatchDeferredError(verdict.reason);
       if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) throw new StructuredSendRefusedError(LEGATUS_ACCESS_CHANGED);
-      authorizeAccountDispatch(conversationId);
+      authorizeAccountDispatch(conversationId, operationId);
     },
     dispatchRefused: async (conversationId, operationId, reason) => {
       if (reason !== LEGATUS_ACCESS_CHANGED) return;
@@ -1209,9 +1248,15 @@ export async function bindStructuredDeliveryQueue(
       deferTarget: async (conversationId) => {
         // An attached host skips recovery. Renew a refused startup proof
         // here, before dispatch, while the conversation lane owns the retry.
+        // A census that never completes never advances the pass either, so
+        // a refused proof is also renewed on a bounded cadence of its own,
+        // starting one interval after the refusal.
         const guard = startupRecipientGuards.get(conversationId);
         if (guard?.stale && guard.refreshForRetry && hostResolver(registry, hosts)(conversationId)) {
-          try { await guard.refreshForRetry(); }
+          const now = nativeNow();
+          const force = now - (guard.renewedAt ?? guard.staleSince ?? now) >= STARTUP_RECIPIENT_RENEW_INTERVAL_MS;
+          if (force) guard.renewedAt = now;
+          try { await guard.refreshForRetry({ force }); }
           catch { /* The final guard still holds the original admission. */ }
         }
         return hostResolver(registry, hosts)(conversationId) === null
@@ -1369,7 +1414,7 @@ export async function bindStructuredDeliveryQueue(
             throw new StructuredDispatchDeferredError("seat-mcp-unavailable");
           }
         }
-        authorizeAccountDispatch(conversationId);
+        authorizeAccountDispatch(conversationId, operationId);
         const clientMessageId = origin?.kind === "agent" && origin.role === "owner-relay"
           ? registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.clientMessageId ?? undefined : undefined;
         if (!ownerRelayOperationAuthorized(operationId, conversationId, clientMessageId))
@@ -1450,12 +1495,14 @@ export async function bindStructuredDeliveryQueue(
             status === "uncertain" ? "failed" : status,
             details?.reason ?? null,
             /* The disposition the record has to keep: actuation began, so a
-               resend can duplicate it. The dead-stage refusal proves loss only
-               with its queued-only journal fence and no earlier unverified
-               actuation. Other failures carry no new disposition. */
+               resend can duplicate it. A failure proves loss only with a
+               journal fence that found the send still queued and no earlier
+               unverified actuation, of this send or of the one it retries.
+               Other failures carry no new disposition. */
             status === "uncertain" ? "unverified"
               : status === "failed" && (details?.reason === DEAD_STAGE_HOST_REASON
-                || details?.reason?.startsWith(STAGE_ATTEMPT_SETTLED_PREFIX) === true)
+                || details?.reason?.startsWith(STAGE_ATTEMPT_SETTLED_PREFIX) === true
+                || options?.requirePristineAdmission === true && !result.receipt.presentationOperationId)
                 && options?.fromStatuses?.length && options.fromStatuses.every(value => value === "pending" || value === "queued")
                 && result.receipt.deliveryUnverified !== true ? "lost" : undefined,
             /* The journal receipt, not these details: it carries the route the
@@ -1651,6 +1698,15 @@ export async function bindStructuredDeliveryQueue(
         }
         return registry.hostEntry(expectedKey);
       };
+      /* An explicit stop also ends what the conversation's exited engines left
+         running; an idle retirement leaves that work alone. A refusal is
+         thrown, so the kill stays queued and is retried. */
+      const endReleasedScopes = async () => {
+        if (onlyIfIdle) return;
+        await stopConversationReleasedScopes(registry, killConversation, { authorize: () => {
+          if (!stillAuthorized()) throw new Error("structured kill authority changed");
+        } });
+      };
       const stopWrite = (label: string) => ({ label, operationId: explicit?.operationId,
         waitDeadlineAt: explicit?.deadlineAt ?? undefined });
       const entry = explicit ? readExplicitEntry() : registry.readOnlySnapshot().entries[sessionKeyId(expectedKey)];
@@ -1667,11 +1723,16 @@ export async function bindStructuredDeliveryQueue(
           throw new Error("structured kill target changed since admission");
         }
         if (!stillAuthorized()) return false;
+        await endReleasedScopes();
         await state.detachRetiredActiveHost?.(expectedKey);
         await settleKilledLaunches();
         return true;
       }
-      if (explicit && !entry) return stillAuthorized();
+      if (explicit && !entry) {
+        if (!stillAuthorized()) return false;
+        await endReleasedScopes();
+        return true;
+      }
       let terminated = retainedSurvivors.length === 0
         ? await registry.deliveryWriteOrBusy(stopWrite("registry.terminateInactiveStructuredHost"), () => {
           if (explicit && (!stillAuthorized() || !matchesAdmission(readExplicitEntry()))) return false;
@@ -1679,7 +1740,8 @@ export async function bindStructuredDeliveryQueue(
           return registry.terminateInactiveStructuredHost(killConversation, expectedKey);
         })
         : false;
-      if (!terminated) {
+      if (terminated) await endReleasedScopes();
+      else {
         // An explicit kill does not depend on idle/severed-turn evidence. A
         // launch host can be alive without a transport owned by this process.
         // Use the recorded process fence and the existing tree termination
@@ -1728,6 +1790,7 @@ export async function bindStructuredDeliveryQueue(
           onFirstEffect: explicit?.onFirstEffect,
           ...(onlyIfIdle ? { authorizeAsync: async () => await durableAuthority()
             ? null : { status: 409 as const, error: "idle-retirement-authority-lost" } } : {}),
+          keepReleasedScopes: Boolean(onlyIfIdle),
           // The automatic path uses the signal ladder's synchronous authority
           // recheck rather than the operator's unconditional release method.
           ...(onlyIfIdle ? { terminateOwnedHost: async () => false } : {}),
@@ -1980,6 +2043,10 @@ export async function bindStructuredDeliveryQueue(
   };
   requestDrain = () => {
     if (state.activeQueue === queue) scheduleDrain();
+  };
+  const wakeRecipient = (conversationId: string) => {
+    if (stopped || superseded()) return;
+    void queue.wakeConversation(conversationId).catch(() => scheduleDrain());
   };
   scheduleAutomaticRetry = () => {
     if (state.activeQueue === queue) scheduleDrain(DELIVERY_DRAIN_MAX_BACKOFF_MS);
@@ -2381,6 +2448,9 @@ export async function bindStructuredDeliveryQueue(
         // The drain checks the current writer and host state before dispatch.
         deliveryState = nextDeliveryState;
         requestDrain();
+        /* The recipient's own messages do not wait for the general pass, which
+           lists every conversation and may be running already. */
+        if (publicationConversationId && state.status === "idle") wakeRecipient(publicationConversationId);
         if (publicationConversationId) wakeRecordedChecks(undefined, true, publicationConversationId);
       }
       const nextProjectedState = hostProjectionKey(state);
@@ -2946,11 +3016,11 @@ export async function bindStructuredDeliveryQueue(
         };
         try {
           const deadline = performance.now() + 30_000;
-          const complete = await restoreMissingRecordsAsync(registry, progressStore, sweptAt, active, deadline);
+          const through = await restoreMissingRecordsThrough(registry, progressStore, sweptAt, active, deadline);
           active();
           await mirrorSettledReceiptsAsync(registry, progressStore, sweptAt, active, deadline);
           active();
-          if (complete) progressStore.checkpoint(sweptAt - sweepMs);
+          if (through !== null) progressStore.checkpoint(through - sweepMs);
         } catch (error) {
           if (!stopped && state.activeQueue === queue) controllerDiagnosticError("[structured delivery] progress restoration failed", { error: error instanceof Error ? error.message : String(error) });
         }

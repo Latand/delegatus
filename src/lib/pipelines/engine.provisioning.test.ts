@@ -371,7 +371,7 @@ test("a stage waiting on the controller does not spin the pipelines phase (#1191
   }
 });
 
-test.each([[400, 60], [60, 400]])("default scheduleTick preserves both deadlines: %s then %s", async (first, second) => {
+for (const [first, second] of [[400, 60], [60, 400]] as const) test(`default scheduleTick preserves both deadlines: ${first} then ${second}`, async () => {
   const schedule = defaultPipelinePorts().scheduleTick!;
   let ticks = 0;
   const unregister = registerPipelineTick(async () => { ticks += 1; });
@@ -385,45 +385,55 @@ test.each([[400, 60], [60, 400]])("default scheduleTick preserves both deadlines
   }
 });
 
-test.each([[true], [false]])("another lane's earlier wake preserves the controller retry deadline (earlier first=%s)", async (earlierFirst) => {
+for (const earlierFirst of [true, false]) test(`another lane's earlier wake preserves the controller retry deadline (earlier first=${earlierFirst})`, async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  // The first tick provisions and attempts activation. Install the wait before it.
   const advance = frozenWallClock(h);
   const schedule = defaultPipelinePorts().scheduleTick!;
   const callbacks: ReturnType<typeof tickPipelines>[] = [];
+  const both = Promise.withResolvers<void>();
   let ticks = 0;
+  const booked: number[] = [];
+  const spawn = h.ports.spawnAgent;
+  h.ports.spawnAgent = async () => { throw new Error("structured delivery controller is unavailable"); };
   Object.assign(h.ports, {
-    structuredDeliveryPublication: () => "rebinding" as const,
-    scheduleTick: (delayMs: number) => schedule(delayMs / 10),
+    scheduleTick: (delayMs: number) => { if (delayMs > 0) booked.push(delayMs); },
     sleep: forbiddenSleep,
   });
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.controllerWait?.rounds).toBe(1);
+  expect(booked).toEqual([1_000]);
   const unregister = registerPipelineTick(async () => {
     ticks += 1;
     const work = tickPipelines([], h.ports);
     callbacks.push(work);
-    await work;
+    await work.catch(both.reject);
     if (ticks === 1) {
       // The unrelated wake observes this lane before its booked retryAfter.
-      // Publication and the fake wall clock become ready for the later wake.
+      // Restore the controller and advance the clock for the later wake.
       advance(1_000);
-      h.ports.structuredDeliveryPublication = () => "ready";
-    }
+      h.ports.spawnAgent = spawn;
+    } else both.resolve();
   });
+  const deadline = setTimeout(() => both.reject(new Error("missing retry wake")), 10_000);
   try {
+    // Arm both real timers after provisioning, so the first wake cannot
+    // arrive before the wait has been persisted.
     if (earlierFirst) schedule(20);
-    await tickPipelines([], h.ports);
-    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.controllerWait?.rounds).toBe(1);
+    schedule(booked[0]! / 10);
     if (!earlierFirst) schedule(20);
-    await new Promise(resolve => setTimeout(resolve, 400));
+    await both.promise;
     await Promise.all(callbacks);
+    expect(ticks).toBe(2);
     expect(h.spawnInputs).toHaveLength(1);
     expect(loadPipelines()[0]!.cursor?.state).toBe("running");
   } finally {
+    clearTimeout(deadline);
     unregister();
     await Promise.all(callbacks);
   }
-});
+}, 20_000);
 
 test("a controller that is between publications is never spawned into (#1191)", async () => {
   const h = harness();
@@ -2186,23 +2196,18 @@ test("a pass that advances to a pending stage schedules its own follow-up tick (
   }
 });
 
-test("role-less run stages persist the Builder registry runtime", async () => {
+test("role-less run stages plan the Builder registry runtime and start on its present value", async () => {
   const h = harness();
   await create(h.ports, [
     { id: "research", kind: "run", prompt: "research", next: "summarize" },
     { id: "summarize", kind: "run", prompt: "summarize", next: null },
   ] as never);
+  const builder = { roleId: null, engine: "codex", model: "gpt-5.6-sol", access: "read-write", promptScaffold: null };
+  expect(loadPipelines()[0]!.stages[0]!.effectiveRole).toEqual({ ...builder, effort: "medium" } as never);
   h.setBuilderEffort("low");
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.effectiveRole).toEqual({
-    roleId: null,
-    engine: "codex",
-    model: "gpt-5.6-sol",
-    effort: "medium",
-    access: "read-write",
-    promptScaffold: null,
-  });
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.effectiveRole).toEqual({ ...builder, effort: "low" } as never);
 });
 
 test("an unbound sidecar signals the Viewer before any local pipeline preparation", async () => {

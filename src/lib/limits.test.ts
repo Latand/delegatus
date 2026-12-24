@@ -2153,9 +2153,10 @@ test("a transcript reading whose custody is later quarantined never stays in for
     rateLimits = { primary: session(12), secondary: weekly(20), planType: "pro" };
     await tick();
     const nowS = now / 1000;
-    expect(historySamples("codex", account.id, "weekly", nowS)).toEqual([{ t: nowS, remaining: 80 }]);
+    // Each stored sample keeps the reset moment of the window it read.
+    expect(historySamples("codex", account.id, "weekly", nowS)).toEqual([{ t: nowS, remaining: 80, resetsAt: weeklyReset }]);
     expect(historySamples("codex", account.id, "session", nowS)).toEqual([
-      { t: at("13:01") / 1000, remaining: 90 }, { t: nowS, remaining: 88 },
+      { t: at("13:01") / 1000, remaining: 90, resetsAt: sessionReset }, { t: nowS, remaining: 88, resetsAt: sessionReset },
     ]);
     // Rate calibration reads exactly this store.
     expect(Object.entries(readHistory().series).filter(([key]) => key.startsWith(`codex|${account.id}|`))

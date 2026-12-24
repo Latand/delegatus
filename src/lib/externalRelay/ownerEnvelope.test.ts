@@ -94,7 +94,8 @@ for (const mode of ["fresh", "reply", "continuation"] as const)
 test(`incident-sized ${mode} owner claim delivers recent history and memory within the envelope`, () => {
   const r = incidentClaim(mode === "reply", true, true);
   r.input.instructions = "s".repeat(2000);
-  r.input.owner_instructions = "o".repeat(9000);
+  // Sized under the fixed owner text, which includes the seat list and the seat-choice and addressing steps.
+  r.input.owner_instructions = "o".repeat(7000);
   const owner = ownerTierFor(target, r)!;
   const prior = r.input.conversation.slice(0, -1).map(row => row.id);
   const prepared = mode === "continuation"
@@ -344,8 +345,8 @@ for (const mode of ["fresh", "resumed"] as const) {
   test(`${mode} ${kind} requested middle fact takes priority over optional inbound suffix`, () => {
     // The terminal review's four-case probe. Full direct quote/report fits
     // without the unrelated suffix, including its middle requested field.
-    const text = kind === "report" ? "я".repeat(6500) + " REQUESTED_FIELD=amber " + "ю".repeat(6500)
-      : "я".repeat(5750) + " REQUESTED_FIELD=amber " + "ю".repeat(5750);
+    const text = kind === "report" ? "я".repeat(5800) + " REQUESTED_FIELD=amber " + "ю".repeat(5800)
+      : "я".repeat(5400) + " REQUESTED_FIELD=amber " + "ю".repeat(5400);
     const r = request(kind === "direct" ? text : "Short quoted report");
     r.input.conversation[1]!.text = "What is REQUESTED_FIELD?";
     if (kind === "direct") r.input.instructions += "s".repeat(1100);

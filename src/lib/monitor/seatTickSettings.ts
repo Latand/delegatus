@@ -12,7 +12,8 @@ import { changeTurbo, endedTurbo, projectTurboAutonomy, syncTurboAutonomy, turbo
 import { statePath } from "@/lib/configDir";
 import { ROTATION_THRESHOLD_FRACTION } from "@/lib/orchestrator/contextPolicy";
 import { applyLineEdits, type LineEdits, type LineTarget } from "@/lib/lineEdits";
-import type { LegacyImportHooks, LegacyImportOutcome } from "@/lib/state/legacyImport";
+import type { Database } from "bun:sqlite";
+import { legacyDatabasePath, type LegacyImportHooks, type LegacyImportOutcome } from "@/lib/state/legacyImport";
 import { LegacyDocumentStore } from "@/lib/state/legacyDocumentStore";
 
 import { seatMayInheritInstruction, hasUnknownAuthor, previewSeatTickInstructions, seatTickInstructionLines, type SeatNoteRemoval, type SeatTickInstructionLine } from "./seatTickInstructions";
@@ -120,9 +121,15 @@ export interface BoardMaintenanceSetting {
   setBy: SeatTickSettingsActor;
 }
 export const AUTO_ROTATE_DEFAULT_PERCENT = Math.round(ROTATION_THRESHOLD_FRACTION * 100);
+/** With auto-rotation on, a seat conversation older than this rotates at its next idle moment. */
+export const AUTO_ROTATE_DEFAULT_AGE_HOURS = 6;
+export const AUTO_ROTATE_MAX_AGE_HOURS = 168;
 export interface AutoRotateSetting {
   enabled: boolean;
   thresholdPercent: number;
+  /** Rotate once the seat conversation is older than this many hours; 0 turns
+      the age rule off. Absent means the default. */
+  maxAgeHours?: number;
   updatedAt: string;
   setBy: SeatTickSettingsActor;
   why: string | null;
@@ -223,7 +230,7 @@ export interface SeatTickSettingsChange {
   turbo?: TurboChange;
   autonomyDecision?: AutonomyDecisionInput;
   release?: ReleaseSettingChange;
-  autoRotate?: { enabled?: boolean; thresholdPercent?: number | string | null; why?: string | null };
+  autoRotate?: { enabled?: boolean; thresholdPercent?: number | string | null; maxAgeHours?: number | string | null; why?: string | null };
   maintenance?: { enabled?: boolean; intervalHours?: number | string | null; window?: MaintenanceWindow | null };
   curation?: { enabled?: boolean; intervalHours?: number | string | null };
   enabled?: boolean;
@@ -373,13 +380,21 @@ function normalizeTurbo(value: unknown, project: string): TurboSetting | null {
     switches: Array.isArray(raw.switches) ? upsertTurboSwitches([], raw.switches.filter(row => row && typeof row === "object" && typeof row.conversationId === "string")) : [] };
 }
 
+/** The age limit in hours a stored setting gives; 0 means the age rule is off. */
+export function autoRotateMaxAgeHours(setting: Pick<AutoRotateSetting, "maxAgeHours"> | null | undefined): number {
+  return setting?.maxAgeHours ?? AUTO_ROTATE_DEFAULT_AGE_HOURS;
+}
+
 function normalizeAutoRotate(value: unknown): AutoRotateSetting | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const r = value as Partial<AutoRotateSetting>;
   const actor = normalizeActor(r.setBy);
+  const age = r.maxAgeHours;
   return typeof r.enabled === "boolean" && Number.isInteger(r.thresholdPercent)
     && r.thresholdPercent! >= 50 && r.thresholdPercent! <= 90 && isoOrNull(r.updatedAt) && actor
-    ? { enabled: r.enabled, thresholdPercent: r.thresholdPercent!, updatedAt: r.updatedAt!, setBy: actor,
+    ? { enabled: r.enabled, thresholdPercent: r.thresholdPercent!,
+      ...(Number.isInteger(age) && age! >= 0 && age! <= AUTO_ROTATE_MAX_AGE_HOURS ? { maxAgeHours: age } : {}),
+      updatedAt: r.updatedAt!, setBy: actor,
       why: typeof r.why === "string" ? redactMonitorText(r.why).trim().slice(0, 200) || null : null } : null;
 }
 
@@ -881,7 +896,18 @@ export function applySeatTickSettingsChange(
         if (percent !== given) notes.push(`autoRotate.thresholdPercent normalized to ${percent}`);
       }
     }
-    autoRotate = { enabled: on, thresholdPercent: percent, updatedAt: context.at, setBy: context.actor, why };
+    let maxAgeHours = autoRotate?.maxAgeHours;
+    if (Object.hasOwn(raw, "maxAgeHours")) {
+      const given = raw.maxAgeHours;
+      const number = typeof given === "number" ? given : typeof given === "string" && given.trim() ? Number(given) : NaN;
+      if (given === null) maxAgeHours = undefined;
+      else if (!Number.isFinite(number)) notes.push("autoRotate.maxAgeHours was not a number; kept the stored age limit");
+      else {
+        maxAgeHours = Math.max(0, Math.min(AUTO_ROTATE_MAX_AGE_HOURS, Math.round(number)));
+        if (maxAgeHours !== given) notes.push(`autoRotate.maxAgeHours normalized to ${maxAgeHours}`);
+      }
+    }
+    autoRotate = { enabled: on, thresholdPercent: percent, ...(maxAgeHours !== undefined ? { maxAgeHours } : {}), updatedAt: context.at, setBy: context.actor, why };
   }
   let release = current.release;
   if (Object.hasOwn(change, "release")) {
@@ -1010,7 +1036,9 @@ export function markAutonomyReported(project: string, startedAt: string, at: str
 }
 
 /** Apply against the locked row so an extension cannot overwrite a decision or an end report. */
-export function changeSeatTickSettings(project: string, change: SeatTickSettingsChange, context: SeatTickChangeContext, filePath = seatTickSettingsPath()): SeatTickSettingsChangeResult {
+export function changeSeatTickSettings(project: string, change: SeatTickSettingsChange, context: SeatTickChangeContext, filePath = seatTickSettingsPath(),
+  /** Written in the same transaction, and only when the change is accepted. */
+  alongside?: (db: Database) => void): SeatTickSettingsChangeResult {
   if (context.actor.kind === "legatus") {
     const actor = context.actor;
     const authorize = context.authorize;
@@ -1019,7 +1047,33 @@ export function changeSeatTickSettings(project: string, change: SeatTickSettings
   return settingsStore().mutate(filePath, file => {
     const result = applySeatTickSettingsChange(file.projects[project] ?? defaultSeatTickSettings(project), change, { ...context, activeSeat: orchestratorSeatFor(project).active });
     return { next: result.ok ? { ...file, projects: { ...file.projects, [project]: result.settings } } : file, result };
-  });
+  }, alongside && ((db, result) => { if (result.ok) alongside(db); }));
+}
+
+/** Whether the standing notes live in this state database, so that a write
+    beside them can share their transaction. */
+export const seatNotesIn = (database: string, filePath = seatTickSettingsPath()): boolean => legacyDatabasePath(filePath) === database;
+
+/** Takes lines out of standing notes and runs `alongside` in the same
+    transaction (docs/design/operator-decisions-table.md §3.9). `lines` answers
+    the lines to remove from one project's committed note; what it throws, or
+    `alongside` throws, leaves every note as it was. */
+export function removeSeatNoteLines<R>(projects: readonly string[], lines: (project: string, note: readonly string[]) => ReadonlySet<string>,
+  context: { at: string; actor: SeatTickSettingsActor }, alongside: (db: Database) => R, filePath = seatTickSettingsPath()): R {
+  let written: R;
+  settingsStore().mutate(filePath, file => {
+    const next = { ...file.projects };
+    for (const project of projects) {
+      const current = file.projects[project];
+      const note = current?.monitorPrompt?.split("\n") ?? [];
+      const ended = lines(project, note);
+      if (!current || !ended.size) continue;
+      const kept = note.filter(line => !ended.has(line)).join("\n");
+      next[project] = { ...current, monitorPrompt: kept.trim() ? kept : null, updatedAt: context.at, setBy: context.actor };
+    }
+    return { next: { ...file, projects: next }, result: undefined };
+  }, db => { written = alongside(db); });
+  return written!;
 }
 
 export function expireSeatAutonomy(project: string, now: number, filePath = seatTickSettingsPath()): void {

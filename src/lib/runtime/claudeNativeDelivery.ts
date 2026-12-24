@@ -5,9 +5,13 @@ import { claudeNativeUuid, nativeUuids } from "./transcriptUserRecords";
 
 export { CLAUDE_NATIVE_INPUT_LIMIT, claudeNativeUuid, nativeUuids } from "./transcriptUserRecords";
 
-/** CLI releases covered by the native replay and terminal-membership fixtures. */
+/** CLI releases that passed every installed-CLI case. A release absent here
+ * takes messages after the turn. scripts/verify-claude-native-delivery.ts
+ * checks a new release before it is added. */
+export const CLAUDE_NATIVE_DELIVERY_VERSIONS: readonly string[] = ["2.1.325", "2.1.334", "2.1.354"];
+
 export function supportsClaudeNativeDelivery(version: string | null | undefined): boolean {
-  return version === "2.1.325" || version === "2.1.334";
+  return typeof version === "string" && CLAUDE_NATIVE_DELIVERY_VERSIONS.includes(version);
 }
 
 export interface ClaudeNativeWriter {

@@ -316,6 +316,19 @@ export interface BoardTask {
   chosen?: true;
   createdAt: string;
   updatedAt: string; // bumped by every PATCH
+  /** Set only on a board summary row: what the projection left out. The full
+      record comes from `/api/tasks?id=`. Never stored. */
+  omitted?: {
+    details?: true;
+    /** Assignment rows left out. */
+    assignments?: number;
+    /** Positions before pruning. Reconciliation preserves order and appends handoffs. */
+    positions?: number[];
+    /** Conversations those rows add to the card's count, none of them loaded. */
+    recorded?: number;
+    /** `note` or `summary` text was clipped. */
+    texts?: true;
+  };
 }
 
 export const TASK_NOTE_LIMIT = 280;

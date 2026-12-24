@@ -21,7 +21,7 @@ import { writeProfile } from "@/components/runtimeProfile";
 import { ReceiptChip } from "@/components/runtime/ReceiptChip";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import { Viewer } from "@/components/Viewer";
-import { refreshTeamView } from "@/components/team/teamClient";
+import { refreshTeamView, setTeamViewForTests } from "@/components/team/teamClient";
 import { TeamPage } from "@/components/team/TeamPage";
 import { WorkspacePage } from "@/components/team/WorkspacePage";
 import { FIXTURE_WORKSPACE_IDS, workspacesFixture } from "@/components/team/workspacesEvidence.fixture";
@@ -1332,9 +1332,9 @@ if (OVERVIEW_SCENE) {
     (entry as { project: string }).project = fileProject.get(entry.path) ?? (loose++ % 2 ? OVERVIEW_KEYS.forge : OVERVIEW_KEYS.delegatus);
   }
   kanbanFiles.push({ ...files[0]!, project: OVERVIEW_KEYS.forge } as FileEntry);
-  /* The workspace scenes show each project by the name a scanned file carries,
-     so the sheet's rows read forge-api, atlas-docs and delegatus as the bar does. */
-  if (new URLSearchParams(location.search).get("scenario")?.startsWith("workspaces")) {
+  /* The workspace scenes and the sheet scenes show each project by the name a scanned file
+     carries, so the sheet's rows read forge-api, atlas-docs and delegatus as the bar does. */
+  if (/^(workspaces|projects-sheet)/.test(new URLSearchParams(location.search).get("scenario") ?? "")) {
     for (const entry of kanbanFiles) (entry as { projectName?: string }).projectName = OVERVIEW_NAMES[entry.project];
   }
   /* What ⋯ › Hidden tasks lists: a finished group hidden an hour ago, and an
@@ -1387,7 +1387,7 @@ const botChat = (over: Record<string, unknown>) => ({
   alias: null, postAllowed: false, postable: false, seesAllMessages: false, readdToApply: false,
   lastMessageAt: iso(600), lastPostAt: null, lastPostBy: null, storedMessages: 12, ...over,
 });
-/* `typed`: one group whose title suggests no alias, so the field shows. */
+/* `typed`: one group whose title suggests no alias; the switch still works on its own. */
 const telegramBot = BOT_SCENE === "pairing"
   ? {
     connected: false,
@@ -1498,17 +1498,34 @@ const REPORT_LABELS: Record<string, string> = { [PROJECT]: "atlas", "-projects-l
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
+/* The Projects sheet with a list longer than the phone: `&overview=1&scenario=projects-sheet` is a solo install,
+   `workspaces-sheet` the same projects on a team install. The driver answers the system readings. The names are invented. */
+const SHEET_PARAMS = new URLSearchParams(location.search).get("scenario");
+const SHEET_SCENE = SHEET_PARAMS === "projects-sheet" || SHEET_PARAMS === "workspaces-sheet";
+const SHEET_NAMES: Record<string, string> = SHEET_SCENE ? Object.fromEntries(
+  ["beacon-api", "harbor-web", "ledger-sync", "orchard-app", "quill-docs", "tundra-cli"]
+    .map((name, index) => [`repo-${"e5f6".repeat(3)}000${index}`, name]),
+) : {};
+
 /* Team workspaces (docs/design/workspaces.md §13.9): `&scenario=workspaces` with `?overview=1` is the Overview's
    three projects on a team install, forge-api in Client work, atlas-docs in Research and delegatus in none;
    `workspaces-team` and `workspaces-page` mount the Team page's Workspaces tab and one workspace's page.
    `&member=1` signs the member in, `&ws=client|research|long|all` is the stored choice. The routes answer here. */
 const WORKSPACE_PARAMS = new URLSearchParams(location.search);
+/* `cold-summary&team=late`: the reader is unknown when the board's first read
+   goes out and is named while that read is in flight, the order a slow
+   network gives. */
+const COLD_TEAM_LATE = WORKSPACE_PARAMS.get("scenario") === "cold-summary" && WORKSPACE_PARAMS.get("team") === "late";
+const COLD_SOLO_VIEW = { mode: "solo" as const, me: null, members: [], methods: {
+  approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+} };
+let coldReaderNamed = false;
 const WORKSPACE_SCENE = WORKSPACE_PARAMS.get("scenario")?.startsWith("workspaces") ?? false;
 const WORKSPACES = WORKSPACE_SCENE ? workspacesFixture({
   uk: localStorage.getItem("llv_lang") === "uk",
   member: WORKSPACE_PARAMS.has("member"),
-  projects: Object.values(OVERVIEW_KEYS).map((project, index) => ({ project, displayName: OVERVIEW_NAMES[project]!, smt: now - (index + 1) * 3_600 })),
-  placed: { client: [OVERVIEW_KEYS.forge], research: [OVERVIEW_KEYS.docs], long: [] },
+  projects: [...Object.values(OVERVIEW_KEYS), ...Object.keys(SHEET_NAMES)].map((project, index) => ({ project, displayName: OVERVIEW_NAMES[project] ?? SHEET_NAMES[project]!, smt: now - (index + 1) * 3_600 })),
+  placed: { client: [OVERVIEW_KEYS.forge], research: [OVERVIEW_KEYS.docs, ...Object.keys(SHEET_NAMES)], long: [] },
 }) : null;
 if (WORKSPACES) {
   const chosen = WORKSPACE_PARAMS.get("ws");
@@ -1525,16 +1542,30 @@ const mergeSetting = { enabled: true };
 const bridgeSetting = { enabled: new URLSearchParams(location.search).get("bridge") !== "off" };
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
+  if (WALK_MARKER && url.pathname === "/api/team") return Response.json({ mode: "solo", me: null, members: [] });
   // The driver supplies the real server projection for the liveness case, and the task summary case's records.
-  if (["stale-working", "task-summary"].includes(new URLSearchParams(location.search).get("scenario") ?? "")
+  // `cold-summary`: a recorded board summary, served by the driver (docs/design/board-cold-load-summary.md).
+  // The board's read waits for the driver's release, so it starts on the throttled network.
+  const scenario = new URLSearchParams(location.search).get("scenario") ?? "";
+  if (scenario === "cold-summary" && url.pathname === "/api/files") {
+    await (window as unknown as { coldReady?: Promise<void> }).coldReady;
+    if (COLD_TEAM_LATE && !coldReaderNamed && url.searchParams.get("view") === "summary") {
+      coldReaderNamed = true;
+      setTimeout(() => setTeamViewForTests(COLD_SOLO_VIEW), 50);
+    }
+  }
+  if (["stale-working", "task-summary", "cold-summary"].includes(scenario)
     && ["/api/files", "/api/tasks"].includes(url.pathname)) return serverFetch(input, init);
 
+  if (new URLSearchParams(location.search).get("scenario") === "folder-picker"
+    && ["/api/projects/directories", "/api/resources"].includes(url.pathname)) return serverFetch(input, init);
   if (RUNTIME_PERF && url.pathname === "/api/runtime/snapshot") return serverFetch(input, init);
   const method = (init?.method ?? "GET").toUpperCase();
   if (WORKSPACES) {
     const answered = await WORKSPACES.answer(url, init);
     if (answered) return answered;
   }
+  if (SHEET_SCENE && ["/api/resources", "/api/projects/directories"].includes(url.pathname)) return serverFetch(input, init);
   /* The voice head's scenes: the companion on in the settings, and no session route at all. */
   if (VOICE_SCENE && url.pathname === "/api/voice-companion/settings") {
     return json({ enabled: true, backend: "api", monthlyCapUsd: 20, keySource: "file", keyEnvironment: "OPENAI_API_KEY", month: "2026-10", usageUsd: 0.4, reservedUsd: 0, incomplete: false, uncertainSession: false });
@@ -1782,8 +1813,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (LAUNCH_SCENE && url.pathname === "/api/roles") return json({}, 404);
   if (url.pathname === "/api/files" && OVERVIEW_SCENE) {
     return json({
-      files: kanbanFiles, projectCatalog: Object.values(OVERVIEW_KEYS).map((project) => ({ project, conversations: kanbanFiles.filter((entry) => entry.project === project).length, smt: now - 20 })),
-      projectDisplayNames: OVERVIEW_NAMES, flows: [], pipelines: kanbanPipelines,
+      files: kanbanFiles, projectCatalog: [...Object.values(OVERVIEW_KEYS), ...Object.keys(SHEET_NAMES)].map((project) => ({ project, ...(SHEET_SCENE ? { displayName: OVERVIEW_NAMES[project] ?? SHEET_NAMES[project] } : {}), conversations: kanbanFiles.filter((entry) => entry.project === project).length, smt: now - 20 })),
+      projectDisplayNames: { ...OVERVIEW_NAMES, ...SHEET_NAMES }, flows: [], pipelines: kanbanPipelines,
       workflows: [], tasks: kanbanTasks, workLinks: kanbanLinks, systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) },
     });
   }
@@ -2088,8 +2119,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     evidence.botPosts.push({ ...body, ...(body.token ? { token: "[redacted]" } : {}) });
     const row = (telegramBot.chats as Array<Record<string, unknown>>).find((entry) => entry.chatId === body.chatId);
     if (body.action === "chat" && row) {
-      const alias = typeof body.alias === "string" && body.alias !== "" ? body.alias : null;
-      Object.assign(row, { alias, postAllowed: alias !== null && body.postAllowed === true, postable: alias !== null && body.postAllowed === true });
+      /* Like the server: posting on with no alias gets an automatic one. */
+      const typed = typeof body.alias === "string" && body.alias !== "" ? body.alias : null;
+      const alias = typed ?? (body.postAllowed === true ? `chat-${String(row.chatId).replace(/^-/, "").slice(-6)}` : null);
+      Object.assign(row, { alias, postAllowed: body.postAllowed === true, postable: body.postAllowed === true });
     }
     if (["add_bot", "remove_bot", "chat_bot"].includes(String(body.action))) {
       const state = telegramBot as unknown as { bots: typeof multiBots; chats: Array<Record<string, unknown>> };
@@ -2227,7 +2260,8 @@ function VoiceFullSheet() {
   );
 }
 /* The team view is read once the fetch double above answers it. */
-if (WORKSPACES) void refreshTeamView();
+if (WORKSPACES || WALK_MARKER) void refreshTeamView();
+if (WORKSPACE_PARAMS.get("scenario") === "cold-summary") setTeamViewForTests(COLD_TEAM_LATE ? null : COLD_SOLO_VIEW);
 createRoot(document.getElementById("root")!).render(WORKSPACE_PARAMS.get("scenario") === "workspaces-team" ? <TeamPage initialTab="workspaces" initialCreate={WORKSPACE_PARAMS.has("create")} />
   : WORKSPACE_PARAMS.get("scenario") === "workspaces-page" ? <WorkspacePage id={FIXTURE_WORKSPACE_IDS[(WORKSPACE_PARAMS.get("page") ?? "client") as keyof typeof FIXTURE_WORKSPACE_IDS]} />
   : new URLSearchParams(location.search).has("switch-receipts")

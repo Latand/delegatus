@@ -28,6 +28,8 @@ export type CleanerSweepResult = CleanerSlice & { next: string | null; more: boo
   /** Fingerprint of the bounded evidence frontier left for the next slice. */
   progress?: string;
   deferred?: number;
+  /** Roots this scratch page removed; in dry-run mode, would have removed. */
+  removed?: number;
   /** Running processes could not be read, so no removal can be proven. */
   ownersUnreadable?: true;
   /** How long the sweep worker held this slice, set by its parent. */
@@ -140,7 +142,7 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
         attemptTempAuthority(owner, inventory, ports.now ?? Date.now, 0, "scratch"),
       ]);
       const checkouts = [...new Set([...(attempt.checkouts ?? []), ...(scratch.checkouts ?? [])])];
-      return { ...attempt, ...(checkouts.length ? { checkouts } : {}),
+      return { ...attempt, missingCheckouts: scratch.missingCheckouts, ...(checkouts.length ? { checkouts } : {}),
         isCurrent: () => attempt.isCurrent() && scratch.isCurrent() };
     };
     const inUse = scratchRootUseCheck();
@@ -174,6 +176,7 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
     // Skipping to the end here would repeatedly starve its fifteen neighbours.
     const last = untouched ? page[Math.max(0, page.findIndex(row => row.directory === untouched.directory) - 1)] : page.at(-1);
     const more = !!untouched || page.length === 16;
-    return { kept, errors: report?.errors ?? 0, ...(errorDetails.length ? { errorDetails } : {}), next: more ? last?.directory ?? null : null, more };
+    return { kept, errors: report?.errors ?? 0, ...(errorDetails.length ? { errorDetails } : {}), next: more ? last?.directory ?? null : null, more,
+      removed: report?.removed ?? 0 };
   } finally { store.close(); }
 }

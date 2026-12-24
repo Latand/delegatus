@@ -1349,6 +1349,34 @@ test("auto-rotation captions are absent without a failure or an unknown window",
   const { root } = await mount(); await open(root);
   expect(body().querySelector("[data-seat-tick-auto-rotate-window-unknown]")).toBeNull();
   expect(body().querySelector("[data-seat-tick-auto-rotate-failed]")).toBeNull();
+  expect(body().querySelector("[data-seat-tick-auto-rotate-compaction]")).toBeNull();
+});
+
+test("the age limit sits beside the threshold, saves with it and restores the default when cleared", async () => {
+  getAnswer = record();
+  getAnswer.autoRotate = { ...getAnswer.autoRotate!, enabled: true, maxAgeHours: 6, defaultAgeHours: 6, maxAgeLimit: 168 };
+  const { root } = await mount(); await open(root);
+  const age = () => body().querySelector("[data-seat-tick-auto-rotate-age]") as HTMLInputElement;
+  expect(age().value).toBe("6");
+  type(age(), "12");
+  const stored = record({ changed: true });
+  stored.autoRotate = { ...stored.autoRotate!, enabled: true, maxAgeHours: 12, defaultAgeHours: 6, maxAgeLimit: 168, updatedAt: ago(0) };
+  putAnswers = [{ status: 200, body: stored }];
+  press(save()); await settle(root);
+  expect(puts()[0]!.body).toEqual({ project: PROJECT, autoRotate: { maxAgeHours: 12 } });
+  expect(age().value).toBe("12");
+  type(age(), "");
+  putAnswers = [{ status: 200, body: { ...stored, autoRotate: { ...stored.autoRotate!, maxAgeHours: 6, updatedAt: ago(-1) } } }];
+  press(save()); await settle(root);
+  expect(puts()[1]!.body).toEqual({ project: PROJECT, autoRotate: { maxAgeHours: null } });
+});
+
+test("an answer from an older server without the age fields still renders the default", async () => {
+  getAnswer = record();
+  getAnswer.autoRotate = { ...getAnswer.autoRotate!, enabled: true };
+  const { root } = await mount(); await open(root);
+  expect((body().querySelector("[data-seat-tick-auto-rotate-age]") as HTMLInputElement).value).toBe("6");
+  expect(save()).toBeNull();
 });
 
 /* The block's copy, read as rendered (#2577 UI check): a caption that says what
@@ -1357,12 +1385,16 @@ test("auto-rotation captions are absent without a failure or an unknown window",
 const HH_MM = String.raw`(?:\S+ \S+,? )?\d{2}:\d{2}`;
 for (const [locale, copy] of [
   ["en", {
-    about: "When its context reaches the threshold, the orchestrator is replaced with a fresh one at its next idle moment, with a handoff.",
+    about: "At the context threshold or the age limit, the orchestrator is replaced with a fresh one at its next idle moment, with a handoff.",
+    age: "Rotate after, hours (0 off)",
+    compaction: "Claude compacts at ~367k tokens, so rotation starts at 331k.",
     label: "Rotate when context reaches, %",
     failed: new RegExp(`^The attempt at ${HH_MM} did not replace the orchestrator; the current one keeps working\\. Next try after ${HH_MM}\\.$`),
   }],
   ["uk", {
-    about: "Коли контекст досягає порогу, у першу ж паузу оркестратора замінює новий, з передачею справ.",
+    about: "Коли контекст досягає порогу або минає заданий час, у першу ж паузу оркестратора замінює новий, з передачею справ.",
+    age: "Ротація через, год (0 — вимк.)",
+    compaction: "Claude стискає контекст на ~367 тис. токенів, тож ротація почнеться з 331 тис.",
     label: "Поріг контексту, %",
     failed: new RegExp(`^Спроба о ${HH_MM} не замінила оркестратора, поточний працює далі\\. Наступна — після ${HH_MM}\\.$`),
   }],
@@ -1371,17 +1403,20 @@ for (const [locale, copy] of [
     setLocale(locale);
     try {
       getAnswer = record();
-      getAnswer.autoRotate = { ...getAnswer.autoRotate!, enabled: true, thresholdPercent: 60, lastAttempt: {
+      getAnswer.autoRotate = { ...getAnswer.autoRotate!, enabled: true, thresholdPercent: 60,
+        compaction: { compactAtTokens: 367_372, rotateAtTokens: 330_634 }, lastAttempt: {
         id: "fixture-attempt", seatEpoch: 1, conversationId: "conversation_fixture", startedAt: ago(5), tokens: 720000, windowTokens: 1000000,
         thresholdPercent: 60, state: "failed", error: "successor launch failed; the predecessor was restored", told: { report: true, card: true }, nextAttemptAt: ago(-55),
       } };
       const { root } = await mount(); await open(root);
       expect(body().querySelector("[data-seat-tick-auto-rotate-about]")?.textContent).toBe(copy.about);
       expect(body().querySelector("[data-seat-tick-auto-rotate-threshold]")?.closest("label")?.textContent).toBe(copy.label);
+      expect(body().querySelector("[data-seat-tick-auto-rotate-age]")?.closest("label")?.textContent).toBe(copy.age);
       const failed = body().querySelector("[data-seat-tick-auto-rotate-failed]")?.textContent ?? "";
       expect(failed).toMatch(copy.failed);
       expect(failed).not.toContain("successor");
       expect(failed).not.toContain("predecessor");
+      expect(body().querySelector("[data-seat-tick-auto-rotate-compaction]")?.textContent).toBe(copy.compaction);
     } finally { setLocale("en"); }
   });
 }
@@ -1464,6 +1499,17 @@ test("curation: a live run has its own row and keeps the previous completed resu
   expect(last.querySelector("[data-seat-tick-curation-counts]")!.textContent).toContain("3 calls · 8 changed");
   expect(last.querySelector("a")!.getAttribute("href")).toBe("#c=conversation_previous");
   expect(cGroup().querySelector('[data-seat-tick-curation-row="next"]')!.textContent).toContain("after the current run");
+});
+
+test("curation shows an interrupted run and its committed work", async () => {
+  getAnswer = curatorRecord({ lastRun: { id: "curate_partial", state: "partial", claimedAt: ago(65), endedAt: ago(5),
+    conversationId: null, failure: null,
+    counts: { calls: 2, changed: 1, rewritten: 1, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } } });
+  const { root } = await mount(); await open(root);
+  const last = cGroup().querySelector('[data-seat-tick-curation-row="last"]')!;
+  expect(last.textContent).toContain("partial, resumable");
+  expect(last.textContent).toContain("2 calls");
+  expect(last.querySelector('[role="status"]')).toBeNull();
 });
 
 test("curation: a failed run with zero counts shows its result without a counts row", async () => {
@@ -1598,6 +1644,76 @@ test("a removal refused because the seat rewrote its note stores nothing, keeps 
   expect(field<HTMLTextAreaElement>("[data-seat-tick-reason]").value).toBe("a release afternoon, edited");
 });
 
+
+/** Seven orders, newest first; the last three carry the cases a line can have. */
+function orderList(): NonNullable<NonNullable<SeatTickSettingsAnswer["orders"]>["items"]> {
+  const base = { scope: "project" as const, term: "changed" as const, about: "other" as const, givenBy: "operator" as const, givenAt: "2026-10-01T12:00:00.000Z" };
+  return [
+    { ...base, id: "o_000000000001", question: "Paid credits?", decision: "Never", quote: "Never spend paid credits here." },
+    { ...base, id: "o_000000000002", scope: "task", term: "task", taskId: "task-one", task: "Rebuild the index", question: "How fast?", decision: "Quickly", quote: "Quickly, please" },
+    { ...base, id: "o_000000000003", scope: "machine", term: "date", until: "2026-10-09T12:00:00.000Z", givenBy: "member", question: "Deploy?", decision: "No deploys", quote: "No deploys anywhere until the ninth." },
+    ...[4, 5, 6, 7].map(n => ({ ...base, id: `o_00000000000${n}`, question: `Order ${n}?`, decision: `Decision number ${n} of the list`, quote: `Decision number ${n} of the list` })),
+  ];
+}
+const orderRows = () => [...body().querySelectorAll<HTMLElement>("[data-seat-tick-order]")];
+
+test("the panel lists the operator's orders with date and words, and Save ends the struck ones", async () => {
+  getAnswer = record({ orders: { items: orderList() } });
+  putHandler = sent => {
+    getAnswer = record({ orders: { items: orderList().filter(order => !(sent.strikeOrders as string[]).includes(order.id)) } });
+    return { status: 200, body: getAnswer };
+  };
+  const { root } = await mount();
+  await open(root);
+  expect(body().querySelector("[data-seat-tick-orders-count]")?.textContent).toBe("7");
+  expect(orderRows()).toHaveLength(5);
+  expect(orderRows()[0]!.querySelector("[data-seat-tick-order-words]")?.textContent).toBe("“Never spend paid credits here.”");
+  expect(orderRows()[0]!.querySelector("time")?.getAttribute("datetime")).toBe("2026-10-01T12:00:00.000Z");
+  const meta = (row: number) => orderRows()[row]!.querySelector("[data-seat-tick-order-meta]")!.textContent!.replaceAll("\u00A0", " ");
+  expect(meta(0)).toContain("· this project · until you change it");
+  expect(meta(1)).toContain("only “Rebuild the index”");
+  expect(meta(2)).toContain("from a member · every project on this machine · until ");
+  // Two words alone need the question they answer.
+  expect(orderRows()[1]!.textContent).toContain("How fast? Quickly");
+
+  press(body().querySelector<HTMLButtonElement>("[data-seat-tick-orders-more]"));
+  await settle(root);
+  expect(orderRows()).toHaveLength(7);
+  const button = (row: number) => orderRows()[row]!.querySelector<HTMLButtonElement>("[data-seat-tick-strike-order]");
+  press(button(0));
+  expect(orderRows()[0]!.textContent).toContain("Ends when you save");
+  press(button(0));
+  expect(orderRows()[0]!.textContent).not.toContain("Ends when you save");
+  expect(save()).toBeNull();
+  press(button(0));
+  press(button(6));
+  // Folding the list keeps a struck order in sight.
+  press(body().querySelector<HTMLButtonElement>("[data-seat-tick-orders-more]"));
+  await settle(root);
+  expect(orderRows().map(row => row.dataset.seatTickOrder)).toEqual(["o_000000000001", "o_000000000002", "o_000000000003", "o_000000000004", "o_000000000005", "o_000000000007"]);
+  expect(puts()).toHaveLength(0);
+  press(save());
+  await settle(root, 8);
+  expect(puts().map(entry => entry.body)).toEqual([{ project: PROJECT, strikeOrders: ["o_000000000001", "o_000000000007"] }]);
+  expect(orderRows().map(row => row.dataset.seatTickOrder)).toEqual(["o_000000000002", "o_000000000003", "o_000000000004", "o_000000000005", "o_000000000006"]);
+  expect(save()).toBeNull();
+});
+
+test("no orders show no section", async () => {
+  getAnswer = record({ orders: { items: [] } });
+  const { root } = await mount();
+  await open(root);
+  expect(body().querySelector("[data-seat-tick-orders]")).toBeNull();
+  expect(body().querySelector("[data-seat-tick-orders-unreadable]")).toBeNull();
+});
+
+test("an unreadable list of orders says so", async () => {
+  getAnswer = record({ orders: { items: null } });
+  const { root } = await mount();
+  await open(root);
+  expect(body().querySelector("[data-seat-tick-orders]")).toBeNull();
+  expect(body().querySelector("[data-seat-tick-orders-unreadable]")?.textContent).toBe("The orders could not be read. They still apply.");
+});
 
 test("a closed switch reads only the summary and stays visible while the opened panel is held", async () => {
   getAnswer = configured({ settings: { ...configured().settings, wakeIntervalMinutes: 10 }, effective: { ...configured().effective, wakeIntervalMinutes: 10 } });

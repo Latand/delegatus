@@ -545,7 +545,8 @@ function launchedOutcome(conversationId: string, launchId: string): Extract<Spaw
 
 /** Everything the first-message invariant forbids: the envelope's text, any
     JSON object, and any red element. The failed state alone may be red: the
-    bubble's failure line and the launch chips that say the launch failed. */
+    failed message's indicator with its menu, and the launch chips that say the
+    launch failed. */
 function assertCleanFirstMessage(host: HTMLElement, { failed = false }: { failed?: boolean } = {}): void {
   const text = host.textContent ?? "";
   expect(text).not.toContain("structured launch recovery");
@@ -553,7 +554,7 @@ function assertCleanFirstMessage(host: HTMLElement, { failed = false }: { failed
   expect(text).not.toContain('"startedAt"');
   expect(text).not.toContain('{"');
   const red = [...host.querySelectorAll('[class*="danger"]')].filter((element) => (
-    !failed || !element.closest("[data-outbox-failure], [data-launch-chip]")
+    !failed || !element.closest("[data-operator-delivery=lost], [data-launch-chip]")
   ));
   expect(red.map((element) => element.outerHTML)).toEqual([]);
 }
@@ -669,7 +670,9 @@ test("failed launch: the only red is the failure sentence", () => {
   const { host, root } = render(failed());
   assertCleanFirstMessage(host, { failed: true });
   expect(firstMessageRows(host, OPERATOR_FIRST_LINE)).toHaveLength(1);
-  expect(host.querySelectorAll("[data-outbox-failure]")).toHaveLength(1);
+  /* One red indicator in the bubble; its status names the failure in the
+     interface's words, the runtime's own sentence only behind it. */
+  expect(host.querySelectorAll("[data-operator-delivery=lost] > button")).toHaveLength(1);
   expect(host.querySelector("[data-outbox-status]")?.textContent).not.toContain("runtime host unavailable");
   const chip = host.querySelector('[data-launch-chip="error"]')!;
   expect(host.querySelectorAll('[data-launch-chip="error"]')).toHaveLength(1);

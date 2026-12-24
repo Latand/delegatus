@@ -26,12 +26,18 @@ test.each(["publisher", "conflicting"])("native stage fixtures choose their own 
       DELEGATUS_PUBLICATION_NAME: "Fixture Agent",
       DELEGATUS_PUBLICATION_EMAIL: ["noreply", "fixture.invalid"].join("@"),
     });
+    // Run each nested file with the project's own test command flags, as every
+    // gate and CI runner does. Without them the child judges these real-Git
+    // tests against Bun's 5 s default, which a loaded CI runner exceeds; the
+    // 20 s file bound below still fails a hang.
+    const [runner, subcommand, ...testFlags] = (JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8")) as { scripts: { test: string } }).scripts.test.split(/\s+/);
+    expect([runner, subcommand]).toEqual(["bun", "test"]);
     // Each file owns its engine fixture's lifecycle, so run them separately.
     for (const [file, pattern] of [
       ["engine.ports.test.ts", "^a successor lane on a pull request branch settles its passed stage after a (completed|closed) lane$"],
       ["stagePullRequest.test.ts", "^C: controller creates and links a delivery PR before advancing to review$"],
     ]) {
-      const result = await realExec(process.execPath, ["test", `./src/lib/pipelines/${file}`, `--test-name-pattern=${pattern}`],
+      const result = await realExec(process.execPath, ["test", ...testFlags, `./src/lib/pipelines/${file}`, `--test-name-pattern=${pattern}`],
         process.cwd(), env, { timeoutMs: 20_000 });
       expect(result.code, result.stdout + result.stderr).toBe(0);
     }

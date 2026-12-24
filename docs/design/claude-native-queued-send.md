@@ -162,6 +162,24 @@ For CLI-combined independent writes, result membership proves consumption. For t
 
 An interrupted/error result establishes only what the observed CLI contract actually acknowledges. The implementation acceptance must distinguish consumed, attempted and cancelled inputs. No blanket confirmation of every written input is allowed. Inputs absent from its authoritative evidence remain unconfirmed.
 
+### Arrival before the result
+
+A result names its inputs only when the turn ends, and one tool call can run for longer than any fixed budget. Receipts therefore also settle from the recipient transcript, as soon as it shows that the CLI read the input (`src/lib/runtime/claudeTranscriptArrival.ts`). One of three records proves an arrival:
+
+- a prompt-mode `queued_command` attachment whose `source_uuid` is the input UUID;
+- a `queue-operation` `remove` record with reason `absorbed_mid_turn` whose `commandUuid` is the input UUID;
+- a user record that opens a turn under the input UUID, or names it in `mergedSendUuids`.
+
+The record must belong to the same session and hold exactly the content that was handed over. The UUID is generated for one write, so a record proves one send and two sends of the same words need two records. An `enqueue` record, a removal for any other reason, a task notification and the same text under another UUID prove nothing.
+
+This proof settles the receipt and nothing else. Turn ownership, the outstanding inputs and their capacity still wait for the validated result, so `delivered` in the ledger is not set by it. The stdout replay echo is still no proof; it only brings the next transcript check forward.
+
+The broker checks the transcript while such an input waits. An unchanged file costs one stat, and a changed file is read backward from its end to the previous check, or to the hand-over. After proof the operation leaves the outbox, which ends the periodic queue kicks for it.
+
+The wait is bounded by the ten-minute settlement window. The window renews while the turn the input was written behind still runs, because the input can still be read at the next tool boundary; the queue already renews its `turn-boundary` deadline on the same condition. A turn whose own input was never seen to arrive is not known to run and extends nothing. When that turn has ended, one last window remains. Then the send settles as uncertain, as before, and its text is never written again. A turn that itself hangs is a matter for the turn-silence checks.
+
+The queue's last look before it records an unanswered send as uncertain, the receipt read after a restart (`confirmedSend.ts`) and the seat's unconfirmed count (`seatDeliveryReconciliation.ts`) use the same rule. For a send without a persisted input UUID the seat count compares the exact text recorded after the send was admitted. Each record then proves one send, and sends already known as delivered take their records first.
+
 ## Turn ownership and admission
 
 Replace the assumption that each queued input owns one terminal result with an ordered set of written inputs plus one current CLI batch. The original turn reference remains stable for that batch. New input does not mint another running turn just because it was written or echoed.
