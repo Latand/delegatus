@@ -6928,7 +6928,9 @@ async function startPublicationProducerRepair(pipeline: Pipeline, stage: Pipelin
   const round = (pipeline.publicationProducerRepairs ?? 0) + 1;
   if (round > PUBLICATION_PRODUCER_REPAIR_LIMIT) return `publication producer repair exhausted after ${PUBLICATION_PRODUCER_REPAIR_LIMIT} fresh attempts; inspect the refusal before publishing`;
   const metadataRewrite = publicationMetadataRepairDetail(pipeline, attempt) !== null;
-  const metadataPublishedSha = metadataRewrite ? pipeline.publishedCommit ?? pipeline.lastPassedCommit : null;
+  // On a refused first push lastPassedCommit is the local tip being amended.
+  // The repair recorded the delivery tip (or the base for a new branch).
+  const metadataPublishedSha = metadataRewrite ? pipeline.publishedCommit ?? attempt.publicationRepair?.baseSha : null;
   if (metadataRewrite && (!metadataPublishedSha || !/^[0-9a-f]{40}$/i.test(metadataPublishedSha)))
     return "metadata repair requires a verified published ancestor";
   recordSettledPublicationFailure(pipeline, attempt, ports);

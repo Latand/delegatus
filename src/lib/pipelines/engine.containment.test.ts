@@ -34,14 +34,14 @@ test("a persisted Codex migration retry stays fenced after its target account is
 test("critical disk pressure defers new provisioning without parking and automatically resumes", async () => {
   const h = harness();
   savePipelines([]);
-  const { scheduled, advance } = provisionRetryClock(h);
+  const { retryDelay, advance } = provisionRetryClock(h);
   let low = true;
   h.ports.worktreeDiskWait = () => low ? "waiting for disk space: worktrees has 0.50 GiB free; retries automatically" : null;
   await createPipelineFromRequest({ task: "Disk admission", repoDir: "/repo", stages: RUN_STAGES as never }, h.ports);
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]).toMatchObject({ state: "provisioning", stateDetail: expect.stringContaining("waiting for disk space:") });
   expect(h.calls.some(call => call.includes("worktree add"))).toBe(false);
-  expect(scheduled).toContain(60_000);
+  expect(retryDelay()).toBe(60_000);
   // The wait has no exhausted retry budget, even after days of pressure.
   advance(7 * 24 * 60 * 60_000);
   await tickPipelines([], h.ports);
@@ -453,8 +453,8 @@ test("the production pre-publication retry gate requires original launch and mes
   let unavailable = false;
   const reads: string[] = [];
   const client = {
-    snapshot: async () => journal.snapshot(),
-    events: async (after: number) => journal.replay(after),
+    launchDispatchEvidence: async (conversation: string, launch: string, message: string) =>
+      journal.launchDispatchEvidence(conversation, launch, message),
     operationStatus: async (id: string) => {
       reads.push(id);
       if (unavailable) throw new Error("runtime host request timed out");
@@ -472,11 +472,11 @@ test("the production pre-publication retry gate requires original launch and mes
     const readCount = reads.length;
     expect(await ports.unpublishedLaunchRetrySafe!(launchId, cancelled.signal)).toBe(false);
     expect(reads.length).toBe(readCount);
-    const replay = client.events;
-    client.events = async () => ({ reset: true, floorSeq: 1, events: [] });
+    const evidence = client.launchDispatchEvidence!;
+    client.launchDispatchEvidence = async (...args) => ({ ...await evidence(...args), complete: false });
     expect(await ports.unpublishedLaunchRetrySafe!(launchId)).toBe(false);
-    client.events = replay;
-    expect(reads).toEqual(Array.from({ length: 3 }, () => [launchId, `spawn_message_${launchId}`]).flat());
+    client.launchDispatchEvidence = evidence;
+    expect(reads).toEqual(Array.from({ length: 4 }, () => [launchId, `spawn_message_${launchId}`]).flat());
     unavailable = true;
     await expect(ports.unpublishedLaunchRetrySafe!(launchId)).rejects.toThrow("timed out");
     unavailable = false;

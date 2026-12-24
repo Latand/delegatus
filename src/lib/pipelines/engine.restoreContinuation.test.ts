@@ -636,7 +636,8 @@ test.each(["legacy timeout", "successor", "other park", "generation changed duri
       if (scenario === "legacy timeout") {
         attempt.error = lane.stateDetail = "Claude stage build restart continuation 1 of 3 stopped: continuation delivery did not complete before its deadline; inspect background command outputs and retry-stage to continue";
       } else if (scenario === "successor") {
-        run.attempts.push({ ...attempt, n: 2, conversationId: "conversation_replacement", state: "running" });
+        run.attempts.push({ ...attempt, n: 2, conversationId: "conversation_replacement", state: "running",
+          accounting: undefined, restoreContinuation: undefined });
       } else if (scenario === "other park") {
         attempt.error = lane.stateDetail = "An operator decision is required.";
       } else {
