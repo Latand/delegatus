@@ -1,14 +1,36 @@
 import { expect, test } from "bun:test";
-import { publicationApp403, publicationDeadlineKind, publicationDeadlineOnly, publicationFrozenInstallFailure, publicationTransportLine, pipelinePublishesRemoteBranch } from "./publication";
+import { keptHeadFiles, publicationApp403, publicationDeadlineKind, publicationDeadlineOnly, publicationFrozenInstallFailure, publicationTransportLine, pipelinePublishesRemoteBranch } from "./publication";
 import { FORGE_PUSH_MINT_MARKER } from "../../../bin/forge-app-token.mjs";
 import type { Pipeline } from "./types";
 import { admissionLockWait } from "../../../scripts/cpu-admission-lock";
-import { DEFAULT_PUBLICATION_PUSH_MS, PIPELINE_PUBLICATION_PUSH_MS, publicationPushBudgetMs } from "./gateBudget";
+import { DEADLINE_RETRY_PUBLICATION_PUSH_MS, DEFAULT_PUBLICATION_PUSH_MS, PIPELINE_PUBLICATION_PUSH_MS, publicationPushBudgetMs } from "./gateBudget";
 
 test("publication controller changes receive the extended push budget", () => {
   expect(publicationPushBudgetMs(["src/lib/pipelines/publication.ts"])).toBe(PIPELINE_PUBLICATION_PUSH_MS);
   expect(publicationPushBudgetMs(["src/lib/pipelines/publication.test.ts"])).toBe(PIPELINE_PUBLICATION_PUSH_MS);
   expect(publicationPushBudgetMs(["docs/change.md"])).toBe(DEFAULT_PUBLICATION_PUSH_MS);
+});
+
+test("the push budget grows with the selection a change makes, up to the deadline retry budget", () => {
+  const sources = (count: number) => Array.from({ length: count }, (_, index) => `src/lib/area/module${index}.ts`);
+  // Thirty selecting files keep the ordinary budget; prose never selects tests.
+  expect(publicationPushBudgetMs(sources(30))).toBe(DEFAULT_PUBLICATION_PUSH_MS);
+  expect(publicationPushBudgetMs([...sources(30), ...Array.from({ length: 40 }, (_, index) => `docs/note${index}.md`)])).toBe(DEFAULT_PUBLICATION_PUSH_MS);
+  // Seventy add the comparator's ten minutes for forty more files, and the pack.
+  expect(publicationPushBudgetMs(sources(70))).toBe(26 * 60_000);
+  // A smaller selection never lowers a kind's own budget.
+  expect(publicationPushBudgetMs([...sources(40), "src/lib/pipelines/engine.ts"])).toBe(PIPELINE_PUBLICATION_PUSH_MS);
+  // However many files change, the first attempt stays within the retry budget.
+  expect(publicationPushBudgetMs(sources(500))).toBe(DEADLINE_RETRY_PUBLICATION_PUSH_MS);
+  expect(publicationPushBudgetMs(sources(500), true)).toBe(DEADLINE_RETRY_PUBLICATION_PUSH_MS);
+});
+
+test("the publisher counts each green head file the hook kept once", () => {
+  expect(keptHeadFiles("")).toBe(0);
+  expect(keptHeadFiles(["touched-tests: kept green head file a.test.ts for a retry of this tree",
+    "touched-tests: head file b.test.ts: 1ms wall; 0 failures; complete",
+    "touched-tests: kept green head file b.test.ts for a retry of this tree",
+    "touched-tests: kept green head file a.test.ts for a retry of this tree"].join("\n"))).toBe(2);
 });
 
 test.each(["remote: fatal error in commit_refs_rules", "! [remote rejected] HEAD -> lane (pre-receive hook declined)"])(

@@ -1,3 +1,12 @@
+/** Head carry between test machine jobs (scripts/local-gate-tests.ts,
+ * scripts/dg-run-step.ts). The comparator reads earlier records from the file
+ * HEAD_CARRY_IN_ENV names and, with HEAD_CARRY_OUT_ENV set to "1", prints a
+ * HEAD_CARRY_PREFIX line with one JSON record per green head file. */
+export const HEAD_CARRY_IN_ENV = "LLV_GATE_HEAD_CARRY_IN";
+export const HEAD_CARRY_OUT_ENV = "LLV_GATE_HEAD_CARRY_OUT";
+export const HEAD_CARRY_PREFIX = "touched-tests: carry green head file ";
+export { HEAD_KEPT_PREFIX } from "../src/lib/pipelines/publication";
+
 export function singleTestLine(value: string): string {
   const escapes: Record<string, string> = { "\r": "\\r", "\n": "\\n", "\u2028": "\\u2028", "\u2029": "\\u2029" };
   return value.replace(/[\r\n\u2028\u2029]/g, character => escapes[character]!);
