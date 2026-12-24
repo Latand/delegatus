@@ -3766,8 +3766,10 @@ export async function spawnStructuredConversation(
          here, while the recorded process is still running (#3811): stopping
          it first left a parked attempt with neither its host nor a resume. */
       if (!adoptionClaim?.claimOwner) await assertStageGitRehostProvable(input.registry, input.receipt.conversationId, input.spec.cwd);
+      const cleanup: { refusal: string | null } = { refusal: null };
       if (!adoptionClaim?.claimOwner
-        && await stopTerminalStructuredOrphan(input.registry, resumeKey, dependencies.orphanStop, claimDecision)) {
+        && await stopTerminalStructuredOrphan(input.registry, resumeKey,
+          { ...dependencies.orphanStop, onRefused: error => { cleanup.refusal = error; } }, claimDecision)) {
         assertResumeSurvivorsRetired();
         adoptionClaim = await claimResume();
       }
@@ -3784,7 +3786,7 @@ export async function spawnStructuredConversation(
       }
       if (!adoptionClaim?.claimOwner) {
         adoptionClaimContended = true;
-        const detail = await structuredClaimRefusalDetail(input.registry, resumeKey, claimDecision.refusal, dependencies.orphanStop);
+        const detail = await structuredClaimRefusalDetail(input.registry, resumeKey, claimDecision.refusal, cleanup.refusal, dependencies.orphanStop);
         console.error(`[structured spawn] resume of ${sessionKeyId(resumeKey)} refused: ${detail}`);
         throw new Error(`structured resume host claim is unavailable: ${detail}`);
       }

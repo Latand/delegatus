@@ -1,5 +1,5 @@
 import { recordedAgentScope, sameAgentScope, type AgentScopeIdentity } from "./agentScope";
-import { agentEngineAmong, describeAgentScope, describeProcesses, recordReleasedAgentScope } from "./agentScopeLeftovers";
+import { agentScopeBlockers, describeAgentScope, describeProcesses, recordReleasedAgentScope } from "./agentScopeLeftovers";
 import fs from "node:fs";
 import { orchestratorSeatStoreSignature } from "@/lib/orchestrator/seatStore";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
@@ -1161,6 +1161,7 @@ async function endRecordedStructuredTree(
   };
   let capture: StructuredTerminationCapture | null = null;
   let releasedMembers: readonly number[] | null = null;
+  let blockedScope: string | null = null;
   const authorize = (): { status: 409; error: string } | null => {
     const current = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
     const recorded = current?.structuredHost?.process ?? null;
@@ -1213,8 +1214,12 @@ async function endRecordedStructuredTree(
       const { unfinishedStructuredAdoption } = await import("@/lib/agent/registry");
       if (registry.agentStateRead(file => unfinishedStructuredAdoption(file, key))) return false;
       const members = await (dependencies.scopeProcesses ?? agentScopeProcesses)(scope);
-      const engineMember = agentEngineAmong(members, key.sessionId);
-      if (engineMember !== null) throw new Error(`the agent scope still holds an engine process (pid ${engineMember})`);
+      const blockers = agentScopeBlockers(members, key.sessionId);
+      const [blocker] = blockers;
+      if (blocker) {
+        blockedScope = `${scope.unit} holds ${describeProcesses(members, blockers)}`;
+        throw new Error(`the agent scope cannot be released over pid ${blocker[0]}: ${blocker[1]}`);
+      }
       await recordReleasedAgentScope(registry.filename, { key: sessionKeyId(key), scope, root, releasedAt: new Date().toISOString() });
       releasedMembers = members;
       return true;
@@ -1230,6 +1235,8 @@ async function endRecordedStructuredTree(
     if (members) console.error(`[structured hosts] released ${targetScope!.unit} of exited host ${sessionKeyId(key)}; still running there: ${describeProcesses(members)}`);
     return true;
   }
+  if (dependencies.onRefused) dependencies.onRefused(outcome.error);
+  else if (blockedScope) console.error(`[structured hosts] cleanup of exited host ${sessionKeyId(key)} refused: ${outcome.error}; ${blockedScope}`);
   if (outcome.terminationStarted && outcome.survivors.length > 0) {
     (await registry.deliveryWriteOrBusy({ label: "registry.recordStructuredTerminationSurvivors" }, registry.recordStructuredTerminationSurvivors.bind(registry, key, root, outcome.survivors)));
   }
@@ -1242,6 +1249,8 @@ export type StructuredOrphanStopDependencies = Pick<StructuredHostTerminationDep
   | "spareBackgroundCommands"> & {
     /** Every pid the recorded scope holds. */
     scopeProcesses?(scope: AgentScopeIdentity): Promise<number[]>;
+    /** Told why the stop refused, by a caller that reports it itself. */
+    onRefused?(error: string): void;
   };
 
 /** Stops the engine process a terminal row still records, and everything it
@@ -1267,22 +1276,24 @@ export async function stopTerminalStructuredOrphan(
 }
 
 /** Why a resume could not claim its row: the refusal code, whether the
-    recorded engine still runs, and the processes its scope or an unfinished
-    stop still holds. */
+    recorded engine still runs, why its cleanup refused, and the processes its
+    scope or an unfinished stop still holds, the blocking ones first. */
 export async function structuredClaimRefusalDetail(
   registry: AgentRegistry,
   key: SessionKey,
   refusal: StructuredHostClaimDecision["refusal"],
+  cleanupRefusal: string | null,
   dependencies: StructuredOrphanStopDependencies = {},
 ): Promise<string> {
   const entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
   const engine = entry?.structuredHost?.process;
   const parts: string[] = [refusal ?? "unknown"];
   if (engine) parts.push(`recorded engine pid ${engine.pid} is ${processIdentityStatus(engine)}`);
+  if (cleanupRefusal) parts.push(`its cleanup refused: ${cleanupRefusal.slice(0, 200)}`);
   const survivors = (entry?.structuredTerminationSurvivors ?? []).filter(identity => processIdentityStatus(identity) !== "dead");
   if (survivors.length) parts.push(`an unfinished stop holds ${describeProcesses(survivors.map(identity => identity.pid))}`);
   const scope = recordedAgentScope(entry?.structuredHost);
-  if (scope) parts.push(await describeAgentScope(scope, dependencies.scopeProcesses ?? agentScopeProcesses));
+  if (scope) parts.push(await describeAgentScope(scope, dependencies.scopeProcesses ?? agentScopeProcesses, key.sessionId));
   return parts.join("; ");
 }
 

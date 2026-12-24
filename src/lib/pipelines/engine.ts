@@ -131,6 +131,7 @@ import { StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { dispatchStructuredControl, RUNTIME_HOST_UNAVAILABLE_CODE } from "@/lib/runtime/structuredControls";
 import {
   describeStructuredHostOwnerGeneration,
+  stopConversationReleasedScopes,
   structuredHostKillRefFromRegistry,
   structuredHostKillRefusal,
   terminateStructuredHostTree,
@@ -1520,6 +1521,19 @@ function idleStopTargetMatches(probe: StageHostProbe, binding: IdleStopBinding):
     && probe.key.engine === binding.sessionKey.engine && probe.key.sessionId === binding.sessionKey.sessionId;
 }
 
+/** An explicit stop of a stage whose host is already gone: ends what that host
+    left running in the worktree, in scopes its row released. */
+async function stopReleasedStageScopes(probe: StageHostProbe, probes: StageStopProbes): Promise<PipelineStageStopResult> {
+  const stopped = await stopConversationReleasedScopes(agentRegistry(), probe.conversationId, {
+    stopScope: probes.termination?.stopScope,
+    authorize: () => {
+      stageStopSignal(probes)?.throwIfAborted();
+      if (probe.resident()) throw new Error("the stage host runs again");
+    },
+  });
+  return stopped.length ? { outcome: "stopped", detail: `ended what the exited host left running: ${stopped.join(", ")}` } : { outcome: "not-running" };
+}
+
 export async function stopPipelineStageAgent(
   target: PipelineStageHostRef,
   probes: StageStopProbes = {},
@@ -1538,7 +1552,11 @@ export async function stopPipelineStageAgent(
     assertCurrent();
     const refusal = stageStopOwnershipRefusal(target, probe, probes);
     if (refusal) return { outcome: "deferred", detail: refusal };
-    if (!probe || !strictLaunch && !probe.resident()) return { outcome: "not-running" };
+    if (!probe) return { outcome: "not-running" };
+    if (!strictLaunch && !probe.resident()) {
+      return probes.automatic || probes.onlyIfIdle || probes.providerRecovery ? { outcome: "not-running" }
+        : await stopReleasedStageScopes(probe, probes);
+    }
     if (ownerKey) {
       if (ownerKey !== terminalIdleStopKey(target) || target.agentPath && target.agentPath !== probe.transcriptPath)
         return { outcome: "deferred" };
@@ -1709,7 +1727,7 @@ export async function retirePipelineStageAgent(
        leaves it retryable; callers without this fence may use its recorded identity. */
     if (probe.orphaned()) {
       if (previous || probes.requireIdleEvidence) return await reconcile();
-      return await stopStageHostByRecordedIdentity(target, probe, probes.termination ?? {}, () => {
+      return await stopStageHostByRecordedIdentity(target, probe, { ...probes.termination, keepReleasedScopes: true }, () => {
         if (signal?.aborted || !probe.orphaned()) return { status: 409, error: "recorded orphan authority changed" };
         return probes.observationGuard?.() ?? null;
       });
@@ -1801,7 +1819,7 @@ export async function stopSettledPipelineStageWriter(
       return { status: 409, error: "the stage host began a turn before its stop" };
     };
     const settle = (stopped: PipelineStageStopResult): PipelineStageStopResult => turnBegan ? { outcome: "deferred" } : stopped;
-    const byIdentity = async () => settle(await stopStageHostByRecordedIdentity(target, probe, probes.termination ?? {}, guard));
+    const byIdentity = async () => settle(await stopStageHostByRecordedIdentity(target, probe, { ...probes.termination, keepReleasedScopes: true }, guard));
     if (probe.orphaned()) return await byIdentity();
     const client = probes.client === undefined ? runtimeHostClient() : probes.client;
     const read = async () => client?.readSession
@@ -2670,7 +2688,7 @@ export function defaultPipelinePorts(
         if (control.ok && !runtimeHostSocket() && control.owner.status === "alive" && control.owner.identity
           && control.owner.identity.pid !== process.pid && processIdentityMayRun(control.owner.identity)
           && root && terminationIdentityStatus(root) !== "dead") return { outcome: "deferred" };
-        let stopped = await stopStageHostByRecordedIdentity(target, probe, dependencies.termination ?? {}, () => {
+        let stopped = await stopStageHostByRecordedIdentity(target, probe, { ...dependencies.termination, keepReleasedScopes: true }, () => {
           if (effectStarted) return null;
           const current = target.launchId ? registry.spawnReceipt(target.launchId) : null;
           const snapshot = registry.readOnlySnapshot();

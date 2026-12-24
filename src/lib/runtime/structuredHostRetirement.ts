@@ -1906,6 +1906,7 @@ export async function runStructuredHostRetirementSweep(
       ...(preservePipelineWaiver ? { authorizeAsync: async () => { await refreshPipelineEvidence(); return null; } } : {}),
       stopOrigin: { path: "idle-retirement-sweep", operationId: `${startedAtMs}:${ref.sessionId}` },
       orphanAlarmRegistry: agentRegistry(),
+      keepReleasedScopes: true,
       graceMs,
       deadlineMs: graceMs + TERMINATION_DEADLINE_MARGIN_MS,
       persistCapturedTree: preservePipelineWaiver ? async identities => {
@@ -2013,11 +2014,11 @@ export async function runStructuredHostRetirementSweep(
     const newest = conversation?.generations.at(-1)?.id;
     if (!conversation || !newest) return true;
     const key = `${conversation.engine}:${newest}`;
-    const inputs = retirementInputs({ ...sources, snapshot: () => file }, now(), [key]);
     const entry = file.entries[key];
     if (!entry || entry.status !== "dead" && entry.status !== "unhosted" || entry.claimOwner !== null || entry.pendingAction !== null
       || recordedScopeProcess(entry.structuredHost) && processStatus(recordedScopeProcess(entry.structuredHost)!) !== "dead"
       || (entry.structuredTerminationSurvivors?.length ?? 0) > 0) return true;
+    const inputs = retirementInputs({ ...sources, snapshot: () => file }, now(), [key]);
     const subject = retirementSubject({ ...entry, structuredHost: { kind: "claude-broker", endpoint: "stdio:released", eventCursor: 0,
       protocolVersion: null, writerClaimEpoch: entry.claimEpoch, activeTurnRef: null, pendingAttention: [], activeFlags: [],
       process: record.root } }, inputs, readers);

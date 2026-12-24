@@ -3,6 +3,7 @@ import { projectAgentStateDisplay } from "@/lib/agentState/model";
 import { cachedAgentObservation } from "@/lib/agentState/projectionCache";
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
 import type { BackgroundCommandSpare } from "./backgroundCommandSpare";
+import { stopReleasedAgentScopes } from "./agentScopeLeftovers";
 import { agentScopeCommand, differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, stopAgentScope, type AgentScopeIdentity } from "./agentScope";
 import { recordHostStop, withHostStopOrigin, type HostStopOrigin } from "./hostExit";
 import fs from "node:fs";
@@ -408,6 +409,12 @@ export interface StructuredHostTerminationDependencies {
       as released: the row then lets go of it, its processes run on, and a
       successor starts in its own scope. A throw refuses the termination. */
   releaseScope?(scope: AgentScopeIdentity): Promise<boolean>;
+  /** What earlier engines of this conversation left running in scopes their
+      rows released. An explicit stop ends it with the host, before the row is
+      retired, so a refused one is retried as the same stop. An automatic stop
+      that ends its own scope sets this and leaves it running; `verified`
+      always does. */
+  keepReleasedScopes?: boolean;
   /** `verified` only: the agent's own running background commands, which this
       termination leaves running. They are never captured or signalled. A
       function is asked once, only when the live engine has descendants, so a
@@ -485,6 +492,19 @@ export async function terminateStructuredHostTree(
   return outcome;
 }
 
+/** Ends what the exited engines of a conversation left running in scopes their
+    rows released, and returns the units. For an explicit stop; throws when one
+    could not be stopped, and that scope stays on record. */
+export async function stopConversationReleasedScopes(
+  registry: ReturnType<typeof agentRegistry>,
+  conversationId: string,
+  options: Parameters<typeof stopReleasedAgentScopes>[2],
+): Promise<string[]> {
+  const owner = registry.canonicalConversationId(conversationId as ViewerConversationId);
+  return stopReleasedAgentScopes(registry.filename,
+    key => registryConversationsForEntryKey(registry.readOnlySnapshot(), key).at(-1)?.id === owner, options);
+}
+
 /** Finish a migration's revoked writer, including after a Viewer restart.
  * The archived row keeps its process identity until this stop is confirmed. */
 export async function retireMigratedStructuredHost(
@@ -541,6 +561,7 @@ export async function retireMigratedStructuredHost(
     stopOrigin: { path: "migration-retire-writer", operationId },
     orphanAlarmRegistry: registry,
     fenceWaitMs: TERMINATION_DEADLINE_MS,
+    keepReleasedScopes: true,
     registryCustody: custody,
     scope,
     retainedSurvivors: entry.structuredTerminationSurvivors,
@@ -663,6 +684,32 @@ async function terminateStructuredHostTreeFenced(
     }
   };
 
+  const releasedRegistry = dependencies.scopeMembers === "verified" || dependencies.keepReleasedScopes || !key ? null
+    : dependencies.orphanAlarmRegistry ?? defaultRegistry;
+  const endScopes = async (): Promise<Extract<StructuredHostTerminationOutcome, { ok: false }> | null> => {
+    const refused = await endScope();
+    if (refused || !releasedRegistry || !key) return refused;
+    try {
+      const conversationId = ref.conversationId
+        ?? registryConversationsForEntryKey(releasedRegistry.readOnlySnapshot(), sessionKeyId(key)).at(-1)?.id;
+      if (conversationId) await stopConversationReleasedScopes(releasedRegistry, conversationId, {
+        stopScope: dependencies.stopScope,
+        bootEpoch,
+        authorizeAsync: async () => {
+          const denied = await dependencies.authorizeAsync?.();
+          if (denied) throw new Error(denied.error);
+        },
+        authorize: () => {
+          const denied = dependencies.authorize?.();
+          if (denied) throw new Error(denied.error);
+        },
+      });
+      return null;
+    } catch (error) {
+      return { ok: false, status: 409, error: error instanceof Error ? error.message : String(error), remaining: [], survivors: [] };
+    }
+  };
+
   const currentBoot = bootEpoch();
   if (scope?.bootEpoch && differentKernelBoot(scope.bootEpoch, currentBoot)) {
     // A reboot ended this scope and its old processes. Numeric PIDs, including
@@ -672,7 +719,7 @@ async function terminateStructuredHostTreeFenced(
     if (retained.some(identity => !identity.bootEpoch || !differentKernelBoot(identity.bootEpoch, currentBoot))) {
       return { ok: false, status: 409, error: "retained process has no previous-kernel proof", remaining: [], survivors: [] };
     }
-    const refused = await endScope();
+    const refused = await endScopes();
     if (refused) return refused;
     if (key && await retire(key, expected, retained, registryCustody) === false) {
       return { ok: false, status: 409, error: "structured host changed before registry retirement", remaining: [], survivors: [] };
@@ -687,7 +734,7 @@ async function terminateStructuredHostTreeFenced(
   if (initialStatus === "dead" && !alive(pid)) {
     const retained = dependencies.retainedSurvivors ?? [];
     if (retained.length === 0) {
-      const refused = await endScope();
+      const refused = await endScopes();
       if (refused) return refused;
       if (key && await retire(key, expected, [], registryCustody) === false) {
         return { ok: false, status: 409, error: "structured host changed before registry retirement", remaining: [], survivors: [] };
@@ -699,7 +746,7 @@ async function terminateStructuredHostTreeFenced(
       catch { return true; }
     });
     if (stillUnresolved.length === 0) {
-      const refused = await endScope();
+      const refused = await endScopes();
       if (refused) return refused;
       if (key && await retire(key, expected, retained, registryCustody) === false) {
         return { ok: false, status: 409, error: "structured host changed before registry retirement", remaining: [], survivors: [] };
@@ -1016,7 +1063,7 @@ async function terminateStructuredHostTreeFenced(
     /* The runtime can release its root before detached descendants are gone.
        Retire only after the full captured tree has passed identity checks, and
        require the registry to accept that exact evidence on every path. */
-    const scopeRefusal = await endScope();
+    const scopeRefusal = await endScopes();
     if (scopeRefusal) return {
       ...scopeRefusal,
       ...(runtimeFailureReason ? { error: `${scopeRefusal.error}; runtime cleanup failed: ${runtimeFailureReason}` } : {}),

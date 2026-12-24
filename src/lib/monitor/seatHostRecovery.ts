@@ -587,6 +587,7 @@ export async function cleanupFailedSeatHost(conversationId: string, guard: () =>
     registryCustody: { claimEpoch: entry.claimEpoch, claimOwner: entry.claimOwner,
       writerClaimEpoch: entry.structuredHost?.writerClaimEpoch ?? null, process },
     terminateOwnedHost: async () => false,
+    keepReleasedScopes: true,
     authorize, authorizeAsync: async () => authorize() ?? (!effected && !await idle()
       ? { status: 409 as const, error: "seat recovery work changed" } : null),
     onFirstEffect: () => { effected = true; },

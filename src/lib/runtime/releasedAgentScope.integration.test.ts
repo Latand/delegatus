@@ -10,8 +10,12 @@ import { AgentRegistry, setAgentRegistryForTests, type ProcessIdentity, type Reg
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import * as seatRecovery from "@/lib/monitor/seatHostRecovery";
 import { captureProcessIdentity, processIdentityStatus, systemBootEpoch } from "@/lib/processIdentity";
+import { procBackend } from "@/lib/proc";
 import { stopFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { RuntimeJournal } from "@/runtime-host/journal";
+import { stopPipelineStageAgent } from "@/lib/pipelines/engine";
+import { probePipelineStageHostTermination } from "@/lib/pipelines/hostTermination";
+import * as agentScope from "./agentScope";
 import type { AgentScopeIdentity } from "./agentScope";
 import * as leftovers from "./agentScopeLeftovers";
 import * as spare from "./backgroundCommandSpare";
@@ -20,6 +24,10 @@ import { determined } from "./determinable";
 import { orphanWriterTree } from "./fixtures/orphanWriterTree";
 import * as control from "./structuredHostControl";
 import { runStructuredHostRetirementSweep } from "./structuredHostRetirement";
+import { dispatchStructuredControl } from "./structuredControls";
+import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
+import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
+import { stopTerminalStructuredOrphan } from "./registry";
 import { spawnStructuredConversation } from "./structuredSpawn";
 
 /* 24.12: an engine exited while scripts it had detached still ran in its
@@ -121,7 +129,7 @@ async function exitedAgent(engine: Engine, options: { role?: Role; engineRuns?: 
   };
   const row = () => registry.readOnlySnapshot().entries[`${engine}:${sessionId}`]!;
   return {
-    tree, registry, key, rowKey: `${engine}:${sessionId}`, scope, artifactPath, conversation, signals, scopeStops, orphanStop, row,
+    tree, registry, journal, key, rowKey: `${engine}:${sessionId}`, scope, artifactPath, conversation, signals, scopeStops, orphanStop, row,
     /** Another process in the scope, under the command line `argv`. */
     async join(argv: [string, ...string[]]) {
       const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", ...argv.slice(1)], { argv0: argv[0], stdio: "ignore" });
@@ -223,7 +231,8 @@ for (const [unreadable, stop] of [
       expect(s.row()).toEqual(before);
       expect(s.tree.toolAlive()).toBe(true);
       expect(s.signals).toEqual([]);
-      expect(resumed.outcome).toContain(`agent-scope; recorded engine pid ${s.tree.engine.pid} is dead; ${s.scope.unit} cannot be read: agent scope control`);
+      expect(resumed.outcome).toContain(`agent-scope; recorded engine pid ${s.tree.engine.pid} is dead; its cleanup refused: agent scope control`);
+      expect(resumed.outcome).toContain(`; ${s.scope.unit} cannot be read: agent scope control`);
       expect(await leftovers.releasedAgentScopes(s.registry.filename)).toEqual([]);
     } finally { await s.close(); }
   }, 20_000);
@@ -280,8 +289,8 @@ test("a refusal names at most five processes by pid, age and a bounded command w
     for (let index = 0; index < 5; index += 1) await s.join([`worker ${"long-argument ".repeat(30)}`]);
     const resumed = await s.resume();
     const reason = resumed.outcome;
-    expect(reason).toContain(`${s.scope.unit} holds 8 processes: pid ${s.tree.tool.pid} (`);
-    expect(reason).toContain(`pid ${engineMember.pid} (`);
+    expect(reason).toContain(`${s.scope.unit} holds 8 processes: pid ${engineMember.pid} (`);
+    expect(reason).toContain(`pid ${s.tree.tool.pid} (`);
     const list = reason.slice(reason.indexOf("processes: ") + "processes: ".length);
     expect(list).toEndWith("; and 3 more");
     const commands = list.slice(0, -"; and 3 more".length).split(/(?:^|; )pid \d+ \((?:\d+s|\d+m|\d+h\d+m|age unknown)\) /).slice(1);
@@ -297,6 +306,204 @@ test("a refusal names at most five processes by pid, age and a bounded command w
     expect(refused).toHaveLength(1);
     expect(refused[0]).toContain(reason.slice("structured resume host claim is unavailable: ".length));
   } finally { log.mockRestore(); await s.close(); }
+}, 20_000);
+
+/* A command line carries credentials in more forms than a redactor knows. */
+const opaque = ["q7Zp", "L2mXv9TtRk4WbN8s"].join("");
+const credentialArguments: [string, ...string[]][] = [
+  ["curl", "-H", `Authorization: Bearer ${opaque}`],
+  ["curl", "-H", `Authorization: Basic ${opaque}`],
+  ["curl", "-b", `session ${opaque}`],
+  ["curl", "-u", `user:${opaque}`],
+  ["worker", "--token", opaque],
+  ["worker", "--password", opaque],
+  ["sshpass", "-p", opaque],
+  ["psql", `postgres://app:${opaque}@db/x`],
+  [`worker --token ${opaque}`],
+  [`TOKEN=${opaque}`],
+];
+for (const blocked of [true, false]) {
+  test(`no part of a credential on a leftover's command line reaches ${blocked ? "a refusal's reason, receipt or log" : "the log line of a release"}`, async () => {
+    for (let at = 0; at < credentialArguments.length; at += 4) {
+      const s = await exitedAgent("claude");
+      const log = spyOn(console, "error").mockImplementation(() => {});
+      try {
+        if (blocked) await s.join(["claude", "-p", "--input-format", "stream-json"]);
+        const named = [];
+        for (const argv of credentialArguments.slice(at, at + 4)) named.push(await s.join(argv));
+        const resumed = await s.resume();
+        expect(resumed.started).toHaveLength(blocked ? 0 : 1);
+        const lines = log.mock.calls.map(call => call.map(part => typeof part === "string" ? part : JSON.stringify(part)).join(" "));
+        const line = lines.find(text => text.includes(blocked ? `resume of ${s.rowKey} refused` : `released ${s.scope.unit}`))!;
+        // Each process is still named, so the check below is about its arguments.
+        for (const process of blocked ? named.slice(0, 3) : named) expect(line).toContain(`pid ${process.pid} (`);
+        for (const text of [resumed.outcome, resumed.receipt.error ?? "", ...lines]) {
+          for (let start = 0; start + 6 <= opaque.length; start += 1) expect(text).not.toContain(opaque.slice(start, start + 6));
+        }
+      } finally { log.mockRestore(); await s.close(); }
+    }
+  }, 60_000);
+}
+
+for (const [what, why] of [["an engine", "it is an engine process"], ["an unidentifiable process", "it cannot be identified"]] as const) {
+  test(`a refusal names ${what} beyond the fifth member first and says why it blocks`, async () => {
+    const s = await exitedAgent("claude");
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    const readArgv = procBackend.readArgv;
+    let hidden = 0;
+    const argv = spyOn(procBackend, "readArgv").mockImplementation(pid => pid === hidden ? [] : readArgv(pid));
+    try {
+      for (let index = 0; index < 5; index += 1) await s.join([`worker${index}`]);
+      const blocker = await s.join(what === "an engine" ? ["claude", "-p", "--input-format", "stream-json"] : ["worker5"]);
+      if (what !== "an engine") hidden = blocker.pid;
+      const { outcome, started } = await s.resume();
+      expect(started).toEqual([]);
+      const line = log.mock.calls.map(call => String(call[0])).find(text => text.includes(`resume of ${s.rowKey} refused`))!;
+      for (const text of [outcome, line]) {
+        expect(text).toContain(`its cleanup refused: the agent scope cannot be released over pid ${blocker.pid}: ${why}`);
+        expect(text).toMatch(new RegExp(`holds 7 processes: pid ${blocker.pid} \\([^)]*\\) [\\w ]+ \\[blocks: ${why}\\]; pid `));
+      }
+    } finally { argv.mockRestore(); log.mockRestore(); await s.close(); }
+  }, 20_000);
+}
+
+test("a cleanup without a resume logs the process that keeps the scope", async () => {
+  const s = await exitedAgent("claude");
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const blocker = await s.join(["claude", "-p", "--input-format", "stream-json"]);
+    expect(await stopTerminalStructuredOrphan(s.registry, s.key, s.orphanStop)).toBe(false);
+    const lines = log.mock.calls.map(call => String(call[0])).filter(text => text.includes(`cleanup of exited host ${s.rowKey} refused`));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(`holds 2 processes: pid ${blocker.pid} (`);
+  } finally { log.mockRestore(); await s.close(); }
+}, 20_000);
+
+test("a stage's host is not proven gone while the scope it released is loaded or unreadable", async () => {
+  const s = await exitedAgent("claude", { role: "stage" });
+  setAgentRegistryForTests(s.registry);
+  try {
+    const target = { stageId: "build", attempt: 2, conversationId: s.conversation.id, agentPath: s.artifactPath, paneId: null, launchId: "launch-stage" };
+    const probe = async (scopeState: (unit: string) => Promise<string>) =>
+      (await probePipelineStageHostTermination(target, { owner: "released", identities: [], scopeState })).terminated;
+    expect(await probe(async () => "loaded")).toBe(false);
+    expect(await stopTerminalStructuredOrphan(s.registry, s.key, s.orphanStop)).toBe(true);
+    expect(s.row().structuredHost?.scope ?? null).toBeNull();
+    expect(await probe(async () => "loaded")).toBe(false);
+    expect(await probe(async () => { throw new Error("agent scope control is unavailable"); })).toBe(false);
+    // Another conversation's released scope says nothing about this one.
+    const [own] = await leftovers.releasedAgentScopes(s.registry.filename);
+    const foreign = { ...own!, key: "claude:another-session", scope: { ...s.scope, unit: "delegatus-agent-claude-foreign00000.scope" } };
+    await leftovers.recordReleasedAgentScope(s.registry.filename, foreign);
+    expect(await probe(async unit => unit === foreign.scope.unit ? "loaded" : "not-found")).toBe(true);
+    // A record that cannot be read names no row, so its unit counts here until it is gone.
+    fs.writeFileSync(path.join(`${s.registry.filename}.released-scopes`, `${foreign.scope.unit}.json`), "{");
+    expect(await probe(async unit => unit === foreign.scope.unit ? "loaded" : "not-found")).toBe(false);
+    expect(await probe(async () => "not-found")).toBe(true);
+  } finally { setAgentRegistryForTests(null); await s.close(); }
+}, 20_000);
+
+/** systemd's side of an explicit stop: ends the leftover, or refuses. */
+function scopeStop(s: Awaited<ReturnType<typeof exitedAgent>>) {
+  const stopped: string[] = [];
+  const state = { refuse: false };
+  const stop = spyOn(agentScope, "stopAgentScope").mockImplementation(async (scope, options) => {
+    await options.authorizeAsync?.();
+    options.authorize();
+    if (state.refuse) throw new Error("agent scope survived termination");
+    stopped.push(scope.unit);
+    if (scope.unit === s.scope.unit) await stopFixtureIdentity(s.tree.tool);
+  });
+  return { stopped, state, restore: () => stop.mockRestore() };
+}
+
+for (const successor of [false, true]) {
+  test(`Stop ${successor ? "after" : "before"} a successor starts ends what the exited engine left running, and a refused one keeps its record`, async () => {
+    const s = await exitedAgent("codex");
+    setAgentRegistryForTests(s.registry);
+    const client = runtimeClient(s.journal);
+    const systemd = scopeStop(s);
+    const next = successor ? await orphanWriterTree() : null;
+    try {
+      expect(await stopTerminalStructuredOrphan(s.registry, s.key, s.orphanStop)).toBe(true);
+      const own = next && { unit: "delegatus-agent-codex-successor000.scope", bootEpoch: next.engine.bootEpoch! };
+      if (next) s.registry.upsert({ ...s.row(), status: "idle", claimOwner: null, claimEpoch: 2, structuredHost: {
+        kind: "codex-app-server", endpoint: `stdio:${next.engine.pid}`, process: next.engine, scope: own!, eventCursor: 0,
+        protocolVersion: "fixture", writerClaimEpoch: 2, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
+      s.journal.append({ scope: { type: "session", id: s.conversation.id }, kind: "session-status", payload: {
+        conversationId: s.conversation.id, sessionKey: s.key, hostKind: "codex-app-server", host: next ? "hosted" : "dead", turn: "idle",
+        provenance: "structured", artifactPath: s.artifactPath, capabilities: { steer: true, structuredAttention: true } } });
+      await bindStructuredDeliveryQueue([], { registry: s.registry, client });
+      systemd.state.refuse = !next;
+      const kill = async (operationId: string) => {
+        const result = await dispatchStructuredControl({ conversationId: s.conversation.id, path: s.artifactPath, action: "kill", operationId },
+          { registry: s.registry, client, enabled: () => true, kick: () => {} });
+        expect(result?.status).toBeLessThan(300);
+        await kickStructuredDeliveryQueue();
+        return s.journal.operationResult(operationId)!.receipt;
+      };
+      let receipt = await kill("stop-leftovers");
+      if (!next) {
+        expect(receipt.status).toBe("queued");
+        expect(receipt.reason).toContain(`what the exited agent left running in ${s.scope.unit} could not be stopped: agent scope survived termination`);
+        expect(s.tree.toolAlive()).toBe(true);
+        expect(await leftovers.releasedAgentScopes(s.registry.filename)).toHaveLength(1);
+        systemd.state.refuse = false;
+        for (let attempt = 0; attempt < 100 && receipt.status !== "delivered"; attempt += 1) {
+          await kickStructuredDeliveryQueue();
+          receipt = s.journal.operationResult("stop-leftovers")!.receipt;
+          if (receipt.status !== "delivered") await Bun.sleep(50);
+        }
+      }
+      expect(receipt.status).toBe("delivered");
+      expect(systemd.stopped).toEqual([...own ? [own.unit] : [], s.scope.unit]);
+      expect(s.tree.toolAlive()).toBe(false);
+      expect(next?.engineAlive() ?? false).toBe(false);
+      expect(await leftovers.releasedAgentScopes(s.registry.filename)).toEqual([]);
+    } finally {
+      await bindStructuredDeliveryQueue([], { registry: s.registry, client: null });
+      systemd.restore(); setAgentRegistryForTests(null); await next?.stop(); await s.close();
+    }
+  }, 30_000);
+}
+
+test("an explicit stop of a stage whose host is gone ends its leftovers, and an automatic one spares them", async () => {
+  const s = await exitedAgent("claude", { role: "stage" });
+  setAgentRegistryForTests(s.registry);
+  const systemd = scopeStop(s);
+  try {
+    expect(await stopTerminalStructuredOrphan(s.registry, s.key, s.orphanStop)).toBe(true);
+    const target = { stageId: "build", attempt: 2, conversationId: s.conversation.id, agentPath: s.artifactPath, paneId: null, launchId: "launch-stage" };
+    expect(await stopPipelineStageAgent(target, { automatic: true })).toEqual({ outcome: "not-running" });
+    expect(await s.tree.stillWriting()).toBe(true);
+    systemd.state.refuse = true;
+    expect(await stopPipelineStageAgent(target)).toMatchObject({ outcome: "failed", error: expect.stringContaining(s.scope.unit) });
+    expect(await leftovers.releasedAgentScopes(s.registry.filename)).toHaveLength(1);
+    systemd.state.refuse = false;
+    expect(await stopPipelineStageAgent(target)).toMatchObject({ outcome: "stopped", detail: expect.stringContaining(s.scope.unit) });
+    expect(s.tree.toolAlive()).toBe(false);
+    expect(await leftovers.releasedAgentScopes(s.registry.filename)).toEqual([]);
+    expect(await stopPipelineStageAgent(target)).toEqual({ outcome: "not-running" });
+  } finally { systemd.restore(); setAgentRegistryForTests(null); await s.close(); }
+}, 20_000);
+
+test("ending a host stops its conversation's released scopes only when the stop is explicit", async () => {
+  const s = await exitedAgent("claude");
+  setAgentRegistryForTests(s.registry);
+  const systemd = scopeStop(s);
+  try {
+    expect(await stopTerminalStructuredOrphan(s.registry, s.key, s.orphanStop)).toBe(true);
+    const { pid, startIdentity, bootEpoch } = s.tree.engine;
+    const ref = { kind: "structured" as const, pid, startIdentity: startIdentity!, bootEpoch: bootEpoch!, engine: "claude" as const,
+      sessionId: s.key.sessionId, conversationId: s.conversation.id, seat: false, turnBusy: false, owned: false, lastActiveAt: null };
+    for (const automatic of [{ keepReleasedScopes: true }, { scopeMembers: "verified" as const }]) {
+      await control.terminateStructuredHostTree(ref, { ...automatic, orphanAlarmRegistry: s.registry, retireRegistryEntry: () => true });
+      expect(systemd.stopped).toEqual([]);
+    }
+    expect(await control.terminateStructuredHostTree(ref)).toMatchObject({ ok: true });
+    expect(systemd.stopped).toEqual([s.scope.unit]);
+    expect(await leftovers.releasedAgentScopes(s.registry.filename)).toEqual([]);
+  } finally { systemd.restore(); setAgentRegistryForTests(null); await s.close(); }
 }, 20_000);
 
 /* A released scope belongs to no row, so only its record leads the sweep to it. */
