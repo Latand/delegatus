@@ -312,3 +312,32 @@ test("PUT keeps a row that is already on Antigravity changeable and lets it go w
   expect((await put({ overrides: { maintainer: { config: { engine: "codex", model: "gpt-6.1-sol", effort: "high" } }, reviewer: { config: { engine: "claude", model: "opus", effort: "high" } } } })).status).toBe(200);
   expect(auditLines().map((line) => line.antigravityMoves)).toEqual([["maintainer"], undefined, undefined, undefined]);
 });
+
+test("a project's rows are read and written apart from the machine's, with an end date, and cleared", async () => {
+  const get = async (project?: string) => (await GET(new NextRequest(`http://127.0.0.1/api/roles${project ? `?project=${project}` : ""}`))).json() as Promise<Catalog & { project?: string; projectRows?: Record<string, { until: string | null }>; revision: string }>;
+  const config = { engine: "claude", model: "opus", effort: "high" };
+  const builder = (catalog: Catalog) => catalog.roles.find((role) => role.id === "builder")!;
+  const machine = builder(await get()).config;
+  const until = new Date(Date.now() + 86_400_000).toISOString();
+  const written = await put({ project: "atlas", until, overrides: { builder: { config } } });
+  expect(written.status).toBe(200);
+  const answer = await written.json() as Awaited<ReturnType<typeof get>>;
+  expect(answer).toMatchObject({ project: "atlas", projectRows: { builder: { until } } });
+  /* What the row is over is the machine's value, so a screen can say how the project differs. */
+  expect(builder(answer)).toMatchObject({ config, shipped: { config: machine } });
+  expect(builder(await get("atlas")).config).toEqual(config);
+  expect(builder(await get()).config).toEqual(machine);
+  expect(await get()).not.toHaveProperty("projectRows");
+  expect(hasRoleOverrides()).toBe(false);
+  expect(auditLines()).toMatchObject([{ project: "atlas", actor: { kind: "operator" }, rows: [{ row: "builder" }] }]);
+
+  const cleared = await put({ project: "atlas", overrides: { builder: { config: null } } });
+  expect(await cleared.json()).toMatchObject({ projectRows: {} });
+  expect(builder(await get("atlas")).config).toEqual(machine);
+
+  for (const refused of [{ project: "" }, { project: 7 }, { project: "atlas", until: "soon" }, { project: "atlas", until: "2020-01-01T00:00:00.000Z" }, { until }]) {
+    expect((await put({ ...refused, overrides: { builder: { config } } })).status).toBe(400);
+  }
+  expect((await put({ project: "atlas", overrides: { builder: { config: AGY } } })).status).toBe(428);
+  expect(builder(await get("atlas")).config).toEqual(machine);
+});

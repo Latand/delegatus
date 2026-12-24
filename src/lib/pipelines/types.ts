@@ -143,8 +143,12 @@ export type PipelineStageInput = {
 };
 
 export type PipelineStage = PipelineStageInput & {
-  /** Immutable registry resolution captured when the pipeline is created. */
+  /** The resolved runtime, prompt text and access. What nobody named follows
+      the role table until the stage starts (`tableRuntime.ts`). */
   effectiveRole: EffectivePipelineRole;
+  /** Fields stated above that came from a default all the same: a cloud stage
+      must carry its model, and may have inherited the project's cloud runtime. */
+  tableDefaults?: ("runtime" | "model")[];
 };
 
 export type StageVerdictStatus = "pass" | "fail" | "needs_decision";
@@ -433,6 +437,9 @@ export type PipelineRuntimeSwitch = {
 export type PipelineAccountHold = { accountId: string; resetsAt: number | null; observedAt: string | null };
 
 export type PipelineStageAttempt = {
+  /** A fresh start that has not launched: it reads the role table until it does.
+      A recovery of work that already ran never carries it. */
+  readsRoleTable?: true;
   /** An explicit operator waiver admitted while this stage was a visual critic. */
   operatorCriticSkip?: true;
   accounting?: import("./accounting").AttemptAccounting;

@@ -187,6 +187,7 @@ import { createStageInputExec } from "./stageInputExec";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { acceptedSkipInputHead, renderStagePrompt } from "./prompts";
 import { resolveStageTestGuidance } from "./testGuidance";
+import { takeTableRuntime } from "./tableRuntime";
 import { PIPELINE_ROLE_IDS, pipelineRoleLookup, resolvePipelineRole, stageRuntimeIsExplicit, validatePipelineRoleParams, type PipelineRoleLookup } from "./roles";
 import { isReadOnlyLockedRole } from "@/lib/roles/locks";
 import { stageMemoryForLaunch } from "@/lib/memory/roleStage";
@@ -732,6 +733,7 @@ function stageSizingRefusal(
   stages: readonly PipelineStage[],
   briefer: Briefer,
   ports: Pick<PipelinePorts, "roleLookup">,
+  project: string,
   only?: ReadonlySet<string>,
 ): StageAccountRefusal | null {
   const violations: PipelineValidationViolation[] = [];
@@ -741,7 +743,7 @@ function stageSizingRefusal(
       roleId: stage.effectiveRole.roleId ?? null,
       params: stage.role?.params,
       config: { engine: stage.effectiveRole.engine, model: stage.effectiveRole.model },
-      explicitRuntime: stageRuntimeIsExplicit(stage, ports.roleLookup),
+      explicitRuntime: stageRuntimeIsExplicit(stage, ports.roleLookup, project),
       briefer,
       reviewGate: isReviewGate(stage),
     });
@@ -5220,6 +5222,7 @@ async function newAttempt(pipeline: Pipeline, stage: PipelineStage, now: string,
  * still unbound reaches it.
  */
 function bindAttemptDefinition(stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts): void {
+  delete attempt.readsRoleTable;
   if (attempt.definition) return;
   attempt.effectiveRole = structuredClone(stage.effectiveRole);
   attempt.definition = {
@@ -5233,6 +5236,29 @@ function bindAttemptDefinition(stage: PipelineStage, attempt: PipelineStageAttem
     sandbox: stage.sandbox ?? null,
     outputs: stage.outputs ? [...stage.outputs] : null,
   };
+}
+
+/** A fresh start that has not launched reads the role table for whatever
+    nobody named on its stage. Work that already ran, and a recovery of it, keep
+    their runtime. Answers false when the table is locked and the tick must come
+    back; a table that cannot be read leaves the stored value in force. */
+function followRoleTable(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts): boolean {
+  /* A release before this one marks nothing; its stage's first attempt counts while nothing of it has run. */
+  const fresh = attempt.readsRoleTable || (attempt.n === 1 && !attempt.restartContext);
+  if (!fresh || attempt.state !== "pending" || attempt.definition || attempt.startedAt || attempt.launchId || attempt.conversationId || attempt.cloud) return true;
+  try {
+    if (takeTableRuntime(stage, ports.roleLookup, pipeline.project)) attempt.effectiveRole = structuredClone(stage.effectiveRole);
+  } catch (error) {
+    if (stateLockDeferral(error)) { ports.scheduleTick?.(1_000); return false; }
+    console.warn(`[pipelines] role table unreadable; stage ${stage.id} keeps the runtime it was planned with: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return true;
+}
+
+/** Put an edited copy of a stage in its place, fields the edit removed included. */
+function replaceStage(stored: PipelineStage, edited: PipelineStage): void {
+  for (const key of Object.keys(stored) as (keyof PipelineStage)[]) if (!Object.hasOwn(edited, key)) delete stored[key];
+  Object.assign(stored, edited);
 }
 
 /** The accepted override names the first attempt that must use the stage.
@@ -11860,6 +11886,7 @@ async function tickRunStage(
   }
   const attempt = needsAttempt ? await newAttempt(pipeline, stage, ports.now()) : prior;
   if (!attempt || pipeline.state === "needs_decision") return;
+  if (needsAttempt) attempt.readsRoleTable = true;
   if (attempt.activation || unstartedPendingAttempt(attempt) && pipelineHasActivation(pipeline)) {
     if (!attempt.launchId && !attempt.conversationId && !attempt.report && !attempt.verdict) {
       const detail = pendingLaunchDetail(attempt, ports, true);
@@ -11867,6 +11894,7 @@ async function tickRunStage(
     }
     return;
   }
+  if (!followRoleTable(pipeline, stage, attempt, ports)) return;
   if (isCloudRuntime(attemptStage(stage, attempt).runtime) && !attempt.cloud?.fallback && !["committing", "passed", "skipped"].includes(attempt.state)) {
     await tickCloudStage(pipeline, stage, attempt, ports, persist);
     return;
@@ -16391,6 +16419,12 @@ function stageViolations(violations: PipelineValidationViolation[]): { error: st
   return { error: pipelineValidationError(violations), violations };
 }
 
+/** What a new cloud stage states without its creator having named it. */
+function cloudTableDefaults(runtime: PipelineStage["runtime"], input: Pick<PipelineStageInput, "runtime" | "model">): Pick<PipelineStage, "tableDefaults"> {
+  const defaults = isCloudRuntime(runtime) ? [...(input.runtime === undefined ? ["runtime" as const] : []), ...(input.model === undefined ? ["model" as const] : [])] : [];
+  return defaults.length ? { tableDefaults: defaults } : {};
+}
+
 export function normalizeStages(
   value: unknown,
   lookup?: PipelineRoleLookup | null,
@@ -16631,6 +16665,7 @@ export function normalizeStages(
     const runtime = input.runtime ?? (preservedStage ? preservedStage.runtime : inheritsCloud ? "codex-cloud" : undefined);
     const normalizedStage: PipelineStage = { ...input, ...(runtime ? { runtime } : {}),
       ...(isCloudRuntime(runtime) && input.model === undefined ? { model: resolved.role.model } : {}),
+      ...(preservedStage ? preservedStage.tableDefaults ? { tableDefaults: [...preservedStage.tableDefaults] } : {} : cloudTableDefaults(runtime, input)),
       effectiveRole: structuredClone(resolved.role) };
     // Structural edits keep saved edge semantics, including legacy advance.
     // New definitions and explicit set-edge writes freeze today's default.
@@ -16646,7 +16681,7 @@ export function normalizeStages(
   if (violations.length) return stageViolations(violations);
   /* New legacy definitions refuse above; stored definitions use the explicit
      conversion action, which shares this helper. */
-  const converted = legacyReview.convertNewLegacyReviewStages(stages, preservedStages, (candidate) => pipelineGraphError(candidate), lookup);
+  const converted = legacyReview.convertNewLegacyReviewStages(stages, preservedStages, (candidate) => pipelineGraphError(candidate), lookup, project);
   return {
     stages: converted.stages,
     legacyReview: { convertedStages: converted.convertedStages, legacyReview: converted.legacyReview },
@@ -17335,7 +17370,7 @@ async function admitPipelineFromRequest(
   const accountRefusal = stageAccountRefusal(normalized.stages, project, ports, Boolean(authoringWorkspace));
   if (accountRefusal) return accountRefusal;
   if (options.briefer) {
-    const sizingRefusal = stageSizingRefusal(normalized.stages, sizingBriefer(options.briefer, creator.lineage.srcConversationId, ports), ports);
+    const sizingRefusal = stageSizingRefusal(normalized.stages, sizingBriefer(options.briefer, creator.lineage.srcConversationId, ports), ports, roleProject);
     if (sizingRefusal) return sizingRefusal;
   }
   /* #1876: a pipeline that starts now is refused while a stage's engine has
@@ -18634,6 +18669,7 @@ function previewLegacyReview(pipeline: Pipeline, req: PatchPipelineRequest, port
     flowRoundLimit,
     graphError: (stages) => pipelineGraphError(stages),
     roleLookup: ports.roleLookup,
+    project: pipeline.project,
   });
   const refusals = legacyReviewOwnershipRefusals(pipeline, ports);
   if (!refusals.length) return preview;
@@ -19371,7 +19407,7 @@ async function applyPipelinePatch(
       /* The added stage, and the fix stage a review-loop conversion adds beside it. */
       const before = new Set(inputs.map((stage) => stage.id).filter((stageId) => stageId !== inserted.id));
       const added = new Set(pipeline.stages.map((stage) => stage.id).filter((stageId) => !before.has(stageId)));
-      const addedSizingRefusal = stageSizingRefusal(pipeline.stages, graphEditBriefer(actor, pipeline, ports), ports, added);
+      const addedSizingRefusal = stageSizingRefusal(pipeline.stages, graphEditBriefer(actor, pipeline, ports), ports, pipeline.project, added);
       if (addedSizingRefusal) return addedSizingRefusal;
       legacyAnswer = newLegacyReviewAnswer(replaced.legacyReview);
       const fixer = legacyAnswer.convertedStages?.[0]?.fixer;
@@ -20494,23 +20530,31 @@ async function applyPipelinePatch(
         const cloudError = cloudStageConfigurationError({ ...target, runtime: req.runtime ?? target.runtime,
           model: req.model !== undefined ? req.model : isCloudRuntime(req.runtime ?? target.runtime) ? resolved.role.model : resetRuntime ? undefined : target.model, effectiveRole: resolved.role });
         if (cloudError) return { error: cloudError, status: 400 };
-        /* The store keeps a stage's input-level role/engine/model/effort
-           consistent with its effectiveRole (isStage), so mirror the resolution
-           onto both: the effectiveRole is what a fresh attempt snapshots, the
-           input fields keep the persisted record valid. */
+        /* The effectiveRole is what a fresh attempt snapshots. The input-level
+           engine, model and effort say which of them somebody named, so only a
+           field this request names, or one named before, is written there; the
+           rest keep following the role table until the stage starts. */
+        const defaults = new Set(target.engine === undefined ? target.tableDefaults ?? [] : []);
+        const names = (field: "engine" | "model" | "effort") => req[field] !== undefined
+          || (!resetRuntime && target[field] !== undefined && !(field === "model" && defaults.has("model")));
+        const cloud = isCloudRuntime(req.runtime ?? target.runtime);
+        const keepsModel = names("model") || cloud;
+        if (req.runtime !== undefined) defaults.delete("runtime");
+        if (names("model")) defaults.delete("model"); else if (cloud) defaults.add("model");
         if (req.runtime !== undefined) target.runtime = req.runtime;
         target.effectiveRole = resolved.role;
         target.role = roleRef;
-        target.engine = resolved.role.engine;
-        target.model = resolved.role.model;
-        target.effort = resolved.role.effort;
+        if (names("engine")) target.engine = resolved.role.engine; else delete target.engine;
+        if (keepsModel) target.model = resolved.role.model; else delete target.model;
+        if (names("effort")) target.effort = resolved.role.effort; else delete target.effort;
+        if (cloud && defaults.size && target.engine === undefined) target.tableDefaults = [...defaults]; else delete target.tableDefaults;
         target.serviceTier = req.serviceTier !== undefined ? req.serviceTier : resetRuntime ? undefined : target.serviceTier;
         target.preferredServiceTier = resolved.role.preferredServiceTier;
         target.access = resolved.role.access;
         /* Belt-and-braces: resolvePipelineRole already enforces these bounds, but
            re-check so a future resolver change can never persist a poisoned record. */
         if (!isEffectiveRole(target.effectiveRole)) return { error: "stage role is not a valid engine/model/effort combination", status: 400 };
-        const overrideSizingRefusal = stageSizingRefusal(pipeline.stages.map(item => item.id === target.id ? target : item), graphEditBriefer(actor, pipeline, ports), ports, new Set([target.id]));
+        const overrideSizingRefusal = stageSizingRefusal(pipeline.stages.map(item => item.id === target.id ? target : item), graphEditBriefer(actor, pipeline, ports), ports, pipeline.project, new Set([target.id]));
         if (overrideSizingRefusal) return { error: overrideSizingRefusal.error, status: 400 };
       }
 
@@ -20623,8 +20667,7 @@ async function applyPipelinePatch(
           }
           live.runtimeAccountPin = target.account ?? null;
           if (!transientTurboTier && JSON.stringify(storedTarget) !== JSON.stringify(target)) {
-            Object.assign(storedTarget!, target);
-            if (!target.account) delete storedTarget!.account;
+            replaceStage(storedTarget!, target);
             graphEdit = recordGraphEdit(pipeline, ports, actor, { action: "override-stage", stageId: target.id, ...reach,
               ...(req.account !== undefined ? { accountOverride: target.account?.trim() || null } : {}),
               summary: `updated the future runtime of stage ${target.id}; running attempt already uses the selected runtime${droppedTierNote(droppedCodexTier)}` });
@@ -20658,8 +20701,7 @@ async function applyPipelinePatch(
       // All target validation and switch replay/conflict checks precede the
       // definition write, so a refused request cannot alter future attempts.
       if (!transientTurboTier) {
-        Object.assign(storedTarget!, target);
-        if (!target.account) delete storedTarget!.account;
+        replaceStage(storedTarget!, target);
       }
       if (!req.applyNow && req.account !== undefined && live?.state === "pending" && !live.definition) {
         live.runtimeAccountPin = target.account?.trim() || null;

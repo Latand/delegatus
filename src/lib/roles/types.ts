@@ -77,12 +77,19 @@ export type RoleRegistrySnapshot = {
   revision: string;
   health: RoleRegistryHealth;
   resets?: RoleMappingReset[];
+  /** The project the roles were read for, when one was named: `roles` then carry
+      its own rows over the machine's, and `projectRows` names those rows. */
+  project?: string;
+  projectRows?: ProjectRowNotes;
 };
+
+/** The rows a project holds itself, by mapping row key, each with its end. */
+export type ProjectRowNotes = Record<string, { until: string | null }>;
 
 /** Existing manager-table callers retain registry provenance on the list they
     already persist for delivery retries. */
 export type RegistryRoleDefinitions = RoleDefinition[] & {
-  registry?: Pick<RoleRegistrySnapshot, "revision" | "health" | "resets">;
+  registry?: Pick<RoleRegistrySnapshot, "revision" | "health" | "resets" | "projectRows">;
 };
 
 /** The parameter combinations that run on their own runtime, per role, in
