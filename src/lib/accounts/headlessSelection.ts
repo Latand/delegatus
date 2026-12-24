@@ -32,15 +32,16 @@ function validReset(window: LimitWindow): boolean {
   return window.resetsAt === null || (Number.isSafeInteger(window.resetsAt) && window.resetsAt >= 0 && window.resetsAt <= 8.64e12);
 }
 
-/** A successor needs verified headroom in both general windows and any
- * reported model-specific window. */
+/** A successor needs a verified weekly window. The provider leaves the session
+ * window out while no session runs, so an absent one is no gap; every window it
+ * did report, the model-specific one included, must be live, fresh and valid. */
 export function seatQuotaUsedPercent(sample: DurableQuotaObservation | undefined, now: number, model?: string | null): number | null {
-  if (!sample?.limits?.session || !sample.limits.weekly || !liveFreshObservation(sample, now)) return null;
+  if (!sample?.limits?.weekly || !liveFreshObservation(sample, now)) return null;
   const observedAt = Date.parse(sample.observedAt);
   const windows = gatingWindows(sample.engine, sample.limits, model).flatMap(({ value }) => value ? [value] : []);
   if (!windows.length || windows.some(window => {
     const age = now - quotaWindowTime(window, observedAt);
-    return !validWindow(window) || quotaWindowExpired(window, now) || (window.source ?? "live") !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS);
+    return !validWindow(window) || quotaWindowExpired(window, now, observedAt) || (window.source ?? "live") !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS);
   })) return null;
   return Math.max(...windows.map(window => window.usedPercent));
 }
@@ -55,7 +56,7 @@ export function seatQuotaFreshWindows(sample: DurableQuotaObservation | undefine
     if (!value) return [];
     const observedAt = quotaWindowTime(value, Date.parse(sample.observedAt));
     const age = now - observedAt;
-    return validWindow(value) && !quotaWindowExpired(value, now) && (value.source ?? sample.provenance.source) === "live"
+    return validWindow(value) && !quotaWindowExpired(value, now, observedAt) && (value.source ?? sample.provenance.source) === "live"
       && age >= 0 && age <= FRESH_QUOTA_MS ? [{ window, observedAt, usedPercent: value.usedPercent }] : [];
   });
 }
@@ -107,14 +108,16 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
       const window = validReset(value) ? value : { ...value, resetsAt: null };
       if (codex) {
         const capturedAt = source === "transcript" ? observation.limits?.capturedAt : null;
-        return recent && !quotaWindowExpired(window, now, capturedAt) ? [window] : [];
+        return recent && !quotaWindowExpired(window, now, capturedAt ? capturedAt * 1_000 : observedAt) ? [window] : [];
       }
       // A passed reset expires evidence captured before the reset. A fresh
       // provider reading taken after it can still report the window as spent.
       const sampleAt = quotaWindowTime(value, observedAt);
       if (window.resetsAt !== null && window.resetsAt > 0 && window.resetsAt <= nowSeconds
         && sampleAt <= window.resetsAt * 1_000) return [];
-      return recent ? [window] : [];
+      const carried = observation.authenticated === true && age >= 0 && window.resetsAt !== null
+        && window.resetsAt > nowSeconds && (source === "live" || source === "cache" || source === "transcript");
+      return recent || carried ? [window] : [];
     });
     if (spent.length) return {
       ...exhaustedCapacity(spent, nowSeconds),
@@ -146,7 +149,7 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   if (!windows.length || windows.some(window => !validWindow(window))) {
     return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
   }
-  if ((codex || observation.engine === "claude") && windows.some(window => quotaWindowExpired(window, now))) return { kind: "unknown" };
+  if ((codex || observation.engine === "claude") && windows.some(window => quotaWindowExpired(window, now, observedAt))) return { kind: "unknown" };
   if (observation.engine === "claude" && !reached && windows.some(window => {
     const age = now - quotaWindowTime(window, observedAt);
     return (window.source ?? observation.provenance.source) !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS)
@@ -200,7 +203,7 @@ export function accountQuotaVerdict(observations: DurableQuotaObservation[], acc
  * Selects an authenticated account for an unattended spawn. Confirmed fresh
  * headroom wins, then an account whose quota is unknown. Exhaustion is only
  * reported when every authenticated account has a fresh zero-capacity sample,
- * or a paid-credit guard hold.
+ * a Claude spent window before its reset, or a paid-credit guard hold.
  *
  * Within each retry tier, accounts above the existing balance threshold (25%
  * remaining in EVERY governing window) spend their soonest binding reset first.

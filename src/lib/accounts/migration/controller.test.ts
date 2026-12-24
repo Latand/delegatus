@@ -11,8 +11,8 @@ import { emptyLaunchProfile, type SuccessorProviderPort } from "./contracts";
 import { QuotaController, type QuotaProbePort } from "./quotaController";
 
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-account-controller-"));
-const { AccountMigrationController, createMigrationDeliveryPort, pollAccountMigrationInventory, pollAccountQuota, reconcileAccountMigrationCycle,
-  startAccountQuotaObserver, startAccountMigrationController } = await import("./controller");
+const { AccountMigrationController, createMigrationDeliveryPort, pollAccountMigrationInventory, pollAccountQuota, QUOTA_STUCK_MS, reconcileAccountMigrationCycle,
+  startAccountMigrationController } = await import("./controller");
 
 afterAll(() => {
   fs.rmSync(stateDir, { recursive: true, force: true });
@@ -187,26 +187,24 @@ test("quota observations keep advancing for Claude and Codex while inventory is 
   }
 });
 
-test("starting the quota observer twice schedules one bounded refresh without inventory", () => {
-  const globals = globalThis as unknown as Record<string, unknown>;
-  const keys = ["__llvQuotaRefreshStop", "__llvQuotaRefreshStartedAt"];
-  const saved = new Map(keys.map(key => [key, globals[key]]));
-  const registry = agentRegistry();
-  const prepare = spyOn(registry, "prepareReadOnlySnapshot");
+test("a quota read that never settles ends the worker once it is stuck, and a slow one does not", async () => {
+  const registry = new AgentRegistry(path.join(stateDir, "quota-stuck.json"));
+  let unsettled = 0;
+  let ticks = 0;
+  const stuck: number[] = [];
+  let scheduled!: () => void;
+  const stop = pollAccountQuota(registry, { unsettledForMs: () => unsettled, tick: async () => { ticks++; } },
+    run => { scheduled = run; return () => {}; }, undefined, ms => { stuck.push(ms); });
+  const poll = async () => { scheduled(); await new Promise<void>(resolve => setImmediate(resolve)); };
   try {
-    for (const key of keys) delete globals[key];
-    startAccountQuotaObserver();
-    const stop = globals.__llvQuotaRefreshStop;
-    expect(typeof stop).toBe("function");
-    expect(typeof globals.__llvQuotaRefreshStartedAt).toBe("number");
-    startAccountQuotaObserver();
-    expect(globals.__llvQuotaRefreshStop).toBe(stop);
-    expect(prepare).not.toHaveBeenCalled();
-  } finally {
-    (globals.__llvQuotaRefreshStop as (() => void) | undefined)?.();
-    prepare.mockRestore();
-    for (const [key, value] of saved) { if (value === undefined) delete globals[key]; else globals[key] = value; }
-  }
+    await poll();
+    unsettled = QUOTA_STUCK_MS - 1;
+    await poll();
+    expect({ ticks, stuck }).toEqual({ ticks: 8, stuck: [] });
+    unsettled = QUOTA_STUCK_MS;
+    await poll();
+    expect({ ticks, stuck }).toEqual({ ticks: 8, stuck: [QUOTA_STUCK_MS] });
+  } finally { stop(); registry.close(); }
 });
 
 // The quota sidecar inherits the Viewer's environment, including the switch

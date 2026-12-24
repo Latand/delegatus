@@ -31,9 +31,10 @@ export function liveFreshObservation(observation: DurableQuotaObservation | unde
 }
 
 export function freshQuotaObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
-  if (!liveFreshObservation(observation, now)) return false;
-  const limits = observation?.limits;
-  return ![limits?.session, limits?.weekly, ...modelTierWindows(limits)].some(window => quotaWindowExpired(window, now));
+  if (!observation || !liveFreshObservation(observation, now)) return false;
+  const { limits } = observation;
+  return ![limits?.session, limits?.weekly, ...modelTierWindows(limits)]
+    .some(window => quotaWindowExpired(window, now, Date.parse(observation.observedAt)));
 }
 
 export type AccountAuthState = "authenticated" | "signed_out" | "unknown" | "error";

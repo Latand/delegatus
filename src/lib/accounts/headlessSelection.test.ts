@@ -52,6 +52,25 @@ test.each(["session", "weekly"] as const)("a fresh %s crossing triggers despite 
   expect(seatQuotaTriggerUsedPercent(sample, NOW)).toBe(95);
 });
 
+test.each(["claude", "codex"] as const)("%s seat usage reads an account without a session window from its weekly one", engine => {
+  const aged = Math.floor((NOW - 6 * 60_000) / 1_000);
+  const used = (session: object | null, weekly: object | null) => {
+    const sample = { ...observation("spare", 10, RESET), engine };
+    sample.limits = { ...sample.limits!, session: session as never, weekly: weekly as never };
+    return seatQuotaUsedPercent(sample, NOW);
+  };
+  const weekly = { usedPercent: 58, resetsAt: RESET };
+  expect(used(null, weekly)).toBe(58);
+  expect(used({ usedPercent: 70, resetsAt: RESET }, weekly)).toBe(70);
+  for (const broken of [{ usedPercent: 58, resetsAt: RESET, observedAt: aged }, { usedPercent: 101, resetsAt: RESET },
+    { usedPercent: 58, resetsAt: -1 }, { usedPercent: 58, resetsAt: RESET, source: "cache" }]) {
+    expect(used(null, broken)).toBeNull();
+    expect(used(broken, weekly)).toBeNull();
+  }
+  expect(used({ usedPercent: 10, resetsAt: RESET }, null)).toBeNull();
+  expect(used(null, null)).toBeNull();
+});
+
 test.each(["claude", "codex"] as const)("%s spends the soonest binding window before a larger balance", (engine) => {
   const samples = [observation("default", 10, RESET + 86_400), observation("spare", 50, RESET)].map(sample => ({ ...sample, engine }));
   for (const pool of [accounts, [...accounts].reverse()]) {

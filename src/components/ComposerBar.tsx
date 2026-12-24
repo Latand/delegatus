@@ -213,6 +213,7 @@ export interface ComposerBarProps {
       The reason also renders as inline status text (issue #499): a phone has
       no hover, so a tooltip-only explanation leaves the blocked action mute. */
   sendDisabledReason?: string;
+  sendBlockOnMessage?: boolean;
   /** Recovery route for a blocked Send (issue #499): rendered as a Re-check
       action beside the inline reason (e.g. force a runtime snapshot refresh
       while the host is unresolved/offline). */
@@ -418,6 +419,7 @@ export function ComposerBar({
   imageDisabled = false,
   imageDisabledReason,
   sendDisabledReason,
+  sendBlockOnMessage,
   onSendBlockedRecover,
   sendBlockedRecoverLabel,
   sendPayloadAvailable = false,
@@ -1094,7 +1096,7 @@ export function ComposerBar({
       {/* A blocked Send explains itself inline (issue #499): the tooltip is
           unreachable on a phone, so the reason renders as visible status text
           with the caller's recovery route beside it. */}
-      {sendBlocked ? (
+      {sendBlocked && !sendBlockOnMessage ? (
         <span
           data-testid="composer-send-blocked"
           role="status"

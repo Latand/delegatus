@@ -44,6 +44,8 @@ describe("quota migration policy", () => {
       expect(effectiveRemaining(withWeekly(engine, { usedPercent: 10, resetsAt: null, observedAt: nowSec - 299 }), now)).not.toBeNull();
       expect(effectiveRemaining(withWeekly(engine, { usedPercent: 10, resetsAt: null, observedAt: nowSec - 301 }), now)).toBeNull();
     }
+    // A reading taken after the reset it still names is current.
+    expect(effectiveRemaining(withWeekly("codex", { usedPercent: 10, resetsAt: nowSec - 1 }), now)).toMatchObject({ percent: 90 });
     const source = observation("a", 80, 80);
     expect(chooseAutoBalance("codex", "a", [source, withWeekly("codex", { usedPercent: 10, resetsAt: nowSec + 3_600 })], policy(), now)?.targetId).toBe("b");
     expect(chooseAutoBalance("codex", "a", [source, withWeekly("codex", { usedPercent: 10, resetsAt: nowSec })], policy(), now)).toBeNull();

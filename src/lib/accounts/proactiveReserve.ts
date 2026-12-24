@@ -14,7 +14,7 @@ export function proactiveAccountReserveError(accountId: string | null | undefine
     return !Number.isFinite(time) || now < time || now - time > AUTO_BALANCE_FRESH_MS;
   })) return "proactive capacity observation is stale";
   const windows = gatingWindows(observation.engine, observation.limits, model);
-  if (windows.some(({ value }) => quotaWindowExpired(value, now))) return "proactive capacity observation is stale";
+  if (windows.some(({ value }) => quotaWindowExpired(value, now, Date.parse(observation.observedAt)))) return "proactive capacity observation is stale";
   if (observation.limitReached || accountCreditGuardBlock(observation.engine, observation.accountId, observation.limits)) return "proactive account capacity is exhausted";
   if (accountHasSpendableCredits(observation.engine, accountId, observation.limits) && !observation.limitReached) return null;
   if (observation.engine === "codex" && !codexWindowsAreLive(observation.limits, Date.parse(observation.observedAt), now)) return "proactive capacity observation is stale";

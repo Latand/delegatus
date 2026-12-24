@@ -163,10 +163,10 @@ const defaultClock: CodexAppServerClock = {
   clearTimeout: (timer) => clearTimeout(timer),
 };
 
-/* A short-lived process that starts app-servers (the quota worker) can exit
-   while a probe still waits: the client's own shutdown runs only when the probe
-   settles, and the detached group outlives its starter. Such a process opts in,
-   and every group it started and has not yet killed is ended as it exits. */
+/* A process that starts app-servers (the quota worker) can exit while a probe
+   still waits: the client's own shutdown runs only when the probe settles, and
+   the detached group outlives its starter. Such a process opts in, and every
+   group it started and has not yet killed is ended as it exits. */
 const exitReapedAppServers = new Set<CodexAppServerChild>();
 let reapAppServersOnExit = false;
 

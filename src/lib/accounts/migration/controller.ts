@@ -5,10 +5,11 @@ import { activeClaudeAccountId, setActiveClaudeAccount } from "@/lib/accounts/cl
 import { activeCodexAccountId, codexAccountsMutationLocked, listCodexAccounts, setActiveCodexAccount, setCodexAccountLoginPane } from "@/lib/accounts/codex";
 import { managedCodexRuntime } from "@/lib/accounts/codexRuntime";
 import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
+import { reapCodexAppServersOnExit } from "@/lib/accounts/codexAppServer";
 import { agentRegistry, RegistryWriterBusyError, type AgentRegistry } from "@/lib/agent/registry";
 import { sessionKeyFromTranscript } from "@/lib/agent/sessionKey";
 import { yieldToRuntime } from "@/lib/cooperative";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -25,7 +26,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import { pathForPanePid, reconcileTasks } from "@/lib/tasks/reconcile";
 import { loadTasksForList, mutateTasks } from "@/lib/tasks/store";
 import { waitForStateLock } from "@/lib/state/lockWait";
-import { spawnViewerResidentWorker, viewerWorkerOwnsRelease } from "@/lib/viewerWorkerLifecycle";
+import { spawnViewerResidentWorker } from "@/lib/viewerWorkerLifecycle";
 import { backgroundCommand, endedByKernel, lowerSpawnedPriority, MAINTENANCE_SCOPE_ALLOWANCE_BYTES } from "@/lib/maintenance/backgroundPriority";
 import { MIGRATION_RSS_CAP_BYTES } from "@/lib/maintenance/limits";
 import { recordPass, type PassOutcome } from "@/lib/maintenance/passLedger";
@@ -39,15 +40,13 @@ export { createMigrationDeliveryPort } from "./deliveryPort";
 import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS, HELD_DRAIN_PASS_BUDGET_MS, registerAccountMigrationTick } from "./controllerSignal";
 import type { SuccessorProviderPort } from "./contracts";
 import { RegisteredSuccessorProvider } from "./provider";
-import { scheduleQuotaRefresh, spawnQuotaWorker } from "./quotaRefresh";
-import { QuotaController, type QuotaRefreshResult } from "./quotaController";
+import { QuotaController } from "./quotaController";
 import { safeProviderDiagnostic } from "./safeHistoryCopy";
 import { requestStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySignal";
 import { structuredStartupStatus } from "@/lib/runtime/startupStatus";
 import { withoutOperationLease } from "@/lib/operationLease";
 import { statePath } from "@/lib/configDir";
 
-const quotaBootId = randomUUID();
 const INITIAL_INVENTORY_DELAY_MS = 1_000;
 const INVENTORY_WORKER_RESTART_MS = 1_000;
 const QUOTA_TICK_DEADLINE_MS = 20_000;
@@ -77,7 +76,10 @@ export function recordQuotaAttempt(engine: typeof QUOTA_ENGINES[number], result:
 
 const deliveryPort = createMigrationDeliveryPort();
 
-type QuotaPort = { tick(engine: "claude" | "codex" | "copilot" | "antigravity", remainingMs?: () => number): Promise<void | "done" | "deferred"> };
+type QuotaPort = {
+  tick(engine: "claude" | "codex" | "copilot" | "antigravity", remainingMs?: () => number): Promise<void | "done" | "deferred">;
+  unsettledForMs?(): number;
+};
 type QuotaOutcome = PromiseSettledResult<void | "done" | "deferred">;
 interface QuotaTickOwner {
   outcomes: (QuotaOutcome | null)[];
@@ -140,26 +142,6 @@ function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort, deadlineMs = 
     owner.listeners.clear();
   });
   return owner;
-}
-
-/** Run one generation of the bounded engine ticks, retaining the per-engine
- * attempt history even when the parent must replace this worker. */
-export async function runQuotaPass(registry: AgentRegistry, controller: QuotaController) {
-  const results = new Map<string, QuotaRefreshResult>();
-  const owner = ownedQuotaTick(registry, {
-    async tick(engine, remainingMs) {
-      const reading = await controller.refresh(engine, viewerWorkerOwnsRelease, remainingMs);
-      results.set(engine, reading);
-      return reading.committed ? "done" : "deferred";
-    },
-  });
-  if (!owner.settled) await new Promise<void>(resolve => owner.listeners.add(resolve));
-  return QUOTA_ENGINES.map((engine, index): PromiseSettledResult<QuotaRefreshResult> => {
-    const outcome = owner.outcomes[index];
-    if (outcome?.status === "rejected") return outcome;
-    const value = outcome?.value === "done" ? results.get(engine) : undefined;
-    return { status: "fulfilled", value: value ?? { committed: false, failedAccounts: 0 } };
-  });
 }
 
 export async function reconcileAccountMigrationCycle(
@@ -387,7 +369,7 @@ export class AccountMigrationController {
 
   constructor(
     private readonly registry: AgentRegistry = agentRegistry(),
-    private readonly quota: QuotaPort | null = null,
+    private readonly quota: QuotaPort | null = new QuotaController(registry),
     private readonly cycle: (() => Promise<void>) | null = null,
     ports: Partial<AccountMigrationControllerCyclePorts> = {},
   ) {
@@ -525,7 +507,6 @@ export class AccountMigrationController {
 const globalController = globalThis as unknown as {
   __llvAccountMigrationController?: AccountMigrationController;
   __llvAccountMigrationFastController?: AccountMigrationController;
-  __llvQuotaRefreshStop?: () => void;
   __llvAccountMigrationStopPolling?: () => void;
   __llvAccountQuotaStopPolling?: () => void;
   __llvAccountMaintenanceWorkers?: Map<AccountWorkerRole, ChildProcess>;
@@ -565,8 +546,24 @@ export function pollAccountMigrationInventory(
  * restarting or waiting for the transcript catalog. Request-driven passes
  * coalesce with this poll on the same quota owner. */
 export function pollAccountQuota(registry: AgentRegistry, quota: QuotaPort,
-  schedule?: Parameters<typeof pollAccountMigrationInventory>[1], deadlineMs = QUOTA_TICK_DEADLINE_MS): () => void {
-  return pollAccountMigrationInventory({ poll: async () => { ownedQuotaTick(registry, quota, deadlineMs); } }, schedule);
+  schedule?: Parameters<typeof pollAccountMigrationInventory>[1], deadlineMs = QUOTA_TICK_DEADLINE_MS,
+  onStuck: (unsettledMs: number) => void = endStuckQuotaWorker): () => void {
+  return pollAccountMigrationInventory({ poll: async () => {
+    const unsettled = quota.unsettledForMs?.() ?? 0;
+    if (unsettled >= QUOTA_STUCK_MS) onStuck(unsettled);
+    else ownedQuotaTick(registry, quota, deadlineMs);
+  } }, schedule);
+}
+
+/** Every read ends within its 20-second engine deadline unless something under
+ * it never answers. Such a read holds its engine or account for the life of
+ * the process, so the second poll that still finds it ends the worker. */
+export const QUOTA_STUCK_MS = 1.5 * ACCOUNT_MIGRATION_PASS_INTERVAL_MS;
+
+/** The Viewer starts a fresh quota worker, which reads every account again. */
+function endStuckQuotaWorker(unsettledMs: number): void {
+  console.error("[account migration controller] quota read never settled; restarting the quota worker", { unsettledMs: Math.round(unsettledMs) });
+  process.exit(75);
 }
 
 /** A poll still running after this long ends the sidecar. */
@@ -693,7 +690,7 @@ function inventoryWorkerLaunch(cwd = process.cwd()): { executable: string; worke
   return { executable: process.execPath, workerPath: source };
 }
 
-type AccountWorkerRole = "inventory" | "catalog" | "reaper";
+type AccountWorkerRole = "inventory" | "catalog" | "reaper" | "quota";
 
 function startAccountWorker(role: AccountWorkerRole): void {
   const running = globalController.__llvAccountMaintenanceWorkers ??= new Map();
@@ -707,7 +704,8 @@ function startAccountWorker(role: AccountWorkerRole): void {
     env: {
       ...withoutUnsupportedApiCredentials(process.env),
       // Every maintenance sidecar keeps the existing non-serving authority.
-      LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER: "1",
+      LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER: role === "quota" ? undefined : "1",
+      LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER: role === "quota" ? "1" : undefined,
       LLV_ACCOUNT_CONTROLLER_MAINTENANCE: role === "catalog" || role === "reaper" ? role : undefined,
     },
   });
@@ -735,7 +733,7 @@ function startAccountWorker(role: AccountWorkerRole): void {
     const timer = setTimeout(() => {
       restarts.delete(role);
       startAccountWorker(role);
-    }, overMemory ? INVENTORY_MEMORY_RESTART_MS : INVENTORY_WORKER_RESTART_MS);
+    }, overMemory && role !== "quota" ? INVENTORY_MEMORY_RESTART_MS : INVENTORY_WORKER_RESTART_MS);
     timer.unref?.();
     restarts.set(role, timer);
   });
@@ -750,21 +748,7 @@ function startAccountWorker(role: AccountWorkerRole): void {
  * footer reads was ever sampled again.
  */
 export function startAccountQuotaObserver(): void {
-  const registry = agentRegistry();
-  globalController.__llvQuotaRefreshStop ??= scheduleQuotaRefresh(() => {
-    const launch = inventoryWorkerLaunch();
-    const child = spawnQuotaWorker(launch.executable, [launch.workerPath], {
-      cwd: process.cwd(), env: { ...withoutUnsupportedApiCredentials(process.env), LLV_STATE_OWNER: "tool", LLV_ACCOUNT_QUOTA_PASS: quotaBootId },
-    });
-    child.once("close", () => {
-      if (!viewerWorkerOwnsRelease()) return;
-      // The quota writer ran in another process. Recheck even after a partial pass.
-      registry.invalidateAccountCreditGuard();
-      void Promise.resolve(requestStructuredDeliveryQueue()).catch(error =>
-        console.error("[account limits] paid-credit guard reconciliation deferred", error));
-    });
-    return child;
-  });
+  startAccountWorker("quota");
 }
 
 /** Only the Viewer knows the state of adoption. Keep the cold catalog walk
@@ -787,6 +771,7 @@ export async function startAccountMigrationController(): Promise<void> {
   await yieldToRuntime();
   const registry = agentRegistry();
   if (process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER === "1") {
+    reapCodexAppServersOnExit();
     globalController.__llvAccountQuotaStopPolling ??= pollAccountQuota(registry, new QuotaController(registry));
     return;
   }
@@ -805,7 +790,6 @@ export async function startAccountMigrationController(): Promise<void> {
     return;
   }
   await withViewerOperation("registry.prepare", () => registry.prepareReadOnlySnapshot());
-  startAccountQuotaObserver();
   const fastController = globalController.__llvAccountMigrationFastController ??= (() => {
     return new AccountMigrationController(registry, null, () => reconcileAccountMigrationCycle(registry, null));
   })();
@@ -818,4 +802,5 @@ export async function startAccountMigrationController(): Promise<void> {
     scheduleInventoryAfterStartup(() => startAccountWorker("inventory"));
     startAccountWorker("reaper");
   }
+  startAccountWorker("quota");
 }

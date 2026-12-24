@@ -46,11 +46,13 @@ export interface SeatTickReading {
   status: { headline: string; detail: string | null };
   /** The wake as one line for a surface that gives it only one: the next wake
       and the schedule while the tick is healthy, what holds the next wake back,
-      else the headline, which says why nothing is due. */
+      the schedule alone while a sent wake awaits its confirmation, else the headline, which says why nothing is due. */
   wakeLine: string;
   /** The last delivery the journal holds, for Details. */
   lastDelivery: string;
-  /** What holds the next wake back, in one clause, or null. */
+  /** What holds the next wake back, in one clause, or null. A sent wake whose
+      delivery nobody confirmed is not one: the tick settles it by itself, so
+      it stays in the tick's journal and is named on no surface. */
   blocker: string | null;
   /** The record departs from the default, so Restore default has something to
       restore and a reason is owed for the next change. */
@@ -81,6 +83,7 @@ const REASONS: Record<SeatTickWakeReasonKind, MessageKey> = {
   "capacity-critical": "seatTick.reason.capacityCritical",
   "operator-launch": "seatTick.reason.operatorLaunch",
   "legatus-message": "seatTick.reason.legatusMessage",
+  "seat-wakes": "seatTick.reason.seatWakes",
 };
 
 /** Every reason key, so the parity test can hold all of them in both locales. */
@@ -153,6 +156,12 @@ function outcomeWord(outcome: string, t: TFunction): string {
   return key ? t(key) : outcome;
 }
 
+/** The last wake was sent and its delivery has no confirmation yet. Nothing
+    names it, and nothing promises when the next wake is due while it stands. */
+function wakeUnconfirmed(answer: SeatTickSettingsAnswer): boolean {
+  return answer.state?.outstandingWake?.dispatch === "returned";
+}
+
 /** Repeated check failures take precedence over retained source diagnostics.
  * Otherwise show the outstanding send, retry guard, source or accounting gap. */
 function blockerOf(answer: SeatTickSettingsAnswer, confirming: boolean, now: number, t: TFunction): string | null {
@@ -162,10 +171,10 @@ function blockerOf(answer: SeatTickSettingsAnswer, confirming: boolean, now: num
   }
   const state = answer.state;
   if (!state) return null;
-  if (state.outstandingWake && !confirming) {
-    const age = seatTickAge(state.outstandingWake.preparedAt, now, t) ?? t("seatTick.unknown");
-    const dispatch = state.outstandingWake.dispatch;
-    if (dispatch === "returned") return t("seatTick.blocker.unconfirmed", { age });
+  const outstanding = state.outstandingWake;
+  if (outstanding && !confirming && outstanding.dispatch !== "returned") {
+    const age = seatTickAge(outstanding.preparedAt, now, t) ?? t("seatTick.unknown");
+    const dispatch = outstanding.dispatch;
     return dispatch
       ? t("seatTick.blocker.unresolvedDispatch", { age, dispatch: t(DISPATCH[dispatch]) })
       : t("seatTick.blocker.unresolved", { age });
@@ -299,6 +308,7 @@ function statusDetail(
   }
   if (kind === "paused" || kind === "confirming") return null;
   const last = t("seatTick.status.lastWake", { value: lastWakeValue(answer, now, t) });
+  if (wakeUnconfirmed(answer)) return last;
   return `${last} · ${t("seatTick.status.nextWake", { value: nextWakeValue(answer, blocker, now, t) })}`;
 }
 
@@ -425,9 +435,10 @@ export function seatTickReading(
     line: t("seatTick.line", { summary }),
     sentence,
     status: { headline, detail },
-    wakeLine: kind === "healthy"
+    wakeLine: kind === "healthy" && !wakeUnconfirmed(answer)
       ? t("seatTick.status.wakeLine", { value: nextWakeValue(answer, blocker, now, t), every: interval })
-      : kind === "blocked" && detail ? detail : headline,
+      : kind === "blocked" && detail ? detail
+        : kind === "confirming" ? t("seatTick.status.wakes", { summary: t("seatTick.summary", { configured, actual: quiet }) }) : headline,
     lastDelivery: lastDeliveryOf(answer, now, t),
     blocker,
     offDefault: !effective.isDefault,

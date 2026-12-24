@@ -59,7 +59,7 @@ class Socket extends EventTarget {
 const uploads: File[] = [];
 const traces: Record<string, unknown>[] = [];
 let tokenAnswer: () => Promise<Response> = async () => Response.json({ provider: "soniox", token: "fixture" });
-let batchAnswer: () => Response = () => Response.json({ text: "recovered tail" });
+let batchAnswer: () => Response | Promise<Response> = () => Response.json({ text: "recovered tail" });
 const fakeFetch = (async (url: unknown, init?: RequestInit) => {
   if (String(url).endsWith("/diagnostics")) { traces.push(dictationTraceSchema.parse(JSON.parse(String(init?.body)))); return new Response(null, { status: 204 }); }
   if (String(url).endsWith("/token")) return tokenAnswer();
@@ -128,6 +128,18 @@ test.each([5000, 20000])("acceptance 3: capture flows during a %i ms token delay
     const stopped = current.stop(); Socket.latest.emit({ finished: true }); await stopped; }
   else { expect(await current.stop()).toBe("recovered tail"); expect(uploads[0].size).toBe(44 + (delay * 16 + 1600) * 2); }
   if (delay === 20000) expect(Socket.latest).toBeUndefined();
+});
+
+test("a zero-time final commits once and leaves the sent audio for the next endpoint", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio();
+  const first = segment("first", 0, 0);
+  ws.emit(first); ws.emit(first);
+  expect(commits).toEqual(["first"]);
+  expect(uploads).toHaveLength(0);
+  ws.emit(segment("next", 0, 100));
+  expect(commits).toEqual(["first", "next"]);
+  const stopped = current.stop(); ws.emit({ finished: true }); expect(await stopped).toBe("");
+  expect(traces.at(-1)).toMatchObject({ identityRecoveries: [], bufferedSamples: 0, commits: 2 });
 });
 
 test("acceptance 4: replayed finals commit once; identical later speech survives", async () => {
@@ -936,15 +948,113 @@ test("rotation: a stream the provider ends at its session limit continues on a n
   expect(await stopped).toBe(""); expect(commits).toEqual(["before", "after"]); expect(uploads).toHaveLength(0); expect(errors).toEqual([]);
 });
 
+const collision = { tokens: [
+  { text: "Hel", is_final: true, start_ms: 0, end_ms: 100 },
+  { text: "lo", is_final: true, start_ms: 0, end_ms: 100 },
+  { text: "<end>", is_final: true },
+] };
+
+test("a collision on replay uploads only that utterance and releases following live words in order", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open();
+  audio(); first.emit(segment("before", 0, 100)); audio(1600, 0.5); first.drop();
+  await advance(1000); const ws = Socket.latest!; ws.open();
+  let resolve!: (response: Response) => void;
+  batchAnswer = () => new Promise(r => { resolve = r; });
+  audio(); ws.emit({ tokens: [...collision.tokens, ...segment("next", 100, 200).tokens] });
+  await settle();
+  expect(current).toMatchObject({ phase: "rec", recognizing: true, reconnecting: false });
+  expect(uploads.map(samplesOf)).toEqual([1600]);
+  expect(new Int16Array(await uploads[0].arrayBuffer(), 44)[0]).toBe(16383);
+  audio(); ws.emit(segment("later", 200, 300)); ws.emit({ final_audio_proc_ms: 300 });
+  expect(pcmOf(ws)).toHaveLength(4800); expect(commits).toEqual(["before"]);
+  resolve(Response.json({ text: "Hello" })); await settle();
+  ws.emit(collision); await advance(10000);
+  expect(current.recognizing).toBe(false); expect(Socket.latest).toBe(ws); expect(uploads).toHaveLength(1);
+  expect(commits).toEqual(["before", "Hello", "next", "later"]);
+  const stopped = current.stop(); ws.emit({ finished: true }); expect(await stopped).toBe("");
+  expect(traces.at(-1)).toMatchObject({ reconnects: 1, retireReasons: ["network-close"], bufferedSamples: 0,
+    identityRecoveries: [{ branch: "token-range", baseSample: 1600 }], batchOutcome: "ok" });
+});
+
+test.each(["endpoint-marker", "unstable-commit"])("%s recovers on an open socket and resumes live commits", async branch => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio();
+  ws.emit(segment("first", 0, 100)); audio();
+  if (branch === "endpoint-marker") ws.emit({ tokens: [segment("word", 100, 200).tokens[0]] });
+  ws.emit({ tokens: [...(branch === "unstable-commit" ? [{ text: "word", is_final: true }] : []), { text: "<end>", is_final: true }] });
+  await tick(); expect(ws.readyState).toBe(Socket.OPEN); expect(uploads.map(samplesOf)).toEqual([1600]);
+  audio(); ws.emit(segment("third", 200, 300));
+  expect(commits).toEqual(["first", "recovered tail", "third"]);
+  const stopped = current.stop(); ws.emit({ finished: true }); expect(await stopped).toBe("");
+  expect(traces.at(-1)).toMatchObject({ identityRecoveries: [{ branch, baseSample: 1600 }], retireReasons: [], reconnects: 0 });
+});
+
+test("a repeated collision at the same seam switches to batch and fences a late first answer", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open(); audio();
+  let resolve!: (response: Response) => void;
+  batchAnswer = () => new Promise(r => { resolve = r; });
+  first.emit(collision); await tick(); first.drop();
+  await advance(1000); const ws = Socket.latest!; ws.open();
+  batchAnswer = () => Response.json({ text: "Hello" });
+  ws.emit(collision); await tick(); resolve(Response.json({ text: "late" })); await advance(10000);
+  expect(commits).toEqual(["Hello"]); expect(Socket.latest).toBe(ws);
+  expect(traces.at(-1)).toMatchObject({ path: "live-batch", reconnects: 1, bufferedSamples: 0, identityRecoveries: [
+    { branch: "token-range", baseSample: 0 }, { branch: "token-range", baseSample: 0 }] });
+  expect(await current.stop()).toBe("");
+});
+
+test("two rejected replays at one seam upload immediately, and a commit resets the bound", async () => {
+  mount(); await current.start(); let ws = Socket.latest!; ws.open(); audio();
+  const rejected = { error_code: 400, error_message: "invalid audio" };
+  ws.emit(rejected); await advance(1000); ws = Socket.latest!; ws.open();
+  ws.emit(segment("before", 0, 100)); audio(); ws.emit(rejected); await advance(1000);
+  expect(uploads).toHaveLength(0); expect(Socket.latest).not.toBe(ws);
+  ws = Socket.latest!; ws.open(); ws.emit(rejected); await advance(10000);
+  expect(uploads.map(samplesOf)).toEqual([1600]); expect(Socket.latest).toBe(ws);
+  expect(commits).toEqual(["before", "recovered tail"]);
+  expect(traces.at(-1)).toMatchObject({ path: "live-batch", reconnects: 2, bufferedSamples: 0 });
+  expect(await current.stop()).toBe("");
+});
+
+test("a failed identity upload retries the short seam before releasing queued words", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio();
+  batchAnswer = () => new Response(null, { status: 503 });
+  ws.emit(collision); audio(); ws.emit(segment("later", 100, 200)); await tick();
+  expect(commits).toEqual([]);
+  batchAnswer = () => Response.json({ text: "Hello" }); await advance(1000);
+  expect(uploads.map(samplesOf)).toEqual([1600, 1600]); expect(commits).toEqual(["Hello", "later"]);
+  expect(ws.readyState).toBe(Socket.OPEN);
+  const stopped = current.stop(); ws.emit({ finished: true }); expect(await stopped).toBe("");
+});
+
+test("Stop owns the retained tail while a segment response body is pending", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio();
+  let resolve!: (body: { text: string }) => void;
+  batchAnswer = () => ({ ok: true, json: () => new Promise(r => { resolve = r; }) }) as Response;
+  ws.emit(collision); await tick(); audio(); ws.emit(segment("later", 100, 200));
+  batchAnswer = () => Response.json({ text: "Hello later" });
+  expect(await current.stop()).toBe("Hello later");
+  resolve({ text: "stale" }); await tick();
+  expect(commits).toEqual([]); expect(uploads.map(samplesOf)).toEqual([1600, 3200]);
+});
+
+test("an empty recovery keeps the audio, and a bounded frame backlog hands it to batch", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio();
+  batchAnswer = () => Response.json({ text: "" });
+  ws.emit(collision); await tick();
+  expect(traces.at(-1)).toMatchObject({ bufferedSamples: 1600, commits: 0 });
+  batchAnswer = () => Response.json({ text: "Hello" });
+  for (let i = 0; i < 513; i++) ws.emit({ tokens: [] });
+  await advance(10000);
+  expect(commits).toEqual(["Hello"]); expect(uploads.map(samplesOf)).toEqual([1600, 1600]);
+  expect(await current.stop()).toBe("");
+});
+
 /* Each way a live connection is retired is recorded, so a stall can be told from an identity failure afterwards. */
 const retirePaths: Array<[string, string, (ws: Socket) => void | Promise<void>]> = [
   ["a network close", "network-close", ws => ws.drop()],
   ["a socket error event", "socket-error", ws => { ws.dispatchEvent(new Event("error")); }],
   ["a provider error frame", "provider-error", ws => ws.emit({ error_code: 503, error_message: "overloaded" })],
   ["a stream the provider ended while recording", "provider-finished", ws => ws.emit({ finished: true })],
-  ["two finals sharing one timestamp range", "identity", ws => ws.emit({ tokens: [
-    { text: "a", is_final: true, start_ms: 0, end_ms: 50 }, { text: "b", is_final: true, start_ms: 0, end_ms: 50 }] })],
-  ["an endpoint after untimed finals", "identity", ws => ws.emit({ tokens: [{ text: "a", is_final: true }, { text: "<end>", is_final: true }] })],
   ["an oversized frame", "frame-limit", ws => { ws.dispatchEvent(new MessageEvent("message", { data: " ".repeat(1048577) })); }],
   ["a send that throws", "send-failed", ws => { ws.send = () => { throw new Error("closed"); }; audio(1600); }],
   ["a send buffer that stays full", "socket-full", async ws => { ws.bufferedAmount = 300000; audio(1600); await advance(DICTATION_STALL_MS); audio(1600); }],

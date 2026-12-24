@@ -354,7 +354,7 @@ test(`production journal queue refuses a revoked owner's first prompt without a 
     await kickStructuredDeliveryQueue();
     expect(send).not.toHaveBeenCalled();
     if (phase === "during delivering journal write") expect(writer.mock.calls.some(call => call[1] === "delivering")).toBe(true);
-    expect(f.journal.operationResult(operationId)?.receipt.status).toBe(phase === "before dispatch" ? "uncertain" : "failed");
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("failed");
   } finally {
     writer.mockRestore(); send.mockRestore(); await f.cleanup();
     if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
@@ -600,7 +600,9 @@ test("production controller bounds effect reads when the runtime socket never an
       await kickStructuredDeliveryQueue();
     }
     expect(silent.requests()).toBeGreaterThan(1);
-    expect(silent.requests()).toBeLessThanOrEqual(7);
+    /* A listing that never answers is asked for once every two seconds, so a
+       message waits no longer than that after the journal is back. */
+    expect(silent.requests()).toBeLessThanOrEqual(31);
   } finally { await f.cleanup(); await silent.close(); errors.mockRestore(); }
 }, 20_000);
 

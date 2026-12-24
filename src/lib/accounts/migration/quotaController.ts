@@ -411,12 +411,12 @@ export function probeTimeout(timeoutMs: number): Promise<never> {
   });
 }
 
-export interface QuotaRefreshResult { committed: boolean; failedAccounts: number }
-
 export class QuotaController {
   /** A timed-out provider retains only its own account's probe slot until
    * it settles, so a held account cannot starve the next readings for spares. */
   private readonly pendingProbes = new Set<string>();
+  /** When each engine read and account probe still under way began. */
+  private readonly unsettled = new Map<string | symbol, number>();
 
   constructor(
     private readonly registry: AgentRegistry = agentRegistry(),
@@ -453,14 +453,22 @@ export class QuotaController {
     };
   }
 
-  async tick(engine: QuotaEngine, remainingMs = () => Infinity): Promise<"done" | "deferred"> {
-    const result = await this.refresh(engine, () => true, remainingMs);
-    return result.committed ? "done" : "deferred";
+  /** How long the oldest read that has not settled has been under way. A read
+   * that never settles keeps its engine or account from being read again. */
+  unsettledForMs(): number {
+    const now = performance.now();
+    return Math.max(0, ...[...this.unsettled.values()].map(startedAt => now - startedAt));
   }
 
-  async refresh(engine: QuotaEngine, ownsRelease = () => true, remainingMs = () => Infinity): Promise<QuotaRefreshResult> {
-    const deferred = { committed: false, failedAccounts: 0 };
-    if (!ownsRelease() || remainingMs() <= 0) return deferred;
+  async tick(engine: QuotaEngine, remainingMs = () => Infinity): Promise<"done" | "deferred"> {
+    const read = Symbol(engine);
+    this.unsettled.set(read, performance.now());
+    try { return await this.readEngine(engine, remainingMs); }
+    finally { this.unsettled.delete(read); }
+  }
+
+  private async readEngine(engine: QuotaEngine, remainingMs: () => number): Promise<"done" | "deferred"> {
+    if (remainingMs() <= 0) return "deferred";
     // Catalog listing may run recovery or query Keychain. Read it before
     // the lease, then validate the revision it came from inside the lease.
     const revision = accountsCollectionRevision();
@@ -472,9 +480,7 @@ export class QuotaController {
       return { accounts: accountsBefore, revision,
         routing: this.registry.engineRouting(engine).revision, active: activeBefore };
     }, { holder: "quota snapshot" });
-    if (!snapshot || !ownsRelease() || remainingMs() <= 0) return deferred;
-    if (!snapshot.accounts.length) return { committed: true, failedAccounts: 0 };
-    let failedAccounts = 0;
+    if (!snapshot || remainingMs() <= 0) return "deferred";
     const now = this.now();
     let evaluated = false;
     let catalogAfter: QuotaAccount[] | undefined;
@@ -482,6 +488,7 @@ export class QuotaController {
       const owner = JSON.stringify([engine, account.id]);
       if (this.pendingProbes.has(owner) || remainingMs() <= 0) return false;
       this.pendingProbes.add(owner);
+      this.unsettled.set(owner, performance.now());
       const credential = Promise.resolve().then(() => this.probe.credentialIdentity?.(engine, account));
       let timer: ReturnType<typeof setTimeout> | undefined;
       const probeMs = Math.min(this.probeTimeoutMs, remainingMs());
@@ -521,31 +528,25 @@ export class QuotaController {
         if (!current || identity !== accountProbeIdentity(current) || credentialIdentity === null || credentialIdentity !== checkedIdentity) return false;
         const active = this.probe.active(engine);
         if (remainingMs() <= 0) return false;
-        const committed = await this.commitReading(engine, account, observation, reason, now, remainingMs, () =>
-          ownsRelease() && currentRevision === accountsCollectionRevision() && snapshot.revision === currentRevision
+        return this.commitReading(engine, account, observation, reason, now, remainingMs, () =>
+          currentRevision === accountsCollectionRevision() && snapshot.revision === currentRevision
           && snapshot.routing === this.registry.engineRouting(engine).revision && snapshot.active === active,
         () => {
           if (evaluated) return false;
           evaluated = true;
           return true;
         });
-        if (committed && (reason !== null || !observation || observation.provenance.staleSince
-          || observation.provenance.source === "cache"
-          || (engine === "codex" && "authPresent" in account && account.authPresent && observation.provenance.source !== "live"))) {
-          failedAccounts++;
-        }
-        return committed;
       };
       try {
         return await commit();
       } finally {
-        void probing.then(() => this.pendingProbes.delete(owner), () => this.pendingProbes.delete(owner));
+        const release = () => { this.pendingProbes.delete(owner); this.unsettled.delete(owner); };
+        void probing.then(release, release);
       }
     }));
     const failure = results.find(result => result.status === "rejected");
-    const commits = results.filter(result => result.status === "fulfilled" && result.value).length;
-    if (!commits && failure) throw failure.reason;
-    return commits ? { committed: true, failedAccounts: failedAccounts + results.length - commits } : deferred;
+    if (failure) throw failure.reason;
+    return results.some(result => result.status === "fulfilled" && result.value) ? "done" : "deferred";
   }
 
   private async commitReading(engine: QuotaEngine, account: QuotaAccount, observation: QuotaObservation | null,

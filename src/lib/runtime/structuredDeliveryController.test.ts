@@ -17,8 +17,9 @@ import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliver
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { procBackend } from "@/lib/proc";
 import { registryLockHolder } from "@/lib/agent/registryLockHolderFixture";
-import { migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
+import { failHeldSwitch, migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
 import type { RuntimeHostClient } from "./client";
+import { SEND_UNSETTLEABLE_REASON, sendReceiptFor } from "./sendSettlement";
 import {
   structuredDeliveryMcpObservation,
   bindStructuredDeliveryQueue,
@@ -194,6 +195,103 @@ for (const revoked of [false, true]) test(`an addressed startup host retains its
     expect(prepare.mock.calls[0]?.[3]).toBe(operationId);
     expect(f.host.ledger.writes).toHaveLength(revoked ? 0 : 1);
     expect(f.journal.operationResult(operationId)?.receipt.status).toBe(revoked ? "queued" : "delivered");
+  } finally { prepare.mockRestore(); await f.cleanup(); }
+});
+
+/* The 15.12 deploy: the startup census never completed, so the pass that
+   issued a recipient's proof never moved on. A proof refused at dispatch was
+   only renewed by a later pass, and the same queued send was deferred for
+   hours with no terminal answer. The startup pass stays pending in each case
+   below; nothing ends it. */
+for (const renewable of [true, false]) test(`a queued send behind a refused startup proof ${renewable ? "is delivered once after the proof is renewed" : "settles as not delivered and safe to resend after its bound"} while the census never completes`, async () => {
+  const f = migrationDeliveryFixture();
+  const operationId = `startup-stalled-${renewable}`;
+  const startup = await import("./startup");
+  const { StructuredRecoveryHeldForUpdateError } = await import("./structuredRecovery");
+  const { STARTUP_RECIPIENT_REFUSAL_BOUND_MS, STARTUP_RECIPIENT_RENEW_INTERVAL_MS, STARTUP_RECIPIENT_UNAVAILABLE } =
+    await import("./structuredDeliveryController");
+  let clock = Date.parse("2026-12-15T16:59:16.000Z");
+  let current = true;
+  const guard = () => { if (!current) throw new StructuredRecoveryHeldForUpdateError("fixture recipient authority changed"); };
+  const refreshes: ({ force?: boolean } | undefined)[] = [];
+  const prepare = spyOn(startup, "prepareStructuredStartupRecipient").mockImplementation(async () => ({
+    admissionGuard: guard, authorityGuard: guard, acceptSuccessorClaim: guard,
+    // The fixture's startup pass never advances: only a forced renewal can
+    // read fresh authority, and only the renewable case finds it restored.
+    refreshForRetry: async (options?: { force?: boolean }) => {
+      refreshes.push(options);
+      if (options?.force && renewable) current = true;
+    },
+  }));
+  try {
+    f.journal.append({ scope: { type: "session", id: f.conversation.id }, kind: "session-status",
+      producer: { kind: "codex-app-server" }, payload: {
+        conversationId: f.conversation.id, sessionKey: f.key, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+        provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root,
+        artifactPath: f.conversation.generations.at(-1)!.path, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null,
+      } });
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, deferStartupWork: true,
+      watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0, now: () => clock,
+      recover: async () => {
+        await publishStructuredDeliveryHost({ key: f.key, host: f.host });
+        // Startup authority moves after the proof was taken (a host adopted,
+        // a membership revised) and the pass that took it never ends.
+        current = false;
+        return { target: null, path: f.conversation.generations.at(-1)!.path, conversationId: f.conversation.id,
+          spawned: true, admissionGuard: guard };
+      },
+    });
+    f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+      conversationId: f.conversation.id, text: "queued across the deploy", policy: "queue" });
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    expect(f.host.ledger.writes).toHaveLength(0);
+
+    // Within one interval of the refusal only a new startup attempt renews it.
+    clock += STARTUP_RECIPIENT_RENEW_INTERVAL_MS - 1;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.length).toBeGreaterThan(0);
+    expect(refreshes.every(options => options?.force === false)).toBe(true);
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    expect(f.host.ledger.writes).toHaveLength(0);
+
+    clock += 1;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.at(-1)).toEqual({ force: true });
+    if (renewable) {
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+      await kickStructuredDeliveryQueue();
+      expect(f.host.ledger.writes.map(write => write.id)).toEqual([operationId]);
+      return;
+    }
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    const forced = refreshes.filter(options => options?.force).length;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.filter(options => options?.force).length).toBe(forced);
+
+    // One millisecond short of the bound the send is still owed.
+    clock = Date.parse("2026-12-15T16:59:16.000Z") + STARTUP_RECIPIENT_REFUSAL_BOUND_MS - 1;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.filter(options => options?.force).length).toBe(forced + 1);
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+
+    clock += 1;
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(operationId)?.receipt).toMatchObject({
+      status: "failed", reason: STARTUP_RECIPIENT_UNAVAILABLE, operationId, conversationId: f.conversation.id,
+    });
+    expect(f.host.ledger.writes).toHaveLength(0);
+
+    // A resend gets a window of its own, and is delivered once authority returns.
+    f.journal.executeOperation({ kind: "send", operationId: `${operationId}-resend`, idempotencyKey: `${operationId}-resend`,
+      conversationId: f.conversation.id, text: "queued across the deploy", policy: "queue" });
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(`${operationId}-resend`)?.receipt.status).toBe("queued");
+    current = true;
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(`${operationId}-resend`)?.receipt.status).toBe("delivered");
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("failed");
+    expect(f.host.ledger.writes.map(write => write.id)).toEqual([`${operationId}-resend`]);
   } finally { prepare.mockRestore(); await f.cleanup(); }
 });
 
@@ -761,4 +859,59 @@ test("startup checks an archived recipient when its first message arrives", asyn
     recover.mockRestore();
     await f.cleanup();
   }
+});
+
+test.each(["reserved", "compacted", "taken meanwhile"] as const)(
+  "a send an outage ended before its host saw it is named as not sent (%s)", async (state) => {
+    const f = migrationDeliveryFixture();
+    const operationId = "ended-by-outage";
+    try {
+      const client = state !== "taken meanwhile" ? f.client : { ...f.client,
+        transitionOperation: async (...args: Parameters<RuntimeHostClient["transitionOperation"]>) => {
+          /* Another executor takes and requeues it between the read and the write. */
+          if (args[1] === "failed") {
+            f.journal.transitionOperation(operationId, "delivering");
+            f.journal.transitionOperation(operationId, "queued");
+          }
+          return f.journal.transitionOperation(...args);
+        } } as RuntimeHostClient;
+      await bindStructuredDeliveryQueue([{ key: f.key, host: f.host }],
+        { registry: f.registry, client, hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+      const held = f.registry.holdDelivery(f.conversation.id, "check the build", operationId, "text", [], null,
+        { operationId, kind: "send", policy: "queue", turnId: null });
+      f.registry.beginDeliveryAttempt(held.id, held.generationId!);
+      f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+        conversationId: f.conversation.id, text: "check the build", policy: "queue" });
+      /* The journal could not be asked, so the record ended the send unverified. */
+      f.registry.recordDeliveryOutcome(held.id, "failed", SEND_UNSETTLEABLE_REASON, "unverified");
+      expect(f.registry.incomingDeliveryHealth(f.conversation.id)?.uncertain).toBe(1);
+      if (state === "compacted") {
+        setSystemTime(new Date(Date.now() + 8 * 24 * 60 * 60_000));
+        f.registry.compactDeliveryReservations();
+        setSystemTime();
+        expect(f.registry.heldDeliveryById(held.id)).toBeUndefined();
+      }
+      await kickStructuredDeliveryQueue();
+      await kickStructuredDeliveryQueue();
+
+      const unsent = state !== "taken meanwhile";
+      expect(f.host.ledger.writes).toEqual([]);
+      expect(f.journal.effectBatch(100, ["runtime.send"])).toEqual([]);
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe(unsent ? "failed" : "uncertain");
+      expect(sendReceiptFor(f.registry.readOnlySnapshot(), operationId)).toMatchObject(unsent
+        ? { state: "failed", duplicateRisk: false, resend: "safe", reason: expect.stringContaining("never handed to the recipient") }
+        : { state: "failed", duplicateRisk: true, resend: "verify-first" });
+      expect(f.registry.incomingDeliveryHealth(f.conversation.id)?.uncertain).toBe(unsent ? 0 : 1);
+    } finally { await f.cleanup(); }
+  });
+
+test("a message a failed account switch withdrew is not counted as unconfirmed", async () => {
+  const f = migrationDeliveryFixture();
+  try {
+    const { failed } = await failHeldSwitch(f);
+    expect(failed.status).toBe("failed");
+    expect(sendReceiptFor(f.registry.readOnlySnapshot(), "held-send")).toMatchObject({ state: "failed", duplicateRisk: false, resend: "safe" });
+    expect(f.registry.incomingDeliveryHealth(f.conversation.id)?.uncertain).toBe(0);
+    expect(f.host.ledger.writes).toEqual([]);
+  } finally { await f.cleanup(); }
 });

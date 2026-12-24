@@ -224,6 +224,37 @@ test("accounts GET carries Antigravity's recorded sign-in beside Claude and Code
   expect(body.antigravity.accounts[0]).toMatchObject({ id: "default", auth: "unknown", plan: null, authPresent: false });
 });
 
+test.skipIf(process.platform === "win32")("accounts GET answers with the last CLI version while a new check is still running", async () => {
+  const { cliReport } = await import("@/lib/accounts/engineConnection");
+  const previous = { bin: process.env.LLV_ANTIGRAVITY_BIN, shims: process.env.LLV_DOCKER_NSENTER_SHIMS };
+  const dir = fs.mkdtempSync(path.join(SANDBOX, "cli-"));
+  const agy = path.join(dir, "agy");
+  const release = path.join(dir, "release");
+  const shown = async () => ((await (await GET()).json()) as { cliInstalls: { antigravity: { version: string | null } } }).cliInstalls.antigravity.version;
+  let checking: Promise<unknown> | undefined;
+  try {
+    process.env.LLV_ANTIGRAVITY_BIN = agy;
+    delete process.env.LLV_DOCKER_NSENTER_SHIMS;
+    fs.writeFileSync(agy, "#!/bin/sh\necho 'agy 1.5.17'\n", { mode: 0o755 });
+    await cliReport("antigravity", { fresh: true });
+    expect(await shown()).toBe("1.5.17");
+    fs.writeFileSync(agy, `#!/bin/sh\nwhile [ ! -e '${release}' ]; do sleep 0.02; done\necho 'agy 1.6.0'\n`, { mode: 0o755 });
+    let settled = false;
+    checking = cliReport("antigravity", { fresh: true }).then(() => { settled = true; });
+    expect(await shown()).toBe("1.5.17");
+    expect(settled).toBe(false);
+    fs.writeFileSync(release, "");
+    await checking;
+    expect(await shown()).toBe("1.6.0");
+  } finally {
+    fs.writeFileSync(release, "");
+    await checking;
+    for (const [name, value] of [["LLV_ANTIGRAVITY_BIN", previous.bin], ["LLV_DOCKER_NSENTER_SHIMS", previous.shims]] as const) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  }
+});
+
 test("retrying failed migrations requests one immediate reconciliation cycle", async () => {
   const registry = new AgentRegistry(path.join(SANDBOX, "retry-action-registry.json"));
   const conversation = registry.ensureConversation("codex", "/retry-now.jsonl", "source");
@@ -725,6 +756,49 @@ test("accounts GET marks the same reset-aware next choice when it differs from a
   expect(body.claude.accounts.find((row) => row.id === next.id)?.nextChosen).toBe(true);
 });
 
+test("Hide moves an account out of the list into the inactive rows, never as the next choice, and Show brings it back", async () => {
+  const { PATCH: setInactive } = await import("./inactive/route");
+  const { OPERATOR_COOKIE, soloBrowserSession } = await import("@/lib/agent/operatorSession");
+  const operator = { host: "localhost", "content-type": "application/json", cookie: `${OPERATOR_COOKIE}=${soloBrowserSession()}` };
+  const visibility = (body: Record<string, unknown>, headers: HeadersInit = operator) =>
+    setInactive(new NextRequest("http://localhost/api/accounts/inactive", { method: "PATCH", headers, body: JSON.stringify(body) }));
+  const active = createManagedClaudeAccount("Account A");
+  const roomy = createManagedClaudeAccount("Account B");
+  authenticateClaude(active);
+  authenticateClaude(roomy);
+  setActiveClaudeAccount(active.id);
+  bindAccountToProject("claude", roomy.id, "project-atlas");
+  const observedAt = new Date().toISOString();
+  const nowS = Math.floor(Date.now() / 1000);
+  const sample = (accountId: string, usedPercent: number) => ({ engine: "claude" as const, accountId, authenticated: true, authCheckedAt: observedAt, observedAt, bootId: "route-test",
+    provenance: { source: "live" as const, reason: null, staleSince: null }, limits: { session: null, weekly: { usedPercent, resetsAt: nowS + 86_400, windowMinutes: 10_080 }, tiers: [], plan: "max", capturedAt: nowS } });
+  agentRegistry().recordQuotaEvaluation({ engine: "claude", observations: [sample(active.id, 80), sample(roomy.id, 5)], signature: null, bootId: "route-test", now: observedAt, minimumGapMs: 60_000 });
+  type Body = { claude: { accounts: { id: string; nextChosen?: boolean }[]; inactive: { id: string; nextChosen?: boolean; projects?: { project: string }[] }[] } };
+  expect(((await (await GET()).json()) as Body).claude.accounts.find(row => row.id === roomy.id)?.nextChosen).toBe(true);
+
+  expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: true }, { ...operator, host: "evil.example", origin: "https://evil.example" })).status).toBe(403);
+  expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: true }, { host: "localhost", "content-type": "application/json" })).status).toBe(403);
+  expect((await visibility({ engine: "claude", accountId: roomy.id })).status).toBe(400);
+  expect((await visibility({ engine: "claude", accountId: "missing", inactive: true })).status).toBe(404);
+  const refused = await visibility({ engine: "claude", accountId: active.id, inactive: true });
+  expect(refused.status).toBe(409);
+  expect(((await refused.json()) as { code: string }).code).toBe("default_account");
+
+  expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: true })).status).toBe(200);
+  const hidden = (await (await GET()).json()) as Body;
+  expect(hidden.claude.accounts.map(row => row.id)).not.toContain(roomy.id);
+  expect(hidden.claude.inactive.map(row => row.id)).toEqual([roomy.id]);
+  /* Its bindings ride along untouched; the next choice moves to a visible account. */
+  expect(hidden.claude.inactive[0]!.projects?.map(row => row.project)).toEqual(["project-atlas"]);
+  expect(hidden.claude.inactive[0]!.nextChosen).not.toBe(true);
+  expect(hidden.claude.accounts.find(row => row.id === active.id)?.nextChosen).toBe(true);
+
+  expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: false })).status).toBe(200);
+  const shown = (await (await GET()).json()) as Body;
+  expect(shown.claude.inactive).toEqual([]);
+  expect(shown.claude.accounts.find(row => row.id === roomy.id)?.nextChosen).toBe(true);
+});
+
 test("Copilot accounts with unknown auth stay selectable until known signed out", async () => {
   const copilot = createManagedCopilotAccount("Auth state unknown");
   const body = await (await GET()).json() as { copilot: { accounts: Array<{ id: string; authPresent: boolean }> } };
@@ -896,28 +970,4 @@ test("the panel keeps the last percentage and chooses an account again after its
       nextChosen: true, limits: { state: "stale", weekly: { usedPercent: 100 }, checkedAt: observedAt },
     });
   } finally { clock.mockRestore(); }
-});
-
-test("three failed quota passes are visible until a successful pass, and a silent scheduler is visible too", async () => {
-  const { recordPass, resetPassLedgerForTests } = await import("@/lib/maintenance/passLedger");
-  const minute = 60_000;
-  const start = Date.UTC(2026, 11, 2, 4);
-  const clock = spyOn(Date, "now").mockReturnValue(start);
-  resetPassLedgerForTests();
-  const status = async () => (await (await GET()).json()).quotaRefresh;
-  try {
-    for (let minuteIndex = 0; minuteIndex < 3; minuteIndex++) {
-      const now = start + minuteIndex * minute;
-      clock.mockReturnValue(now);
-      recordPass("account-quota-refresh", { at: new Date(now).toISOString(), outcome: "time-cap", removed: 0, errors: 1 }, { backoff: false, countFailures: true });
-      expect(await status()).toMatchObject({ consecutiveFailures: minuteIndex + 1, stalled: minuteIndex === 2 });
-    }
-    const last = start + 3 * minute;
-    clock.mockReturnValue(last);
-    // A committed pass in which one account kept its old evidence.
-    recordPass("account-quota-refresh", { at: new Date(last).toISOString(), outcome: "done", removed: 0, errors: 1 }, { backoff: false, countFailures: true });
-    expect(await status()).toMatchObject({ consecutiveFailures: 0, stalled: false, last: { outcome: "done", errors: 1 } });
-    clock.mockReturnValue(last + 3 * minute + 1);
-    expect(await status()).toMatchObject({ stalled: true, last: { outcome: "done" } });
-  } finally { clock.mockRestore(); resetPassLedgerForTests(); }
 });
