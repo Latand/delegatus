@@ -3292,6 +3292,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "feed.showEarlierHidden": "показати раніше (сховано {count})",
   "feed.loadEarlier": "завантажити раніше з файлу",
   "feed.startOfConvo": "початок розмови",
+  "feed.archived": "Архівна копія: оригінального файлу вже немає, тож розмову прочитано з пошукового індексу. Збережено лише повідомлення користувача й асистента.",
+  "feed.archivedOlderOmitted": "Найстаріші повідомлення сюди не ввійшли, щоб копія лишалася невеликою.",
   "feed.finishedTurn": "закінчив хід — чекає відповіді",
   "feed.returnedResult": "повернувся з результатом",
   "feed.readFailed": "Не вдалося прочитати цю розмову: {error}",

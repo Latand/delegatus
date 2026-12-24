@@ -649,6 +649,10 @@ export interface LogChunk {
   /** Non-append-only feed snapshot owning these byte offsets. */
   revision?: string;
   reset?: true;
+  /** The original file is gone: `data` is the conversation's user and
+      assistant messages rebuilt from the search index. `archivedAt` is when
+      indexing found the original gone (ms), null until a pass recorded it. */
+  archived?: { archivedAt: number | null; truncated?: true };
 }
 
 /** One action on the activity timeline, extracted from a transcript tail. */
