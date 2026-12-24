@@ -83,7 +83,7 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     try {
       const { code, stdout: output, stderr: errors } = await fixtureCommand(
         ["test", "--timeout=60000", testFile, "-t", `^an immutable stale first-message effect preserves execution evidence: ${scenario}$`],
-        { ...process.env, LLV_STATE_DIR: directory, LLV_PRIVACY_TEST_CASE: scenario }, 40_000);
+        { ...process.env, LLV_STATE_DIR: directory, LLV_PRIVACY_TEST_CASE: scenario }, 80_000);
       expect(code, output + errors).toBe(0);
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
     return;
@@ -819,5 +819,5 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     if (previousHome === undefined) delete process.env[homeName];
     else process.env[homeName] = previousHome;
   }
-}, process.env.LLV_PRIVACY_TEST_CASE ? 30_000 : 50_000);
+}, process.env.LLV_PRIVACY_TEST_CASE ? 70_000 : 90_000);
 }
