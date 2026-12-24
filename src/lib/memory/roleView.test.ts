@@ -455,6 +455,9 @@ test("profile basis preserves cached topic binding and stale changes after edits
   const same = (project: string) => {
     const light = profileView(projectProfileView(project, NOW), "en", "sample", row);
     expect(light).toEqual(profileView(projectView(project, NOW), "en", "sample", row));
+    /* A summary is written from the same rules, in the same order and words. */
+    const written = (view: Parameters<typeof profileInputs>[0]) => profileInputs(view).map(({ rules: _rules, ...input }) => input);
+    expect(written(projectProfileView(project, NOW))).toEqual(written(projectView(project, NOW)));
     return light;
   };
   expect(same(PROJECT).stale).toBe(false);
@@ -509,7 +512,7 @@ test("profile basis reuse is immutable and a peer revision replaces it", () => {
   const memory = seed();
   const first = projectProfileView(PROJECT, NOW);
   expect(projectProfileView(PROJECT, NOW)).toBe(first);
-  expect(() => first.scopes[0]!.active.push({ id: "unexpected", changedAt: AT })).toThrow();
+  expect(() => first.scopes[0]!.active.push({ id: "unexpected", changedAt: AT, rule: "", why: "" })).toThrow();
   const changed = new Date(NOW + 1000).toISOString();
   memory.boundedPatch(2, tx => { tx.put({ ...rule(), changedAt: changed }); });
   const next = projectProfileView(PROJECT, NOW);

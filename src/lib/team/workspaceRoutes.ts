@@ -12,7 +12,6 @@ export const WORKSPACE_ROUTES = {
   "/api/accounts/claude/limits": "owner",
   "/api/accounts/claude/login/[operationId]": "owner",
   "/api/accounts/claude/login/[operationId]/input": "owner",
-  "/api/accounts/claude/policy": "owner",
   "/api/accounts/claude/terminal": "owner",
   "/api/accounts/cli": "owner",
   "/api/accounts/codex": "owner",
