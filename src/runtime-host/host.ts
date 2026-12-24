@@ -45,7 +45,7 @@ export class RuntimeHost {
     private readonly consumers?: RuntimeConsumerPorts,
     private readonly deployments?: ViewerDeploymentCoordinator,
     private readonly structuredHosts = structuredHostsEnabled(),
-    private readonly signalFlowPipelineProgress?: () => void,
+    private readonly signalFlowPipelineProgress?: (conversation?: string) => void,
     private readonly mcpHealthProbeAdmissions?: McpHealthProbeAdmissions,
     private readonly runtimeHostHealth?: () => RuntimeHostReadyEvidence,
     private readonly deferredRetryMs = 5_000,
@@ -211,7 +211,7 @@ export class RuntimeHost {
         const appended = performanceSpans.sync("runtime.commit", () => this.journal.append(event));
         const newlyPublished = appended.seq > publishedBefore;
         if (newlyPublished && appended.kind === "turn-ended") {
-          try { this.signalFlowPipelineProgress?.(); }
+          try { this.signalFlowPipelineProgress?.(appended.scope.type === "session" ? appended.scope.id : undefined); }
           catch { console.error("[flow pipeline controller] committed terminal wake failed"); }
         }
         // Enqueue before answering, on the same FIFO as terminal/operation work.

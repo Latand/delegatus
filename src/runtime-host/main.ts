@@ -302,7 +302,12 @@ const host = new RuntimeHost(
   createServerRuntimeConsumers(),
   deployments,
   undefined,
-  requestPipelineTick,
+  conversation => {
+    if (!conversation) return requestPipelineTick();
+    void import("@/lib/state/sqliteStateStore").then(store => store.wakePipelineReport(statePath("state.sqlite"), conversation))
+      .catch(() => console.error("[pipeline controller] report wake failed"))
+      .finally(requestPipelineTick);
+  },
   mcpHealthProbeAdmissions,
   () => startup.readyEvidence(),
 );

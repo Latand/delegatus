@@ -2694,14 +2694,14 @@ test("a newly committed terminal event wakes promptly once while a completion no
   let markFlowReadyStarted = () => {};
   const flowReadyStarted = new Promise<void>((resolve) => { markFlowReadyStarted = resolve; });
   const flowReadyGate = new Promise<void>((resolve) => { releaseFlowReady = resolve; });
-  let progressSignals = 0;
+  const signals: Array<string | undefined> = [];
   const host = new RuntimeHost(journal, {
     spawnTurnEnded: async () => {
       markFlowReadyStarted();
       await flowReadyGate;
     },
     taskDeliveryAcknowledged: () => undefined,
-  }, undefined, false, () => { progressSignals += 1; });
+  }, undefined, false, conversation => { signals.push(conversation); });
   const request = {
     method: "append" as const,
     params: {
@@ -2718,14 +2718,14 @@ test("a newly committed terminal event wakes promptly once while a completion no
   await flowReadyStarted;
   const duplicate = host.handle({ id: "request-two", ...request });
   await Promise.resolve();
-  const signalsWhilePending = progressSignals;
+  const signalsWhilePending = signals.length;
   releaseFlowReady();
   const responses = await Promise.all([first, duplicate]);
 
   expect(responses.every((response) => response.ok)).toBe(true);
   expect(signalsWhilePending).toBe(1);
-  expect(progressSignals - signalsWhilePending).toBe(0);
-  expect(progressSignals).toBe(1);
+  expect(signals.length - signalsWhilePending).toBe(0);
+  expect(signals).toEqual(["implementer"]);
   journal.close();
 });
 
