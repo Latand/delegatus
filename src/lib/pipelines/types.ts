@@ -1159,7 +1159,7 @@ export type PipelineDelivery = {
   pullRequestRefusal?: { epoch: number; sha: string; number: number | null; head: string | null; reason: string };
   /** Body refresh deferred while Git proved publication. A review pass can
       replace only an existing marked result for an older head. */
-  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; kind?: "review-pass"; nextAttemptAt?: string };
+  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; kind?: "review-pass" | "fix-review"; nextAttemptAt?: string };
   /** A Git-verified pass handed off to review while the forge could not list
       its first PR. The controller retries discovery/creation from this pass. */
   pendingFirstPullRequest?: { epoch: number; sha: string; stageId: string; attempt: number };
