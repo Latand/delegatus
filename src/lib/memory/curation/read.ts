@@ -12,7 +12,7 @@ import { canonicalScope, curatorScopeViews, roleMemoryCollection, RoleMemoryRefu
 import { scopeRole, scopeProject } from "../roleScopes";
 import { legacyDecisionPairs, scopeChars } from "../roleConsolidate";
 import { ROLE_MEMORY_BOUND, type RuleView, type ScopeView } from "../roleTypes";
-import { leftRuleCounts, otherProjectRoleRules, roleScopeReadMetadata, ruleUsageCounts, scopeMembershipRows } from "../roleViewSource";
+import { prepareDecisionWordDates, leftRuleCounts, otherProjectRoleRules, roleScopeReadMetadata, ruleUsageCounts, scopeMembershipRows } from "../roleViewSource";
 import { swarmRulesForRole } from "../swarmPack";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { readDecisionEvidence } from "./decisionEvidence";
@@ -54,6 +54,7 @@ export function readCuration(pass: CuratorPass, scope: "decisions", cursor?: str
 export function readCuration(pass: CuratorPass, scope?: string, cursor?: string, now?: number, assertCurrent?: () => void, signal?: AbortSignal): ReturnType<typeof readRuleCuration>;
 export async function readCuration(pass: CuratorPass, scope?: string, cursor?: string, now = Date.now(), assertCurrent?: () => void, signal?: AbortSignal) {
   if (scope === "imports") return { pass: pass.id, candidates: await withViewerOperation("memory.import.curation", () => readImportBatch(pass)) };
+  await prepareDecisionWordDates();
   if (scope === "decisions") return waitForStateLock("memory.curation-decision-page", () => {
     assertCurrent?.();
     const page = decisionPage(pass, cursor);

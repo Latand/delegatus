@@ -66,7 +66,7 @@ for (const language of ["en", "uk"] as const) test(`a full ${language} stage pro
       offered++;
       if (options.appendSystemPrompt?.includes(`[${rule.id}]`)) {
         selected++;
-        expect(options.appendSystemPrompt).toContain(`- [${rule.id}] ${rule.rule}`);
+        expect(options.appendSystemPrompt).toContain(`- [${rule.id}] ${rule.createdAt.slice(0, 10)} ${rule.rule}`);
       }
       expect(message).not.toContain(rule.rule);
       expect(JSON.stringify(profile)).not.toContain(rule.rule);

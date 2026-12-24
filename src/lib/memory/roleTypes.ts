@@ -44,14 +44,42 @@ export type RuleState = "active" | "merged" | "archived";
 export type CuratorReason = "task-specific" | "stale" | "in-code" | "in-instructions" | "no-reader" | "contradicted" | "duplicate" | "problem";
 export type RuleLeftReason = CuratorReason | "budget" | "deleted" | "rewritten" | "undone";
 
+/** The operator's own words that let a project seat amend guidance only the
+    operator could change. The server found `text` verbatim in an operator
+    message delivered to a seat conversation of the project: `messageRef` is
+    that delivery's operation id and `at` when it was delivered. */
+export interface OperatorQuote {
+  text: string;
+  messageRef: string;
+  conversationId: string;
+  at: string;
+}
+
+/** Shortest quote, in letters or digits, that can stand for the operator's word. */
+export const OPERATOR_QUOTE_MIN_CHARS = 12;
+export const OPERATOR_QUOTE_MAX_CHARS = 1000;
+
 export interface RuleRevision {
   by: "agent" | "curator" | "operator";
   at: string;
   source?: RuleSource;
   revertedTo?: string;
+  /** A seat's rewrite of operator guidance, on the operator's quoted word. */
+  operatorQuote?: OperatorQuote;
 }
 
-export type RuleRevisionView = Pick<RuleRevision, "by" | "at" | "revertedTo"> & { roleId?: string | null; fixRound?: boolean };
+export type RuleRevisionView = Pick<RuleRevision, "by" | "at" | "revertedTo"> & { roleId?: string | null; fixRound?: boolean;
+  operatorQuote?: Omit<OperatorQuote, "conversationId"> };
+
+/** Why a rule counts as the operator's decision: the form or message the
+    curator adopted it from, and the decision rules merged into it. */
+export interface DecisionProvenanceView {
+  /** One of the few form decisions confirmed before rules recorded their form. */
+  legacyForm?: true;
+  reviewId?: string;
+  messageRef?: string;
+  acceptedDecisionIds?: string[];
+}
 
 export interface RewriteInput {
   id: string;
@@ -132,6 +160,32 @@ export interface RuleDeparture {
 }
 
 export interface RoleMemoryRule {
+  /** Date of the original word when `createdAt` is not it: the operator's
+      answer behind an adopted decision, or the source of a split part. */
+  wordAt?: string;
+  /** The operator's own word that put this rule in force over guidance only
+      the operator can change: quoted by a seat, or typed in the operator's
+      own conversation. */
+  operatorWord?: { at: string; quote?: OperatorQuote };
+  /** The rule is out of force from this moment; the row stays active until a
+      curator archives it. */
+  expiresAt?: string;
+  /** Standing rules this one stands in for while it carries an end date in
+      the future. They stay active and are delivered again after it. */
+  covers?: string[];
+  /** Rules this one replaced. Each is archived as contradicted and names this
+      rule in `against`. */
+  replaces?: string[];
+  /** The other half of guidance for two situations that needs two rules. */
+  linked?: string[];
+  /** Rules a curator could not reconcile with this one; both stay active. */
+  conflictsWith?: string[];
+  /** Of two conflicting operator rules, this is the stricter: the named ones
+      are not delivered while the operator has not answered. */
+  holdsOver?: string[];
+  /** This rule left in a merge that kept its situation beside another one's;
+      restoring it undoes that merge as a whole. */
+  situationMerge?: true;
   /** Original operator decisions incorporated through one or more merges. */
   acceptedDecisionIds?: string[];
   /** Number of mergedFrom entries whose inherited decision IDs were recovered. */
@@ -276,11 +330,33 @@ export interface LessonInput {
   role?: string;
   rule: string;
   why: string;
+  /** The active rule of the same scope that this one replaces. */
+  replaces?: string;
+  /** When this rule stops applying; with `replaces`, the older rule returns then. */
+  until?: string;
+}
+
+/** Names the older rule a saved lesson replaces, after its answer listed the closest ones. */
+export interface ReplaceInput {
+  id: string;
+  replaces: string;
+}
+
+/** An active rule near a lesson just saved, for its writer to compare. */
+export interface ClosestRule {
+  id: string;
+  rule: string;
+  /** Date of the original word. */
+  at: string;
+  /** Only the operator's own word can replace it. */
+  operator?: true;
 }
 
 /** What the window and the card read: no conversation ids leave the server. */
 export interface RuleView {
   operatorAccepted?: true;
+  /** Present on a rule adopted from an operator answer or carrying one through a merge. */
+  decision?: DecisionProvenanceView;
   operatorCorrection?: true;
   id: string;
   rule: string;
@@ -302,6 +378,16 @@ export interface RuleView {
   changedAt: string;
   revisedBy?: RuleRevisionView;
   curatedAt?: string;
+  /** Date of the original word, never of a later edit. */
+  wordAt?: string;
+  /** The operator's own word stands behind this rule. */
+  operatorWord?: true;
+  expiresAt?: string;
+  covers?: string[];
+  replaces?: string[];
+  linked?: string[];
+  conflictsWith?: string[];
+  holdsOver?: string[];
   /** Derived from scope history; optional for older API answers. */
   awaitingCuration?: boolean;
   keptByOperatorAt?: string;

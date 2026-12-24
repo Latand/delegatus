@@ -14,7 +14,7 @@ import { loadPrototypeTask } from "@/lib/tasks/store";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { crossProjectRoleScope } from "../roleScopes";
 import { projectScope, roleMemoryCollection } from "../roleStore";
-import type { DecisionAuthor, DecisionRuleSource } from "../roleTypes";
+import { lessonText, type DecisionAuthor, type DecisionRuleSource, type OperatorQuote } from "../roleTypes";
 
 export const DECISION_BATCH_LIMIT = 50;
 export const LEGATUS_SCOPE = crossProjectRoleScope("legatus");
@@ -66,12 +66,17 @@ function formEvidence(round: PrototypeReviewRound): Evidence | null {
 
 /** Only server-stamped, delivered submissions count. Form deliveries and seat
  * setup are generated messages, so they have their own evidence path. */
-function messageEvidence(owner: DeliveryOperationOwner, project: string): Evidence | null {
+function operatorMessage(owner: DeliveryOperationOwner): owner is DeliveryOperationOwner & { settledAt: string; evidenceText: string } {
   const origin = owner.command.origin;
   const key = owner.clientMessageId;
-  if (origin?.kind !== "operator" || owner.terminalState !== "delivered" || !owner.settledAt
+  return !(origin?.kind !== "operator" || owner.terminalState !== "delivered" || !owner.settledAt
     || !owner.evidenceText?.trim() || !key || key.startsWith(seatMessageKeys.decision) || /^(?:spawn_|orchmandate_)/.test(key)
-    || owner.command.operationId.startsWith("spawn_message_")) return null;
+    || owner.command.operationId.startsWith("spawn_message_"));
+}
+
+function messageEvidence(owner: DeliveryOperationOwner, project: string): Evidence | null {
+  const origin = owner.command.origin;
+  if (!operatorMessage(owner) || !origin) return null;
   const voice = origin.channel === "voice-delegatus";
   return {
     ref: reference({ messageRef: owner.command.operationId }, project, owner.settledAt, [owner.conversationId, origin, owner.evidenceText]),
@@ -146,6 +151,28 @@ function recentMessages(project: string, after: string, through: string, exclude
       seen.add(key);
       return [evidence];
     }));
+}
+
+/** The operator's message to a seat conversation of `project` that contains
+ * `quote` verbatim (spacing collapsed on both sides), newest first. The calling
+ * seat and the project's former seats are searched; the operator's words are
+ * the server-stamped delivered text, never the caller's claim about them. */
+export function findOperatorQuote(project: string, conversationId: string, quote: string): OperatorQuote | null {
+  const wanted = lessonText(quote);
+  if (!wanted) return null;
+  const conversations = [conversationId, ...previousOrchestratorSeats(project).map(seat => seat.conversationId)];
+  const seen = new Set<string>();
+  let found: OperatorQuote | null = null;
+  for (const recipient of conversations) {
+    if (seen.has(recipient)) continue;
+    seen.add(recipient);
+    for (const owner of agentRegistry().recentTerminalDeliveryOwners(recipient as ViewerConversationId)) {
+      if (!operatorMessage(owner) || !lessonText(owner.evidenceText).includes(wanted)) continue;
+      if (found && found.at >= owner.settledAt) continue;
+      found = { text: wanted, messageRef: owner.command.operationId, conversationId: owner.conversationId, at: owner.settledAt };
+    }
+  }
+  return found;
 }
 
 export function selectDecisionEvidence(after: string, through: string, reviewedIds: readonly string[] = []): { refs: DecisionEvidenceRef[]; hasMore: boolean } {
