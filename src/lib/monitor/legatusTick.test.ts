@@ -26,6 +26,12 @@ import { findPrototypeRound, mutatePrototypeRound, publishPrototype } from "@/li
 import { questions } from "@/lib/prototypeReview/questionnaire.fixture";
 import { cloneLegatusAnswers } from "@/lib/decisions/decisions.fixture";
 import { legatusLogPage } from "@/lib/decisions/legatusLog";
+import { recordChatDecision } from "@/lib/decisions/chatDecision";
+import { orderBound } from "@/lib/decisions/orderBlock";
+import { readOrdersInForce } from "@/lib/decisions/orderReads";
+import { recordOrder } from "@/lib/decisions/orders";
+import { learnedRulesForLaunchProfile } from "@/lib/memory/roleLaunch";
+import { compactionMark } from "@/lib/orchestrator/compactionScan";
 import { operatorDecisions } from "@/lib/prototypeReview/read";
 import { dismissAttention } from "@/lib/attention/dismissals";
 import { loadTasks, saveTasks } from "@/lib/tasks/store";
@@ -607,6 +613,109 @@ test("ordinary messages and existing urgent agenda receipts keep their tick wake
   await runSeatTickCheck(DESTINATION, rig.deps);
   expect(rig.sent).toHaveLength(2);
   expect(rig.sent[1]!.text).toContain("Review the approved plan.");
+}));
+
+test("an old restriction and a fresh order hold on urgent wakes: whole when new, changed or compacted, else one line", () => isolated(async project => {
+  const { LLV_ROLE_MEMORY: memory } = process.env;
+  process.env.LLV_ROLE_MEMORY = "off"; // No learning, no curator pass and no selection takes part.
+  const database = path.join(process.env.LLV_STATE_DIR!, "state.sqlite");
+  const transcript = path.join(process.env.LLV_STATE_DIR!, `orders-seat-${fixtureSequence}.jsonl`);
+  fs.writeFileSync(transcript, "");
+  designate(project, LEGATUS);
+  const options: Parameters<typeof harness>[0] = { seat: designate(DESTINATION, destinationWorker), turn: "busy", seatActivity: { lifecycle: "running" },
+    now: NOW + 65 * MINUTE, settings: { ...defaultSeatTickSettings(DESTINATION), reason: "Read the incoming chat.",
+      instructionLines: [{ text: "Read the incoming chat.", author: { kind: "gateway", conversationId: null, project: null, seatEpoch: null }, at: AT }] }, stateFile: path.join(process.env.LLV_STATE_DIR!, `orders-${fixtureSequence}.json`) };
+  let sequence = 0;
+  const give = (words: string, minutesAgo: number, of = DESTINATION, until: string | null = null) => {
+    const at = new Date(options.now! - minutesAgo * MINUTE).toISOString();
+    using db = new Database(database);
+    db.transaction(() => {
+      const withinBound = orderBound(db, of, options.now!, ids => ids, () => true);
+      const { decisionId } = recordChatDecision(db, { project: of, conversationId: destinationWorker, answeredBy: "operator", question: words, decision: words,
+        message: { messageRef: `orders-${fixtureSequence}-${++sequence}`, clientMessageId: "fixture", at, quote: words, voice: false } }, at);
+      recordOrder(db, { decisionId, givenBy: "operator", recordedAt: at, ends: [], endedNotes: [], reaches: () => true,
+        terms: { scope: "project", project: of, taskId: null, term: until ? "date" : "changed", until, about: null } });
+      withinBound();
+    })();
+  };
+  let readable = true, rig!: ReturnType<typeof harness>;
+  const seatRig = () => {
+    rig = withAgenda(harness(options));
+    rig.deps.sources!.operatorOrders = of => { if (!readable) throw new Error("fixture database is busy"); return readOrdersInForce(of, options.now!); };
+    rig.deps.sources!.seatCompaction = () => compactionMark(transcript);
+  };
+  const urgentWake = async (text: string) => {
+    options.now! += 5 * MINUTE;
+    options.wakeState = undefined;
+    options.delivery = { ok: true, target: "structured", outcome: "queued", structured: true, operationId: `fixture-${++sequence}` };
+    await queueLegatusMessage({ conversationId: LEGATUS, project: DESTINATION, clientMessageId: `urgent-orders-${fixtureSequence}-${sequence}`, text, urgent: true });
+    const before = rig.sent.length;
+    await runSeatTickCheck(DESTINATION, rig.deps);
+    expect(rig.sent).toHaveLength(before + 1);
+    options.wakeState = "landed";
+    await runSeatTickCheck(DESTINATION, rig.deps);
+    const sent = rig.sent.at(-1)!.text;
+    expect(sent).toContain(text);
+    // The operator's instructions for every wake reach this one too.
+    expect(sent).toContain("Operator instructions for every wake:\nRead the incoming chat.");
+    return sent;
+  };
+  const start = async () => await learnedRulesForLaunchProfile({ learnedRules: { project: DESTINATION, roleId: "orchestrator" } }) ?? "";
+  const old = "Never delete customer backups.", fresh = "Answer in short sentences.";
+  try {
+    setSystemTime(new Date(options.now!));
+    give(old, 9 * 24 * 60);
+    give("Work through the weekend.", 8 * 24 * 60, DESTINATION, new Date(options.now! - 60 * MINUTE).toISOString());
+    give("Never call the other customer.", 60, "agenda-outside");
+    // Fill the list to its bound; the last one is refused.
+    expect(() => { for (let n = 1; n <= 40; n += 1) give(`Send report ${n} on Monday ${"with every number it rests on ".repeat(8)}`, 30); }).toThrow("6000 characters");
+    seatRig();
+    const holds = (text: string) => { for (const words of [old, "Send report 1 on Monday"]) expect(text).toContain(words); for (const gone of ["weekend", "other customer"]) expect(text).not.toContain(gone); };
+    holds(await start());
+    const first = await urgentWake("Review the release hold.");
+    holds(first);
+    const count = readOrdersInForce(DESTINATION, options.now!).length;
+    expect(first.match(/^- o_/gmu)).toHaveLength(count);
+    const line = `Operator's orders in force: ${count}, list `;
+    expect(first).toContain(line);
+
+    // Shown already: the number and the version alone.
+    const second = await urgentWake("Look at the queue.");
+    expect(second).toContain(line);
+    expect(second).not.toContain(old);
+    const version = (text: string) => /in force: \d+, list ([0-9a-f]{8})/u.exec(text)![1];
+    expect(version(second)).toBe(version(first));
+
+    // The chat was compacted, so the list is said again.
+    fs.appendFileSync(transcript, `${JSON.stringify({ type: "system", subtype: "compact_boundary", compactMetadata: { trigger: "manual" } })}\n`);
+    holds(await urgentWake("Look at the queue again."));
+    expect(await urgentWake("Look at it once more.")).not.toContain(old);
+
+    // Unreadable: the wake says so, and the next one tells no less than before.
+    readable = false;
+    const blind = await urgentWake("Check the deploy.");
+    expect(blind).toContain("The operator's orders could not be read.");
+    readable = true;
+
+    // One order struck out and one given a minute ago: another version, whole.
+    { using db = new Database(database);
+      db.query("UPDATE operator_decisions SET order_struck_at = ? WHERE question LIKE 'Send report 2 %' OR question LIKE 'Send report 3 %'").run(new Date(options.now!).toISOString()); }
+    give(fresh, 1);
+    const changed = await urgentWake("Start the next task.");
+    for (const words of [old, fresh]) expect(changed).toContain(words);
+    expect(changed).not.toContain("Send report 2 ");
+    expect(version(changed)).not.toBe(version(first));
+
+    // Another seat starts with the list and is shown it by its own first wake.
+    destinationWorker = `${destinationWorker}_next`;
+    options.seat = designate(DESTINATION, destinationWorker);
+    seatRig();
+    setSystemTime(new Date(options.now!));
+    for (const text of [await start(), await urgentWake("Take over.")]) for (const words of [old, fresh]) expect(text).toContain(words);
+  } finally {
+    setSystemTime();
+    if (memory === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = memory;
+  }
 }));
 
 test("an urgent Legatus message queues while a delivered wake still owes its response", () => isolated(async project => {

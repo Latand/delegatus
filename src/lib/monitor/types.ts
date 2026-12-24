@@ -1013,6 +1013,8 @@ export interface SeatTickWakeCommit {
       wake shows the note again unless the seat actually received it. Absent
       on a plan written before this field existed, which records nothing. */
   noteShown?: string | null;
+  /** The list of the operator's orders shown whole, by version and compaction (seatTickOrders.ts). */
+  ordersShown?: string;
   /** Episode whose end-report request reached this seat. */
   autonomySummaryFor?: string;
   /** Revision of the autonomy rules shown in this seat epoch. */
@@ -1415,6 +1417,8 @@ export interface SeatTickProjectState {
    * successor's first wake shows the note it never received.
    */
   noteShown?: string | null;
+  /** The list of the operator's orders shown whole, by version and compaction (seatTickOrders.ts). */
+  ordersShown?: string;
   /** Episode whose end-report request reached this seat. */
   autonomySummaryFor?: string;
   /** Revision of the autonomy rules shown in this seat epoch. */

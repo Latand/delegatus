@@ -544,30 +544,40 @@ free text that nothing compares with a decision, and everything except that
 note is off when learned memory is off. An order given to a project seat ended
 with that seat.
 
-An **order** is a chat decision recorded with `order`. Its words stay in
-`operator_decision_revisions`; the table `operator_orders` adds:
+An **order** is a chat decision recorded with `order`. It is that decision's
+row and nothing else: its words stay in `operator_decision_revisions`, and
+`operator_decisions` gains the columns below. It is no learned rule, because a
+rule waits for a curator pass, is missing when learned memory is off and loses
+its place when it is reworded.
 
-| Field | Values |
+| Column | Values |
 | --- | --- |
-| `scope` | `task` (one task), `project`, `machine` (every project of this installation) |
-| `term` | `task` (ends when the task is done), `date` (`until`; a date alone means through that day, by the machine's clock), `changed` (until the operator says otherwise) |
-| `about` | `money`, `deletion`, `publication`, `production`, `other`, or `runtime`: engine, model, effort and account, only a pointer to the role table |
-| `given_by` | `operator` or `member`; the installation's owner signed in as a member is the operator |
+| `order_scope` | `task` (one task), `project`, `machine` (every project of this installation); empty for a decision that is no order |
+| `order_term` | `task` (ends when the task is done), `date` (`order_until`; a date alone means through that day, by the machine's clock), `changed` (until the operator says otherwise) |
+| `order_task_id` | The task of scope `task` or term `task` |
+| `order_about` | `money`, `deletion`, `publication`, `production`, `other`, or `runtime`: engine, model, effort and account, only a pointer to the role table |
+| `order_given_by` | `operator` or `member`; the installation's owner signed in as a member is the operator |
+| `order_struck_at` | When the operator struck it out in the seat panel |
+| `order_ended_notes` | Lines of the standing note this decision ended, as JSON |
 
 A decision recorded without `order` is settled history and no seat starts with
 it. The term is never guessed towards longer: `project` or `machine` without
 `until` or a task needs `term: changed` said outright. Wishes about the present
 work have scope `task`.
 
-**In force** is computed at every read: not ended, `until` not passed, the task
-exists and is not `done`. A reopened task brings its orders back.
+**In force** is one read, `ordersInForce`, computed each time: the scope
+applies, `order_until` has not passed, `superseded_by` and `order_struck_at` are
+empty, the task exists and is not `done`. A reopened task brings its orders
+back. No curator, selection or learning switch has a part in it. The start, the
+wakes, `seat_tick_settings verbose:true` (`operatorOrders`) and the seat panel
+all use it.
 
 **Ending.** The call records at once and lists under `related` the orders in
 force and the lines of the standing note that speak of the same subject
 (shared word beginnings, or the same `about`). The seat repeats the call with
 `ends`, and the named orders and note lines end in the transaction that writes
-the decision; a refusal writes nothing. Removed lines are kept in
-`operator_order_ended_notes`.
+the decision; a refusal writes nothing. An order ends by the decision's
+`superseded_by`, the same mark `replaces` sets.
 
 - An order ends another only when it reaches at least as far and holds at least
   as long. An exception for one task or until a date leaves the standing order,
@@ -578,27 +588,47 @@ the decision; a refusal writes nothing. Removed lines are kept in
 - A member's words give no machine order and end no order of the operator.
 - An order that ended does not return from the same message; it takes a new one.
 
-**At a start.** `learnedRulesForLaunchProfile` puts the orders in front of the
-learned rules, into `appendSystemPrompt` (Claude, Antigravity) or
-`developerInstructions` (Codex), which the engines keep through compaction. It
-does so for seats only: a stage under a seat's role name, a clean start and
-every other role get nothing. The learned-memory switch and the selection do
-not apply. The block holds at most 6,000 characters: money, deletion,
-publication and production first, then other prohibitions, then the rest, the
-standing before the passing and the newest first. When it does not fit, lines
-are shortened first; then the block says how many orders are left out, how many
-of them are restrictions and where the whole list is
-(`seat_tick_settings verbose:true`, `operatorOrders`). An unreadable list is
-said to be unreadable. Orders given during a session are not in its block; the
-block says to read them after a compaction.
+**The bound is checked when an order is saved.** A seat's block holds at most
+6,000 characters. A write that leaves some seat's block above that and larger
+than it was records nothing: the refusal `orders_full` answers with the list,
+and the seat joins orders into the new one or ends some. An order for the whole
+machine is measured in every project that has orders. A list that is already
+above the bound is delivered whole and can only shrink.
+
+**At a start.** `learnedRulesForLaunchProfile` puts every order in force, whole,
+in front of the learned rules, into `appendSystemPrompt` (Claude, Antigravity)
+or `developerInstructions` (Codex), which the engines keep through compaction.
+It does so for seats only: a stage under a seat's role name, a review, a clean
+start and every other role get nothing. An order reaches a review through the
+acceptance criteria of its lane. Standing restrictions come first however old,
+with money, deletion, publication and production at their head; then other
+standing orders, then those that pass with a task or a date, then pointers to
+the role table.
+
+**At a wake.** Every wake, the urgent one with a message from Legatus included,
+says how many orders are in force and the version of the list (a hash of its
+lines). It carries the whole list when this seat was not shown that version yet
+or its transcript records a compaction since; when the transcript cannot tell,
+it carries the whole list. What was shown (`ordersShown`) is stored only once
+the wake reached the seat and belongs to the seat's epoch, so a successor's
+first wake shows the list again. The urgent wake carries the operator's
+instructions for every wake as well.
+
+**An unreadable list** is said to be unreadable, at a start and at a wake, and
+the seat is told to read it before it launches an agent, deploys or changes
+roles. A refusal by the server is left to a later lane.
+
+Orders the operator typed as learned rules are delivered as before. Moving them
+into this list is a later lane.
 
 **In the seat panel** the operator sees the same list with dates and their
 words and strikes orders out with Save. Only the operator's own browser may.
 
-**Upgrade and rollback.** Both tables are new and created by the schema
-statements. An older release neither reads nor changes them, so its writes and
-the orders survive a rollback and the next upgrade. While it runs, its seats
-start without the orders.
+**Upgrade and rollback.** The columns are new and nullable, added like the log
+columns by `upgradeOperatorDecisionTables`. An older release names the columns
+it writes and never touches these, so the orders survive a rollback and the
+next upgrade. While it runs, its seats start without the orders. A decision it
+records with `replaces` ends the order it names.
 
 ## 4. Implementation lanes
 
