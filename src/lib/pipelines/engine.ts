@@ -4202,6 +4202,7 @@ async function settleOnRecordedReport(
   if (active !== false && durable && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length > 0) return false;
   const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse);
   if (!parsed) return false;
+  delete attempt.backgroundWait;
   if (pathname && durable && !durable.launchOnly && durable.turn !== "unknown"
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(attemptEvidenceFloor(attempt))) attempt.agentPath = pathname;
   attempt.completedAt = null;
@@ -8969,12 +8970,25 @@ async function requestStageVerdictOnce(
   return "asked";
 }
 
+const BACKGROUND_UNREADABLE_PARK = "background work could not be verified at its persisted park-at time";
+const BACKGROUND_NO_TURN_PARK = "background work has ended, but the agent took no turn on it before the wait's bound; the agent was left running";
+
+function backgroundWaitExpired(attempt: PipelineStageAttempt, now: string): boolean {
+  return !!attempt.backgroundWait && unixMs(now) >= unixMs(attempt.backgroundWait.until);
+}
+
+/** The work has reported and the agent has written nothing since. */
+function backgroundTurnOwed(durable: StageTurnEvidence): boolean {
+  return Boolean(durable.backgroundReportedAt) && (durable.lastAgentEventAt ?? 0) <= durable.backgroundReportedAt!;
+}
+
 /**
  * Holds a stage attempt open while its conversation has live background work
  * (#1441), and says so on the lane. The wait is bounded twice: once the
  * transcript has been silent for an hour with the work still out, or once the
  * wait as a whole has lasted four hours, the lane parks naming the work
- * ({@link stepBackgroundWait}).
+ * ({@link stepBackgroundWait}). The turn the finished work owes is bounded the
+ * same way, and a wait no read can verify parks at the bound it recorded.
  * Neither outcome stamps `completedAt`,
  * so the terminal-host reaper leaves the agent and its task running.
  */
@@ -8986,17 +9000,28 @@ async function holdForBackgroundTasks(
   persist: () => void | Promise<void>,
 ): Promise<"none" | "waiting" | "parked"> {
   const now = ports.now();
+  const parkWait = async (reason: string): Promise<"parked"> => {
+    await park(pipeline, reason + BACKGROUND_REPORT_AFTER_PARK, attempt);
+    await persist();
+    return "parked";
+  };
   /* A read that could not see the work cannot say it ended: a wait already
-     under way holds, to its own bound, until a read can. */
+     under way holds until a read can, and parks at its own bound. */
   if (!durable?.backgroundTasks) {
-    return attempt.backgroundWait && unixMs(now) < unixMs(attempt.backgroundWait.until) ? "waiting" : "none";
+    if (!attempt.backgroundWait) return "none";
+    return backgroundWaitExpired(attempt, now) ? await parkWait(BACKGROUND_UNREADABLE_PARK) : "waiting";
   }
   const live = liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(now));
   if (live.length === 0) {
-    if (durable.backgroundReportedAt && (durable.lastAgentEventAt ?? 0) <= durable.backgroundReportedAt) {
-      const detail = "waiting: background work has ended; waiting for the agent's next turn and stage_report";
-      if (attempt.backgroundWait || pipeline.stateDetail !== detail) {
-        delete attempt.backgroundWait;
+    if (backgroundTurnOwed(durable)) {
+      // The work's own wait ends with it. The turn it owes gets a fresh one,
+      // which names no task and is held to the same bounds.
+      const prior = attempt.backgroundWait?.tasks.length ? undefined : attempt.backgroundWait;
+      const step = stepBackgroundWait(prior, [], durable.lastRecordAt ?? null, now, "");
+      attempt.backgroundWait = step.wait;
+      if (step.expired) return await parkWait(BACKGROUND_NO_TURN_PARK);
+      const detail = `waiting: background work has ended; waiting for the agent's next turn and stage_report, and parks at ${step.wait.until} if neither comes`;
+      if (JSON.stringify(prior) !== JSON.stringify(step.wait) || pipeline.stateDetail !== detail) {
         pipeline.stateDetail = detail;
         await persist();
       }
@@ -9013,11 +9038,7 @@ async function holdForBackgroundTasks(
   const step = stepBackgroundWait(prior, live, durable.lastRecordAt ?? null, now,
     "waiting for its completion notification; the stage settles on the turn after it reports");
   attempt.backgroundWait = step.wait;
-  if (step.expired) {
-    await park(pipeline, step.reason + BACKGROUND_REPORT_AFTER_PARK, attempt);
-    await persist();
-    return "parked";
-  }
+  if (step.expired) return await parkWait(step.reason);
   if (JSON.stringify(prior) !== JSON.stringify(step.wait) || pipeline.stateDetail !== step.detail) {
     pipeline.stateDetail = step.detail;
     await persist();
@@ -12429,7 +12450,11 @@ async function tickRunStage(
   }
   // A persisted provider wait owns recovery even when startup restores an idle
   // host behind a stale open-turn scan. Let its controller inspect durable progress.
-  if (!attempt.providerWait && entry && structuredActive !== false && paneActive !== false && scanProjectsOpenTurn && !hostUnavailablePastGrace) return;
+  // An expired background wait has to be decided too, and a scan can be older
+  // than the turn it projects as open.
+  const projectedOpen = !attempt.providerWait && entry && structuredActive !== false && paneActive !== false && scanProjectsOpenTurn && !hostUnavailablePastGrace;
+  const waitExpired = backgroundWaitExpired(attempt, ports.now());
+  if (projectedOpen && !waitExpired) return;
 
   if (!canSpendRecoveryCheck()) return;
 
@@ -12438,8 +12463,13 @@ async function tickRunStage(
      verdict settles once — even when the runtime ledger is stale `running`, the
      scan projection transiently lost the transcript, or the host is already
      gone. A busy turn is mid-work: its messages are never verdict candidates. */
-  const durable = await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath, attempt.report?.at, attemptEvidenceFloor(attempt), undefined,
+  const { agentPath } = attempt;
+  const readDurable = () => ports.durableTurnEvidence(attempt.effectiveRole.engine, agentPath, attempt.report?.at, attemptEvidenceFloor(attempt), undefined,
     attempt.providerWait?.turnTs ?? attempt.controllerWait?.providerCutAt);
+  let durable = await readDurable();
+  // An append during the read fails it. Only a second miss parks an expired wait.
+  if (waitExpired && !durable?.backgroundTasks) durable = await readDurable();
+  const turnOwed = !!durable && backgroundTurnOwed(durable);
   const unregisteredHostDeath = structuredActive === true || restartCutLiveHost
     ? null
     : await unregisteredStageHostDeathEvidence(attempt, {
@@ -12452,7 +12482,9 @@ async function tickRunStage(
     }, ports, durable);
   if (await settleOnRecordedReport(pipeline, stage, attempt, ports, persist, durable)) return;
   // Native transcript publication can lag a live turn that already filed its report.
-  if (attempt.report && !reportTurnFinished(attempt, durable) && structuredActive !== false && !hostUnavailablePastGrace) return;
+  if (attempt.report && !reportTurnFinished(attempt, durable) && structuredActive !== false && !hostUnavailablePastGrace
+    && !(waitExpired && (turnOwed || !durable?.backgroundTasks))) return;
+  if (projectedOpen && durable?.turn === "busy" && !turnOwed) return;
   /* A recorded service cut owns its fresh attempt even if provider recovery
      observed the abort first. Real operator cancellation retains its fence.
      restartCutOf excludes turns the provider ended before the restart. */
@@ -12572,10 +12604,8 @@ async function tickRunStage(
      asks or spends a recovery check until then. A host that is gone took the
      work with it, which the recovery below already handles, and so did a
      restart that cut the turn. */
-  const backgroundTurnOwed = durable?.backgroundReportedAt
-    && (durable.lastAgentEventAt ?? 0) <= durable.backgroundReportedAt
-    && structuredActive !== true && paneActive !== true;
-  if (!hostUnavailablePastGrace && !restartCut && (durable?.turn !== "busy" || backgroundTurnOwed)
+  const idleTurnOwed = turnOwed && (waitExpired || structuredActive !== true && paneActive !== true);
+  if (!hostUnavailablePastGrace && !restartCut && (durable?.turn !== "busy" || idleTurnOwed)
     && await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist) !== "none") return;
   const durableTerminal = durable?.turn === "terminal" && durable.message !== null && durable.message.ts > unixMs(attemptEvidenceFloor(attempt));
   if (durable && durableTerminal) {
@@ -21042,7 +21072,8 @@ function reportablePark({ pipeline, stageId, attempt }: StageCompletionTarget, p
   if (wait && pipeline.stateDetail === attempt.error) {
     const step = stepBackgroundWait(wait, wait.tasks.map(task => ({ ...task, startedAt: 0, expiresAt: null })),
       wait.silentSince, wait.until, "");
-    if (step.expired && [step.reason, step.reason + BACKGROUND_REPORT_AFTER_PARK].includes(attempt.error)) kind = "background";
+    if (step.expired && [step.reason, BACKGROUND_UNREADABLE_PARK, BACKGROUND_NO_TURN_PARK]
+      .some(reason => [reason, reason + BACKGROUND_REPORT_AFTER_PARK].includes(attempt.error!))) kind = "background";
   }
   if (restore && !pipeline.closedAt && !pipeline.hiddenAt && !attempt.report && !attempt.decisionRequested
     && attempt.effectiveRole.engine === "claude"
