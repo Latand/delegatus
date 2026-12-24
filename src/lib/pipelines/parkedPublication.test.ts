@@ -1345,11 +1345,15 @@ test("the publication hook environment drops the Viewer's settings and keeps the
     // The operator's CPU placement choices reach the hook's gates.
     DELEGATUS_AGENT_CPU: "off", DELEGATUS_CPU_PRESSURE: "off", DELEGATUS_CPU_PRESSURE_HOLD: "30", DELEGATUS_WORK_CPU_QUOTA: "900", DELEGATUS_WORK_SCOPE_CPU_QUOTA: "200",
     LLV_DOCKER_NSENTER_SHIMS: "1" });
-  // Viewer controls are removed while the container's host-user lookup shim
-  // remains available to the isolated native-tool admission path.
-  expect(Object.values(env).filter(value => value !== undefined)).toEqual(["1"]);
-  expect(env.LLV_DOCKER_NSENTER_SHIMS).toBe("1");
-  expect(Object.keys(env).sort()).toEqual(["DELEGATUS_DEBUG", "LLV_DOCKER_NSENTER_SHIMS", "LLV_LANG", "LLV_LAUNCHER_CHECKOUT", "LLV_LAUNCHER_REEXEC", "LLV_SKIP_HOOKS", "LLV_STATE_OWNER", "LLV_TOKEN", "NEXT_RUNTIME", "NODE_ENV"]);
+  expect(env).toStrictEqual({
+    DELEGATUS_DEBUG: undefined, LLV_LANG: undefined, LLV_LAUNCHER_CHECKOUT: undefined,
+    LLV_LAUNCHER_REEXEC: undefined, LLV_SKIP_HOOKS: undefined, LLV_STATE_OWNER: undefined,
+    LLV_TOKEN: undefined, NEXT_RUNTIME: undefined, NODE_ENV: undefined,
+    LLV_DOCKER_NSENTER_SHIMS: "1",
+    BUN_INSTALL_CACHE_DIR: path.join("/sandbox/home", ".bun", "install", "cache"),
+    UV_CACHE_DIR: path.join("/sandbox/home", ".cache", "uv"),
+    GOMODCACHE: path.join("/sandbox/home", "go", "pkg", "mod"),
+  });
 });
 
 test("a publisher that died with its Viewer retries at once, and that retry is counted against the same bound", async () => {
