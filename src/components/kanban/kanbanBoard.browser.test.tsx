@@ -38392,7 +38392,9 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
    * other rows than the hidden ones; when a popover comes within 4 px of a word it does not
    * hold, or covers its own trigger; when the page scrolls; when two cards of the Overview
    * touch, a word there has less contrast than 4.5, or its numbers and the sidebar's differ; when
-   * the system block is taller than the project list; when a card with no agent has the full dot.
+   * the system block is taller than the project list; when a card with no agent has the full dot;
+   * when an account's mark is green, the colour of a working agent; when the readings over the
+   * sessions leave the heading's edges or name the processor by another word.
    * States marked `narrow` are drawn at 1000x700 too. SIDEBAR_FRAMES_ONLY narrows a
    * run to the frames a pattern matches, and then writes no readings;
    * SIDEBAR_FRAMES_PARALLEL sets how many frames are shot at once (4). Frames are never
@@ -38439,6 +38441,30 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     return text === say(key, params) ? [] : [`the dot says «${text}», not «${say(key, params)}»`];
   };
   const openStart = async (page: Page) => { await page.click("[data-rail-new-agent]"); await page.waitForSelector("[data-nav-window='new-agent']"); };
+  /** The readings over the sessions stand on the heading's left edge and end on one right edge, and name the processor as the line that opened them does. */
+  const memoryReadings = async (page: Page, say: Say) => {
+    const { heading, lefts, rights, text } = await page.evaluate(() => {
+      const panel = document.querySelector("[data-resources-panel]")!, details = panel.querySelector<HTMLElement>("[data-system-details]")!;
+      const ink = (element: Element) => {
+        if (element.matches("[data-meter-bar]")) return element.getBoundingClientRect();
+        const range = document.createRange(); range.selectNodeContents(element);
+        return range.getBoundingClientRect();
+      };
+      const edges = (selector: string, side: "left" | "right") => [...details.querySelectorAll(selector)].map((element) => ({ name: (element.textContent || "the bar").slice(0, 40), at: ink(element)[side] }));
+      return {
+        heading: ink(panel.querySelector("header span")!).left,
+        lefts: edges("dt, [data-service-priority] > div, [data-meter-label], [data-meter-bar], strong, strong ~ div", "left"),
+        rights: edges("dd, dl > div:last-child, [data-meter-value], [data-meter-bar]", "right"),
+        text: details.innerText,
+      };
+    });
+    const wrong: string[] = [];
+    if (lefts.length < 12 || rights.length < 5) wrong.push(`only ${lefts.length} left and ${rights.length} right edges were read`);
+    for (const { name, at } of lefts) if (Math.abs(at - heading) > 0.5) wrong.push(`«${name}» starts at ${at}, the heading at ${heading}`);
+    for (const { name, at } of rights) if (Math.abs(at - rights[0]!.at) > 0.5) wrong.push(`«${name}» ends at ${at}, «${rights[0]!.name}» at ${rights[0]!.at}`);
+    if (/CPU|ЦП/.test(text) || text.toLowerCase().split(say("nav.processor").toLowerCase()).length !== 4) wrong.push("the load and the two weights do not name the processor by one word");
+    return wrong;
+  };
   const rows = (page: Page) => page.locator(`${RAIL} nav [data-rail-project]`).evaluateAll((all) => all.map((row) => row.getAttribute("data-rail-project")!));
 
   const STATES: readonly State[] = [
@@ -38531,7 +38557,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     { name: "accounts", query: "rail=few&railaccounts=3", shows: "[data-engine-panel='claude']", window: "[data-engine-panel='claude'] [role='dialog']", act: async (page) => { await page.locator("[data-account-open]").first().click(); await page.waitForSelector("[data-engine-panel='claude'] [role='dialog']"); } },
     { name: "chart", query: "rail=few", shows: "[data-burndown-dialog]", window: "[data-burndown-dialog]", act: async (page) => { await page.locator("[data-account-open]").first().click(); await page.locator("[data-account-open-chart]").first().click(); await page.waitForSelector("[data-burndown-dialog]"); } },
     { name: "copilot", query: "rail=few&railstate=copilot", shows: "[data-engine-panel='copilot']", window: "[data-engine-panel='copilot']", act: async (page) => { await page.locator("[data-engine-limits='copilot'] [data-account-open]").first().click(); await page.waitForSelector("[data-engine-panel='copilot']"); } },
-    { name: "memory", query: "rail=few&memory=swap&load=busy&disk-role=all&service-priority=ready", shows: "[data-system-details]", window: "[data-system-details]", act: async (page) => { await page.click("[data-memory-line]"); await page.waitForSelector("[data-system-details]"); } },
+    { name: "memory", query: "rail=few&memory=swap&load=busy&disk-role=all&service-priority=ready", shows: "[data-system-details]", window: "[data-system-details]", act: async (page) => { await page.click("[data-memory-line]"); await page.waitForSelector("[data-system-details]"); }, check: memoryReadings },
     { name: "start", query: "rail=many&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart },
     {
       name: "start-project", query: "rail=many", shows: "[data-drop-menu]", window: "[data-drop-menu]",
@@ -38714,6 +38740,15 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     if (document.documentElement.scrollHeight > innerHeight + 1 || document.documentElement.scrollWidth > innerWidth + 1) problems.push("the page scrolls");
     const rail = document.querySelector<HTMLElement>("aside[data-project-rail]");
     const system = rail?.querySelector<HTMLElement>("[data-system]");
+    const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    for (const mark of system?.querySelectorAll("[data-system-line] [data-hint] *") ?? []) {
+      const { color, backgroundColor } = getComputedStyle(mark);
+      for (const ink of [color, backgroundColor]) {
+        paint.clearRect(0, 0, 1, 1); paint.fillStyle = ink; paint.fillRect(0, 0, 1, 1);
+        const [red, green, blue, alpha] = [...paint.getImageData(0, 0, 1, 1).data] as [number, number, number, number];
+        if (alpha > 0 && green > Math.max(red, blue) + 20) problems.push(`the mark of «${mark.closest("[data-system-line]")!.textContent}» is green`);
+      }
+    }
     return {
       problems: [...new Set(problems)],
       rail: rail ? {
@@ -39063,7 +39098,7 @@ describe("disk warning destinations", () => {
       for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }])
         for (const lang of ["en", "uk"] as const)
           for (const scheme of ["light", "dark"] as const) {
-            const { context, page, pageErrors } = await openFixture(browser, size.width < 640 ? server.base : `${server.base}?scenario=issue1820-quiet`, size, scheme, lang, "reduce", size.width < 640);
+            const { context, page, pageErrors } = await openFixture(browser, server.base, size, scheme, lang, "reduce", size.width < 640);
             try {
               try { await page.waitForSelector(size.width < 640 ? "[data-phone-kanban]" : "[data-kanban-board]"); }
               catch (error) {
@@ -39241,15 +39276,18 @@ describe("service priority on the System panel", () => {
                 const weights = page.locator("[data-service-priority]");
                 await weights.waitFor();
                 const values = await weights.innerText();
+                /* The sidebar's window writes the processor out; the phone's block keeps its short word. */
+                const spelled = density === "window";
+                const weightWords = spelled ? "nav.priorityWeights" : "resources.priorityWeights";
                 const missing = translate(lang, "resources.priorityMissing");
                 const label = translate(lang, container ? "resources.priorityContainer" : "resources.priorityViewer");
-                expect(values).toContain(`${label} · ${translate(lang, "resources.priorityWeights", { cpu: container ? 51200 : 1000, io: warning ? missing : 1000 })}`);
+                expect(values).toContain(`${label} · ${translate(lang, weightWords, { cpu: container ? 51200 : 1000, io: warning ? missing : 1000 })}`);
                 const agents = translate(lang, "resources.priorityAgents");
                 if (container) expect(values).not.toContain(agents);
-                else expect(values).toContain(`${agents} · ${translate(lang, "resources.priorityWeights", { cpu: warning ? 100 : 20, io: warning ? missing : 20 })}`);
+                else expect(values).toContain(`${agents} · ${translate(lang, weightWords, { cpu: warning ? 100 : 20, io: warning ? missing : 20 })}`);
                 const status = weights.getByRole("status");
                 expect(await status.count()).toBe(warning ? 1 : 0);
-                if (warning) expect(await status.innerText()).toBe(translate(lang, container ? "resources.priorityContainerWarning" : "resources.priorityWarning"));
+                if (warning) expect(await status.innerText()).toBe(translate(lang, container ? (spelled ? "nav.priorityContainerWarning" : "resources.priorityContainerWarning") : spelled ? "nav.priorityWarning" : "resources.priorityWarning"));
                 const cut = await weights.evaluate(element => {
                   const clipped: string[] = [];
                   const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
@@ -39348,7 +39386,7 @@ describe("memory pressure on the System block", () => {
                 const loadFact = translate(lang, "resources.cpuLoad", { load: loadAverage, cores: 24 });
                 for (const fact of [loadFact, ...(density === "full" ? [ofTotal("23 GiB", "32 GiB")] : []), ofTotal(swapUsed, "8.0 GiB"), translate(lang, "resources.usedOfTotal", { used: tmpUsed, total: "16 GiB" })])
                   expect({ frame, fact, times: times(fact) }).toEqual({ frame, fact, times: 1 });
-                expect({ frame, cpu: times(translate(lang, "resources.cpu")) }).toEqual({ frame, cpu: 1 });
+                expect({ frame, cpu: times(translate(lang, density === "window" ? "nav.processor" : "resources.cpu")) }).toEqual({ frame, cpu: 1 });
                 /* The sidebar's line carries memory and load, so its window repeats no memory amount. */
                 if (line !== null) {
                   expect(line).toContain(translate(lang, "nav.memoryOf", { used: "23", total: "32" }));

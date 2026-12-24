@@ -7,11 +7,11 @@ import { consumePendingAccountPanel, onAccountPanelRequest } from "@/lib/account
 import { useLocale } from "@/lib/i18n";
 
 import { CopilotAccountList, useCopilotAccounts } from "../CopilotAccounts";
+import { EngineMark } from "../EngineMark";
 import { X } from "../icons";
 import { Z } from "../layers";
 import type { LimitsSnapshot } from "../limitsSnapshot";
 import { formatQuotaAsOf } from "../rateLimit";
-import { engineTintOf } from "../utils";
 import { AccountLine, limitWords } from "./AccountLine";
 import { useOutsidePress } from "./useFlyout";
 
@@ -112,7 +112,7 @@ export function CopilotLines({ limits: snapshot, host }: { limits: LimitsSnapsho
             key={id}
             account={id}
             name={account?.label ?? "Copilot"}
-            mark={<span role="img" aria-label="Copilot" className="grid h-3 w-3 place-items-center"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: engineTintOf("copilot").color }} /></span>}
+            mark={<EngineMark engine="copilot" size={12} label="Copilot" />}
             words={window ? limitWords(t, null, window, now, old) : note.charAt(0).toLocaleUpperCase() + note.slice(1)}
             left={window ? Math.max(0, Math.min(100, Math.round(100 - window.usedPercent))) : null}
             note={note}

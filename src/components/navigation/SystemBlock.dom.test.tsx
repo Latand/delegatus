@@ -154,6 +154,8 @@ test("Copilot shows the month it reports, under its own name for the window", as
   const host = await mount();
   const row = host.querySelector("[data-engine-limits='copilot']")!;
   expect(row.querySelector("[data-account-left]")!.textContent).toBe("60%");
+  /* The neutral engine mark: the engine's own green reads as a working agent here. */
+  expect(row.querySelector<HTMLElement>("[data-engine-mark='copilot']")!.style.color).toBe("var(--color-muted)");
   expect(row.querySelector("[data-hint]")!.getAttribute("aria-label")!.toLowerCase()).toContain("month");
   await click(row.querySelector("[data-account-open]"));
   expect(panel("copilot")!.textContent).toContain("Octo");
@@ -183,14 +185,18 @@ test("a machine that never answered about Antigravity or Copilot has no line for
 
 test("memory and the processor on one line; short memory and a full disk warn in words; the window has what the line leaves out", async () => {
   const machine = { ramTotal: 64 * GIB, ramAvailable: 24 * GIB, swapTotal: 8 * GIB, swapUsed: 2 * GIB, loadAverage: 6, cpuCores: 24, capturedAt: new Date().toISOString() };
-  system = { system: machine, viewer: null };
+  system = { system: machine, viewer: null, servicePriority: { viewer: { cpu: 1000, io: null }, agents: { cpu: 20, io: 100 }, warning: true } };
   const host = await mount();
   const memory = () => host.querySelector<HTMLElement>("[data-memory-line]")!;
   expect(memory().textContent).toContain(t("nav.memoryOf", { used: "40", total: "64" }));
   expect(memory().textContent).toContain("25%");
   expect(memory().dataset.memoryWarning).toBeUndefined();
   await click(memory());
-  expect(document.querySelector("[data-system-details]")!.textContent).toContain("2.0 GiB of 8.0 GiB");
+  const details = document.querySelector("[data-system-details]")!.textContent!;
+  expect(details).toContain("2.0 GiB of 8.0 GiB");
+  /* One word for the processor: the load, two weights and their warning say what the line says. */
+  expect(details.toLowerCase().split(t("nav.processor").toLowerCase()).length - 1).toBe(4);
+  expect(details).not.toContain(t("resources.cpu"));
   await act(async () => mounted!.root.unmount());
   mounted!.host.remove();
   mounted = null;

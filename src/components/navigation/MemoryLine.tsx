@@ -16,17 +16,17 @@ const GIB = 1024 ** 3;
 /** An amount in the line's own unit: whole from ten up, one decimal under it. */
 const amount = (bytes: number) => (bytes >= 10 * GIB ? String(Math.round(bytes / GIB)) : (bytes / GIB).toFixed(1));
 
-/** What the line leaves out, at the head of the cleanup window: swap, Delegatus's own memory, service weights and every pressure notice. */
+/** What the line leaves out, at the head of the cleanup window: swap, Delegatus's own memory, service weights and every pressure notice. The section holds the one side padding, the window heading's own. */
 function SystemDetails({ data, stale }: { data: ResourcesPayload; stale: string | null }) {
   const { t } = useLocale();
   const { system, viewer } = data;
   const facts: [string, string][] = [];
   if (system && system.swapTotal > 0) facts.push([t("resources.swap"), t("resources.usedOfTotalInWords", { used: fmtBytes(system.swapUsed), total: fmtBytes(system.swapTotal) })]);
-  if (system?.loadAverage !== undefined && system.cpuCores) facts.push([t("resources.cpu"), t("resources.cpuLoad", { load: system.loadAverage.toFixed(1), cores: system.cpuCores })]);
+  if (system?.loadAverage !== undefined && system.cpuCores) facts.push([t("nav.processor"), t("resources.cpuLoad", { load: system.loadAverage.toFixed(1), cores: system.cpuCores })]);
   if (viewer) facts.push([t("resources.viewer"), viewerAmount(viewer, t)]);
   return (
-    <section data-system-details="" className="border-b border-border pb-1 pt-1">
-      <dl className="px-3 pb-1.5 text-[11px] leading-[18px]">
+    <section data-system-details="" className="border-b border-border px-3 pb-1 pt-1">
+      <dl className="pb-1.5 text-[11px] leading-[18px]">
         {facts.map(([name, value]) => (
           <div key={name} className="flex items-baseline justify-between gap-3">
             <dt className="font-semibold text-primary">{name}</dt>
@@ -35,9 +35,9 @@ function SystemDetails({ data, stale }: { data: ResourcesPayload; stale: string 
         ))}
         {system ? <div className="text-right tabular-nums text-muted">{stale ?? t("resources.captured", { age: fmtAge(Date.parse(system.capturedAt) / 1000) })}</div> : null}
       </dl>
-      {data.servicePriority ? <div className="px-3 pb-2"><ServicePriorityLines priority={data.servicePriority} /></div> : null}
-      {data.memoryPressure ? <MemoryPressureLines pressure={data.memoryPressure} /> : null}
-      {data.diskPressure ? <DiskPressureNotice pressure={data.diskPressure} merged /> : null}
+      {data.servicePriority ? <div className="pb-2"><ServicePriorityLines priority={data.servicePriority} spelled /></div> : null}
+      {data.memoryPressure ? <MemoryPressureLines pressure={data.memoryPressure} inset="" /> : null}
+      {data.diskPressure ? <DiskPressureNotice pressure={data.diskPressure} merged inset="" /> : null}
     </section>
   );
 }

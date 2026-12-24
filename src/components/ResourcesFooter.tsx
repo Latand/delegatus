@@ -60,9 +60,10 @@ function MemoryRow({ label, usedPercent, color, note }: { label: string; usedPer
   );
 }
 
-export function ServicePriorityLines({ priority }: { priority: NonNullable<ResourcesPayload["servicePriority"]> }) {
+/** `spelled` writes the processor out, as the sidebar's memory line does. */
+export function ServicePriorityLines({ priority, spelled = false }: { priority: NonNullable<ResourcesPayload["servicePriority"]>; spelled?: boolean }) {
   const { t } = useLocale();
-  const weights = (values: typeof priority.viewer) => t("resources.priorityWeights", {
+  const weights = (values: typeof priority.viewer) => t(spelled ? "nav.priorityWeights" : "resources.priorityWeights", {
     cpu: values.cpu ?? t("resources.priorityMissing"),
     io: values.ioUnit === "bfq" ? `BFQ ${values.io}` : values.io ?? t("resources.priorityMissing"),
   });
@@ -70,7 +71,7 @@ export function ServicePriorityLines({ priority }: { priority: NonNullable<Resou
     <div className="space-y-0.5 text-[11px] leading-[14px] tabular-nums" data-service-priority>
       <div>{t(priority.agents ? "resources.priorityViewer" : "resources.priorityContainer")} · {weights(priority.viewer)}</div>
       {priority.agents && <div>{t("resources.priorityAgents")} · {weights(priority.agents)}</div>}
-      {priority.warning ? <div role="status" className="text-warning">{t(priority.agents ? "resources.priorityWarning" : "resources.priorityContainerWarning")}</div> : null}
+      {priority.warning ? <div role="status" className="text-warning">{priority.agents ? t(spelled ? "nav.priorityWarning" : "resources.priorityWarning") : t(spelled ? "nav.priorityContainerWarning" : "resources.priorityContainerWarning")}</div> : null}
     </div>
   );
 }
@@ -355,8 +356,9 @@ async function killSession(
 
 /** What the memory meters above do not say: how much `/tmp` holds, and,
     during a memory pressure episode, the crossed thresholds and the temp
-    cleanup that started. */
-export function MemoryPressureLines({ pressure }: { pressure: MemoryPressure }) {
+    cleanup that started. `inset` is the side padding; a caller with its own
+    edge passes none. */
+export function MemoryPressureLines({ pressure, inset = "px-3.5" }: { pressure: MemoryPressure; inset?: string }) {
   const { t } = useLocale();
   const tmp = pressure.tmp;
   /* A tmpfs `/tmp` is memory: it is read against its size, with a bar. */
@@ -373,7 +375,7 @@ export function MemoryPressureLines({ pressure }: { pressure: MemoryPressure }) 
   const color = pressure.episode && pressure.reasons.includes("tmp") ? "var(--color-warning)" : "var(--color-muted)";
   const state = pressure.episode ? "warning" : "ok";
   return (
-    <div role={warnings.length ? "status" : undefined} data-memory-pressure={state} className="px-3.5 pb-2 text-xs leading-relaxed">
+    <div role={warnings.length ? "status" : undefined} data-memory-pressure={state} className={`${inset} pb-2 text-xs leading-relaxed`}>
       <div title={hint}>
         {inMemory
           ? <MemoryRow label="/tmp" usedPercent={share} color={color} note={value} />
@@ -438,8 +440,9 @@ export function lowDiskVolumes(pressure: DiskPressure | null | undefined): DiskV
 }
 
 /** Low free space on a volume Delegatus writes to, while its episode lasts.
-    `merged` names a filesystem once, whatever paths of it were read. */
-export function DiskPressureNotice({ pressure, merged = false }: { pressure: DiskPressure; merged?: boolean }) {
+    `merged` names a filesystem once, whatever paths of it were read; `inset`
+    is the side padding. */
+export function DiskPressureNotice({ pressure, merged = false, inset = "px-3.5" }: { pressure: DiskPressure; merged?: boolean; inset?: string }) {
   const { t } = useLocale();
   const low = merged ? lowDiskVolumes(pressure) : pressure.volumes.filter((volume) => volume.level === "warning" || volume.level === "critical");
   if (!pressure.episode || low.length === 0) return null;
@@ -452,7 +455,7 @@ export function DiskPressureNotice({ pressure, merged = false }: { pressure: Dis
   const waiting = low.some((volume) => volume.level === "critical" && (volume.provisioning || volume.roles.includes("state")));
   const volumeText = (volume: DiskVolume) => `${volume.roles.map(role).join(" / ")}: ${t("resources.free", { amount: fmtBytes(volume.freeBytes ?? 0) })}`;
   return (
-    <div role="status" data-disk-pressure className="px-3.5 pb-2 text-xs leading-relaxed text-warning">
+    <div role="status" data-disk-pressure className={`${inset} pb-2 text-xs leading-relaxed text-warning`}>
       <strong className="block">{t("resources.diskLow")}</strong>
       {low.map((volume, index) => (
         <div key={`${index}:${volume.roles.join("/")}`}>{volumeText(volume)}</div>

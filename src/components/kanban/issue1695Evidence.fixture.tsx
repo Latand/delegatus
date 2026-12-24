@@ -6505,10 +6505,10 @@ createRoot(document.getElementById("root")!).render(location.pathname === "/year
     <div className="min-w-0 flex-1"><Viewer /></div>
   </div>
 ) : SCENARIO === "codex-callbacks" ? <CodexCallbacksScene /> : SCENARIO === "memory-profile" ? (new URLSearchParams(location.search).get("via") === "row" ? <><LearnedRulesRow project="garden" size="menu" /><LearnedRulesWindowHost /></> : <RulesWindow project={new URLSearchParams(location.search).get("project") ?? "garden"} projectNames={{ orchard: "Orchard" }} focusRule={new URLSearchParams(location.search).get("focus") ?? undefined} onClose={() => {}} />) : SCENARIO === "voice-panel" ? <VoicePanelScene /> : VOICE ? voiceCompanionScene() : diskDensity ? (
-  /* `full`: the phone's block; anything else: the sidebar's, alone at the foot of the window. */
+  /* `full`: the phone's block; anything else: the sidebar's, alone at the foot of a column as high as the window, because the block takes a share of that height. */
   diskDensity === "full"
     ? <div className="bg-panel" style={{ marginTop: "auto" }}><ResourcesFooter /></div>
-    : <div className="flex flex-col bg-card" style={{ width: 240, marginTop: "auto" }}><SystemBlock /></div>
+    : <div className="flex flex-col justify-end bg-card" style={{ width: 240, height: "100vh" }}><SystemBlock /></div>
 ) : SPEND === "pair" && params.has("narrowPair") ? (
   /* A narrow pointer preview exercises both interactive badges together.
      Touch devices use the Viewer's passive faces and task screen below. */
