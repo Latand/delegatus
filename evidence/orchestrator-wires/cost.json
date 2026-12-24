@@ -5,7 +5,7 @@
       "form": "desktop",
       "cards": 101,
       "links": 34,
-      "linksMs": 0.02399999976158142,
+      "linksMs": 0.021500000059604646,
       "wired": 12,
       "drawnWires": 2,
       "counts": [
@@ -13,35 +13,35 @@
       ],
       "scrollFrames": 30,
       "updates": 31,
-      "totalMs": 255.5,
-      "maxMs": 57.5,
+      "totalMs": 65.60000002384186,
+      "maxMs": 2.800000011920929,
       "rectReads": 1364,
       "wires": 3,
       "stubs": 1,
       "elements": 42,
-      "msPerUpdate": 8.241935483870968,
+      "msPerUpdate": 2.1161290330271565,
       "rectReadsPerUpdate": 44
     },
     {
       "form": "phone",
       "cards": 101,
       "links": 34,
-      "linksMs": 0.01550000011920929,
+      "linksMs": 0.037000000178813934,
       "wired": 12,
-      "drawnWires": 5,
+      "drawnWires": 3,
       "counts": [
-        "↓ +7"
+        "↓ +9"
       ],
       "scrollFrames": 30,
       "updates": 31,
-      "totalMs": 63.299999833106995,
-      "maxMs": 5.5,
-      "rectReads": 1023,
-      "wires": 6,
+      "totalMs": 54.500000178813934,
+      "maxMs": 3,
+      "rectReads": 1054,
+      "wires": 4,
       "stubs": 1,
-      "elements": 68,
-      "msPerUpdate": 2.0419354784873223,
-      "rectReadsPerUpdate": 33
+      "elements": 50,
+      "msPerUpdate": 1.7580645218972237,
+      "rectReadsPerUpdate": 34
     }
   ]
 }

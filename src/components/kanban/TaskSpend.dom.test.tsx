@@ -122,7 +122,7 @@ function SpendCard({ taskId }: { taskId: string }) {
   const summary = useTaskSpend(taskId);
   return (
     <article ref={ref} data-card={taskId}>
-      {summary?.providers.length ? <SpendTokens taskId={taskId} summary={summary} flap={flap} place="foot" /> : null}
+      {summary ? <SpendTokens taskId={taskId} summary={summary} flap={flap} place="foot" /> : null}
       {flap.open && summary ? <SpendFlap taskId={taskId} summary={summary} /> : null}
     </article>
   );

@@ -19352,29 +19352,26 @@ describe("task limit spend: token totals on the card and API prices behind them"
       env: { ...process.env, TMPDIR: "/dev/shm" } });
     const failures: string[] = [];
     const readings: unknown[] = [];
-    /* The marks of one card: each provider's engine and tokens, and how the line fits. */
-    const marksReading = (page: Page, selector: string) => page.evaluate((selector) => {
-      const host = document.querySelector<HTMLElement>(selector);
-      const spend = host?.querySelector<HTMLElement>(".spend");
+    /* The tokens on one phone card: a button that names the spend, whole on its card and clear of every other word. */
+    const marksReading = (page: Page, id: string) => page.evaluate((id) => {
+      const host = document.querySelector<HTMLElement>(`[data-phone-card="task:${id}"]`);
+      const spend = host?.querySelector<HTMLElement>("[data-spend]");
       if (!host || !spend) return null;
-      const box = (r: DOMRect) => ({ left: r.left, right: r.right, top: r.top, bottom: r.bottom });
-      const words = host.querySelector(".card-state-words");
-      const ranges: ReturnType<typeof box>[] = [];
-      if (words) { const range = document.createRange(); range.selectNodeContents(words); for (const r of range.getClientRects()) if (r.width > 0) ranges.push(box(r)); }
-      const own = box(spend.getBoundingClientRect());
-      const hit = (a: ReturnType<typeof box>, b: ReturnType<typeof box>) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
-      const cardBox = box((host.closest(".card, [data-phone-card]") ?? host).getBoundingClientRect());
+      const own = spend.getBoundingClientRect(), card = host.getBoundingClientRect();
+      const over: string[] = [];
+      const words = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+      for (let node = words.nextNode(); node; node = words.nextNode()) {
+        if (spend.contains(node) || !node.textContent?.trim() || node.parentElement?.closest(".sr-only")) continue;
+        const range = document.createRange(); range.selectNodeContents(node);
+        if ([...range.getClientRects()].some((r) => r.width > 0 && r.left < own.right - 0.5 && own.left < r.right - 0.5 && r.top < own.bottom - 0.5 && own.top < r.bottom - 0.5)) over.push(node.textContent.trim());
+      }
       return {
-        role: spend.getAttribute("role"), label: spend.getAttribute("aria-label"), hidden: spend.getAttribute("aria-hidden"),
-        providers: [...spend.querySelectorAll<HTMLElement>(".spend-p")].map((p) => ({
-          engine: p.dataset.engine, count: p.querySelector(".spend-n")?.textContent?.split(/\D/)[0],
-        })),
-        digits: /\d/.test(spend.textContent ?? ""),
-        overlapsWords: ranges.some((r) => hit(r, own)),
-        insideCard: own.left >= cardBox.left - 0.5 && own.right <= cardBox.right + 0.5 && own.top >= cardBox.top - 0.5 && own.bottom <= cardBox.bottom + 0.5,
-        own,
+        tag: spend.tagName, label: spend.getAttribute("aria-label"),
+        providers: [...spend.querySelectorAll<HTMLElement>("[data-engine]")].filter((part) => part.parentElement === spend).map((part) => [part.dataset.engine, part.textContent?.split(/\D/)[0]]),
+        over,
+        insideCard: own.left >= card.left - 0.5 && own.right <= card.right + 0.5 && own.top >= card.top - 0.5 && own.bottom <= card.bottom + 0.5,
       };
-    }, selector);
+    }, id);
     try {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of WIDTHS) {
         const label = `${lang}-${theme}-${width}`;
@@ -19383,21 +19380,18 @@ describe("task limit spend: token totals on the card and API prices behind them"
         try {
           for (const [tab, ids] of [["assigned", ["t-search", "t-export", "t-upload", "t-links", "t-disk"]], ["done", ["t-interrupt"]]] as const) {
             await page.locator(`[data-phone-kanban-tab="${tab}"]`).click();
-            await page.locator(`[data-phone-card="task:${ids[0]}"] .spend`).waitFor({ timeout: 30_000 });
-            if (tab === "assigned" && await page.locator(`[data-phone-card="task:${COUNTING}"] .spend`).count()) failures.push(`${label}: the still-counting task draws marks`);
+            await page.locator(`[data-phone-card="task:${ids[0]}"] [data-spend]`).waitFor({ timeout: 30_000 });
+            if (tab === "assigned" && await page.locator(`[data-phone-card="task:${COUNTING}"] [data-spend]`).count()) failures.push(`${label}: the still-counting task draws marks`);
             for (const id of ids) {
               const face = page.locator(`[data-phone-card="task:${id}"]`);
               await face.scrollIntoViewIfNeeded();
               await page.screenshot({ path: path.join(out, `${label}-${tab}-${id}.png`) });
-              const marks = await marksReading(page, `[data-phone-card="task:${id}"] .card-state`);
-              const faceLabel = await face.getAttribute("aria-label");
-              readings.push({ label, id, state: CASES[id].state, marks, faceLabel });
-              if (!marks) { failures.push(`${label} ${id}: no marks on the phone card`); continue; }
-              const got = marks.providers.map((p) => [p.engine, p.count]);
-              if (JSON.stringify(got) !== JSON.stringify(CASES[id].marks)) failures.push(`${label} ${id}: phone marks ${JSON.stringify(got)}`);
-              if (marks.role !== null || marks.hidden !== "true") failures.push(`${label} ${id}: the phone face's marks are not passive`);
-              if (marks.overlapsWords || !marks.insideCard || !marks.digits) failures.push(`${label} ${id}: phone marks ${JSON.stringify(marks)}`);
-              if (!faceLabel?.includes(translate(lang, "taskSpend.aria", { parts: "" }).trim())) failures.push(`${label} ${id}: the face's label does not read the spend: ${faceLabel}`);
+              const marks = await marksReading(page, id);
+              readings.push({ label, id, state: CASES[id].state, marks });
+              if (!marks) { failures.push(`${label} ${id}: no tokens on the phone card`); continue; }
+              if (JSON.stringify(marks.providers) !== JSON.stringify(CASES[id].marks)) failures.push(`${label} ${id}: phone tokens ${JSON.stringify(marks.providers)}`);
+              if (marks.over.length || !marks.insideCard) failures.push(`${label} ${id}: phone tokens ${JSON.stringify(marks)}`);
+              if (marks.tag !== "BUTTON" || !marks.label?.includes(translate(lang, "taskSpend.aria", { parts: "" }).trim())) failures.push(`${label} ${id}: the tokens' button does not name the spend: ${marks.label}`);
             }
           }
           /* The task screen covers two providers, a lower bound and an unreported plan. */
@@ -19476,7 +19470,7 @@ describe("task limit spend: token totals on the card and API prices behind them"
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=critic`, { width, height: width === 1000 ? 700 : 900 }, theme, lang, "reduce");
           try {
             await page.locator('[data-spend="t-search"]').waitFor({ state: "attached", timeout: 30_000 });
-            if (await page.locator(`${card("t-links")} .spend`).count()) failures.push(`${label}: a task whose tokens are unknown draws marks`);
+            if (await page.locator(`${card("t-links")} [data-spend]`).count()) failures.push(`${label}: a task whose tokens are unknown draws marks`);
             for (const [id, name] of Object.entries(STATES)) {
               const host = page.locator(card(id));
               if (!(await host.isVisible())) {
@@ -19534,8 +19528,8 @@ describe("task limit spend: token totals on the card and API prices behind them"
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=critic`, { width: 390, height: 844 }, theme, lang, "reduce", true);
         try {
           await page.locator('[data-phone-kanban-tab="assigned"]').click();
-          await page.locator('[data-phone-card="task:t-search"] .spend').waitFor({ timeout: 30_000 });
-          if (await page.locator('[data-phone-card="task:t-links"] .spend').count()) failures.push(`${label}: a task whose tokens are unknown draws marks on the phone`);
+          await page.locator('[data-phone-card="task:t-search"] [data-spend]').waitFor({ timeout: 30_000 });
+          if (await page.locator('[data-phone-card="task:t-links"] [data-spend]').count()) failures.push(`${label}: a task whose tokens are unknown draws marks on the phone`);
           for (const [tab, id] of [["assigned", "t-search"], ["assigned", "t-upload"], ["assigned", "t-export"], ["assigned", "t-disk"], ["done", "t-interrupt"]] as const) {
             await page.locator(`[data-phone-kanban-tab="${tab}"]`).click();
             await openPhoneTask(page, id);
@@ -22057,7 +22051,8 @@ describe("model glyphs in place of the stage dot", () => {
       const { glyphs, dots } = reading;
       if (!glyphs.length) failures.push(`${label}: no glyph was drawn`);
       for (const glyph of glyphs) {
-        const size = 14 * glyph.scale;
+        /* A phone card's chain draws its models a pixel smaller (boardCard.css). */
+        const size = (label.startsWith("phone-card-") ? 13 : 14) * glyph.scale;
         if (Math.abs(glyph.width - size) > 0.6 || Math.abs(glyph.height - size) > 0.6) failures.push(`${label}: ${glyph.kind} on ${glyph.stage} is ${glyph.width}×${glyph.height} px at scale ${glyph.scale}`);
         if (!glyph.inside) failures.push(`${label}: ${glyph.kind} on ${glyph.stage} sticks out of its ${glyph.host}`);
         if (glyph.live && motion && (!glyph.figure.length || glyph.halo !== "mg-halo")) failures.push(`${label}: running ${glyph.kind} does not move (${JSON.stringify([glyph.figure, glyph.halo])})`);
@@ -22321,7 +22316,7 @@ describe("model glyphs in place of the stage dot", () => {
           await phoneCard.waitFor({ timeout: 10_000 });
           await phoneCard.scrollIntoViewIfNeeded();
           await page.waitForTimeout(400);
-          await phoneCard.evaluate((element) => (element as HTMLElement).click());
+          await openPhoneTask(page, task);
           await page.waitForSelector("[data-phone-task-body] .pblock", { timeout: 10_000 });
           await page.evaluate(() => { for (const fold of document.querySelectorAll<HTMLElement>('[data-phone-task-body] [data-passed-fold][aria-expanded="false"]')) fold.click(); });
           await page.waitForTimeout(600);
@@ -34919,9 +34914,9 @@ describe("orchestrator wires after a seat action", () => {
         } finally { await context.close(); }
       }
       /* A hidden tab still reads the board: a dozen seat actions there leave one paused pulse on the wire,
-         the last one, and the hold's end takes it away. */
+         the last one, and the hold's end takes it away. The cards are closed, so both wired ones are in view. */
       {
-        const { context, page, pageErrors } = await open(browser, "desktop", "");
+        const { context, page, pageErrors } = await open(browser, "desktop", "&cards=closed");
         const hide = (hidden: boolean) => page.evaluate((hidden) => {
           Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
           Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (hidden ? "hidden" : "visible") });
@@ -35063,7 +35058,7 @@ describe("orchestrator wires after a seat action", () => {
     card.append(bar);
     const style = document.createElement("style");
     style.setAttribute("data-test-marker", "");
-    style.textContent = `[data-orchestrator-wires] :is(g[data-wire="${taskId}"], g[data-wire-end="${taskId}"]) .oa-port { fill: #ff0000 !important; stroke: #ff0000 !important; }`;
+    style.textContent = `[data-orchestrator-wires] :is(g[data-wire="${taskId}"], g[data-wire-end="${taskId}"]) .oa-port { fill: #ff00ff !important; stroke: #ff00ff !important; }`;
     document.head.append(style);
     const scroller = (phone ? card.closest<HTMLElement>("[data-phone-kanban-column]") : card.closest<HTMLElement>(".col-body"))!;
     /* Room to scroll the card up the whole column and back. */
@@ -35094,7 +35089,8 @@ describe("orchestrator wires after a seat action", () => {
         const at = (y * info.width + x) * info.channels;
         const [r, g, b] = [data[at]!, data[at + 1]!, data[at + 2]!];
         if (b > 180 && r < 70 && g < 70) found.bar.push([x, y]);
-        else if (r > 180 && g < 70 && b < 70) found.port.push([x, y]);
+        /* Magenta: a failed stage paints its own red dot at the card's edge. */
+        else if (r > 180 && g < 70 && b > 180) found.port.push([x, y]);
       }
     }
     const centre = (points: [number, number][]) => points.length < 3 ? null : {
@@ -35356,7 +35352,8 @@ describe("orchestrator wires after a seat action", () => {
               const box = card.getBoundingClientRect();
               const view = card.closest("[data-phone-kanban-column]")!.getBoundingClientRect();
               return {
-                focused: document.activeElement === card, inView: box.top >= view.top - 1 && box.bottom <= view.bottom + 1,
+                /* The card's title is its button, so the focus lands there. */
+                focused: document.activeElement === card.querySelector("[data-phone-card-title]"), inView: box.top >= view.top - 1 && box.bottom <= view.bottom + 1,
                 ring: [...document.querySelectorAll<SVGRectElement>("[data-orchestrator-wires] .oa-ring")].filter((ring) => ring.getAttribute("visibility") !== "hidden").length,
                 opened: !document.querySelector('[data-phone-kanban-column="assigned"]'),
               };
@@ -35440,7 +35437,8 @@ describe("orchestrator wires after a seat action", () => {
           expect(shown).toEqual(phone ? ["t-upload"] : ["t-onboarding", "t-upload"]);
           const tabs = await tabsTake(page, phone);
           runs.push({ form: name, frame: "tabs", wires: shown, tabs });
-          expect(tabs.length).toBe(4);
+          /* The phone has its Timeline tab beside the four columns. */
+          expect(tabs.length).toBe(phone ? 5 : 4);
           expect(tabs.filter((reading) => reading.lost > 0)).toEqual([]);
           if (!phone) {
             /* The board scrolled all the way right: the cards it carried out under its left edge have no wire. */

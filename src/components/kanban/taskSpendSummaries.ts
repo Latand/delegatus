@@ -99,11 +99,13 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-/** One task's spend, kept current while the caller is mounted; null until the Viewer has answered. */
+/** One task's spend, kept current while the caller is mounted; null until the Viewer has answered
+    and while no work of the task is counted yet. */
 export function useTaskSpend(taskId: string | null): TaskSpendSummary | null {
   useEffect(() => (taskId ? watch(taskId) : undefined), [taskId]);
   useSyncExternalStore(subscribe, () => version, () => 0);
-  return taskId ? summaries.get(taskId) ?? null : null;
+  const summary = taskId ? summaries.get(taskId) : undefined;
+  return summary?.providers.length ? summary : null;
 }
 
 /** Test seam: forget every summary and watcher. */

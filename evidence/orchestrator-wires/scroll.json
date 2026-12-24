@@ -8,12 +8,12 @@
       "lang": "en",
       "cpu": 4,
       "restGap": 19.5,
-      "samples": 304,
-      "measured": 209,
+      "samples": 339,
+      "measured": 202,
       "off": 0,
       "worst": 0.5,
       "byHow": {
-        "wheel": 46,
+        "wheel": 39,
         "touch": 0,
         "script": 161,
         "smooth": 2
@@ -24,16 +24,16 @@
       "placement": "side",
       "lang": "en",
       "sideways": 200,
-      "restX": -8,
+      "restX": -6,
       "across": [
-        -8,
-        -8,
-        -8,
-        -8,
-        -8,
-        -8,
-        -8,
-        -8
+        -6,
+        -6,
+        -6,
+        -6,
+        -6,
+        -6,
+        -6,
+        -6
       ]
     },
     {
@@ -42,15 +42,15 @@
       "lang": "uk",
       "cpu": 4,
       "restGap": 19.5,
-      "samples": 300,
-      "measured": 197,
+      "samples": 322,
+      "measured": 198,
       "off": 0,
-      "worst": 0,
+      "worst": 0.5,
       "byHow": {
-        "wheel": 44,
+        "wheel": 42,
         "touch": 0,
-        "script": 151,
-        "smooth": 2
+        "script": 155,
+        "smooth": 1
       }
     },
     {
@@ -58,16 +58,16 @@
       "placement": "top",
       "lang": "uk",
       "sideways": 196,
-      "restX": -8,
+      "restX": -6,
       "across": [
-        -8,
-        -8,
-        -8,
-        -8,
-        -8,
-        -8,
-        -8,
-        -8
+        -6,
+        -6,
+        -6,
+        -6,
+        -6,
+        -6,
+        -6,
+        -6
       ]
     },
     {
@@ -75,15 +75,15 @@
       "placement": "side",
       "lang": "en",
       "cpu": 4,
-      "restGap": 19,
-      "samples": 456,
-      "measured": 198,
+      "restGap": 17.5,
+      "samples": 401,
+      "measured": 217,
       "off": 0,
-      "worst": 1,
+      "worst": 0.5,
       "byHow": {
         "wheel": 0,
-        "touch": 32,
-        "script": 164,
+        "touch": 54,
+        "script": 161,
         "smooth": 2
       }
     },
@@ -92,16 +92,16 @@
       "placement": "side",
       "lang": "uk",
       "cpu": 4,
-      "restGap": 19,
-      "samples": 458,
-      "measured": 198,
+      "restGap": 17.5,
+      "samples": 391,
+      "measured": 206,
       "off": 0,
-      "worst": 1,
+      "worst": 0.5,
       "byHow": {
         "wheel": 0,
-        "touch": 32,
-        "script": 164,
-        "smooth": 2
+        "touch": 49,
+        "script": 156,
+        "smooth": 1
       }
     }
   ]

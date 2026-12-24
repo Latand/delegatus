@@ -94,7 +94,7 @@ function SpendLines({ summary }: { summary: TaskSpendSummary }) {
 /** The phone task screen's usage section: every engine and model, always open. */
 export function PhoneTaskSpend({ taskId, headingClass }: { taskId: string; headingClass: string }) {
   const summary = useTaskSpend(taskId);
-  if (!summary?.providers.length) return null;
+  if (!summary) return null;
   return (
     <section data-phone-task-spend={taskId} className="flex shrink-0 flex-col gap-2">
       <h2 className={`${headingClass} m-0`}><SpendTitle summary={summary} /></h2>
