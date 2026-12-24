@@ -11,9 +11,9 @@ describe("the conversation menu's layout", () => {
   test("every entry the board builds is kept, once, an unnamed one included", () => {
     const items = [act("full"), act("copyLink"), act("handoff"), sep, act("link"), act("unlink", { disabled: true }), act("addAgent"), sep, act("closeOnBoard"), sep, act("stopHost"), { type: "item", label: "nameless", onSelect: () => {} } as KanbanMenuItem];
     const layout = compactLayout("reader", items)!;
-    expect(names(layout.quick)).toEqual(["full", "copyLink", "link"]);
+    expect(names(layout.quick)).toEqual(["full", "copyLink", "link", "addAgent"]);
     /* Remove from the board is never an icon cell: there it read as the pane's own close. */
-    expect(names(layout.rows)).toEqual(["addAgent", "closeOnBoard"]);
+    expect(names(layout.rows)).toEqual(["closeOnBoard"]);
     expect(names(layout.more)).toEqual(["handoff", "unlink", "stopHost", "nameless"]);
   });
 

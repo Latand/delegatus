@@ -674,7 +674,7 @@ test("«Ask» on a full composer attaches nothing, says so, and does not leave t
 test("the opened phone task shows the full passive note beneath its description", () => {
   const note = { text: "Review is running. The route checks are next.", author: { kind: "agent" as const, conversationId: "conversation_fixture" }, updatedAt: iso(120) };
   const { host } = mount(taskPorts([]), noPipelinePorts, { ...theTask, note });
-  const line = q(host, "[data-task-note=full]");
+  const line = q(host, "[data-task-note]");
   expect(line?.textContent).toContain(note.text);
   expect(line?.querySelectorAll("button,input,textarea")).toHaveLength(0);
   expect(line?.querySelector("time")?.getAttribute("datetime")).toBe(note.updatedAt);

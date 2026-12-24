@@ -107,7 +107,7 @@ One column at a time, the same card stood up in it (`PhoneCard.tsx` over
 | Rename by click on the title | Card menu, "Rename", or F2. A press on the title or the body opens the card in place. |
 | Pin a column | Column ⋯, "Keep wide" |
 | Widen a column | Column ⋯, "Widen column" |
-| "+ Agent" on the face | Dropped from the card. The large window's ⋯ has "Another agent on this task"; a task with no conversation yet has no window, so its card menu has "Start an agent". On the phone it is on the task's screen. |
+| "+ Agent" on the face | Dropped from the card. The large window's ⋯ has it among its icons, "New agent"; a task with no conversation yet has no window, so its card menu has "Start an agent". On the phone it is on the task's screen. |
 | Move status | Card menu, "Move", never in the first group. Dragging the card works as before. |
 | Colour and icon pickers | Card menu, "Look" |
 | Priority, waiting reason | Card menu, "Move"; both are written out in the technical details |

@@ -18,10 +18,10 @@ export interface CompactLayout {
 }
 
 const isAction = (item: KanbanMenuItem): item is MenuAction => item.type === "item" || item.type === "radio" || item.type === "check";
-const QUICK = ["full", "copyLink", "link"];
+const QUICK = ["full", "copyLink", "link", "addAgent"];
 /* Taking a card off the board is a full row that says what it does: as an icon
    cell it sat under the pane's own close button and read as it. */
-const ROWS = ["addAgent", "closeOnBoard"];
+const ROWS = ["closeOnBoard"];
 
 /** The layout of one of the board's menus, or null where the menu stays the
     plain list: a pipeline's and a stage's (kept by the operator's word), and

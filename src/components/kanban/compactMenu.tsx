@@ -1,7 +1,7 @@
 "use client";
 
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronUp, Copy, ListPlus, Maximize2 } from "lucide-react";
+import { Bot, ChevronDown, ChevronUp, Copy, ListPlus, Maximize2 } from "lucide-react";
 
 import { BranchName } from "@/components/pipelines/BranchName";
 import { useLocale } from "@/lib/i18n";
@@ -15,8 +15,8 @@ import { KanbanMenu, useMenuDismiss, type KanbanMenuProps } from "./kanbanMenus"
    ones the board builds. No state of the menu is taller than 360 px. */
 
 /* The caption under an icon cell: the short form of the entry's own label. */
-const CELL_CAPTION = { full: "kanban.menu.cell.full", copyLink: "kanban.menu.cell.copyLink", link: "kanban.menu.cell.link" } as const;
-const CELL_ICON: Record<string, ReactNode> = { full: <Maximize2 aria-hidden />, copyLink: <Copy aria-hidden />, link: <ListPlus aria-hidden /> };
+const CELL_CAPTION = { full: "kanban.menu.cell.full", copyLink: "kanban.menu.cell.copyLink", link: "kanban.menu.cell.link", addAgent: "kanban.menu.cell.addAgent" } as const;
+const CELL_ICON: Record<string, ReactNode> = { full: <Maximize2 aria-hidden />, copyLink: <Copy aria-hidden />, link: <ListPlus aria-hidden />, addAgent: <Bot aria-hidden /> };
 
 function Row({ action, onPick }: { action: MenuAction; onPick: (action: MenuAction) => void }) {
   return (

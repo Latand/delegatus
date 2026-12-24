@@ -6131,6 +6131,7 @@ export const en = {
   "kanban.menu.cell.full": "Full pane",
   "kanban.menu.cell.copyLink": "Copy link",
   "kanban.menu.cell.link": "To task",
+  "kanban.menu.cell.addAgent": "New agent",
   "kanban.hiddenReceipt": "Hidden «{title}»",
   "kanban.hiddenReceiptWorking": { one: "Hidden «{title}» · {count} agent keeps working", other: "Hidden «{title}» · {count} agents keep working" },
   "kanban.hideFailed": "Couldn't hide «{title}»: {error}",

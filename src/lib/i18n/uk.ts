@@ -6055,6 +6055,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "kanban.menu.cell.full": "На все вікно",
   "kanban.menu.cell.copyLink": "Посилання",
   "kanban.menu.cell.link": "До задачі",
+  "kanban.menu.cell.addAgent": "Ще агент",
   "kanban.hiddenReceipt": "«{title}» сховано",
   "kanban.hiddenReceiptWorking": { one: "«{title}» сховано · {count} агент далі працює", few: "«{title}» сховано · {count} агенти далі працюють", many: "«{title}» сховано · {count} агентів далі працюють", other: "«{title}» сховано · {count} агентів далі працюють" },
   "kanban.hideFailed": "Не вдалося сховати «{title}»: {error}",

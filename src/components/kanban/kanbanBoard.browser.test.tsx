@@ -33799,9 +33799,9 @@ describe("disk warning destinations", () => {
                 document.dispatchEvent(new Event("visibilitychange"));
               }, detail);
               if (size.width < 640) await page.locator('[data-phone-kanban-tab="assigned"]').click();
-              /* The desktop card says it where the chain stands; the phone in the lane's own row. */
+              /* The card says it where the chain stands. */
               const phone = size.width < 640;
-              const reasonSelector = phone ? '[data-pipeline-reason="p-admitted"]' : '[data-full-chain="p-admitted"] [data-at="here"] .bc-say, [data-chain="p-admitted"] [data-chain-line] .bc-say';
+              const reasonSelector = phone ? '[data-phone-card] [data-chain="p-admitted"] [data-chain-line] .bc-say' : '[data-full-chain="p-admitted"] [data-at="here"] .bc-say, [data-chain="p-admitted"] [data-chain-line] .bc-say';
               const reason = page.locator(reasonSelector).first();
               await reason.waitFor({ state: "visible" });
               await reason.scrollIntoViewIfNeeded();
@@ -33824,7 +33824,7 @@ describe("disk warning destinations", () => {
                 document.dispatchEvent(new Event("visibilitychange"));
               });
               await page.waitForFunction(({ selector, said }) => !document.querySelector(selector)?.textContent?.includes(said), { selector: reasonSelector, said });
-              expect(await page.locator(phone ? '[data-pipeline="p-admitted"][data-lane-state="running"]' : '[data-kanban-board] .card[data-doing="run"]:has([data-full-chain="p-admitted"], [data-chain="p-admitted"])').count()).toBeGreaterThan(0);
+              expect(await page.locator(phone ? '[data-phone-card][data-doing="run"]:has([data-chain="p-admitted"])' : '[data-kanban-board] .card[data-doing="run"]:has([data-full-chain="p-admitted"], [data-chain="p-admitted"])').count()).toBeGreaterThan(0);
               expect(pageErrors).toEqual([]);
               await page.screenshot({ path: path.join(out, frame + "-recovered.png") });
               readings.push({ frame, waiting: detail, recovered: true, ...geometry });
@@ -34161,9 +34161,8 @@ describe("queued hold kinds on the card", () => {
               await page.locator('[data-seat-collapse][aria-expanded="false"]').waitFor();
             }
           }
-          /* The desktop card's state line, and the phone card's motion line: the same words, joined with a comma and a dot. */
-          const says = (id: string) => page.locator(`${selector(id)} ${phone ? ".motion-line" : "[data-card-line] .bc-say"}`);
-          const joint = phone ? " ·" : ",";
+          const says = (id: string) => page.locator(`${selector(id)} [data-card-line] .bc-say`);
+          const joint = ",";
           const lines: Record<string, string> = {};
           for (const id of ["hold-slot", "hold-slot-note", "hold-resource-note", "hold-resource"]) {
             const line = says(id);
@@ -48439,7 +48438,7 @@ describe("MCP engine refusal card", () => {
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-card.png`) });
           if (width === 390) {
             expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(true);
-            await node.tap();
+            await openPhoneTask(page, "t-tick-notice");
             await page.locator('[data-phone-task-description]').tap();
             node = page.locator('[data-phone-task-editor="description"] textarea');
           } else {
@@ -51064,9 +51063,10 @@ describe("the model mark says what a stage runs on next", () => {
     const readings: unknown[] = [];
     const summary: unknown[] = [];
     const failures: string[] = [];
-    const phone = (id: string) => `[data-phone-card="task:${id}"]`;
+    /* The phone's card names a stage in words; the marks stand on its task's screen. */
+    const lane = '[data-phone-task-body="t-engine"] [data-phone-task-lane]';
     /* Each width at the density a mark blurs at (1) and the one most screens draw (2). */
-    const surfaces = ([1, 2] as const).map((dpr) => ({ name: `phone-390-${dpr}x`, viewport: { width: 390, height: 844 }, touch: true, dpr, query: "", card: phone }));
+    const surfaces = ([1, 2] as const).map((dpr) => ({ name: `phone-390-${dpr}x`, viewport: { width: 390, height: 844 }, touch: true, dpr, query: "" }));
     /* What a pill draws: its own glyph, and the next mark with its glyph (or the
        engine mark of a model with none) and its arrow, all inside the pill's box. */
     const readPill = (page: Page, selector: string) => page.evaluate((target) => {
@@ -51104,10 +51104,17 @@ describe("the model mark says what a stage runs on next", () => {
         const tag = `${surface.name} ${lang} ${scheme}`;
         const { page, context } = await openFixture(browser, `${server.base}?scenario=engine-next&lang=${lang}${surface.query}`, surface.viewport, scheme, lang, "reduce", surface.touch, surface.dpr);
         try {
-          const card = page.locator(surface.card("t-engine"));
+          const paused = page.locator('[data-phone-card="task:t-engine-paused"]');
+          await paused.waitFor({ timeout: 60_000 });
+          await paused.scrollIntoViewIfNeeded();
+          const motion = { key: await paused.getAttribute("data-doing"), text: (await paused.locator("[data-chain-line]").first().textContent()) ?? "" };
+          if (motion.key !== "pause" || await paused.locator('[data-doing="run"]').count()) failures.push(`${tag}: the paused lane reads ${JSON.stringify(motion)}`);
+          await paused.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-3-paused.png`) });
+          await openPhoneTask(page, "t-engine");
+          const card = page.locator(lane).first();
           await card.waitFor({ timeout: 60_000 });
           await card.scrollIntoViewIfNeeded();
-          const pill = (stageId: string) => `${surface.card("t-engine")} .pb-pill[data-stage="${stageId}"]`;
+          const pill = (stageId: string) => `${lane} .pb-pill[data-stage="${stageId}"]`;
           await page.locator(pill("verify")).waitFor();
           const before = { build: await readPill(page, pill("build")), verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
           if (before.build?.next) failures.push(`${tag}: before, Build reads ${JSON.stringify(before.build)}`);
@@ -51135,16 +51142,6 @@ describe("the model mark says what a stage runs on next", () => {
           /* The phone can fold a later stage into «+1»; where Merge is drawn it draws Opus. */
           if (after.merge && (after.merge.glyph !== "opus" || after.merge.next)) failures.push(`${tag}: after, Merge reads ${JSON.stringify(after.merge)}`);
           await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-2-after.png`) });
-
-          const paused = page.locator(surface.card("t-engine-paused"));
-          await paused.scrollIntoViewIfNeeded();
-          const motion = await paused.evaluate((element) => {
-            const line = element.querySelector<HTMLElement>("[data-motion]");
-            return { key: line?.dataset.motion ?? null, text: line?.textContent ?? "", card: element.textContent ?? "" };
-          });
-          const workingWord = translate(lang, "kanban.motion.workingN", { count: 1 });
-          if (motion.key === "working" || motion.card.includes(workingWord)) failures.push(`${tag}: the paused lane reads ${JSON.stringify({ key: motion.key, text: motion.text })}`);
-          await paused.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-3-paused.png`) });
 
           readings.push({ surface: surface.name, dpr: surface.dpr, lang, scheme, before, after, paused: { key: motion.key, text: motion.text } });
           summary.push({

@@ -3,28 +3,18 @@
     "desktop-1440-en": {
       "closed": {
         "wall": {
-          "height": 277,
+          "height": 539,
           "rows": 0,
           "lines": 1,
           "lineText": "+24 conversations outside this board · Open list",
           "listed": 0,
           "sectionOpen": false,
-          "head": "Past attempts · 9",
-          "attempts": [
-            "p-wall:fix:attempt:1",
-            "p-wall:verify:attempt:1",
-            "p-wall:fix:attempt:2",
-            "p-wall:build:attempt:1",
-            "p-wall:verify:attempt:2",
-            "p-wall:fix:attempt:3",
-            "p-wall:build:attempt:2",
-            "p-wall:verify:attempt:3",
-            "p-wall:build:attempt:3"
-          ],
+          "head": "Conversations outside this board · 24",
+          "attempts": [],
           "lineVisible": false
         },
         "only": {
-          "height": 139,
+          "height": 266,
           "rows": 0,
           "lines": 1,
           "lineText": "+12 conversations outside this board · Open list",
@@ -36,45 +26,25 @@
         }
       },
       "sectionOpen": {
-        "height": 720,
+        "height": 565,
         "rows": 0,
         "lines": 1,
         "lineText": "+24 conversations outside this board · Open list",
         "listed": 0,
         "sectionOpen": true,
-        "head": "Past attempts · 9",
-        "attempts": [
-          "p-wall:fix:attempt:1",
-          "p-wall:verify:attempt:1",
-          "p-wall:fix:attempt:2",
-          "p-wall:build:attempt:1",
-          "p-wall:verify:attempt:2",
-          "p-wall:fix:attempt:3",
-          "p-wall:build:attempt:2",
-          "p-wall:verify:attempt:3",
-          "p-wall:build:attempt:3"
-        ],
+        "head": "Conversations outside this board · 24",
+        "attempts": [],
         "lineVisible": true
       },
       "listOpen": {
-        "height": 884,
+        "height": 729,
         "rows": 0,
         "lines": 1,
         "lineText": "+24 conversations outside this board · Hide list",
         "listed": 24,
         "sectionOpen": true,
-        "head": "Past attempts · 9",
-        "attempts": [
-          "p-wall:fix:attempt:1",
-          "p-wall:verify:attempt:1",
-          "p-wall:fix:attempt:2",
-          "p-wall:build:attempt:1",
-          "p-wall:verify:attempt:2",
-          "p-wall:fix:attempt:3",
-          "p-wall:build:attempt:2",
-          "p-wall:verify:attempt:3",
-          "p-wall:build:attempt:3"
-        ],
+        "head": "Conversations outside this board · 24",
+        "attempts": [],
         "lineVisible": true
       },
       "hash": "#c=conversation_wall-5"
@@ -84,48 +54,34 @@
         "closed": {
           "rows": 0,
           "sectionPresent": true,
-          "head": "Past attempts · 9",
+          "head": "Conversations outside this board · 24",
           "lines": 0,
           "lineText": "",
           "attempts": [],
+          "timeline": 7,
+          "hiddenInTimeline": 2,
           "pageHeight": 844
         },
         "opened": {
           "rows": 0,
           "sectionPresent": true,
-          "head": "Past attempts · 9",
+          "head": "Conversations outside this board · 24",
           "lines": 1,
           "lineText": "+24 conversations outside this board · Open list",
-          "attempts": [
-            "p-wall:fix:attempt:1",
-            "p-wall:verify:attempt:1",
-            "p-wall:fix:attempt:2",
-            "p-wall:build:attempt:1",
-            "p-wall:verify:attempt:2",
-            "p-wall:fix:attempt:3",
-            "p-wall:build:attempt:2",
-            "p-wall:verify:attempt:3",
-            "p-wall:build:attempt:3"
-          ],
+          "attempts": [],
+          "timeline": 7,
+          "hiddenInTimeline": 2,
           "pageHeight": 844
         },
         "listed": {
           "rows": 24,
           "sectionPresent": true,
-          "head": "Past attempts · 9",
+          "head": "Conversations outside this board · 24",
           "lines": 1,
           "lineText": "+24 conversations outside this board · Hide list",
-          "attempts": [
-            "p-wall:fix:attempt:1",
-            "p-wall:verify:attempt:1",
-            "p-wall:fix:attempt:2",
-            "p-wall:build:attempt:1",
-            "p-wall:verify:attempt:2",
-            "p-wall:fix:attempt:3",
-            "p-wall:build:attempt:2",
-            "p-wall:verify:attempt:3",
-            "p-wall:build:attempt:3"
-          ],
+          "attempts": [],
+          "timeline": 7,
+          "hiddenInTimeline": 2,
           "pageHeight": 844
         },
         "hash": "#c=conversation_wall-5"
@@ -138,6 +94,8 @@
           "lines": 0,
           "lineText": "",
           "attempts": [],
+          "timeline": 0,
+          "hiddenInTimeline": 0,
           "pageHeight": 844
         },
         "opened": {
@@ -147,6 +105,8 @@
           "lines": 1,
           "lineText": "+12 conversations outside this board · Open list",
           "attempts": [],
+          "timeline": 0,
+          "hiddenInTimeline": 0,
           "pageHeight": 844
         },
         "listed": {
@@ -156,6 +116,8 @@
           "lines": 1,
           "lineText": "+12 conversations outside this board · Hide list",
           "attempts": [],
+          "timeline": 0,
+          "hiddenInTimeline": 0,
           "pageHeight": 844
         },
         "hash": null
@@ -164,28 +126,18 @@
     "desktop-1440-uk": {
       "closed": {
         "wall": {
-          "height": 307,
+          "height": 557,
           "rows": 0,
           "lines": 1,
           "lineText": "+24 розмови поза дошкою · Відкрити список",
           "listed": 0,
           "sectionOpen": false,
-          "head": "Попередні спроби · 9",
-          "attempts": [
-            "p-wall:fix:attempt:1",
-            "p-wall:verify:attempt:1",
-            "p-wall:fix:attempt:2",
-            "p-wall:build:attempt:1",
-            "p-wall:verify:attempt:2",
-            "p-wall:fix:attempt:3",
-            "p-wall:build:attempt:2",
-            "p-wall:verify:attempt:3",
-            "p-wall:build:attempt:3"
-          ],
+          "head": "Розмови поза цією дошкою · 24",
+          "attempts": [],
           "lineVisible": false
         },
         "only": {
-          "height": 139,
+          "height": 300,
           "rows": 0,
           "lines": 1,
           "lineText": "+12 розмов поза дошкою · Відкрити список",
@@ -197,45 +149,25 @@
         }
       },
       "sectionOpen": {
-        "height": 750,
+        "height": 583,
         "rows": 0,
         "lines": 1,
         "lineText": "+24 розмови поза дошкою · Відкрити список",
         "listed": 0,
         "sectionOpen": true,
-        "head": "Попередні спроби · 9",
-        "attempts": [
-          "p-wall:fix:attempt:1",
-          "p-wall:verify:attempt:1",
-          "p-wall:fix:attempt:2",
-          "p-wall:build:attempt:1",
-          "p-wall:verify:attempt:2",
-          "p-wall:fix:attempt:3",
-          "p-wall:build:attempt:2",
-          "p-wall:verify:attempt:3",
-          "p-wall:build:attempt:3"
-        ],
+        "head": "Розмови поза цією дошкою · 24",
+        "attempts": [],
         "lineVisible": true
       },
       "listOpen": {
-        "height": 914,
+        "height": 747,
         "rows": 0,
         "lines": 1,
         "lineText": "+24 розмови поза дошкою · Сховати список",
         "listed": 24,
         "sectionOpen": true,
-        "head": "Попередні спроби · 9",
-        "attempts": [
-          "p-wall:fix:attempt:1",
-          "p-wall:verify:attempt:1",
-          "p-wall:fix:attempt:2",
-          "p-wall:build:attempt:1",
-          "p-wall:verify:attempt:2",
-          "p-wall:fix:attempt:3",
-          "p-wall:build:attempt:2",
-          "p-wall:verify:attempt:3",
-          "p-wall:build:attempt:3"
-        ],
+        "head": "Розмови поза цією дошкою · 24",
+        "attempts": [],
         "lineVisible": true
       },
       "hash": "#c=conversation_wall-5"
@@ -245,48 +177,34 @@
         "closed": {
           "rows": 0,
           "sectionPresent": true,
-          "head": "Попередні спроби · 9",
+          "head": "Розмови поза цією дошкою · 24",
           "lines": 0,
           "lineText": "",
           "attempts": [],
+          "timeline": 7,
+          "hiddenInTimeline": 2,
           "pageHeight": 844
         },
         "opened": {
           "rows": 0,
           "sectionPresent": true,
-          "head": "Попередні спроби · 9",
+          "head": "Розмови поза цією дошкою · 24",
           "lines": 1,
           "lineText": "+24 розмови поза дошкою · Відкрити список",
-          "attempts": [
-            "p-wall:fix:attempt:1",
-            "p-wall:verify:attempt:1",
-            "p-wall:fix:attempt:2",
-            "p-wall:build:attempt:1",
-            "p-wall:verify:attempt:2",
-            "p-wall:fix:attempt:3",
-            "p-wall:build:attempt:2",
-            "p-wall:verify:attempt:3",
-            "p-wall:build:attempt:3"
-          ],
+          "attempts": [],
+          "timeline": 7,
+          "hiddenInTimeline": 2,
           "pageHeight": 844
         },
         "listed": {
           "rows": 24,
           "sectionPresent": true,
-          "head": "Попередні спроби · 9",
+          "head": "Розмови поза цією дошкою · 24",
           "lines": 1,
           "lineText": "+24 розмови поза дошкою · Сховати список",
-          "attempts": [
-            "p-wall:fix:attempt:1",
-            "p-wall:verify:attempt:1",
-            "p-wall:fix:attempt:2",
-            "p-wall:build:attempt:1",
-            "p-wall:verify:attempt:2",
-            "p-wall:fix:attempt:3",
-            "p-wall:build:attempt:2",
-            "p-wall:verify:attempt:3",
-            "p-wall:build:attempt:3"
-          ],
+          "attempts": [],
+          "timeline": 7,
+          "hiddenInTimeline": 2,
           "pageHeight": 844
         },
         "hash": "#c=conversation_wall-5"
@@ -299,6 +217,8 @@
           "lines": 0,
           "lineText": "",
           "attempts": [],
+          "timeline": 0,
+          "hiddenInTimeline": 0,
           "pageHeight": 844
         },
         "opened": {
@@ -308,6 +228,8 @@
           "lines": 1,
           "lineText": "+12 розмов поза дошкою · Відкрити список",
           "attempts": [],
+          "timeline": 0,
+          "hiddenInTimeline": 0,
           "pageHeight": 844
         },
         "listed": {
@@ -317,6 +239,8 @@
           "lines": 1,
           "lineText": "+12 розмов поза дошкою · Сховати список",
           "attempts": [],
+          "timeline": 0,
+          "hiddenInTimeline": 0,
           "pageHeight": 844
         },
         "hash": null
