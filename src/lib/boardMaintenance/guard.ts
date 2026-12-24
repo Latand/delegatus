@@ -64,7 +64,7 @@ export function retiredSeatTask(
   });
 }
 /** Input contains fresh work evidence, re-read at the task mutation boundary. */
-export function maintainerTaskWriteRefusal(input: { caller: MaintainerCaller; args: Record<string, unknown>; task?: BoardTask; create?: boolean; openPipeline?: string; liveAgent?: string; retiredSeat?: boolean }): MaintenanceRefusal | null {
+export function maintainerTaskWriteRefusal(input: { caller: MaintainerCaller; args: Record<string, unknown>; task?: BoardTask; create?: boolean; openPipeline?: string; liveAgent?: string; unresolved?: string; retiredSeat?: boolean }): MaintenanceRefusal | null {
   const { caller, args, task } = input;
   const refuse = (code: string, error: string, field?: string) => ({ code, error, field });
   if (caller.endedScheduledRun || caller.run && !maintenanceRunIsLive(caller.run)) return refuse("maintainer_run_ended", "This maintenance run has ended; Delegatus accepts no more board writes from it.");
@@ -79,14 +79,17 @@ export function maintainerTaskWriteRefusal(input: { caller: MaintainerCaller; ar
   if (args.status === "blocked" || operatorHold) {
     return refuse("maintainer_park_refused", "A maintenance run cannot park a task in Waiting. Report an operator decision as an attention line and hand resumable work to the seat.", args.status === "blocked" ? "status" : "hold.kind");
   }
-  const retiring = input.retiredSeat && (args.status ?? task?.status) === "done" && !input.openPipeline && !input.liveAgent;
+  const retiring = input.retiredSeat && (args.status ?? task?.status) === "done" && !input.openPipeline && !input.liveAgent && !input.unresolved;
   const deleting = ["removeLine", "detachLinks", "assignments", "groupHidden", "origin", "sources", "workLinks"].find(field => args[field] !== undefined)
     ?? (!input.create && ["placement", "beforeTaskId", "afterTaskId"].find(field => args[field] !== undefined))
     ?? (args.board === "hidden" && !input.create && !retiring ? "board" : args.hide === true && !retiring ? "hide" : args.details === null || typeof args.details === "string" && args.details.trim() === "" ? "details" : undefined);
   if (deleting) return refuse("maintainer_delete_refused", `A maintenance run deletes nothing and takes nothing off the board; ${deleting} was refused. Use appendLine or replaceLine, or put it on your attention list.`, deleting);
   const created = caller.run?.log.changes.some(c => c.tool === "create_task" && c.taskId === task?.id);
   if (!input.create && typeof args.details === "string" && !created) return refuse("maintainer_details_overwrite_refused", "details as a whole field would replace what the task holds. Send appendLine or replaceLine.", "details");
-  if (args.status === "done" && (input.openPipeline || input.liveAgent)) return refuse("maintainer_done_refused", `Task ${task?.id} has ${input.openPipeline ? `an open pipeline ${input.openPipeline}` : `a live agent ${input.liveAgent}`}. A maintenance run never marks such a task done; correct only a plainly wrong status, or put it on your attention list.`, "status");
+  const blocker = input.openPipeline ? `an open pipeline ${input.openPipeline}`
+    : input.liveAgent ? `a live agent ${input.liveAgent}`
+    : input.unresolved ? `unresolved evidence for ${input.unresolved}` : null;
+  if (args.status === "done" && blocker) return refuse("maintainer_done_refused", `Task ${task?.id} has ${blocker}. Leave it open and put it on your attention list.`, "status");
   if (args.replaceLine && (typeof (args.replaceLine as { text?: unknown }).text !== "string" || !(args.replaceLine as { text: string }).text.trim())) return refuse("maintainer_delete_refused", "An empty replacement deletes a details line. Use a nonempty replacement.", "replaceLine");
   return null;
 }
