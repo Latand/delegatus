@@ -52,7 +52,7 @@ import { resolveSendReceipt, SEND_LOST_REASON, sendReceiptFor, type SendReceipt 
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
 import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, unstartedStageLaunchRefusal } from "./interruptedLaunch";
 import { stageRepairDelivery } from "./repairDelivery";
-import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
+import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, INTERRUPTED_PUBLICATION_NOT_LANDED, notLandedPublicationPark, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
 import type { RuntimeSwitchDelivery } from "./runtimeSwitch";
 import type { PipelineAccountHold, PipelineRuntimeSwitch } from "./types";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
@@ -5925,10 +5925,14 @@ function passedStagePublicationPark(pipeline: Pipeline, attempt: PipelineStageAt
   const detail = pipeline.stateDetail;
   // Older engines passed the accepted attempt to park() on HEAD verification
   // failure, so its pass verdict survived with a needs_decision state.
+  // Remote reconciliation replaces a publication park with its not-landed
+  // result. A takeover then retires that operation for a new epoch, so the
+  // text alone remains to say the passed stage still awaits publication.
   return pipeline.cursor?.state === "committing" && attempt !== null && stageHeadAccepted(attempt)
     && (detail?.startsWith("publishing the passed stage:") === true
       || ((attempt.state === "passed" || attempt.state === "needs_decision") && (detail?.startsWith("the worktree moved to ") === true
-        || detail?.startsWith("the accepted head cannot be verified before completion:") === true)));
+        || detail?.startsWith("the accepted head cannot be verified before completion:") === true
+        || notLandedPublicationPark(detail))));
 }
 
 const CUSTODY_ACCEPTANCE_RECOVERY = "To accept the stage's own work without a new lane, review the lane head, then call pipeline_action publish with acceptedSha set to that clean worktree HEAD (the lane's creator, its project's seat or the operator); resolve-decision instead continues in a fresh attempt.";
@@ -16160,7 +16164,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         if (operation?.state === "settled" && operation.result?.ok === false
           && operation.sha === pipeline.lastPassedCommit && operation.epoch === pipeline.delivery?.epoch
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery!.target, active: true }))
-          && (operation.result.outcome === "not-landed" || operation.result.error === "interrupted publication did not leave its accepted head on the remote")
+          && (operation.result.outcome === "not-landed" || operation.result.error === INTERRUPTED_PUBLICATION_NOT_LANDED)
           // A passed stage's own retry counts this failure and waits its turn.
           && pipeline.state === "running" && !(passed && awaitingPassedPublication(pipeline))) {
           recordSettledPublicationFailure(pipeline, passed, lanePorts);
