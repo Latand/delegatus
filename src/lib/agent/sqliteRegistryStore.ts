@@ -3550,6 +3550,26 @@ export class SqliteAgentRegistryStore {
     return statement.get(...collections)?.seq ?? 0;
   }
 
+  /** The journal position of the newest change that is neither in `ignored`
+      nor the revision row every transaction rewrites, or null without a journal.
+      A reader names what it never reads, so a collection added later counts.
+      Each call walks only the journal written since the one before it. */
+  latestChangeOutside(ignored: readonly RowCollection[]): number | null {
+    if (!this.changesReady) return null;
+    const key = ignored.join(), held = this.changesOutside.get(key) ?? { through: 0, latest: 0 };
+    const { first, last } = this.db.query<{ first: number; last: number }, []>(`SELECT (SELECT COALESCE(MIN(seq),0) FROM registry_changes) AS first,
+      (SELECT COALESCE(MAX(seq),0) FROM registry_changes) AS last`).get()!;
+    if (last === held.through) return held.latest;
+    // Rows trimmed before this reader saw them could have been anything.
+    const unseen = last < held.through || first > held.through + 1;
+    const latest = unseen ? last : this.db.query<{ seq: number | null }, (string | number)[]>(`SELECT MAX(seq) AS seq FROM registry_changes
+      WHERE seq>? AND seq<=? AND NOT (collection='meta' AND row_key='revision')${ignored.map(() => " AND collection<>?").join("")}`)
+      .get(held.through, last, ...ignored)?.seq ?? held.latest;
+    this.changesOutside.set(key, { through: last, latest });
+    return latest;
+  }
+  private readonly changesOutside = new Map<string, { through: number; latest: number }>();
+
   /** A monotone cursor for delivery compaction; unrelated registry rows do not
       make the expensive pass run again. */
   deliveryCompactionChangeId(): number {

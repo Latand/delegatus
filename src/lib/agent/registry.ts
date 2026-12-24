@@ -6825,6 +6825,13 @@ export class AgentRegistry {
     catch { return null; }
   }
 
+  /** The journal position of the newest change outside `ignored`, or null when
+      this registry keeps no journal (JSON mode). */
+  latestChangeOutside(ignored: readonly import("./sqliteRegistryStore").RowCollection[]): number | null {
+    try { return this.sqliteStore?.latestChangeOutside(ignored) ?? null; }
+    catch { return null; }
+  }
+
   storageDiagnostics(): AgentRegistryStorageDiagnostics {
     const revision = this.sqliteStore?.revision() ?? null;
     const mirrorRevision = this.currentMirrorRevision();
