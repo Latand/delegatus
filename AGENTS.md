@@ -105,6 +105,7 @@ It copies current inputs, shares installed dependencies, isolates state and
 removes the export after that command and its owned descendants finish. Reuse
 this procedure for repeated builds and focused checks; leave retained evidence
 in `LLV_EVIDENCE_DIR` and avoid accumulating a new full checkout per retry.
+A direct `next build` or `bun run build` gets the production Viewer build environment; every other command, including a build inside `bash -c`, gets `NODE_ENV=test`.
 
 When the stage brief calls for standalone full types, run
 `bun scripts/local-gate.ts check-step types` from the candidate checkout.
