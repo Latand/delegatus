@@ -140,13 +140,13 @@ function walk(fmt: Fmt, lines: string[], page: number, showSvc: boolean, live = 
   const config = { engine: fmt, fmt, showSvc, lineFilter: "" } as const;
   let start = Math.max(0, lines.length - page);
   const session = createFeedSession(config);
-  session.feed(lines.slice(start), start, live);
+  session.feed(lines.slice(start), start);
   let steps = 0;
   while (start > 0) {
     start = Math.max(0, start - page);
     const window = lines.slice(start);
-    const joined = session.feed(window, start, live);
-    const whole = createFeedSession(config).feed(window, start, live);
+    const joined = session.feed(window, start);
+    const whole = createFeedSession(config).feed(window, start);
     expect(shape(joined)).toEqual(shape(whole));
     steps += 1;
   }
@@ -189,10 +189,10 @@ describe("older history joins the window without parsing it again", () => {
     const config = { engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" } as const;
     const start = 200;
     const session = createFeedSession(config);
-    const before = session.feed(lines.slice(start), start, false);
-    const after = session.feed(lines.slice(start - 30), start - 30, false);
+    const before = session.feed(lines.slice(start), start);
+    const after = session.feed(lines.slice(start - 30), start - 30);
     expect(feedJoinStats(session).joined).toBe(1);
-    const tail = before.items.slice(-25).filter((entry) => entry.item.kind !== "cmd-group");
+    const tail = before.items.slice(-25);
     expect(tail.length).toBeGreaterThan(5);
     for (const entry of tail) {
       const kept = after.items.find((candidate) => candidate.key === entry.key);
@@ -200,7 +200,7 @@ describe("older history joins the window without parsing it again", () => {
       expect(kept!.item).toBe(entry.item);
     }
     /* A re-parse of the same lines hands every row the key it had. */
-    const whole = createFeedSession(config).feed(lines.slice(start - 30), start - 30, false);
+    const whole = createFeedSession(config).feed(lines.slice(start - 30), start - 30);
     expect(after.items.map((entry) => entry.key)).toEqual(whole.items.map((entry) => entry.key));
   });
 
@@ -209,12 +209,12 @@ describe("older history joins the window without parsing it again", () => {
     const config = { engine: "claude", fmt: "claude", showSvc: true, lineFilter: "" } as const;
     const session = createFeedSession(config);
     const start = lines.length - 90;
-    session.feed(lines.slice(start, lines.length - 12), start, true);
-    session.feed(lines.slice(start - 20, lines.length - 12), start - 20, true);
+    session.feed(lines.slice(start, lines.length - 12), start);
+    session.feed(lines.slice(start - 20, lines.length - 12), start - 20);
     expect(feedJoinStats(session).joined).toBe(1);
     for (let end = lines.length - 11; end <= lines.length; end += 1) {
-      const incremental = session.feed(lines.slice(start - 20, end), start - 20, true);
-      expect(shape(incremental)).toEqual(shape(createFeedSession(config).feed(lines.slice(start - 20, end), start - 20, true)));
+      const incremental = session.feed(lines.slice(start - 20, end), start - 20);
+      expect(shape(incremental)).toEqual(shape(createFeedSession(config).feed(lines.slice(start - 20, end), start - 20)));
     }
   });
 
@@ -223,10 +223,10 @@ describe("older history joins the window without parsing it again", () => {
     const config = { engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" } as const;
     const session = createFeedSession(config);
     const start = lines.length - 60;
-    session.feed(lines.slice(start, lines.length - 5), start, true);
-    const grown = session.feed(lines.slice(start - 25), start - 25, true);
+    session.feed(lines.slice(start, lines.length - 5), start);
+    const grown = session.feed(lines.slice(start - 25), start - 25);
     expect(feedJoinStats(session).joined).toBe(1);
-    expect(shape(grown)).toEqual(shape(createFeedSession(config).feed(lines.slice(start - 25), start - 25, true)));
+    expect(shape(grown)).toEqual(shape(createFeedSession(config).feed(lines.slice(start - 25), start - 25)));
   });
 
   test("a result whose call sits in the older page is not joined across", () => {
@@ -273,9 +273,9 @@ describe("older history joins the window without parsing it again", () => {
     const lines = claudeTranscript(8, 12);
     const config = { engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" } as const;
     const session = createFeedSession(config);
-    session.feed(lines.slice(30), 30, false);
+    session.feed(lines.slice(30), 30);
     const rewritten = [...lines.slice(20, lines.length - 1), user("rewritten tail")];
-    expect(shape(session.feed(rewritten, 20, false))).toEqual(shape(createFeedSession(config).feed(rewritten, 20, false)));
+    expect(shape(session.feed(rewritten, 20))).toEqual(shape(createFeedSession(config).feed(rewritten, 20)));
   });
 
   for (const name of ["codex-turn-chronology-0.151.jsonl", "codex-item-completed-envelope.jsonl", "codex-thread-items-0.151.jsonl", "codex-payload-audit.jsonl"]) {

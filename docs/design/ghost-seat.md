@@ -1,5 +1,10 @@
 # Ghost orchestrator: an ephemeral fork of the seat for one side ask
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced. The streaming caret is gone: the head of each answer says who writes, the engine for the seat and «Orchestrator · parallel self» for its parallel self.
+
 ## Originating requirement
 
 Operator correction, 2026-09-26, given in the Delegatus project's orchestrator

@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { renderMemoryMessageCase } from "./memoryMessageCases";
 import { MemoryPanel, MemoryReadingProvider } from "@/components/memory/MemoryPage";
-import { FeedItem } from "@/components/feed/FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, provenanceLookupFor } from "@/components/feed/messageProvenance";
 import { createFeedSession, type Item } from "@/components/feed/parse";
 
@@ -15,7 +15,7 @@ const titles = Array.from({ length: 15 }, (_, i) => `Widget parser constraint ${
 const seat = new URLSearchParams(location.search).has("seat-memory")
   ? await (await fetch("/api/fixture/memory-turn")).json() : null;
 const feed = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-const items: Item[] = seat ? feed.feed(seat.lines, 0, false).items.map(entry => entry.item) : [item, short];
+const items: Item[] = seat ? feed.feed(seat.lines, 0).items.map(entry => entry.item) : [item, short];
 const lookup = provenanceLookupFor(seat ?? { memoryOffers: { "fixture-memory-turn": titles, "fixture-short-memory-turn": ["Widget parser"] } }, items);
 createRoot(document.getElementById("root")!).render(<main className="mx-auto w-full max-w-3xl p-4 text-primary">
   {/* Shared memory's page of the header menu, at the menu's width. */}
@@ -23,6 +23,6 @@ createRoot(document.getElementById("root")!).render(<main className="mx-auto w-f
     <MemoryReadingProvider project="fixture-project"><MemoryPanel /></MemoryReadingProvider>
   </section>
   <MessageProvenanceProvider value={lookup}>
-    {items.map((entry, i) => <FeedItem key={i} item={entry} />)}
+    {items.map((entry, i) => <TimelineItem key={i} item={entry} />)}
   </MessageProvenanceProvider>
 </main>);

@@ -2186,7 +2186,7 @@ if (OVERVIEW_SCENE) {
 /** Long-history scene uses the real parser, rows, scroll controller and CSS.
  * Only the transport is synthetic; the driver resolves an in-flight page. */
 /** `?long-operator=1` lengthens the operator's messages past the 500
- * characters at which the feed folds one into a `<details>`; the default scene
+ * characters at which the feed shows only its beginning; the default scene
  * sits exactly on that limit. */
 const LONG_OPERATOR = new URLSearchParams(location.search).has("long-operator");
 const historyMessage = (n: number) => JSON.stringify({ type: "response_item", payload: {

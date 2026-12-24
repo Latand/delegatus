@@ -5331,12 +5331,15 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       return;
     }
     if (method === "item/agentMessage/delta") {
+      /* The agent message this fragment belongs to: one message is one text part. */
+      const partKey = stringField(params, "itemId");
       const delta = stringField(params, "delta") ?? "";
       const event = {
         kind: "delta" as const,
         turnId: turnId ?? this.activeTurnId ?? "unknown",
         text: delta,
         ...(silenceReceipt && delta.trim() ? { codexSilence: { ...silenceReceipt, output: true as const } } : {}),
+        ...(partKey ? { partKey } : {}),
       };
       if (!reconcileBufferedLifecycle || !this.consumeBufferedNotification(event)) {
         this.emit(event, source);

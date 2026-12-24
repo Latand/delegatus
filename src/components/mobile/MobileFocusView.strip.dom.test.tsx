@@ -121,8 +121,7 @@ test("the phone renders no inline control strip: every control is a labelled 44 
   const sheet = root.querySelector('[data-mobile2-sheet="menu"]') as HTMLElement;
   expect(sheet).not.toBeNull();
 
-  /* Interrupt is at rest; the other controls are behind the menu's named rows, each opened in place in turn. */
-  expect(sheet.querySelector('[data-mobile2-menu-row="stop"]')).not.toBeNull();
+  /* The controls are behind the menu's named rows, each opened in place in turn. */
   const rows: HTMLElement[] = [];
   for (const fold of [...sheet.querySelectorAll("[data-mobile2-menu-section]")] as unknown as HTMLButtonElement[]) {
     expect(fold.className).toContain("min-h-11");
@@ -132,8 +131,10 @@ test("the phone renders no inline control strip: every control is a labelled 44 
   const named = rows.map((row) => row.getAttribute("data-mobile2-menu-row"));
   /* The structured root answers for its subagent, so the runtime controls are
      the ones the capability matrix admits — not an empty menu. */
-  expect(named).toContain("stop");
+  expect(named).toContain("compact");
   expect(named).toContain("host");
+  /* Stop stands beside Send in this conversation's field. */
+  expect(named).not.toContain("stop");
   expect(named).toContain("kill");
   expect(named).toContain("rename");
 
