@@ -1,14 +1,17 @@
 import { expect, test } from "bun:test";
 import http from "node:http";
+import { createRequire } from "node:module";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import { byteStream, gzipResponse } from "./gzipResponse";
 
 /* The two Next functions every route answer passes through, and its compression
    layer, as the installed version ships them. */
-import compression from "next/dist/compiled/compression";
 import { NodeNextRequest, NodeNextResponse } from "next/dist/server/base-http/node";
 import { sendResponse } from "next/dist/server/send-response";
+
+type Compress = (request: http.IncomingMessage, response: http.ServerResponse, next: () => void) => void;
+const compression = createRequire(import.meta.url)("next/dist/compiled/compression") as () => Compress;
 
 const text = JSON.stringify({ rows: Array.from({ length: 40_000 }, (_, index) => `рядок ${index}`) });
 const plain = new TextEncoder().encode(text);
@@ -16,7 +19,7 @@ const gzip = new Uint8Array(gzipSync(plain));
 const headers = { "content-type": "application/json", vary: "accept-encoding, cookie", etag: '"board"' };
 
 async function serve(route: () => Response, work: (url: string) => Promise<void>): Promise<void> {
-  const compress = (compression as unknown as () => (request: http.IncomingMessage, response: http.ServerResponse, next: () => void) => void)();
+  const compress = compression();
   const server = http.createServer((request, response) => {
     compress(request, response, () => {});
     void sendResponse(new NodeNextRequest(request), new NodeNextResponse(response), route());

@@ -43,16 +43,16 @@ function probe(file: string): void {
     ? timed("JSON.parse", () => LARGE, () => parse(text, reviver)) : parse(text, reviver)) as typeof JSON.parse;
   JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => timed("JSON.stringify", (text: string | undefined) => text?.length ?? 0, () => stringify(...args))) as typeof JSON.stringify;
   const encode = TextEncoder.prototype.encode;
-  TextEncoder.prototype.encode = function (text?: string) { return timed("TextEncoder.encode", bytes => bytes.length, () => encode.call(this, text)); } as typeof encode;
+  TextEncoder.prototype.encode = function (this: TextEncoder, text?: string) { return timed("TextEncoder.encode", bytes => bytes.length, () => encode.call(this, text)); } as typeof encode;
   const hash = Object.getPrototypeOf(crypto.createHash("sha1")) as { update(data: string | Uint8Array, encoding?: never): unknown };
   const update = hash.update;
   hash.update = function (data, encoding) { return timed("hash", () => data.length, () => update.call(this, data, encoding)); };
   const text = Buffer.prototype.toString;
-  Buffer.prototype.toString = function (...args: never[]) { return this.length < LARGE ? text.apply(this, args) : timed("Buffer.toString", () => LARGE, () => text.apply(this, args)); } as typeof text;
+  Buffer.prototype.toString = function (this: Buffer, ...args: never[]) { return this.length < LARGE ? text.apply(this, args) : timed("Buffer.toString", () => LARGE, () => text.apply(this, args)); } as typeof text;
   const byteLength = Buffer.byteLength;
   Buffer.byteLength = ((value: string, ...rest: never[]) => typeof value === "string" && value.length >= LARGE ? timed("Buffer.byteLength", () => LARGE, () => byteLength(value, ...rest)) : byteLength(value, ...rest)) as typeof byteLength;
   const json = Response.prototype.json;
-  Response.prototype.json = function () {
+  Response.prototype.json = function (this: Response) {
     const started = clock();
     const result = json.call(this) as Promise<unknown>;
     const sync = clock() - started;
@@ -147,7 +147,7 @@ async function main(): Promise<void> {
   const temporary = process.env.TMPDIR;
   if (!temporary || !process.argv.includes("--seed-only") && !fs.existsSync(path.join(root, ".next/BUILD_ID"))) throw new Error("needs a private TMPDIR and a finished build in --root");
   const sandbox = fs.mkdtempSync(path.join(temporary, "board-reads-"));
-  const env: Record<string, string> = {
+  const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? "", NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", NEXT_PUBLIC_RUNTIME_UI: "1",
     HOME: sandbox, XDG_CONFIG_HOME: path.join(sandbox, "config"), TMPDIR: sandbox, LLV_STATE_DIR: path.join(sandbox, "state"),
     LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_ACCOUNT_CONTROLLER_DISABLED: "1", LLV_ACCOUNT_QUOTA_DISABLED: "1", LLV_REAPER_ENABLED: "0",
