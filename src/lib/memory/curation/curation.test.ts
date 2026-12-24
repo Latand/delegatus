@@ -2525,7 +2525,7 @@ test("a partial decision reconciliation retries the copy merges after the archiv
   expect(second.budgetSweepCandidates).toEqual({});
   refusal(second, input({ [foreign]: [], machine: [...legacySeatCopies] }, {
     merge: legacySeatCopies.map((into, i) => ({ into, from: [legacyAcceptedRules[(i + 1) % legacyAcceptedRules.length]!], rule: text, note: why })),
-  }), "CURATE_DECISION");
+  }), "CURATE_WIDENS");
   applyCuration(second, input({ [foreign]: [], machine: [...legacySeatCopies] }, {
     merge: legacySeatCopies.map((into, i) => ({ into, from: [legacyAcceptedRules[i]!], rule: text, note: why })),
   }), at(CURATION_INTERVAL_MS + 2100));

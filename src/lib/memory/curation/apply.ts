@@ -13,7 +13,7 @@ import { roleIsClean } from "../eligibility";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { swarmRulesForRole } from "../swarmPack";
 import { archivedRule, legacyDecisionPairs, mergeSurvivor, lettersAndDigits, mergedDecisionProvenance, operatorAccepted, scopeChars,
-  coversReach, heldBack, operatorHeld, operatorWordDate, ruleExpired, withoutConflict } from "../roleConsolidate";
+  coversReach, heldBack, operatorHeld, operatorWordDate, ruleExpired, sameRule, withoutConflict } from "../roleConsolidate";
 import { ruleEnd, taskIdentifier } from "../roleStage";
 import { assertGenericRule, problemInput } from "../roleProblems";
 import { canonicalScope, joinMovedScopes, newRuleId, refreshLessonKnownValues, lessonKnownValuesFile, roleMemoryCollection, recoverCuratorWording, RoleMemoryRefusal, versionedRule, rulePrivacyHints } from "../roleStore";
@@ -180,7 +180,13 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     const placeholders: Record<string, string> = {};
     const requireCuratorEdit = (rule: RoleMemoryRule) => {
       if (rule.keptByOperatorAt) refuse("CURATE_KEPT", "the operator returned this rule; keep it whole and active");
-      if (operatorAccepted(rule)) refuse("CURATE_DECISION", "keep the operator decision active or merge it into broader guidance");
+      if (operatorAccepted(rule)) refuse("CURATE_DECISION", "keep the operator decision active and whole; only the operator's word changes it");
+    };
+    // Its text, its level and its parts are the operator's too, including
+    // guidance taken from their messages.
+    const requireLesson = (rule: RoleMemoryRule) => {
+      requireCuratorEdit(rule);
+      if (operatorHeld(rule)) refuse("CURATE_DECISION", "the operator's rule keeps its words and its level; only the operator's word changes either");
     };
     const dispose = (id: string, protectedOperation = false) => {
       const rule = get(id);
@@ -240,7 +246,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       before.set(id, restored); work.set(id, { ...restored, scope: canonicalScope(row.scope), state: "active", sweepReviewedAt: undefined, reason: undefined, mergedInto: undefined, mergedAt: undefined, against: undefined, where: undefined }); touched.add(id);
     }
     for (const item of input.rewrite ?? []) {
-      const rule = get(item.id); requireCuratorEdit(rule); note(item.note);
+      const rule = get(item.id); requireLesson(rule); note(item.note);
       if (touched.has(item.id)) refuse("CURATE_PARTITION", "a rule has two text edits");
       work.set(item.id, { ...work.get(item.id)!, ...text(item.rule, item.why ?? rule.why), note: item.note }); touched.add(item.id);
     }
@@ -252,12 +258,12 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     };
     const moved = new Set<string>();
     for (const item of input.move ?? []) {
-      const rule = get(item.id); requireCuratorEdit(rule); target(item.to); note(item.note);
+      const rule = get(item.id); requireLesson(rule); target(item.to); note(item.note);
       if (moved.has(item.id) || dispositions.has(item.id)) refuse("CURATE_PARTITION", "a rule has two moves");
       work.set(item.id, { ...work.get(item.id)!, scope: item.to, movedFrom: rule.scope, note: note(item.note) }); moved.add(item.id); touched.add(item.id);
     }
     for (const item of input.split ?? []) {
-      const rule = dispose(item.id, true); requireCuratorEdit(rule); requireUncovered(item.id); note(item.note);
+      const rule = dispose(item.id, true); requireLesson(rule); requireUncovered(item.id); note(item.note);
       if (moved.has(item.id) || (input.rewrite ?? []).some(edit => edit.id === item.id) || item.parts.length < 2) refuse("CURATE_PARTITION", "split needs at least two parts and one source disposition");
       item.parts.forEach((part, index) => {
         target(part.to);
@@ -295,6 +301,25 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       }
       if (rules.some(rule => rule.scope !== rules[0].scope)) refuse("CURATE_SITUATIONS", "rules for different situations merge only inside one scope");
     };
+    const source = (id: string) => work.get(id) ?? held.get(`r:${id}`);
+    /** A copy of a decision the recovery sweep folds back into its original. */
+    const recoversDecision = (ids: readonly string[]) => legacyDecisionPairs.some(pair => {
+      if (!fresh.decisionArchiveSweep && !fresh.decisionRecoveryCopies?.includes(pair.copy)) return false;
+      const ends = [persistedMergeEndpoint(pair.copy), persistedMergeEndpoint(pair.original)];
+      return ids.length === 2 && ends.every(id => !!id && ids.includes(id));
+    });
+    /** The operator's rule may absorb others or join them only as it is: at its
+        own level, in the words of their newest rule. Reach and wording beyond
+        that need their yes. */
+    const keepsOperatorWord = (merged: string, into: RoleMemoryRule, rules: readonly RoleMemoryRule[]) => {
+      const words = rules.flatMap(rule => { const at = operatorWordDate(rule, source, decisionWordDate); return at ? [{ rule, at }] : []; });
+      if (!words.length || recoversDecision(rules.map(rule => rule.id))) return;
+      if (words.some(({ rule }) => (before.get(rule.id) ?? rule).scope !== into.scope)) {
+        refuse("CURATE_WIDENS", "the operator's rule moves to a wider level only on the operator's yes; keep both rules and report the pair with conflict {ids, note, statement, evidence}");
+      }
+      const newest = words.sort((a, b) => a.at.localeCompare(b.at)).at(-1)!.rule;
+      if (!sameRule(merged, newest.rule)) refuse("CURATE_DECISION", "a merge keeps the words of the operator's newest rule; when another condition also holds, keep both rules and link them");
+    };
     const mergedTargets = new Set<string>();
     for (const item of input.merge ?? []) {
       const into = work.get(item.into) ?? refuse("CURATE_INVALID", "merge target is not active in this call"); note(item.note);
@@ -304,6 +329,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       if (new Set([into, ...sources].flatMap(rule => scopeProject(rule.scope) ?? [])).size > 1) refuse("CURATE_PROJECTS", "rules of different projects never merge; each project keeps its own");
       if (sources.some(rule => rule.expiresAt !== into.expiresAt)) refuse("CURATE_TEMPORARY", "a temporary rule never merges into one that ends at another time; cover the standing rule instead");
       for (const id of [item.into, ...item.from]) requireUncovered(id);
+      keepsOperatorWord(item.rule, into, [into, ...sources]);
       if (item.situations) showsSituations(item, [into, ...sources]);
       for (const id of item.from) {
         if (mergedTargets.has(id)) refuse("CURATE_PARTITION", "every merge target must remain active after this call");
@@ -318,7 +344,6 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     }
     const reasons: (CuratorReason | "budget")[] = ["task-specific", "stale", "in-code", "in-instructions", "no-reader", "contradicted", "duplicate", "budget"];
     const decisions = [...archives, ...reviews];
-    const source = (id: string) => work.get(id) ?? held.get(`r:${id}`);
     for (const item of decisions) {
       const against = item.against === undefined ? undefined : placeholders[item.against] ?? item.against;
       const counterpart = against === undefined ? undefined : source(against);
@@ -333,6 +358,13 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         refuse("CURATE_CONFLICT", "the operator has not answered which of these two rules holds; keep both until then");
       }
       if (item.reason === "contradicted" && older && !yields) refuse("CURATE_DECISION", "the operator's word stands above a lesson and an earlier word; keep it, or report two operator words with conflict");
+      if (standing.state === "active" && counterpart?.kind === "rule") {
+        // One rule takes another's place only as its equal: same readers, same
+        // authority, same term. Anything else would widen it, or end with it.
+        if (item.reason === "contradicted" && canonicalScope(counterpart.scope) !== standing.scope) refuse("CURATE_REPLACES", "a rule replaces another only inside one scope; keep both and record the pair with conflict");
+        if (item.reason === "contradicted" && !!newer !== !!older) refuse("CURATE_REPLACES", "a start already says the operator's word stands above a lesson; keep both and record the pair with conflict");
+        if ((item.reason === "contradicted" || item.reason === "duplicate") && counterpart.expiresAt !== standing.expiresAt) refuse("CURATE_TEMPORARY", "a temporary rule never takes the place of one that ends at another time; let it cover the standing rule with temporary");
+      }
       const rule = dispose(item.id, !yields); if (!yields) requireCuratorEdit(rule);
       if (moved.has(item.id) || mergedTargets.has(item.id) || !reasons.includes(item.reason)) refuse("CURATE_PARTITION", "archive needs one valid disposition");
       note(item.note);
@@ -413,10 +445,13 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     for (const item of input.conflict ?? []) {
       const [first, second] = pair(item.ids);
       const told = item.statement !== undefined || item.evidence !== undefined || item.stricter !== undefined;
-      if (told && !(operatorHeld(first) && operatorHeld(second))) refuse("CURATE_CONFLICT", "only two operator words go to the seat; record any other undecided pair with ids and note alone");
+      const words = [first, second].filter(operatorHeld).length;
+      // Two operator words that disagree, or one that another level would need.
+      if (told && !(words === 2 || words === 1 && first.scope !== second.scope)) refuse("CURATE_CONFLICT", "the seat gets two operator words, or an operator's rule that another level would need; record any other undecided pair with ids and note alone");
       const report = told ? problemInput({ statement: item.statement ?? "", evidence: item.evidence ?? "" }) : undefined;
       const stricter = item.stricter === undefined ? undefined : active(item.stricter);
       if (stricter && stricter.id !== first.id && stricter.id !== second.id) refuse("CURATE_INVALID", "stricter names one of the two rules");
+      if (stricter && (words !== 2 || first.scope !== second.scope)) refuse("CURATE_CONFLICT", "one rule holds back another only between two operator words of one scope");
       const recorded = !!first.conflictsWith?.includes(second.id);
       // A pair already reported stays reported once.
       if (recorded && (!report || first.problem || second.problem)) { note(item.note); continue; }

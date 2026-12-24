@@ -44,17 +44,37 @@ describes the links and dates it uses.
 | Case | What the curator does |
 | --- | --- |
 | Same action, same situation, two operator words | Archives the older as `contradicted` against the newer. The server refuses the reverse. |
-| Two situations | Merges with `situations`, quoting each condition from the merged text, or keeps two rules joined by `link`. A merge that cannot show every condition is refused. |
+| Two situations | Merges two lessons with `situations`, quoting each condition from the merged text, or keeps two rules joined by `link`. A merge that cannot show every condition is refused. |
 | A temporary word | Gives it an end with `temporary`; the standing rule it covers returns by itself. |
-| A lesson against the operator's word | The word stands; the lesson leaves. |
+| A lesson against the operator's word | Leaves both and records the pair. Every start says that the operator's word stands above a lesson. |
+| An operator's rule that another level seems to need | Leaves every rule at its level and reports the pair to the seat with `conflict`. |
 | Cannot tell | Leaves both texts and dates and records the pair with `conflict`. |
+
+The reach check of a merge or a move refuses to narrow a rule and lets a lesson
+rise to a project, to one role in every project or to the machine. Replacement
+and merging therefore have their own guard in `apply.ts`:
+
+- One rule is archived as contradicted by another only when both have the same
+  scope, the same authority (two operator words or two lessons) and the same end
+  (`CURATE_REPLACES`, `CURATE_TEMPORARY`).
+- A temporary rule never merges into a standing one, and a standing rule never
+  leaves as the duplicate of a temporary one (`CURATE_TEMPORARY`).
+- An operator's rule is never moved, and never merged into another level
+  (`CURATE_WIDENS`). The pair stays, and the seat asks the operator. Their yes is
+  saved with `rewrite` and `operatorQuote`.
+- An operator's rule keeps its words. A merge inside its scope must use the text
+  of the operator's newest rule in that merge (`CURATE_DECISION`). The one-time
+  recovery of known decision copies is exempt.
+
+Merges made before this guard are left as they are.
 
 Restoring one source of a `situations` merge undoes the merge as a whole while
 its text is unchanged. A `conflict` with a statement and evidence goes to the
-project seat and is allowed only between two operator rules. When a mistake would
-spend money, delete, publish or touch production, `stricter` names the rule that
-is delivered alone until the operator answers. The curator cannot settle such a
-pair. Rules of different projects never merge.
+project seat and is allowed between two operator rules, or between an operator's
+rule and one at another level. When two operator rules of one scope disagree and
+a mistake would spend money, delete, publish or touch production, `stricter`
+names the rule that is delivered alone until the operator answers. The curator
+cannot settle such a pair. Rules of different projects never merge.
 
 ## Originating requirement
 

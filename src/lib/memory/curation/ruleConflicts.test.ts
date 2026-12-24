@@ -74,13 +74,75 @@ test("of two operator words about the same thing the newest holds, and the older
   expect(given()).toEqual([older]);
 });
 
-test("a lesson never takes the operator's rule out, however new it is; the word stands and the lesson leaves", () => {
+test("a lesson never takes the operator's rule out, however new it is, and neither replaces the other by itself", () => {
   const word = decided(ALWAYS, 0), later = lesson(NEVER, 8);
   const p = pass();
   expect(refusal(() => applyCuration(p, plan({ archive: [{ id: word, reason: "contradicted", against: later, note }] }, [later]), at(1)))).toMatchObject({ code: "CURATE_DECISION" });
   expect(given()).toEqual([word, later].sort());
-  applyCuration(p, plan({ archive: [{ id: later, reason: "contradicted", against: word, note }] }, [word]), at(2));
-  expect(given()).toEqual([word]);
+  expect(refusal(() => applyCuration(p, plan({ archive: [{ id: later, reason: "contradicted", against: word, note }] }, [word]), at(1)))).toMatchObject({ code: "CURATE_REPLACES" });
+  applyCuration(p, plan({ conflict: [{ ids: [word, later], note }] }, [word, later]), at(2));
+  expect(given()).toEqual([word, later].sort());
+  expect(rule(later)).toMatchObject({ rule: NEVER, conflictsWith: [word] });
+  expect(signals()).toEqual([]);
+});
+
+test("one rule takes another's place only inside one scope and with one term", () => {
+  const role = roleScope(PROJECT, "builder"), until = day(14);
+  const standing = lesson(ALWAYS, 0), narrow = lesson(NEVER, 2, role), passing = lesson(NEVER, 4);
+  const p = pass();
+  applyCuration(p, plan({ temporary: [{ id: passing, until, covers: [standing], note }] }, [standing, passing]), at(1));
+  const across = plan({ archive: [{ id: standing, reason: "contradicted", against: narrow, note }] }, [passing]);
+  across.scopes.push(...plan({}, [narrow], role).scopes);
+  expect(refusal(() => applyCuration(p, across, at(2)))).toMatchObject({ code: "CURATE_REPLACES" });
+  // A standing rule must not leave with the temporary one that repeats or opposes it.
+  for (const reason of ["contradicted", "duplicate"] as const) {
+    expect(refusal(() => applyCuration(p, plan({ archive: [{ id: standing, reason, against: passing, note }] }, [passing]), at(2)))).toMatchObject({ code: "CURATE_TEMPORARY" });
+  }
+  expect(refusal(() => applyCuration(p, plan({ merge: [{ into: standing, from: [passing], rule: ALWAYS, note }] }, [standing]), at(2)))).toMatchObject({ code: "CURATE_TEMPORARY" });
+  expect(given(day(12))).toEqual([narrow, passing].sort());
+  expect(given(day(14))).toEqual([standing, narrow].sort());
+});
+
+test("the operator's rule keeps its words and its level; a wider reach is their question and never the curator's", () => {
+  const role = roleScope(PROJECT, "builder"), critic = roleScope(PROJECT, "visual-critic");
+  const word = decided(ALWAYS, 0, role), other = lesson("Send each finished report to the channel of its project.", 2, critic), wide = lesson("Send finished reports to the project channel at once.", 3);
+  const own = pass(), p = readPass(own.id)!;
+  const across = (edits: Partial<CurationApply>, project: string[], builder: string[], visual: string[]) => ({ ...edits, scopes: [
+    ...plan({}, project).scopes, ...plan({}, builder, role).scopes, ...plan({}, visual, critic).scopes] }) as CurationApply;
+  const before = roleMemoryCollection()!.revision();
+  for (const edits of [
+    across({ move: [{ id: word, to: SCOPE, note }] }, [wide, word], [], [other]),
+    across({ rewrite: [{ id: word, rule: NEVER, note }] }, [wide], [word], [other]),
+    across({ split: [{ id: word, note, parts: [{ to: role, rule: ALWAYS }, { to: critic, rule: ALWAYS }] }] }, [wide], [word], [other, `split:${word}:1`]),
+  ]) expect(refusal(() => applyCuration(p, edits, at(1)))).toMatchObject({ code: "CURATE_DECISION" });
+  for (const edits of [
+    across({ merge: [{ into: wide, from: [word], rule: ALWAYS, note }] }, [wide], [], [other]),
+    // The combined rule would have risen to the project through the lesson.
+    across({ move: [{ id: other, to: SCOPE, note }], merge: [{ into: other, from: [word], rule: ALWAYS, note }] }, [wide, other], [], []),
+  ]) expect(refusal(() => applyCuration(p, edits, at(1)))).toMatchObject({ code: "CURATE_WIDENS" });
+  expect(roleMemoryCollection()!.revision()).toBe(before);
+
+  // The pair stays and the seat gets the question once.
+  applyCuration(p, across({ conflict: [{ ids: [word, wide], note, ...report }] }, [wide], [word], [other]), at(2));
+  expect(given()).toEqual([word, wide].sort());
+  expect(signals()).toHaveLength(1);
+  expect(refusal(() => applyCuration(p, across({ conflict: [{ ids: [other, wide], note, ...report }] }, [wide], [word], [other]), at(3)))).toMatchObject({ code: "CURATE_CONFLICT" });
+  const said = "Yes, every role here sends its report";
+  leaveLessonForSeat({ project: PROJECT, conversationId: "fixture-seat" }, { rewrite: { id: wide, rule: "Send every finished report to the project channel.", why }, operatorQuote: said }, at(9),
+    () => ({ text: said, at: at(8), messageRef: "fixture-message", conversationId: "fixture-seat" }));
+  expect(signals()).toEqual([]);
+  expect(rule(word)).toMatchObject({ rule: ALWAYS, state: "active", scope: role });
+});
+
+test("inside its own scope a merge with the operator's rule keeps the words of their newest rule", () => {
+  const older = decided("Send a finished report to the project channel.", 0), newest = decided(ALWAYS, 4), same = lesson("Send finished reports to the channel of the project.", 6);
+  const p = pass();
+  for (const text of [MERGED, "Send a finished report to the project channel."]) {
+    expect(refusal(() => applyCuration(p, plan({ merge: [{ into: older, from: [newest, same], rule: text, note }] }, [older]), at(1)))).toMatchObject({ code: "CURATE_DECISION" });
+  }
+  applyCuration(p, plan({ merge: [{ into: older, from: [newest, same], rule: ALWAYS, note }] }, [older]), at(2));
+  expect(given()).toEqual([older]);
+  expect(rule(older).rule).toBe(ALWAYS);
 });
 
 const MERGED = "Send a finished report to the project channel after a release; keep it on the task after a rehearsal.";
@@ -88,7 +150,7 @@ const RELEASE = "Send the finished report to the project channel after a release
 const situations = (first: string, second: string) => [{ id: first, text: "after a release" }, { id: second, text: "after a rehearsal" }];
 
 test("a merge of two situations shows both conditions, keeps the originals linked, and one restore undoes all of it", () => {
-  const release = decided(RELEASE, 0), rehearsal = lesson(REHEARSAL, 2), third = lesson("Keep the finished report on the task after a dry run.", 3);
+  const release = lesson(RELEASE, 0), rehearsal = lesson(REHEARSAL, 2), third = lesson("Keep the finished report on the task after a dry run.", 3);
   const p = pass();
   const merged = "Send a finished report to the project channel after a release; keep it on the task after a rehearsal or a dry run.";
   applyCuration(p, plan({ merge: [{ into: release, from: [rehearsal, third], rule: merged, note,
