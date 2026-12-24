@@ -64,6 +64,10 @@
  *                         operator's), none, the owner-only refusal,
  *                         a failed read, or `list` with a long card title and an
  *                         older page
+ *   &changes=1            with `legatus=`: what Legatus changed, above that list
+ *                         (docs/design/legatus/authority.md): a card, an account, a
+ *                         limit, an undone setting and a refused reset. The second
+ *                         one's undo answers that its value moved since
  *   &timer=running|soon|calm|twelve|extended|cancelled|operator-only|none
  *                         with `legatus=`: the answer timer of every waiting seat form
  *                         (slice 6), in the seat forms' order: `running` runs 50, 35
@@ -617,6 +621,23 @@ function answeredRows() {
   ];
   return rows.map((entry) => entry.reviewId === answeredChange?.reviewId ? { ...entry, current: answeredChange.current } : entry);
 }
+/* ── &changes= (docs/design/legatus/authority.md): what Legatus wrote on its own authority. ── */
+const CHANGES = params.get("changes") !== null;
+const changeId = (n: number) => `chg_${n.toString(16).padStart(40, "0")}`;
+let changeUndone = false;
+function legatusChangeRows() {
+  const row = (n: number, ago: number, project: string | null, subject: Record<string, unknown>, reason: string, before: unknown, after: unknown, over: Record<string, unknown> = {}) => ({
+    id: changeId(n), at: iso(ago), author: "legatus", phase: "accepted", project, tool: "fixture", action: null, subject, reason, before, after, outcome: null, undo: "ready", undoneAt: null, undoneBy: null, ...over });
+  return [
+    row(5, 6 * MIN, KEYS.shop, { kind: "task", id: "task-1" }, say("Оплата стоїть третій день, а реліз у п’ятницю.", "Checkout has waited three days and the release is on Friday."),
+      { text: say("Перевірити оплату", "Check checkout"), priority: null }, { text: say("Перевірити оплату на новому шлюзі", "Check checkout on the new gateway"), priority: "high" },
+      changeUndone ? { undo: "undone", undoneAt: iso(0), undoneBy: "operator" } : {}),
+    row(4, 40 * MIN, null, { kind: "account", engine: "codex", accountId: "account-a" }, say("Тижневий ліміт вичерпано, повернеться в понеділок.", "Its weekly limit is spent until Monday."), { inUse: true }, { inUse: false }),
+    row(3, 3 * 60 * MIN, KEYS.bot, { kind: "worker-limit", project: KEYS.bot }, say("Черга перевірок виросла до дванадцяти.", "The review queue grew to twelve."), { value: 3 }, { value: 5 }),
+    row(2, 5 * 60 * MIN, KEYS.delegatus, { kind: "setting", area: "project", project: KEYS.delegatus }, say("Злиття чекало лише на ревʼю.", "Merging only waited for the review."), { mergeOnReview: false }, { mergeOnReview: true }, { undo: "undone", undoneAt: iso(4 * 60 * MIN), undoneBy: "legatus" }),
+    row(1, 26 * 60 * MIN, null, { kind: "reset-credit", accountId: "account-b" }, say("Робота стояла без вільного акаунта.", "Work stood still with no free account."), null, null, { phase: "refused", undo: "none" }),
+  ];
+}
 function answeredPage(before: string | null): { status: number; body: unknown } {
   if (ANSWERED === "owner-only") return { status: 403, body: { error: "operator_only", message: "only the operator may read Legatus decisions" } };
   if (ANSWERED === "failed") return { status: 503, body: { error: "unavailable" } };
@@ -1066,6 +1087,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (at >= 0) seatDecisions.splice(at, 1);
     return json({ project: body.project, decisions: legatusDecisions(body.project), secretRequests });
   }
+  if (LEGATUS_STATE && url.pathname === "/api/legatus/changes" && method === "GET") return json({ changes: CHANGES ? legatusChangeRows() : [], next: null });
+  if (LEGATUS_STATE && CHANGES && url.pathname === `/api/legatus/changes/${changeId(5)}/undo` && method === "POST") {
+    changeUndone = true;
+    return json({ change: legatusChangeRows()[0] });
+  }
+  if (LEGATUS_STATE && CHANGES && url.pathname === `/api/legatus/changes/${changeId(4)}/undo` && method === "POST") return json({ error: "changed", code: "changed_since" }, 409);
   if (LEGATUS_STATE && url.pathname === "/api/legatus/decisions" && method === "GET") {
     const page = answeredPage(url.searchParams.get("before"));
     return json(page.body, page.status);

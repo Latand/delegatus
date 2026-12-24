@@ -6,6 +6,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { AnsweredForYou } from "@/components/decisions/AnsweredForYou";
+import { LegatusChanges } from "@/components/decisions/LegatusChanges";
 import { NearestDeadline, noticeTimers } from "@/components/decisions/AnswerTimer";
 import { DecisionList, DecisionTabs, SavedAnswers, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { DecisionOriginProvider, type DecisionOrigin } from "@/components/decisions/decisionOrigin";
@@ -87,7 +88,7 @@ export function LegatusColumn({ project, tab, onTab, focus, count, touch = false
       {shown === "decisions"
         ? <DecisionList key={ALL_DECISIONS} project={ALL_DECISIONS} focus={focus} touch={touch} />
         : shown === "answered"
-          ? <AnsweredForYou touch={touch} chat={chat} />
+          ? <><LegatusChanges touch={touch} /><AnsweredForYou touch={touch} chat={chat} /></>
           : <>
             <SavedAnswers project={ALL_DECISIONS} touch={touch} />
             {project
