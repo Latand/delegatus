@@ -2903,11 +2903,13 @@ test(`primary refusal survives the ${writer} writer and ${mode} reader`, async (
 test("a five-week switching-account hold closes without a receipt reader and stays fenced after restart", async () => {
   const accepted = Date.parse("2026-10-13T12:00:00Z");
   setSystemTime(accepted);
-  const { active } = completionFixture("old-switch-hold", { now: () => accepted, sqlite: true });
+  const { active, child: sender } = completionFixture("old-switch-hold", { now: () => accepted, sqlite: true });
   try {
     active.registry.commitMigrationIntent({ engine: "codex", targetId: "target", origin: "manual",
       requestId: "old-switch", expectedRevision: active.registry.engineRouting("codex").revision });
-    const held = active.registry.holdDelivery(active.conversationId, "retained instruction", "old-switch-message");
+    const held = active.registry.holdDelivery(active.conversationId, "retained instruction", "old-switch-message", "text", [], null,
+      { kind: "send", policy: "queue", operationId: "old-switch-send",
+        origin: { kind: "agent", role: "orchestrator", conversationId: sender.conversationId } });
     setSystemTime();
     expect(held.state).toBe("held");
     const { settlementDeadlineForRow } = await import("./sendSettlement");
@@ -2915,11 +2917,14 @@ test("a five-week switching-account hold closes without a receipt reader and sta
     const now = () => Date.parse("2026-11-17T12:00:00Z");
     const result = await settleDueSends({ registry: active.registry, client: null, now });
     expect(result.settled).toEqual([{ operationId: held.command.operationId, state: "failed", duplicateRisk: false }]);
+    expect(failureNotices.readSendFailureNotice(held.command.operationId)).toMatchObject({
+      senderConversationId: sender.conversationId, resend: "safe", reason: expect.stringContaining("account switch"),
+    });
     active.registry.close();
     const reopened = new AgentRegistry(active.registryPath, undefined, undefined, { sqliteMode: "sqlite" });
     try {
       expect(sendReceiptFor(reopened.deliverySnapshotForOperation(held.command.operationId), held.command.operationId))
-        .toMatchObject({ state: "failed", resend: "safe" });
+        .toMatchObject({ state: "failed", resend: "safe", primaryFailure: { reason: expect.stringContaining("account switch") } });
       expect(reopened.beginDeliveryAttempt(held.id, active.generationId)).toBeNull();
     } finally { reopened.close(); }
   } finally { active.close(); }

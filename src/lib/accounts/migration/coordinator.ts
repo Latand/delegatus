@@ -37,7 +37,7 @@ import type { FileEntry } from "@/lib/types";
 import { durableSemanticTitle } from "@/lib/title";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
 import { isStructuredDeliveryControllerUnavailable } from "@/lib/runtime/structuredDeliveryController";
-import { SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
+import { SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
 
 export { INVENTORY_PAGE_SIZE } from "@/lib/scanner/inventoryCatalog";
 // SQLite delivery writers probe every 5 ms. An immediate yield alone can
@@ -243,9 +243,12 @@ function structuredHostTurnReleased(
   engine: AgentEngine,
   generation: { id: string; path: string },
 ): boolean {
-  const entry = registry.readOnlySnapshot().entries[sessionKeyId({ engine, sessionId: generation.id })];
+  return structuredEntryTurnReleased(registry.hostEntry({ engine, sessionId: generation.id }), generation.path);
+}
+
+function structuredEntryTurnReleased(entry: RegistryFile["entries"][string] | null, pathname: string): boolean {
   const host = entry?.structuredHost;
-  if (!host || entry!.artifactPath !== generation.path) return false;
+  if (!host || entry!.artifactPath !== pathname) return false;
   if (entry!.status !== "live" && entry!.status !== "idle") return false;
   /* Only a row a live engine process still backs is evidence. A released or
      restart-orphaned row keeps `activeTurnRef: null` because nothing recorded
@@ -1543,7 +1546,8 @@ export interface ReconcileMigrationsOptions extends MigrationCoordinatorOptions 
   servingStartedAt?: number;
   /** Drain only what senders already admitted: claim and deliver assigned
       reservations in admission order, reconcile uncertain ones and cancel
-      orphans. Never advance, create, roll back, clean up or complete a switch.
+      orphans. Release unstarted automatic switches holding mail on the source.
+      Never create a successor or advance a switch.
       This is what a Viewer runs while automatic account migration is switched
       off, so an accepted send no sender went on to claim is still delivered. */
   deliveryOnly?: boolean;
@@ -1689,10 +1693,18 @@ export async function reconcileMigrations(
       if (!drained) await drainParkedSwitch(conversation);
       return;
     }
-    /* A switch in progress holds its sends; with advancement off nothing here
-       moves it, and its sends stay held for the switch's own owner. */
-    if (deliveryOnly) return;
     const migration = conversation.migration;
+    if (deliveryOnly) {
+      // No controller will advance a lazy routing switch. A manual switch
+      // or a successor already in progress retains its own authority.
+      if (migration.phase !== "waiting-turn" && migration.phase !== "requested") return;
+      const id = conversation.id;
+      if (!registry.openDeliveries(id, ["held"]).some(row => row.fencedBy === migration.operationId)) return;
+      const released = await offLoop(registry, "migration.release-held", migration.operationId, () =>
+        registry.releaseUnadvancedSwitch(id, migration, SEND_LOST_REASON, structuredEntryTurnReleased));
+      if (released?.value) await drainHeldDeliveries(id, delivery, registry);
+      return;
+    }
     const source = conversation.generations.find((generation) => generation.id === migration.sourceGenerationId)
       ?? conversation.generations.at(-1);
     if (source?.accountId === null && !migration.providerReceipt) {
