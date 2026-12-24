@@ -1,3 +1,5 @@
+> Design record: the chosen layout is being built separately, and this branch is not meant for merging.
+
 # The board from scratch: three directions
 
 Five surfaces drawn again as one system: the task card, the column header, the
