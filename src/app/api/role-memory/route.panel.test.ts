@@ -7,9 +7,11 @@ import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { curationCollection, type CuratorPass } from "@/lib/memory/curation/store";
 import type { ImportOccurrence } from "@/lib/memory/importTypes";
-import { ROLE_PANEL_BYTES, type PanelPage, type PanelRule, type RoleMemoryPanelView } from "@/lib/memory/rolePanel";
-import { roleMemoryCollection } from "@/lib/memory/roleStore";
-import type { RoleMemoryProjectView, RoleMemoryRule, RoleMemoryScopeRow } from "@/lib/memory/roleTypes";
+import { applyCuration } from "@/lib/memory/curation/apply";
+import { claimPass, patchPass } from "@/lib/memory/curation/store";
+import { ROLE_PANEL_BYTES, ROLE_PANEL_RULE_IDS, type PanelActivePage, type PanelLocatedRule, type PanelPage, type PanelRule, type PanelVersion, type RoleMemoryPanelView } from "@/lib/memory/rolePanel";
+import { deleteRule, leaveLessons, projectView, recordLessonRequest, revertRule, roleMemoryCollection } from "@/lib/memory/roleStore";
+import type { RoleMemoryRule, RoleMemoryScopeRow } from "@/lib/memory/roleTypes";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { readAttribution } from "@/lib/readAttribution";
 import { closeStateWriterConnections, initializeStateCollections } from "@/lib/state/sqliteStateStore";
@@ -52,6 +54,12 @@ function rule(n: number, scope = SCOPE, extra: Partial<RoleMemoryRule> = {}): Ro
 
 function scope(key: string, active: string[] = []): RoleMemoryScopeRow {
   return { kind: "scope", scope: key, revision: 1, active, history: [] };
+}
+
+/** A lesson request of one task that left these rules. */
+function asked(taskId: string, ruleIds: string[], extra: Record<string, unknown> = {}) {
+  return { kind: "request", id: "request-" + taskId, project: PROJECT, roleId: "builder", taskId, pipelineId: "lane-" + taskId,
+    stageId: "build", attempt: 1, conversationId: "conversation_fixture", at: AT, ruleIds, ...extra } as never;
 }
 
 function request(project: string, panel?: string, target = "", cursor = "", cookie?: string) {
@@ -117,7 +125,8 @@ test("cold same-scope and alias reads perform one decode while a different proje
   });
   expect(bodies.at(-1)!.items.map(row => row.id)).toEqual([id(2)]);
   const reads = readAttribution.snapshot(1000).top.find(row => row.operation === "role-memory.panel" && row.reader === "memory.panel.json");
-  expect(reads?.calls).toBe(2);
+  /* A rule and the few fields its task count follows, once for each project. */
+  expect(reads?.calls).toBe(4);
   expect(reads!.decodedJsonBytes).toBeLessThan(4096);
 });
 
@@ -154,23 +163,24 @@ test("active, archived, version and pass pages traverse every retained entry acr
 
   const overview = await json<RoleMemoryPanelView>(await panel("overview"));
   const builder = overview.scopes.find(row => row.scope === SCOPE)!;
-  expect(builder.activeCount).toBe(active.length);
-  expect(builder.activeNext).toBeString();
-  expect(builder.hasLeft).toBe(true);
-  const remainder = await collect<PanelRule>(cursor => panel("active", SCOPE, cursor), builder.activeNext!);
-  expect([...builder.active, ...remainder].map(row => row.id)).toEqual(active.map(id).reverse());
+  expect(builder).toMatchObject({ activeCount: active.length, leftCount: old.length });
+  const first = await json<PanelActivePage>(await panel("active", SCOPE));
+  expect([first.count, first.revision, typeof first.next, typeof first.chars]).toEqual([active.length, 1, "string", "number"]);
+  const remainder = await collect<PanelRule>(cursor => panel("active", SCOPE, cursor), first.next!);
+  expect([...first.items, ...remainder].map(row => row.id)).toEqual(active.map(id).reverse());
+  expect((await json<PanelActivePage>(await panel("active", SCOPE, first.next!))).chars).toBeUndefined();
   const left = await collect<PanelRule>(cursor => panel("left", ALIAS_SCOPE, cursor));
   expect(left.map(row => row.id)).toEqual(old.map(id).reverse());
-  const held = await collect<NonNullable<PanelRule["versions"]>[number]>(cursor => panel("versions", id(1), cursor));
+  const held = await collect<PanelVersion>(cursor => panel("versions", id(1), cursor));
   expect(held.map(row => row.id)).toEqual(versions.map(id).reverse());
   expect(held[0]?.decisionAuthor).toBe("typed");
   const remainingPasses = await collect<{ id: string }>(cursor => panel("passes", "", cursor), overview.curation.next!);
   expect([...overview.curation.passes, ...remainingPasses].map(pass => pass.id)).toEqual(passIds.reverse());
   expect(overview.curation.passes[0]).toMatchObject({ counts: { calls: 1, changed: 0 }, skippedCount: 0 });
-  expect((await panel("left", SCOPE, builder.activeNext!)).status).toBe(400);
-  expect((await panel("active", FOREIGN_SCOPE, builder.activeNext!, FOREIGN)).status).toBe(400);
+  expect((await panel("left", SCOPE, first.next!)).status).toBe(400);
+  expect((await panel("active", FOREIGN_SCOPE, first.next!, FOREIGN)).status).toBe(400);
   store.boundedPatch(1, tx => tx.put({ ...scope(SCOPE, active.slice(1).map(id)), revision: 2 }));
-  expect((await panel("active", SCOPE, builder.activeNext!)).status).toBe(400);
+  expect((await panel("active", SCOPE, first.next!)).status).toBe(400);
   const updated = await collect<PanelRule>(cursor => panel("active", SCOPE, cursor));
   expect(updated.map(row => row.id)).toEqual(active.slice(1).map(id).reverse());
 });
@@ -198,8 +208,7 @@ test("existing reads and operator writes preserve history, and a queued page see
     tx.put(rule(1));
     tx.put(scope(SCOPE, [id(1)]));
   });
-  const first = await json<RoleMemoryPanelView>(await panel("overview"));
-  expect(first.scopes.find(row => row.scope === SCOPE)?.active.map(row => row.id)).toEqual([id(1)]);
+  expect((await json<PanelPage<PanelRule>>(await panel("active", SCOPE))).items.map(row => row.id)).toEqual([id(1)]);
   const dispatch = (action: string, headers: Record<string, string>) => POST(new NextRequest("http://localhost/api/role-memory", {
     method: "POST", headers: { host: "localhost", "content-type": "application/json", ...headers },
     body: JSON.stringify({ project: PROJECT, ruleId: id(1), action }),
@@ -207,8 +216,8 @@ test("existing reads and operator writes preserve history, and a queued page see
   expect((await dispatch("delete", { origin: "http://localhost" })).status).toBe(403);
   const cookie = "llv_operator=" + soloBrowserSession();
   expect((await dispatch("delete", { cookie, origin: "https://example.invalid" })).status).toBe(403);
-  const removed = await json<RoleMemoryProjectView>(await dispatch("delete", { cookie, origin: "http://localhost" }));
-  expect(removed.scopes.find(row => row.scope === SCOPE)?.left.map(row => row.id)).toEqual([id(1)]);
+  const removed = await json<{ rule: { id: string; state: string } }>(await dispatch("delete", { cookie, origin: "http://localhost" }));
+  expect(removed).toEqual({ rule: { id: id(1), state: "archived", changedAt: expect.any(String) } } as never);
   const left = await json<PanelPage<PanelRule>>(await panel("left", SCOPE));
   expect(left.items.map(row => row.id)).toEqual([id(1)]);
 
@@ -229,8 +238,8 @@ test("existing reads and operator writes preserve history, and a queued page see
   expect(fresh.items.map(row => row.changedAt)).toEqual([LATER]);
   expect(await json<PanelPage<PanelRule>>(await queued)).toEqual(fresh);
 
-  const legacy = await json<RoleMemoryProjectView>(await GET(request(PROJECT)));
-  expect(legacy.scopes.find(row => row.scope === SCOPE)?.active[0]).toMatchObject({ id: id(1), changedAt: LATER, tasks: 0 });
+  /* The whole-project answer is gone: every read names one bounded page. */
+  expect((await GET(request(PROJECT))).status).toBe(400);
   expect((await panel("rule", id(1), "", FOREIGN)).status).toBe(200);
   expect((await json<PanelPage<unknown>>(await panel("rule", id(1), "", FOREIGN))).items).toEqual([]);
   expect((await json<PanelPage<unknown>>(await panel("versions", id(1), "", FOREIGN))).items).toEqual([]);
@@ -240,10 +249,11 @@ test("existing reads and operator writes preserve history, and a queued page see
 });
 
 test("a cold schema upgrade backfills existing rows and a refused read clears the shared entry", async () => {
-  roleMemoryCollection(true)!.boundedPatch(2, tx => {
+  roleMemoryCollection(true)!.boundedPatch(4, tx => {
     tx.put(rule(1));
     tx.put(scope(SCOPE, [id(1)]));
   });
+  for (const taskId of ["first", "second"]) roleMemoryCollection()!.boundedPatch(1, tx => tx.put(asked(taskId, [id(1)])));
   const file = path.join(root, "state.sqlite");
   closeStateWriterConnections();
   using peer = new Database(file);
@@ -254,7 +264,7 @@ test("a cold schema upgrade backfills existing rows and a refused read clears th
   const refused = await Promise.all([panel("active", SCOPE), panel("active", SCOPE)]);
   expect(refused.map(response => response.status)).toEqual([503, 503]);
   initializeStateCollections(file, []);
-  expect((await json<PanelPage<PanelRule>>(await panel("active", SCOPE))).items.map(row => row.id)).toEqual([id(1)]);
+  expect((await json<PanelPage<PanelRule>>(await panel("active", SCOPE))).items).toEqual([expect.objectContaining({ id: id(1), tasks: 2 })]);
 
   // A writer using REPLACE may leave recursive triggers disabled.
   peer.exec("PRAGMA recursive_triggers=OFF");
@@ -266,7 +276,7 @@ test("a cold schema upgrade backfills existing rows and a refused read clears th
   expect(overview.scopes.some(row => row.scope === SCOPE)).toBe(false);
 });
 
-test("the existing request perimeter denies unprivileged team sessions for both read shapes", () => {
+test("the existing request perimeter denies unprivileged team sessions for every read shape", () => {
   const store = teamStore();
   const session = (role: "member" | "owner") => {
     const member = "fixture-" + role;
@@ -275,8 +285,102 @@ test("the existing request perimeter denies unprivileged team sessions for both 
   };
   const owner = session("owner");
   const member = session("member");
-  for (const shape of [undefined, "overview", "rule"]) {
+  for (const shape of ["overview", "rule", "schedule"]) {
     expect(proxy(request(PROJECT, shape, id(1), "", member)).status).toBe(403);
     expect(proxy(request(PROJECT, shape, id(1), "", owner)).headers.get("x-middleware-next")).toBe("1");
   }
+});
+
+/* The full project view is the reference: whatever a page draws from history
+   has to equal it, over merges, splits, rewrites, repeats, returns and undone passes. */
+test("bounded pages report the same tasks, curation marks, texts, sizes and counterparts as the full view", async () => {
+  const project = "panel-lineage";
+  let turn = 0;
+  const leave = (rule: string, extra: { taskId?: string; rewrite?: string } = {}) => {
+    const from = { project, pipelineId: "lane-" + ++turn, stageId: "build", attempt: 1, roleId: "builder", fixRound: false,
+      conversationId: "conversation_" + turn, ...(extra.taskId ? { taskId: extra.taskId } : {}) };
+    recordLessonRequest({ ...from, at: new Date(Date.UTC(2026, 9, 11, 0, turn)).toISOString() });
+    const why = "An earlier change was accepted without this observation.";
+    return leaveLessons({ request: from, source: from, none: null, lessons: extra.rewrite ? [] : [{ scope: "role", rule, why }],
+      ...(extra.rewrite ? { rewrite: { id: extra.rewrite, rule, why } } : {}) }).left[0]!;
+  };
+  const one = leave("Open the recorded sample before comparing its totals.", { taskId: "task-a" });
+  const two = leave("Read the saved receipt before replaying an acknowledgement.", { taskId: "task-b" });
+  const three = leave("Name the measured revision beside every reported duration.", { taskId: "task-c" });
+  const four = leave("Close the temporary browser when the last frame is written.", { taskId: "task-d" });
+  const five = leave("Check the calendar zone before grouping events by day.");
+  leave("Open the recorded sample before comparing its totals.", { taskId: "task-e" });
+  leave("Read the saved receipt and its owner before replaying an acknowledgement.", { taskId: "task-f", rewrite: two.id });
+  const compare = async () => {
+    const full = projectView(project);
+    const overview = await json<RoleMemoryPanelView>(await panel("overview", "", "", project));
+    for (const level of full.scopes.filter(level => level.kind !== "swarm")) {
+      const header = overview.scopes.find(row => row.scope === level.scope)!;
+      expect(header).toMatchObject({ activeCount: level.active.length, leftCount: level.left.length, revision: level.revision, bound: level.bound });
+      const page = await json<PanelActivePage>(await panel("active", level.scope, "", project));
+      const left = await json<PanelPage<PanelRule>>(await panel("left", level.scope, "", project));
+      expect(page.chars).toBe(level.chars);
+      const drawn = (row: PanelRule) => [row.id, row.rule, row.tasks, row.awaitingCuration, row.versionCount, row.mergedCount];
+      expect(page.items.map(drawn)).toEqual([...level.active].reverse().map(row =>
+        [row.id, row.rule, row.tasks, row.awaitingCuration, row.versions?.length ?? 0, row.mergedFrom?.length ?? 0]));
+      expect(left.items.map(row => row.id).sort()).toEqual(level.left.map(row => row.id).sort());
+      for (const row of left.items) {
+        const other = level.left.find(held => held.id === row.id)!, kept = other.against ?? other.mergedInto;
+        const active = full.scopes.flatMap(held => held.active).find(held => held.id === kept);
+        expect(row.counterpart).toEqual(active && { id: active.id, rule: active.rule });
+      }
+      for (const row of level.active.filter(row => row.versions?.length)) {
+        const texts = await collect<PanelVersion>(cursor => panel("versions", row.id, cursor, project));
+        expect(texts.map(text => text.id).sort()).toEqual(row.versions!.map(text => text.id).sort());
+      }
+    }
+    return full.scopes.find(level => level.scope === one.scope)!;
+  };
+  const before = await compare();
+  expect(before.active.find(row => row.id === one.id)!.tasks).toBe(2);
+  const pass = claimPass({ project, repoDir: root, now: Date.now() })!;
+  const note = "Both observations need the same evidence.";
+  applyCuration(pass, {
+    scopes: [{ scope: before.scope, revision: before.revision, order: [one.id, three.id, `split:${three.id}:1`, five.id] }],
+    merge: [{ into: one.id, from: [two.id], rule: "Open the recorded sample and its receipt before comparing or replaying.", note }],
+    split: [{ id: three.id, note, parts: [{ to: before.scope, rule: "Name the measured revision beside a duration." }, { to: before.scope, rule: "Name the measured machine beside a duration." }] }],
+    archive: [{ id: four.id, reason: "duplicate", against: one.id, note }],
+  });
+  patchPass(pass.id, { state: "succeeded", endedAt: new Date().toISOString() });
+  const curated = await compare();
+  expect(curated.active.find(row => row.id === one.id)!.tasks).toBe(4);
+  /* A return to an earlier text no longer lists the text now in force. */
+  revertRule(curated.active.find(row => row.id === one.id)!.versions![0]!.id);
+  deleteRule(five.id);
+  leave("Check the calendar zone before grouping events by day.", { taskId: "task-g" });
+  await compare();
+});
+
+test("a rule is found by its id at every level, active or removed, and a request that changes moves its task", async () => {
+  const store = roleMemoryCollection(true)!;
+  store.boundedPatch(8, tx => {
+    tx.put(rule(1)); tx.put(rule(2, "machine")); tx.put(rule(5, FOREIGN_SCOPE));
+    tx.put(rule(3, SCOPE, { state: "archived", reason: "duplicate", against: id(1) }));
+    tx.put(scope(SCOPE, [id(1)])); tx.put(scope("machine", [id(2)])); tx.put(scope(FOREIGN_SCOPE, [id(5)]));
+  });
+  const located = async (...rules: number[]) => (await json<PanelPage<PanelLocatedRule>>(await panel("rule", rules.map(id).join(",")))).items;
+  const found = await located(3, 5, 2, 1, 4);
+  expect(found.map(({ scope, rule }) => [scope, rule.id, rule.state])).toEqual([[SCOPE, id(3), "archived"], ["machine", id(2), "active"], [SCOPE, id(1), "active"]]);
+  expect(found[0]!.rule.counterpart).toEqual({ id: id(1), rule: rule(1).rule });
+  const tasks = async () => (await located(1, 2)).map(({ rule }) => rule.tasks);
+  expect(await tasks()).toEqual([0, 0]);
+  store.boundedPatch(1, tx => tx.put(asked("first", [id(1)], { rewrote: id(2) })));
+  expect(await tasks()).toEqual([1, 1]);
+  store.boundedPatch(1, tx => tx.put(asked("first", [id(2)])));
+  expect(await tasks()).toEqual([0, 1]);
+  expect((await panel("rule", range(ROLE_PANEL_RULE_IDS + 1, 1).map(id).join(","))).status).toBe(400);
+  expect((await panel("rule", id(1) + ",")).status).toBe(400);
+});
+
+test("the next pass has its own read, which takes no target or cursor", async () => {
+  roleMemoryCollection(true)!.boundedPatch(2, tx => { tx.put(rule(1)); tx.put(scope(SCOPE, [id(1)])); });
+  const answer = await json<{ nextAt: string | null }>(await panel("schedule"));
+  expect(Object.keys(answer)).toEqual(["nextAt"]);
+  expect((await panel("schedule", SCOPE)).status).toBe(400);
+  expect((await panel("schedule", "", "abc")).status).toBe(400);
 });
