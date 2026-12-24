@@ -632,6 +632,7 @@ test("an idle call costs at most 2 ms of CPU on each side, and 1 000 calls grow 
   const cpuBefore = await cpu();
   for (let i = 0; i < 1_000; i++) await sync(a, peerId);
   const cpuAfter = await cpu();
+  console.info("Ordinary idle CPU per 1 000 syncs (ms):", cpuAfter.map((after, side) => after - cpuBefore[side]!));
   expect(cpuAfter[0]! - cpuBefore[0]!).toBeLessThanOrEqual(2_000);
   expect(cpuAfter[1]! - cpuBefore[1]!).toBeLessThanOrEqual(2_000);
   /* Bun's heap after a forced collection keeps growing for the first few
