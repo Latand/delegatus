@@ -141,7 +141,7 @@ function liveWork(t: TFunction, model: KanbanModel, input: OverviewWorkInput, se
   for (const file of files) {
     const project = projectKey(file);
     if (drawn.has(file.path) || !shown.has(project) || !isWorkingAgent(file, clock)) continue;
-    const seat = Boolean(file.seat) || seats.has(file.path) || Boolean(file.conversationId && seats.has(file.conversationId));
+    const seat = seats.has(file.path) || Boolean(file.conversationId && seats.has(file.conversationId));
     const agent = agentOf(file, conversationFrameRole({ seat, file, project }));
     const name = displayName(project);
     const title = seat ? t("overview.seatRuns") : cleanTitle(file.title) || t("search.untitled");

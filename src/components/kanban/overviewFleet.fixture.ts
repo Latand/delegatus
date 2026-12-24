@@ -172,7 +172,7 @@ export function overviewFleet({ now, uk, scene, conversation, working, task, sta
   });
   for (const [project, resting] of Object.entries(RESTING)) for (const item of resting) tasks.push(task(`fleet-${item.id}`, item.status, say(item.title), say(item.note), 300 * 60, [], { project }));
   if (scene === "crowd") {
-    talk("seat", { project: "harbor", ...OPUS }, "Harbor orchestrator", { ...busy(5, 90), seat: true });
+    talk("seat", { project: "harbor", ...OPUS }, "Harbor orchestrator", busy(5, 90));
     /* A stop nobody has yet, one whose question waits on its card, and a lane between two agents. */
     const stopped = (id: string, project: string, title: Say, over: Record<string, unknown> = {}, attemptOver: Record<string, unknown> = {}) => {
       const taskId = `fleet-${id}`;

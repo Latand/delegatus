@@ -38844,7 +38844,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
      the parent card holding the conversation, its words in the window — and
      Back ends on the screen it left. */
   browserTest("request_attention opens the agent's conversation in its card, and Back returns to the screen it left", async () => {
-    type Ask = { evidence: Evidence & { askEvents: string[]; raiseAsk(path: string, reason: string, origin?: string): void } };
+    type Ask = { evidence: { presence: Array<{ mode: string; focusedPath: string | null }>; askEvents: string[]; raiseAsk(path: string, reason: string, origin?: string): void } };
     const out = path.join(OUT, "attention");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-attention-")));

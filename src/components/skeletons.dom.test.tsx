@@ -155,7 +155,7 @@ test("the desktop board skeleton sizes and folds the seat as this browser keeps 
   const folded = render(<KanbanSkeleton project="folded" />);
   expect(folded.querySelector(".seat")!.classList.contains("folded")).toBe(true);
   /* The cross-project board has no seat. */
-  expect(render(<KanbanSkeleton overview />).querySelector(".seat")).toBeNull();
+  expect(render(<KanbanSkeleton />).querySelector(".seat")).toBeNull();
 });
 
 test("the feed skeleton is anchored to the bottom, like the feed", () => {
