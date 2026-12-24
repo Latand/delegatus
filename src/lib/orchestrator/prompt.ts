@@ -89,7 +89,7 @@ import { shortId } from "@/lib/shortIds";
 import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS, WORKING_RULES_SHORT } from "@/lib/roles/defaults";
 import { configForVariant, VARIANT_PARAMS, variantParamLabel } from "@/lib/roles/paramConfig";
 import { ROLE_VARIANT_IDS, type RoleVariantId } from "@/lib/roles/types";
-import type { RegistryRoleDefinitions, RoleConfig, RoleDefinition } from "@/lib/roles/types";
+import type { ProjectRowNotes, RegistryRoleDefinitions, RoleConfig, RoleDefinition } from "@/lib/roles/types";
 import { renderTaskColorRule } from "@/lib/tasks/colorRule";
 
 /** Initial draft values. The operator may choose any engine, model, account, and
@@ -760,8 +760,15 @@ function resetNote(resets: readonly { row: string; from: RoleConfig }[]): string
   return ` Reset to the default by an update, untouched since: ${resets.map((reset) => `${reset.row} (was ${runtimeLabel(reset.from)})`).join(", ")}; tell the operator, who can restore it in the agent mapping.`;
 }
 
+/** Which rows are the project's own, and when each ends. */
+function projectRowsNote(rows: ProjectRowNotes | undefined): string[] {
+  const own = Object.entries(rows ?? {});
+  return own.length ? [`- This project's own rows: ${own.map(([row, { until }]) => until ? `${row} until ${until}` : row).join(", ")}; the others are the machine's.`] : [];
+}
+
 /** The role table (#1880), rendered at delivery. It changes no default: it
-    shows the ones a stage or spawn gets when it names no runtime. */
+    shows the ones a stage or spawn of the seat's project gets when it names no
+    runtime. */
 export function orchestratorRoleTable(roles: readonly RoleDefinition[]): string {
   const registry = (roles as RegistryRoleDefinitions).registry;
   const registryStatus = registry
@@ -770,10 +777,12 @@ export function orchestratorRoleTable(roles: readonly RoleDefinition[]): string 
   const overriddenNote = overriddenScaffoldNote(roles);
   return [
     ORCHESTRATOR_ROLE_TABLE_HEADING,
-    "Omitting engine, model and effort runs the role's row.",
+    "Omitting engine, model and effort runs the role's row, read when the stage starts.",
     "| role | engine | model | effort | access | for |",
     "| --- | --- | --- | --- | --- | --- |",
     ...roles.map(roleTableRow),
+    ...projectRowsNote(registry?.projectRows),
+    "- Write an operator's order about engine, model or effort into this table in the same turn: role_presets with overrides, project for an order about this project, until for one that ends.",
     `- ${registryStatus}`,
     "- override-stage sets the runtime on the stage from the NEXT attempt, or now with applyNow:true.",
     "- Sonnet 5.5: scoped build, fix, docs, verification, repeated work. Opus 5.5: design, orchestration, hard or high-risk work (runtime, deploys, accounts, migrations, security, cross-cutting refactors). Backend review: Codex; frontend: Opus.",
