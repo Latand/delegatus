@@ -6,6 +6,7 @@ import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { defaultSeatTickSources } from "@/lib/monitor/seatTickSources";
 import { stopWorktreeSweepWorker } from "@/lib/pipelines/worktreeSweepWorker";
 import { projectScope, roleMemoryCollection, roleScope } from "../roleStore";
+import { crossProjectRoleScope } from "../roleScopes";
 import * as viewSource from "../roleViewSource";
 import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUND, type RoleMemoryRule } from "../roleTypes";
 import { settle } from "./admission";
@@ -147,11 +148,68 @@ test("a reviewed scope stays finished in the pass that resumes, until a lesson c
   const pass = started();
   await readCuration(pass);
   await readCuration(pass, BUILDER);
-  expect(end(pass, NOW + MINUTE, "timed-out")).toMatchObject({ state: "partial", failure: null, partialReason: "timed-out", unfinished: [OWN], checkpoint: { [BUILDER]: 1 } });
+  expect(end(pass, NOW + MINUTE)).toMatchObject({ state: "partial", failure: null, partialReason: "incomplete", unfinished: [OWN], checkpoint: { [BUILDER]: 1 } });
   const next = started(NOW + 17 * MINUTE);
   expect((await readCuration(next)).reviewScopes).toEqual([OWN]);
   rule(BUILDER, "r_three");
   expect((await readCuration(next)).reviewScopes.toSorted()).toEqual([OWN, BUILDER].toSorted());
+});
+
+const CUT_SHORT = [
+  ["host-died", { failure: "host-died", partialReason: "interrupted" }, "the agent process stopped before finishing"],
+  ["turn-error", { failure: "turn-error", partialReason: "interrupted" }, "the agent turn failed"],
+  ["timed-out", { failure: null, partialReason: "timed-out" }, "the time limit ended the turn"],
+] as const;
+test.each(CUT_SHORT)("a turn cut short by %s leaves a scope it had only read to the retry", async (failure, recorded, cause) => {
+  rule(BUILDER, "r_one");
+  const pass = started();
+  await readCuration(pass);
+  expect(await readCuration(pass, BUILDER)).toMatchObject({ reviewComplete: true });
+  const held = end(pass, NOW + MINUTE, failure);
+  expect(held).toMatchObject({ state: "partial", outcome: "partial", ...recorded, unfinished: [BUILDER], unsettled: 1, checkpoint: {} });
+  expect(passReason(held, NOW)).toBe(`${cause}; 1 of 1 scopes left`);
+  const next = started(NOW + 17 * MINUTE);
+  expect((await readCuration(next)).reviewScopes).toEqual([BUILDER]);
+});
+
+test.each(CUT_SHORT)("a turn cut short by %s after its last commit is finished", async failure => {
+  rule(BUILDER, "r_one"); rule(OWN, "r_two");
+  const pass = started();
+  await readCuration(pass);
+  for (const scope of [BUILDER, OWN]) { await readCuration(pass, scope); commit(pass, scope); }
+  const held = end(pass, NOW + MINUTE, failure);
+  expect(held).toMatchObject({ state: "succeeded", outcome: "reviewed", failure: null });
+  expect(held.unsettled).toBeUndefined();
+});
+
+test("a turn cut short keeps no scope it read for comparison only", async () => {
+  // Four scopes are assigned at most; the fifth is read beside them.
+  const scopes = [BUILDER, OWN, "machine", crossProjectRoleScope("builder"), roleScope(PROJECT, "orchestrator")];
+  scopes.forEach((scope, index) => rule(scope, `r_${index}`));
+  const pass = started();
+  const { reviewScopes } = await readCuration(pass);
+  const beside = scopes.find(scope => !reviewScopes.includes(scope))!;
+  await readCuration(pass, reviewScopes[0]!); commit(pass, reviewScopes[0]!);
+  await readCuration(pass, beside);
+  const held = end(pass, NOW + MINUTE, "timed-out");
+  expect(held.unfinished).toEqual(reviewScopes.slice(1));
+  expect(held.checkpoint).toEqual({ [reviewScopes[0]!]: 2 });
+});
+
+test("a pass that leaves archive work open keeps the scopes it reviewed", async () => {
+  rule(BUILDER, "r_one");
+  rule(OWN, "r_archived", { state: "archived", reason: "budget" });
+  const pass = started();
+  expect(pass.budgetSweepCandidates).toEqual({ [OWN]: ["r_archived"] });
+  const { reviewScopes } = await readCuration(pass);
+  expect(reviewScopes.toSorted()).toEqual([OWN, BUILDER].toSorted());
+  for (const scope of reviewScopes) await readCuration(pass, scope);
+  const held = end(pass, NOW + MINUTE);
+  expect(held).toMatchObject({ state: "partial", partialReason: "incomplete", failure: "budget-sweep-incomplete: 1 scopes" });
+  expect(held.checkpoint).toEqual({ [BUILDER]: 1 });
+  const next = started(NOW + 17 * MINUTE);
+  expect(next).toMatchObject({ resumedFrom: pass.id, budgetSweepCandidates: { [OWN]: ["r_archived"] } });
+  expect((await readCuration(next)).reviewScopes).toEqual([OWN]);
 });
 
 test("a refused edit that nothing replaced leaves its scope open; a later commit closes it", async () => {
@@ -348,8 +406,14 @@ test("the judgement uses recorded facts only", () => {
   expect(judge({ ...failedRead, assigned: [BUILDER], rulesRead: true })).toBe("partial");
   expect(judge({ ...failedRead, assigned: [BUILDER, OWN] }, null, 1, [BUILDER])).toBe("partial");
   expect(judge({ ...failedRead, assigned: [] })).toBe("reviewed");
-  // The time limit after the last assigned scope takes nothing away.
-  expect(judge({ readAt: iso(NOW), assigned: [BUILDER], reviewed: { [BUILDER]: 1 } }, "timed-out")).toBe("reviewed");
+  // The time limit after the last commit takes nothing away; a read alone may
+  // have died before its judgement.
+  expect(judge({ readAt: iso(NOW), assigned: [BUILDER], reviewed: { [BUILDER]: 1 } }, "timed-out", 1, [BUILDER])).toBe("reviewed");
+  expect(judge({ readAt: iso(NOW), assigned: [BUILDER], reviewed: { [BUILDER]: 1 } }, "timed-out")).toBe("partial");
+  // A turn that ended by itself over an import gap still judged what it read.
+  expect(judgePass({ evidence: { readAt: iso(NOW), assigned: [BUILDER, OWN], reviewed: { [BUILDER]: 1 } }, conversationId: "conversation_fixture", transcriptPath: null,
+    importBatch: { importId: "fixture", candidates: [] } }, "import-accounting: 1 occurrence", { calls: 0, changed: 0 }, new Set()))
+    .toMatchObject({ outcome: "partial", partialReason: "incomplete", failure: "import-accounting: 1 occurrence", unfinished: [OWN] });
   expect(judge({ readAt: iso(NOW), assigned: [BUILDER, OWN], reviewed: { [BUILDER]: 1 } }, "timed-out")).toBe("partial");
   // A committed call proves the read even if its own record was lost.
   expect(judge({}, null, 1, [BUILDER])).toBe("reviewed");

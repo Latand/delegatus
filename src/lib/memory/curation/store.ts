@@ -815,6 +815,16 @@ export function recordApplyRefusal(id: string, scopes: unknown): void {
 export function committedScopes(pass: Pick<CuratorPass, "id" | "scopes">): Set<string> {
   return new Set(scopeMembershipRows(pass.scopes.map(canonicalScope)).flatMap(row => row.curationCheckpoint?.pass === pass.id ? [row.scope] : []));
 }
+/** How many offered decisions are neither in `read` nor behind a rule. */
+export function openDecisions(pass: Pick<CuratorPass, "decisionEvidence">, read: readonly string[]): number {
+  const seen = new Set(read);
+  const rest = (pass.decisionEvidence ?? []).filter(ref => !seen.has(ref.id));
+  const memory = rest.length ? roleMemoryCollection() : null;
+  return rest.filter(ref => {
+    const rule = memory?.get(`r:${ref.id}`);
+    return !(rule?.kind === "rule" && !rule.versionOf && rule.source.origin === "decision");
+  }).length;
+}
 function settledTroubles(held: CurationTroubles | undefined, pass: CuratorPass, committed: readonly string[]): CurationTroubles | undefined {
   const unread = pass.outcome === "unread" || pass.outcome === "not-started";
   const left = pass.outcome === "partial" && pass.partialReason !== "sweep-batch";
@@ -877,21 +887,11 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
       next.partialReason = "sweep-batch";
       if (next.outcome) next.outcome = "partial";
     }
+    // What a turn cut short had only read, it may not have judged.
+    const cutShort = next.partialReason === "timed-out" || next.partialReason === "interrupted";
     const committed = !passIsLive(next) && next.outcome ? [...committedScopes(held)] : [];
-    if (passIsLive(held) && !passIsLive(next) && next.state !== "succeeded") {
-      // A late settlement or a restart can reconstruct progress even when
-      // acknowledgement or the separate count refresh never ran.
-      const checkpoint: Record<string, number> = {};
-      for (const row of scopeMembershipRows(held.scopes.map(canonicalScope))) {
-        const mark = row.curationCheckpoint;
-        if (mark?.revision === row.revision && mark.pass === id || held.checkpoint?.[row.scope] === row.revision
-          || held.evidence?.reviewed?.[row.scope] === row.revision && !next.unfinished?.includes(row.scope)) {
-          checkpoint[row.scope] = row.revision;
-        }
-      }
-      if (next.state === "partial" || Object.keys(checkpoint).length) next.checkpoint = checkpoint;
-    }
     let pendingDecisionCopies: string[] | undefined;
+    const sweepOpen = new Set<string>();
     if (patch.state === "succeeded" && held.budgetSweepCandidates) {
       const missing = Object.entries(held.budgetSweepCandidates).filter(([scope, ids]) => {
         let row: ReturnType<typeof roleRowWithHistory> | undefined;
@@ -904,6 +904,7 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
           return !(row?.kind === "scope" && row.history.some(change => change.pass === id && !change.revertedAt && change.restored?.includes(candidate)));
         });
       });
+      for (const [scope] of missing) sweepOpen.add(canonicalScope(scope));
       if (missing.length) { delete next.partialReason; leftWork(next, `budget-sweep-incomplete: ${missing.length} scopes`); }
     }
     if (passIsLive(held) && !passIsLive(next) && held.budgetSweepCandidates) {
@@ -915,6 +916,19 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
       });
       pendingDecisionCopies = remainingCopies.map(pair => pair.copy);
       if (next.state === "succeeded" && remainingCopies.length) leftWork(next, `decision-copy-merge-incomplete: ${remainingCopies.length} copies`);
+    }
+    if (passIsLive(held) && !passIsLive(next) && next.state !== "succeeded") {
+      // A late settlement or a restart can reconstruct progress even when
+      // acknowledgement or the separate count refresh never ran.
+      const checkpoint: Record<string, number> = {};
+      for (const row of scopeMembershipRows(held.scopes.map(canonicalScope))) {
+        const mark = row.curationCheckpoint;
+        if (mark?.revision === row.revision && mark.pass === id || held.checkpoint?.[row.scope] === row.revision
+          || !cutShort && held.evidence?.reviewed?.[row.scope] === row.revision && !next.unfinished?.includes(row.scope) && !sweepOpen.has(row.scope)) {
+          checkpoint[row.scope] = row.revision;
+        }
+      }
+      if (next.state === "partial" || Object.keys(checkpoint).length) next.checkpoint = checkpoint;
     }
     if (!passIsLive(next)) Object.assign(next, sweepCounts(next));
     if (passIsLive(held) && !passIsLive(next) && next.outcome) {
@@ -936,18 +950,14 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
     }
     if (!passIsLive(next)) {
       const machine = tx.get("machine");
-      const reviewed = new Set(held.decisionReadIds);
-      const memory = next.state === "succeeded" && held.decisionEvidence && reviewed.size < held.decisionEvidence.length
-        ? roleMemoryCollection() : null;
-      const completed = next.state === "succeeded" && held.decisionEvidence?.every(ref => {
-        if (reviewed.has(ref.id)) return true;
-        const rule = memory?.get(`r:${ref.id}`);
-        return rule?.kind === "rule" && !rule.versionOf && rule.source.origin === "decision";
-      });
+      // An unfinished rule scope takes nothing from the decisions reviewed.
+      const worked = next.state === "succeeded" || next.state === "partial";
+      const reviewed = worked && !cutShort ? held.decisionReadIds ?? [] : [];
+      const completed = worked && !!held.decisionEvidence && !openDecisions(held, reviewed);
       if (machine?.kind === "machine" && machine.current === id) tx.put({ ...machine, current: null,
         ...(next.state === "succeeded" ? { lastSucceededAt: next.endedAt ?? held.claimedAt } : {}),
         ...(completed && !held.decisionEvidenceHasMore ? { decisionsThrough: held.claimedAt, decisionReviewedIds: [] }
-          : next.state === "succeeded" && reviewed.size
+          : reviewed.length
             ? { decisionReviewedIds: [...new Set([...(machine.decisionReviewedIds ?? []), ...reviewed])] } : {}),
         ...(pendingDecisionCopies ? { pendingDecisionCopies } : {}),
         ...(next.outcome ? { troubles: settledTroubles(machine.troubles, next, committed) } : {}),

@@ -16,8 +16,8 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { isCrossProjectRoleScope, MACHINE_SCOPE, scopeProject } from "../roleScopes";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { isLegatusScope } from "./decisionEvidence";
-import { judgePass } from "./outcome";
-import { committedScopes, machinePassAuthority, patchPass, readPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
+import { IMPORT_GAP, judgePass } from "./outcome";
+import { committedScopes, machinePassAuthority, openDecisions, patchPass, readPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { curatorCallerOf, curatorOwnerOf } from "./guard";
 import { importBatchAccountingGap } from "../importCuration";
@@ -184,11 +184,12 @@ export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure
   const current = readPassAuthority(pass.id);
   if (!current || !passIsLive(current)) return current?.failure?.startsWith("abandoned:") ? `curation: failed, ${current.failure}` : null;
   const accountingGap = !failure ? importBatchAccountingGap(current) : null;
-  const settledFailure = failure ?? (accountingGap ? `import-accounting: ${accountingGap}` : null);
+  const settledFailure = failure ?? (accountingGap ? `${IMPORT_GAP}: ${accountingGap}` : null);
   // A pass claimed by an earlier release left no record of its reads. It keeps
   // the reading that release gave it.
   const verdict = current.evidence
-    ? judgePass(current, settledFailure, readPass(current.id)?.counts ?? current.counts, committedScopes(current))
+    ? judgePass(current, settledFailure, readPass(current.id)?.counts ?? current.counts, committedScopes(current),
+      settledFailure ? openDecisions(current, []) : 0)
     : settledFailure === "timed-out" ? { state: "partial" as const, failure: null, partialReason: "timed-out" as const }
       : { state: settledFailure ? "failed" as const : "succeeded" as const, failure: settledFailure };
   // Final state releases the machine claim even if archive placement is unavailable.

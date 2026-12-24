@@ -35,7 +35,9 @@ import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUND, type RoleMemoryRule } from "..
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
 import { LEGATUS_SCOPE, decisionRuleSource, selectDecisionEvidence } from "./decisionEvidence";
 import { readCuration } from "./read";
-import { claimPass, curationStatus, patchPass } from "./store";
+import { claimPass, curationStatus, patchPass, readPass } from "./store";
+import { settle } from "./admission";
+import { defaultSeatTickSources } from "@/lib/monitor/seatTickSources";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 
 const START = Date.parse("2026-10-11T08:00:00.000Z");
@@ -752,6 +754,68 @@ test("successful discarded batches advance through reviewed forms without starvi
   expect(next.decisionEvidence).toHaveLength(1);
   expect(next.decisionEvidence?.[0]).toMatchObject({ reviewId: rounds[0]!.id });
   expect(next.decisionEvidenceHasMore).toBe(false);
+});
+
+const MINUTE = 60_000;
+/** Two rule scopes, of which a pass reads one and leaves the other. */
+function twoScopes() {
+  const seed = activeRule(lesson().id);
+  roleMemoryCollection(true)!.boundedPatch(4, tx => [roleScope(formProject, "builder"), projectScope(formProject)].forEach((scope, i) => {
+    tx.put({ ...seed, id: `r_fixture_${i}`, scope });
+    tx.put({ kind: "scope", scope, revision: 1, active: [`r_fixture_${i}`], history: [] });
+  }));
+}
+async function partialPass(now: number, failure: string | null = null) {
+  const claimed = claimPass({ project: formProject, now, repoDir: null })!;
+  const pass = patchPass(claimed.id, { state: "running", conversationId: `conversation_${claimed.id}` })!;
+  const { reviewScopes } = await readCuration(pass);
+  expect(reviewScopes).toHaveLength(2);
+  let page = await readCuration(pass, "decisions");
+  while (page.cursor) page = await readCuration(pass, "decisions", page.cursor);
+  return { pass, reviewScopes, end: () => {
+    settle(pass, { sources: { ...defaultSeatTickSources(), now: () => now + MINUTE }, archive: () => {} }, failure);
+    return readPass(pass.id)!;
+  } };
+}
+
+test.each([["itself", null, 0], ["the time limit", "timed-out", 3], ["a dead host", "host-died", 3]] as const)("after a partial pass ended by %s, %s, the next one is offered %i of the decisions it read", async (_end, failure, offered) => {
+  twoScopes();
+  [1, 2, 3].forEach(number => answer(form(number), 0, `typed choice ${number}`, number));
+  const first = await partialPass(START + 10, failure);
+  await readCuration(first.pass, first.reviewScopes[0]!);
+  expect(first.pass.decisionEvidence).toHaveLength(3);
+  expect(first.end()).toMatchObject({ state: "partial", outcome: "partial" });
+  const next = claimPass({ project: formProject, now: START + 17 * MINUTE, repoDir: null })!;
+  expect(next.decisionEvidence).toEqual(first.pass.decisionEvidence!.slice(0, offered));
+});
+
+test("repeated partial passes reach the decisions behind a full batch", async () => {
+  twoScopes();
+  const rounds = Array.from({ length: 52 }, (_, i) => form(500 + i));
+  rounds.forEach((round, i) => answer(round, 0, `typed choice ${i}`, i + 1));
+  const first = await partialPass(START + 60);
+  expect(first.pass).toMatchObject({ decisionEvidenceHasMore: true });
+  expect(first.end().state).toBe("partial");
+  const second = await partialPass(START + 17 * MINUTE);
+  expect(second.pass.decisionEvidence?.map(ref => "reviewId" in ref && ref.reviewId)).toEqual([rounds[1]!.id, rounds[0]!.id]);
+  expect(second.end().state).toBe("partial");
+  const third = claimPass({ project: formProject, now: START + 48 * MINUTE, repoDir: null })!;
+  expect(third.decisionEvidence).toEqual([]);
+});
+
+test("a turn cut short after its last commit still owes a decision it only read", async () => {
+  twoScopes();
+  [1, 2].forEach(number => answer(form(number), 0, `typed choice ${number}`, number));
+  const { pass, reviewScopes, end } = await partialPass(START + 10, "host-died");
+  const [adopted, open] = pass.decisionEvidence!;
+  const target = projectScope(formProject);
+  for (const scope of reviewScopes) applyCuration(pass, { scopes: order(scope, ...(scope === target ? [`decision:${adopted!.id}`] : [])),
+    ...(scope === target ? { adoptDecision: [{ evidence: adopted!.id, to: scope, rule, why, note: why }] } : {}) }, at(20));
+  const held = end();
+  expect(held).toMatchObject({ state: "partial", failure: "host-died", partialReason: "interrupted" });
+  expect(held.unfinished).toBeUndefined();
+  const next = claimPass({ project: formProject, now: START + 17 * MINUTE, repoDir: null })!;
+  expect(next.decisionEvidence).toEqual([open!]);
 });
 
 test("a clean pass that skips decisions leaves them eligible", async () => {

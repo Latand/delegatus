@@ -22,6 +22,8 @@ export interface CurationEvidence {
 /** Failures that end a pass before an agent exists. */
 const NOT_STARTED = new Set(["no-account", "no-repository", "launch-refused", "launch-failed", "launch-preparation"]);
 export const RULES_UNREAD = "rules-unread";
+/** The turn ended by itself and left import candidates unaccounted. */
+export const IMPORT_GAP = "import-accounting";
 
 export interface PassVerdict {
   outcome: CurationOutcome;
@@ -34,9 +36,10 @@ export interface PassVerdict {
 
 /** Judges a finished pass by what it did. `failure` is why its turn stopped
  * early, null when the turn ended by itself; `committed` are the scopes whose
- * current checkpoint this pass wrote. */
-export function judgePass(pass: Pick<CuratorPass, "evidence" | "conversationId" | "transcriptPath"> & Partial<Pick<CuratorPass, "importBatch" | "decisionEvidence" | "decisionReadIds" | "budgetSweepCandidates">>, failure: string | null,
-  counts: { calls: number; changed: number }, committed: ReadonlySet<string>): PassVerdict {
+ * current checkpoint this pass wrote; `openDecisions` counts the offered
+ * operator decisions that became no rule. */
+export function judgePass(pass: Pick<CuratorPass, "evidence" | "conversationId" | "transcriptPath"> & Partial<Pick<CuratorPass, "importBatch" | "budgetSweepCandidates">>, failure: string | null,
+  counts: { calls: number; changed: number }, committed: ReadonlySet<string>, openDecisions = 0): PassVerdict {
   const evidence = pass.evidence ?? {};
   const read = !!evidence.readAt || counts.calls > 0 || committed.size > 0;
   if (!read) {
@@ -46,22 +49,24 @@ export function judgePass(pass: Pick<CuratorPass, "evidence" | "conversationId" 
     return { outcome: "unread", state: "failed", failure: failure ?? RULES_UNREAD };
   }
   // A scope over its bound needs an edit; every other scope is done once it
-  // was read to the end and no edit of it was refused.
+  // was read to the end and no edit of it was refused. A turn cut short may
+  // have died between the read and its judgement, so only a commit counts.
+  const cutShort = !!failure && !failure.startsWith(`${IMPORT_GAP}:`);
   const unfinished = (evidence.assigned ?? []).filter(scope => !committed.has(scope)
-    && (evidence.reviewed?.[scope] === undefined || !!evidence.over?.includes(scope) || !!evidence.refused?.includes(scope)));
+    && (cutShort || evidence.reviewed?.[scope] === undefined || !!evidence.over?.includes(scope) || !!evidence.refused?.includes(scope)));
   const left = unfinished.length ? { unfinished } : {};
   // The list names the scopes and holds no rule: a pass whose every read of
   // the rules failed is as unread as one without the list.
   if (evidence.readFailures && !evidence.rulesRead && !counts.calls && !committed.size && evidence.assigned?.length !== 0) {
     return { outcome: "unread", state: "failed", failure: failure ?? RULES_UNREAD, ...left };
   }
-  // A turn cut short after its last assigned scope left nothing behind, unless
-  // it also carried work with its own accounting.
-  const extra = !!pass.importBatch || (pass.decisionEvidence?.length ?? 0) > (pass.decisionReadIds?.length ?? 0)
+  // A turn cut short after its last commit left nothing behind, unless it
+  // also carried work with its own accounting.
+  const extra = !!pass.importBatch || openDecisions > 0
     || Object.keys(pass.budgetSweepCandidates ?? {}).length > 0;
   const finished = !!evidence.assigned && !unfinished.length && !extra;
   if (!finished && failure === "timed-out") return { outcome: "partial", state: "partial", failure: null, partialReason: "timed-out", ...left };
-  if (!finished && failure) return { outcome: "partial", state: "partial", failure, partialReason: "interrupted", ...left };
+  if (!finished && failure) return { outcome: "partial", state: "partial", failure, partialReason: cutShort ? "interrupted" : "incomplete", ...left };
   // Without the list there is no assignment to compare: some finished scope
   // has to show that the pass did its work.
   const nothingFinished = !evidence.assigned && !counts.calls && !committed.size && !Object.keys(evidence.reviewed ?? {}).length;
