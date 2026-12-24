@@ -4,7 +4,7 @@ import { ensureStagePullRequest } from "./stagePullRequest";
 import { publicationSummary } from "@/lib/forge/publicationLanguage";
 import type { ExecPort } from "@/lib/workflows/provision";
 import { fs, tickPipelines, loadPipelines, savePipelines } from "./engine.fixture";
-import { isBodyPatch, fixture, originalBudgetBody, fixSummary, finalBudgetFixFixture, publishedHeadFixture, startLegacyRecheck } from "./stagePullRequest.fixture";
+import { isBodyPatch, fixture, originalBudgetBody, fixSummary, finalBudgetFixFixture, publishedHeadFixture, startLegacyRecheck, unsafeSummary } from "./stagePullRequest.fixture";
 
 async function successorReviewFixture(body: (oldHead: string) => string) {
   const f = await fixture();
