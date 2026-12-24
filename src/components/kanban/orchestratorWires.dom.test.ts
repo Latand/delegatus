@@ -397,8 +397,8 @@ describe("a wire under the pointer and the keyboard, and riding its column's scr
     layer.act([{ kind: "stage", taskId: "far", pipelineId: null, at: Date.now() }, { kind: "stage", taskId: "b", pipelineId: null, at: Date.now() }]);
     const hit = root.querySelector('path.oa-hit[data-oa-hit="count:assigned:below"]')!;
     expect(hit.getAttribute("clip-path")).toMatch(/^url\(#oa-\d+-blocks\)$/);
-    /* It stops in the column's padding, short of the cards. */
-    expect(hit.getAttribute("d")!.endsWith("H403")).toBe(true);
+    /* It stops at the column's edge, short of the cards. */
+    expect(hit.getAttribute("d")!.endsWith("H400")).toBe(true);
     fire(hit, "click");
     expect(jumps).toEqual(["b"]);
   });
@@ -874,7 +874,7 @@ describe("route geometry across the board's layouts", () => {
     expect(bends(d)).toBe(1);
     expect(d.startsWith("M630,870 ")).toBe(true);
     /* Into the count, 16 px under the scroller's top (882 + 46). */
-    expect(points(d).at(-1)).toEqual({ x: 649, y: 944 });
+    expect(points(d).at(-1)).toEqual({ x: 640, y: 944 });
     expect(through(d, obstacles(spec))).toBe(false);
     expect(length(d)).toBeLessThan(100);
   });
@@ -886,7 +886,7 @@ describe("route geometry across the board's layouts", () => {
       made.act("far");
       const d = made.stub()!;
       expect(document.querySelector(".oa-stub")!.textContent).toBe("↑ +1");
-      expect(points(d).at(-1)).toEqual({ x: column[0] + 10, y: column[1] + 46 + 16 });
+      expect(points(d).at(-1)).toEqual({ x: column[0] + 1, y: column[1] + 46 + 16 });
       /* The card itself is out of sight, above the scroller: the seat and the links are what is in the way. */
       expect(through(d, obstacles({ ...spec, cards: {} }))).toBe(false);
       if (spec.strip) expect(made.seatPorts().every((port) => offStrip(spec.strip!, port) <= 8)).toBe(true);

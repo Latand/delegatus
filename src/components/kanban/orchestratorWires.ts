@@ -924,7 +924,8 @@ export function createOrchestratorWires(host: WiresHost): OrchestratorWires {
         stub.hidden = hidden;
         stub.chip.textContent = `${where === "above" ? "↑" : "↓"} +${hidden.length}`;
         const y = where === "above" ? entry.view.top + 6 : entry.view.bottom - 26;
-        const x = entry.column.left + (phone ? 14 : 10);
+        /* The desktop's cards fill their column's width, so the count stands at their edge and its wire ends there. */
+        const x = entry.column.left + (phone ? 14 : 1);
         stub.chip.style.left = `${Math.round(x)}px`;
         stub.chip.style.top = `${Math.round(y)}px`;
         /* A count fades with the last of the wires it stands for. */
@@ -934,8 +935,8 @@ export function createOrchestratorWires(host: WiresHost): OrchestratorWires {
         const routed = routeTo(entry.column, entry.bounds, y + 10, x);
         stub.wire.setAttribute("d", routed.d);
         stub.exit = routed.exit;
-        /* Its hit stroke stops in the column's padding, short of the cards. */
-        stub.hit.setAttribute("d", route(seat, side, entry.column, y + 10, entry.column.left + (phone ? 10 : 3), leftGutter(entry.column, entry.bounds), blocks).d);
+        /* Its hit stroke stops short of the cards. */
+        stub.hit.setAttribute("d", route(seat, side, entry.column, y + 10, entry.column.left + (phone ? 10 : 0), leftGutter(entry.column, entry.bounds), blocks).d);
         drawn += 1;
       }
     }
