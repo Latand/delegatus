@@ -65,7 +65,7 @@ export function member(id: string, { title = `Talk ${id}`, from, to = null, stat
 
 export function workCard(pipelines: Pipeline[], members: KanbanMember[] = [], over: Partial<KanbanCard> = {}): KanbanCard {
   return {
-    id: "task:t1", project: "project-a", status: "assigned", title: "A task", members, past: [], pipelines: pipelines.map((pipeline) => summarizePipeline(pipeline)),
+    id: "task:t1", project: "project-a", status: "assigned", title: "A task", members, folded: [], past: [], pipelines: pipelines.map((pipeline) => summarizePipeline(pipeline)),
     task: { id: "t1", text: "A task", status: "assigned", assignments: [] }, ...over,
   } as unknown as KanbanCard;
 }

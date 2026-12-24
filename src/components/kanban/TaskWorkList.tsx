@@ -79,7 +79,7 @@ export function TalkWho({ talk }: { talk: Talk }) {
   );
 }
 
-function Row({ talk, words, layout, current, open, onOpenTalk, onClose, late }: { talk: Talk; late: boolean } & Pick<TaskWorkListProps, "words" | "layout" | "current" | "open" | "onOpenTalk" | "onClose">) {
+function Row({ talk, words, layout, current, open, onOpenTalk, onClose, late, last }: { talk: Talk; /** Left out of a narrow card. */ late: boolean; /** The oldest of all: the line ends at its mark. */ last: boolean } & Pick<TaskWorkListProps, "words" | "layout" | "current" | "open" | "onOpenTalk" | "onClose">) {
   const { t } = useLocale();
   const list = layout === "list";
   const spoken = spokenTalk(words, talk);
@@ -92,6 +92,7 @@ function Row({ talk, words, layout, current, open, onOpenTalk, onClose, late }: 
     "data-talk": talk.key,
     "data-state": talk.state,
     "data-stage": talk.stage?.stage.id,
+    "data-about": talk.subject ? "" : undefined,
     "data-stage-live": talk.stage && talk.state === "run" && !held ? "" : undefined,
     "data-member": talk.stage ? undefined : talk.file?.path,
     "data-open-agent-jump": listed ? talk.identity! : undefined,
@@ -107,7 +108,7 @@ function Row({ talk, words, layout, current, open, onOpenTalk, onClose, late }: 
     </>}
   </>;
   return (
-    <li className="wk-item" data-late={late ? "" : undefined} data-current={shown ? "" : undefined} data-open-agent={listed ? talk.identity! : undefined}>
+    <li className="wk-item" data-late={late ? "" : undefined} data-last={last ? "" : undefined} data-current={shown ? "" : undefined} data-open-agent={listed ? talk.identity! : undefined}>
       {talk.conversation
         ? <button type="button" className="wk-row" {...marks} aria-label={spoken} aria-current={shown ? "true" : undefined} title={(list && talk.result) || runs} onClick={() => onOpenTalk(talk)}>{body}</button>
         : <div className="wk-row" {...marks} role="group" aria-label={spoken} title={runs}>{body}</div>}
@@ -169,7 +170,7 @@ function Rows({ talks, lane, days, ...props }: { talks: readonly Talk[]; lane?: 
         const late = index >= narrow;
         return <Fragment key={talk.key}>
           {caption ? <li className="wk-day" data-late={late ? "" : undefined}>{sentence(caption, words)}</li> : null}
-          <Row talk={talk} late={late} {...props} />
+          <Row talk={talk} late={late} last={index === talks.length - 1} {...props} />
         </Fragment>;
       })}
       {more(narrow, "narrow")}

@@ -20,7 +20,7 @@ import type { TaskBand } from "@/components/scheme/taskBands";
 import { sameFileExceptSizeAndMtime, taskWorkflowMembershipKey, type TaskWorkflow, type TaskWorkflowProjection } from "@/components/tasks/taskWorkflowModel";
 import { workingSince } from "@/components/workingSince";
 import { isWorkingAgent, workingAgentCount } from "@/components/workingAgents";
-import { turnIsRunning } from "@/components/turnDuration";
+import { hostGoneWorkExpired, turnIsRunning, turnLeftOpen } from "@/components/turnDuration";
 import { DONE_TASK_BOARD_RETENTION_MS, taskShowsOnBoard } from "@/lib/tasks/boardVisibility";
 import { laneMovedAt } from "@/lib/pipelines/laneMovement";
 import { bandHoldsMembers } from "@/components/scheme/taskBands";
@@ -70,6 +70,18 @@ export interface KanbanMember {
   stage: { pipeline: Pipeline; stage: PipelineStage } | null;
 }
 
+/** A conversation of the card without a tile, for the list of who worked. It
+    keeps neither the transcript's size nor its last write, and its state asks
+    no clock, so a quiet refresh of one leaves the card as it was. */
+export interface KanbanFolded {
+  /** Its transcript, the key a tile of it would have. */
+  key: string;
+  file: Omit<FileEntry, "size" | "mtime">;
+  state: Extract<MobileRowStateKey, "working" | "killed" | "done">;
+  working: boolean;
+  latest: string | null;
+}
+
 export interface KanbanMirror {
   key: string;
   file: FileEntry;
@@ -95,6 +107,9 @@ export interface KanbanCard {
       (#1834); empty when the task has none, and the row is then absent. */
   details: string;
   members: KanbanMember[];
+  /** The task's own conversations the board draws no tile for, most of them
+      because their work is over (`conversationSettled`). */
+  folded: KanbanFolded[];
   mirrors: KanbanMirror[];
   /** Distinct conversations the card holds, counted from members, mirrors
       and durable rows that name a transcript or a minted conversation id. A
@@ -387,6 +402,13 @@ function memberOf(key: string, file: FileEntry, stageByPath: ReadonlyMap<string,
     latest: nowFragment(file),
     stage: stage ?? null,
   };
+}
+
+function foldedOf(entry: FileEntry): KanbanFolded {
+  const { size: _size, mtime: _mtime, ...file } = entry;
+  const gone = entry.proc === "killed" || entry.proc === "done" || hostGoneWorkExpired(entry, Number.POSITIVE_INFINITY);
+  const state = gone ? (turnLeftOpen(entry) ? "killed" : "done") : turnIsRunning(entry, Number.NEGATIVE_INFINITY) ? "working" : "done";
+  return { key: entry.path, file, state, working: state === "working", latest: nowFragment(entry) };
 }
 
 function referenceIdentity(reference: { conversationId: string | null; path: string | null; file: FileEntry | null }): string | null {
@@ -867,6 +889,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     const identities = new Set<string>();
     let notLoaded = 0;
     const notLoadedRefs: KanbanRecordedConversation[] = [];
+    const folded: KanbanFolded[] = [];
     const neverMinted: { kind: string; state: string; conversationId: string | null; launchId: string | null; path: string | null }[] = [];
     for (const member of members) identities.add(conversationIdentity(member.file));
     for (const mirror of mirrors) identities.add(conversationIdentity(mirror.file));
@@ -893,6 +916,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
         || (reference.conversationId !== null && knownConversations.has(reference.conversationId));
       if (known) {
         identities.add(identity);
+        if (reference.file && !stageByPath.has(reference.file.path) && !stageWork(reference)) folded.push(foldedOf(reference.file));
         return;
       }
       /* Not on this board. A row that names a transcript, or a conversation
@@ -1040,6 +1064,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       description,
       details: task?.details ?? "",
       members,
+      folded,
       mirrors,
       conversations: identities.size,
       notLoaded,

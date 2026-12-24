@@ -824,7 +824,9 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
         if (entry && !followed && (!sameStack(entry.stack, state.stack) || entry.sheet !== state.sheet)) {
           set({ stack: entry.stack, sheet: entry.sheet, motion: "pop", bump: null });
         }
-        result = entry ? { kind: "phone", entry, topChanged: !sameScreen(before, topScreen(entry)) } : { kind: "foreign" };
+        /* A screen that waited for this pop has taken the entry over: what the
+           entry named before is not on screen, and nothing of it replays. */
+        result = entry ? { kind: "phone", entry, topChanged: !followed && !sameScreen(before, topScreen(entry)) } : { kind: "foreign" };
       } else if (entry) {
         adopt = false;
         pendingPops = 0;

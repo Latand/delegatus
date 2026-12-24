@@ -50,7 +50,7 @@ const lane = (state: Pipeline["state"], cursor: string, attempt: string, extra: 
 function card(pipelines: Pipeline[], extra: Partial<KanbanCard> = {}): KanbanCard {
   const status = pipelines.length ? "assigned" : "inbox";
   return {
-    id: "task:t1", status: "assigned", title: "A task", description: "", needsYou: false, reasons: [], cleared: [], members: [], past: [], working: 0, workingSinceMs: null,
+    id: "task:t1", status: "assigned", title: "A task", description: "", needsYou: false, reasons: [], cleared: [], members: [], folded: [], past: [], working: 0, workingSinceMs: null,
     color: null, icon: null, priority: "normal", holdsSeat: false, holdTarget: null, task: { id: "t1", status: "assigned" } as BoardTask, motion: taskMotion({ status, needsYou: false, working: extra.working ?? 0, inFlight: false, laneWait: lanesWait(pipelines), pipelines } as Parameters<typeof taskMotion>[0], NOW),
     pipelines: pipelines.map((pipeline) => summarizePipeline(pipeline)),
     ...extra,

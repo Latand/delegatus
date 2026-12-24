@@ -785,6 +785,7 @@
 .kb .aw-talks { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 .kb .aw-talks .wk { padding: 4px var(--inset-card) 12px; border-top: 0; }
 .kb .aw-others { border-top: 1px solid var(--border-default); }
+.kb .aw-others :is(.or-name, .or-card) { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .kb .aw-others > h4 { margin: 0; padding: 10px var(--inset-card) 6px; font-size: var(--text-label); font-weight: 400; line-height: 16px; color: var(--color-muted); }
 .kb .aw-reader { position: relative; min-width: 0; min-height: 0; }
 .kb .aw-reader > .reader-slot { position: absolute; inset: 0 var(--aw-sheet-inset, 0px) 0 0; width: auto; display: flex; }

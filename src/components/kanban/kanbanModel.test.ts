@@ -16,6 +16,7 @@ import { buildPhoneKanban } from "@/components/mobile/phoneKanbanModel";
 
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { buildKanbanModel, createKanbanModel, cardHasLiveWork, holdsOnlyDrafts, KANBAN_STATUSES, summarizePipeline, taskReasonFiltersOfCard, timelineGroup, workingStageConversations, type KanbanCard, type KanbanModelInput } from "./kanbanModel";
+import { conversationOwners } from "./kanbanFocus";
 import { pipelineProgress } from "./PipelineSection";
 import { translate, type TFunction } from "@/lib/i18n";
 
@@ -990,6 +991,23 @@ test("the report's two cards: days of stage attempts that started list no launch
     /* Their home is their pipeline's chips and Past attempts: the card lists none of them. */
     expect(card.notLoadedRefs).toEqual([]);
   }
+});
+
+test("a conversation of the task the board folds away stays on its card as folded, once, with its own state", () => {
+  const working = file(1, { activity: "live", proc: "running", lastTurn: { startedAt: (NOW - 60) * 1000, endedAt: null } } as Partial<FileEntry>);
+  const stopped = file(2, { proc: "killed", lastTurn: { startedAt: (NOW - 900) * 1000, endedAt: null } } as Partial<FileEntry>);
+  const over = file(3, { proc: "killed", lastTurn: { startedAt: (NOW - 900) * 1000, endedAt: (NOW - 600) * 1000 } } as Partial<FileEntry>);
+  const owner = task("t1", "assigned", [working.path, stopped.path, over.path]);
+  const files = [working, stopped, over];
+  const projection = projectTaskWorkflows([owner], [], [], files);
+  /* The board draws a tile for the first alone. */
+  const bands = buildTaskBands(layout([working]), { tasks: [owner], projection, untitled: "Untitled task", deferDoneVisibility: true });
+  const card = buildKanbanModel({ bands, tasks: [owner], pipelines: [], projection, files, now: NOW }).columns.assigned.cards[0]!;
+  expect(card.members.map((member) => member.file.path)).toEqual([working.path]);
+  expect(card.folded.map((member) => [member.file.path, member.state])).toEqual([[stopped.path, "killed"], [over.path, "done"]]);
+  expect({ conversations: card.conversations, notLoaded: card.notLoaded, working: card.working }).toEqual({ conversations: 3, notLoaded: 0, working: 1 });
+  /* Opened, it is still this card's. */
+  expect(conversationOwners([card], files).get(stopped.conversationId!)).toEqual({ cardId: card.id, file: stopped, stage: null });
 });
 
 test("of the same card, a launch of the task's own still shows: a minted one opens by its id, a never-minted one past the grace did not start", () => {

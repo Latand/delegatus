@@ -60,6 +60,13 @@ export function conversationOwners(cards: readonly KanbanCard[], files: readonly
       }
     }
   }
+  /* One the board draws no tile for is its card's all the same: opened from its list, it keeps that list beside it. */
+  for (const card of cards) {
+    for (const { file } of card.folded) {
+      const key = conversationIdentity(file), entry = byPath.get(file.path);
+      if (entry && !owners.has(key)) owners.set(key, { cardId: card.id, file: entry, stage: null });
+    }
+  }
   return owners;
 }
 

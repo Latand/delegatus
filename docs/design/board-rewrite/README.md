@@ -66,6 +66,8 @@ Under the summary stands the work of the task's agents, pipelines first.
 - **Conversations outside a pipeline** follow in a fold of their own. A task
   with no pipeline groups them by day: the newest day is open, earlier ones are
   folded with their first start and their time in all.
+  Those the board draws no tile for, because their host stopped or their work is
+  over, are rows and counts like any other.
 - **Newest first, everywhere.** What waits to run next is the top line of a
   pipeline, over its newest run, and one line joins the marks from there down to
   the first run. Runs of an earlier day stand under that day's name.

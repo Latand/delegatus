@@ -18,6 +18,8 @@ const PLAN = lane("plan", ["plan", "design", "critic", "build", "review", "verif
   { stage: "build", from: 79 },
 ]);
 
+const face = (of: ReturnType<typeof workCard>) => cardFace(words, { ...of, motion: { key: "working", reason: null, since: null, due: false } as never, working: 1, workingSinceMs: null, origin: "task" as never, priority: "normal" }, null);
+
 test("a pipeline's runs stand newest first, what comes next over them", () => {
   const { lanes: [plan], loose } = taskWork(words, workCard([PLAN]));
   expect(names(plan!.runs)).toEqual(["Build", "Critic try 2", "Design try 2", "Critic", "Design", "Plan"]);
@@ -45,6 +47,8 @@ test("a paused pipeline has no run at work, says who paused it, and gives no len
   } as never);
   const [work] = taskWork(words, workCard([paused])).lanes;
   expect(work!.runs.map((talk) => talk.state)).toEqual(["pause", "done"]);
+  /* Its stopped stage is the row above; only what follows it is still to come. */
+  expect(work!.ahead.map(({ name }) => name)).toEqual(["Review"]);
   expect(lengthText(words, work!.runs[0]!)).toBeNull();
   expect(plain(work!.now)).toBe("Paused, by the orchestrator, 2h 3m ago");
   const stopped = lane("refund", ["build"], [{ stage: "build", from: 157, over: { suspension: { reason: "pause", detail: "", requestedAt: ago(124), stoppedAt: ago(123) } } }], { state: "paused", pausedAt: ago(123) } as never);
@@ -95,6 +99,13 @@ test("a review loop's rounds are rows of their own, once each", () => {
   expect(runs.map((talk) => [talk.key, talk.round, talk.state])).toEqual([["round-1", "round 1", "back"], ["loop:review:1", null, "done"], ["loop:build:1", null, "done"]]);
 });
 
+test("a conversation the board folded away is a row and a count like any other", () => {
+  const folded = (id: string, from: number, to: number, state: "killed" | "done") => { const { key, file } = member(id, { from, to, state }); return { key, file, state, working: false, latest: null }; };
+  const card = workCard([], [member("now", { from: 12 })], { folded: [folded("stopped", 90, 60, "killed"), folded("over", 40, 30, "done")] });
+  expect(taskWork(words, card).loose.map((talk) => [talk.key, talk.state])).toEqual([["now", "run"], ["over", "done"], ["stopped", "fail"]]);
+  expect(closedWork(words, card, face(card), { answers: false, remote: false }).finished).toEqual({ pipelines: 0, talks: 1, failed: 1 });
+});
+
 test("days hold the conversations that started on them, newest day first", () => {
   const day = 24 * 60;
   const { loose } = taskWork(words, workCard([], [member("a", { from: 13 }), member("b", { from: 34 }), member("c", { from: 353, to: 312 }), member("d", { from: day + 10, to: day }), member("e", { from: 2 * day + 10, to: 2 * day })]));
@@ -110,7 +121,6 @@ test("‹ › walk the list in its own order, each conversation once", () => {
 });
 
 test("a closed card draws a chain for each unfinished pipeline, then who works outside one, then counts", () => {
-  const face = (of: ReturnType<typeof workCard>) => cardFace(words, { ...of, motion: { key: "working", reason: null, since: null, due: false } as never, working: 1, workingSinceMs: null, origin: "task" as never, priority: "normal" }, null);
   const paused = lane("refund", ["build"], [{ stage: "build", from: 50 }], { state: "paused" });
   const done = lane("banks", ["build"], [{ stage: "build", from: 300, to: 290 }], { state: "completed", cursor: null, closedAt: ago(280) });
   const talks = [member("texts", { from: 17 }), member("terms", { from: 300, to: 280 }), member("cut", { from: 200, to: 190, state: "killed" })];

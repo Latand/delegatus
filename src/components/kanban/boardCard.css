@@ -196,15 +196,14 @@ button.wk-head { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto 
 .wk-head[aria-expanded="true"] > svg { rotate: 180deg; }
 .wk-head:hover > svg, .wk-row:hover > .wk-go { color: var(--color-primary); }
 /* An open heading stands closer to its rows than to what is above it. */
-button.wk-head[aria-expanded="true"] { align-items: end; min-height: 30px; padding: 11px 0 1px; }
-.wk-head[aria-expanded="true"] > svg { margin-bottom: 3px; }
+button.wk-head[aria-expanded="true"] { min-height: 30px; padding: 11px 0 1px; }
 .wk-name { display: flex; flex-wrap: wrap; column-gap: 10px; align-items: baseline; min-width: 0; font-weight: 400; overflow-wrap: anywhere; text-wrap: pretty; }
 .wk-name > b { min-width: 0; font-size: var(--text-body); font-weight: 600; color: var(--color-primary); }
 .wk-name > span { min-width: 0; color: var(--color-secondary); }
 .wk-count { font-size: var(--text-label); font-weight: 400; color: var(--color-muted); white-space: nowrap; }
 
 .wk-item { position: relative; display: flex; align-items: center; }
-.wk-row { position: relative; display: grid; flex: 1; grid-template-columns: 12px minmax(0, 1fr) auto 12px; column-gap: 8px; align-items: start; min-width: 0; padding: 4px 0; text-align: left; border-radius: 6px; }
+.wk .wk-row { position: relative; display: grid; flex: 1; grid-template-columns: 12px minmax(0, 1fr) auto 12px; column-gap: 8px; align-items: start; min-width: 0; padding: 4px 0; text-align: left; border-radius: 6px; }
 button.wk-row:hover { background: var(--surface-well); box-shadow: 0 0 0 4px var(--surface-well); }
 .wk-line { grid-column: 2; min-width: 0; overflow-wrap: anywhere; text-wrap: pretty; }
 .wk-line > .wk-who { margin-right: 4px; }
@@ -216,20 +215,19 @@ button.wk-row:hover { background: var(--surface-well); box-shadow: 0 0 0 4px var
 .wk-row:is([data-state="back"], [data-state="pause"], [data-state="fail"], [data-state="ask"]) > .wk-result { color: var(--color-primary); }
 .wk-go { grid-column: 4; grid-row: 1 / span 2; align-self: center; width: 12px; height: 12px; color: var(--color-muted); }
 /* One line joins a pipeline's runs, from what comes next down to the oldest drawn. */
-.wk-rows[data-chained] > li:not(:last-child)::before { content: ""; position: absolute; left: 5px; top: 22px; bottom: -4px; width: 2px; border-radius: 1px; background: var(--border-strong); }
+.wk-rows[data-chained] > li:not([data-last])::before { content: ""; position: absolute; z-index: 1; pointer-events: none; left: calc(var(--bleed, 0px) + 5px); top: 22px; bottom: -4px; width: 2px; border-radius: 1px; background: var(--border-strong); }
 .wk-ahead { position: relative; display: grid; grid-template-columns: 12px minmax(0, 1fr); column-gap: 8px; padding: 4px 0; color: var(--color-muted); }
-.wk-ahead button { position: relative; color: var(--color-secondary); border-radius: 4px; }
+.wk-ahead button { position: relative; color: inherit; border-radius: 4px; }
 .wk-ahead button::after { content: ""; position: absolute; inset: -3px 0; }
 .wk-ahead button:hover { color: var(--color-primary); text-decoration: underline; text-underline-offset: 2px; }
 /* Where another day begins. */
 .wk-day { position: relative; padding: 4px 0 0 20px; font-size: var(--text-label); line-height: 16px; color: var(--color-muted); }
-.wk-rows[data-chained] > .wk-day:not(:last-child)::before { top: -4px; }
+.wk-rows[data-chained] > .wk-day::before { top: -4px; }
 .wk-rest { position: relative; padding-left: 20px; }
 .wk-rest > button { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; width: 100%; min-height: 30px; text-align: left; color: var(--color-secondary); border-radius: 6px; }
 .wk-rest b { font-weight: 600; color: var(--color-accent); }
 /* The line goes on into the words that stand for the older runs. */
-.wk-rows[data-chained] > .wk-rest::before { content: ""; position: absolute; left: 5px; top: 0; height: 15px; width: 2px; border-radius: 1px; background: linear-gradient(var(--border-strong), transparent); }
-.wk-rows[data-chained] > .wk-rest:not(:last-child)::before { bottom: auto; }
+.wk-rows[data-chained] > .wk-rest:not([data-last])::before { bottom: auto; content: ""; position: absolute; left: 5px; top: 0; height: 15px; width: 2px; border-radius: 1px; background: linear-gradient(var(--border-strong), transparent); }
 .wk-rest[data-room="narrow"] { display: none; }
 @container board-card (max-width: 419.98px) {
   .wk[data-layout="card"] [data-late] { display: none; }
@@ -240,9 +238,12 @@ button.wk-row:hover { background: var(--surface-well); box-shadow: 0 0 0 4px var
 /* Beside the conversation: who and when, on what under it, and the one on screen marked. */
 .wk[data-layout="list"] .wk-row { grid-template-columns: 12px minmax(0, 1fr) auto; }
 .wk[data-layout="list"] .wk-about { display: block; color: var(--color-secondary); }
-.wk[data-layout="list"] .wk-item > .or-x { align-self: flex-start; margin: 0 -8px 0 2px; }
-.wk-item[data-current] > .wk-row { background: var(--surface-well); box-shadow: 0 0 0 4px var(--surface-well); }
-.wk-item[data-current]::after { content: ""; position: absolute; left: calc(-1 * var(--inset-card)); top: 0; bottom: 0; width: 3px; border-radius: 0 2px 2px 0; background: var(--color-accent); }
+/* An open conversation's × stands under its heading's arrow, in room every row keeps, so the times share one edge. */
+.wk[data-layout="list"] .wk-item { padding-right: calc(var(--bleed, 0px) + 20px); }
+.wk[data-layout="list"] .wk-item > .or-x { position: absolute; right: calc(var(--bleed, 0px) + 6px); top: 13px; margin: 0; translate: 50% -50%; }
+.wk-item[data-current] { --bleed: var(--inset-card); margin-inline: calc(-1 * var(--bleed)); padding-left: var(--bleed); background: var(--surface-well); }
+.wk-item[data-current] > button.wk-row:hover { box-shadow: none; }
+.wk-item[data-current]::after { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; border-radius: 0 2px 2px 0; background: var(--color-accent); }
 
 /* A closed card: each pipeline under its own name, then who works outside one. */
 .wk-lane { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -490,17 +491,23 @@ button.pc-more { position: absolute; z-index: 3; top: -22px; right: 4px; display
 .phone-card :is(button.bc-link, a.bc-link, .bc-album) { display: inline-flex; align-items: center; }
 .phone-card .bc-facts :is(.bc-album, .bc-link) { margin-block: -13px; }
 .phone-card .icon-btn { width: 44px; height: 44px; margin: -6px -10px -6px 0; }
-/* Who and when, how long, then the result across the row; the same rows stand in the phone's full screen. */
+/* Who and when; on what, beside how long; the result across the row. A row that names no work has its result in that room.
+   The same rows stand in the phone's full screen. */
 :is(.phone-card, .wk-sheet) .wk { font-size: var(--text-body); }
 :is(.phone-card, .wk-sheet) .wk-row { padding: 6px 0; grid-template-rows: 18px auto auto; min-height: 44px; }
 :is(.phone-card, .wk-sheet) .wk-row > .wk-line { grid-row: 1 / span 2; }
+:is(.phone-card, .wk-sheet) .wk-row:not([data-about]) > .wk-line { grid-row: 1; }
+:is(.phone-card, .wk-sheet) .wk-about { display: block; }
 :is(.phone-card, .wk-sheet) .wk-row > time { grid-column: 3; grid-row: 1; }
 :is(.phone-card, .wk-sheet) .wk-row > .wk-long { grid-column: 3; grid-row: 2; }
 :is(.phone-card, .wk-sheet) .wk-row > .wk-result { grid-column: 2 / span 2; grid-row: 3; }
+:is(.phone-card, .wk-sheet) .wk-row:not([data-about]) > .wk-result { grid-column: 2; grid-row: 2 / span 2; }
 :is(.phone-card, .wk-sheet) .wk-go { grid-row: 1 / span 3; }
 :is(.phone-card, .wk-sheet) button.wk-head, :is(.phone-card, .wk-sheet) .wk-rest > button { min-height: 44px; }
 :is(.phone-card, .wk-sheet) button.wk-head[aria-expanded="true"] { min-height: 44px; padding: 18px 0 2px; }
-:is(.phone-card, .wk-sheet) .wk-ahead button::after { inset: -13px -4px; }
+:is(.phone-card, .wk-sheet) .wk-ahead { align-items: center; min-height: 44px; }
+:is(.phone-card, .wk-sheet) .wk-rows[data-chained] > .wk-ahead::before { top: 33px; }
+:is(.phone-card, .wk-sheet) .wk-ahead button::after { inset: -13px auto -13px 50%; width: max(100%, 44px); translate: -50%; }
 .phone-card :is(.wk-lane-name, .wk-working) { font-size: var(--text-ui); }
 .phone-card .bc-links-row .wl-chip::after { inset: -13px -2px; }
 .phone-card :is(.unstarted-row :is(.open, .dismiss, .fold), .notice button) { min-height: 44px; min-width: 44px; }
@@ -530,4 +537,4 @@ button.pc-more { position: absolute; z-index: 3; top: -22px; right: 4px; display
 .tt-strip .tt-all { padding: 0 10px; font-weight: 600; color: var(--color-primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .wk-sheet { padding: 0 16px 12px; }
 .wk-sheet .wk { padding-top: 0; border-top: 0; }
-.wk-sheet .wk-item[data-current]::after { left: -16px; }
+.wk-sheet .wk-item[data-current] { --bleed: 16px; padding-right: 16px; }

@@ -283,12 +283,12 @@ export function invoiceRecords(lang: Lang): { tasks: BoardTask[]; pipelines: Pip
 export type InvoiceRecords = ReturnType<typeof invoiceRecords>;
 
 /** Every route the scenes answer through the fixture's server; `lang` is read at each request, so one server draws both languages. `read` puts other records over the board's own (openedCard.fixture.ts). */
-export function invoiceRoutes(lang: () => Lang, project: (pipelines: Pipeline[]) => unknown[], read: (lang: Lang) => InvoiceRecords = invoiceRecords): Record<string, unknown> {
+export function invoiceRoutes(lang: () => Lang, project: (pipelines: Pipeline[]) => unknown[], read: (lang: Lang) => InvoiceRecords = invoiceRecords, spend: ReadonlyArray<readonly [string, TaskSpendSummary]> = []): Record<string, unknown> {
   const pictures = new Map(SCENES.flatMap((scene) => (scene.pictures ? [[scene.id, scene.pictures] as const] : [])));
   const page = (id: string) => (pictures.get(id) ?? []).map((name, index) => ({
     id: `${id}-${name}`, src: `/scene/${name}.svg`, name: `${name}.svg`, ts: INVOICE_NOW - (index + 1) * 600_000, via: "read", source: { kind: "conversation", path: null, title: null }, isNew: false,
   }));
-  const spent = new Map(SCENES.flatMap((scene) => (scene.spent ? [[scene.id, spentOf(scene.spent)] as const] : [])));
+  const spent = new Map([...SCENES.flatMap((scene) => (scene.spent ? [[scene.id, spentOf(scene.spent)] as const] : [])), ...spend]);
   const asked = (request: Request) => (new URL(request.url).searchParams.get("ids") ?? "").split(",").filter(Boolean);
   return {
     "/api/tasks": () => Response.json({ tasks: read(lang()).tasks }),

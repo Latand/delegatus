@@ -13,7 +13,7 @@ import { conversationFrameRole } from "@/lib/roleFrames";
 import type { FileEntry } from "@/lib/types";
 
 import { CARD_DRAWN, cardLanes, dayText, haltName, laneFace, overdueText, spanText, type CardFace, type FaceWords, type LaneFace } from "./cardFace";
-import type { KanbanCard, KanbanMember } from "./kanbanModel";
+import type { KanbanCard, KanbanFolded, KanbanMember } from "./kanbanModel";
 import { pipelineTitle } from "./PipelineSection";
 import { valuesOf } from "./stageIdentity";
 
@@ -79,6 +79,10 @@ export interface TaskWork {
   loose: Talk[];
 }
 
+/** A conversation of the card, with a tile on the board or folded away from it. */
+type Known = KanbanMember | KanbanFolded;
+const loaded = (member: Known | undefined): FileEntry | null => (member && "stage" in member ? member.file : null);
+
 const LIVE = new Set<PipelineStageAttempt["state"]>(["spawning", "running", "reviewing", "committing"]);
 
 const msOf = (stamp: string | null | undefined): number | null => {
@@ -101,7 +105,7 @@ function sentBackTo(pipeline: Pipeline, stageId: string, n: number): string | nu
   return null;
 }
 
-function runState(face: LaneFace, attempt: PipelineStageAttempt, current: boolean, member: KanbanMember | undefined, back: string | null): TalkState {
+function runState(face: LaneFace, attempt: PipelineStageAttempt, current: boolean, member: Known | undefined, back: string | null): TalkState {
   const { pipeline } = face.summary;
   const held = pipeline.state === "paused";
   if (attempt.state === "skipped") return "skip";
@@ -119,7 +123,7 @@ function runState(face: LaneFace, attempt: PipelineStageAttempt, current: boolea
   return attempt.state === "failed" || attempt.verdict?.status === "fail" ? "fail" : "done";
 }
 
-function runsOf(words: FaceWords, card: WorkCard, face: LaneFace, members: ReadonlyMap<string, KanbanMember>): Talk[] {
+function runsOf(words: FaceWords, card: WorkCard, face: LaneFace, members: ReadonlyMap<string, Known>): Talk[] {
   const { t } = words;
   const { pipeline } = face.summary;
   const names = stageNames(t, pipeline);
@@ -154,7 +158,7 @@ function runsOf(words: FaceWords, card: WorkCard, face: LaneFace, members: Reado
         endedMs: state === "run" || state === "wait" || startedMs === null || ended === null || ended < startedMs ? null : ended,
         conversation,
         identity: member ? conversationIdentity(member.file) : conversation ? conversation.conversationId ?? conversation.path : null,
-        file: member?.file ?? null,
+        file: loaded(member),
         stage: { pipeline, stage, latest },
       });
     }
@@ -165,11 +169,12 @@ function runsOf(words: FaceWords, card: WorkCard, face: LaneFace, members: Reado
     const { conversation } = round;
     if (round.kind !== "round" || round.pipelineId !== pipeline.id) continue;
     if (![conversation.conversationId, conversation.path].some(Boolean) || opened.has(conversation.conversationId ?? "") || opened.has(conversation.path ?? "")) continue;
-    const file = members.get(conversation.conversationId ?? "")?.file ?? members.get(conversation.path ?? "")?.file ?? null;
+    const member = members.get(conversation.conversationId ?? "") ?? members.get(conversation.path ?? "");
+    const file = member?.file;
     talks.push({
       key: round.key, state: round.state === "REQUEST_CHANGES" ? "back" : "done", role: names.get(round.stageId) ?? round.stageId, round: t("taskWork.round", { n: round.n }),
       engine: file?.engine ?? "codex", model: file?.model ?? null, subject: null, result: null, startedMs: round.atMs || null, sinceMs: null, endedMs: null,
-      conversation, identity: file ? conversationIdentity(file) : conversation.conversationId ?? conversation.path, file, stage: null,
+      conversation, identity: file ? conversationIdentity(file) : conversation.conversationId ?? conversation.path, file: loaded(member), stage: null,
     });
   }
   return newestFirst(talks);
@@ -190,16 +195,16 @@ export function laneNow({ t, locale }: Pick<FaceWords, "t" | "locale">, face: La
   return face.line ? `${name}, ${own ? face.line : face.line.charAt(0).toLocaleLowerCase(locale) + face.line.slice(1)}` : name;
 }
 
-type WorkCard = Pick<KanbanCard, "task" | "pipelines" | "members" | "past">;
+type WorkCard = Pick<KanbanCard, "task" | "pipelines" | "members" | "folded" | "past">;
 
-function looseTalk(words: FaceWords, card: Pick<WorkCard, "task">, member: KanbanMember): Talk {
+function looseTalk(words: FaceWords, card: Pick<WorkCard, "task">, member: Known): Talk {
   const { t } = words;
   const { file } = member;
   const taken = card.task?.assignments?.find((entry) => (entry.conversationId && entry.conversationId === file.conversationId) || (entry.path && entry.path === file.path));
   const startedMs = msOf(file.sessionStartedAt) ?? msOf(taken?.at) ?? file.lastTurn?.startedAt ?? null;
   const ended = file.lastTurn?.endedAt ?? file.lastAgentWorkAt ?? null;
-  const asks = member.needsYou && member.need !== null;
-  const state: TalkState = member.working ? "run" : asks ? "ask" : member.state === "killed" || member.state === "stalled" ? "fail"
+  const need = "need" in member && member.needsYou ? member.need : null;
+  const state: TalkState = member.working ? "run" : need ? "ask" : member.state === "killed" || member.state === "stalled" ? "fail"
     : member.state === "limit" || member.state === "held" || member.state === "waiting" ? "wait" : "done";
   return {
     key: member.key,
@@ -209,14 +214,14 @@ function looseTalk(words: FaceWords, card: Pick<WorkCard, "task">, member: Kanba
     engine: file.engine,
     model: file.model ?? file.launchModel ?? null,
     subject: cleanTitle(file.title ?? "", 80) || t("kanban.untitledConversation"),
-    result: state === "run" ? member.latest : asks ? needLabel(t, member.need!) : state === "fail" || state === "wait" ? sentence(words, rowStateWord(t, { key: member.state, activity: member.activity })) : null,
+    result: state === "run" ? member.latest : need ? needLabel(t, need) : state === "fail" || state === "wait" ? sentence(words, rowStateWord(t, { key: member.state, activity: "activity" in member ? member.activity : undefined })) : null,
     startedMs,
     /* A conversation taken up again works since this turn, not since it was first opened. */
     sinceMs: state === "run" ? (file.lastTurn?.endedAt === null ? file.lastTurn.startedAt : startedMs) : null,
     endedMs: state === "run" || startedMs === null || ended === null || ended < startedMs ? null : ended,
     conversation: { path: file.path, conversationId: file.conversationId ?? null },
     identity: conversationIdentity(file),
-    file,
+    file: loaded(member),
     stage: null,
   };
 }
@@ -225,23 +230,25 @@ const sentence = ({ locale }: Pick<FaceWords, "locale">, line: string) => line.c
 
 /** Everything the task's agents did, for an opened card, the window beside it and the phone's list. */
 export function taskWork(words: FaceWords, card: WorkCard, lead: LaneFace | null = null): TaskWork {
-  const members = new Map<string, KanbanMember>();
-  for (const member of card.members) for (const key of [member.file.conversationId, member.file.path]) if (key) members.set(key, member);
+  const members = new Map<string, Known>();
+  for (const member of [...card.folded, ...card.members]) for (const key of [member.file.conversationId, member.file.path]) if (key) members.set(key, member);
   const lanes = card.pipelines.map((summary): LaneWork => {
     const { pipeline } = summary;
     const face = summary === lead?.summary ? lead : laneFace(words, summary);
     const over = pipelineEnded(pipeline);
     const names = stageNames(words.t, pipeline);
-    /* A stage with a run of its own is a row; before its first, it is still to come. */
-    const ahead = over ? [] : face.places.filter((place) => place.chip && (place.at === "ahead" || (place.at === "here" && !latestAttempt(pipeline, place.chip.stage.id))));
+    const runs = runsOf(words, card, face, members);
+    /* A stage whose run is under way, a paused one too, is a row and nothing still to come. */
+    const open = new Set(runs.flatMap((talk) => (talk.stage?.latest && ["run", "ask", "wait", "pause"].includes(talk.state) ? [talk.stage.stage.id] : [])));
+    const ahead = over ? [] : face.places.filter((place) => place.chip && !open.has(place.chip.stage.id) && (place.at === "ahead" || (place.at === "here" && !latestAttempt(pipeline, place.chip.stage.id))));
     return {
       id: pipeline.id, face, pipeline, name: pipelineTitle(words.t, pipeline), now: laneNow(words, face), over,
-      runs: runsOf(words, card, face, members),
+      runs,
       ahead: ahead.map((place) => ({ stage: place.chip!.stage, name: names.get(place.chip!.stage.id) ?? place.chip!.stage.id })),
     };
   }).sort((a, b) => Number(a.over) - Number(b.over));
   const staged = new Set(lanes.flatMap((lane) => lane.runs.flatMap((talk) => (talk.identity ? [talk.identity] : []))));
-  const loose = card.members.filter((member) => member.stage === null && !staged.has(conversationIdentity(member.file)) && !staged.has(member.file.path));
+  const loose = [...card.members, ...card.folded].filter((member) => !("stage" in member && member.stage) && !staged.has(conversationIdentity(member.file)) && !staged.has(member.file.path));
   return { lanes, loose: newestFirst(loose.map((member) => looseTalk(words, card, member))) };
 }
 
@@ -284,7 +291,7 @@ export interface ClosedWork {
 export function closedWork(words: FaceWords, card: WorkCard, face: CardFace, state: { answers: boolean; remote: boolean }): ClosedWork {
   const lanes = cardLanes(words, card, face);
   /* A row that is no task is one conversation, and its title already names it. */
-  const loose = card.task ? card.members.filter((member) => member.stage === null).map((member) => looseTalk(words, card, member)) : [];
+  const loose = card.task ? [...card.members, ...card.folded].filter((member) => !("stage" in member && member.stage)).map((member) => looseTalk(words, card, member)) : [];
   const working = newestFirst(loose.filter((talk) => talk.state === "run"));
   const now = working.slice(0, CARD_DRAWN - lanes.open);
   const beside = lanes.open + now.length > 0;

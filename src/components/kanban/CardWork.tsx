@@ -57,7 +57,7 @@ export function CardWork({ work, face, words, title, dot, capsule, answer, line,
         );
       })}
       {now.length ? <div className="wk-now-rows">{now.map((talk, index) => (
-        <WorkingTalk key={talk.key} talk={talk.subject === title ? { ...talk, subject: null } : talk} words={words} dot={told && index === 0 ? <span className="bc-marks">{dot}{capsule}</span> : null} />
+        <WorkingTalk key={talk.key} talk={talk.subject === title ? { ...talk, subject: null } : talk} words={words} dot={told && index === 0 ? dot : null} />
       ))}</div> : null}
       {counts ? <p className="bc-others" data-more-lanes={left || undefined}>{counts}</p> : null}
     </div>

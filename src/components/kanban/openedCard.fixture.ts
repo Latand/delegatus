@@ -3,7 +3,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
-import { ASTRA, at, busy, file, INVOICE_NOW, INVOICE_PROJECT, invoiceRecords, OPUS, roleOf, SONNET, TERRA, type InvoiceRecords, type Lang, type Say } from "./invoiceBoard.fixture";
+import { ASTRA, at, busy, file, INVOICE_NOW, INVOICE_PROJECT, invoiceRecords, OPUS, roleOf, SONNET, spentOf, TERRA, type InvoiceRecords, type Lang, type Say } from "./invoiceBoard.fixture";
 
 /*
  * The opened card's scenes on real records (docs/design/board-rewrite/README.md,
@@ -27,14 +27,14 @@ type Attempt = Pipeline["runs"][number]["attempts"][number];
 interface Run { stage: string; from: number; to: number | null; result?: Say; /** Sent the work back to this stage. */ back?: string; paused?: boolean; now?: Say }
 interface Lane { id: string; title: Say; stages: string[]; runs: Run[]; stand: "run" | "pause" | "merged"; pr?: number }
 interface Loose { id: string; title: Say; model: string; from: number; to: number | null; role?: string; now?: Say; killed?: boolean }
-interface Work { id: string; title: Say; percent: number; summary?: { head: Say; text: Say; left: Say }; note?: { from: number; text: Say }; lanes: Lane[]; loose: Loose[] }
+interface Work { id: string; title: Say; percent: number; spent: Array<readonly [model: string, tokens: number, usd: number | null]>; summary?: { head: Say; text: Say; left: Say }; note?: { from: number; text: Say }; lanes: Lane[]; loose: Loose[] }
 
 const run = (stage: string, from: string, to: string | null, result?: Say, more: Partial<Run> = {}): Run => ({ stage, from: clock(from), to: to === null ? null : clock(to), result, ...more });
 const talk = (id: string, title: Say, model: string, from: string, to: string | null, day = 0, more: Partial<Loose> = {}): Loose => ({ id, title, model, from: clock(from, day), to: to === null ? null : clock(to, day), ...more });
 
 const WORKS: Work[] = [
   {
-    id: "parts", percent: 60,
+    id: "parts", percent: 60, spent: [[OPUS, 1_900_000, 6.61], [SONNET, 640_000, 0.96], [ASTRA, 510_000, 0.95], [TERRA, 80_000, null]],
     title: ["Оплата частинами на касі та на сайті: угоди з двома банками, графік платежів і повернення", "Pay in parts at the till and online: contracts with two banks, a payment schedule and refunds"],
     summary: {
       head: ["Обидва банки вже приймають оплату частинами", "Both banks already accept payment in parts"],
@@ -79,7 +79,7 @@ const WORKS: Work[] = [
     ],
   },
   {
-    id: "receipt", percent: 70,
+    id: "receipt", percent: 70, spent: [[OPUS, 210_000, 0.73], [SONNET, 380_000, 0.57], [ASTRA, 420_000, 0.78], [TERRA, 150_000, null]],
     title: ["Чому каса в третьому магазині друкує той самий чек двічі", "Why the till in shop three prints the same receipt twice"],
     summary: {
       head: ["Чек повторює драйвер принтера, не каса", "The printer driver repeats the receipt, not the till"],
@@ -100,14 +100,14 @@ const WORKS: Work[] = [
     ],
   },
   {
-    id: "night", percent: 35, title: ["Нічний звіт про виторг усіх магазинів", "A nightly revenue report for every shop"], loose: [],
+    id: "night", percent: 35, spent: [[OPUS, 330_000, 1.15], [SONNET, 120_000, 0.18], [ASTRA, 40_000, 0.08]], title: ["Нічний звіт про виторг усіх магазинів", "A nightly revenue report for every shop"], loose: [],
     lanes: [
       { id: "collect", title: ["Збір виторгу з кас", "Collecting revenue from the tills"], stages: ["plan", "build", "review", "verify"], stand: "run", runs: [run("plan", "15:24", "15:37", ["Із закритих змін, а не з чеків", "From closed shifts, not from receipts"]), run("build", "15:39", null, undefined, { now: ["Читає каси без зв’язку", "Reading the tills that are offline"] })] },
       { id: "page", title: ["Сторінка звіту", "The report page"], stages: ["design", "critic", "build"], stand: "run", runs: [run("design", "15:26", "15:58", ["Графік угорі, магазини під ним", "The chart on top, the shops under it"]), run("critic", "16:02", null, undefined, { now: ["Перевіряє підписи магазинів", "Checking the shop labels"] })] },
     ],
   },
   {
-    id: "long", percent: 85, title: ["Звірка залишків у каси та складу", "Matching the stock of the till and the warehouse"], loose: [],
+    id: "long", percent: 85, spent: [[OPUS, 2_400_000, 8.35], [ASTRA, 1_100_000, 2.05]], title: ["Звірка залишків у каси та складу", "Matching the stock of the till and the warehouse"], loose: [],
     lanes: [{
       id: "match", title: ["Звірка залишків у каси та складу", "Matching the stock of the till and the warehouse"], stages: ["build", "review", "verify"], stand: "run",
       runs: Array.from({ length: 20 }, (_, index): Run => {
@@ -167,12 +167,15 @@ function laneRecords(work: Work, lane: Lane, say: (text: Say) => string): { pipe
 function looseRecord(work: Work, one: Loose, say: (text: Say) => string): FileEntry {
   const from = since(one.from), to = one.to === null ? null : since(one.to);
   return file(`talk-${work.id}-${one.id}`, say(one.title), one.model, {
-    sessionStartedAt: at(from), ...(one.role ? { durableLineage: { role: one.role } } as unknown as Partial<FileEntry> : {}),
+    sessionStartedAt: at(from), ...(one.role ? { durableLineage: { kind: "spawn", role: one.role, parentConversationId: null, reviewsConversationId: null, memberships: [] } } as unknown as Partial<FileEntry> : {}),
     ...(to === null ? busy(from) : { mtime: INVOICE_NOW / 1000 - to * 60, lastAgentWorkAt: INVOICE_NOW - to * 60_000, lastTurn: { startedAt: INVOICE_NOW - from * 60_000, endedAt: one.killed ? null : INVOICE_NOW - to * 60_000 } }),
     /* Its host stopped with the turn still open. */
     ...(one.killed ? { proc: "killed" } as Partial<FileEntry> : {}), ...(one.now ? says(say(one.now)) : {}),
   });
 }
+
+/** What each of these tasks spent, for the route that answers it. */
+export const openedCardSpend = () => WORKS.map((work) => [work.id, spentOf(work.spent)] as const);
 
 /** The drawn board with these tasks over its own; `only` leaves the named ones. */
 export function openedCardRecords(lang: Lang, only?: readonly string[]): InvoiceRecords {

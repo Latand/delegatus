@@ -47910,7 +47910,12 @@ describe("the opened card's work", () => {
       const node = walker.currentNode, holder = node.parentElement!;
       if (!node.textContent?.trim() || holder.closest(".sr-only, svg, .gm") || !shown(holder)) continue;
       const range = document.createRange(); range.selectNodeContents(node);
-      for (const { left, right, top, bottom } of range.getClientRects()) if (right - left > 1 && bottom - top > 1) lines.push({ left, right, top, bottom, holder, text: node.textContent.trim().slice(0, 40) });
+      /* A list that scrolls shows no more of a line than its own height. */
+      const scroller = holder.closest(".aw-talks")?.getBoundingClientRect();
+      for (const box of range.getClientRects()) {
+        const { left, right } = box, top = Math.max(box.top, scroller?.top ?? -Infinity), bottom = Math.min(box.bottom, scroller?.bottom ?? Infinity);
+        if (right - left > 1 && bottom - top > 1) lines.push({ left, right, top, bottom, holder, text: node.textContent.trim().slice(0, 40) });
+      }
     }
     const rgb = (value: string) => {
       const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
@@ -47955,12 +47960,12 @@ describe("the opened card's work", () => {
 
   for (const [width, height] of [[1440, 900], [1024, 768]] as const) browserTest(`${width}×${height}: closed, opened, every fold, the menu and the large window, in both languages and themes`, async () => {
     const { INVOICE_NOW, INVOICE_PROJECT, invoiceRoutes } = await import("./invoiceBoard.fixture");
-    const { openedCardRecords } = await import("./openedCard.fixture");
+    const { openedCardRecords, openedCardSpend } = await import("./openedCard.fixture");
     const { filesReadSummary } = await import("@/lib/filesReadSummary");
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "opened-card");
     fs.mkdirSync(out, { recursive: true });
     let lang: "en" | "uk" = "en";
-    const server = await serveEvidenceFixture(path.resolve(`.artifacts/opened-card/${width}`), undefined, invoiceRoutes(() => lang, (pipelines) => filesReadSummary([], pipelines).pipelines, openedCardRecords));
+    const server = await serveEvidenceFixture(path.resolve(`.artifacts/opened-card/${width}`), undefined, invoiceRoutes(() => lang, (pipelines) => filesReadSummary([], pipelines).pipelines, openedCardRecords, openedCardSpend()));
     const browser = await chromium.launch(LAUNCH);
     const failures: string[] = [];
     const readings: Record<string, unknown> = {};
@@ -47980,12 +47985,14 @@ describe("the opened card's work", () => {
           await page.screenshot({ path: path.join(out, `${surface}-${name}.png`) });
           return reading;
         };
-        const place = (root: string) => page.locator(root).evaluate((element) => element.scrollIntoView({ block: "start" }));
-        const tall = async (name: string, root: string) => { await page.setViewportSize({ width, height: 2200 }); const reading = await read(name, root); await page.setViewportSize({ width, height }); return reading; };
+        page.setDefaultTimeout(8_000);
+        const place = (root: string) => page.locator(root).evaluate((element) => { (element as HTMLElement).style.scrollMargin = "14px"; element.scrollIntoView({ block: "start", inline: "nearest" }); });
+        const foldSeat = async () => { if (await page.locator("[data-kanban-seat]").getAttribute("data-collapsed") === "0") await page.locator("[data-seat-collapse]").click(); };
+        const tall = async (name: string, root: string) => { await page.setViewportSize({ width, height: 2200 }); await foldSeat(); const reading = await read(name, root); await page.setViewportSize({ width, height }); return reading; };
         try {
-          await page.locator(one("parts")).waitFor({ timeout: 30_000 });
+          await page.locator(one("parts")).waitFor({ timeout: 15_000 });
           while (await page.locator("[data-attention-toast-dismiss]").count()) await page.locator("[data-attention-toast-dismiss]").first().click();
-          if (await page.locator("[data-kanban-seat]").getAttribute("data-collapsed") === "0") await page.locator("[data-seat-collapse]").click();
+          await foldSeat();
           for (const id of ["parts", "receipt", "night"]) { await place(one(id)); await read(`closed-${id}`, one(id)); }
           for (const id of ["parts", "receipt", "long"]) {
             await page.locator(`${one(id)} .title-trigger`).click();
@@ -47994,8 +48001,8 @@ describe("the opened card's work", () => {
             await read(`opened-${id}`, one(id));
             await tall(`opened-${id}-whole`, one(id));
             if (id !== "long") {
-              for (const head of await page.locator(`${one(id)} .wk-head[aria-expanded="false"]`).all()) await head.click();
-              for (const head of await page.locator(`${one(id)} .wk-head[aria-expanded="false"]`).all()) await head.click();
+              const folded = page.locator(`${one(id)} .wk-head[aria-expanded="false"]`);
+              while (await folded.count()) await folded.first().click();
             } else {
               const more = page.locator(`${one(id)} .wk-rest button:visible`);
               await more.click();
@@ -48019,19 +48026,28 @@ describe("the opened card's work", () => {
           /* The large window: the same list beside the conversation, every other conversation one press away. */
           await page.locator(`${one("parts")} [data-talk="lane-parts-plan:build:1"]`).click();
           await page.locator("[data-agent-window] [data-window-task]").waitFor();
-          await page.locator('[data-agent-window="conversation_lane-parts-plan-build-1"]').waitFor();
+          await page.locator('[data-agent-window] [data-kanban-reader="conversation_lane-parts-plan-build-1"]').waitFor();
           const first = await read("window", "[data-agent-window] .aw-list");
           if (!first.folds.length) failures.push(`${surface}: the window lists nothing`);
           await page.locator('[data-agent-window] [data-agent-window-step="next"]').click();
-          await page.locator('[data-agent-window="conversation_lane-parts-plan-critic-2"]').waitFor();
+          await page.locator('[data-agent-window] [data-kanban-reader="conversation_lane-parts-plan-critic-2"]').waitFor();
           await page.locator('[data-agent-window] [data-work-fold="lane-parts-banks"] .wk-head').click();
           await page.locator('[data-agent-window] [data-talk="lane-parts-banks:review:1"]').click();
-          await page.locator('[data-agent-window="conversation_lane-parts-banks-review-1"]').waitFor();
+          await page.locator('[data-agent-window] [data-kanban-reader="conversation_lane-parts-banks-review-1"]').waitFor();
           await read("window-other", "[data-agent-window] .aw-list");
+          /* A conversation whose host stopped has no tile on the board; its row opens it, with the task's list beside it. */
+          await page.keyboard.press("Escape");
+          await page.locator("[data-agent-window]").waitFor({ state: "detached" });
+          await page.locator(`${one("receipt")} .title-trigger`).click();
+          const days = page.locator(`${one("receipt")} .wk-head[aria-expanded="false"]`);
+          while (await days.count()) await days.first().click();
+          await page.locator(`${one("receipt")} [data-talk="/fixture/talk-receipt-network.jsonl"]`).click();
+          await page.locator('[data-agent-window] .wk-item[data-current] [data-talk="/fixture/talk-receipt-network.jsonl"]').waitFor();
+          await read("window-day", "[data-agent-window] .aw-list");
           expect(pageErrors).toEqual([]);
         } catch (error) {
           await page.screenshot({ path: path.join(out, `${surface}-failed.png`) }).catch(() => undefined);
-          failures.push(`${surface}: ${error instanceof Error ? error.message.split("\n").slice(0, 3).join(" ") : String(error)}`);
+          failures.push(`${surface}: ${error instanceof Error ? error.message.split("\n").slice(0, 3).join(" ") : String(error)} ${pageErrors.join("; ").slice(0, 400)}`);
         } finally { await context.close(); }
       }
     } finally {

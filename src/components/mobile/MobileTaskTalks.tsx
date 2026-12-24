@@ -71,7 +71,7 @@ export function TaskTalksSheet({ onClose, ...props }: TalksProps & { onClose: ()
   const { t } = useLocale();
   const talks = useTaskTalks(props);
   return (
-    <MobileSheet name="talks" title={talks?.title ?? t("taskWork.list")} onClose={onClose}>
+    <MobileSheet name="talks" title={talks?.title ?? t("taskWork.list")} wholeTitle onClose={onClose}>
       {talks ? <div className="wk-sheet"><TaskWorkList work={talks.work} words={talks.words} layout="sheet" title={talks.title} lead={talks.lead} current={props.current} onOpenTalk={props.onOpen} /></div> : null}
     </MobileSheet>
   );

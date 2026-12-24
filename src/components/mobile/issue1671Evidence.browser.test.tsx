@@ -17697,12 +17697,12 @@ describe("the stage chain board on the phone", () => {
      menu that names each pipeline, and the task's list over the conversation on the full screen. */
   browserTest("390×844: the opened card's work, its menu by pipeline and the task's list over a conversation, in both languages and themes", async () => {
     const { INVOICE_NOW, INVOICE_PROJECT, invoiceRoutes } = await import("@/components/kanban/invoiceBoard.fixture");
-    const { openedCardRecords } = await import("@/components/kanban/openedCard.fixture");
+    const { openedCardRecords, openedCardSpend } = await import("@/components/kanban/openedCard.fixture");
     const { filesReadSummary } = await import("@/lib/filesReadSummary");
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "opened-card");
     fs.mkdirSync(out, { recursive: true });
     let lang: "en" | "uk" = "en";
-    const server = await serveEvidenceFixture(path.resolve(".artifacts/opened-card/390"), "src/components/kanban/issue1695Evidence.fixture.tsx", invoiceRoutes(() => lang, (pipelines) => filesReadSummary([], pipelines).pipelines, openedCardRecords));
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/opened-card/390"), "src/components/kanban/issue1695Evidence.fixture.tsx", invoiceRoutes(() => lang, (pipelines) => filesReadSummary([], pipelines).pipelines, openedCardRecords, openedCardSpend()));
     const sockets = ownedBrowserSocketEnvironment();
     const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"], env: sockets.env, ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
     const failures: string[] = [];
@@ -17771,7 +17771,7 @@ describe("the stage chain board on the phone", () => {
           expect(pageErrors).toEqual([]);
         } catch (error) {
           await page.screenshot({ path: path.join(out, `${surface}-failed.png`) }).catch(() => undefined);
-          failures.push(`${surface}: ${error instanceof Error ? error.message.split("\n").slice(0, 3).join(" ") : String(error)}`);
+          failures.push(`${surface}: ${error instanceof Error ? error.message.split("\n").slice(0, 3).join(" ") : String(error)} ${pageErrors.join("; ").slice(0, 400)}`);
         } finally { await context.close(); }
       }
     } finally {
