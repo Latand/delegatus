@@ -6881,6 +6881,7 @@ export const en = {
   "seatTick.reason.permissionRequest": "a permission request waits",
   "seatTick.reason.workerAsk": "a worker's question waits on the orchestrator",
   "seatTick.reason.legatusQuestion": "a form is waiting",
+  "seatTick.reason.seatWakes": "seat wakes stopped or resumed",
   "seatTick.reason.capacityCritical": "critical machine pressure",
   "seatTick.reason.operatorLaunch": "the operator launched an agent",
   "seatTick.reason.legatusMessage": "Legatus sent a message",
