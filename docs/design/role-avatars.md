@@ -513,22 +513,26 @@ layer, flat colours, ink inside x 3–61 and y 2–62, the keyline in the light
 drawing only.
 
 - **The helmet** is a Roman galea from the front: a steel bowl (`#C3CDD9`)
-  that covers the hair, and cheek guards that pass under the glasses and
-  show below them. No band crosses the brow: a gold brow band sat directly
-  on the glasses and read as a goggle strap at 26 px.
-- **The crest** is a crimson horsehair crest (`#B91C1C`, the role's colour)
-  standing upright on a short gold holder at the bowl's midline and fanning
-  out above it, narrower than the bowl, so steel shows on each side of it.
-  An earlier pass swept the crest back to the upper right; at 14 and 18 px
-  that copied the plain mark's hair tip, and the helmet read as a cap with a
-  feather. The steel bowl and the gold holder keep the crest's crimson apart
-  from the red body.
+  that covers the hair and comes down to the glasses, and cheek guards that
+  hang below them. The guards start under the glasses: beside them they ran
+  into a grey band at 14 px. No band crosses the brow: a gold brow band sat
+  directly on the glasses and read as a goggle strap at 26 px.
+- **The crest** is a red horsehair crest that arches over the bowl from temple
+  to temple and stands out past the head on both sides. The arch alone carries
+  the shape at 14 and 18 px; the pleats are detail for 26 px and up. Its red
+  (`#DC2626`) is a step brighter than the role's crimson, 3.6:1 against the
+  dark card (`#191b23`), where `#B91C1C` lost its edge. The steel bowl keeps
+  it apart from the red body.
+- **Two earlier crests were dropped.** One swept back to the upper right; at
+  14 and 18 px that copied the plain mark's hair tip, and the helmet read as a
+  cap with a feather. One stood upright on a short gold holder, narrower than
+  the bowl and nearly flat on top; at 18 px it read as a red lid, and the
+  holder repeated the merger's gold badge.
 - **Against its neighbours.** The builder is all yellow with a straight brim,
   the merger a blue cap with a flat top and a peak, the orchestrator an
   indigo band with cups, the neutral agent and the plain mark grey hair swept
-  to one side. The helmet is the only grey dome with an upright red crest at
-  its middle, and it stays apart from them at 14 and 18 px in
-  both themes (`$LLV_EVIDENCE_DIR/legatus-identity/sheet-*`).
+  to one side. The helmet is the only grey dome under a wide red arch, and it
+  stays apart from them at 14, 18 and 26 px in both themes.
 
 The role's colour is `--rf-legatus` in `src/styles/roleFrames.css`: crimson
 `#b91c1c` (ink and fill `#991b1b`) on the light theme and `#f87171` (ink

@@ -904,6 +904,8 @@
 .kb .popover .head .n { color: var(--color-muted); font-weight: 400; }
 .kb .popover .row { display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: var(--radius-control); }
 .kb .popover .row:hover { background: var(--surface-well); }
+/* A line that only says something (a section's count, Loading, a failed read): no row to act on, so no hover fill. */
+.kb .popover .row.line:hover { background: none; }
 .kb .popover .row .t { flex: 1; min-width: 0; font-size: var(--text-ui); }
 .kb .popover .row .t .title { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kb .popover .row .t .meta { display: block; font-size: var(--text-label); color: var(--color-muted); }
@@ -1530,6 +1532,16 @@
 .kb .card .notice.info { background: var(--color-accent-soft); color: var(--color-accent); }
 .kb .card .notice button { font-size: var(--text-label); font-weight: 600; color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .kb .card .notice .msg { flex: 1 1 auto; min-width: 0; }
+/* A record still being read, or one whose read was refused (FullRecordReader):
+   one look for a task and a lane on every surface, the phone's screens outside
+   `.kb` included: a quiet centred line while it reads, the same line in the
+   danger colour with Retry when it failed. A card draws the failure as one of
+   its own notices through `.kb .card .notice` above. */
+.read-notice { margin: 0; padding: 8px 4px; text-align: center; font-size: var(--text-ui); color: var(--color-muted); }
+.read-notice.error { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; padding: 4px 8px; color: var(--color-danger); text-align: start; }
+.read-notice.error button { font-size: inherit; font-weight: 600; color: inherit; text-decoration: underline; }
+.read-notice.error:not(.kb .card *) > .msg { min-width: 0; font-size: inherit; line-height: inherit; }
+.read-notice.error:not(.kb .card *) > button { padding: 0 12px; }
 .kb .divider button { color: var(--color-muted); font-size: var(--text-label); font-weight: 600; height: 22px; padding: 0 6px; border-radius: 6px; }
 .kb .divider button:hover { color: var(--color-accent); background: var(--surface-card); }
 .kb .swatches { display: grid; grid-template-columns: repeat(9, 24px); gap: 6px; padding: 4px 10px 8px; }
@@ -1541,12 +1553,17 @@
 .kb .menu .swatch:hover, .kb .menu .swatch:focus-visible { background: var(--c, transparent); }
 .kb .menu .swatch:hover { filter: brightness(0.95); }
 .kb .popover.hidden-tray .sec-label { font-size: var(--text-caption); font-weight: 600; color: var(--color-muted); padding: 8px 8px 2px; }
+/* The row a link opened the tray for: its Show holds the keyboard, and the ring says so whatever opened the tray
+   (a pointer press on the link draws no keyboard ring by itself). */
+.kb .popover.hidden-tray .row[data-tray-target] .show:focus { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.kb .popover [data-older-failed] .t .meta { color: var(--color-danger); }
 .kb .popover .row .t .meta .working { color: var(--color-success); font-weight: 600; }
 .kb .popover .row .engine { flex-shrink: 0; margin: 0 6px; }
 @media (pointer: coarse) {
   .kb .card .desc, .kb .divider button, .kb .card .edit-hint button, .kb .card .notice button, .kb .card .title-trigger { min-height: 44px; }
   .kb .card .edit { min-height: 44px; }
   .kb .card .edit-hint button, .kb .card .notice button { min-width: 44px; padding: 0 12px; }
+  .read-notice.error button { min-width: 44px; min-height: 44px; }
   .kb .card .icon-btn.dismiss, .kb .card .undo { min-width: 44px; min-height: 44px; }
   .kb .card .tools .icon-btn.hide { opacity: 1; }
   .kb .swatches { grid-template-columns: repeat(5, 44px); gap: 4px; }
@@ -1804,9 +1821,12 @@
 /* In the sheet's head: a hairline before the Graph toggle. */
 .kb .gsheet header .lane-bar { padding: 0 10px 0 0; margin-right: 2px; border-right: 1px solid var(--border-default); }
 .kb .gs-body > .lane { padding-top: 12px; }
+/* A lane still being read: its notice keeps the inset the tabs and the pane have. */
+.kb .gs-read { padding: 12px; }
 /* The phone's screen holds the window in its own body: no dialog chrome, the whole width, and the pane takes what the tabs leave. */
 .kb .gsheet.screen { width: 100%; border: 0; border-radius: 0; box-shadow: none; background: transparent; flex: 1 0 auto; min-height: 100%; overflow: visible; }
 .kb .gsheet.screen .gs-body { overflow: visible; }
+.kb .gsheet.screen .gs-read { padding: 6px 12px 10px; }
 .kb .gsheet.screen .lane { min-height: 360px; padding: 6px 8px 10px; overflow: visible; }
 /* The pane's conversation has a height of its own: its feed scrolls inside it and the composer stays at its foot, one scroll of the screen from the tabs. */
 .kb .gsheet.screen .pane-conv { flex: none; height: max(360px, 70dvh); }

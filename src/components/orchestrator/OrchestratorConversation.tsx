@@ -4,6 +4,7 @@ import { useState, type ReactNode } from "react";
 
 import { useLocale } from "@/lib/i18n";
 import { seatRole } from "@/lib/roleFrames";
+import { seatKey } from "@/lib/seatWords";
 import type { FileEntry } from "@/lib/types";
 
 import { ConversationRoleScope } from "../brand/RoleAvatar";
@@ -75,7 +76,7 @@ export function OrchestratorConversation({ file, projectName, transcriptSlot }: 
           file={file}
           deadHost={deadHost}
           sendBlockedReason={sendBlockedReason}
-          placeholder={t("composer.placeholderOrchestrator", { project: projectName })}
+          placeholder={t(seatKey(file.project, "composer.placeholderOrchestrator"), { project: projectName })}
           primaryPlace
           taskChipsFor={file.project}
         />

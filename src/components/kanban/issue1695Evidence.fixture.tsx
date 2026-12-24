@@ -1,4 +1,5 @@
 import { installIsolationStream, isolationCorpus } from "./composerIsolation.fixture";
+import { LimitsFooter } from "@/components/LimitsFooter";
 import { AccountsPanel, MobileAccountsPanel } from "@/components/AccountsPanel";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import type { Flow as ArchivedReview } from "@/lib/reviewHistory/types";
@@ -4874,7 +4875,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     || ["/api/files", "/api/team", "/api/tasks", "/api/tasks/accepted-control-task"].includes(url.pathname))) return serverFetch(input, init);
   // The driver supplies the real server projection for the liveness case, and the task summary case's records.
   if (["stale-working", "finished-work", "task-summary", "board-timeline"].includes(new URLSearchParams(location.search).get("scenario") ?? "")
-    && ["/api/files", "/api/tasks", "/api/board/work-time"].includes(url.pathname)) return serverFetch(input, init);
+    && ["/api/files", "/api/tasks", "/api/board/work-time", "/api/pipelines/summary-lane"].includes(url.pathname)) return serverFetch(input, init);
 
   /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
   if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
@@ -6398,7 +6399,7 @@ function SpendCreditsScene() {
   </main>;
 }
 
-/* The account row on the surface the case names (`surface=dialog|phone`, `engine=claude|codex`): the real panel or the real
+/* The account row on the surface the case names (`surface=dialog|phone|footer`, `engine=claude|codex`): the real panel or the real
    phone screen over the real store, answered by the case's own routes (`accountRowFrames.ts`). */
 function AccountRowScene() {
   const params = new URLSearchParams(location.search);
@@ -6406,6 +6407,9 @@ function AccountRowScene() {
   const codex = useEngineAccounts("codex");
   /* `next=<id>`: the project's next pick, which the row names in its status popover. */
   const next = params.get("next");
+  if (params.get("surface") === "footer") {
+    return <main className="flex min-h-screen items-end bg-canvas text-primary"><aside className="w-72 bg-card"><LimitsFooter density="line" /></aside></main>;
+  }
   if (params.get("surface") === "phone") {
     return <main data-account-row-scene="phone" className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-canvas text-primary"><MobileAccountsPanel project={next ? "atlas" : null} /></main>;
   }

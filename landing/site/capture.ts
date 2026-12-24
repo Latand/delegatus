@@ -721,7 +721,7 @@ if (promptCheck) {
    named widths) and at 390×844, in both languages and under a dark and a light
    colour scheme. Each label, requirement line and the first-open note must lie
    whole inside its link or the window, read in the page's language, link to
-   the release asset, stay a comfortable target, and reach 4.5:1 against the
+   its download route, stay a comfortable target, and reach 4.5:1 against the
    page; the page must not scroll sideways. */
 async function checkDownloads(): Promise<string[]> {
   const failures: string[] = [];
@@ -799,7 +799,7 @@ async function checkDownloads(): Promise<string[]> {
         });
         for (const link of seen.links) {
           if (link.text !== link.expected) failures.push(`${label}: the ${link.kind} button reads ${JSON.stringify(link.text)}, not ${JSON.stringify(link.expected)}`);
-          if (!/^https:\/\/github\.com\/Latand\/delegatus\/releases\/download\/v\d+\.\d+\.\d+\/[^/]+\.(dmg|deb)$/.test(link.href)) failures.push(`${label}: the ${link.kind} button links to ${link.href}`);
+          if (new URL(link.href).pathname !== `/download/${link.kind}`) failures.push(`${label}: the ${link.kind} button links to ${link.href}`);
           if (link.cutByLink) failures.push(`${label}: the ${link.kind} label runs out of its button`);
           if (link.cutByWindow) failures.push(`${label}: the ${link.kind} label runs out of the window`);
           if (link.height < 44) failures.push(`${label}: the ${link.kind} button is ${link.height}px tall`);

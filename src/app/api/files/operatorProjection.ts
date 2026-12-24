@@ -14,13 +14,15 @@ import { bridgeReportLogSignature } from "@/lib/bridge/store";
 import { stateDir, statePath } from "@/lib/configDir";
 import { isDiskFullError, noteStateCommit, noteStateDiskFull, stateWriteHealth, STATE_DISK_FULL_FLOOR_BYTES, type StateWriteHealth } from "@/lib/state/diskFull";
 import { FILES_BUILT_HEADER, formatFilesBuilt, type FilesBuilt } from "@/lib/filesBuilt";
+import { livenessWitnessHolds, newLivenessWitness, type LivenessWitness } from "@/lib/runtime/livenessWitness";
 import { diffFilesBodies, FILES_DELTA_ACCEPT_HEADER, FILES_DELTA_BASE_HEADER } from "@/lib/filesDelta";
 import { BOARD_PROTOCOL_HEADER, BOARD_SCOPE_HEADER } from "@/lib/boardDelta";
 import { BoardEncoder, boardCursorScope } from "@/lib/boardEncoding";
 import { BoardHistory } from "@/lib/boardHistory";
-import { readStateCollectionRevision, readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
+import { readStateCollectionRevision, readStateCollectionRevisions, stateRevisionsOutside } from "@/lib/state/sqliteStateStore";
 import { ensureEmptyTaskBoardVisibilityMigration } from "@/lib/tasks/boardVisibilityMigration";
 import { markBoardViewed } from "@/lib/links/boardPresence";
+import { linkedContextSignature } from "@/lib/links/linked";
 import { freshness, listPresence } from "@/lib/view/presenceStore";
 import { keysOwnerGate } from "@/lib/keys/access";
 import { secretRequestNotices } from "@/lib/secretRequests/operatorRead";
@@ -54,6 +56,8 @@ type ProjectionRepresentation = {
   /** The state this body was built from, sent with it whenever it is served,
       a stale answer included (#2072). */
   built?: FilesBuilt;
+  /** What the rows' activity was read from. */
+  liveness?: LivenessWitness;
 };
 type ProjectionResult = {
   representation: ProjectionRepresentation;
@@ -66,6 +70,8 @@ type CachedProjection = {
   representation: ProjectionRepresentation;
   /** The key without the registry revision and transaction count. */
   inputs?: string;
+  /** Every input that has an identity; see `ProjectionKeys`. */
+  reads?: string;
   /** When the build that produced this body settled, on the coalescing clock. */
   settledAt?: number;
 };
@@ -150,14 +156,27 @@ function registryRebuildFloorMs(coalescing: FilesProjectionCoalescing, reader: P
 }
 
 /** The scope's body when only the registry advanced since it settled, and the
-    floor for this reader has not passed yet. */
-function coalescedProjection(cached: CachedProjection | undefined, inputs: string, reader: ProjectionReader): ProjectionRepresentation | undefined {
+    floor for this reader has not passed yet, or when nothing the body was
+    built from moved at all.
+
+    The second case is most registry writes: an agent's state journal and its
+    metrics, and the revision every transaction rewrites. The body carries two
+    of those counters, which no reader of the board uses, so while a view was
+    open each one bought a rebuild of a board that had not changed. The body is
+    kept only as long as the idle floor even then: a quota window that resets, a
+    form whose timer runs out and an answer that turns 15 minutes old follow the
+    clock, and a transcript no live host owns is probed only by a build. Those
+    have no identity to compare, so the build every 30 s stays for them. */
+function coalescedProjection(cached: CachedProjection | undefined, { inputs, reads }: ProjectionKeys, reader: ProjectionReader): ProjectionRepresentation | undefined {
   if (!cached || cached.inputs !== inputs || cached.settledAt === undefined) return undefined;
   if (projectionCacheStore.__llvFilesWorkerWriteFailedSince) return undefined;
   const coalescing = projectionCoalescing();
   if (!coalescing) return undefined;
   const now = coalescing.now();
-  return now - cached.settledAt < registryRebuildFloorMs(coalescing, reader, now) ? cached.representation : undefined;
+  const age = now - cached.settledAt;
+  if (age < registryRebuildFloorMs(coalescing, reader, now)) return cached.representation;
+  return age < FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS && cached.reads === reads && livenessWitnessHolds(cached.representation.liveness)
+    ? cached.representation : undefined;
 }
 
 /** The next build in this process's order, taken when a build reads the
@@ -328,21 +347,36 @@ export const FILES_PROJECTION_IMMEDIATE_REGISTRY_COLLECTIONS = [
   "heldDeliveries", "conversations", "conversationAliases", "migrationIntents", "memberships", "lineageEdges",
 ] as const;
 
+/** Registry collections `buildFilesResponse` never reads; a test holds it to that. */
+export const FILES_PROJECTION_UNREAD_REGISTRY_COLLECTIONS = ["agentStates", "agentStateJournal", "agentStateMetrics"] as const;
+
+/** State collections the build never reads, of the ones that change while
+    agents work; every other collection counts. A test holds the build to it. */
+export const FILES_PROJECTION_UNREAD_STATE_COLLECTIONS = [
+  "forge-app-connect", "lifecycle", "link_messages", "seat-channel", "seat-tick-v3", "seat_tick_runs", "send_failure_notices",
+] as const;
+
 /** `key` names every input of the body; `inputs` is the same without the
     registry's revision and transaction count, which coalesce (see above).
     `inputs` keeps the journal position of the immediate collections; a
     registry without a journal keeps its whole revision there and never
-    coalesces. */
-type ProjectionKeys = { key: string; inputs: string };
+    coalesces. `reads` replaces the registry's own counter with the newest
+    change to anything the body reads, and adds the stores the base key leaves
+    out: a pull request link or a linked board joins a build, and forces none. */
+type ProjectionKeys = { key: string; inputs: string; reads: string };
 
 function projectionKeys(baseKey: string, suffix = ""): ProjectionKeys {
   const registry = agentRegistry();
   const registryDiagnostics = registry.storageDiagnostics();
   const registryPart = `${registryDiagnostics.revision ?? "json"}:${registryDiagnostics.transactionCount}`;
   const immediate = registry.latestChangeIn(FILES_PROJECTION_IMMEDIATE_REGISTRY_COLLECTIONS);
+  const read = registry.latestChangeOutside(FILES_PROJECTION_UNREAD_REGISTRY_COLLECTIONS);
+  const stores = [stateRevisionsOutside(statePath("state.sqlite"), FILES_PROJECTION_UNREAD_STATE_COLLECTIONS),
+    linkedContextSignature(), stateFileSignature("operator-settings.json")].join("|");
   return {
     key: `${baseKey}:${registryPart}${suffix}`,
     inputs: `${baseKey}:${immediate === null ? `whole:${registryPart}` : `immediate:${immediate}`}${suffix}`,
+    reads: `${baseKey}:${read === null ? `whole:${registryPart}` : `read:${read}`}:${stores}${suffix}`,
   };
 }
 
@@ -410,7 +444,7 @@ async function projectionWithinBudget(
   }
 }
 
-export function rememberProjection(scopeKey: string, key: string, representation: ProjectionRepresentation, inputs?: string): void {
+export function rememberProjection(scopeKey: string, key: string, representation: ProjectionRepresentation, inputs?: string, reads?: string): void {
   const cache = projectionCache();
   cache.delete(scopeKey);
   // Measure the actual body at admission, including disk and worker replies.
@@ -422,7 +456,7 @@ export function rememberProjection(scopeKey: string, key: string, representation
   let retained = bytes;
   for (const { representation: held } of cache.values()) retained += (held.bytes ??= Buffer.byteLength(held.body));
   const settledAt = inputs === undefined ? undefined : (projectionCoalescing() ?? productionCoalescing).now();
-  cache.set(scopeKey, { key, representation, ...(inputs === undefined ? {} : { inputs, settledAt }) });
+  cache.set(scopeKey, { key, representation, ...(inputs === undefined ? {} : { inputs, reads, settledAt }) });
   while (cache.size > PROJECTION_CACHE_MAX || (retained > PROJECTION_CACHE_BYTES && cache.size > 1)) {
     const oldest = cache.keys().next().value as string | undefined;
     if (oldest === undefined) break;
@@ -512,7 +546,7 @@ function schedulePersistProjection(representation: ProjectionRepresentation): vo
 
 async function projectionFor(
   scopeKey: string,
-  { key, inputs }: ProjectionKeys,
+  keys: ProjectionKeys,
   request: Request,
   scan: CachedScan,
   summary: boolean,
@@ -520,9 +554,10 @@ async function projectionFor(
   notices?: SecretRequestNotice[],
   reader: ProjectionReader = "request",
 ): Promise<ProjectionResult> {
+  const { key, inputs } = keys;
   const cached = projectionCache().get(scopeKey);
   if (cached?.key === key && !projectionCacheStore.__llvFilesWorkerWriteFailedSince) return { representation: cached.representation, cacheStatus: "hit" };
-  const coalesced = coalescedProjection(cached, inputs, reader);
+  const coalesced = coalescedProjection(cached, keys, reader);
   if (coalesced) return { representation: coalesced, cacheStatus: "coalesced" };
 
   const current = projectionInflight().get(scopeKey);
@@ -548,7 +583,9 @@ async function projectionFor(
       scan.cloneDurationMs += performance.now() - cloneStartedAt;
       const built: FilesBuilt = { epoch, generation: scan.generation, sequence: nextProjectionSequence() };
       let encoded: ReturnType<BoardEncoder["encode"]> | undefined;
+      const liveness = newLivenessWitness();
       const response = await buildFilesResponse(new Request(request.url, { headers }), {
+        liveness,
         listFilesWithProjectCatalog: async () => ownedSnapshot,
         secretRequestNotices: notices,
         ...(board ? { encode: (data: import("@/lib/types").FilesResponse) => {
@@ -564,11 +601,13 @@ async function projectionFor(
         timing: response.headers.get("server-timing") ?? "",
         ...(encoded ? { delta: encoded.delta, stateWrites: encoded.stateWrites as StateWriteHealth, stateDataWrites: encoded.stateWrites as StateWriteHealth } : {}),
         built,
+        liveness,
       };
     };
     let representation: ProjectionRepresentation;
     let cacheKey = key;
     let cacheInputs: string | undefined = inputs;
+    let cacheReads: string | undefined = keys.reads;
     if (filesResponseWorkerEnabled() && !filesystemExhausted()) {
       try {
         representation = await performanceSpans.wait("files.queue", () => queueProjectionWorker(async () => {
@@ -621,6 +660,7 @@ async function projectionFor(
         // A retained body still represents the input that built it.
         cacheKey = cached?.key ?? key;
         cacheInputs = cached ? cached.inputs : inputs;
+        cacheReads = cached ? cached.reads : keys.reads;
       }
     } else {
       representation = await inlineProjection();
@@ -636,7 +676,7 @@ async function projectionFor(
       /* The link holds the delta; the cached representation need not. */
       representation = { ...representation, delta: undefined };
     }
-    rememberProjection(scopeKey, cacheKey, representation, cacheInputs);
+    rememberProjection(scopeKey, cacheKey, representation, cacheInputs, cacheReads);
     if (scopeKey === projectionScopeKey(undefined) && currentWriteHealth().state === "ok") {
       schedulePersistProjection(representation);
     }

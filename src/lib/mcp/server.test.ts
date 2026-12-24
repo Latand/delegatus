@@ -2090,6 +2090,7 @@ describe("MCP tool service", () => {
         "read_secret_request",
         "dismiss_attention",
         "set_form_deadline",
+        "record_operator_decision",
         "bridge_report",
         "bridge_directive",
         "get_orchestrator",
