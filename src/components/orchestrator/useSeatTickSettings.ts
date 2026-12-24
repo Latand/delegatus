@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
 import type { SeatNoteRemoval } from "@/lib/monitor/seatTickInstructions";
+import type { SeatTickNoteLineRemoval } from "@/lib/monitor/seatTickNote";
 
 /**
  * One project's seat tick settings, read and written through the one route
@@ -45,6 +46,8 @@ export interface SeatTickChange {
   clearUnknownInstructions?: boolean;
   replaceOtherInstructions?: boolean;
   removeSeatNotes?: SeatNoteRemoval[];
+  /** Lines of the standing monitor note, removed at once (#5047). */
+  removeNoteLines?: SeatTickNoteLineRemoval[];
   untilMinutes?: number | null;
   /**
    * The board maintenance timer (#2162). `intervalHours` follows the same

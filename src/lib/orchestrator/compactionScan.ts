@@ -1,6 +1,7 @@
 import fs from "node:fs";
 
 import { MeasuredCache } from "@/lib/cacheTelemetry";
+import { nativeCompaction } from "@/lib/session/compaction";
 
 /* Claude's own automatic compactions in one transcript.
  *
@@ -34,11 +35,14 @@ export interface AutoCompactionScan {
   complete: boolean;
 }
 
-interface ScanState {
+interface ScanCursor {
   ino: number;
   scannedBytes: number;
   /** The row at scannedBytes started before this scan and has no newline yet. */
   skipping: boolean;
+}
+
+interface ScanState extends ScanCursor {
   count: number;
   lastPreTokens: number | null;
   lastAt: string | null;
@@ -63,14 +67,14 @@ function boundary(line: Buffer): { preTokens: number | null; at: string | null }
   }
 }
 
-/** Automatic compactions recorded in a transcript; null when the file cannot be read. */
-export function scanAutoCompactions(path: string, budgetBytes = SCAN_BUDGET_BYTES): AutoCompactionScan | null {
+/** Read a transcript's rows from where the previous scan of it stopped.
+    `oversized` gets the head of a row too long to be read whole. */
+function scanRows<S extends ScanCursor>(path: string, budgetBytes: number, cache: MeasuredCache<string, S>, fresh: (ino: number) => S,
+  row: (state: S, line: Buffer) => void, oversized?: (state: S, head: Buffer) => void): { state: S; complete: boolean; reachedEnd: boolean } | null {
   try {
     const stat = fs.statSync(path);
-    let state = scans.get(path);
-    if (!state || state.ino !== stat.ino || state.scannedBytes > stat.size) {
-      state = { ino: stat.ino, scannedBytes: 0, skipping: false, count: 0, lastPreTokens: null, lastAt: null };
-    }
+    let state = cache.get(path);
+    if (!state || state.ino !== stat.ino || state.scannedBytes > stat.size) state = fresh(stat.ino);
     const end = Math.min(stat.size, state.scannedBytes + budgetBytes);
     if (state.scannedBytes < end) {
       const descriptor = fs.openSync(path, "r");
@@ -93,19 +97,15 @@ export function scanAutoCompactions(path: string, budgetBytes = SCAN_BUDGET_BYTE
           const combined = carried.length ? Buffer.concat([carried, chunk]) : chunk;
           let start = 0;
           for (let newline = combined.indexOf(0x0a); newline >= 0; newline = combined.indexOf(0x0a, start)) {
-            const found = boundary(combined.subarray(start, newline));
-            if (found) {
-              state.count += 1;
-              state.lastPreTokens = found.preTokens;
-              state.lastAt = found.at;
-            }
+            row(state, combined.subarray(start, newline));
             start = newline + 1;
           }
           state.scannedBytes += start;
           carried = Buffer.from(combined.subarray(start));
-          // A row of a chunk or more is a pasted attachment, never a boundary;
-          // stepping over it keeps every call moving forward.
+          // Stepping over a row of a chunk or more keeps every call moving
+          // forward; only its head is looked at.
           if (carried.length >= CHUNK_BYTES) {
+            oversized?.(state, carried.subarray(0, 512));
             state.scannedBytes += carried.length;
             carried = Buffer.alloc(0);
             state.skipping = true;
@@ -115,11 +115,66 @@ export function scanAutoCompactions(path: string, budgetBytes = SCAN_BUDGET_BYTE
         fs.closeSync(descriptor);
       }
     }
-    scans.delete(path);
-    scans.set(path, state);
-    if (scans.size > CACHE_LIMIT) scans.delete(scans.keys().next().value!);
-    return { count: state.count, lastPreTokens: state.lastPreTokens, lastAt: state.lastAt, complete: state.scannedBytes >= stat.size };
+    cache.delete(path);
+    cache.set(path, state);
+    if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value!);
+    return { state, complete: state.scannedBytes >= stat.size, reachedEnd: end >= stat.size };
   } catch {
     return null;
   }
+}
+
+/** Automatic compactions recorded in a transcript; null when the file cannot be read. */
+export function scanAutoCompactions(path: string, budgetBytes = SCAN_BUDGET_BYTES): AutoCompactionScan | null {
+  const scan = scanRows(path, budgetBytes, scans, ino => ({ ino, scannedBytes: 0, skipping: false, count: 0, lastPreTokens: null, lastAt: null }), (state, line) => {
+    const found = boundary(line);
+    if (!found) return;
+    state.count += 1;
+    state.lastPreTokens = found.preTokens;
+    state.lastAt = found.at;
+  });
+  return scan && { count: scan.state.count, lastPreTokens: scan.state.lastPreTokens, lastAt: scan.state.lastAt, complete: scan.complete };
+}
+
+/* Every completed compaction, of either engine and however it was started
+ * (#5055). What it is for is the seat tick: after one, the seat no longer
+ * holds what earlier wakes showed it. */
+
+/** Codex writes a `compacted` row and, a moment later, an event about the same
+    compaction. Boundaries this close together are one compaction. */
+const SAME_COMPACTION_MS = 10_000;
+const NATIVE_MARKERS = ["compact_boundary", "compact", "compacted", "context_compacted", "context_compaction", "contextCompaction", "ContextCompaction"]
+  .map(name => Buffer.from(`"${name}"`));
+
+interface NativeScanState extends ScanCursor { count: number; at: string | null; lastRowMs: number | null }
+
+const nativeScans = new MeasuredCache<string, NativeScanState>("native-compaction-scans", "orchestrator/compactionScan");
+
+function noteCompaction(state: NativeScanState, timestamp: unknown): void {
+  const at = typeof timestamp === "string" && Number.isFinite(Date.parse(timestamp)) ? timestamp : null;
+  const ms = at === null ? null : Date.parse(at);
+  const same = ms !== null && state.lastRowMs !== null && Math.abs(ms - state.lastRowMs) <= SAME_COMPACTION_MS;
+  state.lastRowMs = ms;
+  if (same) return;
+  state.count += 1;
+  state.at = at;
+}
+
+/** The newest completed compaction in a transcript: `mark` names it and is the
+    same at every later read until another one happens; null when there is none.
+    `complete` is false while a long transcript is still being caught up; a row
+    still being written at its end does not hold the answer back. */
+export function newestCompaction(path: string, budgetBytes = SCAN_BUDGET_BYTES): { mark: string | null; complete: boolean } | null {
+  const scan = scanRows(path, budgetBytes, nativeScans, ino => ({ ino, scannedBytes: 0, skipping: false, count: 0, at: null, lastRowMs: null }), (state, line) => {
+    if (!NATIVE_MARKERS.some(marker => line.indexOf(marker) >= 0)) return;
+    try {
+      const row = JSON.parse(line.toString("utf8")) as Record<string, unknown> | null;
+      if (row && nativeCompaction(row)) noteCompaction(state, row.timestamp);
+    } catch { /* not a transcript row */ }
+  }, (state, head) => {
+    // Codex keeps the replacement history inside the row, which can pass a megabyte.
+    const text = head.toString("utf8");
+    if (/^\{"timestamp":"[^"]*",(?:"ordinal":\d+,)?"type":"compacted"/.test(text)) noteCompaction(state, /^\{"timestamp":"([^"]*)"/.exec(text)?.[1]);
+  });
+  return scan && { mark: scan.state.count ? scan.state.at ?? `#${scan.state.count}` : null, complete: scan.reachedEnd };
 }

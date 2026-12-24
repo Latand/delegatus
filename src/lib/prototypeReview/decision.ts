@@ -71,6 +71,10 @@ export type PrototypeDeliveryContext = NextRequest
       approveIssueReport?: (round: PrototypeReviewRound) => PrototypeDecision["issueReportApproval"] };
 const inProcess = (request: PrototypeDeliveryContext): request is Extract<PrototypeDeliveryContext, { kind: string }> => "kind" in request && (request.kind === "oauth-member" || request.kind === "operator-in-process" || request.kind === "autonomous-seat" || request.kind === "legatus");
 
+/** What an answer reaches (#5047), said under its end line: a seat once read a
+    conditional answer as the end of a standing permission. */
+export const DECISION_SCOPE = "This answer settles this question only. It neither grants nor ends any wider permission.";
+
 /** The persisted delivery text: retries use these exact bytes. A changed
     decision whose earlier message may already have reached the seat says it
     replaces that one. */
@@ -81,7 +85,7 @@ export function prototypeDecisionText(task: { id: string; text: string } | null,
     : `${actor === "legatus" ? "Legatus" : actor === "seat" ? "Seat" : "Operator"} decision${amendment}\nAsked: ${round.title}, ${round.createdAt.slice(11,16)} UTC`;
   const chosen = round.variants.filter(v => decision.chosen.includes(v.number)).map(v => `${v.number} — ${v.name}`).join(", ");
   const rejection = `Rejected: none of the variants fits. Publish a new prototype round${round.taskId === null ? "" : " on this task"} that applies the corrections below; build no variant of this round.`;
-  const footer = `\n\n${decision.rejected ? "Corrections" : "Comment"}:\n${decision.comment}\n\nEnd of prototype review decision.`;
+  const footer = `\n\n${decision.rejected ? "Corrections" : "Comment"}:\n${decision.comment}\n\nEnd of prototype review decision.\n${DECISION_SCOPE}`;
   if (!round.questions?.length) return decision.rejected ? `${header}\nRound: ${round.title}\n${rejection}${footer}` : `${header}\nChosen: ${chosen}${footer}`;
   const answers = round.questions.map((q, i) => {
     const answer = decision.answers!.find(a => a.questionId === q.id)!;
@@ -95,9 +99,9 @@ export function prototypeDecisionText(task: { id: string; text: string } | null,
 }
 
 /** The full owner reply stays on the round even when it exceeds a send envelope. */
-function ownerDeliveryText(text: string, round: PrototypeReviewRound): string {
+export function ownerDeliveryText(text: string, round: PrototypeReviewRound): string {
   if (Buffer.byteLength(text) <= MAX_STRUCTURED_TEXT_BYTES) return text;
-  const tail = `\n\nOwner text continues. Read read_prototype_review${round.taskId ? ` with ${JSON.stringify({ taskId: round.taskId })}` : " without taskId"} and find round ${round.id} for the complete originalReply and custom answers before acting.`;
+  const tail = `\n\nOwner text continues. Read read_prototype_review${round.taskId ? ` with ${JSON.stringify({ taskId: round.taskId })}` : " without taskId"} and find round ${round.id} for the complete originalReply and custom answers before acting. ${DECISION_SCOPE}`;
   const bytes = Buffer.from(text);
   let end = MAX_STRUCTURED_TEXT_BYTES - Buffer.byteLength(tail);
   while ((bytes[end]! & 0xc0) === 0x80) end--;

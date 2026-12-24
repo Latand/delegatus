@@ -15,6 +15,7 @@ import { applyLineEdits, type LineEdits, type LineTarget } from "@/lib/lineEdits
 import type { LegacyImportHooks, LegacyImportOutcome } from "@/lib/state/legacyImport";
 import { LegacyDocumentStore } from "@/lib/state/legacyDocumentStore";
 
+import { noteWrittenByOperator, removeSeatTickNoteLines, replaceSeatTickNote, SEAT_TICK_NOTE_ORIGINS, SEAT_TICK_NOTE_SOURCE_LIMIT, seatTickNoteLines, storedSeatTickNoteLines, type SeatTickNoteLine, type SeatTickNoteLineRemoval, type SeatTickNoteOrigin } from "./seatTickNote";
 import { seatMayInheritInstruction, hasUnknownAuthor, previewSeatTickInstructions, seatTickInstructionLines, type SeatNoteRemoval, type SeatTickInstructionLine } from "./seatTickInstructions";
 
 import { redactMonitorText } from "./redact";
@@ -171,6 +172,9 @@ export interface SeatTickSettings {
    * was before this field existed.
    */
   monitorPrompt: string | null;
+  /** Who wrote each line of the note, when and on what ground (#5047);
+      `monitorPrompt` stays the note itself. */
+  monitorPromptLines?: SeatTickNoteLine[];
   /** When the setting lapses back to the default. Null means it stands until
       someone changes it. */
   until: string | null;
@@ -205,6 +209,7 @@ export interface EffectiveSeatTickSettings {
    * quieted itself.
    */
   monitorPrompt: string | null;
+  monitorPromptLines?: SeatTickNoteLine[];
   until: string | null;
   /** When the record this reading came from was written; null when nothing
       ever wrote one. It is what the board card is stamped with, so the card's
@@ -251,6 +256,14 @@ export interface SeatTickSettingsChange {
   removeSeatNotes?: SeatNoteRemoval[];
   /** The seat's own additional prompt for its monitor; `null` clears it. */
   monitorPrompt?: string | null;
+  /** What the lines this note write adds or changes rest on. A seat or an
+      agent that names nothing records its own conclusion; an order of the
+      operator or a decision has to name its source. */
+  noteOrigin?: SeatTickNoteOrigin;
+  noteSource?: string;
+  /** Note lines the operator removes, each named by its stored index, text and
+      date; any mismatch refuses the change. Route authorization is operator-only. */
+  removeNoteLines?: SeatTickNoteLineRemoval[];
   /** ISO instant, or `null` for "until someone changes it". */
   until?: string | null;
 }
@@ -347,12 +360,14 @@ function normalizeRow(project: string, value: unknown): SeatTickSettings {
     updatedAt: isoOrNull(raw.updatedAt),
     setBy: normalizeActor(raw.setBy),
     ...(Array.isArray(raw.instructionLines) ? { instructionLines: raw.instructionLines as SeatTickInstructionLine[] } : {}),
+    ...(Array.isArray(raw.monitorPromptLines) ? { monitorPromptLines: raw.monitorPromptLines as SeatTickNoteLine[] } : {}),
   }, decodeTurboAuthority));
 }
 
 function withInstructionLines(settings: SeatTickSettings): SeatTickSettings {
-  const { instructionLines, ...rest } = settings;
-  return { ...rest, ...(settings.reason || instructionLines ? { instructionLines: seatTickInstructionLines(settings) } : {}) };
+  const { instructionLines, monitorPromptLines, ...rest } = settings;
+  return { ...rest, ...(settings.reason || instructionLines ? { instructionLines: seatTickInstructionLines(settings) } : {}),
+    ...(monitorPromptLines ? storedSeatTickNoteLines(settings) : {}) };
 }
 
 function normalizeAutonomy(value: unknown): AutonomySetting | null {
@@ -605,6 +620,7 @@ export function effectiveSeatTickSettings(
       /* The prompt survives the branch that discards the schedule setting,
          because it was never part of it. */
       monitorPrompt: settings.monitorPrompt,
+      ...storedSeatTickNoteLines(settings),
       until: null,
       updatedAt: settings.updatedAt,
       isDefault: true,
@@ -626,6 +642,7 @@ export function effectiveSeatTickSettings(
     instructionLines: seatTickInstructionLines(settings),
     instructionsReviewedAt: settings.instructionsReviewedAt,
     monitorPrompt: settings.monitorPrompt,
+    ...storedSeatTickNoteLines(settings),
     until: settings.until,
     updatedAt: settings.updatedAt,
     isDefault: false,
@@ -650,11 +667,11 @@ export function effectiveSeatTickSettings(
  */
 export function seatTickSettingsAfterLapse(
   project: string,
-  lapsed: Pick<EffectiveSeatTickSettings, "reason" | "monitorPrompt" | "updatedAt" | "setBy"> & Partial<Pick<EffectiveSeatTickSettings, "instructionsReviewedAt" | "instructionLines" | "maintenanceSetting" | "curationSetting" | "autoRotate" | "release" | "autonomy" | "autonomyHistory" | "turbo" | "turboHistory" | "legatusScheduleHistory">>,
+  lapsed: Pick<EffectiveSeatTickSettings, "reason" | "monitorPrompt" | "updatedAt" | "setBy"> & Partial<Pick<EffectiveSeatTickSettings, "monitorPromptLines" | "instructionsReviewedAt" | "instructionLines" | "maintenanceSetting" | "curationSetting" | "autoRotate" | "release" | "autonomy" | "autonomyHistory" | "turbo" | "turboHistory" | "legatusScheduleHistory">>,
 ): SeatTickSettings {
   const restored = { ...defaultSeatTickSettings(project), ...(lapsed.legatusScheduleHistory ? { legatusScheduleHistory: lapsed.legatusScheduleHistory } : {}) };
   if (!lapsed.instructionsReviewedAt && !lapsed.reason && !lapsed.monitorPrompt && lapsed.maintenanceSetting === undefined && !lapsed.curationSetting && !lapsed.autoRotate && !lapsed.release && !lapsed.autonomy && !lapsed.autonomyHistory?.length && !lapsed.turbo && !lapsed.turboHistory?.length) return restored;
-  return { ...restored, ...(lapsed.curationSetting ? { curation: lapsed.curationSetting } : {}), ...(lapsed.autonomy ? { autonomy: lapsed.autonomy } : {}), ...(lapsed.autonomyHistory ? { autonomyHistory: lapsed.autonomyHistory } : {}), ...(lapsed.turbo ? { turbo: lapsed.turbo } : {}), ...(lapsed.turboHistory ? { turboHistory: lapsed.turboHistory } : {}), ...(lapsed.release ? { release: lapsed.release } : {}), ...(lapsed.maintenanceSetting !== undefined ? { maintenance: lapsed.maintenanceSetting } : {}), ...(lapsed.autoRotate ? { autoRotate: lapsed.autoRotate } : {}), instructionsReviewedAt: lapsed.instructionsReviewedAt, reason: lapsed.reason, ...(lapsed.instructionLines ? { instructionLines: lapsed.instructionLines } : {}), monitorPrompt: lapsed.monitorPrompt, updatedAt: lapsed.updatedAt, setBy: lapsed.setBy };
+  return { ...restored, ...(lapsed.curationSetting ? { curation: lapsed.curationSetting } : {}), ...(lapsed.autonomy ? { autonomy: lapsed.autonomy } : {}), ...(lapsed.autonomyHistory ? { autonomyHistory: lapsed.autonomyHistory } : {}), ...(lapsed.turbo ? { turbo: lapsed.turbo } : {}), ...(lapsed.turboHistory ? { turboHistory: lapsed.turboHistory } : {}), ...(lapsed.release ? { release: lapsed.release } : {}), ...(lapsed.maintenanceSetting !== undefined ? { maintenance: lapsed.maintenanceSetting } : {}), ...(lapsed.autoRotate ? { autoRotate: lapsed.autoRotate } : {}), instructionsReviewedAt: lapsed.instructionsReviewedAt, reason: lapsed.reason, ...(lapsed.instructionLines ? { instructionLines: lapsed.instructionLines } : {}), monitorPrompt: lapsed.monitorPrompt, ...storedSeatTickNoteLines(lapsed), updatedAt: lapsed.updatedAt, setBy: lapsed.setBy };
 }
 
 export type SeatTickSettingsChangeResult =
@@ -687,7 +704,7 @@ export function applySeatTickSettingsChange(
     const effective = effectiveSeatTickSettings(current, Date.parse(context.at), 60 * 60_000);
     if (effective.lapsed) current = seatTickSettingsAfterLapse(current.project, effective);
   }
-  const touched = ["enabled", "wakeIntervalMinutes", "reason", "clearUnknownInstructions", "replaceOtherInstructions", "removeSeatNotes", "monitorPrompt", "until", "maintenance", "curation", "autoRotate", "release", "autonomy", "autonomyDecision", "turbo"].filter((key) => Object.hasOwn(change, key));
+  const touched = ["enabled", "wakeIntervalMinutes", "reason", "clearUnknownInstructions", "replaceOtherInstructions", "removeSeatNotes", "removeNoteLines", "monitorPrompt", "noteOrigin", "noteSource", "until", "maintenance", "curation", "autoRotate", "release", "autonomy", "autonomyDecision", "turbo"].filter((key) => Object.hasOwn(change, key));
   const foreignLegatus = context.actor.kind === "legatus" && context.actor.project !== current.project;
   if (foreignLegatus && (touched.some(key => !["enabled", "wakeIntervalMinutes", "reason"].includes(key))
     || !touched.some(key => key === "enabled" || key === "wakeIntervalMinutes"))) {
@@ -830,6 +847,36 @@ export function applySeatTickSettingsChange(
       }
       monitorPrompt = redacted || null;
     }
+  }
+  const noteAuthor = context.instructionActor ?? context.actor;
+  let monitorPromptLines = seatTickNoteLines(current);
+  if ((Object.hasOwn(change, "noteOrigin") || Object.hasOwn(change, "noteSource")) && typeof change.monitorPrompt !== "string") {
+    return { ok: false, error: "noteOrigin and noteSource describe the note lines the same call writes" };
+  }
+  if (Object.hasOwn(change, "monitorPrompt")) {
+    const declared = change.noteOrigin;
+    if (declared !== undefined && !SEAT_TICK_NOTE_ORIGINS.includes(declared)) {
+      return { ok: false, error: `noteOrigin must be ${SEAT_TICK_NOTE_ORIGINS.join(", ")}` };
+    }
+    if (change.noteSource !== undefined && typeof change.noteSource !== "string") return { ok: false, error: "noteSource must be a string" };
+    const source = redactMonitorText(change.noteSource ?? "").replace(/\s+/g, " ").trim();
+    if (source.length > SEAT_TICK_NOTE_SOURCE_LIMIT) return { ok: false, error: textLengthError("noteSource", source.length, SEAT_TICK_NOTE_SOURCE_LIMIT, "UTF-16 code units") };
+    const operator = noteWrittenByOperator(noteAuthor);
+    if (declared && declared !== "conclusion" && !source && !operator) {
+      return { ok: false, error: `a note line recorded as ${declared === "operator" ? "an order of the operator" : "a decision"} needs noteSource: the message, form or link it comes from. Without one, record it as your own conclusion` };
+    }
+    monitorPromptLines = replaceSeatTickNote(current, monitorPrompt, { author: noteAuthor, at: context.at,
+      origin: declared ?? (operator ? "operator" : noteAuthor.kind === "unidentified" ? null : "conclusion"), ...(source ? { source } : {}) });
+    monitorPrompt = monitorPromptLines.map(line => line.text).join("\n") || null;
+  }
+  if (Object.hasOwn(change, "removeNoteLines")) {
+    if (noteAuthor.kind !== "gateway") return { ok: false, error: "only an operator can remove lines of the standing note" };
+    if (Object.hasOwn(change, "monitorPrompt")) return { ok: false, error: "send either monitorPrompt or removeNoteLines, not both" };
+    const removed = removeSeatTickNoteLines(current, change.removeNoteLines);
+    if (!removed.ok) return removed;
+    const left = removed.lines.map(line => line.text).join("\n");
+    monitorPromptLines = left.trim() ? removed.lines : [];
+    monitorPrompt = left.trim() ? left : null;
   }
 
   let maintenance = current.maintenance;
@@ -980,6 +1027,7 @@ export function applySeatTickSettingsChange(
     reason,
     instructionsReviewedAt: designated && Object.hasOwn(change, "reason") ? context.at : current.instructionsReviewedAt,
     monitorPrompt,
+    ...storedSeatTickNoteLines({ monitorPrompt, monitorPromptLines }),
     until,
     updatedAt: decisionOnly ? current.updatedAt : context.at,
     setBy: decisionOnly ? current.setBy : context.actor,

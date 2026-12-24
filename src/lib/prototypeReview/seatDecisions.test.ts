@@ -8,7 +8,7 @@ import { GET as imageGET } from "@/app/api/image/route";
 import { prototypeMediaGET } from "./media";
 import { decisionsAcrossGET, decisionsGET, decisionsPOST as decisionsRoutePOST, publishPOST, reviewReadPOST, reviewScopePOST } from "./http";
 import { resetPrototypeDeliveryWorkerForTests, settlePrototypeDeliveriesForTests, sweepPrototypeDeliveries } from "./deliveryWorker";
-import { decidePrototype, prototypeDecisionText } from "./decision";
+import { DECISION_SCOPE, decidePrototype, prototypeDecisionText } from "./decision";
 import { seatDecisionNotices } from "./read";
 import { prototypeReviewNotices } from "./model";
 import { publishPrototype, roundDirectory } from "./store";
@@ -133,7 +133,7 @@ test("the column lists the seat's questions and the tasks' waiting rounds; an an
   const after = await answered.json() as OperatorDecisionsRead;
   expect(after.decisions.map(d => d.id)).toEqual([taskId]);
   const round = loadSeatRounds("project-a")[0]!;
-  expect(sent).toEqual([`Operator decision\nAsked: Which account tonight?, ${round.createdAt.slice(11, 16)} UTC\nRound: Which account tonight?\n\nAnswers:\n1. Where should this live?\n   b) New window\n2. Which surfaces? (several allowed)\n   a) Desktop (recommended)\n   b) Phone\n3. When should work start?\n   a) After answering (recommended)\n\nComment:\n\n\nEnd of prototype review decision.`]);
+  expect(sent).toEqual([`Operator decision\nAsked: Which account tonight?, ${round.createdAt.slice(11, 16)} UTC\nRound: Which account tonight?\n\nAnswers:\n1. Where should this live?\n   b) New window\n2. Which surfaces? (several allowed)\n   a) Desktop (recommended)\n   b) Phone\n3. When should work start?\n   a) After answering (recommended)\n\nComment:\n\n\nEnd of prototype review decision.\n${DECISION_SCOPE}`]);
   expect(round.decision).toMatchObject({ delivery: { state: "sent", conversationId: "conversation_seat", clientMessageId: `prototype-decision:${seatId}` } });
   expect(seatDecisionNotices("project-a")).toEqual([]);
   /* The feed's record of the answered question, read by its id. */
@@ -248,7 +248,7 @@ test("taskless image reads resolve short review ids, reject collisions, and keep
 test("a task-bound decision message stays byte for byte", () => {
   const round = { title: "Before work", taskId: "task-review", variants: [], questions: one } as unknown as PrototypeReviewRound;
   const text = prototypeDecisionText({ id: "task-review", text: "Review layout\nDetails" }, round, { chosen: [], answers: [{ questionId: "deploy", options: [0] }], comment: "Go" });
-  expect(text).toBe("Prototype review decision\nTask: task-review — Review layout\nRound: Before work\n\nAnswers:\n1. Deploy now?\n   a) Now (recommended)\n\nComment:\nGo\n\nEnd of prototype review decision.");
+  expect(text).toBe("Prototype review decision\nTask: task-review — Review layout\nRound: Before work\n\nAnswers:\n1. Deploy now?\n   a) Now (recommended)\n\nComment:\nGo\n\nEnd of prototype review decision.\n" + DECISION_SCOPE);
 });
 
 test("the decision column rejects task variants with required corrections and delivers rejection to the seat", async () => {
