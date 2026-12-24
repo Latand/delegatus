@@ -15,6 +15,15 @@ The creation answer includes `repositoryInitialization`: the commit, committed
 files, excluded paths and baseline ignore patterns. The project's bridge log
 keeps the same inventory in a complete status report.
 
+A `.git` directory left by a `git init` that never finished counts as no Git at
+all: agents launch in that folder, and pipeline creation finishes the repository
+with the same baseline commit. The old directory is kept as
+`.git/delegatus-unfinished-git`. This applies only when `.git` holds no commit,
+object, ref, index or `HEAD`. Any other `.git` that Git cannot open may hold
+history. Launches and pipelines are then refused, the folder stays untouched, and
+the refusal prints one `mv` command that sets the old `.git` aside beside the
+folder. Run it and try again.
+
 Delegatus appends exclusions to existing `.gitignore` files and preserves their
 original rules. It omits environment files, credentials, keys, dependencies,
 build outputs, links, nested repositories and files whose contents match the
