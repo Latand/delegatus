@@ -29,6 +29,8 @@ export interface MessageOrigin {
   /** Captured from the sending conversation at admission, never from message text. */
   project?: string;
   conversationId?: string;
+  /** Direct send authorized by the recipient project's current seat. */
+  urgent?: true;
   linkedSeat?: LinkedSeatOrigin;
   /** Server-stamped surface of the operator's confirmed instruction. */
   channel?: MessageChannel;
@@ -39,6 +41,7 @@ export function sameMessageOrigin(left: MessageOrigin | undefined, right: Messag
   const a = left?.linkedSeat, b = right?.linkedSeat;
   return left?.kind === right?.kind && left?.role === right?.role
     && left?.project === right?.project && left?.conversationId === right?.conversationId && left?.channel === right?.channel
+    && left?.urgent === right?.urgent
     && a?.project === b?.project && a?.installationLabel === b?.installationLabel && a?.decisionScope === b?.decisionScope
     && a?.source?.installationId === b?.source?.installationId && a?.source?.seatEpoch === b?.source?.seatEpoch
     && a?.source?.seatId === b?.source?.seatId;
@@ -200,6 +203,7 @@ export function parseMessageOrigin(value: unknown): MessageOrigin | null {
   const conversationId = body.kind === "agent" ? messageOriginConversationId(body.conversationId) : undefined;
   const channel = body.kind === "operator" ? messageChannel(body.channel) : undefined;
   const linkedSeat = role === "orchestrator" ? parseLinkedSeatOrigin(body.linkedSeat) : undefined;
-  return { kind: body.kind, ...(role ? { role } : {}), ...(project ? { project } : {}),
-    ...(conversationId && !linkedSeat ? { conversationId } : {}), ...(channel ? { channel } : {}), ...(linkedSeat ? { linkedSeat } : {}) };
+  const localConversationId = conversationId && !linkedSeat ? conversationId : undefined;
+  return { kind: body.kind, ...(localConversationId && body.urgent === true ? { urgent: true } : {}), ...(role ? { role } : {}), ...(project ? { project } : {}),
+    ...(localConversationId ? { conversationId: localConversationId } : {}), ...(channel ? { channel } : {}), ...(linkedSeat ? { linkedSeat } : {}) };
 }
