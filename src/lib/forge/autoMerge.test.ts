@@ -1,3 +1,4 @@
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -17,6 +18,7 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-auto-merge-"));
 const previousStateDir = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = sandbox;
 seedForgeCommitAccount(sandbox);
+updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:10:00Z");
 
 const {
   MERGE_POLL_MS, MERGE_REASONS, MERGE_SETTLE_MS, MERGE_WAIT_LIMIT_MS, decideMerge, parsePullRequestView, lanePullRequest, mergeEligible, productionAutoMergePorts, resetAutoMergeForTests, rollupChecks, scheduleAutoMerge, sweepAutoMerge, sweepTaskFinishes,
@@ -1342,6 +1344,21 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(rebaseOnly.merge("rebase-only")).toMatchObject({ state: "blocked", reason: expect.stringContaining("rebase merges replace the committer identity") });
   });
 
+  test("with protection disabled a rebase merges without a commit account or an author override", async () => {
+    const accountFile = path.join(sandbox, "forge-commit-account.json");
+    fs.unlinkSync(accountFile);
+    updateOperatorSettings({ protectCommitEmail: false }, "2026-11-26T16:11:00Z");
+    try {
+      const h = harness({ mergeMethod: "rebase", lanes: [lane("L1")], prs: [openPr(11)] });
+      await h.run(MERGE_SETTLE_MS * 3, () => h.merges().length > 0);
+      expect(h.merges()).toEqual([["pr", "merge", "11", "--repo", REPO, "--rebase", "--match-head-commit", HEAD_A]]);
+      expect(h.merge("L1")?.state).toBe("merged");
+    } finally {
+      seedForgeCommitAccount(sandbox);
+      updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:12:00Z");
+    }
+  });
+
   test("an empty rollup with CLEAN does not merge, and blocks after 3 min with no checks reported", async () => {
     const h = harness({ lanes: [lane("L1")], prs: [openPr(11, { checks: [] })] });
     await h.run(MERGE_SETTLE_MS - MERGE_POLL_MS);
@@ -2318,7 +2335,8 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merge("L1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.headChanged });
   });
 
-  test.each(["owner", "unrelated"] as const)("a two-parent refresh by the %s committer %s review eligibility", async committer => {
+  test.each([["owner", true], ["unrelated", true], ["owner", false]] as const)("a two-parent refresh by the %s committer decides review eligibility (protection=%s)", async (committer, protection) => {
+    updateOperatorSettings({ protectCommitEmail: protection }, "2026-11-26T16:13:00Z");
     const completed = lane("L1");
     completed.delivery = completedDelivery(completed);
     const h = harness({ lanes: [completed], prs: [openPr(11)] });
@@ -2333,6 +2351,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     await h.sweep();
     expect(refreshes).toBe(committer === "owner" ? 1 : 0);
     if (committer === "unrelated") expect(h.merge("L1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.headChanged });
+    updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:14:00Z");
   });
 
   test("pending required checks time out at 90 min, and not before", async () => {

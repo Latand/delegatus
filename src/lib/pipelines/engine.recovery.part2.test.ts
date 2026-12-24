@@ -138,7 +138,7 @@ test("a late original stage turn can commit after a provisional recovery park", 
   await git(["add", "base.txt"]);
   await git(["commit", "-m", "base"]);
   const binding = await prepareStageGitGuard(f.launchId(), f.root, realExec, f.h.ports.now(), async () => {});
-  const agentEnv = agentHistoryGuardEnv({ ...process.env, ...binding }, "Fixture", "noreply@example.invalid");
+  const agentEnv = agentHistoryGuardEnv({ ...process.env, ...binding }, { name: "Fixture", email: "noreply@example.invalid" });
   f.advance(10 * 60_000);
   await f.wake();
   expect(loadPipelines()[0]!.state).toBe("needs_decision");

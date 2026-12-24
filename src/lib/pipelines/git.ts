@@ -17,6 +17,7 @@ import path from "node:path";
 import { realExec, type ExecPort, type ExecResult } from "@/lib/workflows/provision";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import { COMMIT_ACCOUNT_REFUSAL, resolveForgeCommitAccount } from "@/lib/git/forgeCommitAccount";
+import { commitEmailProtectionEnabled } from "@/lib/operator/settings";
 import { repositoryCommitIdentity, repositoryHasPrivacyPolicy } from "@/lib/git/repositoryCommitIdentity";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import { compactSensitiveText, staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
@@ -1022,7 +1023,7 @@ async function commitStageTree(pipeline: Pipeline, parent: string, tree: string,
   }
   const identity = await repositoryCommitIdentity(cwd, exec, undefined, "lane");
   if (identity.refusal) return { ok: false, error: identity.refusal };
-  const markerKey = identity.policy === "repository" && !identity.coauthor ? "Stage-Settlement" : "Delegatus-Stage-Settlement";
+  const markerKey = identity.policy !== "machine" && !identity.coauthor ? "Stage-Settlement" : "Delegatus-Stage-Settlement";
   const marker = `${markerKey}: ${crypto.randomUUID()}`;
   await beforeCommit?.();
   const commit = await exec("git", ["commit", ...[...messages, marker, ...(identity.coauthor ? [identity.coauthor] : [])].flatMap(message => ["-m", message])], cwd,
@@ -2752,6 +2753,7 @@ async function readRemoteDefaultTip(pipeline: Pipeline, exec: ExecPort, remote: 
 
 async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string, remoteSha: string,
   baseSha: string, baseRemote: string | undefined, exec: ExecPort, defaultTip = ""): Promise<string | null> {
+  if (!commitEmailProtectionEnabled()) return null;
   const cwd = pipeline.worktreeDir;
   if (!await resolveForgeCommitAccount({ forceRefresh: true })) return COMMIT_ACCOUNT_REFUSAL;
   const unreadable = "publication refused because new commit identities could not be verified (values withheld)";

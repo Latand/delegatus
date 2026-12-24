@@ -33,7 +33,8 @@ export interface OperatorSettingsResponse extends OperatorSettings {
 }
 
 export async function GET(request: Request): Promise<NextResponse> {
-  if (new URL(request.url).searchParams.get("refreshCommitAccount") === "1") {
+  const settings = readOperatorSettings();
+  if (settings.protectCommitEmail?.value === true && new URL(request.url).searchParams.get("refreshCommitAccount") === "1") {
     await resolveForgeCommitAccount({ forceRefresh: true });
   }
   return NextResponse.json(response(readOperatorSettings()), { headers });
@@ -64,6 +65,7 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
   const commitAttribution = record?.commitAttribution;
   const legatusEnabled = record?.legatusEnabled;
   const diskCleaner = record?.diskCleaner;
+  const protectCommitEmail = record?.protectCommitEmail;
   const shapeOk = !!record
     && (locale === undefined || isOperatorLocale(locale))
     && (source === undefined || source === "chosen" || source === "detected")
@@ -71,10 +73,11 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
     && (commitAttribution === undefined || typeof commitAttribution === "boolean")
     && (legatusEnabled === undefined || typeof legatusEnabled === "boolean")
     && (diskCleaner === undefined || typeof diskCleaner === "boolean")
+    && (protectCommitEmail === undefined || typeof protectCommitEmail === "boolean")
     && (locale !== undefined || timeZone !== undefined || commitAttribution !== undefined || legatusEnabled !== undefined
-      || diskCleaner !== undefined);
+      || diskCleaner !== undefined || protectCommitEmail !== undefined);
   if (!shapeOk) {
-    return NextResponse.json({ error: "INVALID_REQUEST", message: "locale (en or uk) with an optional source (chosen or detected), a timeZone, a boolean commitAttribution, a boolean legatusEnabled or a boolean diskCleaner is required" }, { status: 400, headers });
+    return NextResponse.json({ error: "INVALID_REQUEST", message: "locale (en or uk) with an optional source (chosen or detected), a timeZone, a boolean commitAttribution, a boolean legatusEnabled, a boolean diskCleaner or a boolean protectCommitEmail is required" }, { status: 400, headers });
   }
   const ownerRequired = () => NextResponse.json({ error: "operator_only", message: "only the operator may change Legatus decisions" }, { status: 403, headers });
   if (typeof legatusEnabled === "boolean" && !keysOwnerRequest(request)) return ownerRequired();
@@ -84,6 +87,7 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
     ...(typeof timeZone === "string" ? { timeZone } : {}),
     ...(typeof commitAttribution === "boolean" ? { commitAttribution } : {}),
     ...(typeof diskCleaner === "boolean" ? { diskCleaner } : {}),
+    ...(typeof protectCommitEmail === "boolean" ? { protectCommitEmail } : {}),
   };
   let updated: OperatorSettings | null;
   try {

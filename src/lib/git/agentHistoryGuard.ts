@@ -188,8 +188,8 @@ function verifiedHook(target: string, body: Buffer, digest: string): boolean {
  * and config, and refuse branch-history replacements that discard another author.
  * This is a cooperative agent guard, not a sandbox against hostile shell code.
  */
-export function agentHistoryGuardEnv(source: AgentEnvironment, name: string, email: string, coauthor?: string,
-  policy: { refusal?: string; omitCoauthor?: string; verifyCommitter?: boolean; settingFile?: string } = {}): Record<string, string | undefined> {
+export function agentHistoryGuardEnv(source: AgentEnvironment, identity: { name: string; email: string } | null,
+  policy: { refusal?: string; coauthor?: string; verifyCommitter?: boolean; settingFile?: string } = {}): Record<string, string | undefined> {
   let count = Number(source.GIT_CONFIG_COUNT ?? 0);
   if (!Number.isSafeInteger(count) || count < 0 || count > 1024) throw new Error("Invalid agent Git environment");
   if (count > 0 && source.GIT_CONFIG_KEY_0 === undefined) throw new Error("Invalid agent Git environment");
@@ -203,7 +203,7 @@ export function agentHistoryGuardEnv(source: AgentEnvironment, name: string, ema
       env[key] = source[key];
     }
   }
-  const ident = quote(name + " <" + email + ">");
+  const ident = identity ? quote(identity.name + " <" + identity.email + ">") : "";
   const refusal = policy.refusal ? `echo ${quote("Delegatus: " + policy.refusal)} >&2; exit 1` : "";
   const committerCheck = policy.verifyCommitter ? `identity=$(git var GIT_COMMITTER_IDENT) || refuse
   [ "\${identity%>*}>" = ${ident} ] || refuse` : "";
@@ -214,17 +214,19 @@ refuse() {
   exit 1
 }
 check_author() {
-  author=$(git show -s --no-show-signature --no-color --no-notes --format='%an%n%ae' "$1") || refuse
-  [ "$author" = ${quote(name + "\n" + email)} ] || refuse
+  ${identity ? `author=$(git show -s --no-show-signature --no-color --no-notes --format='%an%n%ae' "$1") || refuse
+  [ "$author" = ${quote(identity.name + "\n" + identity.email)} ] || refuse` : `author=$(git show -s --no-show-signature --no-color --no-notes --format='%an <%ae>' "$1") || refuse
+  configured_author=$(unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL; git var GIT_AUTHOR_IDENT) || refuse
+  [ "$author" = "\${configured_author%>*}>" ] || refuse`}
 }
 hook=\${0##*/}
 if [ "$hook" = post-rewrite ] || [ "$hook" = reference-transaction ]; then input=$(cat); fi
-${stageAttemptGuardScript()}
+${stageAttemptGuardScript(identity !== null)}
 attribution_enabled() {
   if [ -f ${quote(policy.settingFile ?? "")} ] && awk '/"commitAttribution"[[:space:]]*:/ { in_setting=1 } in_setting && /"value"[[:space:]]*:[[:space:]]*false/ { disabled=1 } in_setting && /}/ { in_setting=0 } END { exit !disabled }' ${quote(policy.settingFile ?? "")}; then return 1; fi
   return 0
 }
-managed_attribution=${quote(coauthor ?? policy.omitCoauthor ?? "")}
+managed_attribution=${quote(policy.coauthor ?? "")}
 ${normalizeAttribution}
 stage_final_check() {
   stage_owner_check "$@"
@@ -233,11 +235,11 @@ stage_final_check() {
 if [ "$hook" = prepare-commit-msg ]; then
   # commit exports its effective author, including -C/-c inheritance. The
   # cherry-pick sequencer needs its own source check. --no-verify runs this hook.
-  ${refusal}
+  ${identity ? `${refusal}
   identity=$(git var GIT_AUTHOR_IDENT) || refuse
   [ "\${identity%>*}>" = ${ident} ] || refuse
   ${committerCheck}
-  if picked=$(git rev-parse --verify -q CHERRY_PICK_HEAD); then check_author "$picked"; fi
+  if picked=$(git rev-parse --verify -q CHERRY_PICK_HEAD); then check_author "$picked"; fi` : ""}
   normalize_attribution "$1"
   pending=$(git rev-parse --git-path delegatus-attribution-pending) || refuse
   printf '%s %s\n' "$PPID" "$(git rev-parse --verify HEAD 2>/dev/null || printf unborn)" > "$pending" || refuse
@@ -258,11 +260,11 @@ fi
 if [ "$hook" = pre-applypatch ]; then
   # am keeps its author in the sequencer's quoted data, rather than exporting
   # it to hooks. Compare those assignments literally; never source the file.
-  ${refusal}
+  ${identity ? `${refusal}
   ${committerCheck}
   author_file=$(git rev-parse --git-path rebase-apply/author-script) || refuse
   author_data=$(sed -n '1,2p' "$author_file") || refuse
-  [ "$author_data" = ${quote("GIT_AUTHOR_NAME=" + quote(name) + "\nGIT_AUTHOR_EMAIL=" + quote(email))} ] || refuse
+  [ "$author_data" = ${quote("GIT_AUTHOR_NAME=" + quote(identity.name) + "\nGIT_AUTHOR_EMAIL=" + quote(identity.email))} ] || refuse` : ":"}
 fi
 if [ "$hook" = reference-transaction ]; then
   if [ "\${1:-}" = prepared ]; then
@@ -290,10 +292,10 @@ if [ "$hook" = reference-transaction ]; then
       fi
       if [ -f "$applying" ]; then
         check_applied_identity() {
-          ${refusal || ":"}
+          ${identity ? `${refusal}
           check_author "$1"
           ${policy.verifyCommitter ? `committer=$(git show -s --no-show-signature --no-color --no-notes --format='%cn%n%ce' "$1") || refuse
-          [ "$committer" = ${quote(name + "\n" + email)} ] || refuse` : ""}
+          [ "$committer" = ${quote(identity.name + "\n" + identity.email)} ] || refuse` : ""}` : ""}
           check_attribution "$1"
         }
         parents=$(git show -s --no-show-signature --no-color --no-notes --format=%P "$new") || refuse

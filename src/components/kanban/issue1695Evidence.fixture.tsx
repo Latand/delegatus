@@ -481,6 +481,14 @@ const REPORT_TELEGRAM: { chat: string; name: string; changedAt: string; changedB
   ? { chat: "team-reports", name: "Atlas", changedAt: new Date().toISOString(), changedBy: "operator" }
   : TELEGRAM_BOT === "refused" ? { chat: "design-lounge", name: "Atlas", changedAt: new Date().toISOString(), changedBy: "operator" }
   : null;
+/* The Project step's commit email checkbox (docs/design/pipeline-package-installs.md
+   #repository-authorship), over the same guide: `commitEmail=off` an owner who
+   never chose, `on` an opt-in whose GitHub account is signed in, `unresolved`
+   an opt-in with no GitHub sign-in, `refused` a write the server does not keep.
+   The account name is invented. */
+const COMMIT_EMAIL = new URLSearchParams(location.search).get("commitEmail");
+let commitEmailSetting: { value: boolean; changedAt: string } | null = COMMIT_EMAIL === "on" || COMMIT_EMAIL === "unresolved"
+  ? { value: true, changedAt: new Date().toISOString() } : null;
 /* Where the settings route says reports go now (§5.6). */
 const REPORT_DESTINATION = TELEGRAM_BOT === "chosen"
   ? { chat: "team-reports", name: "Atlas", source: "chosen" }
@@ -5348,6 +5356,20 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body)) as { mode: string; visiblePaths: string[]; focusedPath?: string | null };
     evidence.presence.push({ mode: body.mode, visiblePaths: body.visiblePaths, focusedPath: body.focusedPath ?? null });
     return json({ ok: true, ...(SELF_UPDATE_RELOAD ? { serving: ++presenceAnswers === 1 ? "aaaaaaa" : "bbbbbbb" } : {}) });
+  }
+  if (TELEGRAM_STEP && COMMIT_EMAIL && url.pathname === "/api/operator/settings") {
+    if (method === "PUT") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { protectCommitEmail?: unknown };
+      if (typeof body.protectCommitEmail === "boolean") {
+        if (COMMIT_EMAIL === "refused") return json({ error: "INTERNAL_ERROR", message: "could not persist the setting" }, 500);
+        commitEmailSetting = { value: body.protectCommitEmail, changedAt: new Date().toISOString() };
+      }
+    }
+    return json({
+      ok: true, locale: { value: new URLSearchParams(location.search).get("lang") ?? "en", source: "chosen", changedAt: iso(0) }, timeZone: null, commitAttribution: null,
+      protectCommitEmail: commitEmailSetting,
+      commitAccount: COMMIT_EMAIL === "unresolved" ? { state: "unresolved", reason: "GitHub commit identity is unavailable." } : { state: "resolved", login: "atlas-dev" },
+    });
   }
   if (TELEGRAM_STEP && url.pathname === "/api/telegram/bot") return json({ bot: TELEGRAM_BOT_STATUS });
   if (TELEGRAM_STEP && url.pathname === "/api/onboarding") {

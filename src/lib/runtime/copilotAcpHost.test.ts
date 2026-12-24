@@ -1,3 +1,4 @@
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import { idleWindowFixture } from "./fixtures/idleEventWindow";
 import { readHostExit, withHostStopOrigin } from "./hostExit";
 import { fakeAgentMemory, fakeHostMemory } from "./fixtures/agentMemory";
@@ -31,6 +32,7 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-copilot-acp-"));
 const previousStateDir = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
 seedForgeCommitAccount();
+updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:10:00Z");
 afterAll(() => {
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;

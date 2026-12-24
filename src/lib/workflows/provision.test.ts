@@ -1,3 +1,4 @@
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import { seedForgeCommitAccount, fixtureNoreply, fixtureForgeAccount } from "@/test-helpers/forgeCommitAccount";
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -9,6 +10,7 @@ import { stopFixtureIdentity } from "@/lib/testing/fixtureProcess";
 
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-wf-prov-test-"));
 seedForgeCommitAccount();
+updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:10:00Z");
 const { buildWorkflow, normalizeTemplate, setupStdoutPath, workflowArtifactsDir } = await import("./store");
 const { finishMerge, finishPr, provisionWorktree, prTitle, realExec, runFinish, setupStatus, startSetup } = await import("./provision");
 const { readWorktreeProvenance } = await import("@/lib/pipelines/worktreeProvenance");
@@ -220,7 +222,7 @@ test("finishPr maps a rejected push to an error", async () => {
   if (!res.ok) expect(res.error).toContain("rejected");
 });
 
-test.each(["safe", "personal identity", "missing account"] as const)("finishPr admits only current-owner commits before transport (%s)", async scenario => {
+test.each(["safe", "personal identity", "missing account", "protection disabled"] as const)("finishPr applies the installation preference before transport (%s)", async scenario => {
   const f = await makeIdentityIsolatedRepo();
   const calls: string[][] = [];
   const exec: ExecPort = async (command, args, cwd, env, options) => {
@@ -230,20 +232,26 @@ test.each(["safe", "personal identity", "missing account"] as const)("finishPr a
     return f.exec(command, args, cwd, env, options);
   };
   try {
-    if (scenario === "personal identity") {
+    if (scenario === "personal identity" || scenario === "protection disabled") {
       const checkedOut = spawnSync("git", ["switch", f.wf.branch], { cwd: f.repo, env: f.env, encoding: "utf8" });
       expect(checkedOut.status, checkedOut.stderr).toBe(0);
-      const result = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture", "-c", "user.email=private@example.invalid", "commit", "--amend", "--allow-empty", "--no-edit"], {
+      const email = ["private", "example.invalid"].join("@");
+      const result = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture", "-c", `user.email=${email}`,
+        "commit", "--amend", "--reset-author", "--allow-empty", "--no-edit"], {
         cwd: f.repo, env: { ...f.env, GIT_AUTHOR_EMAIL: undefined, GIT_COMMITTER_EMAIL: undefined }, encoding: "utf8",
       });
       expect(result.status, result.stderr).toBe(0);
     }
-    if (scenario === "missing account") fs.rmSync(path.join(process.env.LLV_STATE_DIR!, "forge-commit-account.json"), { force: true });
+    if (scenario === "protection disabled") updateOperatorSettings({ protectCommitEmail: false }, "2026-11-26T16:11:00Z");
+    if (scenario === "missing account" || scenario === "protection disabled") {
+      fs.rmSync(path.join(process.env.LLV_STATE_DIR!, "forge-commit-account.json"), { force: true });
+    }
     const result = await finishPr({ ...f.wf, worktreeDir: f.repo }, "body", exec);
-    if (scenario === "safe") {
+    if (scenario === "safe" || scenario === "protection disabled") {
       expect(result.ok).toBe(true);
       expect(calls.some(call => call[0] === "git" && call[1] === "push")).toBe(true);
       expect(calls.some(call => call.includes(fixtureNoreply))).toBe(false);
+      if (scenario === "protection disabled") expect(calls.every(call => call[1] !== "rev-list")).toBe(true);
     } else {
       expect(result.ok).toBe(false);
       expect(calls.some(call => call[0] === "git" && call[1] === "push")).toBe(false);
@@ -251,6 +259,7 @@ test.each(["safe", "personal identity", "missing account"] as const)("finishPr a
     }
   } finally {
     seedForgeCommitAccount();
+    updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:12:00Z");
     fs.rmSync(path.dirname(f.repo), { recursive: true, force: true });
   }
 });
