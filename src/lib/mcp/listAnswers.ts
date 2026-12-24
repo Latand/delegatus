@@ -33,6 +33,9 @@ export function compactTask(task: BoardTask & { pipelineIds?: string[] }) {
     ...(task.priority === "high" || task.priority === "low" ? { priority: task.priority } : {}),
     ...(task.icon ? { icon: task.icon } : {}),
     ...(task.pos ? { pos: task.pos } : {}),
+    /* The operator's mark in force: when and how it was asked, never the words. */
+    ...(task.operatorRequest && !task.operatorRequest.cleared
+      ? { operatorRequest: { askedAt: task.operatorRequest.askedAt, via: task.operatorRequest.via } } : {}),
     ...taskOwnership(task),
   };
 }
@@ -53,14 +56,16 @@ export function taskAcknowledgement(task: BoardTask, args: Record<string, unknow
   const full = fullAnswer(args);
   const { prototypeReviews: _reviews, prototypeReviewReplica: _replica, prototypeReview: _summary,
     prototypeReviewEvictions: _evictions, prototypeReviewHistoryTruncated: _historyTruncated, ...publicTask } = task;
+  /* The operator's words are read by get_task only. */
+  const quoteless = publicTask.operatorRequest ? { ...publicTask, operatorRequest: { ...publicTask.operatorRequest, quote: null } } : publicTask;
   return {
-    taskId: task.id, revision: taskRevision(task), task: full ? publicTask : compactTask(task),
+    taskId: task.id, revision: taskRevision(task), task: full ? quoteless : compactTask(task),
     changedFields: fields,
     /* The agent's details are answered by length, never echoed (#1845): a line
        edit exists so a one-line change costs one line each way. */
     ...(fields.includes("details") ? { detailsLength: task.details?.length ?? 0 } : {}),
     changes: Object.fromEntries(fields.filter(key => !["id", "project", "revision", "updatedAt", "createdAt"].includes(key)).map(key => {
-      const value = (task as unknown as Record<string, unknown>)[key];
+      const value = ((key === "operatorRequest" ? quoteless : task) as unknown as Record<string, unknown>)[key];
       if (key === "proactive") return [key, compactProactive(task.proactive) ?? null];
       if (key === "details") return [key, { length: typeof value === "string" ? value.length : 0 }];
       if (typeof value === "string") return [key, firstLine(value) === value ? value : { preview: firstLine(value), length: value.length, truncated: true }];

@@ -423,9 +423,13 @@ export async function answerDmTask(
       // Resolving the seat and the live grant can take the choice past its expiry.
       if (!projectAllowed(selected)) return { state: undefined, result: "denied" };
       if (!canUseChoice()) return { state: undefined, result: "expired" };
+      // The mark records the operator's own ask. The owner's scope spans every
+      // project; a trusted requester's grant names one.
+      const ownerAsked = live()?.project === null;
       const made = createTask(state.tasks, { ...body, project: selected, placement: "unplaced", clientRequestId: key },
         state.recentCreates, { id: () => taskId, explicit: true, actor: "operator", defaultDue: true,
-          dueTimeZone, seatHolding: taskSeatHoldingSnapshot() });
+          dueTimeZone, seatHolding: taskSeatHoldingSnapshot(),
+          ...(ownerAsked ? { operatorRequestStamp: () => ({ via: "telegram-dm" as const, askedAt: trigger.sent_at }) } : {}) });
       if (!made.ok) return { state: undefined, result: "blocked" };
       const assigned = patchTask(made.tasks, taskId, { status: "assigned" }, made.task.createdAt,
         { actor: "operator", statusActor: { kind: "operator" } });

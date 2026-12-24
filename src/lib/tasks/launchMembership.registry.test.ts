@@ -6,6 +6,7 @@ import { afterAll, expect, test } from "bun:test";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import type { BoardTask } from "@/lib/tasks/types";
+import type { FileEntry } from "@/lib/types";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 
 /**
@@ -727,4 +728,35 @@ test("a fresh failure from a retired seat writes no wake event for its successor
     expect(queryLifecycleEvents({ conversationId: begun.receipt.conversationId, type: "spawn_failed" }).events).toEqual([]);
     expect(readSpawnNoticeTurn(begun.receipt.conversationId, `launch:${begun.receipt.launchId}`)).toBeNull();
   } finally { clearStoredSeatRecord(); }
+});
+
+test("an operator request's clock moves when its launch is confirmed, never at the reservation", async () => {
+  const { reconcileControllerTasks } = await import("@/lib/accounts/migration/controller");
+  const { operatorRequestAgeing } = await import("@/lib/monitor/operatorRequests");
+  const registry = registryAt("started-launch");
+  const askedAt = "2026-09-01T00:00:00.000Z";
+  saveTasks([
+    { ...task("asked-work", "Asked work"), operatorRequest: { askedAt, via: "seat-chat", quote: null, markedBy: { kind: "operator" }, markedAt: askedAt } },
+    task("plain-work", "Unmarked work"),
+  ]);
+  const reserved = registry.beginSpawnRequest({ engine: "codex", cwd: stateDir, transport: "structured", origin: { kind: "operator" },
+    explicitProject: project, taskIds: ["asked-work", "plain-work"], clientAttemptId: "started-launch",
+    launchProfile: emptyLaunchProfile({ cwd: stateDir, title: "Asked work" }) });
+  if (reserved.kind !== "created") throw new Error("expected a reservation");
+  const row = (id: string) => loadTasks().find(candidate => candidate.id === id)!;
+  const ageing = () => operatorRequestAgeing(row("asked-work"), [], null, Date.parse(row("asked-work").assignments[0]!.at))!;
+  const held = row("asked-work");
+
+  await reconcileControllerTasks(registry, []);
+  expect(held.assignments[0]).toMatchObject({ state: "linked", launchId: reserved.receipt.launchId });
+  expect(ageing()).toMatchObject({ state: "aged", movedAt: askedAt });
+
+  const transcript = path.join(stateDir, "started.jsonl");
+  registry.settleSpawn(reserved.receipt.launchId, { key: { engine: "codex", sessionId: "started-session" }, artifactPath: transcript,
+    cwd: stateDir, accountId: "default", status: "live", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+  const startedAt = new Date(Date.parse(held.assignments[0]!.at) + 3_600_000).toISOString();
+  await reconcileControllerTasks(registry, [{ path: transcript, sessionStartedAt: startedAt } as unknown as FileEntry]);
+  expect(ageing().movedAt).toBe(startedAt);
+  expect(row("asked-work").updatedAt).toBe(held.updatedAt);
+  expect(row("plain-work").assignments[0]!.startedAt).toBeUndefined();
 });

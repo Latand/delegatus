@@ -15,13 +15,13 @@ import { taskFeedSource } from "@/lib/tasks/store";
 import { findSeatRound } from "./seatRounds";
 import { runtimeHostClient } from "@/lib/runtime/client";
 import { withFileTransaction } from "@/lib/state/fileTransaction";
-import { activeDeliveryActor, telegramOwnerActor, authenticatedOwner, teamActor } from "@/lib/team";
+import { activeDeliveryActor, telegramOwnerActor, authenticatedOwner, ownerMember, teamActor } from "@/lib/team";
 import { assertWorkspaceProject, WorkspaceRefusal } from "@/lib/team/workspaceRoute";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { ownerReviewDestination } from "@/lib/externalRelay/telegramPublication";
 import { runsElsewhere } from "@/lib/links/linked";
-import { prototypeReviewSummary, prototypeWaitsOnOperator } from "./model";
+import { ownerAnswerAt, prototypeReviewSummary, prototypeWaitsOnOperator } from "./model";
 import { PrototypeError, PROTOTYPE_LIMITS } from "./input";
 import { decisionLock, findPrototypeRound, mutatePrototypeRound, withPrototypeState } from "./store";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
@@ -355,6 +355,8 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
       // legacy operator record alone supplies no member identity for recovery.
       if ((!round.decision.decidedBy || round.decision.decidedBy.kind === "operator") && actor.kind === "member") {
         round.decision.decidedBy = actor;
+        // Whoever resends it, the saved answer stays the operator's own.
+        round.decision.byOwner = true;
         delete round.decision.telegramUserId;
       }
       return true;
@@ -413,11 +415,12 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     const text = ownerReply ? ownerDeliveryText(completeText, round) : completeText;
     if (questionnaire && Buffer.byteLength(text) > MAX_STRUCTURED_TEXT_BYTES) throw new PrototypeError("the answer is too long to send; shorten the comment");
     if (prior?.issueReportApproval) round.priorDelegatedReport = { at: prior.at, revision: prior.revision ?? 1 };
+    const ownerAnsweredAt = prior && ownerAnswerAt(prior, ownerMember);
     round.decision = { chosen, ...(ownerReply ? { originalReply: input.originalReply } : {}), ...(input.recommendedWithReservation ? { recommendedWithReservation: true as const } : {}),
       ...(input.reject ? { rejected: true as const } : {}), ...(answers ? { answers } : {}), ...(skipped ? { skipped } : {}), comment: input.comment, at: new Date().toISOString(),
       ...(reportOperatorProof ? { reportOperatorProof } : {}),
       ...(issueReportApproval ? { issueReportApproval } : {}),
-      decidedBy: actor, ...(inProcess(request) && request.kind === "operator-in-process" && request.telegramUserId ? { telegramUserId: request.telegramUserId } : {}), ...(nativeAssociationApproval ? { nativeAssociationApproval } : {}), revision, delivery: {
+      decidedBy: actor, ...(actor.kind === "member" && ownerMember(actor.memberId) ? { byOwner: true as const } : {}), ...(ownerAnsweredAt ? { ownerAnsweredAt } : {}), ...(inProcess(request) && request.kind === "operator-in-process" && request.telegramUserId ? { telegramUserId: request.telegramUserId } : {}), ...(nativeAssociationApproval ? { nativeAssociationApproval } : {}), revision, delivery: {
         state: recipient ? "pending" : "no-orchestrator", conversationId: recipient, clientMessageId: messageKey(reviewId, revision), text } };
     return true;
   }, !inProcess(request) || request.kind === "operator-in-process" || request.kind === "oauth-member");

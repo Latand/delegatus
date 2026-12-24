@@ -81,6 +81,13 @@ export interface PrototypeDecision {
   at: string;
   /** The person who decided; the background delivery sends in their name. Local only. */
   decidedBy?: { kind: "operator" } | { kind: "member"; memberId: string } | { kind: "agent"; conversationId: string } | { kind: "legatus"; conversationId: string; ruleId?: string; ruleHash?: string; via?: "deadline" };
+  /** Set when the member who decided held the install owner's role then, so an
+      owner's answer moves an operator request while `decidedBy` keeps naming
+      the member for delivery and audit. Local only. */
+  byOwner?: true;
+  /** When the owner or Legatus last answered an earlier revision of this round,
+      so someone else's amendment never takes that answer back. Local only. */
+  ownerAnsweredAt?: string;
   /** Bound to the local report preview and the operator policy in force at approval. */
   reportOperatorProof?: true;
   issueReportApproval?: import("@/lib/issueReports/policy").LegatusReportApproval;
@@ -172,7 +179,7 @@ export interface PrototypeRoundView extends Omit<PrototypeReviewRound, "publicat
     frames: Array<Omit<PrototypeFrame, "image" | "original"> & { image: PrototypeMediaView; original?: PrototypeMediaView }>;
     videos: Array<{ media: PrototypeMediaView; caption: string }>;
   }>;
-  decision?: Omit<PrototypeDecision, "delivery" | "decidedBy" | "telegramUserId" | "nativeAssociationApproval" | "issueReportApproval" | "reportOperatorProof" | "revision"> & { delivery: { state: PrototypeDeliveryState; retryable: boolean; phase?: PrototypeDeliveryPhase; settlement?: PrototypeDecision["delivery"]["settlement"]; acknowledgement?: PrototypeDecision["delivery"]["acknowledgement"] };
+  decision?: Omit<PrototypeDecision, "delivery" | "decidedBy" | "telegramUserId" | "nativeAssociationApproval" | "issueReportApproval" | "reportOperatorProof" | "byOwner" | "ownerAnsweredAt" | "revision"> & { delivery: { state: PrototypeDeliveryState; retryable: boolean; phase?: PrototypeDeliveryPhase; settlement?: PrototypeDecision["delivery"]["settlement"]; acknowledgement?: PrototypeDecision["delivery"]["acknowledgement"] };
     /** Who decided, on a local read only; the replica never carries it. */
     author?: PrototypeDecisionAuthor };
 }
@@ -241,6 +248,9 @@ export interface PrototypeReviewNotice {
   title: string;
   /** The waiting round's own title, shown second. */
   roundTitle?: string;
+  /** On a seat's question only: the task ids its text names, whole or the
+      first eight characters. */
+  taskRefs?: string[];
   createdAt: string;
   /** The waiting form's timer for counts and order; absent: no deadline set yet. */
   timer?: { state: "running" | "cancelled"; at: string } | { state: "operator-only" };

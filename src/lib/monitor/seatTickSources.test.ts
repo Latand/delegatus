@@ -4380,3 +4380,51 @@ test("a native wake observer waits for durable original-key proof without mutati
     expect(JSON.stringify(registry.readOnlySnapshot())).toBe(before);
   } finally { setAgentRegistryForTests(null); }
 });
+
+test("both builders carry the operator mark and its ageing, from rows the check already reads", async () => {
+  const askedAt = new Date(NOW - 5 * DAY_MS).toISOString();
+  const operatorRequest = { askedAt, via: "legatus", quote: "words only get_task returns", markedBy: { kind: "operator" }, markedAt: askedAt };
+  const startedAt = new Date(NOW - 3 * DAY_MS).toISOString();
+  const worked = lane({ id: "pipeline_request", taskIds: ["task_marked"], createdAt: askedAt, state: "completed", closedAt: startedAt,
+    runs: [{ stageId: "build", attempts: [{ n: 1, state: "passed", conversationId: STAGE_CONVERSATION, startedAt, completedAt: startedAt }] }] });
+  /* Frozen as the published rows are, so the reuse path reads the task index. */
+  Object.freeze(worked.taskIds);
+  Object.freeze(worked);
+  const run = async (marked: boolean) => {
+    let tasks = [boardCard({ id: "task_marked", status: "inbox", ...(marked ? { operatorRequest } : {}) }), boardCard({ id: "task_plain" })];
+    const reads = { tasks: 0, pipelines: 0, archived: 0 };
+    let now = NOW - 2 * DAY_MS;
+    const ports = sources({ pipelines: [worked] });
+    const pipelines = Object.freeze([worked]);
+    ports.now = () => now;
+    ports.tasks = () => { reads.tasks += 1; return tasks as never; };
+    ports.pipelines = () => { reads.pipelines += 1; return pipelines as never; };
+    const archived = ports.archivedPipelines;
+    ports.archivedPipelines = () => { reads.archived += 1; return archived(); };
+    const gathered = await gatherSeatTickInput(PROJECT, emptySeatTickState(), DEFAULT_SEAT_TICK_POLICY, ports);
+    now = NOW;
+    const refreshed = refreshSeatTickInput(gathered, ports);
+    /* A frozen board takes the cached projection, which must still age. */
+    tasks = Object.freeze(tasks.map(task => Object.freeze(task))) as never;
+    now = NOW - 2 * DAY_MS;
+    const frozen = refreshSeatTickInput(gathered, ports);
+    now = NOW;
+    const reused = refreshSeatTickInput(frozen, ports);
+    const again = refreshSeatTickInput(reused, ports);
+    return { gathered, refreshed, reused, again, reads };
+  };
+  const marked = await run(true);
+  const ageing = (state: string) => ({ state, movedAt: startedAt, choice: null });
+  const row = (input: Awaited<ReturnType<typeof run>>["gathered"]) => input.tasks.find(task => task.id === "task_marked")!;
+  expect(row(marked.gathered).operatorRequest).toEqual({ askedAt, via: "legatus" });
+  expect(row(marked.gathered).ageing).toEqual(ageing("moving") as never);
+  expect(row(marked.refreshed).ageing).toEqual(ageing("aged") as never);
+  expect(row(marked.reused).ageing).toEqual(ageing("aged") as never);
+  /* Nothing aged further, so the cached rows are handed on untouched. */
+  expect(marked.again.tasks).toBe(marked.reused.tasks);
+  expect(JSON.stringify(marked.gathered.tasks)).not.toContain("words only get_task returns");
+
+  const plain = await run(false);
+  expect(plain.gathered.tasks.some(task => task.operatorRequest || task.ageing)).toBe(false);
+  expect(marked.reads).toEqual(plain.reads);
+});
