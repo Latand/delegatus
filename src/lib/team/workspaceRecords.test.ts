@@ -813,7 +813,7 @@ test("the seat's status counts the member's project and leaves the installation'
     expect(whole).toMatchObject({ running: 1, runningMachine: 4242 });
     const seen = await workers(member);
     expect(seen).not.toHaveProperty("runningMachine");
-    expect({ ...seen, runningMachine: 4242 }).toEqual(whole);
+    expect<Record<string, unknown>>({ ...seen, runningMachine: 4242 }).toEqual(whole);
   } finally { counts.mockRestore(); }
 });
 

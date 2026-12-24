@@ -2,7 +2,7 @@ import { requestWorkspaceScope, workspaceRoute } from "@/lib/team/workspaceRoute
 import { NextRequest, NextResponse } from "next/server";
 
 import type { ApiError } from "@/lib/types";
-import { workerReading } from "@/lib/operator/workerLimitView";
+import { workerReading, type WorkerReading } from "@/lib/operator/workerLimitView";
 
 import { readOrchestratorIncumbent, type OrchestratorIncumbentBody } from "./incumbent";
 
@@ -23,10 +23,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<Orchestrator
   const project = req.nextUrl.searchParams.get("project")?.trim() ?? "";
   if (!project) return NextResponse.json({ error: "project is required" }, { status: 400 });
   const incumbent = await readOrchestratorIncumbent(project);
-  const { runningMachine, ...workers } = workerReading(project);
+  const workers: WorkerReading = workerReading(project);
   // How many agents run across every project is the owner's to read.
-  const whole = requestWorkspaceScope(req)?.owner !== false;
-  return NextResponse.json({ ...incumbent, workers: { running: workers.running, ...(whole ? { runningMachine } : {}), ...workers } });
+  if (requestWorkspaceScope(req)?.owner === false) delete workers.runningMachine;
+  return NextResponse.json({ ...incumbent, workers });
 }
 
 export const GET = workspaceRoute("/api/orchestrator/seat/status", workspaceGET);

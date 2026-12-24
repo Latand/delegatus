@@ -203,8 +203,8 @@ describe("the exported source route's workspace authorization", () => {
       expect(response.status).toBe(200);
       return (await response.json() as { source: { tasks: { id: string }[] } }).source.tasks.map(row => row.id);
     };
-    expect(await linked(projectForCwd(permitted))).toEqual(["t1"]);
-    expect(await linked(projectForCwd(forbidden))).toEqual([]);
+    expect(await linked(projectForCwd(permitted)!)).toEqual(["t1"]);
+    expect(await linked(projectForCwd(forbidden)!)).toEqual([]);
   });
 
   test("a foreign checkout is refused before repository, forge or task reads", async () => {
