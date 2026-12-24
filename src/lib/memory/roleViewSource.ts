@@ -1214,14 +1214,17 @@ export function activeRoleRuleRows(input: { project?: string; reader?: "legatus"
 }
 
 
-/** Saved profile freshness needs active membership and revision stamps only.
+export type ProfileRule = Pick<RoleMemoryRule, "id" | "changedAt" | "rule" | "why">;
+/** The saved profile needs active membership, revision stamps and the texts a
+ * new summary is written from.
  * Preserve each scope's active order without decoding histories or provenance. */
-export function activeProfileBasis(scopes: readonly string[]): Map<string, Array<Pick<RoleMemoryRule, "id" | "changedAt">>> {
-  const basis = new Map(scopes.map(scope => [scope, [] as Array<Pick<RoleMemoryRule, "id" | "changedAt">>]));
+export function activeProfileBasis(scopes: readonly string[]): Map<string, Array<ProfileRule>> {
+  const basis = new Map(scopes.map(scope => [scope, [] as Array<ProfileRule>]));
   if (!scopes.length || !roleMemoryCollection()) return basis;
-  const rows = reader("__llvProfileBasisReader").query<{ scope: string; id: string; changedAt: string }, [string]>(`
+  const rows = reader("__llvProfileBasisReader").query<{ scope: string } & ProfileRule, [string]>(`
     SELECT wanted.value AS scope, json_extract(r.value_json, '$.id') AS id,
-      json_extract(r.value_json, '$.changedAt') AS changedAt
+      json_extract(r.value_json, '$.changedAt') AS changedAt,
+      json_extract(r.value_json, '$.rule') AS rule, json_extract(r.value_json, '$.why') AS why
     FROM json_each(?) wanted CROSS JOIN state_rows s
     CROSS JOIN json_each(s.value_json, '$.active') a CROSS JOIN state_rows r
     WHERE s.collection='role_memory' AND s.row_key='s:' || wanted.value
@@ -1230,7 +1233,7 @@ export function activeProfileBasis(scopes: readonly string[]): Map<string, Array
       AND json_extract(r.value_json, '$.kind')='rule'
     ORDER BY CAST(wanted.key AS INTEGER), CAST(a.key AS INTEGER)
   `).all(JSON.stringify(scopes));
-  for (const row of rows) basis.get(row.scope)!.push({ id: row.id, changedAt: row.changedAt });
+  for (const { scope, ...rule } of rows) basis.get(scope)!.push(rule);
   return basis;
 }
 

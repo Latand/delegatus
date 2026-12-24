@@ -1057,7 +1057,7 @@ export function projectView(project: string, now = Date.now()): RoleMemoryProjec
   return withViewerOperation("role-memory.view", () => performanceSpans.sync("memory.project-view", () => projectViewMemo(project, now)));
 }
 
-/** Read the saved profile against current active ids without constructing the
+/** Read the profile's rules, for its state and for a new summary, without constructing the
  * rule window's provenance, retired rules, task counts or curator history. */
 export function projectProfileView(project: string, now = Date.now()): ProfileRulesView {
   // The full view memo and its reader can belong to an in-flight history
@@ -1076,7 +1076,7 @@ export function projectProfileView(project: string, now = Date.now()): ProfileRu
   const scopes: ProfileRulesView["scopes"] = wanted.map(scope => ({ scope, kind: scopeKind(scope), roleId: scopeRole(scope), active: basis.get(scope)! }));
   if (swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
     scopes.push({ scope: swarmScope(role), kind: "swarm", roleId: role,
-      active: swarmRulesForRole(role).map(({ id, changedAt }) => ({ id, changedAt })) });
+      active: swarmRulesForRole(role).map(({ id, changedAt, rule, why }) => ({ id, changedAt, rule, why })) });
   }
   if (context.version().stamp !== before) throw new StateSnapshotChangedError();
   const value = freezeProjectView({ project: context.canonical, enabled: context.enabled, scopes });
