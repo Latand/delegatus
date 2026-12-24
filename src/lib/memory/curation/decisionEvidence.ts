@@ -12,12 +12,15 @@ import { sharedStateReadonlyDatabase } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { loadPrototypeTask } from "@/lib/tasks/store";
 import { hardenedRedact } from "@/lib/view/compactText";
-import { crossProjectRoleScope } from "../roleScopes";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { crossProjectRoleScope, scopeProject } from "../roleScopes";
 import { projectScope, roleMemoryCollection } from "../roleStore";
 import type { DecisionAuthor, DecisionRuleSource } from "../roleTypes";
 
 export const DECISION_BATCH_LIMIT = 50;
 export const LEGATUS_SCOPE = crossProjectRoleScope("legatus");
+/** A scope of the service project, which cannot host a curator itself. */
+export const isLegatusScope = (scope: string) => isLegatusProject(scopeProject(scope) ?? "");
 
 type EvidenceLocation = { reviewId: string; taskId: string | null } | { messageRef: string };
 export type DecisionEvidenceRef = EvidenceLocation & { id: string; project: string; at: string };

@@ -10,6 +10,7 @@ import type { RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEnt
 import { yieldToRuntime } from "@/lib/cooperative";
 import { legacyAcceptedRules, scopeChars } from "./roleConsolidate";
 import { performanceSpans } from "@/lib/performanceSpans";
+import { leftRules, leftScope } from "./rolePanelSchema";
 import { historyEntries, historyEntryIdentity, historyEntryKey, historyUndoKey, scopeWithEntries, type StoredHistoryEntry, type StoredHistoryUndo } from "./roleHistoryRows";
 
 // One read-only connection across compiled Viewer bundles; changing state roots
@@ -488,30 +489,6 @@ export function budgetArchiveCandidates(limit?: number, decisionsOnly = false, s
   `).all(...(scopes ? [JSON.stringify(scopes)] : []), Number(decisionsOnly), JSON.stringify(legacyAcceptedRules), limit ?? -1).map(row => ({ ...row, scope: canonicalScope(row.scope) }));
 }
 
-/** Foreign recovery scopes share one archive count query. */
-export function leftRuleCounts(scopes: readonly string[]): Map<string, number> {
-  const counts = new Map<string, number>();
-  if (!scopes.length || !roleMemoryCollection()) return counts;
-  const physical = new Map(scopes.map(scope => [scope, scope]));
-  for (const alias of Object.keys(projectAliasSnapshot().aliases)) {
-    const project = canonicalProject(alias);
-    for (const scope of scopes) if (scopeProject(scope) === project) physical.set(scope.replace(`:${project}`, `:${alias}`), scope);
-  }
-  const rows = reader().query<{ scope: string; count: number }, [string]>(`
-    SELECT json_extract(value_json, '$.scope') AS scope, COUNT(*) AS count FROM state_rows WHERE collection = 'role_memory'
-      AND row_key > 'r:' AND row_key < 'r;'
-      AND json_extract(value_json, '$.versionOf') IS NULL
-      AND json_extract(value_json, '$.state') IN ('archived', 'merged')
-      AND json_extract(value_json, '$.scope') IN (SELECT value FROM json_each(?))
-    GROUP BY scope
-  `).all(JSON.stringify([...physical.keys()]));
-  for (const row of rows) {
-    const scope = physical.get(row.scope)!;
-    counts.set(scope, (counts.get(scope) ?? 0) + row.count);
-  }
-  return counts;
-}
-
 /** Curator-only evidence, restricted to the requested rule ids. Usage is
  * attached to lesson requests even when that attempt left no new lesson. */
 export function ruleUsageCounts(ids: readonly string[]): Record<string, { applied: number; misled: number }> {
@@ -848,7 +825,7 @@ export function projectedScopeRows(rowKeys: readonly string[]): RoleMemoryScopeR
   return rows;
 }
 
-async function projectedScopeRowsCooperatively(rowKeys: readonly string[], signal?: AbortSignal): Promise<RoleMemoryScopeRow[]> {
+async function projectedScopeRowsCooperatively(rowKeys: readonly string[], signal?: AbortSignal, turnSteps = 16): Promise<RoleMemoryScopeRow[]> {
   const rows: RoleMemoryScopeRow[] = [];
   const iterator = projectedScopeRowSteps(rowKeys);
   let done = false;
@@ -858,7 +835,7 @@ async function projectedScopeRowsCooperatively(rowKeys: readonly string[], signa
       let steps = 0;
       const started = performance.now();
       performanceSpans.sync("memory.project-view", () => {
-        while (steps < 16 && performance.now() - started < 12) {
+        while (steps < turnSteps && performance.now() - started < 12) {
           const next = iterator.next();
           if (next.done) { done = true; break; }
           if (next.value) rows.push(next.value);
@@ -1033,7 +1010,10 @@ export async function projectViewRowsCooperatively(project: string, scope?: stri
     for (const scope of [...scopes]) if (scopeProject(scope) === canonical) rawScopes.add(scope.replace(`:${canonical}`, `:${alias}`));
   }
   const selected = new Map<string, RoleMemoryRow>();
-  const projected = await projectedScopeRowsCooperatively(scopes.map(scope => `s:${scope}`), signal);
+  // One step is one history entry. A curator's scope read waits behind the
+  // Viewer's other work on every yield, so its turns end by time alone.
+  const turnSteps = scope ? Infinity : undefined;
+  const projected = await projectedScopeRowsCooperatively(scopes.map(scope => `s:${scope}`), signal, turnSteps);
   for (const row of projected) selected.set(`s:${row.scope}`, row);
   let sliceStarted = performance.now(), sliceRows = 0;
   const take = (key: string) => {
@@ -1066,7 +1046,7 @@ export async function projectViewRowsCooperatively(project: string, scope?: stri
     frontier = [...selected].flatMap(([key, row]) => !before.has(key) && row.kind === "rule" ? [row] : []);
   }
   const lineageScopeKeys = [...selected.values()].flatMap(row => row.kind === "rule" ? [`s:${row.scope}`, `s:${canonicalScope(row.scope)}`] : []);
-  for (const row of await projectedScopeRowsCooperatively([...new Set(lineageScopeKeys)].filter(key => !selected.has(key)), signal)) selected.set(`s:${row.scope}`, row);
+  for (const row of await projectedScopeRowsCooperatively([...new Set(lineageScopeKeys)].filter(key => !selected.has(key)), signal, turnSteps)) selected.set(`s:${row.scope}`, row);
   const ids = JSON.stringify([...selected.values()].flatMap(row => row.kind === "rule" ? [row.id] : []));
   const requestKeys = keys("q:", `json_extract(value_json, '$.rewrote') IN (SELECT value FROM json_each(?)) OR
     EXISTS (SELECT 1 FROM json_each(value_json, '$.ruleIds') WHERE value IN (SELECT value FROM json_each(?)))`, [ids, ids]);
@@ -1250,4 +1230,63 @@ export function roleProblemRowKeys(): string[] {
   if (!roleMemoryCollection()) return [];
   const reported = "json_type(value_json, '$.problem') IS NOT NULL";
   return [...keys("q:", reported, [], "__llvCurationVersionReader"), ...keys("r:", reported, [], "__llvCurationVersionReader")];
+}
+
+export interface ScopeInventory {
+  revision: number;
+  curationCheckpoint?: RoleMemoryScopeRow["curationCheckpoint"];
+  active: RoleMemoryRule[];
+  /** Archived and merged rules, versions excluded. */
+  left: number;
+  /** Rules archived for room, and the operator corrections among them. */
+  budget: number;
+  corrections: RoleMemoryRule[];
+  /** Every entry, undo payloads excluded; empty when `asks` named no rule. */
+  history: ScopeHistoryEntry[];
+}
+/** What the curator's scope list needs of one scope, at one instant. History
+ * is read only when `asks` names one of its rules, by key range and without undo
+ * payloads: every other fact is in the scope row and its rules. */
+export function scopeInventory(scope: string, asks: (rule: RoleMemoryRule) => boolean): ScopeInventory | null {
+  if (!roleMemoryCollection()) return null;
+  const project = scopeProject(scope);
+  const physical = [scope, ...(project === null ? [] : Object.keys(projectAliasSnapshot().aliases)
+    .filter(alias => canonicalProject(alias) === project).map(alias => scope.replace(`:${project}`, `:${alias}`)))];
+  const db = reader("__llvCurationVersionReader");
+  const rules = (rows: { value_json: string }[]) => rows.map(row => JSON.parse(row.value_json) as RoleMemoryRule);
+  db.exec("BEGIN");
+  try {
+    const row = scopeMembershipRows([scope])[0];
+    const active = row ? rules(db.query<{ value_json: string }, [string]>(`SELECT s.value_json FROM json_each(?) wanted
+      CROSS JOIN state_rows s WHERE s.collection='role_memory' AND s.row_key='r:' || wanted.value ORDER BY wanted.key`)
+      .all(JSON.stringify(row.active))) : [];
+    let left = 0, budget = 0;
+    const corrections: RoleMemoryRule[] = [];
+    // Named: the planner otherwise walks every rule of the machine per scope.
+    const leftRows = "state_rows INDEXED BY role_memory_panel_left";
+    for (const key of new Set(physical)) {
+      left += db.query<{ count: number }, [string]>(`SELECT COUNT(*) AS count FROM ${leftRows} WHERE ${leftRules} AND ${leftScope}=?`).get(key)!.count;
+      const held = db.query<{ correction: string | null }, [string]>(`
+        SELECT CASE WHEN json_extract(value_json, '$.operatorCorrection') THEN value_json END AS correction
+        FROM ${leftRows} WHERE ${leftRules} AND ${leftScope}=? AND json_extract(value_json, '$.reason')='budget'`).all(key);
+      budget += held.length;
+      for (const { correction } of held) if (correction) corrections.push(JSON.parse(correction) as RoleMemoryRule);
+    }
+    const history: ScopeHistoryEntry[] = [];
+    if (row && [...active, ...corrections].some(asks)) {
+      const stored = db.query<{ rows: string | null }, [string]>(
+        "SELECT json_extract(value_json, '$.historyRows') AS rows FROM state_rows WHERE collection='role_memory' AND row_key=?").get(`s:${scope}`)?.rows;
+      if (stored) for (const { entry } of db.query<{ entry: string }, [string, string]>(`
+        SELECT json_remove(json_extract(value_json, '$.entry'), '$.prior') AS entry FROM state_rows
+        WHERE collection='role_memory_history' AND row_key >= ? AND row_key < ? ORDER BY row_key`)
+        .all(...historyRange(JSON.parse(stored) as HistoryRows))) history.push(JSON.parse(entry) as ScopeHistoryEntry);
+      // The newest entries stay in the scope row, after the stored ones.
+      for (const { entry } of db.query<{ entry: string }, [string]>(`
+        SELECT json_remove(h.value, '$.prior') AS entry FROM state_rows s, json_each(s.value_json, '$.history') h
+        WHERE s.collection='role_memory' AND s.row_key=? ORDER BY h.key`)
+        .all(`s:${scope}`)) history.push(JSON.parse(entry) as ScopeHistoryEntry);
+    }
+    return { revision: row?.revision ?? 0, ...(row?.curationCheckpoint ? { curationCheckpoint: row.curationCheckpoint } : {}),
+      active, left, budget, corrections, history };
+  } finally { db.exec("ROLLBACK"); }
 }

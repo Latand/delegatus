@@ -28387,6 +28387,60 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
     fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
   }, 900_000);
 
+  browserTest("curator launch and how its last run ended read in plain words at 1440 and 390, en and uk, light and dark", async () => {
+    const out = path.resolve(process.env.LLV_SEAT_TICK_SHOTS_DIR ?? ".artifacts/seat-tick-shots", "curator-launch");
+    fs.mkdirSync(out, { recursive: true });
+    const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+    const base = { id: "curate_fixture", claimedAt: at(20), endedAt: null, conversationId: null, failure: null };
+    const last = { ...base, id: "curate_last", state: "failed", endedAt: at(400), failure: "launch-refused", detail: "directory does not exist" };
+    const states = {
+      starting: { live: { ...base, state: "launching", launch: { state: "starting", wait: "deployment", deadlineAt: at(-40) } }, lastRun: last, waitingOn: "live-run" },
+      unknown: { live: { ...base, state: "launching", launch: { state: "unknown", wait: "unproven", deadlineAt: at(5) } }, lastRun: last, waitingOn: "live-run" },
+      failed: { live: null, lastRun: { ...last, failure: "launch-failed", detail: undefined }, waitingOn: null, nextRunAt: at(-120) },
+      ...Object.fromEntries(([
+        ["changed", "succeeded", null, undefined, { calls: 3, changed: 8 }], ["reviewed", "succeeded", null, undefined, {}],
+        ["unread", "failed", "rules-unread", "MCP tool deadline exceeded", {}], ["partial", "partial", "host-died", undefined, { calls: 1, changed: 2 }],
+        ["not-started", "failed", "launch-refused", "directory does not exist", {}],
+      ] as const).map(([outcome, state, failure, detail, done]) => [outcome, { live: null, waitingOn: null, nextRunAt: at(-15), lastRun: { ...last, state, outcome, failure, detail, conversationId: "conversation_fixture",
+        counts: { calls: 0, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0, ...done } } }])),
+    };
+    let shown = "starting";
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/monitor/seat-tick/settings": async () => Response.json({ ...tickAnswer("fixture"), curation: { enabled: true, intervalHours: 6, intervalMs: 21_600_000,
+        defaultIntervalHours: 6, minIntervalHours: 1, maxIntervalHours: 168, updatedAt: null, nextRunAt: null, runsError: null, ...(states as Record<string, object>)[shown] } }),
+      "/api/roles": rolesAnswer,
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const width of [1440, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const state of Object.keys(states)) {
+        shown = state;
+        const label = `${width}-${lang}-${theme}-${state}`;
+        const url = `${server.base}?scenario=seat-tick-cards&texts=${encodeURIComponent(btoa(unescape(encodeURIComponent(JSON.stringify(cardTexts(lang))))))}`;
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: 900 }, theme, lang, "reduce", width === 390);
+        try {
+          await page.waitForSelector('[data-phone-kanban-tab="inbox"], [data-open-seat-tick]', { state: "attached", timeout: 30_000 });
+          if (width === 390) {
+            await page.locator('[data-phone-kanban-tab="inbox"]').click();
+            await page.locator('[data-phone-kanban-column="inbox"] button', { hasText: /Tick|Тікер/ }).first().click();
+            await page.locator("[data-phone-task-tick-open]").click();
+          } else {
+            const fold = page.locator("[data-seat-collapse]");
+            if (await fold.count()) await fold.first().click();
+            await page.locator("[data-open-seat-tick]").click();
+          }
+          const rows = page.locator("[data-seat-tick-curation-rows]");
+          await rows.waitFor({ timeout: 10_000 });
+          await rows.evaluate(node => node.scrollIntoView({ block: "center" }));
+          expect(await page.locator(`[data-seat-tick-curation-launch="${state}"]`).count(), label).toBe(state === "starting" || state === "unknown" ? 1 : 0);
+          expect(await rows.evaluate(node => [node, ...node.querySelectorAll("*")].every(item => item.scrollWidth <= item.clientWidth + 1 || getComputedStyle(item).display === "inline")), `${label} fits`).toBe(true);
+          expect(await rows.textContent(), label).not.toMatch(/launch-|rules-unread|host-died|seatTick\.|undefined/);
+          await page.screenshot({ path: path.join(out, `${label}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
+
   browserTest("standing instructions fit the panel while edited, saved and reopened on desktop and phone", async () => {
     const { applySeatTickSettingsChange, defaultSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
     fs.mkdirSync(SHOTS, { recursive: true });
