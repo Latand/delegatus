@@ -349,7 +349,7 @@ test("the 390px draft inherits its directory and exposes a 44px launch target", 
   }
 });
 
-test("«Another agent on this task» seeds the task prompt and canonical project directory", async () => {
+test("«New agent» in a conversation's menu seeds the task prompt and canonical project directory", async () => {
   const project = "task-agent-project";
   const projectRoot = `/home/user/Projects/${project}`;
   const path = "/sessions/task-agent.jsonl";
@@ -380,7 +380,7 @@ test("«Another agent on this task» seeds the task prompt and canonical project
     roots.push(mount(<ProjectDashboard {...dashboardProps(project)} projectCwd={projectRoot} tasks={[task]} files={[file]} />));
 
     /* The action lives in the ⋯ of the conversation's own window. */
-    expect(await readerAction(path, "Another agent on this task")).toBe(true);
+    expect(await readerAction(path, "New agent")).toBe(true);
 
     expect(await waitFor(() => dom.document.querySelector(`[data-kanban-card="task:${task.id}"] ${AGENT_PANE}`) !== null)).toBe(true);
     const prompt = dom.document.querySelector('textarea[aria-label="First prompt text"]') as unknown as HTMLTextAreaElement | null;
