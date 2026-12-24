@@ -50,6 +50,7 @@ import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
 import { findSeatRound, issueReportConsent, mutateSeatRound } from "@/lib/prototypeReview/seatRounds";
 import type { DecidePrototypeInput, PrototypeReviewRound, PrototypeRoundRead } from "@/lib/prototypeReview/types";
 import { setFormDeadlineBinding } from "./formDeadlineTool";
+import { orderView, readOrdersInForce } from "@/lib/decisions/orderReads";
 import { recordOperatorDecisionBinding } from "./operatorDecisionTool";
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound } from "@/lib/prototypeReview/store";
@@ -6018,6 +6019,8 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
     /* The stored note is an explicit read; its length acknowledges a write. The wake shows
        only a marked preview of a long note; this is the whole of it. */
     ...(echoPrompt ? { monitorPrompt: storedPrompt } : {}),
+    /* Every order in force now, whole: the list a seat's start may cut to its bound. */
+    ...(verbose ? { operatorOrders: readOrdersInForce(project)?.map(order => orderView(order)) ?? [] } : {}),
     monitorPromptLength: storedPrompt?.length ?? 0,
     revision: recordRevision(settings),
     ...(changed ? { changedFields: Object.keys(change) } : {}),
