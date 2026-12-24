@@ -145,15 +145,19 @@ async function smallFile(file: string): Promise<string | null> {
 
 /** True when this launch's own hooks recorded every commit from the accepted
  * head to `head`. The stage-push proof below also takes receipts inherited
- * from earlier attempts, which say nothing about who made a repair. */
+ * from earlier attempts, which say nothing about who made a repair. A caller
+ * that names `rewriteBase` also takes rewritten metadata: the accepted tree
+ * unchanged, in this launch's own commits on top of that base. */
 export async function stageAttemptCreatedRepairHead(pipeline: Pipeline, attempt: PipelineStageAttempt,
-  accepted: string, head: string, execute: ExecPort): Promise<boolean> {
+  accepted: string, head: string, execute: ExecPort, rewriteBase?: string): Promise<boolean> {
   if (!attempt.launchId || accepted === head || await stageAttemptPushRefusal(attempt.launchId) !== null) return false;
   const directory = stageGitReceiptDirectory(attempt.launchId);
   const git = (args: string[]) => execute("git", args, pipeline.worktreeDir, pipelineLiteralGitEnv(), { timeoutMs: 5_000 });
   const start = JSON.parse(await smallFile(path.join(directory, "start.json")).catch(() => null) ?? "{}");
-  if (start.launchId !== attempt.launchId || start.worktree !== pipeline.worktreeDir
-    || (await git(["merge-base", "--is-ancestor", accepted, head])).code !== 0) return false;
+  if (start.launchId !== attempt.launchId || start.worktree !== pipeline.worktreeDir) return false;
+  if ((await git(["merge-base", "--is-ancestor", accepted, head])).code !== 0
+    && (!rewriteBase || (await git(["merge-base", "--is-ancestor", rewriteBase, head])).code !== 0
+      || (await git(["diff", "--quiet", "--no-ext-diff", "--no-textconv", accepted, head])).code !== 0)) return false;
   const suffix = await git(["rev-list", `${accepted}..${head}`]);
   const commits = suffix.stdout.split("\n").filter(Boolean);
   if (suffix.code !== 0 || !commits.length) return false;

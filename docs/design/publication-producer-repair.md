@@ -50,12 +50,22 @@ through `commitPipelineStage` and the repository hooks. Changed content requires
 fresh review when the repairing producer differs from the accepting attempt,
 or when the accepting attempt is a reviewer. The review cursor retains its
 original activation and budget metadata; the original approval stays in history.
-A metadata-only rewrite keeps the existing content comparison rule.
+
+A producer that answers in time can have moved the branch itself. Before the
+controller commits anything on top, that head takes the proof a late commit
+takes: it descends from the accepted commit, and this launch's own receipts name
+every commit above it. One rewrite passes: new commit metadata over the
+unchanged accepted tree, on the published or base commit, also with receipts.
+Any other head parks the lane. The reason names it, the branch stays where it
+is, and both that head and the accepted commit get a ref. The proof runs again
+on the settled head, so a restart with a saved commit intent adopts only the
+controller's own commit or another commit with a receipt.
 
 The pass retires the producer's Git commit binding. Sending a read-write
 producer its repair message reopens that binding (`reopenStageGitGuard`), only
 while the worktree still names the same launch, and settling the repair retires
-it again. A controller that starts in between leaves it open.
+it again. A controller that starts in between leaves it open. When the binding
+cannot be reopened, the message asks for uncommitted work inside the window.
 
 A clean commit the producer made on the refused head outlives the
 twenty-minute window, a repair message recorded as failed, and a producer that

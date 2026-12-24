@@ -147,6 +147,125 @@ test.each(["checkpoint", "ref before checkpoint", "second commit", "commit after
     } finally { f.close(); }
   });
 
+test.each(["descendant", "descendant with uncommitted work", "uncommitted", "metadata rewrite", "controller commit after restart",
+  "reset and recommit", "content amend", "commit without a receipt", "uncommitted work on a reset head",
+  "foreign commit after restart", "foreign commit during settlement"] as const)(
+  "a repair answered in time publishes only this turn's additions to the accepted commit (%s)", async shape => {
+    const f = await fixture();
+    try {
+      let sends = 0, text = "";
+      f.h.ports.resumeSeveredTurn = async input => { sends++; text = input.text; return true; };
+      const accepted = await f.commit("implementation");
+      f.refuse();
+      await f.finish();
+      const original = current().runs[0]!.attempts[0]!;
+      const commits = path.join(stageGitReceiptDirectory(original.launchId!), "commits");
+      expect(text).toContain(`Commit only on top of ${accepted.slice(0, 8)}`);
+      const foreign = async () => {
+        fs.writeFileSync(path.join(f.lane(), "file.txt"), "somebody else\n");
+        const made = await f.execute("git", ["-c", "core.hooksPath=", "commit", "-am", "foreign"], f.lane());
+        expect(made.code, made.stderr).toBe(0);
+        return f.git(f.lane(), "rev-parse", "HEAD");
+      };
+      const write = (value: string) => fs.writeFileSync(path.join(f.lane(), "file.txt"), `${value}\n`);
+      let head: string | null = null;
+      if (shape.startsWith("descendant")) head = await f.commit("repair");
+      if (shape === "metadata rewrite") await f.agentGit(f.lane(), "commit", "--amend", "-m", "safe subject");
+      if (shape === "content amend") { write("amended"); await f.agentGit(f.lane(), "commit", "-a", "--amend", "-m", "amended"); }
+      if (shape.includes("reset")) {
+        await f.agentGit(f.lane(), "reset", "--hard", `${accepted}^`);
+        await f.commit("repair without the accepted work");
+      }
+      if (shape === "commit without a receipt") await foreign();
+      if (shape.includes("uncommitted") || shape === "controller commit after restart") write("uncommitted repair");
+      head ??= await f.git(f.lane(), "rev-parse", "HEAD");
+      const own = ["metadata rewrite", "content amend", "reset and recommit", "uncommitted work on a reset head"].includes(shape);
+      if (own) expect(fs.existsSync(path.join(commits, head))).toBe(true);
+      fs.unlinkSync(path.join(f.hooks, "pre-push"));
+      f.h.advanceWallClock(60_000);
+      const ts = Date.parse(f.h.ports.now());
+      f.h.durableTurns.set(original.agentPath!, { turn: "terminal", message: { text: "repaired", ts }, lastRecordAt: ts });
+      f.h.setConversationActive(false);
+      f.h.ports.publicationRepairProducerState = async () => "idle";
+      f.h.ports.conversationTurnInterrupted = async () => "idle";
+      f.h.ports.stageRepairDelivery = async () => ({ operationId: "repair-ask", state: "delivered", safeToReplace: false });
+      if (shape.endsWith("after restart")) {
+        // The controller stopped after it saved the commit intent.
+        const stored = current(), repair = stored.runs[0]!.attempts[0]!.publicationRepair!;
+        Object.assign(repair, { outcome: { status: "accepted" }, settledAt: f.h.ports.now(), commitStartedHead: accepted });
+        savePipelines([stored]);
+        if (shape.startsWith("foreign")) head = await foreign();
+        else {
+          const { commitPipelineStage } = await import("./git");
+          const made = await commitPipelineStage(current(), "build", true, f.h.ports.exec);
+          expect(made.ok).toBe(true);
+        }
+      }
+      if (shape === "foreign commit during settlement") {
+        const execute = f.h.ports.exec;
+        let moved = false;
+        f.h.ports.exec = async (...args) => {
+          const intent = current().runs[0]!.attempts[0]!.publicationRepair?.commitStartedHead;
+          if (!moved && intent) { moved = true; head = await foreign(); }
+          return execute(...args);
+        };
+      }
+      for (let pass = 0; pass < 4; pass++) await tickPipelines([], f.h.ports);
+      const result = current(), saved = result.runs[0]!.attempts[0]!.publicationRepair!;
+      const remote = (await f.git(f.repo, "ls-remote", "--heads", "origin", result.delivery!.target.branch)).split(/\s+/)[0];
+      const tip = await f.git(f.lane(), "rev-parse", "HEAD");
+      expect(sends).toBe(1);
+      if (["descendant", "descendant with uncommitted work", "uncommitted", "metadata rewrite", "controller commit after restart"].includes(shape)) {
+        expect(saved.outcome, result.stateDetail ?? "").toEqual({ status: "accepted" });
+        expect(saved.committedSha).toBe(tip);
+        expect(result.publishedCommit).toBe(tip);
+        expect(remote).toBe(tip);
+        const controller = shape.includes("uncommitted") || shape.startsWith("controller");
+        expect(await f.git(f.lane(), "rev-parse", controller ? "HEAD^" : "HEAD")).toBe(head);
+        expect(await f.git(f.lane(), "status", "--porcelain")).toBe("");
+        return;
+      }
+      expect(result.state).toBe("needs_decision");
+      // Automatic recovery may record a fresh attempt; it parks before a launch.
+      expect(f.h.spawnInputs).toHaveLength(1);
+      expect(result.runs[0]!.attempts.slice(1).every(attempt => attempt.launchId === null)).toBe(true);
+      expect(result.lastPassedCommit).toBe(accepted);
+      expect(result.publishedCommit).toBeNull();
+      expect(remote).toBe("");
+      expect(saved.committedSha).toBeUndefined();
+      expect(saved.outcome).toMatchObject({ status: "rejected", reason: expect.stringContaining(head) });
+      expect(result.stateDetail).toContain(head);
+      expect(tip).toBe(head);
+      for (const sha of [head, accepted]) expect(await f.git(f.lane(), "rev-parse", retainedPublicationRepairRef(result.id, sha))).toBe(sha);
+      if (shape === "uncommitted work on a reset head") expect(fs.readFileSync(path.join(f.lane(), "file.txt"), "utf8")).toBe("uncommitted repair\n");
+    } finally { f.close(); }
+  });
+
+test("a producer whose worktree another launch owns is asked to leave its repair uncommitted", async () => {
+  const f = await fixture();
+  try {
+    let text = "";
+    f.h.ports.resumeSeveredTurn = async input => { text = input.text; return true; };
+    await f.commit("implementation");
+    f.refuse();
+    const gitDirectory = await f.git(f.lane(), "rev-parse", "--absolute-git-dir");
+    const publish = f.h.ports.exec;
+    f.h.ports.exec = async (...args) => {
+      const result = await publish(...args);
+      if (args[0] === "git" && args[1][0] === "push") {
+        fs.writeFileSync(path.join(gitDirectory, "delegatus-stage-owner"), stageGitReceiptDirectory("fixture-reviewer"));
+      }
+      return result;
+    };
+    await f.finish();
+    expect(text).toContain("do not commit");
+    expect(text).not.toContain("commit the repair first");
+    fs.writeFileSync(path.join(f.lane(), "file.txt"), "repair\n");
+    const refused = await f.agentGit(f.lane(), "commit", "-am", "repair").then(() => "committed", (error: Error) => error.message);
+    expect(refused).toContain("stage Git guard");
+  } finally { f.close(); }
+});
+
 test.each(["before admission", "after dispatch"] as const)(
   "a publication replacement reconciles a typed snapshot conflict %s on the same attempt", async fault => {
     const f = await fixture();
