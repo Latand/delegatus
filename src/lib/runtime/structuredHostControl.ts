@@ -1168,7 +1168,8 @@ async function terminateStructuredHostTreeFenced(
       ...(runtimeFailureReason ? { error: `${scopeRefusal.error}; runtime cleanup failed: ${runtimeFailureReason}` } : {}),
       ...partialEvidence(),
     };
-    if (key && await retire(key, expected, [...identities.values()], registryCustody, wholeTreeStopped()) === false) {
+    const custody = registryCustody && stoppedVia === "runtime" ? { ...registryCustody, claimMayBeReleased: true } : registryCustody;
+    if (key && await retire(key, expected, [...identities.values()], custody, wholeTreeStopped()) === false) {
       const error = "structured host changed before registry retirement";
       return { ok: false, status: 409,
         error: runtimeFailureReason ? `${error}; runtime cleanup failed: ${runtimeFailureReason}` : error,

@@ -3904,14 +3904,15 @@ describe("structured host retirement (issue #1199)", () => {
     });
   }
 
-  test("a stop still retires its row after the ending host gave its own claim up, and never a successor's", () => {
+  test("a stop through the host's own runtime retires the row whose claim that host gave up, and never a successor's", () => {
     const root = { pid: 424_320, startIdentity: "424320:engine" };
     const alive = new Set([root.pid]);
     const store = registry((owner) => alive.has(owner.pid));
     const owner = "structured-host:fixture";
     const seeded = hostedEntry(root);
     store.upsert({ ...seeded, claimEpoch: 1, claimOwner: owner, structuredHost: { ...seeded.structuredHost!, writerClaimEpoch: 1 } });
-    const custody = { claimEpoch: 1, claimOwner: owner, writerClaimEpoch: 1, process: root };
+    const read = { claimEpoch: 1, claimOwner: owner, writerClaimEpoch: 1, process: root };
+    const custody = { ...read, claimMayBeReleased: true };
     expect(store.releaseStructuredHostClaim(KEY, owner, 1)).toBeTruthy();
     alive.delete(root.pid);
     const row = () => store.readOnlySnapshot().entries[`codex:${KEY.sessionId}`]!;
@@ -3925,6 +3926,7 @@ describe("structured host retirement (issue #1199)", () => {
     expect(row().claimEpoch).toBe(2);
 
     store.upsert(released);
+    expect(store.terminateStructuredHost(KEY, root, [root], read)).toBeFalse();
     expect(store.terminateStructuredHost(KEY, root, [root], custody)).toBeTrue();
     expect(row()).toMatchObject({ status: "dead", claimOwner: null, structuredHost: null });
   });

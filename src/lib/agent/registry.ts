@@ -319,6 +319,9 @@ export interface StructuredHostCustody {
   claimOwner: string | null;
   writerClaimEpoch: number | null;
   process: Readonly<ProcessIdentity> | null;
+  /** This stop ended the host through its own runtime, which gives the claim
+      up as the host exits. A row without an owner is then the stop's own doing. */
+  claimMayBeReleased?: boolean;
 }
 
 function hasCompleteProcessIdentity(identity: ProcessIdentity | null): identity is ProcessIdentity & {
@@ -11800,9 +11803,9 @@ export class AgentRegistry {
       const current = recordedScopeProcess(entry.structuredHost);
       if (expectedCustody !== undefined) {
         if (!expectedCustody || entry.claimEpoch !== expectedCustody.claimEpoch
-          /* The ending host may give its own claim up first. The epoch and the
-             process below still name it; a successor's claim moves the epoch. */
-          || (entry.claimOwner !== expectedCustody.claimOwner && entry.claimOwner !== null)
+          || (entry.claimOwner !== expectedCustody.claimOwner
+            // A successor's claim moves the epoch, so a missing owner is still this host's row.
+            && !(expectedCustody.claimMayBeReleased && entry.claimOwner === null))
           || (entry.structuredHost?.writerClaimEpoch ?? null) !== expectedCustody.writerClaimEpoch
           || ((current === null) !== (expectedCustody.process === null))
           || (current && expectedCustody.process && !sameRecordedProcessIdentity(current, expectedCustody.process))) return false;
