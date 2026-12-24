@@ -58,13 +58,14 @@ enum ListenerKeeper {
         fcntl(fd, F_SETFL, 0)
         return true
     }
-    static func readSocket(home: URL, port: Int, identities expected: [ListenerIdentity], peer: ((Int32) -> Void)? = nil) -> [ListenerIdentity] {
+    static func readSocket(home: URL, port: Int, identities expected: [ListenerIdentity], connected: (() -> Void)? = nil, peer: ((Int32) -> Void)? = nil) -> [ListenerIdentity] {
         guard var address = socketAddress(socketPath(home: home, port: port, identities: expected)) else { return [] }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return [] }
         defer { close(fd) }
         configure(fd)
         guard connectSocket(fd, address: &address) else { return [] }
+        connected?()
         // These are properties of the connected peer, unaffected by socket
         // replacement, JSON contents, argv, or the peer's process title.
         var uid: uid_t = 0, gid: gid_t = 0, pid: pid_t = 0
@@ -214,6 +215,13 @@ enum ListenerKeeper {
                         }
                     }
                 }
+                // LOCAL_PEERPID answers ENOTCONN once this end closes, so a
+                // reader scheduled late would refuse its own keeper. End the
+                // answer, then hold the connection until the reader closes it;
+                // configure() bounds this one read to a second.
+                shutdown(peer, SHUT_WR)
+                var ending: UInt8 = 0
+                _ = Darwin.read(peer, &ending, 1)
                 close(peer)
             }
         }

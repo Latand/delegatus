@@ -1,5 +1,9 @@
 import { expect, test, runSeatTickCheck, PROJECT, NOW, MINUTE, harness, OVERDUE } from "./seatTickController.fixture";
-import { seatTickMachineLine } from "./seatTickSources";
+import { recordTempSweep, type TempSweepReport } from "@/lib/tempSweep";
+import { recordPass, resetPassLedgerForTests } from "@/lib/maintenance/passLedger";
+import { scheduledSweep } from "@/lib/pipelines/worktreeSweepWorker";
+import { SweepMemoryCapExceeded } from "@/lib/pipelines/sweepWalkAdmission";
+import { defaultSeatTickSources, seatTickMachineLine } from "./seatTickSources";
 import { seatTickWakeMessage } from "./report";
 import { observeMemoryPressure, memoryThresholds, type MemoryReading } from "@/lib/state/memoryPressure";
 
@@ -19,6 +23,30 @@ test("the machine line names RAM, swap, the tmpfs /tmp and what the last sweep r
   expect(seatTickMachineLine(calm, { ...sweep, stray: { ...sweep.stray, removed: 1 } } as never)).toContain("removed 1 stray directory older");
   // A sweep record without stray counts (an older helper) adds nothing.
   expect(seatTickMachineLine(calm, { at: sweep.at, summary: "" } as never)).toBe(seatTickMachineLine(calm, null));
+});
+
+test("the last temp failure survives a ledger reload, supersedes stale counts and clears after recovery", async () => {
+  const report: TempSweepReport = { at: sweep.at, maxAgeHours: 24, roots: [], removed: [], removedBytes: 0,
+    kept: { young: 0, inUse: 0, worktree: 0, deferred: 0 }, errors: [],
+    stray: { ...sweep.stray, removed: 0, removedBytes: 0, deferred: 0 } };
+  const read = defaultSeatTickSources().tempSweep!;
+  const at = "2026-11-26T10:00:00.000Z";
+  const calm = observeMemoryPressure(reading(4, 1e9), null, at, memoryThresholds({}));
+  recordTempSweep(report);
+  const error = new SweepMemoryCapExceeded("temp sweep", 800 * 1024 ** 2, 768 * 1024 ** 2);
+  await expect(scheduledSweep("temp", () => Promise.reject(error), {
+    now: () => Date.parse(at), ownsRelease: () => true, tally: () => null, waiting: () => null,
+  })).rejects.toThrow(error.message);
+  resetPassLedgerForTests();
+  const line = seatTickMachineLine(calm, await read());
+  expect(line).toContain(`Last temp sweep failed at ${at}: ${error.message}`);
+  expect(line).not.toContain("removed");
+  recordPass("temp", { at, outcome: "memory-cap", removed: 0, errors: 1 });
+  expect(seatTickMachineLine(null, await read())).toContain("memory cap exceeded");
+  recordTempSweep({ ...report, at: "2026-11-26T11:00:00.000Z", failed: true, errors: ["inspection refused"] });
+  expect(seatTickMachineLine(null, await read())).toContain("failed at 2026-11-26T11:00:00.000Z: inspection refused");
+  recordTempSweep({ ...report, at: "2026-11-26T12:00:00.000Z", stray: sweep.stray });
+  expect(seatTickMachineLine(calm, await read())).toContain("removed 3 stray directories");
 });
 
 test("the machine line rides the reserved tail, so a long agenda never cuts it", () => {

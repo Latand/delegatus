@@ -2,7 +2,7 @@ import "./frameSession";
 
 import { createRoot } from "react-dom/client";
 
-import { predictedRules } from "@/components/roleMemory/LearnedRules";
+import { pressedView, rolePanelAnswer } from "@/components/roleMemory/rolePanel.fixture";
 import { Viewer } from "@/components/Viewer";
 import { reportCardRefs } from "@/lib/bridge/reportCardRefs";
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
@@ -131,9 +131,9 @@ function offScript(conversationId: unknown, text: string, atMs: number) {
   setTimeout(() => {
     aside.reply = toSeat && step === 0
       ? L("This demo plays a script, so I can't run that one. Send the request waiting in the composer and I'll show you the rest.",
-        "Це демо грає за сценарієм, тож цього я не виконаю. Надішли запит, що чекає в полі вводу, і я покажу решту.")
+        "Це демо грає за сценарієм, тож цього я не виконаю. Надішліть запит, що чекає в полі вводу, і я покажу решту.")
       : L("This demo plays a script, so I can't act on that here. Install Delegatus and I will.",
-        "Це демо грає за сценарієм, тож тут я цього не виконаю. Встанови Delegatus, і виконаю.");
+        "Це демо грає за сценарієм, тож тут я цього не виконаю. Встановіть Delegatus, і виконаю.");
     refresh();
     if (toSeat && step === 0) setTimeout(() => prefill(true), 400);
   }, FIRST_REPLY_MS);
@@ -450,11 +450,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (action === "revert-pass") {
         rules = { ...rules, curation: rules.curation && { ...rules.curation, passes: rules.curation.passes.map((pass) => (pass.id === ruleId ? { ...pass, revertedAt: new Date().toISOString() } : pass)) } };
       } else if ((action === "delete" || action === "restore" || action === "revert") && typeof ruleId === "string") {
-        rules = predictedRules(rules, action, ruleId);
+        rules = pressedView(rules, action, ruleId, new Date().toISOString());
       }
-      return json(rules);
+      return json({ rule: { id: ruleId } });
     }
-    return json(url.searchParams.get("project") === PROJECT ? rules : { project: url.searchParams.get("project"), enabled: true, scopes: [] });
+    return rolePanelAnswer(url.searchParams.get("project") === PROJECT ? rules : { project: url.searchParams.get("project") ?? "", enabled: true, scopes: [] }, url.href);
   }
   if (path === "/api/tts/backend") return json({ error: "no speech in the demo" }, 503);
   if (path === "/api/transcribe/token") return json({ error: "no speech in the demo" }, 503);
@@ -902,12 +902,14 @@ async function navigateView(view: string) {
       const rulesWindow = await openRules(PROJECT_LEVEL, null);
       rulesWindow.querySelector<HTMLDetailsElement>("details[data-curation-history]")!.open = true;
       await press(() => rulesWindow.querySelector<HTMLElement>('[data-rules-history="project"][aria-expanded="false"]'));
+      /* What left the level is read once its list is opened. */
+      await waitFor(() => rulesWindow.querySelector("[data-left-rule]"));
       headToTop(rulesWindow.querySelector('[data-rules-section="project"]')!, 6);
     }
     /* The phone has no limit history; its frame shows the cards instead. */
     if (view === "spend" || view === "history") {
       await press(() => shown('[data-phone-kanban-tab="assigned"]'));
-      await waitFor(() => shown('[data-spend="t-refunds"] .scale'));
+      await waitFor(() => shown('[data-spend="t-refunds"] .spend-n'));
     }
     if (view === "task") scrollToTop(await waitFor(() => document.querySelector("[data-phone-task-spend]")));
     return;
@@ -953,10 +955,12 @@ async function navigateView(view: string) {
     const rulesWindow = await openRules(PROJECT_LEVEL, null);
     rulesWindow.querySelector<HTMLDetailsElement>("details[data-curation-history]")!.open = true;
     await press(() => rulesWindow.querySelector<HTMLElement>('[data-rules-history="project"][aria-expanded="false"]'));
+    /* What left the level is read once its list is opened. */
+    await waitFor(() => rulesWindow.querySelector("[data-left-rule]"));
     return;
   }
   if (view === "spend") {
-    await waitFor(() => document.querySelector('[data-spend="t-refunds"] .scale'));
+    await waitFor(() => document.querySelector('[data-spend="t-refunds"] .spend-n'));
     return;
   }
   if (view === "task") {
@@ -973,7 +977,8 @@ async function navigateView(view: string) {
   if (view === "history") {
     const name = label("burndown.openAria", { engine: "Claude" });
     await press(() => byLabel(name));
-    const chart = await waitFor(() => document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${CSS.escape(name)}"]`));
+    /* The chart names its account ("Claude · Main"), which the footer's opener does not. */
+    const chart = await waitFor(() => document.querySelector<HTMLElement>('[role="dialog"][data-burndown-dialog]'));
     await waitFor(() => chart.querySelector("svg path"));
     const rail = document.querySelector<HTMLElement>(`nav[aria-label="${CSS.escape(label("rail.projects"))}"]`);
     if (rail) {

@@ -1501,6 +1501,17 @@ test("curation: a live run has its own row and keeps the previous completed resu
   expect(cGroup().querySelector('[data-seat-tick-curation-row="next"]')!.textContent).toContain("after the current run");
 });
 
+test("curation shows an interrupted run and its committed work", async () => {
+  getAnswer = curatorRecord({ lastRun: { id: "curate_partial", state: "partial", claimedAt: ago(65), endedAt: ago(5),
+    conversationId: null, failure: null,
+    counts: { calls: 2, changed: 1, rewritten: 1, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } } });
+  const { root } = await mount(); await open(root);
+  const last = cGroup().querySelector('[data-seat-tick-curation-row="last"]')!;
+  expect(last.textContent).toContain("partial, resumable");
+  expect(last.textContent).toContain("2 calls");
+  expect(last.querySelector('[role="status"]')).toBeNull();
+});
+
 test("curation: a failed run with zero counts shows its result without a counts row", async () => {
   const failed = { id: "curate_failed", state: "failed" as const, claimedAt: ago(20), endedAt: ago(15), conversationId: "conversation_failed", failure: "fixture failure",
     counts: { calls: 0, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } };
@@ -1633,6 +1644,76 @@ test("a removal refused because the seat rewrote its note stores nothing, keeps 
   expect(field<HTMLTextAreaElement>("[data-seat-tick-reason]").value).toBe("a release afternoon, edited");
 });
 
+
+/** Seven orders, newest first; the last three carry the cases a line can have. */
+function orderList(): NonNullable<NonNullable<SeatTickSettingsAnswer["orders"]>["items"]> {
+  const base = { scope: "project" as const, term: "changed" as const, about: "other" as const, givenBy: "operator" as const, givenAt: "2026-10-01T12:00:00.000Z" };
+  return [
+    { ...base, id: "o_000000000001", question: "Paid credits?", decision: "Never", quote: "Never spend paid credits here." },
+    { ...base, id: "o_000000000002", scope: "task", term: "task", taskId: "task-one", task: "Rebuild the index", question: "How fast?", decision: "Quickly", quote: "Quickly, please" },
+    { ...base, id: "o_000000000003", scope: "machine", term: "date", until: "2026-10-09T12:00:00.000Z", givenBy: "member", question: "Deploy?", decision: "No deploys", quote: "No deploys anywhere until the ninth." },
+    ...[4, 5, 6, 7].map(n => ({ ...base, id: `o_00000000000${n}`, question: `Order ${n}?`, decision: `Decision number ${n} of the list`, quote: `Decision number ${n} of the list` })),
+  ];
+}
+const orderRows = () => [...body().querySelectorAll<HTMLElement>("[data-seat-tick-order]")];
+
+test("the panel lists the operator's orders with date and words, and Save ends the struck ones", async () => {
+  getAnswer = record({ orders: { items: orderList() } });
+  putHandler = sent => {
+    getAnswer = record({ orders: { items: orderList().filter(order => !(sent.strikeOrders as string[]).includes(order.id)) } });
+    return { status: 200, body: getAnswer };
+  };
+  const { root } = await mount();
+  await open(root);
+  expect(body().querySelector("[data-seat-tick-orders-count]")?.textContent).toBe("7");
+  expect(orderRows()).toHaveLength(5);
+  expect(orderRows()[0]!.querySelector("[data-seat-tick-order-words]")?.textContent).toBe("“Never spend paid credits here.”");
+  expect(orderRows()[0]!.querySelector("time")?.getAttribute("datetime")).toBe("2026-10-01T12:00:00.000Z");
+  const meta = (row: number) => orderRows()[row]!.querySelector("[data-seat-tick-order-meta]")!.textContent!.replaceAll("\u00A0", " ");
+  expect(meta(0)).toContain("· this project · until you change it");
+  expect(meta(1)).toContain("only “Rebuild the index”");
+  expect(meta(2)).toContain("from a member · every project on this machine · until ");
+  // Two words alone need the question they answer.
+  expect(orderRows()[1]!.textContent).toContain("How fast? Quickly");
+
+  press(body().querySelector<HTMLButtonElement>("[data-seat-tick-orders-more]"));
+  await settle(root);
+  expect(orderRows()).toHaveLength(7);
+  const button = (row: number) => orderRows()[row]!.querySelector<HTMLButtonElement>("[data-seat-tick-strike-order]");
+  press(button(0));
+  expect(orderRows()[0]!.textContent).toContain("Ends when you save");
+  press(button(0));
+  expect(orderRows()[0]!.textContent).not.toContain("Ends when you save");
+  expect(save()).toBeNull();
+  press(button(0));
+  press(button(6));
+  // Folding the list keeps a struck order in sight.
+  press(body().querySelector<HTMLButtonElement>("[data-seat-tick-orders-more]"));
+  await settle(root);
+  expect(orderRows().map(row => row.dataset.seatTickOrder)).toEqual(["o_000000000001", "o_000000000002", "o_000000000003", "o_000000000004", "o_000000000005", "o_000000000007"]);
+  expect(puts()).toHaveLength(0);
+  press(save());
+  await settle(root, 8);
+  expect(puts().map(entry => entry.body)).toEqual([{ project: PROJECT, strikeOrders: ["o_000000000001", "o_000000000007"] }]);
+  expect(orderRows().map(row => row.dataset.seatTickOrder)).toEqual(["o_000000000002", "o_000000000003", "o_000000000004", "o_000000000005", "o_000000000006"]);
+  expect(save()).toBeNull();
+});
+
+test("no orders show no section", async () => {
+  getAnswer = record({ orders: { items: [] } });
+  const { root } = await mount();
+  await open(root);
+  expect(body().querySelector("[data-seat-tick-orders]")).toBeNull();
+  expect(body().querySelector("[data-seat-tick-orders-unreadable]")).toBeNull();
+});
+
+test("an unreadable list of orders says so", async () => {
+  getAnswer = record({ orders: { items: null } });
+  const { root } = await mount();
+  await open(root);
+  expect(body().querySelector("[data-seat-tick-orders]")).toBeNull();
+  expect(body().querySelector("[data-seat-tick-orders-unreadable]")?.textContent).toBe("The orders could not be read. They still apply.");
+});
 
 test("a closed switch reads only the summary and stays visible while the opened panel is held", async () => {
   getAnswer = configured({ settings: { ...configured().settings, wakeIntervalMinutes: 10 }, effective: { ...configured().effective, wakeIntervalMinutes: 10 } });

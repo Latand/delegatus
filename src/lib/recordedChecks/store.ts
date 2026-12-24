@@ -413,9 +413,11 @@ export function readRecorded<T>(read: (store: RecordedCheckStore) => T, absent: 
     return read(store);
   } catch (error) {
     const legacy = error instanceof Error && /no such table: recorded_check(?:s(?:\b|_)|_roots\b)/.test(error.message) && !!store && !store.hasLedger();
-    // A failed read keeps no connection; the next question opens a fresh one.
-    dropRecordedReader();
+    // Keep the inode-bound reader on a verified legacy schema. Reopening
+    // SQLite can emit a WAL attribute event inside the scratch mutation
+    // fence. Each call still queries the table, so its creation is visible.
     if (legacy) return absent;
+    dropRecordedReader();
     throw error;
   }
 }

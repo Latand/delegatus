@@ -399,10 +399,12 @@ test.each([
   const exhaustedFallback = { ...fallback, limits: { ...fallback.limits!, weekly: { usedPercent: 100, resetsAt: spareReset } } };
   const input = { project: ATLAS, engine, accounts: [...ACCOUNTS, { id: "account-outside", authPresent: true }],
     bindings: [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }], now: NOW };
-  for (const ranking of [undefined, "seat-recovery", "seat"] as const) {
-    expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
-    expect(selectProjectAccount({ ...input, ranking, observations: [primary, exhaustedFallback] }))
-      .toEqual({ kind: "exhausted", allowedAccountIds: [RESERVED, SPARE], resetsAt: spareReset });
+  expect(selectProjectAccount({ ...input, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount({ ...input, observations: [primary, exhaustedFallback] }))
+    .toEqual({ kind: "exhausted", allowedAccountIds: [RESERVED, SPARE], resetsAt: spareReset });
+  for (const ranking of ["seat-recovery", "seat"] as const) {
+    expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback] }))
+      .toEqual({ kind: "exhausted", allowedAccountIds: [RESERVED], resetsAt: reset });
     expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback], requestedId: RESERVED, requireCapacity: true }))
       .toEqual({ kind: "exhausted", allowedAccountIds: [RESERVED], resetsAt: reset });
   }
@@ -417,20 +419,22 @@ test.each(["claude", "codex"] as const)("%s unknown quota yields to fresh fallba
   fallback.limits!.weekly = { usedPercent: 50, resetsAt: reset };
   const input = { project: ATLAS, engine, accounts: ACCOUNTS,
     bindings: [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }], now: NOW };
+  expect(selectProjectAccount({ ...input, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
   for (const ranking of [undefined, "seat-recovery", "seat"] as const) {
-    expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
+    if (ranking) expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback] }))
+      .toEqual(selectProjectAccount({ ...input, ranking, accounts: [ACCOUNTS[0]!], observations: [primary] }));
     const singleton = selectProjectAccount({ ...input, ranking, unavailableIds: [SPARE], observations: [primary] });
     expect(singleton.kind).toBe(engine === "claude" ? "exhausted" : ranking === "seat" ? "unavailable" : "available");
   }
 });
 
-test.each(["claude", "codex"] as const)("%s seat recovery accepts a 97% fallback over an exhausted or stale primary", engine => {
+test.each(["claude", "codex"] as const)("%s seat recovery accepts a 97% eligible alternate over an exhausted or stale primary", engine => {
   const reset = NOW / 1000 + 3600;
   const primary = { ...observation(RESERVED, 100, reset), engine };
   primary.limits!.weekly = { usedPercent: 100, resetsAt: reset };
   const fallback = { ...observation(SPARE, 97, reset), engine };
   fallback.limits!.weekly = { usedPercent: 97, resetsAt: reset };
-  const bindings = [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }];
+  const bindings = [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine }];
   const input = { project: ATLAS, engine, accounts: ACCOUNTS, bindings, now: NOW, ranking: "seat-recovery" as const };
   expect(selectProjectAccount({ ...input, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
   expect(selectProjectAccount({ ...input, ranking: "seat", observations: [primary, fallback] }))
@@ -438,6 +442,30 @@ test.each(["claude", "codex"] as const)("%s seat recovery accepts a 97% fallback
 
   const stalePrimary = { ...primary, observedAt: new Date(NOW - 10 * 60_000).toISOString(), authCheckedAt: new Date(NOW - 10 * 60_000).toISOString() };
   expect(selectProjectAccount({ ...input, observations: [stalePrimary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
+});
+
+test.each(["seat-recovery", "seat"] as const)("%s excludes disabled, fallback-only and excluded accounts before ranking or replay", ranking => {
+  const ids = [RESERVED, SPARE, "excluded", "disabled", "outside"];
+  const input = {
+    project: ATLAS, engine: "claude" as const, now: NOW, ranking,
+    accounts: ids.map(id => ({ id, authPresent: true })),
+    observations: ids.map(id => {
+      const sample = observation(id, id === RESERVED ? 70 : 1, NOW / 1000 + 3600);
+      sample.limits!.weekly = sample.limits!.session;
+      return sample;
+    }),
+    bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }, binding("excluded"), binding("disabled")],
+    preferredId: SPARE, inactiveIds: ["disabled"], excludedIds: ["excluded"],
+  };
+  expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: RESERVED });
+  for (const requestedId of ids.slice(1)) {
+    expect(selectProjectAccount({ ...input, requestedId, requestedChoice: "explicit", requireCapacity: true }).kind)
+      .toBe(requestedId === "disabled" ? "inactive" : "not_allowed");
+  }
+  expect(selectProjectAccount({ ...input, inactiveIds: ["disabled", RESERVED] }))
+    .toEqual({ kind: "unavailable", allowedAccountIds: [] });
+  expect(selectProjectAccount({ ...input, bindings: [], accounts: [ACCOUNTS[1]!], excludedIds: [SPARE] }))
+    .toEqual({ kind: "unavailable", allowedAccountIds: [] });
 });
 
 test("seat replacement requires subscription capacity even with approval to spend credits", () => {
@@ -477,6 +505,16 @@ test("fallback placement keeps ongoing work while new launches return to a prima
     bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }], now: NOW };
   expect(placedAccountHolds({ ...input, accountId: SPARE })).toBe(true);
   expect(selectProjectAccount({ ...input, accounts: ACCOUNTS })).toEqual({ kind: "available", accountId: RESERVED });
+});
+
+test("a Claude placement holds without room until the binding drops it; Codex still moves on lost room", () => {
+  const input = { project: ATLAS, observations: [observation(RESERVED, 100), observation(SPARE, 0)],
+    bindings: [binding(RESERVED), binding(SPARE)], now: NOW };
+  expect(placedAccountHolds({ ...input, engine: "claude", accountId: RESERVED })).toBe(true);
+  expect(placedAccountHolds({ ...input, engine: "claude", accountId: RESERVED, bindings: [binding(SPARE)] })).toBe(false);
+  expect(placedAccountHolds({ ...input, engine: "codex", accountId: RESERVED,
+    bindings: input.bindings.map(row => ({ ...row, engine: "codex" })),
+    observations: input.observations.map(row => ({ ...row, engine: "codex" })) })).toBe(false);
 });
 
 test("fallback covers blocked, limit-wait and credit-guarded primaries", () => {
@@ -534,4 +572,22 @@ test("an automatic move onto a hidden account parks the work; placed work on it 
     .toBe("inactive");
   expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations, bindings, now: NOW, inactiveIds: [SPARE] })).toBe(false);
   expect(placedAccountHolds({ project: ATLAS, engine: "claude", accountId: SPARE, observations, bindings, now: NOW, inactiveIds: [] })).toBe(true);
+});
+
+test("placed work holds its account by the same rule with a binding and without one; only Claude stays without room", () => {
+  const reset = Math.floor(NOW / 1_000) + 3600;
+  for (const engine of ["claude", "codex"] as const) {
+    for (const bindings of [[], [binding(RESERVED), binding(SPARE)].map((row) => ({ ...row, engine }))]) {
+      const holds = (row: ReturnType<typeof observation> | null, inactiveIds: string[] = []) => placedAccountHolds({
+        project: ATLAS, engine, accountId: SPARE, observations: row ? [{ ...row, engine }] : [], bindings, now: NOW, inactiveIds });
+      const keepsWithoutRoom = engine === "claude";
+      expect(holds(observation(SPARE, 40, reset))).toBe(true);
+      expect(holds(null)).toBe(true);
+      expect(holds(observation(SPARE, 100, reset))).toBe(keepsWithoutRoom);
+      expect(holds({ ...observation(SPARE, 40, reset), authenticated: false })).toBe(keepsWithoutRoom);
+      expect(holds(observation(SPARE, 40, reset), [SPARE])).toBe(false);
+    }
+    /* A pool that dropped the account no longer holds the work there. */
+    expect(placedAccountHolds({ project: ATLAS, engine, accountId: SPARE, observations: [], bindings: [{ ...binding(RESERVED), engine }], now: NOW, inactiveIds: [] })).toBe(false);
+  }
 });

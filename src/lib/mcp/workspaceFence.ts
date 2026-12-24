@@ -6,6 +6,7 @@ import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { LEGATUS_REMOTE_SEAT_REFUSAL } from "@/lib/links/seatMessageContract";
 import { legatusHistoryFormEvidence, legatusHistoryFormProject, legatusHistoryText, type LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
 import { readIndexedMessageAt, type TranscriptSearchItem } from "@/lib/search/transcriptSearch";
 import { snippetSegments } from "@/lib/search/snippet";
@@ -14,6 +15,7 @@ import { projectForCwd } from "@/lib/scanner/describe";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
+import { actionGrantActive } from "@/lib/oauth/actionAuthority";
 import { existingTeamStore } from "@/lib/team/store";
 import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { seatHoldsTelegramGrant } from "@/lib/team/seatTelegram";
@@ -49,6 +51,7 @@ function projectedExcerpt(snippet: string, visible: string): string {
 const PROJECT_TOOLS = new Set([
   "grant_agent_browser_access",
   "set_form_deadline",
+  "record_operator_decision",
   "spawn_agent", "send_message", "message_receipt", "create_task", "update_task", "create_pipeline", "pipeline_action", "pipeline_checks",
   "stage_report", "leave_lesson", "link_task_to_pipeline", "list_conversations", "search_transcripts", "search_memory", "get_conversation", "conversation_deliverability",
   "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "list_tasks", "get_task",
@@ -145,7 +148,10 @@ export function withWorkspaceMcpFence(
       // A Legatus seat and a person on the OAuth endpoint act across every
       // project their principal reaches, with no project of their own.
       const spanning = Boolean(legatus || external);
-      const principal = resolvePrincipal(store);
+      // Even an owner must retain the action grant through receipt replay
+      // and the locked write. MEMBER_WORKSPACE_SET calls canAct for both roles.
+      const principal = external?.action ? { memberId: external.memberId, workspaceId: MEMBER_WORKSPACE_SET } : resolvePrincipal(store);
+      if (external?.action && !actionGrantActive(store, external)) denied("action-grant");
       const principalIdentity = JSON.stringify(principal);
       const conversationProject = (id: string): string | null => {
         if (dependencies.workspaceProject) return dependencies.workspaceProject(id);
@@ -325,6 +331,8 @@ export function withWorkspaceMcpFence(
         const progress = () => readDeliveryProgress([operationId]).get(operationId);
         add("message-receipt-target", () => { const id = progress()?.conversationId; return id ? conversationProject(id) : null; });
       }
+      // The same refusal the binding gives an unrestricted Legatus: it names the route that works.
+      if (args.machine && legatus && tool === "send_message_to_orchestrator") return { ...refuse("installation-target"), code: LEGATUS_REMOTE_SEAT_REFUSAL.code, error: LEGATUS_REMOTE_SEAT_REFUSAL.message };
       if (args.machine || ["bridge_report", "bridge_directive"].includes(tool) && (args.seq !== undefined || args.ref !== undefined)) denied("installation-target");
       if (tool === "conversation_action" && ["kill-target", "compact-all"].includes(String(args.action))) denied("installation-action");
       const workspaceRevision = historyRead ? store.workspaceAccessRevision() : null;
@@ -353,6 +361,7 @@ export function withWorkspaceMcpFence(
         return { project: owner, projectText };
       };
       const assert = () => {
+        if (external?.action && !actionGrantActive(existingTeamStore(), external)) denied("action-grant");
         assertTranscriptReader();
         assertLegatusCaller();
         if (historyRead && existingTeamStore()?.workspaceAccessRevision() !== workspaceRevision) denied("transcript-access-changed");

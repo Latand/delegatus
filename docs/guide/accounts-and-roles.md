@@ -30,7 +30,9 @@ login.
   accounts retain priority. A named account keeps its identity.
 - **Switching.** Switch the active account to change the routing preference,
   or move a single agent to another account. Choose an account explicitly when
-  you want a launch to use it.
+  you want a launch to use it. A conversation that already runs stays on its
+  own account when you message it, as long as the project still allows that
+  account and it has room.
 - **Claude readings.** The existing Claude Code `/usage` command supplies fresh
   session, weekly and per-model reset windows, shared by the accounts panel,
   footer and `account_limits`. It runs no model turn. Direct subscription API
@@ -75,7 +77,11 @@ and others. The role registry decides which engine, model, effort and access
 each one uses, and a stage may override any of them. Read and change the table
 under **Agent mapping** in **Settings** (sidebar's ⋯ menu). The
 orchestrator seat and your own session read the same table, and can change
-it from a session.
+it from a session. With a project open, **Applies to** switches the table to
+**This project**: a row changed there holds for that project alone, until a last
+day if you set one, and **Clear** gives the row for all projects back. A change
+reaches every stage that starts after it, unless the stage names its own engine,
+model or effort.
 
 A stage whose role names an engine that is not connected is refused before
 any stage starts; [Getting started](getting-started.md#if-only-one-engine-is-connected)
