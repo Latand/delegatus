@@ -149,7 +149,7 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   if (!windows.length || windows.some(window => !validWindow(window))) {
     return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
   }
-  if ((codex || observation.engine === "claude") && windows.some(window => quotaWindowExpired(window, now, observedAt))) return { kind: "unknown" };
+  if (!reached && (codex || observation.engine === "claude") && windows.some(window => quotaWindowExpired(window, now, observedAt))) return { kind: "unknown" };
   if (observation.engine === "claude" && !reached && windows.some(window => {
     const age = now - quotaWindowTime(window, observedAt);
     return (window.source ?? observation.provenance.source) !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS)

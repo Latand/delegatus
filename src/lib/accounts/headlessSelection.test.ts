@@ -267,6 +267,12 @@ test("a passed reset leaves an authenticated account eligible", () => {
   });
 });
 
+test.each(["codex", "claude"] as const)("a fresh limit-reached answer from %s holds through a passed reset", engine => {
+  const sample = { ...observation("default", 40, Math.floor(NOW / 1_000)), engine, limitReached: true };
+  expect(accountQuotaVerdict([sample], "default", NOW).capacity).toBe("exhausted");
+  expect(accountQuotaVerdict([{ ...sample, limitReached: false }], "default", NOW).capacity).toBe("unknown");
+});
+
 test("the stage guard treats a passed reset as unknown", () => {
   const expiredReset = Math.floor(NOW / 1_000) - 1;
   const observations = [observation("default", 100, expiredReset)];

@@ -120,7 +120,7 @@ export function effectiveRemaining(observation: QuotaObservation, now = Date.now
   if (reportedWindows.some(({ value }) => !Number.isFinite(value.usedPercent) || value.usedPercent < 0 || value.usedPercent > 100 ||
     (value.resetsAt !== null && (!Number.isSafeInteger(value.resetsAt) || value.resetsAt < 0)))) return reached ? { window: "session", percent: 0 } : null;
   if ((observation.engine === "codex" || observation.engine === "claude")
-    && reportedWindows.some(({ value }) => quotaWindowExpired(value, now, observation.observedAt))) return null;
+    && reportedWindows.some(({ value }) => quotaWindowExpired(value, now, observation.observedAt))) return reached ? { window: "session", percent: 0 } : null;
   const windows = reportedWindows;
   if (!windows.length) return reached ? { window: "session", percent: 0 } : null;
   return windows.map(({ window, value }) => ({ window, percent: reached ? 0 : 100 - value.usedPercent }))

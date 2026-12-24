@@ -41,6 +41,8 @@ describe("quota migration policy", () => {
     for (const engine of ["codex", "claude"] as const) {
       expect(effectiveRemaining(withWeekly(engine, { usedPercent: 10, resetsAt: nowSec + 3_600 }), now)).toMatchObject({ percent: 90 });
       expect(effectiveRemaining(withWeekly(engine, { usedPercent: 10, resetsAt: nowSec }), now)).toBeNull();
+      // The provider's fresh word that the limit is reached outranks the passed reset.
+      expect(effectiveRemaining({ ...withWeekly(engine, { usedPercent: 10, resetsAt: nowSec }), limitReached: true }, now)).toMatchObject({ percent: 0 });
       expect(effectiveRemaining(withWeekly(engine, { usedPercent: 10, resetsAt: null, observedAt: nowSec - 299 }), now)).not.toBeNull();
       expect(effectiveRemaining(withWeekly(engine, { usedPercent: 10, resetsAt: null, observedAt: nowSec - 301 }), now)).toBeNull();
     }
