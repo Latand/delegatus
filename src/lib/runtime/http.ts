@@ -7,6 +7,7 @@ import { NextRequest, NextResponse } from "next/server";
 import crypto from "node:crypto";
 
 import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/lib/deliveryAdmission";
+import { isSeatRetirementNoticeId } from "@/lib/orchestrator/seatDeliveryKeys";
 import { orchestratorRecipientRefusal, orchestratorRecipientRefusalAsync } from "@/lib/orchestrator/seats";
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
 import { agentRegistry, conversationIdsResolvingTo, resolveConversationAlias, RETRY_ATTEMPT_ID_OWNED_ELSEWHERE, type AgentRegistry } from "@/lib/agent/registry";
@@ -297,6 +298,8 @@ async function dispatchRuntimeCommand(
       parseValue = parsed;
     }
     command = parseRuntimeCommand(kind, parseValue);
+    // The id alone lets a message past the replaced-seat fence.
+    if (isSeatRetirementNoticeId(command.operationId)) throw new Error("operationId is reserved");
   } catch (error) {
     return stopped(NextResponse.json({ error: error instanceof Error ? error.message : "runtime command is invalid" }, { status: 400 }),
       "intake", "command-invalid");
