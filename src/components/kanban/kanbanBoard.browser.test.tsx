@@ -48,6 +48,7 @@ import type { MaintenanceRun } from "@/lib/boardMaintenance/types";
 import { seatTickSettingsCardText } from "@/lib/monitor/cards";
 import { autoRotationCardNotice, type AutoRotationAttempt } from "@/lib/monitor/seatAutoRotation";
 import { measureStageChain, stageChainFailures, wideStageChainFailures, type StageChainLane as Lane } from "@/components/pipelines/stageChainMeasure";
+import { rolePanelAnswer } from "@/components/roleMemory/rolePanel.fixture";
 import { sampleAnswer, sampleMemory, sampleRule, sampleScope } from "@/lib/memory/profile.fixture";
 import { createProfileService } from "@/lib/memory/profileService";
 import type { MemoryProfileView, ProfileRow } from "@/lib/memory/profileTypes";
@@ -5011,7 +5012,7 @@ describe("swarm release rules", () => {
         return Response.json({ enabled: false, locked: false, noticeDismissed: true, swarmRules: receiving });
       },
       "/api/subscription-api-consent": { version: 1, enabled: false, source: "operator" },
-      "/api/role-memory": () => Response.json({ ...rules, scopes: [...rules.scopes, ...(receiving ? [{ scope: "swarm:builder", kind: "swarm", roleId: "builder", revision: 0, chars: 80, bound: 4000, addedToday: 0, active: [publicRule], left: [] }] : [])] }),
+      "/api/role-memory": (request: Request) => rolePanelAnswer({ ...rules, scopes: [...rules.scopes, ...(receiving ? [{ scope: "swarm:builder", kind: "swarm" as const, roleId: "builder", revision: 0, chars: 80, bound: 4000, addedToday: 0, active: [publicRule], left: [] }] : [])] }, request),
       "/api/role-memory/profile": { project: "garden", enabled: true, model: "haiku", ruleCount: 6, stale: false, changes: { added: 0, rewritten: 0, removed: 0 }, overall: null, slices: [], run: null },
     });
     const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
@@ -5073,7 +5074,7 @@ describe("swarm release rules", () => {
           expect(order).toBe(true);
           await page.locator('[data-profile-level="swarm:builder"]').click();
           const swarm = page.locator('[data-rules-section="swarm"]');
-          await swarm.waitFor(); await swarm.scrollIntoViewIfNeeded();
+          await swarm.waitFor(); await rulesRead(page); await swarm.scrollIntoViewIfNeeded();
           expect(await swarm.innerText()).toContain(publicRule.rule);
           expect(await swarm.innerText()).toContain(translate(lang, "roleMemory.swarmPublic"));
           expect(await swarm.locator("[data-learned-rule-delete]").count()).toBe(0);
@@ -5100,7 +5101,7 @@ describe("memory profile", () => {
     const rows = new Map<string, ProfileRow>();
     const service = createProfileService({ rules: () => input.rules, read: (_, locale) => structuredClone(rows.get(locale) ?? null), write: row => rows.set(row.locale, structuredClone(row)), model: MEMORY_PROFILE_MODEL, prepare: prepareProfileCaller });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(input.rules),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(input.rules, request),
       "/api/role-memory/profile": async (request: Request) => {
         if (request.method === "GET") return Response.json(service.read(input.rules.project, new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en"));
         const body = await request.json(); const run = service.start(input.rules.project, body.locale);
@@ -5161,7 +5162,7 @@ describe("memory profile", () => {
     } });
     let state: "none" | "ready" | "running" | "error" | "stale" | "empty" = "none";
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(state === "empty" ? { ...rules, scopes: [] } : rules),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(state === "empty" ? { ...rules, scopes: [] } : rules, request),
       "/api/role-memory/profile": async (request: Request) => {
         const locale = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
         if (request.method === "POST") {
@@ -5215,7 +5216,7 @@ describe("memory profile", () => {
           if (width === 390) await page.locator("[data-level-back]").click();
           await page.locator("[data-profile-level]").last().scrollIntoViewIfNeeded();
           await page.locator("[data-profile-level]").last().click();
-          await page.locator("[data-rules-section]").waitFor();
+          await page.locator("[data-rules-section]").waitFor(); await rulesRead(page);
           await page.screenshot({ path: path.join(out, `rules-${width}-${scheme}-${lang}.png`) });
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
@@ -5261,7 +5262,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
     type State = "none" | "ready" | "stale" | "error";
     let state: State = "none";
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(rules),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(rules, request),
       "/api/role-memory/profile": async (request: Request) => {
         const locale = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
         if (request.method === "POST") {
@@ -5304,7 +5305,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
               expect(names[0]).toContain(translate(lang, "memoryProfile.thisProject")); expect(names[1]).toContain(translate(lang, "memoryProfile.everyProject"));
               /* A topic names itself once, over one section per level. */
               await page.locator('[data-profile-topic="0"]').scrollIntoViewIfNeeded();
-              await page.locator('[data-profile-topic="0"]').click();
+              await page.locator('[data-profile-topic="0"]').click(); await rulesRead(page);
               const heading = await page.locator('[data-level-pane="topic"] h3').first().innerText();
               expect(heading).toBe(lang === "uk" ? "Ізольовані тести" : "Isolated tests");
               expect(await page.locator('[data-level-pane="topic"]').innerText()).toContain(heading);
@@ -5314,7 +5315,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
             }
             /* A level's rules: one pane beside the list, or one screen behind a row. */
             await page.locator("[data-profile-level]").first().click();
-            await page.locator("[data-level-pane] [data-rules-section]").waitFor();
+            await page.locator("[data-level-pane] [data-rules-section]").waitFor(); await rulesRead(page);
             const rulesPage = await measureWindow(page);
             seen.push({ state: `${next}:level`, top: rulesPage.top, header: rulesPage.header });
             if (!phone) {
@@ -5323,6 +5324,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
             }
             await page.locator("[data-learned-rule]").first().locator("button").first().click();
             await page.locator("[data-rule-versions] summary").first().click();
+            await page.locator("[data-rule-revert]").first().waitFor();
             /* With a rule and its earlier text open, the pane shows its rows whole from the top, and nothing inside it scrolls on its own. */
             const sliced = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-level-pane]")].flatMap(scroller => {
               scroller.scrollTop = 0;
@@ -5342,6 +5344,9 @@ describe("memory profile window: one top, whole rows, level order, named topic",
     } finally { await browser.close(); server.stop(); }
   });
 });
+
+/** The open pane holds every rule it asked for. */
+const rulesRead = (page: Page) => page.waitForFunction(() => document.querySelector("[data-level-pane]") && !document.querySelector("[data-level-pane] [data-rules-more]"));
 
 /* The opening case's memory: builder keeps the sample's scopes and gains a swarm level, revisions by an agent role and by the curator with an earlier text each, and curator passes; merger and orchestrator hold this-project and every-project scopes. */
 function richMemory(): RoleMemoryProjectView {
@@ -5367,7 +5372,7 @@ describe("memory profile window: opening under slow data", () => {
     let rulesAnswered = 0, profileReads = 0, posts = 0;
     const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": async () => { await gate; rulesAnswered++; return Response.json(rules); },
+      "/api/role-memory": async (request: Request) => { await gate; rulesAnswered++; return rolePanelAnswer(rules, request); },
       "/api/role-memory/profile": (request: Request) => {
         if (request.method !== "GET") { posts++; return Response.json({}, { status: 405 }); }
         profileReads++;
@@ -5402,7 +5407,7 @@ describe("memory profile window: opening under slow data", () => {
           expect(await page.locator("[data-profile-summarize]").count()).toBe(1);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-profile-after-rules.png`) });
           if (width === 390) await page.locator("[data-profile-level]").first().click();
-          await page.locator("[data-level-pane] [data-rules-section]").waitFor();
+          await page.locator("[data-level-pane] [data-rules-section]").waitFor(); await rulesRead(page);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-level.png`) });
           expect(posts).toBe(0); expect(pageErrors).toEqual([]);
         } finally { releaseRules(); await context.close(); }
@@ -5416,14 +5421,15 @@ describe("memory profile window: opening under slow data", () => {
     let answeredFirst!: () => void;
     let began!: () => void;
     let started = Promise.resolve();
-    let reads = 0, posts = 0;
+    let reads = 0, overviews = 0, posts = 0;
     const pending: Array<() => void> = [];
     const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": async () => {
-        reads++;
-        const wait = new Promise<void>(resolve => { pending.push(resolve); if (reads === 1) answeredFirst = resolve; });
-        began(); await wait; return Response.json(rules);
+      "/api/role-memory": async (request: Request) => {
+        /* The first read is the slow one; the chosen level's rules follow it at once. */
+        if (++reads === 1) { const wait = new Promise<void>(resolve => { pending.push(resolve); answeredFirst = resolve; }); began(); await wait; }
+        if (new URL(request.url).searchParams.get("panel") === "overview") overviews++;
+        return rolePanelAnswer(rules, request);
       },
       "/api/role-memory/profile": (request: Request) => {
         if (request.method !== "GET") { posts++; return Response.json({}, { status: 405 }); }
@@ -5433,7 +5439,7 @@ describe("memory profile window: opening under slow data", () => {
     const browser = await chromium.launch(LAUNCH);
     try {
       for (const [width, scheme, lang] of [[1440, "dark", "uk"], [390, "light", "en"]] as const) {
-        reads = 0; posts = 0; started = new Promise<void>(resolve => { began = resolve; });
+        reads = 0; overviews = 0; posts = 0; started = new Promise<void>(resolve => { began = resolve; });
         const { context, page, pageErrors } = await openFixture(browser, "about:blank", { width, height: width === 390 ? 844 : 900 }, scheme, lang, "reduce", width === 390);
         try {
           await page.clock.install({ time: new Date("2026-01-02T12:00:00.000Z") });
@@ -5444,11 +5450,11 @@ describe("memory profile window: opening under slow data", () => {
           answeredFirst();
           await page.locator("[data-memory-profile]").waitFor({ timeout: 5000 });
           await page.locator('[data-memory-profile][aria-busy="false"]').waitFor({ timeout: 5000 });
-          expect(reads).toBe(1);
+          expect(overviews).toBe(1);
           expect(await page.locator("[data-rules-window-loading]").count()).toBe(0);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-profile.png`) });
           if (width === 390) await page.locator("[data-profile-level]").first().click();
-          await page.locator("[data-level-pane] [data-rules-section]").first().waitFor();
+          await page.locator("[data-level-pane] [data-rules-section]").first().waitFor(); await rulesRead(page);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-rules.png`) });
           expect(posts).toBe(0); expect(pageErrors).toEqual([]);
           expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -5466,7 +5472,7 @@ describe("memory profile window: opening under slow data", () => {
     const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
     const server = await serveEvidenceFixture(out, undefined, {
       /* The first read answers at once (the menu row's count); the window's refresh and the profile wait for the test to release them. */
-      "/api/role-memory": async () => { if (++rulesReads > 1) await gate; rulesAnswered++; return Response.json(rules); },
+      "/api/role-memory": async (request: Request) => { if (++rulesReads > 1) await gate; rulesAnswered++; return rolePanelAnswer(rules, request); },
       "/api/role-memory/profile": async (request: Request) => {
         profileReads.push(request.method);
         await gate; profileAnswered++;
@@ -5510,7 +5516,7 @@ describe("memory profile window: opening under slow data", () => {
           const openLevel = async (scope: string) => {
             if (await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
             await page.locator(`[data-profile-level="${scope}"]`).click();
-            await page.locator("[data-level-pane] [data-rules-section]").first().waitFor();
+            await page.locator("[data-level-pane] [data-rules-section]").first().waitFor(); await rulesRead(page);
           };
           await openLevel("role:garden:builder");
           /* The curator's history summary and each pass wear the curator. */
@@ -5519,6 +5525,7 @@ describe("memory profile window: opening under slow data", () => {
           expect(await costumes(page, "[data-curation-pass]")).toEqual(["curator", "curator"]);
           for (const row of await page.locator("[data-learned-rule] button[aria-expanded]").all()) await row.click();
           for (const summary of await page.locator("[data-rule-versions] summary").all()) await summary.click();
+          await page.waitForFunction(() => [...document.querySelectorAll("[data-rule-versions]")].every(list => list.querySelector("li")));
           const provenance = await page.locator("[data-rule-provenance]").evaluateAll(nodes => nodes.flatMap(node => [...node.querySelectorAll("img[data-role-avatar]")].map(img => img.getAttribute("data-role-avatar"))));
           const earlierLines = await page.locator("[data-rule-versions] li").evaluateAll(nodes => nodes.flatMap(node => [...node.querySelectorAll("img[data-role-avatar]")].map(img => img.getAttribute("data-role-avatar"))));
           /* Rules by another role than their scope's own also wear their author, so the revisions are checked by inclusion. */
@@ -5543,7 +5550,7 @@ describe("memory profile window: opening under slow data", () => {
 type S7Data = "rich" | "many" | "empty" | "paused-source" | "paused-override";
 type S7Profile = "ready" | "none" | "running" | "error" | "stale" | "reading";
 type S7State = {
-  id: string; data?: S7Data; profile?: S7Profile; focus?: string; coldRules?: boolean; endScroll?: boolean; edge?: boolean; wide?: boolean;
+  id: string; data?: S7Data; profile?: S7Profile; focus?: string; coldRules?: boolean; reads?: (panel: string, target: string) => "hold" | "fail" | undefined; endScroll?: boolean; edge?: boolean; wide?: boolean;
   /* Elements that name the state: each is whole inside the window and inside its scroller on the first screen. `last:` takes the last match. */
   define: (phone: boolean) => string[];
   act?: (page: Page, helpers: { phone: boolean; openLevel: (scope: string) => Promise<void> }) => Promise<void>;
@@ -5607,6 +5614,10 @@ const S7_STATES: S7State[] = [
   { id: "profile-paused-source", data: "paused-source", define: () => ["[data-rules-window-off]", "[data-memory-profile] h3"] },
   { id: "profile-paused-override", data: "paused-override", define: () => ["[data-rules-window-off]", "[data-memory-profile] h3"] },
   { id: "profile-cold", coldRules: true, define: () => ["[data-rules-window-loading]", "[data-profile-ready] h3", "[data-profile-level]"] },
+  /* One level at a time: a level still read, a level that could not be read beside the levels that were, and the list of levels itself refused. */
+  { id: "level-loading", edge: true, reads: (panel, target) => panel === "active" && target === S7_REVIEWER ? "hold" : undefined, define: () => ["[data-level-pane] h3", "[data-level-pane] [data-rules-count]", "[data-level-pane] [data-rules-more]"], act: async (page, { openLevel }) => { await openLevel(S7_REVIEWER); } },
+  { id: "level-failed", edge: true, reads: (panel, target) => panel === "active" && target === S7_REVIEWER ? "fail" : undefined, define: () => ["[data-level-pane] h3", "[data-level-pane] [data-rules-count]", "[data-level-pane] [data-rules-read-failed] span", "[data-level-pane] [data-rules-retry]"], act: async (page, { openLevel }) => { await openLevel(S7_REVIEWER); await page.locator("[data-level-pane] [data-rules-retry]").waitFor(); } },
+  { id: "levels-failed", edge: true, reads: panel => panel === "overview" ? "fail" : undefined, define: () => ["[data-rules-read-failed] span", "[data-rules-retry]", "[data-profile-ready] h3"] },
 ];
 
 /** Reads one frame: every violation the variant's gates name, as short strings. */
@@ -5831,15 +5842,18 @@ describe("memory profile window: levels on the left, rules on the right", () => 
       if (kind === "stale") { view2.stale = true; view2.changes = { added: 2, rewritten: 1, removed: 1 }; }
       return view2;
     };
-    const mode = { data: "rich" as S7Data, profile: "ready" as S7Profile, lang: "en" as "en" | "uk", rules: rich(), profileGate: Promise.resolve(), rulesGate: Promise.resolve() };
+    const mode = { data: "rich" as S7Data, profile: "ready" as S7Profile, lang: "en" as "en" | "uk", rules: rich(), profileGate: Promise.resolve(), rulesGate: Promise.resolve(), reads: undefined as S7State["reads"], held: Promise.resolve() };
     const server = await serveEvidenceFixture(out, undefined, {
       "/api/role-memory": async (request: Request) => {
         await mode.rulesGate;
         if (request.method === "POST") {
           const body = await request.json() as { action: string; ruleId: string };
           if (body.action === "delete") mode.rules = { ...mode.rules, scopes: mode.rules.scopes.map(entry => { const found = entry.active.find(item => item.id === body.ruleId); return found ? { ...entry, active: entry.active.filter(item => item !== found), left: [{ ...found, state: "archived" as const, reason: "deleted" as const }, ...entry.left] } : entry; }) };
+          return Response.json({ rule: { id: body.ruleId } });
         }
-        return Response.json(mode.rules);
+        const query = new URL(request.url).searchParams, fate = mode.reads?.(query.get("panel") ?? "", query.get("target") ?? "");
+        if (fate === "hold") await mode.held;
+        return fate === "fail" ? Response.json({ error: "unavailable" }, { status: 503 }) : rolePanelAnswer(mode.rules, request);
       },
       "/api/role-memory/profile": async (request: Request) => {
         await mode.profileGate;
@@ -5871,10 +5885,12 @@ describe("memory profile window: levels on the left, rules on the right", () => 
         mode.profileGate = Promise.resolve(); mode.rulesGate = Promise.resolve();
         if (state.profile === "reading") mode.profileGate = new Promise<void>(resolve => { release = resolve; });
         if (state.coldRules) mode.rulesGate = new Promise<void>(resolve => { release = resolve; });
+        mode.reads = state.reads; mode.held = state.reads ? new Promise<void>(resolve => { release = resolve; }) : Promise.resolve();
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1${state.focus ? `&focus=${state.focus}` : ""}`, { width, height }, scheme, lang, "reduce", phone);
         try {
           await page.locator("[data-rules-window]").waitFor();
           if (state.coldRules) await page.locator("[data-rules-window-loading]").waitFor();
+          else if (state.id === "levels-failed") await page.locator("[data-rules-retry]").waitFor();
           else if (state.profile === "reading") await page.locator("[data-memory-profile] h3[role=status]").waitFor();
           /* A phone opened on a rule lands on that level's screen, with no list mounted. */
           else if (phone && state.focus) await page.locator("[data-level-pane] [data-rules-section]").waitFor();
@@ -5882,12 +5898,14 @@ describe("memory profile window: levels on the left, rules on the right", () => 
           const openLevel = async (scope: string) => {
             if (phone && await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
             await page.locator(`[data-profile-level="${scope}"]`).click();
-            await page.locator(`[data-level-pane="${scope}"]`).waitFor();
+            await page.locator(`[data-level-pane="${scope}"]`).waitFor(); if (!state.reads) await rulesRead(page);
           };
+          if (!state.coldRules && !state.reads && (!phone || state.focus)) await rulesRead(page);
           await state.act?.(page, { phone, openLevel });
           await page.waitForTimeout(250);
+          const unread = !!state.coldRules || state.id === "levels-failed";
           const scopes = Object.fromEntries(mode.rules.scopes.map(entry => [entry.scope, { active: entry.active.map(item => item.id), left: entry.left.map(item => item.id) }]));
-          const read = await measureS7(page, { phone, scopes, total: mode.rules.scopes.reduce((sum, entry) => sum + entry.active.length, 0), topicIds: state.topicIds, endScroll: !!state.endScroll, cold: !!state.coldRules, expectCurrent: !state.coldRules });
+          const read = await measureS7(page, { phone, scopes, total: mode.rules.scopes.reduce((sum, entry) => sum + entry.active.length, 0), topicIds: state.topicIds, endScroll: !!state.endScroll, cold: unread, expectCurrent: !unread });
           const defining = await page.evaluate((selectors) => selectors.map(selector => {
             const last = selector.startsWith("last:"), query = last ? selector.slice(5) : selector;
             const found = [...document.querySelectorAll<HTMLElement>(query)], element = last ? found.at(-1) : found[0];
@@ -6568,7 +6586,7 @@ describe("memory profile kept on this machine", () => {
     let mode = base;
     const textOf = (id: string) => RULE_TEXT.find(([each]) => each === id)!;
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(rulesView(mode.uk, mode.paused)),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(rulesView(mode.uk, mode.paused), request),
       "/api/role-memory/profile": () => Response.json(profileView(rulesView(mode.uk, mode.paused), mode.uk ? "uk" : "en", "sample", null)),
       "/api/memory-profile": async (request: Request) => {
         if (request.method === "POST") { await mode.holdPost; return mode.refuse ? Response.json({ code: mode.refuse }, { status: 409 }) : Response.json(local({ dirty: true })(mode.uk)); }

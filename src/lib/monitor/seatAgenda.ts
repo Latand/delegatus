@@ -20,7 +20,7 @@ import { redactMonitorText } from "./redact";
 export interface SeatAgendaEntry {
   seq: number;
   id: string;
-  kind: "legatus-question" | "operator-launch" | "capacity-critical" | "legatus-message";
+  kind: "legatus-question" | "operator-launch" | "capacity-critical" | "legatus-message" | "seat-wakes";
   target: string;
   source_project: string;
   ref: string;
@@ -242,6 +242,19 @@ export async function queueCapacityIncident(project: string, generation: string,
       VALUES (?, 'capacity-critical', '', ?, ?, ?) ON CONFLICT(id) DO NOTHING`)
       .run(id, project, id, reason);
   });
+}
+
+/** Tells the Legatus seat that a project's wakes stopped or resumed, once per
+ * id. False: no Legatus seat that may see the project is designated. */
+export async function queueSeatWakeNotice(project: string, id: string, text: string): Promise<boolean> {
+  const service = localLegatusProject();
+  const seat = service ? orchestratorSeatFor(service).active : null;
+  if (!seat?.conversationId || !legatusSeatProjectAccess(seat)(project)) return false;
+  if (!readableAgenda()) await initializeStateCollectionsAsync(filename(), []);
+  const added = await stateTransactionAsync(filename(), "seat-agenda", writer => writer.query(`INSERT INTO seat_agenda(id, kind, target, source_project, ref, text)
+    VALUES (?, 'seat-wakes', '', ?, ?, ?) ON CONFLICT(id) DO NOTHING`).run(id, project, id, text).changes > 0);
+  if (added) notifyLegatus();
+  return true;
 }
 
 function legatusFormAgendaGeneration() {
