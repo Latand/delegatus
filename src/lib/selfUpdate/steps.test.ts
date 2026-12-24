@@ -4,7 +4,7 @@ import * as childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import { PassThrough } from "node:stream";
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { builtRevision, prepareExistingRelease, realPorts, releaseBuilt, UpdateRunner, updateFailureDetail, type StepPorts } from "./steps";
 import { ReleasePointer, releaseDirFor } from "./release";
@@ -49,9 +49,14 @@ async function retryReleaseFixture() {
     import { UpdateRunner, realPorts } from ${JSON.stringify(join(import.meta.dir, "steps.ts"))};
     import { ReleasePointer } from ${JSON.stringify(join(import.meta.dir, "release.ts"))};
     import { runGit } from ${JSON.stringify(join(import.meta.dir, "git.ts"))};
+    import { retentionProcessScan } from ${JSON.stringify(join(import.meta.dir, "retentionInspection.ts"))};
     const root = ${JSON.stringify(root)}, target = ${JSON.stringify(target)};
     const calls: string[] = [];
-    const ports = realPorts(release => new ReleasePointer(${JSON.stringify(pointerFile)}, root).publish(release));
+    // The release retention inventory the production worker runs, read here
+    // in process: the worker's lease guardian resolves from a release cwd.
+    const scan = async (directory: string) => retentionProcessScan(directory);
+    const ports = realPorts(release => new ReleasePointer(${JSON.stringify(pointerFile)}, root).publish(release), {},
+      { scan, now: () => Date.parse("2026-01-01T00:00:00Z") });
     ports.now = () => Date.parse("2026-01-01T00:00:00Z");
     ports.memAvailableMb = () => 8192;
     // Keep real Git, preparation, provenance, ready checks and publication.
@@ -79,7 +84,8 @@ async function retryReleaseFixture() {
       return process.argv[2] === step ? 7 : 0;
     };
     const runner = new UpdateRunner({ checkout: root, remote: root, branch: "main", bun: "fixture-bun",
-      logDir: join(root, "logs"), releasesDir: ${JSON.stringify(releasesDir)}, env: process.env }, ports, () => {});
+      logDir: join(root, "logs"), releasesDir: ${JSON.stringify(releasesDir)}, releasePointer: ${JSON.stringify(pointerFile)},
+      env: process.env }, ports, () => {});
     await runner.start(target);
     console.log(JSON.stringify({ state: runner.state.state, steps: runner.state.steps, calls }));
   `);
@@ -90,9 +96,14 @@ async function retryReleaseFixture() {
       HOME: join(environment, "home"), XDG_CONFIG_HOME: join(environment, "config"), LLV_STATE_DIR: join(environment, "state"),
       TMPDIR: join(environment, "tmp"), LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1" }, timeout: 30_000 });
     expect(result.status).toBe(0);
-    return JSON.parse(result.stdout) as { state: string; calls: string[]; steps: Array<{ name: string; state: string }> };
+    return JSON.parse(result.stdout) as { state: string; calls: string[];
+      steps: Array<{ name: string; state: string; tail: string[]; failure: { kind: string; text?: string } | null }> };
   };
-  return { root, target, release, git, start, pointer, pointerFile, rollback };
+  const quarantined = () => {
+    const directory = join(root, "quarantine");
+    return existsSync(directory) ? readdirSync(directory).map(name => join(directory, name)) : [];
+  };
+  return { root, target, previous, releasesDir, release, git, start, pointer, pointerFile, rollback, quarantined };
 }
 
 test.each(["rollback", "install", "build"])("a fresh process retries the same release after %s with its generated outputs intact", async outcome => {
@@ -168,13 +179,13 @@ test("a receipt the previous release wrote (format 1) still lets the same commit
   expect(JSON.parse(readFileSync(marker, "utf8")).version).toBe(2);
 }, 20_000);
 
-test.each(["foreign-root", "foreign-nested", "changed-output", "missing-record", "wrong-sha", "damaged-record", "unknown-format"])("retry preserves and refuses unproven ignored contents: %s", async change => {
+test.each(["foreign-root", "foreign-nested", "changed-output", "missing-record", "wrong-sha", "damaged-record", "unknown-format"])("a retry moves unproven ignored contents aside whole and checks the target out fresh: %s", async change => {
   const h = await retryReleaseFixture();
   expect(h.start().state).toBe("done");
   restorePointer(h.pointerFile, h.rollback);
   const marker = join(h.git(["rev-parse", "--absolute-git-dir"], h.release), "delegatus-release-outputs.json");
-  const protectedFile = change === "foreign-root" ? join(h.release, "operator.local") : join(h.release, ".next", "static", "foreign.png");
-  if (change === "foreign-root" || change === "foreign-nested") writeFileSync(protectedFile, "foreign data");
+  const relative = change === "foreign-root" ? "operator.local" : join(".next", "static", "foreign.png");
+  if (change === "foreign-root" || change === "foreign-nested") writeFileSync(join(h.release, relative), "foreign data");
   if (change === "changed-output") writeFileSync(join(h.release, ".next", "static", "asset.png"), "foreign replacement");
   if (change === "missing-record") rmSync(marker);
   if (change === "wrong-sha") {
@@ -182,17 +193,146 @@ test.each(["foreign-root", "foreign-nested", "changed-output", "missing-record",
   }
   if (change === "damaged-record") writeFileSync(marker, "{");
   if (change === "unknown-format") writeFileSync(marker, JSON.stringify({ ...JSON.parse(readFileSync(marker, "utf8")), version: 3 }));
-  const refused = h.start();
-  expect(refused.state).toBe("failed");
-  // The refusal names itself; it used to read as "checkout exited with code 1".
-  expect(refused.steps.find(step => step.name === "checkout")).toMatchObject({ state: "failed", exitCode: null,
-    failure: { kind: "error", text: "Existing release has ignored contents that cannot be proven generated; checkout was refused" } });
-  expect(refused.calls).toEqual([]);
-  expect(readFileSync(join(h.root, "logs", "checkout.log"), "utf8")).toContain("cannot be proven generated");
-  expect(readFileSync(h.pointerFile, "utf8")).toBe(h.rollback);
-  if (change === "foreign-root" || change === "foreign-nested") expect(readFileSync(protectedFile, "utf8")).toBe("foreign data");
-  if (change === "changed-output") expect(readFileSync(join(h.release, ".next", "static", "asset.png"), "utf8")).toBe("foreign replacement");
-}, 15_000);
+  const retried = h.start();
+  expect(retried.state).toBe("done");
+  expect(retried.calls).toEqual(["install", "build"]);
+  const log = readFileSync(join(h.root, "logs", "checkout.log"), "utf8");
+  expect(log).toContain("cannot be proven generated");
+  const [moved, ...others] = h.quarantined();
+  expect(others).toEqual([]);
+  expect(log).toContain(`Moved the existing directory, whole, to ${moved}`);
+  expect(retried.steps.find(step => step.name === "checkout")?.tail.join("\n")).toContain(moved!);
+  // Nothing of the refused tree is lost, and it is still a worktree of the checkout.
+  if (change === "foreign-root" || change === "foreign-nested") expect(readFileSync(join(moved!, relative), "utf8")).toBe("foreign data");
+  if (change === "changed-output") expect(readFileSync(join(moved!, ".next", "static", "asset.png"), "utf8")).toBe("foreign replacement");
+  expect(h.git(["worktree", "list", "--porcelain"])).toContain(`worktree ${moved}\n`);
+  expect(h.git(["rev-parse", "HEAD"], moved)).toBe(h.target);
+  // The target's own path holds a fresh build of it, published.
+  if (change === "foreign-root" || change === "foreign-nested") expect(existsSync(join(h.release, relative))).toBe(false);
+  expect(readFileSync(join(h.release, ".next", "static", "asset.png"), "utf8")).toBe("build");
+  expect(await h.pointer.current()).toEqual({ sha: h.target, dir: h.release });
+}, 30_000);
+
+// 18.12: the checkout procedure (docs/deploy-checkout.md) built main in the
+// target's release path by hand: a worktree of the checkout made under umask
+// 077, installed and built, with no record the runner could verify. The next
+// deploy of that commit failed in one second at checkout.
+function procedureBuild(h: Awaited<ReturnType<typeof retryReleaseFixture>>) {
+  const previous = process.umask(0o077);
+  try {
+    h.git(["worktree", "add", "--detach", h.release, h.target]);
+    mkdirSync(join(h.release, "node_modules", "fixture"), { recursive: true });
+    writeFileSync(join(h.release, "node_modules", "fixture", "asset.png"), "procedure install");
+    mkdirSync(join(h.release, ".next"), { recursive: true });
+    writeFileSync(join(h.release, ".next", "BUILD_ID"), "procedure");
+    mkdirSync(join(h.release, "dist"), { recursive: true });
+    writeFileSync(join(h.release, "dist", "runtime.mjs"), "procedure build");
+  } finally { process.umask(previous); }
+}
+
+describe("a build another procedure left at the target's path", () => {
+  test("is moved aside whole and the deploy builds the target fresh", async () => {
+    const h = await retryReleaseFixture();
+    procedureBuild(h);
+    const deployed = h.start();
+    expect(deployed.state).toBe("done");
+    expect(deployed.calls).toEqual(["install", "build"]);
+    const [moved, ...others] = h.quarantined();
+    expect(others).toEqual([]);
+    expect(moved!.startsWith(join(h.root, "quarantine", `${h.target.slice(0, 12)}-20260101T000000Z-`))).toBe(true);
+    const checkout = deployed.steps.find(step => step.name === "checkout")!;
+    expect(checkout.tail.join("\n")).toContain("cannot be proven generated");
+    expect(checkout.tail.join("\n")).toContain(moved!);
+    expect(readFileSync(join(moved!, "dist", "runtime.mjs"), "utf8")).toBe("procedure build");
+    expect(readFileSync(join(moved!, "node_modules", "fixture", "asset.png"), "utf8")).toBe("procedure install");
+    expect(statSync(moved!).mode & 0o777).toBe(0o700);
+    expect(readFileSync(join(h.release, ".next", "BUILD_ID"), "utf8")).toBe("candidate");
+    expect(await h.pointer.current()).toEqual({ sha: h.target, dir: h.release });
+    // The fresh release carries this deployer's own record, so the next
+    // deploy of the same commit reuses it without another build.
+    restorePointer(h.pointerFile, h.rollback);
+    const again = h.start();
+    expect(again.state).toBe("done");
+    expect(again.calls).toEqual([]);
+    expect(h.quarantined()).toEqual([moved]);
+  }, 30_000);
+
+  test("a plain directory is renamed aside and the target is checked out fresh", async () => {
+    const h = await retryReleaseFixture();
+    mkdirSync(join(h.release, "dist"), { recursive: true });
+    writeFileSync(join(h.release, "dist", "runtime.mjs"), "copied by hand");
+    const deployed = h.start();
+    expect(deployed.state).toBe("done");
+    const [moved] = h.quarantined();
+    expect(readFileSync(join(moved!, "dist", "runtime.mjs"), "utf8")).toBe("copied by hand");
+    expect(deployed.steps.find(step => step.name === "checkout")!.tail.join("\n")).toContain("cannot be proven owned by the checkout");
+    expect(h.git(["rev-parse", "HEAD"], h.release)).toBe(h.target);
+  }, 30_000);
+
+  test("stays while a process works in it, and the deploy says why", async () => {
+    const h = await retryReleaseFixture();
+    procedureBuild(h);
+    const holder = childProcess.spawn("sleep", ["60"], { cwd: h.release, stdio: "ignore" });
+    try {
+      const refused = h.start();
+      expect(refused.state).toBe("failed");
+      expect(refused.calls).toEqual([]);
+      const failure = refused.steps.find(step => step.name === "checkout")!.failure;
+      expect(failure?.kind).toBe("error");
+      expect(failure?.text).toContain("cannot be proven generated");
+      expect(failure?.text).toContain(`process ${holder.pid} uses it`);
+      expect(updateFailureDetail(refused as never)).toContain(`process ${holder.pid} uses it`);
+      expect(h.quarantined()).toEqual([]);
+      expect(readFileSync(join(h.release, "dist", "runtime.mjs"), "utf8")).toBe("procedure build");
+      expect(readFileSync(h.pointerFile, "utf8")).toBe(h.rollback);
+    } finally {
+      holder.kill("SIGKILL");
+      await new Promise(resolve => holder.exitCode !== null || holder.signalCode !== null ? resolve(null) : holder.once("exit", resolve));
+    }
+    // Once the holder is gone, the same deploy moves it aside and proceeds.
+    const retried = h.start();
+    expect(retried.state).toBe("done");
+    expect(h.quarantined()).toHaveLength(1);
+  }, 45_000);
+
+  test("stays when the published pointer names it", async () => {
+    const h = await retryReleaseFixture();
+    procedureBuild(h);
+    const published = JSON.stringify({ sha: h.target, dir: h.release, checkoutHead: h.git(["rev-parse", "HEAD"]), publishedAt: "2026-01-01T00:00:00.000Z" });
+    writeFileSync(h.pointerFile, published);
+    const refused = h.start();
+    expect(refused.state).toBe("failed");
+    expect(refused.steps.find(step => step.name === "checkout")!.failure?.text).toContain("it is the published release");
+    expect(h.quarantined()).toEqual([]);
+    expect(readFileSync(h.pointerFile, "utf8")).toBe(published);
+    expect(readFileSync(join(h.release, "dist", "runtime.mjs"), "utf8")).toBe("procedure build");
+  }, 30_000);
+
+  test("stays when the pointer cannot be read", async () => {
+    const h = await retryReleaseFixture();
+    procedureBuild(h);
+    writeFileSync(h.pointerFile, "{");
+    const refused = h.start();
+    expect(refused.state).toBe("failed");
+    expect(refused.steps.find(step => step.name === "checkout")!.failure?.text).toContain("the release pointer cannot be read");
+    expect(h.quarantined()).toEqual([]);
+    expect(existsSync(join(h.release, "dist", "runtime.mjs"))).toBe(true);
+  }, 30_000);
+
+  test("stays when its worktree is locked", async () => {
+    const h = await retryReleaseFixture();
+    procedureBuild(h);
+    h.git(["worktree", "lock", "--reason", "kept by hand", h.release]);
+    const refused = h.start();
+    expect(refused.state).toBe("failed");
+    const checkout = refused.steps.find(step => step.name === "checkout")!;
+    expect(checkout).toMatchObject({ state: "failed", exitCode: null, failure: { kind: "error" } });
+    expect(checkout.failure?.text).toContain("cannot be proven generated");
+    expect(checkout.failure?.text).toContain("git refused to move it");
+    expect(existsSync(join(h.release, "dist", "runtime.mjs"))).toBe(true);
+    expect(h.quarantined()).toEqual([]);
+  }, 30_000);
+});
 
 // An attacker can compute the receipt's entire payload. Its authority must
 // come from the owning checkout's registration, never from those values.
@@ -208,8 +348,11 @@ function forgedOutputs(release: string, sha: string) {
   return JSON.stringify({ version: 1, sha, directory: release, device: String(stat.dev), inode: String(stat.ino), outputs: { ".next/": hash.digest("hex") } });
 }
 
+// Git moves a tree whose registration is intact; it refuses one whose
+// metadata contradicts its registration, and that tree stays with the reason.
+const FORGED_MOVED = new Set(["pointer-symlink", "admin-symlink", "unregistered-admin", "bad-backlink", "foreign-common", "receipt-symlink", "receipt-hardlink"]);
 test.each(["local-git", "foreign-pointer", "peer-pointer", "pointer-symlink", "admin-symlink", "unregistered-admin", "bad-backlink", "foreign-common", "receipt-symlink", "receipt-hardlink"])(
-  "checkout refuses forged provenance before install/build: %s", async attack => {
+  "forged provenance never grants reuse: %s", async attack => {
     const h = await retryReleaseFixture();
     h.git(["worktree", "add", "--detach", h.release, h.target]);
     mkdirSync(join(h.release, ".next"));
@@ -253,14 +396,27 @@ test.each(["local-git", "foreign-pointer", "peer-pointer", "pointer-symlink", "a
       if (attack === "receipt-symlink") symlinkSync(forged, marker);
       else linkSync(forged, marker);
     } else writeFileSync(marker, forgedOutputs(h.release, h.target));
-    const refused = h.start();
-    expect(refused.state).toBe("failed");
-    expect(refused.steps.find(step => step.name === "checkout")?.state).toBe("failed");
-    expect(refused.calls).toEqual([]);
+    const result = h.start();
+    // A forged receipt never grants reuse: the tree is refused, its media is
+    // kept whole, and no install or build ever runs in it.
     expect(readFileSync(join(h.root, "logs", "checkout.log"), "utf8")).toContain("checkout was refused");
-    expect(readFileSync(foreign, "utf8")).toBe("foreign media");
-    expect(readFileSync(h.pointerFile, "utf8")).toBe(h.rollback);
-  },
+    const [moved, ...others] = h.quarantined();
+    expect(others).toEqual([]);
+    if (FORGED_MOVED.has(attack)) {
+      expect(result.state).toBe("done");
+      expect(result.calls).toEqual(["install", "build"]);
+      expect(readFileSync(join(moved!, ".next", "foreign.png"), "utf8")).toBe("foreign media");
+      expect(existsSync(join(h.release, ".next", "foreign.png"))).toBe(false);
+      expect(await h.pointer.current()).toEqual({ sha: h.target, dir: h.release });
+    } else {
+      expect(moved).toBeUndefined();
+      expect(result.state).toBe("failed");
+      expect(result.steps.find(step => step.name === "checkout")?.failure?.text).toContain("git refused to move it");
+      expect(result.calls).toEqual([]);
+      expect(readFileSync(foreign, "utf8")).toBe("foreign media");
+      expect(readFileSync(h.pointerFile, "utf8")).toBe(h.rollback);
+    }
+  }, 30_000,
 );
 
 test("release provenance needs the configured owner and supports an owner that is itself a worktree", async () => {
@@ -275,9 +431,12 @@ test("checkout refuses foreign metadata even when its index conceals ignored dat
   rmSync(join(h.release, ".git")); h.git(["init", "-q"], h.release);
   h.git(["fetch", "-q", h.root, h.target], h.release); h.git(["reset", "--mixed", h.target], h.release);
   // There is no ignored output to trigger the receipt reader here.
-  const refused = h.start(); expect(refused.state).toBe("failed"); expect(refused.calls).toEqual([]);
-  expect(refused.steps.find(step => step.name === "checkout")?.state).toBe("failed");
-});
+  const result = h.start();
+  expect(readFileSync(join(h.root, "logs", "checkout.log"), "utf8")).toContain("cannot be proven owned by the checkout");
+  expect(result.calls).toEqual([]);
+  expect(result.steps.find(step => step.name === "checkout")?.failure?.text).toContain("git refused to move it");
+  expect(h.quarantined()).toEqual([]);
+}, 30_000);
 
 test.each(["backlink", "receipt", "temporary", "directory"])("a metadata substitution during generation cannot record a receipt: %s", async attack => {
   const h = await retryReleaseFixture(); h.git(["worktree", "add", "--detach", h.release, h.target]);

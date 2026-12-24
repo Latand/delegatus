@@ -19,6 +19,8 @@ import { OUTPUT_RECEIPT_FORMAT, outputFingerprint, withOutputMutationGuard, type
 import { classifyStatus, disposableIgnoredPath } from "@/lib/pipelines/worktreeSweep";
 import { readStartIdentity, sameProcess, signalGroup, type RecordedPid } from "./pid";
 import { releaseDirFor, type Release } from "./release";
+import { quarantineRelease, type ReleaseQuarantine, type ReleaseQuarantineContext, type ReleaseQuarantinePorts } from "./releaseQuarantine";
+import { RetentionWorker } from "./retentionWorker";
 import { CHECKOUT_STEPS, idleUpdate, pendingSteps, shortSha, type CheckoutStepName, type Step, type StepFailure, type UpdateState } from "./types";
 
 export const TAIL_LINES = 40;
@@ -52,6 +54,9 @@ export interface StepPorts {
   markBuilt?(dir: string, sha: string | null): void;
   /** Refuses dirty existing checkouts; the real port restores proven missing paths. */
   prepareExistingRelease?(dir: string, checkout: string): Promise<string | null>;
+  /** Moves an existing directory this deployer cannot prove its own away from
+      the target's path, keeping every file, or answers why it stays. */
+  quarantineRelease?(dir: string, context: ReleaseQuarantineContext): Promise<ReleaseQuarantine>;
   /** Records only outputs observed around this deployer's own commands. */
   withGeneratedOutputs?(dir: string, sha: string, work: () => Promise<number | null>, checkout: string,
     afterRecord?: (assertStable: () => Promise<void>) => Promise<void>): Promise<number | null>;
@@ -268,6 +273,8 @@ export interface RunnerConfig {
   bun: string;
   logDir: string;
   releasesDir: string;
+  /** The published release pointer: a refused directory it names is never moved. */
+  releasePointer?: string;
   env: Record<string, string>;
   /** Tests can shorten the deadline without sleeping for minutes. */
   stepTimeoutMs?: Partial<Record<CheckoutStepName, number>>;
@@ -540,13 +547,22 @@ export class UpdateRunner {
         return code;
       }
       case "checkout":
-        /* A directory an earlier attempt at this target left is reused. */
+        /* A directory an earlier attempt at this target left is reused. One
+           this deployer cannot prove its own (another procedure's build, or
+           contents changed since it recorded them) is moved aside whole, and
+           the target is checked out fresh at its own path. */
         if (this.ports.exists(release)) {
           const refusal = await (this.ports.prepareExistingRelease ?? prepareExistingRelease)(release, checkout);
-          // A refusal is no command exit: it reaches the panel and the
-          // automatic-update reason in its own words.
-          if (refusal) throw new StepError({ kind: "error", text: refusal }, refusal);
-          return command(["git", "checkout", "--detach", target], release);
+          if (!refusal) return command(["git", "checkout", "--detach", target], release);
+          push(refusal);
+          const quarantine: ReleaseQuarantine = this.ports.quarantineRelease
+            ? await this.ports.quarantineRelease(release, { checkout, ...(this.config.releasePointer ? { releasePointer: this.config.releasePointer } : {}) })
+            : { kept: "this deployer cannot move it aside" };
+          if ("kept" in quarantine) {
+            const text = `${refusal}. The existing directory stays at ${release}: ${quarantine.kept}`;
+            throw new StepError({ kind: "error", text }, text);
+          }
+          push(`Moved the existing directory, whole, to ${quarantine.moved}; checking out ${shortSha(target)} fresh`);
         }
         return command(["git", "worktree", "add", "--detach", release, target], checkout);
       case "install":
@@ -587,7 +603,8 @@ export class UpdateRunner {
 export interface RealPorts extends StepPorts { abort(): Promise<void> }
 
 export function realPorts(publish: (release: Release, assertReady?: () => void | Promise<void>) => void | Promise<void>,
-  cpu: { pressure?: () => Pick<CpuPressureGate, "check"> | null; pollMs?: number } = {}): RealPorts {
+  cpu: { pressure?: () => Pick<CpuPressureGate, "check"> | null; pollMs?: number } = {},
+  quarantine: Partial<ReleaseQuarantinePorts> = {}): RealPorts {
   let current: RecordedPid | null = null;
   let completion: { ended: boolean; code: number | null } | null = null;
   let waiting: AbortController | null = null;
@@ -698,6 +715,14 @@ export function realPorts(publish: (release: Release, assertReady?: () => void |
     exists: (path) => existsSync(path),
     buildIdReadable: (dir) => existsSync(join(dir, ".next", "BUILD_ID")),
     builtRevision,
+    quarantineRelease(dir, context) {
+      // The release retention inventory, read off the Viewer's event loop.
+      const scan = quarantine.scan ?? (async (directory: string) => {
+        const worker = new RetentionWorker();
+        try { return await worker.scan(directory); } finally { await worker.close(); }
+      });
+      return quarantineRelease(dir, context, { ...quarantine, scan });
+    },
     prepareExistingRelease(dir, checkout) {
       const controller = new AbortController();
       const done = prepareExistingRelease(dir, checkout, runGit, controller.signal);
