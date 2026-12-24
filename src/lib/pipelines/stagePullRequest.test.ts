@@ -449,3 +449,74 @@ test("C: retrying a legacy terminal-output forge refusal never publishes its loc
     expect(retried.state).toBe("completed");
   } finally { f.close(); }
 });
+
+test("set-pr-title replaces the initial override and edits only the linked title once across retries", async () => {
+  const f = await fixture("Original board task");
+  try {
+    const lane = loadPipelines().find(p => p.id === f.id)!;
+    lane.srcConversationId = "conversation_creator";
+    lane.prTitle = "Original scope";
+    savePipelines([lane]);
+    const creator = { kind: "agent", role: null, conversationId: lane.srcConversationId } as const;
+    const set = (prTitle: string) => engineModule.patchPipeline(f.id, { action: "set-pr-title", prTitle }, f.h.ports, creator);
+    expect((await set("  Narrow the scope  ")).error).toBeUndefined();
+    expect(f.calls).toEqual([]);
+    await f.commit();
+    const published = await f.finish();
+    expect(published.task).toBe("Original board task");
+    const create = f.calls.find(args => args[1] === "create")!;
+    expect(create[create.indexOf("--title") + 1]).toBe("Narrow the scope");
+    published.state = "completed";
+    published.cursor = null;
+    savePipelines([published]);
+    f.setLost();
+    for (let i = 0; i < 2; i++) expect((await set("Document the narrower scope")).error).toBeUndefined();
+    expect(f.calls.filter(isBodyPatch)).toEqual([
+      ["api", "-X", "PATCH", "repos/example/widgets/pulls/17", "-f", "title=Document the narrower scope"],
+    ]);
+    expect(f.body()).toBe("Stage implementation summary.");
+    expect(loadPipelines().find(p => p.id === f.id)?.prTitle).toBe("Document the narrower scope");
+  } finally { f.close(); }
+});
+
+test("set-pr-title refuses untrusted callers and malformed titles before forge access", async () => {
+  const f = await fixture();
+  try {
+    f.link();
+    const before = loadPipelines();
+    const request = { action: "set-pr-title", prTitle: "Revised title" } as const;
+    for (const actor of [null, { kind: "agent", role: "orchestrator", designatedSeat: true, conversationId: "conversation_other" }] as const) {
+      expect((await engineModule.patchPipeline(f.id, request, f.h.ports, actor)).status).toBe(403);
+    }
+    expect((await engineModule.patchPipeline(f.id, request, f.h.ports, { kind: "operator" }, undefined, "member")).status).toBe(403);
+    for (const prTitle of [undefined, "", " ", "two\nlines", "two\rlines", "x".repeat(121), "Назва", ["private", "invalid.test"].join("@"), 42]) {
+      expect((await engineModule.patchPipeline(f.id, { ...request, prTitle: prTitle as string }, f.h.ports)).status).toBe(400);
+    }
+    expect(f.calls).toEqual([]);
+    expect(loadPipelines()).toEqual(before);
+  } finally { f.close(); }
+});
+
+test("set-pr-title checks the live seat, forge readback and delivery ownership", async () => {
+  const f = await fixture();
+  try {
+    const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+    await f.commit();
+    const { project } = await f.finish();
+    const seat = { project, clientRequestId: "title-seat", now: "2026-10-02T14:28:00.000Z" };
+    const conversationId = "conversation_title_seat";
+    expect(beginOrchestratorSeatIntent({ ...seat, mode: "spawn", mandate: "Run the project" }).kind).toBe("begun");
+    expect(completeOrchestratorSeatIntent({ ...seat, conversationId, path: null }).kind).toBe("activated");
+    const set = () => engineModule.patchPipeline(f.id, { action: "set-pr-title", prTitle: "Updated scope" }, f.h.ports,
+      { kind: "agent", role: null, conversationId });
+    f.setRefused();
+    expect((await set()).status).toBe(409);
+    expect(loadPipelines().find(p => p.id === f.id)?.prTitle).toBeUndefined();
+    f.setRefused(false);
+    expect((await set()).pipeline?.prTitle).toBe("Updated scope");
+    f.setRace(f.calls.length + 1, "release");
+    const writes = f.calls.filter(isBodyPatch).length;
+    expect((await engineModule.patchPipeline(f.id, { action: "set-pr-title", prTitle: "Another scope" }, f.h.ports)).status).toBe(409);
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(writes);
+  } finally { f.close(); }
+});

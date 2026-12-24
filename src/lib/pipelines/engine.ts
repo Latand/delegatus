@@ -27,7 +27,8 @@ import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
 import { restoreMissingLaneWorktree } from "./missingWorktree";
 import { projectSetupRecipe } from "@/lib/projects/setupRecipe";
-import { ensureStagePullRequest, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
+import { publicationLanguageHints } from "@/lib/forge/publicationLanguage";
+import { inspectPullRequestText, updateStagePullRequestTitle, ensureStagePullRequest, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
 import { pipelinePauseInputSchema } from "./pauseMetadata";
 import { stageAttemptPushRefusal, settleStageAttemptPush } from "./stageAttemptPush";
 import { prepareStageGitGuard, retireStageGitGuard, stageGitGuardIsRetired } from "@/lib/git/stageAttemptGuard";
@@ -17180,6 +17181,11 @@ function preflightFailure(result: Extract<PipelineRepoPreflight, { ok: false }>)
   };
 }
 
+function validPrTitle(value: unknown): value is string {
+  return typeof value === "string" && !!value.trim() && value.length <= 120 && !/[\r\n\u2028\u2029]/.test(value)
+    && !publicationLanguageHints("title", value).length;
+}
+
 export async function createPipelineFromRequest(
   req: CreatePipelineRequest,
   ports: PipelinePorts = defaultPipelinePorts(),
@@ -17224,8 +17230,8 @@ async function admitPipelineFromRequest(
   const task = typeof req.task === "string" ? req.task.trim() : "";
   if (!task) violations.push({ field: "task", message: "task is required", expected: `non-empty string up to ${MAX_TASK_LENGTH} characters` });
   else if (task.length > MAX_TASK_LENGTH) violations.push({ field: "task", message: `task exceeds ${MAX_TASK_LENGTH} characters`, expected: `non-empty string up to ${MAX_TASK_LENGTH} characters` });
-  if (req.prTitle !== undefined && (typeof req.prTitle !== "string" || !req.prTitle.trim() || req.prTitle.length > 120 || /[\r\n]/.test(req.prTitle))) {
-    violations.push({ field: "prTitle", message: "prTitle must be one non-empty line up to 120 characters", expected: "English publication title" });
+  if (req.prTitle !== undefined && !validPrTitle(req.prTitle)) {
+    violations.push({ field: "prTitle", message: "prTitle must be one non-empty English line up to 120 characters", expected: "English publication title" });
   }
   if (req.inputContext !== undefined && !isStagePromptContext(req.inputContext)) violations.push({ field: "inputContext", message: "inputContext must contain optional text details, a handoff digest and repository-relative skill paths", expected: "stage prompt context" });
   const spec = typeof req.spec === "string" && req.spec.trim() ? req.spec.trim() : undefined;
@@ -18850,6 +18856,58 @@ async function applyPipelinePatch(
     const pipeline = findPipelineRecord(id);
     if (!pipeline) return { error: "pipeline not found", status: 404 };
     return { pipeline, legacyReviewPreview: previewLegacyReview(pipeline, req, ports) };
+  }
+  if (req.action === "set-pr-title") {
+    const snapshot = await withDeliveryMutationAsync(tx => tx.get(id));
+    if (!snapshot) return { error: "pipeline not found", status: 404 };
+    if (workspaceMemberId || !mayAnswerPipelineDecision(snapshot, actor, "decision")) {
+      return { error: "only the creator, current project seat or operator can set the PR title", status: 403 };
+    }
+    if (!validPrTitle(req.prTitle)) return { error: "prTitle must be one non-empty English line up to 120 characters", status: 400 };
+    const title = req.prTitle.trim();
+    const inspected = await inspectPullRequestText("title", title);
+    if (!inspected.ok) return { error: inspected.error, status: 400 };
+
+    // Serialize with stage settlement, without holding the registry during forge I/O.
+    const directory = pipelineArtifactsDir(snapshot.id);
+    await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+    const descriptor = await acquirePublicationFileLock(path.join(directory, "remote-action.lock"));
+    if (descriptor === null) return { error: "delivery is busy, retry the title edit after settlement", status: 409 };
+    try {
+      const delivery = snapshot.delivery;
+      const linked = delivery?.target.pr !== undefined;
+      const revision = pipelineRevision(snapshot);
+      const current = (lane: Pipeline | null, lookup = pipelineDeliveryLookup) => {
+        assertAuthority?.();
+        if (!lane || pipelineRevision(lane) !== revision || !mayAnswerPipelineDecision(lane, actor, "decision")) return false;
+        if (!linked || !delivery) return true;
+        const owner = lookup({ ...delivery.target, active: true }) ?? lookup(delivery.target);
+        return delivery.disposition === "owner" && delivery.ownerId === id && owner?.id === id
+          && owner.delivery?.epoch === delivery.epoch && (delivery.active && delivery.publish === "enabled" || lane.state === "completed");
+      };
+      if (snapshot.state === "closed" || snapshot.hiddenAt || delivery?.operation?.state === "running"
+        || delivery?.pendingFirstPullRequest || !current(findPipelineRecord(id))) {
+        return { error: "lane or delivery unavailable for a title edit, refresh before retrying", status: 409 };
+      }
+      if (linked) {
+        const exec: ExecPort = (command, args, cwd, env, options) => ports.exec(command, args, cwd, env, {
+          ...options, inheritFd: descriptor,
+        });
+        const updated = await withViewerOperation("pipelines.controller-job", () => performanceSpans.wait("pipeline.pull-request", () =>
+          updateStagePullRequestTitle(snapshot, title, exec, () => current(findPipelineRecord(id)))));
+        if (!updated.ok) return { error: updated.error, status: 409 };
+      }
+      return await withDeliveryMutationAsync<PipelinePatchResult>(tx => {
+        const lane = tx.get(id);
+        if (!lane || !current(lane, query => tx.pipelineLookup(query))) return { error: "lane changed during title edit, check the PR and retry", status: 409 };
+        if (lane.prTitle !== title) {
+          lane.prTitle = title;
+          if (lane.delivery) deliveryJournal(lane, "recovery", "public PR title updated", actor.kind === "agent" ? actor.conversationId : null);
+          tx.put(lane);
+        }
+        return { pipeline: lane };
+      });
+    } finally { releasePublicationFileLock(descriptor); }
   }
   if (req.action === "set-delivery-remote") {
     const snapshot = findPipelineRecord(id);
