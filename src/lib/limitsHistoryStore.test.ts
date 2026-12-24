@@ -138,3 +138,42 @@ test("a sample another process records is read here without reading the other se
   expect(historySamples("claude", "other", "weekly", t0 / 1000 + 360)).toEqual([{ t: t0 / 1000 + 360, remaining: 70 }]);
   expect(fs.readdirSync(dir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
 });
+
+test("records the window's reset moment with each sample, and none for a window that names none", () => {
+  const t0 = 1_700_000_000_000;
+  const reset5h = t0 / 1000 + 3 * 3600 + 0.4;
+  recordLimitSample("claude", "acct", { session: { usedPercent: 29, resetsAt: reset5h }, weekly: { usedPercent: 9, resetsAt: null }, plan: "max", capturedAt: null }, "live", t0);
+  expect(historySamples("claude", "acct", "session", t0 / 1000)).toEqual([{ t: t0 / 1000, remaining: 71, resetsAt: Math.round(reset5h) }]);
+  const weekly = historySamples("claude", "acct", "weekly", t0 / 1000);
+  expect(weekly).toEqual([{ t: t0 / 1000, remaining: 91 }]);
+  expect("resetsAt" in weekly[0]!).toBe(false);
+});
+
+test("a reading with nothing used and no reset moment is stored as no open window, and stays one after a restart", () => {
+  const t0 = 1_700_000_000_000, t = t0 / 1000;
+  recordLimitSample("claude", "acct", { session: { usedPercent: 0, resetsAt: null }, weekly: { usedPercent: 9, resetsAt: t + 86_400 }, plan: "max", capturedAt: null }, "live", t0);
+  expect(historySamples("claude", "acct", "session", t)).toEqual([{ t, remaining: 100, resetsAt: null }]);
+  resetLimitsHistoryStoreForTests();
+  expect(historySamples("claude", "acct", "session", t)).toEqual([{ t, remaining: 100, resetsAt: null }]);
+});
+
+test("rows written before reset moments were stored still read, and a stored reset moment that is neither a number nor null is dropped", () => {
+  const file = path.join(dir, "limits-history.json"), t = 1_700_000_000;
+  fs.writeFileSync(file, JSON.stringify({ version: 1, codexAttributionVersion: 1, since: new Date(t * 1000).toISOString(), series: {
+    "claude|a|session": [{ t, remaining: 50 }, { t: t + 300, remaining: 48, resetsAt: t + 9000 }, { t: t + 600, remaining: 47, resetsAt: "soon" }, { t: t + 900, remaining: 46, resetsAt: null }],
+  } }));
+  expect(historySamples("claude", "a", "session", t + 900)).toEqual([
+    { t, remaining: 50 },
+    { t: t + 300, remaining: 48, resetsAt: t + 9000 },
+    { t: t + 600, remaining: 47 },
+    { t: t + 900, remaining: 46, resetsAt: null },
+  ]);
+  // The next write imports the file into the store; the same values read back from SQLite.
+  recordLimitSample("claude", "b", limits(10, 10), "live", (t + 1200) * 1000);
+  expect(historySamples("claude", "a", "session", t + 1200)).toEqual([
+    { t, remaining: 50 },
+    { t: t + 300, remaining: 48, resetsAt: t + 9000 },
+    { t: t + 600, remaining: 47 },
+    { t: t + 900, remaining: 46, resetsAt: null },
+  ]);
+});
