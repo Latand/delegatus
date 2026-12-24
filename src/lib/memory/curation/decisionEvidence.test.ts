@@ -26,7 +26,7 @@ import { legatusDecisionRule } from "../legatusCitation";
 import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "../deliveryLedger";
 import { learnedRulesForLaunchProfile, roleMemoryProfileForIdentity } from "../roleLaunch";
 import { alwaysOn } from "../roleSelect";
-import { scopeChars } from "../roleConsolidate";
+import { ruleLine } from "../roleConsolidate";
 import { drainRoleHistory } from "../roleHistoryDrain";
 import { chooseSource } from "../fixtures/source";
 import { leaveCorrectionForRole, leaveLessonForConversation, leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
@@ -282,7 +282,7 @@ test("a seat amends adopted operator guidance only on the operator's quoted chat
   const profile = roleMemoryProfileForIdentity(emptyLaunchProfile({ cwd: sandbox }), "legatus", serviceProject, true)!;
   const delivered = await learnedRulesForLaunchProfile(profile, { engine: "codex", conversationId: "conversation_next_seat", cwd: sandbox, home: sandbox }, () => {});
   expect(delivered).toContain(`- [${ref.id}] ${at(4).slice(0, 10)}* ${amended}`);
-  expect(delivered).not.toContain(rule);
+  expect(delivered!.split(`- [${ref.id}]`)).toHaveLength(2);
 
   // The operator can undo it from the learned-rules window.
   revertRule(written.version!, at(12));
@@ -689,8 +689,9 @@ test("a legacy project rewrite moved to machine and undone keeps the typed decis
   expect(restored).toMatchObject({ scope, rule: curated, wordingRevision: { by: "curator", at: at(7) } });
   const typed = activeRule(genuine);
   const kept = Array.from({ length: 10 }, (_, i) => ({ ...typed, id: `r_${i.toString(16).padStart(16, "0")}`,
-    rule: `${"Count every sample. ".repeat(13)}Set ${i + 1}.`, keptByOperatorAt: at() }));
-  expect(scopeChars(kept)).toBe(2900);
+    rule: `${"Count every sample. ".repeat(13).slice(14)}Set ${i + 1}.`, keptByOperatorAt: at() }));
+  // With its date each line takes 288 of the reserved 3000 characters, so one more rule fits.
+  expect([...kept.map(ruleLine).join("\n")]).toHaveLength(2880);
   const reserved = kept.map(row => row.id);
   expect([...alwaysOn([...kept, adopted, typed])]).toEqual([...reserved, edited]);
   expect([...alwaysOn([...kept, restored, typed])]).toEqual([...reserved, genuine]);
@@ -760,8 +761,9 @@ test("individual restore after restart reserves only the split child that inheri
     [inherited, why, curator], [inherited, why, undefined],
   ]);
   const kept = Array.from({ length: 10 }, (_, i) => ({ ...restored[1], id: `r_${i.toString(16).padStart(16, "0")}`,
-    rule: `${"Count every sample. ".repeat(13)}Set ${i + 1}.`, keptByOperatorAt: at() }));
-  expect(scopeChars(kept)).toBe(2900);
+    rule: `${"Count every sample. ".repeat(13).slice(14)}Set ${i + 1}.`, keptByOperatorAt: at() }));
+  // With its date each line takes 288 of the reserved 3000 characters, so one more rule fits.
+  expect([...kept.map(ruleLine).join("\n")]).toHaveLength(2880);
   expect([...alwaysOn([...kept, ...restored])]).toEqual([...kept.map(row => row.id), children[1]]);
 });
 

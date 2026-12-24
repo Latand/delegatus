@@ -1,3 +1,4 @@
+import { roleMemoryCollection } from "@/lib/memory/roleStore";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -426,15 +427,22 @@ test("implicit stage and lesson targets cannot follow an assignment into a forei
 });
 
 test("a bound member leaves lessons for their project and changes no saved rule through one", async () => {
-  dependencies.getPipelines().pipelines[0]!.runs.push({ stageId: "build", attempts: [{ conversationId: "conversation_member" }] } as never);
-  const lesson = { scope: "project", rule: "Check the saved revision before writing a shared record.", why: "A second writer had changed the record after its read." };
-  expect((await call("leave_lesson", { lesson })).ok).toBe(true);
-  expect(dispatched.length).toBeGreaterThan(0);
-  dispatched.length = 0;
-  for (const args of [{ lesson: { ...lesson, replaces: "r_0000000000000001" } }, { replace: { id: "r_0000000000000002", replaces: "r_0000000000000001" } }]) {
+  const pipeline = dependencies.getPipelines().pipelines[0]!;
+  pipeline.stages.push({ id: "build", kind: "work" } as never);
+  pipeline.runs.push({ stageId: "build", attempts: [{ n: 1, conversationId: "conversation_member", effectiveRole: { roleId: "builder" } }] } as never);
+  let request = 0;
+  const lesson = (rule: string, extra = {}) => ({ clientRequestId: `member-lesson-${++request}`, correction: true, lesson: { scope: "project", rule, why: "A second writer had changed the record after its read.", ...extra } });
+  const saved = async (rule: string) => {
+    const result = await call("leave_lesson", lesson(rule)) as unknown as { ok: boolean; left: { id: string }[] };
+    expect(result).toMatchObject({ ok: true });
+    return result.left[0]!.id;
+  };
+  const older = await saved("Check the saved revision before writing a shared record."), newer = await saved("Read a shared record again after a refused write.");
+  const before = roleMemoryCollection()!.revision();
+  for (const args of [lesson("Write a shared record without another read.", { replaces: older }), { clientRequestId: "member-replace", correction: true, replace: { id: newer, replaces: older } }]) {
     expect(await call("leave_lesson", args)).toMatchObject(REFUSED);
   }
-  expect(dispatched).toEqual([]);
+  expect(roleMemoryCollection()!.revision()).toBe(before);
 });
 
 const HISTORY_PROJECT = "legatus:fixture";

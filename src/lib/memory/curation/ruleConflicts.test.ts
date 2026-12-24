@@ -7,7 +7,7 @@ import { leaveLessonForSeat } from "../roleStage";
 import { learnedRulesSnapshot, projectScope, projectView, restoreRule, roleMemoryCollection, roleScope } from "../roleStore";
 import type { RoleMemoryRule } from "../roleTypes";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
-import { claimPass, patchPass } from "./store";
+import { claimPass, curationCollection, patchPass, readPass } from "./store";
 
 const PROJECT = "conflict-project", OTHER = "other-project", SCOPE = projectScope(PROJECT);
 const START = Date.parse("2026-10-20T09:00:00.000Z"), DAY = 86_400_000;
@@ -224,7 +224,10 @@ test("a temporary word gets an end, covers the standing rule until then, and lea
 
 test("rules of two projects never merge, and an unconnected pair is left as it is", () => {
   const mine = lesson(RELEASE, 0), theirs = lesson(REHEARSAL, 2, projectScope(OTHER));
-  const p = patchPass(pass().id, { scopes: [SCOPE, projectScope(OTHER)] })!;
+  // A machine pass may read both projects; the merge is refused all the same.
+  const own = pass();
+  curationCollection()!.boundedPatch(1, tx => tx.put({ ...own, scopes: [SCOPE, projectScope(OTHER)] }));
+  const p = readPass(own.id)!;
   const both = plan({ merge: [{ into: mine, from: [theirs], rule: MERGED, note }] }, [mine]);
   both.scopes.push({ scope: projectScope(OTHER), revision: 1, order: [] });
   expect(refusal(() => applyCuration(p, both, at(1)))).toMatchObject({ code: "CURATE_PROJECTS" });

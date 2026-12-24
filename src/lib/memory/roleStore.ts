@@ -543,6 +543,7 @@ function replaceOlder(tx: RuleTransaction, held: RoleMemoryScopeRow, successor: 
     const closest = closestReadableRuleIds(olderId, held.active.filter(id => id !== successor.id));
     throw new RoleMemoryRefusal("RULE_NOT_READABLE", `replaces must name another active rule of the same scope${closest.length ? `; closest: ${closest.join(", ")}. Retry with an exact id` : ""}`);
   }
+  if (sameRule(older.rule, successor.rule)) throw new RoleMemoryRefusal("LESSON_INVALID", "the lesson repeats the rule it replaces");
   if (ruleExpired(successor, now)) throw new RoleMemoryRefusal("LESSON_INVALID", "the replacing rule has already reached its end date");
   const wordAt = writer.operatorQuote?.at ?? (writer.origin === "operator" ? now : undefined);
   if (operatorHeld(older)) {
@@ -715,7 +716,6 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       // Repeating a rule that is already here puts that rule in force over the older one.
       const survivor = outcome.active.find(entry => entry.id === survivorId);
       if (survivorId !== incoming.id && survivor && lesson.replaces !== undefined) {
-        if (survivorId === lesson.replaces) throw new RoleMemoryRefusal("LESSON_INVALID", "the lesson repeats the rule it replaces");
         tx.put({ ...survivor, ...(incoming.operatorWord ? { operatorWord: incoming.operatorWord } : {}),
           ...(replaced ? { replaces: [...new Set([...(survivor.replaces ?? []), replaced.id])] } : { covers: [...new Set([...(survivor.covers ?? []), lesson.replaces])] }) });
       }
