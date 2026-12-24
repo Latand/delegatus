@@ -2,7 +2,8 @@
 
 Delegatus pins the generated app-server schemas for Codex 0.154.0, 0.159.0,
 0.162.1, 0.163.0, 0.164.0, 0.165.0, 0.166.0, 0.167.0, 0.168.0, 0.169.0, 0.170.0,
-0.171.0, 0.172.0, 0.173.0, 0.174.0, 0.175.0, 0.177.1, 0.178.0 and 0.179.0.
+0.171.0, 0.172.0, 0.173.0, 0.174.0, 0.175.0, 0.177.1, 0.178.0, 0.179.0
+and 0.180.0.
 Each version has the CLI's stable and experimental bundles and their SHA-256 digests under `src/lib/accounts/protocol/`. Each
 schema is read and checked against its digest when a protocol check first
 needs it, then cached for the process. Production server bundles retain the
@@ -27,8 +28,8 @@ the adapter's wire contract.
 
 ## CI coverage
 
-New installs select **0.179.0**. The native CI window covers **0.177.1,
-0.178.0 and 0.179.0**. Compatible 0.172.x patches still compare against 0.172.0.
+New installs select **0.180.0**. The native CI window covers **0.178.0,
+0.179.0 and 0.180.0**. Compatible 0.172.x patches still compare against 0.172.0.
 `src/lib/accounts/codexVersions.ts` selects them numerically from the retained
 protocol manifests. Adding a reviewed pin automatically rotates the oldest
 version out of the window. Historical schemas remain available for exact-version
@@ -475,6 +476,59 @@ pass `--no-daemon`.
 3. Check `codex --version`, then launch one Codex agent and read its first
    reply before starting others. To go back, use the rollback command there or
    install 0.178.0 the same way; it stays supported.
+
+## Codex 0.180.0 compatibility review
+
+`@openai/codex@0.180.0` (release of 2026-12-23) and its Linux x64 package
+matched the registry's SHA-512 integrity values. The native executable in a
+scratch directory reported `codex-cli 0.180.0` and generated the retained
+bundles with the command above.
+
+The compatibility checker reports no breaks from 0.178.0 or 0.179.0 in either
+bundle. An installation without this pin therefore already admits a 0.180.0 CLI
+under its newest older pin, after generating the CLI's schemas once per Viewer
+process. The exact pin skips that generation. The experimental bundle has 197
+client requests, one more than before. The 10 server requests, 88 server
+notifications and one client notification keep their names. No field is removed
+or narrowed.
+
+| Change | Delegatus handling |
+| --- | --- |
+| **Codex now picks the approval reviewer itself when none is configured.** With the OpenAI provider, `on-request` approval and `workspace-write`, `thread/start` resolves to `auto_review`; 0.179.0 resolved to `user`. | See below. No launch code changed. |
+| New `account/organizationMessages/dismiss`; `GetWorkspaceMessagesResponse.gateway`. | Not sent and not read. |
+| `experimentalFeature/list` gains `names` and `compact`, with compact rows in `states`; `config/read` gains `excludeOrigins`. | Not sent. The launch policy reads `codex features list`, whose format is unchanged. |
+| `agentMessage` items gain `fileEnvironment`; `functionCallOutput` items and `TurnToolOutput` gain a display `kind`, and the items gain `isSteer`. | Not read. |
+| `feedback/upload` gains `modelRequestShare`; `OtelRequirements` gains `resource_attributes`. | Not sent and not read. |
+| `daybreakProgramPropagationEnrolled` on `thread/start` is now ignored by the CLI. The schema changes only descriptions. | Never sent. |
+| `incremental_exec_tools` and `statsig_gates` become stable and on by default. `mcp_direct_call_mixed_output` and `rollout_image_blobs` are new and off. `analytics_plan_history` is now marked removed, and `incremental_tools_legacy_gcp` is gone. | A single-agent launch turns the first four off with `--disable`, like every unreviewed feature. The names come from the CLI's own list, so the missing one is never passed. A launch that allows sub-agents keeps Codex's defaults. |
+| `exec` and `review` gain `--effort`, `--verbosity`, `--reasoning-summary`, `--approvals-reviewer`, `--web-search`, `--service-tier` and `--read-memories`; `app-server` gains `--forced-login-method`. | The launch flags stay as they are, because older supported versions lack the new ones. |
+
+The app-server refuses the same twenty `-c features.<name>` keys as 0.179.0
+plus the two new ones, and accepts `--disable` for every reported feature. The
+bundled model catalog is byte-identical, with the same effort levels and the
+`persistent` effort that only `gpt-6.3-astra` lists. `daemon_updates` stays on
+whatever flag sets it, as in 0.179.0.
+
+**Approval reviewer.** Measured with `thread/start` on both versions, without a
+turn, over the three sandboxes and the `never`, `on-request` and `untrusted`
+policies:
+
+- A launch that denies sub-agents sends `approvals_reviewer="user"`, and
+  0.180.0 honours it.
+- Delegatus app-server hosts send `never` unless the conversation's profile
+  names another policy. With `never` the reviewer stays `user` on both versions.
+- The one case that changes is a launch that **allows** sub-agents, runs
+  `workspace-write` with `on-request`, and belongs to an account whose Codex
+  config names no reviewer. A grant keeps the account's reviewer
+  (`codex-subagent-permission.md`), so Codex's new default applies there and
+  its automatic reviewer answers instead of a person. To keep asking a person,
+  set `approvals_reviewer = "user"` in that account's `config.toml`; both
+  versions honour it.
+
+**Updating a host.** Follow the 0.179.0 steps above with version 0.180.0. It
+passes the additive check under the 0.178.0 and 0.179.0 pins, so the daily
+updater may install it before this pin is deployed. 0.179.0 and 0.178.0 stay
+supported for a rollback.
 
 ## Claude Code 2.1.337 compatibility review
 
