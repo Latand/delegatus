@@ -2895,6 +2895,46 @@ test("a deferred no-account warning survives another failure and is acknowledged
   expect(curationNoAccountWarning(f.project)?.episode).not.toBe(first.id);
 });
 
+test("the seat is woken once for a curator that failed twice and hears once that it works again", async () => {
+  const f = replayChildren("curator-trouble", []);
+  const { leaveOperatorLessons } = await import("@/lib/memory/roleStore");
+  const { claimPass, patchPass } = await import("@/lib/memory/curation/store");
+  const { settle } = await import("@/lib/memory/curation/admission");
+  const { readCuration } = await import("@/lib/memory/curation/read");
+  const { defaultSeatTickSources } = await import("./seatTickSources");
+  const { seatTickSignalVersion } = await import("./seatTick");
+  leaveOperatorLessons({ source: { origin: "operator", project: f.project, roleId: null, fixRound: false, conversationId: f.seatId },
+    lessons: [{ scope: "project", rule: "Preserve the undelivered curator notice.", why: "The seat must receive the cause." }],
+    now: new Date(f.now).toISOString() });
+  const run = async (now: number, works = false) => {
+    const claimed = claimPass({ project: f.project, repoDir: f.cwd, now });
+    if (!claimed) throw new Error("expected a curator pass");
+    const pass = patchPass(claimed.id, { state: "running", conversationId: `conversation_${claimed.id}` })!;
+    if (works) for (const scope of (await readCuration(pass)).reviewScopes) await readCuration(pass, scope);
+    settle(pass, { sources: { ...defaultSeatTickSources(), now: () => now + 1 }, archive: () => {} }, null);
+  };
+  let state: Awaited<ReturnType<typeof childGather>>["state"] | undefined;
+  const wake = async () => {
+    const gathered = await childGather(f, {}, state);
+    const found = gathered.signals.filter(signal => signal.id.startsWith("curator-"));
+    state = { ...gathered.state, itemsShown: [...(gathered.state.itemsShown ?? []), ...found.map(signal => seatTickSignalVersion(signal, gathered.seat))] };
+    return found;
+  };
+  const minute = 60_000;
+  await run(f.now);
+  expect(await wake()).toEqual([]);
+  await run(f.now + 16 * minute);
+  const [notice, ...more] = await wake();
+  expect(more).toEqual([]);
+  expect(notice).toMatchObject({ id: expect.stringContaining("curator-failing:"), actionable: true, label: expect.stringContaining("rules-unread") });
+  expect(await wake()).toEqual([]);
+  await run(f.now + 47 * minute);
+  expect(await wake()).toEqual([]);
+  await run(f.now + 480 * minute, true);
+  expect(await wake()).toMatchObject([{ id: expect.stringContaining("curator-recovered:") }]);
+  expect(await wake()).toEqual([]);
+});
+
 test("the tick reads a fixed-size curator warning record as pass history grows", async () => {
   const f = replayChildren("curator-warning-size", []);
   const { leaveOperatorLessons } = await import("@/lib/memory/roleStore");

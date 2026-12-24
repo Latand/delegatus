@@ -15,8 +15,22 @@ const WAIT_TEXT: Record<LaunchWait, string> = {
 const FAILURE_TEXT: Record<string, string> = {
   "launch-failed": "the launch deadline passed and no agent was started", "launch-preparation": "the launch could not be prepared, no agent was started",
   "launch-refused": "the launch was refused", "no-account": "no account is available", "no-repository": "no repository is available",
+  "rules-unread": "the turn ended and no read of the rules had succeeded",
   "host-died": "the agent process stopped before finishing", "turn-error": "the agent turn failed",
 };
+
+const LEFT_TEXT: Record<NonNullable<CuratorPass["partialReason"]>, string> = {
+  "timed-out": "the time limit ended the turn", interrupted: "the turn was interrupted", incomplete: "the turn ended early",
+  "sweep-batch": "one archive batch is done, the next follows",
+};
+const failureText = (failure: string) => FAILURE_TEXT[failure] ?? failure;
+function endedReason(pass: CuratorPass): string | null {
+  if (pass.state === "partial" && pass.outcome) {
+    const cause = pass.failure ? failureText(pass.failure) : pass.partialReason ? LEFT_TEXT[pass.partialReason] : "work is left";
+    return pass.unfinished?.length ? `${cause}; ${pass.unfinished.length} of ${pass.evidence?.assigned?.length ?? pass.unfinished.length} scopes left` : cause;
+  }
+  return pass.state === "failed" && pass.failure ? failureText(pass.failure) : null;
+}
 
 /** "starting" ends at the launch deadline; from then until evidence settles
  * the pass, its result is unknown and it keeps the machine's claim. */
@@ -33,6 +47,6 @@ export function passReason(pass: CuratorPass, now: number): string | null {
   const launch = launchState(pass, now);
   const text = launch
     ? `${launch.state === "starting" ? "still starting" : "launch result unknown"}${launch.wait ? `: ${WAIT_TEXT[launch.wait]}` : ""}`
-    : pass.state === "failed" && pass.failure ? FAILURE_TEXT[pass.failure] ?? pass.failure : null;
+    : endedReason(pass);
   return text && pass.launchDetail ? `${text} (${pass.launchDetail})` : text;
 }

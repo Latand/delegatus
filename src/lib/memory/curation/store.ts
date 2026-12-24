@@ -17,8 +17,9 @@ import { ROLE_MEMORY_BOUND, type RoleMemoryScopeRow, type RoleMemoryRule, CURATI
 import { selectImportBatch, importBatchScopes, type ImportBatch } from "../importCuration";
 import { roleMemoryEnabled } from "../settings";
 import type { LaunchWait } from "./launchState";
+import { acknowledgeTrouble, curationRetryAt, foldTroubles, projectTrouble, type CurationEvidence, type CurationTroubles } from "./outcome";
 import { legacyDecisionPairs } from "../roleConsolidate";
-import { activeLegatusProject, evidenceScopes, LEGATUS_SCOPE, selectDecisionEvidence, type DecisionEvidenceRef } from "./decisionEvidence";
+import { activeLegatusProject, evidenceScopes, isLegatusScope, LEGATUS_SCOPE, selectDecisionEvidence, type DecisionEvidenceRef } from "./decisionEvidence";
 
 export interface CuratorPass extends CuratorPassView {
   kind: "pass";
@@ -39,10 +40,14 @@ export interface CuratorPass extends CuratorPassView {
   admittedHost?: { conversationId: string; seatEpoch: number; designatedAt: string | null };
   launchBody?: Record<string, unknown>;
   finalText?: string;
-  /** Completed scope revisions survive another interrupted turn. */
+  /** Scope revisions committed or read to the end survive an interrupted turn. */
   checkpoint?: Record<string, number>;
   resumedFrom?: string;
-  partialReason?: "timed-out" | "sweep-batch";
+  partialReason?: "timed-out" | "sweep-batch" | "interrupted" | "incomplete";
+  evidence?: CurationEvidence;
+  unfinished?: string[];
+  /** Passes in a row, this one included, that read nothing or left work. */
+  unsettled?: number;
   sweepHasMore?: boolean;
   importBatch?: ImportBatch;
   decisionEvidence?: DecisionEvidenceRef[];
@@ -96,7 +101,7 @@ export function validCurationOperation(value: unknown): value is CurationOperati
     && !!row.counts && countFields.every(field => integer(row.counts[field])) && row.counts.calls === 1
     && !!row.maintenance && [row.maintenance.counts, row.maintenance.knownValues, row.maintenance.cleanup].every(value => value === "pending" || value === "complete");
 }
-type Row = CurationOperation | CuratorPass | ProjectRow | NoAccountWarning | { kind: "machine"; current: string | null; lastSucceededAt?: string; decisionsThrough?: string; decisionReviewedIds?: string[]; decisionsScannedAt?: string; budgetSweepAttemptedAt?: string; budgetSweepEndedAt?: string; budgetSweepCompletedAt?: string; decisionArchiveSweepCompletedAt?: string; pendingDecisionCopies?: string[] } | { kind: "conversation"; conversationId: string; pass: string };
+type Row = CurationOperation | CuratorPass | ProjectRow | NoAccountWarning | { kind: "machine"; current: string | null; lastSucceededAt?: string; decisionsThrough?: string; decisionReviewedIds?: string[]; decisionsScannedAt?: string; budgetSweepAttemptedAt?: string; budgetSweepEndedAt?: string; budgetSweepCompletedAt?: string; decisionArchiveSweepCompletedAt?: string; pendingDecisionCopies?: string[]; troubles?: CurationTroubles } | { kind: "conversation"; conversationId: string; pass: string };
 function archiveSweepMode(machine: Row | null | undefined) {
   if (machine?.kind !== "machine" || !machine.budgetSweepCompletedAt) return "all";
   return machine.decisionArchiveSweepCompletedAt ? "complete" : "decisions";
@@ -505,7 +510,7 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   // Failed/no-op passes spend the durable interval. A new over-bound
   // revision requests immediate integration, without reopening the same claim.
   const anchor = [lastAt, lastClaimAt, ...(!hasMemoryWork ? [decisionsAt] : []), ...(!summary.active && !batch && sweepPending && !ownsPending ? [sweepAnchor] : [])].filter((at): at is string => !!at).sort().at(-1);
-  const eligibleAt = anchor ? Date.parse(anchor) + setting.intervalMs : now;
+  const eligibleAt = anchor ? Math.min(Date.parse(anchor) + setting.intervalMs, curationRetryAt(lastPass) ?? Infinity) : now;
   const due = setting.enabled && active && (urgent || importing || now >= eligibleAt);
   const trigger = urgent ? "pressure" : !anchor ? "initial" : pressure ? "pressure" : newLessons >= CURATION_NEW_LESSONS ? "new-lessons" : "interval";
   return { active, due, pressure, urgent, trigger, newLessons, lastAt, lastClaimAt, nextAt: setting.enabled && active ? new Date(urgent ? now : Math.max(now, eligibleAt)).toISOString() : null };
@@ -740,12 +745,14 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
     const held = combineProjectRows(project, [...(prior ? [prior] : []), ...(stored?.kind === "project" ? [stored] : [])]);
     const last = held?.passes.at(-1);
     const completed = last ? passMetadata(last) : null;
-    if (held && !status.urgent && !(importBatch && completed?.state === "succeeded") && input.now < Math.max(Date.parse(held.lastClaimAt), held.lastAt ? Date.parse(held.lastAt) : 0) + setting.intervalMs) return null;
+    if (held && !status.urgent && !(importBatch && completed?.state === "succeeded") && input.now < Math.min(curationRetryAt(completed) ?? Infinity,
+      Math.max(Date.parse(held.lastClaimAt), held.lastAt ? Date.parse(held.lastAt) : 0) + setting.intervalMs)) return null;
     if ((machine?.kind === "machine" ? machine.decisionsThrough : undefined) !== decisionsThrough
       || JSON.stringify(machine?.kind === "machine" ? machine.decisionReviewedIds : undefined) !== reviewedAtClaim) return null;
     const id = `curate_${createHash("sha256").update(`${project}:${claimedAt}`).digest("hex").slice(0, 24)}`;
     if (tx.get(`r:${id}`)) return null;
-    const pass: CuratorPass = { kind: "pass", id, project, repoDir: input.repoDir, scopes, clientAttemptId: id, claimedAt, state: "claimed", endedAt: null, failure: null, conversationId: null, launchId: null, transcriptPath: null, launchedAt: null,
+    const pass: CuratorPass = { kind: "pass", id, project, repoDir: input.repoDir, scopes, clientAttemptId: id, claimedAt, state: "claimed", endedAt: null, failure: null, conversationId: null, launchId: null, transcriptPath: null, launchedAt: null, evidence: {},
+      ...(completed?.unsettled && !completed.revertedAt ? { unsettled: completed.unsettled } : {}),
       ...(completed?.checkpoint && !completed.revertedAt && completed.state !== "succeeded"
         ? { resumedFrom: completed.id, checkpoint: completed.checkpoint } : {}),
       ...(completed?.failure === "no-account" ? { noAccountEpisode: completed.noAccountEpisode ?? completed.id } : {}),
@@ -778,24 +785,95 @@ export function recordDecisionEvidenceRead(id: string, ids: readonly string[]): 
     if (seen.size !== (pass.decisionReadIds?.length ?? 0)) tx.put({ ...pass, decisionReadIds: [...seen] });
   });
 }
+/** Adds to what a live pass recorded about its own reads and refusals.
+ * `add` returns null when nothing is new, and then nothing is written. */
+export function recordCurationEvidence(id: string, add: (held: CurationEvidence) => CurationEvidence | null): void {
+  curationCollection(true)!.boundedPatch(2, tx => {
+    const pass = tx.get(`r:${id}`);
+    // A pass claimed by an earlier release has no complete record to add to.
+    if (pass?.kind !== "pass" || !passIsLive(pass) || !pass.evidence) return;
+    const evidence = add(pass.evidence);
+    if (evidence) tx.put({ ...pass, evidence });
+  });
+}
+/** An edit the memory refused. The scope stays open until a later call of the
+ * same pass commits it. Best effort: the curator already has the refusal. */
+export function recordApplyRefusal(id: string, scopes: unknown): void {
+  const named = Array.isArray(scopes) ? scopes.flatMap(item => typeof item?.scope === "string" ? [canonicalScope(item.scope)] : []) : [];
+  try {
+    recordCurationEvidence(id, held => {
+      const fresh = named.filter(scope => held.assigned?.includes(scope) && !held.refused?.includes(scope));
+      return fresh.length ? { ...held, refused: [...held.refused ?? [], ...fresh] } : null;
+    });
+  } catch { /* A busy store leaves the pass judged by its reads alone. */ }
+}
+/** Scopes whose current checkpoint this pass wrote. */
+export function committedScopes(pass: Pick<CuratorPass, "id" | "scopes">): Set<string> {
+  return new Set(scopeMembershipRows(pass.scopes.map(canonicalScope)).flatMap(row => row.curationCheckpoint?.pass === pass.id ? [row.scope] : []));
+}
+function settledTroubles(held: CurationTroubles | undefined, pass: CuratorPass, committed: readonly string[]): CurationTroubles | undefined {
+  const unread = pass.outcome === "unread" || pass.outcome === "not-started";
+  const left = pass.outcome === "partial" && pass.partialReason !== "sweep-batch";
+  const own = projectTrouble(canonicalProject(pass.project));
+  const open = new Set(pass.unfinished);
+  const working = [...new Set([...pass.evidence?.assigned ?? [], ...committed])].filter(scope => !open.has(scope));
+  // A lost host is the seat's own change, and a missing account has its own notice.
+  const excused = pass.failure === "no-account" || !!pass.failure?.startsWith("abandoned:");
+  const keys = excused || !unread && !left ? [] : open.size ? [...open] : [own];
+  if (!unread && !keys.includes(own)) working.push(own);
+  const cause = [pass.failure ?? pass.partialReason ?? "", ...(unread && pass.evidence?.readFailure ? [pass.evidence.readFailure] : [])].filter(Boolean).join(": ").slice(0, 300);
+  return foldTroubles(held, pass.id, keys.map(key => {
+    const owner = key === own ? null : scopeProject(key);
+    return { key, cause, project: canonicalProject(owner === null || isLegatusScope(key) ? pass.project : owner) };
+  }), working);
+}
+/** What the seats of these projects still have to hear, one entry per episode. */
+export function curationTroubleNotices(projects: readonly string[]): { episode: string; recovered: boolean; scopes: string[]; cause: string }[] {
+  const machine = curationCollection()?.get("machine");
+  const notices = new Map<string, { episode: string; recovered: boolean; scopes: string[]; cause: string }>();
+  if (machine?.kind === "machine") for (const [key, trouble] of Object.entries(machine.troubles ?? {})) {
+    if (!trouble.episode || trouble.told && !trouble.recovered || !projects.includes(trouble.project)) continue;
+    const id = `${trouble.episode}:${!!trouble.recovered}`;
+    const notice = notices.get(id) ?? { episode: trouble.episode, recovered: !!trouble.recovered, scopes: [], cause: trouble.cause };
+    if (!key.startsWith("pass:")) notice.scopes.push(key);
+    notices.set(id, notice);
+  }
+  return [...notices.values()];
+}
+export function acknowledgeCurationTrouble(episode: string, recovered: boolean): void {
+  curationCollection()?.boundedPatch(2, tx => {
+    const machine = tx.get("machine");
+    if (machine?.kind === "machine" && machine.troubles) tx.put({ ...machine, troubles: acknowledgeTrouble(machine.troubles, episode, recovered) });
+  });
+}
+
+/** The turn ended and work it had taken is still open. */
+function leftWork(next: CuratorPass, failure: string) {
+  next.failure = failure;
+  if (!next.outcome) { next.state = "failed"; return; }
+  next.outcome = next.state = "partial"; next.partialReason = "incomplete";
+}
 export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass | null {
   const original = readPassAuthority(id);
   const projectRowsBefore = original ? projectRows(original.project) : [];
-  return curationCollection(true)!.boundedPatch(12, tx => {
+  return curationCollection(true)!.boundedPatch(16, tx => {
     const held = tx.get(`r:${id}`); if (held?.kind !== "pass") return null;
     if (!passIsLive(held) && patch.state) return held;
     const next = { ...held, ...patch, id, kind: "pass" as const, project: held.project, scopes: held.scopes, admittedHost: held.admittedHost ?? patch.admittedHost, launchBody: held.launchBody ?? patch.launchBody };
     if (next.state === "succeeded" && held.sweepHasMore) {
       next.state = "partial";
       next.partialReason = "sweep-batch";
+      if (next.outcome) next.outcome = "partial";
     }
+    const committed = !passIsLive(next) && next.outcome ? [...committedScopes(held)] : [];
     if (passIsLive(held) && !passIsLive(next) && next.state !== "succeeded") {
       // A late settlement or a restart can reconstruct progress even when
       // acknowledgement or the separate count refresh never ran.
       const checkpoint: Record<string, number> = {};
       for (const row of scopeMembershipRows(held.scopes.map(canonicalScope))) {
         const mark = row.curationCheckpoint;
-        if (mark?.revision === row.revision && (mark.pass === id || held.checkpoint?.[row.scope] === row.revision)) {
+        if (mark?.revision === row.revision && mark.pass === id || held.checkpoint?.[row.scope] === row.revision
+          || held.evidence?.reviewed?.[row.scope] === row.revision && !next.unfinished?.includes(row.scope)) {
           checkpoint[row.scope] = row.revision;
         }
       }
@@ -814,7 +892,7 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
           return !(row?.kind === "scope" && row.history.some(change => change.pass === id && !change.revertedAt && change.restored?.includes(candidate)));
         });
       });
-      if (missing.length) { delete next.partialReason; next.state = "failed"; next.failure = `budget-sweep-incomplete: ${missing.length} scopes`; }
+      if (missing.length) { delete next.partialReason; leftWork(next, `budget-sweep-incomplete: ${missing.length} scopes`); }
     }
     if (passIsLive(held) && !passIsLive(next) && held.budgetSweepCandidates) {
       const remainingCopies = legacyDecisionPairs.filter(({ copy, original }) => {
@@ -824,9 +902,15 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
         return replacement?.state !== "active" || source?.id !== replacement.id;
       });
       pendingDecisionCopies = remainingCopies.map(pair => pair.copy);
-      if (next.state === "succeeded" && remainingCopies.length) { next.state = "failed"; next.failure = `decision-copy-merge-incomplete: ${remainingCopies.length} copies`; }
+      if (next.state === "succeeded" && remainingCopies.length) leftWork(next, `decision-copy-merge-incomplete: ${remainingCopies.length} copies`);
     }
     if (!passIsLive(next)) Object.assign(next, sweepCounts(next));
+    if (passIsLive(held) && !passIsLive(next) && next.outcome) {
+      // A launch that never became an agent spends a retry it was given and
+      // earns none. One more archive batch is the plan of a sweep.
+      if (next.outcome === "changed" || next.outcome === "reviewed" || next.partialReason === "sweep-batch") delete next.unsettled;
+      else if (next.outcome !== "not-started" || held.unsettled) next.unsettled = (held.unsettled ?? 0) + 1;
+    }
     tx.put(next);
     if (next.conversationId) tx.put({ kind: "conversation", conversationId: next.conversationId, pass: id });
     if (next.state === "failed" && next.failure === "no-account") {
@@ -854,6 +938,7 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
           : next.state === "succeeded" && reviewed.size
             ? { decisionReviewedIds: [...new Set([...(machine.decisionReviewedIds ?? []), ...reviewed])] } : {}),
         ...(pendingDecisionCopies ? { pendingDecisionCopies } : {}),
+        ...(next.outcome ? { troubles: settledTroubles(machine.troubles, next, committed) } : {}),
         ...(held.budgetSweepCandidates ? { budgetSweepEndedAt: next.endedAt ?? held.claimedAt } : {}),
         ...(next.state === "succeeded" && held.decisionArchiveSweep ? { decisionArchiveSweepCompletedAt: next.endedAt ?? held.claimedAt } : {}),
         ...(next.state === "succeeded" && held.budgetSweepCandidates ? { budgetSweepCompletedAt: next.endedAt ?? held.claimedAt } : {}) });

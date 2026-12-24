@@ -5,16 +5,16 @@ import { roleMemoryEnabled } from "../settings";
 import { curationPanelRuns, curationPanelRunMetadata, curationPanelDataCooperatively, curationStatus, type CuratorPass } from "./store";
 import { launchState, passReason } from "./launchState";
 
-type Run = Pick<CuratorPass, "id" | "state" | "claimedAt" | "endedAt" | "conversationId" | "failure"> & { counts?: CuratorPass["counts"];
+type Run = Pick<CuratorPass, "id" | "state" | "claimedAt" | "endedAt" | "conversationId" | "failure" | "outcome"> & { counts?: CuratorPass["counts"];
   /** Present until the curator runs: still starting, or its result is unknown. */
   launch?: NonNullable<ReturnType<typeof launchState>>;
   /** The same in one sentence, or why the pass failed; detail is the recorded cause. */
   reason?: string; detail?: string };
 const summary = (pass: CuratorPass, includeCounts: boolean, now: number): Run => {
-  const { id, state, claimedAt, endedAt, conversationId, counts, failure } = pass;
+  const { id, state, claimedAt, endedAt, conversationId, counts, failure, outcome } = pass;
   const launch = launchState(pass, now), reason = passReason(pass, now);
   return { id, state, claimedAt, endedAt, conversationId, ...(includeCounts ? { counts } : {}), failure: failure ? redactMonitorText(failure).slice(0, 300) : null,
-    ...(launch ? { launch } : {}), ...(reason ? { reason: redactMonitorText(reason).slice(0, 300) } : {}), ...(pass.launchDetail ? { detail: pass.launchDetail } : {}) };
+    ...(outcome ? { outcome } : {}), ...(launch ? { launch } : {}), ...(reason ? { reason: redactMonitorText(reason).slice(0, 300) } : {}), ...(pass.launchDetail ? { detail: pass.launchDetail } : {}) };
 };
 function answer(project: string, settings: EffectiveSeatTickSettings, readStatus: () => ReturnType<typeof curationStatus> | undefined,
   readRuns: () => ReturnType<typeof curationPanelRunMetadata> = () => curationPanelRuns(project), deferred = false, now = Date.now()) {

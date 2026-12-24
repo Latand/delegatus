@@ -87,6 +87,14 @@ function input(scopes: Record<string, string[]>, edits: Partial<CurationApply> =
   }), ...edits };
 }
 const capacity = (id = "r_0000000000000000", ratio = 1) => Math.floor((ROLE_MEMORY_BOUND * ratio + 1) / (scopeChars([{ id, rule: "x".repeat(300), why }]) + 1));
+/** What a curator that finds nothing to change does: the list, then each assigned scope to the end of its review. */
+async function reviewEverything(id: string) {
+  const live = readPassAuthority(id)!;
+  for (const scope of (await readCuration(live)).reviewScopes) {
+    let page = await readCuration(live, scope);
+    while ("rules" in page && !page.reviewComplete && page.cursor) page = await readCuration(live, scope, page.cursor);
+  }
+}
 function ended(p: CuratorPass, delta = 1000) { patchPass(p.id, { state: "succeeded", endedAt: at(delta) }); }
 
 test("scope reads identify compressed active and budget rules without enforcing the hint", async () => {
@@ -810,6 +818,7 @@ test("scheduled custody crosses the wake boundary without a replacement launch",
     expect(initial.admittedHost).toEqual({ conversationId: f.seatId, seatEpoch: f.seat.seatEpoch, designatedAt: f.seat.designatedAt });
     patchPass(initial.id, { admittedHost: { ...initial.admittedHost!, seatEpoch: 99 } });
     expect(readPassAuthority(initial.id)?.admittedHost).toEqual(initial.admittedHost);
+    await reviewEverything(initial.id);
     const completed = productionCurationController(f.sources, { ...f.ports, observe: async () => ({ state: "ended", finalText: "Checked the fixture scopes and retained the guidance." }) });
     expect(await completed.reconcile(CUSTODY_PROJECT)).toContain("settled");
     expect(readPass(initial.id)).toMatchObject({ state: "succeeded", counts: { calls: 0, changed: 0 } });
@@ -845,7 +854,7 @@ test("scheduled custody survives a process restart and retains the original fini
     expect(recovered).toMatchObject({ refused: null, detail: null, launches: 0, machine: initial.id,
       pass: { id: initial.id, project: initial.project, conversationId: initial.conversationId, launchId: initial.launchId, claimedAt: initial.claimedAt, launchedAt: initial.launchedAt, state: "running" } });
     const expired = await restart(60 * 60_000);
-    expect(expired).toMatchObject({ refused: expect.stringContaining("timed-out"), launches: 0, machine: null, pass: { state: "partial", failure: null } });
+    expect(expired).toMatchObject({ refused: expect.stringContaining("timed-out"), launches: 0, machine: null, pass: { state: "failed", outcome: "unread", failure: "timed-out" } });
   } finally { f.registry.close(); }
 }, 20_000);
 
@@ -952,6 +961,7 @@ test.each(["memory-off", "deployment"] as const)("scheduled custody retains term
   try {
     const { pass: initial } = await f.start();
     f.setNow(CUSTODY_NOW + 20 * 60_000 + 1);
+    await reviewEverything(initial.id);
     if (kind === "memory-off") chooseSource("engines"); else f.policy({ deployment: true });
     // Terminal observation retains existing settlement behavior during a hold.
     const controller = productionCurationController(f.sources, { ...f.ports,
@@ -974,7 +984,7 @@ test("scheduled recovery keeps the timeout when launch time is absent", async ()
     f.setNow(CUSTODY_NOW + 60 * 60_000);
     writeSeatTickState(CUSTODY_PROJECT, { ...emptySeatTickState(), seatEpoch: f.seat.seatEpoch, lastWakeAt: new Date(CUSTODY_NOW + 60 * 60_000).toISOString() });
     await expect(curatorRecoveryGuard(initial.conversationId!, f.sources)).rejects.toThrow("timed-out");
-    expect(readPass(initial.id)).toMatchObject({ state: "partial", failure: null });
+    expect(readPass(initial.id)).toMatchObject({ state: "failed", outcome: "unread", failure: "timed-out" });
     expect(machinePass()).toBeNull();
   } finally { f.registry.close(); }
 });
@@ -1048,7 +1058,7 @@ test("an incumbent that loses its host is abandoned from another project's resta
   } });
   expect(await controller.reconcile("other-fixture")).toContain("abandoned");
   expect(observations).toBe(1); expect(f.bodies).toHaveLength(0);
-  expect(readPass(p.id)).toMatchObject({ state: "failed", failure: expect.stringContaining("abandoned"), counts: { rewritten: 1 } });
+  expect(readPass(p.id)).toMatchObject({ state: "partial", outcome: "partial", failure: expect.stringContaining("abandoned"), counts: { rewritten: 1 } });
   expect(machinePass()).toBeNull();
   expect(row(one).rule).toBe(text + " Read its revision.");
   expect(await productionCurationController(f.sources, f.ports).reconcile("other-fixture")).toBeNull();
@@ -1724,6 +1734,7 @@ test("stubbed launch, restart reconcile and settle keep no board card", async ()
   expect(await controller.launchIfDue(tick)).toContain("launched"); await controller.launchIfDue(tick); expect(bodies).toHaveLength(1);
   expect(bodies[0]).toMatchObject({ role: "curator", cwd: dir, mcpServers: ["viewer"] }); expect(bodies[0].taskId).toBeString();
   expect(loadTasks(path.join(dir, "tasks.json")).find(task => task.id === bodies[0].taskId)).toMatchObject({ status: "done", board: "hidden" });
+  await reviewEverything(machinePass()!.id);
   now += 1000; endedTurn = true; expect(await controller.reconcile(PROJECT)).toContain("settled"); expect(archived).toHaveLength(1); expect(machinePass()).toBeNull();
   expect(projectView(PROJECT).curation?.passes[0].state).toBe("succeeded");
 });

@@ -16,7 +16,9 @@ import { swarmRulesForRole } from "../swarmPack";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { readDecisionEvidence } from "./decisionEvidence";
 import { readInventory } from "./inventory";
-import { recordDecisionEvidenceRead, type CuratorPass } from "./store";
+import type { CurationEvidence } from "./outcome";
+import { recordCurationEvidence, recordDecisionEvidenceRead, type CuratorPass } from "./store";
+import { redactMonitorText } from "@/lib/monitor/redact";
 import { readabilityHint } from "./readability";
 import { waitForStateLock } from "@/lib/state/lockWait";
 
@@ -53,14 +55,50 @@ export function readCuration(pass: CuratorPass, scope: "imports", cursor?: strin
 export function readCuration(pass: CuratorPass, scope: "decisions", cursor?: string, now?: number): Promise<ReturnType<typeof decisionPage>>;
 export function readCuration(pass: CuratorPass, scope?: string, cursor?: string, now?: number, assertCurrent?: () => void, signal?: AbortSignal): ReturnType<typeof readRuleCuration>;
 export async function readCuration(pass: CuratorPass, scope?: string, cursor?: string, now = Date.now(), assertCurrent?: () => void, signal?: AbortSignal) {
-  if (scope === "imports") return { pass: pass.id, candidates: await withViewerOperation("memory.import.curation", () => readImportBatch(pass)) };
+  if (scope === "imports") {
+    const candidates = await withViewerOperation("memory.import.curation", () => readImportBatch(pass));
+    await recordRead(pass, held => held, assertCurrent, signal);
+    return { pass: pass.id, candidates };
+  }
   if (scope === "decisions") return waitForStateLock("memory.curation-decision-page", () => {
     assertCurrent?.();
     const page = decisionPage(pass, cursor);
     recordDecisionEvidenceRead(pass.id, page.decisions.map(item => item.id));
     return page;
   }, { signal });
-  return withViewerOperation("memory.curation-read", () => readRuleCuration(pass, scope, cursor, now, signal));
+  let answer: Awaited<ReturnType<typeof readRuleCuration>>;
+  try { answer = await withViewerOperation("memory.curation-read", () => readRuleCuration(pass, scope, cursor, now, signal)); }
+  catch (error) {
+    // A refusal answers the caller; anything else means the rules went unread.
+    if (!(error instanceof RoleMemoryRefusal)) noteReadFailure(pass.id, error);
+    throw error;
+  }
+  await recordRead(pass, held => {
+    if ("reviewScopes" in answer) {
+      if (held.assigned) return held;
+      const over = answer.scopes.filter(row => row.chars > row.bound && answer.reviewScopes.includes(row.scope)).map(row => row.scope);
+      return { ...held, assigned: answer.reviewScopes, ...(over.length ? { over } : {}) };
+    }
+    return answer.reviewComplete && held.reviewed?.[answer.scope] !== answer.revision
+      ? { ...held, reviewed: { ...held.reviewed, [answer.scope]: answer.revision } } : held;
+  }, assertCurrent, signal);
+  return answer;
+}
+/** The pass's own record that its curator saw the rules. It is written before
+ * the answer leaves, so a pass that worked cannot be settled as unread. */
+async function recordRead(pass: CuratorPass, add: (held: CurationEvidence) => CurationEvidence, assertCurrent?: () => void, signal?: AbortSignal) {
+  await waitForStateLock("memory.curation-read-evidence", () => {
+    assertCurrent?.();
+    recordCurationEvidence(pass.id, held => {
+      const next = add(held.readAt ? held : { ...held, readAt: new Date().toISOString() });
+      return next === held ? null : next;
+    });
+  }, { signal });
+}
+function noteReadFailure(pass: string, error: unknown) {
+  const cause = redactMonitorText(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, 200);
+  try { recordCurationEvidence(pass, held => ({ ...held, readFailures: (held.readFailures ?? 0) + 1, readFailure: cause })); }
+  catch { /* The caller already has the read's own error. */ }
 }
 
 async function readRuleCuration(pass: CuratorPass, scope: string | undefined, cursor: string | undefined, now: number, signal?: AbortSignal) {

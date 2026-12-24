@@ -345,12 +345,18 @@ export interface StageLessonView {
   none: string | null;
 }
 
+/** How a pass ended, decided from what its tools recorded: it changed rules,
+ * read everything it took and found nothing to change, never read a rule,
+ * left part of the work, or never became an agent. */
+export type CurationOutcome = "changed" | "reviewed" | "unread" | "partial" | "not-started";
 export interface CuratorPassView {
   id: string;
   state: "claimed" | "launching" | "running" | "partial" | "succeeded" | "failed";
   claimedAt: string;
   endedAt: string | null;
   failure: string | null;
+  /** Absent on a live pass and on one settled by an earlier release. */
+  outcome?: CurationOutcome;
   counts: { calls: number; changed: number; rewritten: number; merged: number; moved: number; split: number; archived: number; restored: number };
   revertedAt?: string;
   skipped?: string[];

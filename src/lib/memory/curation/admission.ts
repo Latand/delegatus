@@ -14,7 +14,8 @@ import { RoleMemoryRefusal } from "../roleStore";
 import { CURATION_TURN_LIMIT_MS } from "../roleTypes";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isCrossProjectRoleScope, MACHINE_SCOPE, scopeProject } from "../roleScopes";
-import { machinePassAuthority, patchPass, readPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
+import { judgePass } from "./outcome";
+import { committedScopes, machinePassAuthority, patchPass, readPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { curatorCallerOf, curatorOwnerOf } from "./guard";
 import { importBatchAccountingGap } from "../importCuration";
@@ -181,15 +182,19 @@ export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure
   if (!current || !passIsLive(current)) return current?.failure?.startsWith("abandoned:") ? `curation: failed, ${current.failure}` : null;
   const accountingGap = !failure ? importBatchAccountingGap(current) : null;
   const settledFailure = failure ?? (accountingGap ? `import-accounting: ${accountingGap}` : null);
+  // A pass claimed by an earlier release left no record of its reads. It keeps
+  // the reading that release gave it.
+  const verdict = current.evidence
+    ? judgePass(current, settledFailure, readPass(current.id)?.counts ?? current.counts, committedScopes(current))
+    : settledFailure === "timed-out" ? { state: "partial" as const, failure: null, partialReason: "timed-out" as const }
+      : { state: settledFailure ? "failed" as const : "succeeded" as const, failure: settledFailure };
   // Final state releases the machine claim even if archive placement is unavailable.
-  const partial = settledFailure === "timed-out";
   const next = patchPass(pass.id, {
-    state: partial ? "partial" : settledFailure ? "failed" : "succeeded",
-    failure: partial ? null : settledFailure, ...(partial ? { partialReason: "timed-out" } : {}),
-    endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}), launchWait: null, launchDetail: detail,
+    ...verdict, endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}), launchWait: null,
+    launchDetail: detail ?? (verdict.state === "failed" ? current.evidence?.readFailure ?? null : null),
   })!;
   const counts = readPass(next.id)?.counts ?? next.counts;
-  const status = next.state === "partial" ? `partial, resumable (${next.partialReason})` : "settled";
+  const status = next.state === "partial" ? `partial, resumable (${next.failure ?? next.partialReason})` : "settled";
   const message = next.state === "failed" ? `curation: failed, ${next.failure}`
     : `curation: ${status} ${pass.id}, ${counts.calls} calls, ${counts.changed} rules changed`;
   try { (ports.archive ?? (p => archive(p, ports.sources)))(next); }
