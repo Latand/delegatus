@@ -11,11 +11,16 @@ import { readSpawnAdmissionFence } from "@/lib/agent/spawnAdmission";
 import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import { stopWorktreeSweepWorker } from "@/lib/pipelines/worktreeSweepWorker";
 import { roleMemoryCollection, roleScope } from "../roleStore";
+import { selfFile } from "@/lib/links/self";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { settle } from "./admission";
 import { curationAnswer } from "./answer";
+import { applyCuration } from "./apply";
+import { readCuration } from "./read";
 import { scheduledCustodyFixture, CUSTODY_NOW, CUSTODY_PROJECT } from "./custody.fixture";
 import { launchState } from "./launchState";
 import { productionCurationController } from "./run";
-import { claimPass, machinePassAuthority, patchPass, readPassAuthority, type CuratorPass } from "./store";
+import { claimPass, curationPanelRuns, machinePassAuthority, patchPass, readPassAuthority, type CuratorPass } from "./store";
 
 const MINUTE = 60_000;
 const iso = (delta = 0) => new Date(CUSTODY_NOW + delta).toISOString();
@@ -177,7 +182,7 @@ test("a receipt that appears after the first read wins over closing the launch",
   wakeAt(2 * 60 * MINUTE);
   await f.controller.reconcile(CUSTODY_PROJECT);
   expect(readSpawnAdmissionFence(pass.id)).toBeNull();
-  expect(readPassAuthority(pass.id)).toMatchObject({ conversationId: read(pass.id)!.conversationId, state: "partial" });
+  expect(readPassAuthority(pass.id)).toMatchObject({ conversationId: read(pass.id)!.conversationId, state: "failed", outcome: "unread", failure: "timed-out" });
 });
 
 test("a refused launch and a broken-off request keep their cause", async () => {
@@ -190,19 +195,38 @@ test("a refused launch and a broken-off request keep their cause", async () => {
   expect(answer(MINUTE).lastRun).toMatchObject({ id: pass.id, failure: "launch-refused", reason: "the launch was refused (fixture refusal)" });
 });
 
-test("a service project whose launch cannot be prepared fails once and gives the queue to the next project", async () => {
-  const service = legatusProjectKey("fixture-install");
-  seedRule(service);
+test("the service project hosts no pass; the next project's pass finishes its rules and shows in its panel", async () => {
+  const service = legatusProjectKey("fixture-install"), scope = roleScope(service, "legatus");
+  fs.mkdirSync(path.dirname(selfFile()), { recursive: true });
+  fs.writeFileSync(selfFile(), JSON.stringify({ v: 1, installId: "fixture-install", label: "fixture", publicUrl: null }));
+  const intent = { project: service, clientRequestId: "designate-fixture", conversationId: "conversation_service" };
+  beginOrchestratorSeatIntent({ ...intent, mandate: "Review the saved choices.", mode: "existing", now: iso() });
+  completeOrchestratorSeatIntent({ ...intent, path: null, now: iso() });
+  roleMemoryCollection(true)!.boundedPatch(4, tx => {
+    const rule = tx.get(`r:r_${CUSTODY_PROJECT.replace(/\W/g, "_")}`);
+    if (rule?.kind !== "rule") throw Error("rule missing");
+    tx.put({ ...rule, id: "r_service", scope, operatorCorrection: true });
+    tx.put({ kind: "scope", scope, revision: 1, history: [], active: ["r_service"] });
+  });
   f.sources.activeSeats = () => [service, CUSTODY_PROJECT];
   writeSeatTickState(service, { ...emptySeatTickState(), seatEpoch: 1, lastWakeAt: iso(1) });
   f.setNow(CUSTODY_NOW + 1);
-  f.sources.pipelines = () => [service, CUSTODY_PROJECT].map(project => ({ project, repoDir: dir })) as never;
-  const tick = { project: CUSTODY_PROJECT, now: CUSTODY_NOW + 1, settings: effectiveSeatTickSettings(f.sources.settings(CUSTODY_PROJECT), CUSTODY_NOW + 1, 10 * MINUTE) } as never;
-  expect(await f.controller.launchIfDue(tick)).toBe("curation: failed, launch-preparation");
-  expect(f.launches).toBe(0);
-  expect(machinePassAuthority()).toBeNull();
-  expect(await f.controller.launchIfDue(tick)).toContain("launched");
-  expect(machinePassAuthority()?.project).toBe(CUSTODY_PROJECT);
+  const tick = (project: string) => f.controller.launchIfDue({ project, now: CUSTODY_NOW + 1, settings: effectiveSeatTickSettings(f.sources.settings(project), CUSTODY_NOW + 1, 10 * MINUTE) } as never);
+  expect(await tick(CUSTODY_PROJECT)).toContain("launched");
+  const pass = machinePassAuthority()!;
+  expect(pass.project).toBe(CUSTODY_PROJECT);
+  expect(f.launches).toBe(1);
+  // Its waiting correction comes first in the host's own list.
+  expect((await readCuration(pass)).reviewScopes).toEqual([scope, roleScope(CUSTODY_PROJECT, "builder")]);
+  expect(await readCuration(pass, scope)).toMatchObject({ reviewComplete: true, rules: [{ id: "r_service", operatorCorrection: true }] });
+  applyCuration(pass, { scopes: [{ scope, revision: 1, order: ["r_service"] }] }, iso(2));
+  await readCuration(pass, roleScope(CUSTODY_PROJECT, "builder"));
+  expect(settle(pass, { sources: f.sources, archive: () => {} }, null)).toContain("settled");
+  expect(curationPanelRuns(service).last).toMatchObject({ id: pass.id, state: "succeeded", outcome: "reviewed", counts: { calls: 1 } });
+  expect(curationPanelRuns(CUSTODY_PROJECT).last?.id).toBe(pass.id);
+  // Only the service seat is left: nothing may be launched for it.
+  f.sources.activeSeats = () => [service];
+  expect(await tick(service)).toBe("curation: paused, no eligible project: the service project hosts no curator");
   expect(f.launches).toBe(1);
 });
 

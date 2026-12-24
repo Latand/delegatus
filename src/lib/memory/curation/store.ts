@@ -375,7 +375,11 @@ function selectCurationScopeRows(project: string, rows: readonly RoleMemoryScope
 export function passScopes(project: string): string[] {
   const p = canonicalProject(project);
   const existing = curationReadScopeKeys(p).map(key => canonicalScope(key.slice(2)));
-  return [...new Set([...ROLE_IDS.map(role => roleScope(p, role)), ...existing, ...ROLE_IDS.map(crossProjectRoleScope), projectScope(p), MACHINE_SCOPE])];
+  // The service project can host no curator: every other project's pass takes
+  // its scopes along, as it takes the scopes every project reads.
+  const legatus = roleMemoryCollection() ? activeLegatusProject() : null;
+  const served = legatus && legatus !== p ? [...roleScopeRowKeys(`s:role:${legatus}:`), `s:${projectScope(legatus)}`].map(key => key.slice(2)) : [];
+  return [...new Set([...ROLE_IDS.map(role => roleScope(p, role)), ...existing, ...served, ...ROLE_IDS.map(crossProjectRoleScope), projectScope(p), MACHINE_SCOPE])];
 }
 function databaseIdentity() {
   try { const stat = fs.statSync(statePath("state.sqlite"), { bigint: true }); return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`; }
@@ -946,6 +950,15 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
       const project = combineProjectRows(projectKey, [...projectRowsBefore, ...(stored?.kind === "project" ? [stored] : [])]);
       if (project) tx.put({ ...project, current: project.current === id ? null : project.current,
         lastAt: [project.lastAt, next.endedAt ?? held.claimedAt].filter((at): at is string => !!at).sort().at(-1) ?? null });
+      // The service project hosts no curator. A pass that worked on its scopes
+      // is its last pass too, so its panel names the run that read its rules.
+      const guests = new Set(!passIsLive(held) ? [] : [...held.evidence?.assigned ?? [], ...committed].filter(isLegatusScope).map(scope => canonicalProject(scopeProject(scope)!)));
+      for (const guest of guests) {
+        if (guest === projectKey) continue;
+        const row = tx.get(`p:${guest}`), prior = row?.kind === "project" ? row : null;
+        tx.put({ kind: "project", project: guest, current: null, lastClaimAt: held.claimedAt, claimRevisions: {}, ...prior,
+          lastAt: next.endedAt ?? held.claimedAt, passes: [...(prior?.passes ?? []).filter(pass => pass !== id), id] });
+      }
     }
     return next;
   });

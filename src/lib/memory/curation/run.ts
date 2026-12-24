@@ -8,6 +8,7 @@ import type { SeatTickCheckInput } from "@/lib/monitor/types";
 import type { ReportSpawnResult } from "@/lib/telegram/reportSpawn";
 import { effectiveCurationSetting } from "@/lib/monitor/seatTickSettings";
 import { canonicalProject } from "@/lib/projects/aliases";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { roleMemoryEnabled } from "../settings";
 import { curatableImportId } from "../importSync";
 import { selectImportBatch } from "../importCuration";
@@ -235,6 +236,9 @@ export async function launchCurationIfDue(input: SeatTickCheckInput, ports: Cura
   let reason = "no designated seat", quietEligible = false, nothingToImport = false;
   // Read every designated project's own delivery stamp before choosing a machine host.
   for (const project of [...new Set([...ports.sources.activeSeats(), input.project].map(canonicalProject))].sort()) {
+    // The service project has no board for the run's hidden task, and only the
+    // Legatus role may start there. Its scopes travel with the other passes.
+    if (isLegatusProject(project)) { if (project === canonicalProject(input.project)) reason = "the service project hosts no curator"; continue; }
     if (!sweepIsCurrent()) return null;
     const host = await hostAdmission(project, ports);
     if (!sweepIsCurrent()) return null;

@@ -14,6 +14,8 @@ import { RoleMemoryRefusal } from "../roleStore";
 import { CURATION_TURN_LIMIT_MS } from "../roleTypes";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isCrossProjectRoleScope, MACHINE_SCOPE, scopeProject } from "../roleScopes";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { isLegatusScope } from "./decisionEvidence";
 import { judgePass } from "./outcome";
 import { committedScopes, machinePassAuthority, patchPass, readPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -109,12 +111,13 @@ export function curationAvailable(project: string, sources = defaultSeatTickAdmi
 }
 
 /** Whether a pass could read `scope`. Every host's pass covers the machine and
- * cross-project role scopes, so any active seat can host a pass for them; a
+ * cross-project role scopes, so any active seat can host a pass for them. The
+ * service project's scopes travel the same way, because it hosts no pass. A
  * project's own scopes belong to that project's host alone. */
 export function curationAvailableForScope(scope: string, writer: string, sources = defaultSeatTickAdmissionSources()): boolean {
-  const shared = scope === MACHINE_SCOPE || isCrossProjectRoleScope(scope);
+  const shared = scope === MACHINE_SCOPE || isCrossProjectRoleScope(scope) || isLegatusScope(scope);
   const hosts = shared ? [...sources.activeSeats(), writer] : [scopeProject(scope) ?? writer];
-  return [...new Set(hosts.map(canonicalProject))].sort().some(project => curationAvailable(project, sources));
+  return [...new Set(hosts.map(canonicalProject))].filter(project => !isLegatusProject(project)).sort().some(project => curationAvailable(project, sources));
 }
 
 export async function hostAdmission(project: string, ports: CurationAdmissionPorts, pass?: CuratorPass, callerId?: string) {
