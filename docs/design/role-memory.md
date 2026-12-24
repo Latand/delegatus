@@ -67,8 +67,12 @@ rule stays active and is listed in `covers`; a start leaves it out until the end
 and delivers it again afterwards. Nothing is written when the time comes. An
 exception that replaces another also covers what that one covered, so the standing
 rule waits for the later end; an operator's rule among them still needs the
-operator's newer word. The emergency size limit never archives a rule that an
-unexpired one covers, from any scope, and archives rules past their end first.
+operator's newer word. A lesson's exception covers a rule only while that rule
+is a lesson too: once the operator rewrites, corrects or names it as their own
+word, starts, search and the notice of a resumed attempt treat it as in force
+beside the exception. `heldBack` decides this for all of them. The emergency
+size limit never archives a rule that an unexpired one covers, from any scope,
+and archives rules past their end first.
 
 **Dates.** A delivered line reads `- [id] YYYY-MM-DD text`, with `*` after the
 date for the operator's own word and the end in brackets for a temporary rule.

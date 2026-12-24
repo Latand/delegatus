@@ -8,7 +8,7 @@ import { canonicalScope, roleMemoryCollection } from "./roleStore";
 import { isCrossProjectRoleScope, scopeProject, scopeRole } from "./roleScopes";
 import type { RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "./roleTypes";
 import { yieldToRuntime } from "@/lib/cooperative";
-import { heldBack, legacyAcceptedRules, mergeSurvivor, ruleExpired, scopeChars } from "./roleConsolidate";
+import { heldBack, legacyAcceptedRules, ruleExpired, scopeChars } from "./roleConsolidate";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { historyEntries, historyEntryIdentity, historyEntryKey, historyUndoKey, scopeWithEntries, type StoredHistoryEntry, type StoredHistoryUndo } from "./roleHistoryRows";
 
@@ -1136,6 +1136,24 @@ export function mergedRulePredecessors(target: string, limit: number): string[] 
   return [...lineage];
 }
 
+/** For each target, the rules that left the list for it and still name it:
+ * replaced by it or its duplicate, or merged into it, also through a rule
+ * merged into it. A repeated text was saved as merged and was never a rule of
+ * its own. Archives are read once for all targets; no index holds `against`. */
+export function rulesLeftFor(targets: readonly string[], limit: number): Map<string, RoleMemoryRule[]> {
+  const lineages = new Map(targets.map(id => [id, mergedRulePredecessors(id, limit)]));
+  const against = reader().query<{ id: string; against: string }, [string]>(`SELECT substr(row_key, 3) AS id, json_extract(value_json,'$.against') AS against
+    FROM state_rows WHERE collection='role_memory' AND row_key >= 'r:' AND row_key < 'r;' AND instr(value_json, '"against":') > 0
+      AND json_extract(value_json,'$.versionOf') IS NULL AND json_extract(value_json,'$.state')='archived'
+      AND json_extract(value_json,'$.reason') IN ('contradicted','duplicate')
+      AND json_extract(value_json,'$.against') IN (SELECT value FROM json_each(?)) ORDER BY row_key`).all(JSON.stringify([...lineages.values()].flat()));
+  const store = roleMemoryCollection();
+  return new Map([...lineages].map(([target, lineage]) => [target, [...lineage.slice(1), ...against.filter(row => lineage.includes(row.against)).map(row => row.id)].flatMap(id => {
+    const row = store?.get(`r:${id}`);
+    return row?.kind === "rule" && !(row.state === "merged" && row.mergedAt === row.createdAt) ? [row] : [];
+  })]));
+}
+
 /** Verify the receipt against the owner's wording or one of its retained snapshots. */
 export function retainedRuleWording(owner: RoleMemoryRule, hash: string): string | undefined {
   if (ruleWordingHash(owner.rule) === hash) return owner.rule;
@@ -1161,7 +1179,7 @@ function rulesOutOfForce(ids: readonly string[], now = new Date().toISOString())
     WHERE r.collection='role_memory' AND r.row_key='r:' || a.value
       AND (instr(r.value_json, '"expiresAt":') > 0 OR instr(r.value_json, '"holdsOver":') > 0)`)
     .all(JSON.stringify(ids)).flatMap(({ id }) => { const row = store?.get(`r:${id}`); return row?.kind === "rule" && row.state === "active" ? [row] : []; });
-  return new Set(rules.flatMap(rule => ruleExpired(rule, now) ? [rule.id] : heldBack(rule, now).map(id => mergeSurvivor(id, key => store?.get(`r:${key}`))?.id ?? id)));
+  return new Set(rules.flatMap(rule => ruleExpired(rule, now) ? [rule.id] : heldBack(rule, now, key => store?.get(`r:${key}`))));
 }
 
 /** Search only active membership, projecting rule text before decoding. CROSS

@@ -5,6 +5,7 @@ import path from "node:path";
 import { memoryDeliveries, type MemoryEngineStart } from "./deliveryLedger";
 import { chooseSource } from "./fixtures/source";
 import { learnedRulesForLaunchProfile } from "./roleLaunch";
+import { activeRoleRuleRows } from "./roleViewSource";
 import { memorySelection, prepareRoleSelection, roleSelectionCollection, selectionCandidate } from "./roleSelection";
 import { applyCuration } from "./curation/apply";
 import { claimPass } from "./curation/store";
@@ -279,16 +280,78 @@ test("a repeated text that merges into an active exception takes over the same c
   expect(during(2)).toEqual([held]);
 });
 
-test("an agent's lesson cannot take over the cover of an operator's rule", () => {
+const found = (id: string) => activeRoleRuleRows({ project: PROJECT, terms: [id], limit: 5 }).map(row => row.id);
+const SAID = "Send every finished report to the channel, as I asked";
+const REWORDED = "Send each finished report to the project channel when the task closes.";
+
+test.each<[string, (id: string, other: string) => unknown]>([
+  ["the seat's rewrite on their quoted word", id => seat({ rewrite: { id, rule: REWORDED, why }, operatorQuote: SAID }, day(3), spoken(SAID, day(3)))],
+  ["the seat's replacement on their quoted word", (id, other) => seat({ replace: { id, replaces: other }, operatorQuote: SAID }, day(3), spoken(SAID, day(3)))],
+  ["their own rewrite", id => operator({ rewrite: { id, rule: REWORDED, why } }, day(3))],
+  ["their correction that repeats it", id => expect(operator({ correction: true, ...answer({ rule: OLDER }) }, day(3)).mergedInto).toBe(id)],
+  ["their replacement of another rule", (id, other) => operator({ replace: { id, replaces: other } }, day(3))],
+])("an agent's exception stops covering a rule once it is the operator's word: %s", (_name, say) => {
+  chooseSource("active");
+  const standing = agent({ rule: OLDER }).id, other = agent({ rule: UNRELATED }).id;
+  const passing = agent({ rule: NEWER, replaces: standing, until: day(30) }, day(1)).id;
+  setSystemTime(START + 2 * DAY);
+  expect(given()).not.toContain(standing);
+  expect(found(standing)).toEqual([]);
+  say(standing, other);
+  setSystemTime(START + 4 * DAY);
+  expect(given()).toEqual(expect.arrayContaining([standing, passing]));
+  expect(start().block).toContain(`- [${standing}] ${date(3)}* `);
+  expect(found(standing)).toEqual([standing]);
+  expect(found(passing)).toEqual([passing]);
+  expect(given("builder", PROJECT, day(30))).toContain(standing);
+});
+
+test("an exception on the operator's word covers their rule until its end, in a start and in search", () => {
+  chooseSource("active");
+  const standing = operator({ rewrite: { id: agent({ rule: OLDER }).id, rule: REWORDED, why } }, day(1)).id;
+  const passing = seat({ ...answer({ rule: NEWER, replaces: standing, until: day(6) }), operatorQuote: SAID }, day(2), spoken(SAID, day(2))).id;
+  setSystemTime(START + 4 * DAY);
+  expect(given()).toEqual([passing]);
+  expect([found(standing), found(passing)]).toEqual([[], [passing]]);
+  setSystemTime(START + 6 * DAY);
+  expect(given()).toEqual([standing]);
+  expect([found(standing), found(passing)]).toEqual([[standing], []]);
+});
+
+test("an operator's word merged into a rule before ids were recorded is not covered by a lesson either", () => {
+  const standing = agent({ rule: OLDER }).id, word = agent({ rule: UNRELATED }).id;
+  const passing = agent({ rule: NEWER, replaces: standing, until: day(9) }, day(1)).id;
+  roleMemoryCollection()!.boundedPatch(4, tx => {
+    tx.put({ ...rule(word), operatorWord: { at: day(0) }, state: "merged", reason: "duplicate", mergedInto: standing, mergedAt: day(1) });
+    tx.put({ ...rule(standing), mergedFrom: [word] });
+  });
+  expect(during(2)).toEqual(expect.arrayContaining([standing, passing]));
+});
+
+test("a lesson over an exception leaves the operator's rule in force, whatever that exception had covered", () => {
   const standing = agent({ rule: OLDER }).id;
   const first = agent({ rule: NEWER, replaces: standing, until: day(3) }, day(0)).id;
   roleMemoryCollection()!.boundedPatch(1, tx => { tx.put({ ...rule(standing), keptByOperatorAt: day(1) }); });
-  const revision = roleMemoryCollection()!.revision(), quote = "Until the release keep reports on the task";
+  const second = agent({ rule: LONGER, replaces: first, until: day(5) }, day(2)).id;
+  expect(rule(second).covers).toEqual([first]);
+  for (const n of [2, 4]) expect(during(n).sort()).toEqual([standing, second].sort());
+  expect(during(5)).toEqual([standing]);
+  // Naming the operator's rule itself still takes their newer word.
+  const last = answer({ rule: "Close the task before anyone sends its report.", replaces: standing, until: day(8) }), quote = "Until the release keep reports on the task";
+  const revision = roleMemoryCollection()!.revision();
+  expect(refusal(() => seat(last, day(2)))).toMatchObject({ code: "RULE_OPERATOR_DECISION" });
+  expect(refusal(() => seat({ ...last, operatorQuote: quote }, day(2), spoken(quote, day(0))))).toMatchObject({ code: "OPERATOR_WORD_OLDER" });
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+});
+
+test("a longer exception on the operator's word takes over the cover of their rule, and a lesson cannot", () => {
+  const standing = operatorRule(), quote = "Until the release keep reports on the task";
+  const first = seat({ ...answer({ rule: NEWER, replaces: standing, until: day(3) }), operatorQuote: quote }, day(1), spoken(quote, day(1))).id;
   const longer = answer({ rule: LONGER, replaces: first, until: day(5) });
   expect(refusal(() => agent({ rule: LONGER, replaces: first, until: day(5) }, day(2)))).toMatchObject({ code: "RULE_OPERATOR_DECISION" });
   expect(refusal(() => seat({ ...longer, operatorQuote: quote }, day(2), spoken(quote, day(0))))).toMatchObject({ code: "OPERATOR_WORD_OLDER" });
-  expect(roleMemoryCollection()!.revision()).toBe(revision);
   const second = seat({ ...longer, operatorQuote: quote }, day(2), spoken(quote, day(2))).id;
+  expect(rule(second).covers).toEqual([first, standing]);
   expect(during(4)).toEqual([second]);
 });
 
@@ -381,6 +444,20 @@ test("a resumed attempt learns of an exception, and of the standing rule once th
   // The ended exception may leave the list for room; the notice stays.
   roleMemoryCollection()!.boundedPatch(1, tx => { tx.put({ ...rule(saved.id), state: "archived", reason: "budget" }); });
   expect(await learnedRulesForLaunchProfile(profile, attempt(2))).toBe(ended);
+});
+
+test("a resumed attempt is not told that a lesson took over a rule the operator has since spoken for", async () => {
+  const standing = agent({ rule: OLDER }).id;
+  const first = (await learnedRulesForLaunchProfile(profile, attempt()))!;
+  const passing = agent({ rule: NEWER, replaces: standing, until: day(30) }, day(1)).id;
+  setSystemTime(START + 2 * DAY);
+  expect(await learnedRulesForLaunchProfile(profile, attempt())).toContain(`${standing} by ${passing}`);
+  seat({ rewrite: { id: standing, rule: REWORDED, why }, operatorQuote: SAID }, day(3), spoken(SAID, day(3)));
+  setSystemTime(START + 4 * DAY);
+  expect(await learnedRulesForLaunchProfile(profile, attempt())).toBe(first);
+  // An exception on their own word is still announced.
+  const word = seat({ ...answer({ rule: LONGER, replaces: standing, until: day(9) }), operatorQuote: SAID }, day(4), spoken(SAID, day(4))).id;
+  expect(await learnedRulesForLaunchProfile(profile, attempt())).toContain(`${standing} by ${word}`);
 });
 
 test("a resumed attempt is told of a successor only when it stands at one of its own levels", async () => {

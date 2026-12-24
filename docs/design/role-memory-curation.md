@@ -75,6 +75,13 @@ and merging therefore have their own guard in `apply.ts`:
   limited to form decisions.
 - The curator never ends an earlier operator's rule (`CURATE_DECISION`). A rule
   never leaves for one that gets an end in the same call (`CURATE_TEMPORARY`).
+  A lesson that a lasting rule left for in an earlier call, as replaced,
+  duplicate or merged, takes an end only when this call restores that rule and
+  lists it in `covers`. The refusal names the ids. The curator cannot restore a
+  merged rule, so such a lesson stays lasting.
+- A move or a split never carries a rule into another project, and a merge
+  compares the projects its rules had before the call (`CURATE_PROJECTS`). The
+  machine and `role:*` levels belong to no project and stay open.
 
 Merges made before this guard are left as they are.
 

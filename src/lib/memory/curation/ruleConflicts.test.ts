@@ -319,6 +319,72 @@ test("the curator cannot give an earlier operator's rule an end; a lesson can ta
   expect(given(day(15))).toEqual([form, message].sort());
 });
 
+/** The call is refused and leaves every row and revision as it was. */
+const unchanged = (call: () => unknown) => {
+  const revision = roleMemoryCollection()!.revision(), rows = roleMemoryCollection()!.snapshot();
+  const error = refusal(call);
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+  expect(roleMemoryCollection()!.snapshot()).toEqual(rows);
+  return error;
+};
+
+test.each<[string, (older: string, newer: string) => Partial<CurationApply>]>([
+  ["replaced", (older, newer) => ({ archive: [{ id: older, reason: "contradicted", against: newer, note }] })],
+  ["left as a duplicate of", (older, newer) => ({ archive: [{ id: older, reason: "duplicate", against: newer, note }] })],
+])("a lesson takes no end in a later call while a standing rule it %s is gone; restored and covered, that rule returns", (_name, leave) => {
+  const older = lesson(ALWAYS, 0), newer = lesson(NEVER, 4), until = day(14);
+  const p = pass();
+  applyCuration(p, plan(leave(older, newer), [newer]), at(1));
+  const refused = unchanged(() => applyCuration(p, plan({ temporary: [{ id: newer, until, note }] }, [newer]), at(2)));
+  expect(refused).toMatchObject({ code: "CURATE_TEMPORARY" });
+  expect(refused.message).toContain(older);
+  // Restored alone, it would oppose the exception until its end.
+  expect(unchanged(() => applyCuration(p, plan({ restore: [older], temporary: [{ id: newer, until, note }] }, [older, newer]), at(2)))).toMatchObject({ code: "CURATE_TEMPORARY" });
+  applyCuration(p, plan({ restore: [older], temporary: [{ id: newer, until, covers: [older], note }] }, [older, newer]), at(3));
+  expect(given(day(12))).toEqual([newer]);
+  expect(given(day(14))).toEqual([older]);
+  expect(given(day(15))).toEqual([older]);
+});
+
+test("a lesson takes no end in a later call while a standing rule merged into it is gone", () => {
+  const older = lesson(ALWAYS, 0), middle = lesson(RELEASE, 2), newer = lesson(NEVER, 4), until = day(14);
+  const p = pass();
+  applyCuration(p, plan({ merge: [{ into: middle, from: [older], rule: MERGED, note }] }, [middle, newer]), at(1));
+  applyCuration(p, plan({ merge: [{ into: newer, from: [middle], rule: MERGED, note }] }, [newer]), at(2));
+  const refused = unchanged(() => applyCuration(p, plan({ temporary: [{ id: newer, until, note }] }, [newer]), at(3)));
+  expect(refused).toMatchObject({ code: "CURATE_TEMPORARY" });
+  for (const id of [older, middle]) expect(refused.message).toContain(id);
+  // The operator brings both back; the exception can then cover them.
+  restoreRule(middle, at(4)); restoreRule(older, at(4));
+  expect(given()).toEqual([older, middle, newer].sort());
+  applyCuration(p, plan({ temporary: [{ id: newer, until, note }] }, [older, middle, newer]), at(5));
+  expect(given(day(14))).toEqual([older, middle].sort());
+});
+
+test("a rule replaced by a lesson that later merged into another still keeps that one from ending", () => {
+  const older = lesson(ALWAYS, 0), newer = lesson(NEVER, 4), into = lesson(REHEARSAL, 5);
+  const p = pass();
+  applyCuration(p, plan({ archive: [{ id: older, reason: "contradicted", against: newer, note }] }, [newer, into]), at(1));
+  applyCuration(p, plan({ merge: [{ into, from: [newer], rule: NEVER, note }] }, [into]), at(2));
+  const refused = unchanged(() => applyCuration(p, plan({ temporary: [{ id: into, until: day(14), note }] }, [into]), at(3)));
+  expect(refused).toMatchObject({ code: "CURATE_TEMPORARY" });
+  for (const id of [older, newer]) expect(refused.message).toContain(id);
+});
+
+test("a lesson that only took in repeats of itself, or a rule that ended first, can still take an end", () => {
+  const standing = lesson(ALWAYS, 0), own = lesson(NEVER, 4), until = day(14);
+  const p = pass();
+  expect(agent({ rule: NEVER }, at(1)).mergedInto).toBe(own);
+  put(RELEASE, 1, { state: "merged", reason: "duplicate", mergedInto: own, mergedAt: day(5), expiresAt: day(12) });
+  roleMemoryCollection()!.boundedPatch(2, tx => {
+    const held = tx.get(`s:${SCOPE}`);
+    if (held?.kind === "scope") tx.put({ ...held, active: [standing, own] });
+  });
+  applyCuration(p, plan({ temporary: [{ id: own, until, covers: [standing], note }] }, [standing, own]), at(2));
+  expect(given(day(12))).toEqual([own]);
+  expect(given(day(14))).toEqual([standing]);
+});
+
 test("an exception the curator puts over another also covers its standing rule", () => {
   const standing = lesson(ALWAYS, 0), first = lesson(NEVER, 2), longer = lesson("Keep every report on the task until the release is out.", 4);
   const p = pass(), all = [standing, first, longer];
@@ -402,6 +468,39 @@ test("rules of two projects never merge, and an unconnected pair is left as it i
   both.scopes.push({ scope: projectScope(OTHER), revision: 1, order: [] });
   expect(refusal(() => applyCuration(p, both, at(1)))).toMatchObject({ code: "CURATE_PROJECTS" });
   expect(rule(theirs)).toMatchObject({ state: "active", rule: REHEARSAL });
+});
+
+test("a move or a split never carries a rule into another project, alone or before a merge", () => {
+  const theirs = projectScope(OTHER), role = roleScope(PROJECT, "builder"), foreignRole = roleScope(OTHER, "builder");
+  const all = [SCOPE, theirs, role, foreignRole, "machine", "role:*:builder"];
+  const mine = lesson(RELEASE, 0), foreign = lesson(REHEARSAL, 2, theirs), narrow = lesson(ALWAYS, 3, role), wide = lesson(NEVER, 3, "machine");
+  const own = pass();
+  curationCollection()!.boundedPatch(1, tx => tx.put({ ...own, scopes: all }));
+  const p = readPass(own.id)!;
+  const call = (edits: Partial<CurationApply>, orders: Record<string, string[]> = {}) => ({ ...edits, scopes: all.map(scope => {
+    const held = roleMemoryCollection()!.get(`s:${scope}`), row = held?.kind === "scope" ? held : { revision: 0, active: [] as string[] };
+    return { scope, revision: row.revision, order: orders[scope] ?? row.active };
+  }) }) as CurationApply;
+  const parts = (...to: string[]) => to.map((scope, index) => ({ to: scope, rule: index ? REHEARSAL : RELEASE }));
+  for (const edits of [
+    call({ move: [{ id: foreign, to: SCOPE, note }], merge: [{ into: foreign, from: [mine], rule: MERGED, note }] }, { [theirs]: [], [SCOPE]: [foreign] }),
+    call({ move: [{ id: foreign, to: SCOPE, note }], merge: [{ into: mine, from: [foreign], rule: MERGED, note }] }, { [theirs]: [] }),
+    call({ move: [{ id: foreign, to: SCOPE, note }] }, { [theirs]: [], [SCOPE]: [mine, foreign] }),
+    call({ move: [{ id: narrow, to: foreignRole, note }] }, { [role]: [], [foreignRole]: [narrow] }),
+    call({ split: [{ id: mine, note, parts: parts(SCOPE, theirs) }] }, { [theirs]: [foreign, `split:${mine}:1`] }),
+    call({ split: [{ id: mine, note, parts: parts(theirs, SCOPE) }] }, { [theirs]: [foreign, mine], [SCOPE]: [`split:${mine}:1`] }),
+  ]) expect(unchanged(() => applyCuration(p, edits, at(1)))).toMatchObject({ code: "CURATE_PROJECTS" });
+
+  // Its own project and every level without a project stay open.
+  let minute = 1, from = role;
+  for (const to of [SCOPE, "role:*:builder", "machine", SCOPE]) {
+    const rest = (scope: string) => { const held = roleMemoryCollection()!.get(`s:${scope}`); return held?.kind === "scope" ? held.active.filter(id => id !== narrow) : []; };
+    applyCuration(p, call({ move: [{ id: narrow, to, note }] }, { [from]: rest(from), [to]: [...rest(to), narrow] }), at(++minute));
+    expect(rule(narrow)).toMatchObject({ scope: to, state: "active", rule: ALWAYS });
+    from = to;
+  }
+  const split = applyCuration(p, call({ split: [{ id: wide, note, parts: parts("machine", theirs) }] }, { [theirs]: [foreign, `split:${wide}:1`] }), at(++minute));
+  expect(rule(split.placeholders[`split:${wide}:1`]).scope).toBe(theirs);
 });
 
 /** Lessons that fill a scope past the emergency ceiling. */

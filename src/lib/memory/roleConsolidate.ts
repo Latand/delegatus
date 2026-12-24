@@ -106,11 +106,22 @@ export function operatorWordDate(rule: RoleMemoryRule, lookup?: RuleLookup, deci
 export const ruleExpired = (rule: Pick<RoleMemoryRule, "expiresAt">, now: string): boolean =>
   rule.expiresAt !== undefined && Date.parse(rule.expiresAt) <= Date.parse(now);
 
+/** Which of `ids` this rule may keep out, each followed to the rule it merged
+    into. A rule that has become the operator's word is held back only by
+    another word of theirs, whatever was recorded while it was a lesson. */
+function keptOut(rule: RoleMemoryRule, ids: readonly string[], lookup: RuleLookup): string[] {
+  const theirs = (row: RoleMemoryRule) => operatorHeld(withDecisionAncestry(row, lookup));
+  return ids.flatMap(id => {
+    const row = mergeSurvivor(id, lookup);
+    return row && theirs(row) && !theirs(rule) ? [] : [row?.id ?? id];
+  });
+}
+
 /** The rules an active one keeps out of a start: the standing rules a
     temporary one covers until its end, and the looser operator rule a stricter
     one holds back until the operator answers. */
-export function heldBack(rule: RoleMemoryRule, now: string): string[] {
-  return ruleExpired(rule, now) ? [] : [...(rule.expiresAt ? rule.covers ?? [] : []), ...(rule.holdsOver ?? [])];
+export function heldBack(rule: RoleMemoryRule, now: string, lookup: RuleLookup): string[] {
+  return ruleExpired(rule, now) ? [] : keptOut(rule, [...(rule.expiresAt ? rule.covers ?? [] : []), ...(rule.holdsOver ?? [])], lookup);
 }
 
 /** The active rules a new exception over `older` stands in for. An unexpired
@@ -120,7 +131,7 @@ export function coveredThrough(older: RoleMemoryRule, now: string, lookup: RuleL
   const found = [older];
   for (const rule of found) {
     if (!rule.expiresAt || ruleExpired(rule, now)) continue;
-    for (const id of rule.covers ?? []) {
+    for (const id of keptOut(rule, rule.covers ?? [], lookup)) {
       const row = mergeSurvivor(id, lookup);
       if (row?.state === "active" && !ruleExpired(row, now) && !found.some(item => item.id === row.id)) found.push(row);
     }
@@ -131,9 +142,9 @@ export function coveredThrough(older: RoleMemoryRule, now: string, lookup: RuleL
 /** The active rules an agent is given now. A rule that ended is out, and so is
     one another rule holds back. Every row stays active, so a standing rule
     returns by itself. */
-export function rulesInForce<T extends RoleMemoryRule>(rules: readonly T[], now: string, lookup: RuleLookup = () => undefined): T[] {
+export function rulesInForce<T extends RoleMemoryRule>(rules: readonly T[], now: string, lookup: RuleLookup): T[] {
   const live = rules.filter(rule => !ruleExpired(rule, now));
-  const covered = new Set(live.flatMap(rule => heldBack(rule, now).map(id => mergeSurvivor(id, lookup)?.id ?? id)));
+  const covered = new Set(live.flatMap(rule => heldBack(rule, now, lookup)));
   return covered.size ? live.filter(rule => !covered.has(rule.id)) : live;
 }
 
@@ -278,7 +289,7 @@ export function retainRules(rules: readonly RoleMemoryRule[], at: string, protec
   const evidence = policy?.evidence(active);
   const newest = active.reduce((latest, rule) => rule.createdAt > latest.createdAt
     || rule.createdAt === latest.createdAt && rule.id > latest.id ? rule : latest, active[0]);
-  const held = new Set([...active, ...(policy?.holders?.() ?? [])].flatMap(rule => heldBack(rule, at)).map(id => mergeSurvivor(id, lookup)?.id ?? id));
+  const held = new Set([...active, ...(policy?.holders?.() ?? [])].flatMap(rule => heldBack(rule, at, lookup)));
   const candidates = active.filter(rule => !protectedIds.has(rule.id) && !held.has(rule.id)
     && (ruleExpired(rule, at) || rule.id !== newest?.id && !operatorHeld(rule) && !pendingCorrection(rule))).sort((a, b) => {
     const left = evidence?.get(a.id), right = evidence?.get(b.id);
@@ -297,7 +308,7 @@ export function retainRules(rules: readonly RoleMemoryRule[], at: string, protec
   return { active, changed, archived };
 }
 
-export function appendRule(active: readonly RoleMemoryRule[], incoming: RoleMemoryRule, at: string, bound = ROLE_MEMORY_BOUND, policy?: RetentionPolicy, lookup?: RuleLookup): AppendOutcome {
+export function appendRule(active: readonly RoleMemoryRule[], incoming: RoleMemoryRule, at: string, bound = ROLE_MEMORY_BOUND, policy?: RetentionPolicy, lookup: RuleLookup = () => undefined): AppendOutcome {
   const next = leavingOrder(active);
   const changed: RoleMemoryRule[] = [];
   const added: string[] = [];
@@ -318,7 +329,7 @@ export function appendRule(active: readonly RoleMemoryRule[], incoming: RoleMemo
     added.push(incoming.id);
   }
   // A repeated text hands its cover to the rule it merges into after this.
-  const retained = retainRules(next, at, new Set([duplicate?.id ?? incoming.id, ...heldBack(incoming, at)]), bound, policy, lookup);
+  const retained = retainRules(next, at, new Set([duplicate?.id ?? incoming.id, ...heldBack(incoming, at, lookup)]), bound, policy, lookup);
   return { active: retained.active, changed: [...changed, ...retained.changed], added, merged, archived: retained.archived };
 }
 

@@ -150,7 +150,7 @@ function replacedNotice(scopes: readonly string[], entries: RoleMemorySelection[
   const exceptions = new Map<string, string>();
   for (const id of scopeMembershipRows(scopes.filter(scope => scopeKind(scope) !== "swarm")).flatMap(row => row.active)) {
     const row = store?.get(`r:${id}`);
-    if (row?.kind === "rule" && row.state === "active") for (const covered of heldBack(row, now)) exceptions.set(covered, id);
+    if (row?.kind === "rule" && row.state === "active") for (const covered of heldBack(row, now, key => store?.get(`r:${key}`))) exceptions.set(covered, id);
   }
   // An old archive can name a rule that this attempt's levels never read.
   const own = new Set(scopes.map(canonicalScope));

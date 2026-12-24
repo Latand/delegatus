@@ -1,5 +1,5 @@
 import { candidateState, candidateById } from "../importCuration";
-import { decisionWordDate, persistedMergeEndpoint, recoverDecisionAncestry, roleScopePassLastAt, scopeRowForRewrite } from "../roleViewSource";
+import { decisionWordDate, persistedMergeEndpoint, recoverDecisionAncestry, roleScopePassLastAt, rulesLeftFor, scopeRowForRewrite } from "../roleViewSource";
 import { importCollection, readImportRecord } from "../importStore";
 import { prepareImportEdits } from "./importApply";
 import { scopeRowWithEntry } from "../roleHistoryRows";
@@ -244,15 +244,21 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       if (touched.has(item.id)) refuse("CURATE_PARTITION", "a rule has two text edits");
       work.set(item.id, { ...work.get(item.id)!, ...text(item.rule, item.why ?? rule.why), note: item.note }); touched.add(item.id);
     }
+    const source = (id: string) => work.get(id) ?? held.get(`r:${id}`);
     // A rule is out of force only through the rule that holds it back, by id:
     // folding it into other text would let it back in or take that text out.
-    const covered = new Map([...work.values()].flatMap(rule => heldBack(rule, now!).map(id => [id, rule.id] as const)));
+    const covered = new Map([...work.values()].flatMap(rule => heldBack(rule, now!, source).map(id => [id, rule.id] as const)));
     const requireUncovered = (id: string) => {
       if (covered.has(id)) refuse("CURATE_TEMPORARY", `${covered.get(id)} holds this rule back for now; keep the rule whole until that ends`);
     };
+    // A level without a project, on either side, is judged by reach alone.
+    const staysInProject = (from: string, to: string) => {
+      const own = scopeProject(canonicalScope(from)), wanted = scopeProject(to);
+      if (own && wanted && own !== wanted) refuse("CURATE_PROJECTS", "a rule never moves into another project; each project keeps its own");
+    };
     const moved = new Set<string>();
     for (const item of input.move ?? []) {
-      const rule = get(item.id); requireCuratorEdit(rule); target(item.to); note(item.note);
+      const rule = get(item.id); requireCuratorEdit(rule); target(item.to); staysInProject(rule.scope, item.to); note(item.note);
       if (moved.has(item.id) || dispositions.has(item.id)) refuse("CURATE_PARTITION", "a rule has two moves");
       work.set(item.id, { ...work.get(item.id)!, scope: item.to, movedFrom: rule.scope, note: note(item.note) }); moved.add(item.id); touched.add(item.id);
     }
@@ -260,7 +266,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       const rule = dispose(item.id, true); requireCuratorEdit(rule); requireUncovered(item.id); note(item.note);
       if (moved.has(item.id) || (input.rewrite ?? []).some(edit => edit.id === item.id) || item.parts.length < 2) refuse("CURATE_PARTITION", "split needs at least two parts and one source disposition");
       item.parts.forEach((part, index) => {
-        target(part.to);
+        target(part.to); staysInProject(get(item.id).scope, part.to);
         if (scopeKind(rule.scope) === "role" && scopeKind(part.to) !== "role") note(item.note);
         const fields = text(part.rule, part.why ?? rule.why);
         if (!index) work.set(item.id, { ...rule, ...fields, scope: part.to, note: item.note, movedFrom: rule.scope });
@@ -295,7 +301,6 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       }
       if (rules.some(rule => rule.scope !== rules[0].scope)) refuse("CURATE_SITUATIONS", "rules for different situations merge only inside one scope");
     };
-    const source = (id: string) => work.get(id) ?? held.get(`r:${id}`);
     /** A copy of a decision the recovery sweep folds back into its original. */
     const recoversDecision = (ids: readonly string[]) => legacyDecisionPairs.some(pair => {
       if (!fresh.decisionArchiveSweep && !fresh.decisionRecoveryCopies?.includes(pair.copy)) return false;
@@ -320,7 +325,8 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       if (mergedTargets.has(item.into) || dispositions.has(item.into) || (input.rewrite ?? []).some(edit => edit.id === item.into) || !item.from.length || item.from.includes(item.into)) refuse("CURATE_PARTITION", "merge needs a distinct surviving target and sources");
       target(into.scope); mergedTargets.add(item.into);
       const sources = item.from.map(get);
-      if (new Set([into, ...sources].flatMap(rule => scopeProject(rule.scope) ?? [])).size > 1) refuse("CURATE_PROJECTS", "rules of different projects never merge; each project keeps its own");
+      // A move in this call has already changed the scope of the rule it carries.
+      if (new Set([into, ...sources].flatMap(rule => scopeProject(canonicalScope((before.get(rule.id) ?? rule).scope)) ?? [])).size > 1) refuse("CURATE_PROJECTS", "rules of different projects never merge; each project keeps its own");
       if (sources.some(rule => rule.expiresAt !== into.expiresAt)) refuse("CURATE_TEMPORARY", "a temporary rule never merges into one that ends at another time; cover the standing rule instead");
       for (const id of [item.into, ...item.from]) requireUncovered(id);
       keepsOperatorWord(item.rule, into, [into, ...sources]);
@@ -424,6 +430,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       return first.id === second.id ? refuse("CURATE_INVALID", "name two different rules") : [first, second] as const;
     };
     const join = (held: string[] | undefined, id: string) => [...new Set([...(held ?? []), id])];
+    const leftFor = input.temporary?.length ? rulesLeftFor([...new Set(input.temporary.map(item => active(item.id).id))], 4096) : undefined;
     for (const item of input.temporary ?? []) {
       const rule = active(item.id), until = ruleEnd(item.until, now); note(item.note);
       if (rule.keptByOperatorAt) refuse("CURATE_KEPT", "the operator returned this rule; keep it whole and active");
@@ -441,6 +448,13 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         refuse("CURATE_TEMPORARY", "a temporary rule never takes the place of a lasting one; keep that rule active and name it in covers");
       }
       const covers = [...new Set((item.covers ?? []).flatMap(id => coveredThrough(active(id), now!, source).map(row => row.id)))];
+      // Nor would one that left for it in an earlier call and still names it.
+      const gone = leftFor!.get(rule.id)!.filter(left => !ruleExpired(left, until)
+        && !(work.get(left.id)?.state === "active" && covers.includes(left.id)));
+      if (gone.length) {
+        const merged = gone.some(left => left.state === "merged");
+        refuse("CURATE_TEMPORARY", `this rule took the place of lasting rules that would not return after its end: ${gone.map(left => left.id).join(", ")}. Restore them in this call and list them in covers${merged ? "; a merged rule returns only through the operator, so without that keep this rule lasting" : ""}`);
+      }
       for (const id of covers) {
         const standing = active(id);
         if (id === rule.id || standing.scope !== rule.scope || coversReach(standing, rule.id, source)) refuse("CURATE_TEMPORARY", "a temporary rule covers another rule of its own scope");
