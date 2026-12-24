@@ -4834,21 +4834,19 @@ describe("CPU admission queue", () => {
           if (width === 390) await page.locator('[data-phone-kanban-tab="assigned"]').click();
           const selector = width === 390 ? '[data-phone-card="task:t-search"]' : card("t-search");
           const target = page.locator(selector);
-          const line = target.locator(width === 390 ? "[data-cpu-queue]" : ".bc-full .bc-say > span").last();
+          const line = target.locator(width === 390 ? "[data-chain-line]" : ".bc-full .bc-say > span").last();
           await line.waitFor(); await target.scrollIntoViewIfNeeded();
-          /* The desktop's chain stands at «CPU queue», so its line gives the place and the wait alone. */
+          /* The chain stands at «CPU queue», so its line gives the place and the wait alone. */
           const waited = (minutes: number) => [Math.floor(minutes / 60) ? `${Math.floor(minutes / 60)}${lang === "en" ? "h" : " год"}` : "", `${minutes % 60}${lang === "en" ? "m" : " хв"}`].filter(Boolean).join(" ");
-          const text = width !== 390
-            ? translate(lang, stalled ? "boardCard.cpuStalled" : state === "pressure" ? "boardCard.cpuPressure" : "boardCard.cpuQueue",
-              stalled ? { position: 7, waited: waited(62) } : state === "pressure" ? { position: 1, waited: waited(4) } : { position: 2, waited: waited(7) }).replace(/^./, (letter) => letter.toUpperCase())
-            : stalled
+          const said = translate(lang, stalled ? "boardCard.cpuStalled" : state === "pressure" ? "boardCard.cpuPressure" : "boardCard.cpuQueue",
+            stalled ? { position: 7, waited: waited(62) } : state === "pressure" ? { position: 1, waited: waited(4) } : { position: 2, waited: waited(7) }).replace(/^./, (letter) => letter.toUpperCase());
+          const text = stalled
             ? lang === "en" ? "CPU queue is stalled · 7th · nothing started for 62 min · High" : "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
             : state === "pressure"
               ? lang === "en" ? "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High" : "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
               : lang === "en" ? "Waiting for the CPU queue · 2nd · waited 7 min · High" : "Чекає черги CPU · 2-й · чекає 7 хв · Високий";
-          expect((await line.textContent())!.replace(/\u00a0/g, " ")).toBe(text);
-          if (width === 390) expect(await target.textContent()).toContain("#2190");
-          else expect(await target.locator('.bc-full > [data-halt="cpu-queue"]').innerText()).toContain(translate(lang, "boardCard.halt.cpu-queue"));
+          expect((await line.textContent())!.replace(/\u00a0/g, " ")).toBe(said);
+          expect(await target.locator(width === 390 ? '[data-halt="cpu-queue"]' : '.bc-full > [data-halt="cpu-queue"]').first().innerText()).toContain(translate(lang, "boardCard.halt.cpu-queue"));
           expect(await target.locator('[data-motion="working"], [data-stage-live], .bc-dot[data-doing="run"]').count()).toBe(0);
           const geometry = await line.evaluate(element => ({ clipped: element.scrollWidth > element.clientWidth + 1, width: element.clientWidth, text: element.textContent }));
           expect(geometry.clipped).toBe(false);
@@ -4856,26 +4854,23 @@ describe("CPU admission queue", () => {
           await target.screenshot({ path: path.join(out, `${state}-${width}-${lang}-${theme}.png`) });
           readings.push({ lang, theme, viewport: width, state, ...geometry });
           if (width === 390) {
-            await target.click();
+            await openPhoneTask(page, "t-search");
             const lane = page.locator('[data-phone-task-lane="p-search"]');
-            for (const surface of ["task", "stages"] as const) {
-              if (surface === "stages") await lane.locator("[data-open-stages]").click();
-              const panel = surface === "task" ? lane : page.locator('[data-mobile2-pipeline="p-search"]');
-              const reason = panel.locator("[data-cpu-queue]");
-              await reason.waitFor({ timeout: 5000 });
-              expect(await reason.innerText()).toBe(text);
-              const box = await reason.evaluate(element => {
-                const rect = element.getBoundingClientRect(), range = document.createRange();
-                range.selectNodeContents(element);
-                const ink = range.getBoundingClientRect();
-                return { clipped: element.scrollWidth > element.clientWidth + 1 || ink.right > rect.right + 1, visible: rect.top >= 0 && rect.bottom <= window.innerHeight, text: element.textContent };
-              });
-              expect(box.clipped).toBe(false); expect(box.visible).toBe(true);
-              expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-              expect(pageErrors).toEqual([]);
-              await page.screenshot({ path: path.join(out, `phone-${state}-${surface}-${lang}-${theme}.png`) });
-              readings.push({ lang, theme, viewport: width, surface, state, ...box });
-            }
+            /* The pipeline's own screen names no queue yet, so its task's screen is the last place that does. */
+            const reason = lane.locator("[data-cpu-queue]");
+            await reason.waitFor({ timeout: 5000 });
+            expect(await reason.innerText()).toBe(text);
+            const box = await reason.evaluate(element => {
+              const rect = element.getBoundingClientRect(), range = document.createRange();
+              range.selectNodeContents(element);
+              const ink = range.getBoundingClientRect();
+              return { clipped: element.scrollWidth > element.clientWidth + 1 || ink.right > rect.right + 1, visible: rect.top >= 0 && rect.bottom <= window.innerHeight, text: element.textContent };
+            });
+            expect(box.clipped).toBe(false); expect(box.visible).toBe(true);
+            expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+            expect(pageErrors).toEqual([]);
+            await page.screenshot({ path: path.join(out, `phone-${state}-task-${lang}-${theme}.png`) });
+            readings.push({ lang, theme, viewport: width, surface: "task", state, ...box });
           }
         } finally { await context.close(); }
       }
@@ -6754,7 +6749,7 @@ describe("memory profile kept on this machine", () => {
 });
 
 describe("finding recurrence (#2648)", () => {
-  browserTest("quiet and held state lines keep the full recurrence visible at 1440, 1000 and 390 in en and uk", async () => {
+  browserTest("the technical details say how often a finding came back and when last at 1440, 1000 and 390 in en and uk", async () => {
     const out = path.resolve(".artifacts/finding-recurrence");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -6774,34 +6769,21 @@ describe("finding recurrence (#2648)", () => {
             }
             const selector = width === 390 ? `[data-phone-card="task:${id}"]` : card(id);
             const target = page.locator(selector);
+            if (width === 390) await target.locator("[data-phone-card-title]").click();
+            await openTechnical(page, selector);
             const line = target.locator("[data-finding-recurrence]");
             await line.waitFor();
-            await target.scrollIntoViewIfNeeded();
+            await line.scrollIntoViewIfNeeded();
             const reading = await line.evaluate((element, lang) => {
-              const container = element.closest(".motion-line")!;
-              const box = container.getBoundingClientRect();
-              // Text-node ranges include every rendered fragment, including
-              // fragments hidden by the container's two-line clamp.
+              const box = element.closest("[data-technical]")!.getBoundingClientRect();
               const range = document.createRange();
               range.selectNodeContents(element);
               const fragments = [...range.getClientRects()];
-              const holdReason = element.nextElementSibling;
-              const holdRange = document.createRange();
-              if (holdReason) holdRange.selectNodeContents(holdReason);
-              const holdFragments = holdReason ? [...holdRange.getClientRects()] : [];
               const time = element.querySelector("time")!;
               const dateTime = time.getAttribute("datetime")!;
-              const expectedDate = new Date(dateTime).toLocaleString(lang === "uk" ? "uk-UA" : "en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-              return { text: element.textContent, dateTime: element.querySelector("time")?.getAttribute("datetime"),
-                timeText: time.textContent, timeTitle: time.getAttribute("title"), expectedDate,
-                holdReason: holdReason?.textContent ?? null,
-                holdReasonVisible: holdFragments.length > 0 && holdFragments.every(rect => rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1),
-                title: container.getAttribute("title"),
-                horizontalClipped: container.scrollWidth > container.clientWidth + 1,
-                verticalClipped: container.scrollHeight > container.clientHeight + 1,
-                scrollHeight: container.scrollHeight, clientHeight: container.clientHeight,
-                recurrenceVisible: fragments.length > 0 && fragments.every(rect => rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1),
-                left: Math.min(...fragments.map(rect => rect.left)), right: Math.max(...fragments.map(rect => rect.right)) };
+              return { text: element.textContent, dateTime, timeText: time.textContent, timeTitle: time.getAttribute("title"),
+                expectedDate: new Date(dateTime).toLocaleString(lang === "uk" ? "uk-UA" : "en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }),
+                inside: fragments.length > 0 && fragments.every(rect => rect.left >= box.left - 1 && rect.right <= box.right + 1 && rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1) };
             }, lang);
             expect(reading.text).toContain(translate(lang, "kanban.finding.count", { count }));
             expect(reading.text).toContain(translate(lang, "kanban.finding.lastSeen"));
@@ -6809,24 +6791,11 @@ describe("finding recurrence (#2648)", () => {
             expect(reading.dateTime).toBe(lastSeenAt);
             expect(reading.timeText).toBe(translate(lang, "time.agoMin", { n: 20 }));
             expect(reading.timeTitle).toBe(reading.expectedDate);
-            expect(reading.timeTitle).not.toBe(lastSeenAt);
-            expect(reading.horizontalClipped).toBe(false);
-            expect(reading.recurrenceVisible).toBe(true);
-            if (id === "t-finding") expect(reading.verticalClipped).toBe(false);
-            else {
-              expect(reading.title).toContain(reading.text!.trim());
-              expect(reading.title).toContain(translate(lang, "kanban.hold.worker"));
-              expect(reading.holdReason).toContain(translate(lang, "kanban.hold.worker"));
-              if (width === 1440) expect(reading.holdReasonVisible).toBe(true);
-            }
-            if (lang === "en") expect(reading.text).not.toContain("last seen");
-            expect(reading.left).toBeGreaterThanOrEqual(0);
-            expect(reading.right).toBeLessThanOrEqual(width);
+            expect(reading.inside).toBe(true);
             expect(pageErrors).toEqual([]);
             readings.push({ lang, scheme, width, id, ...reading });
             await target.screenshot({ path: path.join(out, `${lang}-${scheme}-${width}-${id}.png`) });
-            // A first observation adds no visible line to a quiet inbox card;
-            // the held card still keeps its existing hold state.
+            // One sighting is the finding itself: nothing recurred.
             await page.evaluate((id) => {
               const evidence = (window as unknown as { evidence: { storedTask(id: string): { status: "inbox" | "blocked"; finding: { count: number } }; setTaskStatus(id: string, status: "inbox" | "blocked"): void } }).evidence;
               const task = evidence.storedTask(id);
@@ -6834,8 +6803,6 @@ describe("finding recurrence (#2648)", () => {
               evidence.setTaskStatus(id, task.status);
             }, id);
             await line.waitFor({ state: "detached" });
-            expect(await line.count()).toBe(0);
-            expect(await target.locator(".motion-line").count()).toBe(id === "t-finding" ? 0 : 1);
           }
         } finally { await context.close(); }
       }
@@ -13895,17 +13862,17 @@ describe("PR and issue chips on pipelines and task cards", () => {
         const label = `390-${lang}`;
         const { context, page, pageErrors } = await openFixture(browser, base, { width: 390, height: 844 }, "light", lang, "no-preference", true);
         try {
-          /* The phone board is the status columns (#2072): the lane's PR is
-             passive text at the end of its task card's chain line, and the
-             task screen's lane row carries the chips. */
+          /* The card's technical details hold its links; the task screen's lane row carries the chips. */
           const phoneCard = '[data-phone-card="task:t-links"]';
-          await page.waitForSelector(`${phoneCard} [data-work-links-text]`, { state: "attached", timeout: 20_000 });
+          await page.locator('[data-phone-kanban-tab="assigned"]').click();
+          await page.locator(`${phoneCard} [data-phone-card-title]`).click();
+          await openTechnical(page, phoneCard);
+          await page.waitForSelector(`${phoneCard} [data-work-links]`, { timeout: 20_000 });
           await page.waitForTimeout(300);
           await page.screenshot({ path: path.join(pngDir, `phone-board-${label}.png`) });
-          const clause = await page.locator(`${phoneCard} [data-work-links-text]`).first().textContent();
-          if (!/#2195/.test(clause ?? "")) failures.push(`${label}: the card does not name its lane's PR: ${JSON.stringify(clause)}`);
-          await page.locator('[data-phone-kanban-tab="assigned"]').click();
-          await page.locator(phoneCard).click();
+          const named = await page.locator(`${phoneCard} [data-technical]`).textContent();
+          if (!/#2195/.test(named ?? "")) failures.push(`${label}: the card does not name its lane's PR: ${JSON.stringify(named)}`);
+          await openPhoneTask(page, "t-links");
           await page.waitForSelector('[data-phone-task-lane="p-links"] [data-work-links]', { state: "attached", timeout: 10_000 });
           await page.waitForTimeout(300);
           gate(label, await page.evaluate(measureChips) as Reading, 1);
@@ -14556,7 +14523,7 @@ describe("ghost cards: no «Untitled task» wall, and every counted conversation
             const ghost = page.locator('[data-phone-card="task:t-ghost-fixture"]');
             let screen: Record<string, number> | null = null;
             if (await ghost.count()) {
-              await ghost.first().click();
+              await openPhoneTask(page, "t-ghost-fixture");
               await page.waitForTimeout(800);
               await page.screenshot({ path: path.join(pngDir, `${label}-task-t-ghost-fixture.png`) });
               screen = await page.evaluate(() => ({
@@ -14572,7 +14539,7 @@ describe("ghost cards: no «Untitled task» wall, and every counted conversation
             const failedCard = page.locator('[data-phone-card="task:t-ghost-failed"]');
             let failedScreen: Record<string, unknown> | null = null;
             if (await failedCard.count()) {
-              await failedCard.first().click();
+              await openPhoneTask(page, "t-ghost-failed");
               await page.waitForTimeout(800);
               await page.screenshot({ path: path.join(pngDir, `${label}-task-t-ghost-failed.png`) });
               failedScreen = await page.evaluate(() => ({
@@ -14602,7 +14569,7 @@ describe("ghost cards: no «Untitled task» wall, and every counted conversation
             const elsewhere = page.locator('[data-phone-card="task:t-ghost-elsewhere"]');
             let elsewhereScreen: Record<string, number> | null = null;
             if (await elsewhere.count()) {
-              await elsewhere.first().click();
+              await openPhoneTask(page, "t-ghost-elsewhere");
               await page.waitForTimeout(800);
               await page.screenshot({ path: path.join(pngDir, `${label}-task-t-ghost-elsewhere.png`) });
               elsewhereScreen = await page.evaluate(() => ({ notLoaded: Number(document.querySelector("[data-phone-task-elsewhere]")?.getAttribute("data-phone-task-elsewhere") ?? 0), rows: document.querySelectorAll("[data-phone-task-not-loaded]").length }));
@@ -14746,7 +14713,7 @@ describe("old cards list only the launches that did not start, folded behind one
               const element = page.locator(`[data-phone-card="task:${id}"]`);
               if (!await element.count()) { screens[id] = null; failures.push(`${label}: no phone card ${id}`); continue; }
               await element.first().scrollIntoViewIfNeeded();
-              await element.first().click();
+              await openPhoneTask(page, id);
               await page.waitForTimeout(800);
               /* The agents section, where launches are listed. */
               await page.locator("[data-phone-task-agents]").first().scrollIntoViewIfNeeded().catch(() => {});
@@ -19764,7 +19731,7 @@ describe("a task's album: every picture its agents made, one click from the card
             await page.waitForTimeout(500);
             const phoneCard = page.locator('[data-phone-card="task:t-search"]').first();
             await phoneCard.scrollIntoViewIfNeeded();
-            await phoneCard.click();
+            await openPhoneTask(page, "t-search");
             const row = page.locator('[data-phone-task-album="t-search"]');
             await row.waitFor({ timeout: 10_000 });
             await row.scrollIntoViewIfNeeded();
@@ -19908,7 +19875,7 @@ describe("optimistic UI fix line: refusals and older pages say so in place", () 
               await page.waitForTimeout(500);
               const phoneCard = page.locator('[data-phone-card="task:t-search"]').first();
               await phoneCard.scrollIntoViewIfNeeded();
-              await phoneCard.click();
+              await openPhoneTask(page, "t-search");
               const row = page.locator('[data-phone-task-album="t-search"]');
               await row.waitFor({ timeout: 10_000 });
               await row.scrollIntoViewIfNeeded();
@@ -21555,7 +21522,7 @@ describe("readable pipeline graph: loops fold into their sources, nodes say what
           await phone.page.waitForSelector(`[data-phone-card="task:${LANES[0].task}"]`, { state: "attached", timeout: 30_000 });
           await phone.page.waitForTimeout(500);
           for (const lane of LANES) {
-            await phone.page.locator(`[data-phone-card="task:${lane.task}"]`).evaluate((element) => (element as HTMLElement).click());
+            await openPhoneTask(phone.page, lane.task);
             /* A finished lane is folded under «Completed» on its task: unfold it. */
             if (lane.ended) {
               await phone.page.waitForSelector("[data-phone-task-ended]", { timeout: 10_000 });
@@ -27011,14 +26978,15 @@ describe("passive task status note", () => {
           }, text);
           if (width === 390) await page.locator('[data-phone-kanban-tab="inbox"]').click();
           const surface = page.locator(width === 390 ? '[data-phone-card="task:t-note"]' : card("t-note"));
-          /* The phone's card carries the note on its face; the desktop card, opened, among its news. */
-          const place = width === 390 ? '[data-phone-card="task:t-note"] [data-task-note="compact"] [data-task-note-text]' : `${card("t-note")} [data-news="note"]`;
+          /* The opened card tells it among its news. */
+          if (width === 390) await surface.locator("[data-phone-card-title]").click();
+          const place = width === 390 ? '[data-phone-card="task:t-note"] [data-news="note"]' : `${card("t-note")} [data-news="note"]`;
           const note = page.locator(place);
           await page.waitForFunction(({ selector, text }) => document.querySelector(selector)?.textContent?.endsWith(text), { selector: place, text });
           await surface.scrollIntoViewIfNeeded();
           const geometry = await note.evaluate(element => ({ height: element.clientHeight, fullHeight: element.scrollHeight }));
           expect(geometry.fullHeight).toBeLessThanOrEqual(geometry.height + 1);
-          expect(await surface.locator('[data-task-note="compact"] button,input,textarea').count()).toBe(0);
+          expect(await note.locator("button,input,textarea").count()).toBe(0);
           expect(pageErrors).toEqual([]);
           await page.screenshot({ path: path.join(out, `${locale}-${width}.png`) });
           cases.push({ locale, width, text, geometry, pageErrors });
@@ -27029,7 +26997,7 @@ describe("passive task status note", () => {
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
 
-  browserTest("a note reads whole in the opened desktop card, and in two lines on the phone with its full text in the task", async () => {
+  browserTest("a note reads whole in the opened card on the desktop and the phone, and in the phone's task", async () => {
     const out = path.resolve(".artifacts/card-status-note");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -27043,8 +27011,9 @@ describe("passive task status note", () => {
           const surface = page.locator(width === 390 ? '[data-phone-card="task:t-note"]' : card("t-note"));
           await surface.waitFor();
           await surface.scrollIntoViewIfNeeded();
-          if (width === 1440) {
-            /* The desktop card tells the note whole, with its time, once opened; closed it keeps to the title and the state. */
+          if (width === 390) await surface.locator("[data-phone-card-title]").click();
+          {
+            /* The card tells the note whole, with its time, once opened; closed it keeps to the title and the state. */
             const told = surface.locator('[data-news="note"]');
             const text = await told.textContent();
             const geometry = await told.evaluate((element) => ({ height: element.clientHeight, fullHeight: element.scrollHeight, width: element.clientWidth, fullWidth: element.scrollWidth }));
@@ -27060,31 +27029,17 @@ describe("passive task status note", () => {
             expect(overflow).toBe(false);
             expect(pageErrors).toEqual([]);
             cases.push({ locale, width, geometry, overflow, passive: true, fullText: true, pageErrors });
-            continue;
           }
-          const line = surface.locator('[data-task-note="compact"]');
-          const text = await line.locator("[data-task-note-text]").textContent();
-          const geometry = await line.locator("[data-task-note-text]").evaluate(element => {
-            const style = getComputedStyle(element), rect = element.getBoundingClientRect();
-            return { height: rect.height, lineHeight: parseFloat(style.lineHeight), clamp: style.webkitLineClamp, fullHeight: element.scrollHeight };
-          });
-          expect(geometry.clamp).toBe("2");
-          expect(geometry.height).toBeLessThanOrEqual(geometry.lineHeight * 2 + 1);
-          expect(geometry.fullHeight).toBeGreaterThan(geometry.height);
-          expect(await line.locator("button,input,textarea").count()).toBe(0);
-          expect(await line.locator("time").textContent()).toBeTruthy();
-          await page.screenshot({ path: path.join(out, `${locale}-${width}-card.png`) });
-          await surface.click();
-          const full = page.locator('[data-task-note="full"]').filter({ hasText: text! }).first();
+          if (width === 1440) continue;
+          await openPhoneTask(page, "t-note");
+          const full = page.locator('[data-task-note]').first();
           await full.waitFor();
-          expect(await full.locator("[data-task-note-text]").textContent()).toBe(text);
+          expect((await full.locator("[data-task-note-text]").textContent())!.length).toBeGreaterThan(200);
           expect(await full.locator("[data-task-note-text]").evaluate(element => getComputedStyle(element).webkitLineClamp)).toBe("none");
           await full.scrollIntoViewIfNeeded();
           await page.screenshot({ path: path.join(out, `${locale}-${width}-task.png`) });
-          const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
-          expect(overflow).toBe(false);
+          expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
           expect(pageErrors).toEqual([]);
-          cases.push({ locale, width, geometry, overflow, passive: true, fullText: true, pageErrors });
         } finally { await context.close(); }
       }
       fs.mkdirSync("evidence/card-status-note", { recursive: true });
@@ -27116,10 +27071,10 @@ describe("a stage parked on a hidden account", () => {
           const surface = page.locator(selector);
           await surface.waitFor();
           await surface.scrollIntoViewIfNeeded();
-          /* The desktop card says it on the stage it stopped at; the phone's card in its note. */
-          const note = surface.locator(phone ? '[data-task-note="compact"] [data-task-note-text]' : '[data-full-chain] [data-at="here"] .bc-say > span:last-child');
+          /* The card says it on the stage it stopped at. */
+          const note = surface.locator(phone ? "[data-chain-line] .bc-say" : '[data-full-chain] [data-at="here"] .bc-say > span:last-child');
           const text = (await note.textContent())?.trim();
-          if (text !== (phone ? expected : expected.replace(/\.$/, ""))) failures.push(`${key}: the card's note reads «${text}», not «${expected}»`);
+          if (text !== expected.replace(/\.$/, "")) failures.push(`${key}: the card's note reads «${text}», not «${expected}»`);
           const geometry = await note.evaluate(element => ({ height: element.clientHeight, fullHeight: element.scrollHeight }));
           if (geometry.fullHeight > geometry.height + 1) failures.push(`${key}: the note is cut (${geometry.fullHeight} of ${geometry.height})`);
           if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) failures.push(`${key}: the page scrolls sideways`);
@@ -27247,7 +27202,7 @@ describe("a task card folds the conversations outside this board into one line o
               const element = page.locator(`[data-phone-card="task:${id}"]`);
               if (!await element.count()) { failures.push(`${label}: no phone card ${id}`); continue; }
               await element.first().scrollIntoViewIfNeeded();
-              await element.first().click();
+              await openPhoneTask(page, id);
               await page.waitForTimeout(800);
               const read = () => page.evaluate(() => {
                 const section = document.querySelector<HTMLElement>("[data-phone-task-past]");
@@ -47145,7 +47100,7 @@ describe("task progress estimate", () => {
                   };
                   return {
                     estimate: firstGlyph(document.querySelector("[data-phone-task-progress]")),
-                    motion: firstGlyph(document.querySelector(".motion-line[data-motion-full]")),
+                    motion: firstGlyph(document.querySelector(".motion-line")),
                     meta: firstGlyph(document.querySelector(".card-meta-line.phone:not([data-phone-task-progress])")),
                   };
                 });

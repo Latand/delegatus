@@ -5,11 +5,13 @@ import { useId, useState } from "react";
 
 import { WorkLinkRow } from "@/components/workLinks/WorkLinkChips";
 import { useWorkLinks, type WorkLinkTarget } from "@/components/workLinks/workLinksContext";
-import { cleanTitle } from "@/components/utils";
+import { intlLocale } from "@/components/activity/format";
+import { cleanTitle, fmtAgeSeconds } from "@/components/utils";
 import { useLocale } from "@/lib/i18n";
 import { workLinkUrl } from "@/lib/forge/workLinks";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { formatDue } from "@/lib/tasks/helpers";
+import type { BoardTask } from "@/lib/tasks/types";
 
 import { dayText } from "./cardFace";
 import { CardInlineText, type CardEditField } from "./CardInlineText";
@@ -66,6 +68,14 @@ export function CardTechnical(props: CardTechnicalProps) {
   );
 }
 
+/** A finding an agent reported again: how many times, and when last. */
+function FindingRecurrence({ finding, nowMs }: { finding: NonNullable<BoardTask["finding"]>; nowMs: number }) {
+  const { t, locale } = useLocale();
+  const seen = Date.parse(finding.lastSeenAt);
+  const date = new Date(seen).toLocaleString(intlLocale(locale), { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  return <p data-finding-recurrence="">{t("kanban.finding.count", { count: finding.count })} · {t("kanban.finding.lastSeen")} <time dateTime={finding.lastSeenAt} title={date}>{fmtAgeSeconds(Math.max(0, (nowMs - seen) / 1000))}</time></p>;
+}
+
 function TechnicalBody({ id, ...props }: { id: string } & CardTechnicalProps) {
   const { card, title, routine, progress, lead, editing, nowMs, onWorkLinks } = props;
   const { t, locale } = useLocale();
@@ -91,6 +101,7 @@ function TechnicalBody({ id, ...props }: { id: string } & CardTechnicalProps) {
     <div id={id} className="bc-technical-body">
       {progress ? <p data-technical-progress="">{progress}</p> : null}
       {line ? <p data-technical-line="">{line}</p> : null}
+      {task?.finding && task.finding.count > 1 ? <FindingRecurrence finding={task.finding} nowMs={nowMs} /> : null}
       {task?.summary && card.description && editing?.field !== "description" ? (
         <button type="button" className="bc-text" data-describe={card.id} aria-label={t("kanban.editDescription")} onClick={() => props.onStartEdit(card, "description")}>{card.description}</button>
       ) : null}

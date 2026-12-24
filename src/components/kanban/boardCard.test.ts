@@ -274,3 +274,10 @@ test("a card another machine runs says how that machine's lane stands, and works
   expect(say(row("completed"))!.doing).toBe("done");
   expect(say()).toBeNull();
 });
+
+test("a conversation no task holds says how its last turn ended, never that it has not started", () => {
+  const talk = (state: string) => faceOf(card([], { task: null, motion: { key: "not-started" }, members: [{ state, file: { path: "/fixture/talk.jsonl", mtime: NOW / 1000 - 2_220 }, working: false }] } as unknown as Partial<KanbanCard>));
+  expect([talk("stalled").doing, plain(talk("stalled").line)]).toEqual(["fail", "Stalled · 37m ago"]);
+  expect([talk("done").doing, plain(talk("done").line)]).toEqual(["idle", "Done · 37m ago"]);
+  expect(talk("killed").doing).toBe("fail");
+});

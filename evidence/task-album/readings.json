@@ -1,13 +1,10 @@
 {
   "readings": {
     "desktop-1440-en-card": {
-      "text": "73 new",
+      "text": "7 images",
       "fresh": "1",
-      "dot": true,
       "insideCard": true,
-      "overlapsFoot": false,
       "newText": "3 new",
-      "footLines": 1,
       "exportFresh": "0",
       "buttonsOnBoard": 2
     },
@@ -136,7 +133,7 @@
           26
         ],
         [
-          45,
+          47,
           27
         ],
         [
@@ -273,7 +270,7 @@
       "inView": true,
       "focused": true,
       "button": [
-        64,
+        65,
         44
       ]
     },
@@ -289,7 +286,7 @@
           44
         ],
         [
-          45,
+          47,
           44
         ],
         [
@@ -303,13 +300,10 @@
       ]
     },
     "desktop-1440-uk-card": {
-      "text": "73 нові",
+      "text": "7 зображень",
       "fresh": "1",
-      "dot": true,
       "insideCard": true,
-      "overlapsFoot": false,
       "newText": "3 нові",
-      "footLines": 1,
       "exportFresh": "0",
       "buttonsOnBoard": 2
     },
@@ -438,7 +432,7 @@
           26
         ],
         [
-          45,
+          47,
           27
         ],
         [
@@ -575,7 +569,7 @@
       "inView": true,
       "focused": true,
       "button": [
-        65,
+        66,
         44
       ]
     },
@@ -591,7 +585,7 @@
           44
         ],
         [
-          45,
+          47,
           44
         ],
         [

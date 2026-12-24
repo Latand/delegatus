@@ -120,6 +120,7 @@ One column at a time, the same card stood up in it (`PhoneCard.tsx` over
 | A lane's optional failed checks, merge note and links | The lane's row in the technical details; the task's row above holds every link, so a lane names its own only beside other lanes or when it has no pull request |
 | Conversations and the composer in the card | The large window, from a stage's name, the conversations link or "Ask" |
 | Attach a link, checks, review changes | The pipeline's menu in the technical details |
+| How often a finding was seen again, and when last | Technical details |
 | Description, agent notes | Technical details; editing the description is also in the card menu |
 | Progress estimate | A small bar beside the stage the task stands at, or beside the state line; its number, age and author are in the dot's facts. A finished chain keeps them only there. |
 | Status pill | The dot, with its facts on hover or focus |

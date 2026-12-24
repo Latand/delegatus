@@ -1269,7 +1269,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                 {/* A lane's question waiting on the operator, or their accepted
                     answer waiting for its launch (#5088), is the screen's status:
                     the card's own line says it, in place of the motion. */}
-                {answerHead ? <CardStateLine state={answerHead} nowMs={now * 1000} motion={null} /> : <TaskMotionLine motion={card.motion} working={card.working} nowMs={now * 1000} full taskTitle={card.holdTarget?.title} cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)}
+                {answerHead ? <CardStateLine state={answerHead} nowMs={now * 1000} motion={null} /> : <TaskMotionLine motion={card.motion} working={card.working} nowMs={now * 1000} taskTitle={card.holdTarget?.title} cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)}
                   onOpenTask={task?.hold?.kind === "task" && task.hold.ref ? () => nav.push({ kind: "task", id: task.hold!.ref! }) : undefined}
                   referenceUrl={task?.hold && ["pr", "issue"].includes(task.hold.kind)
                     ? taskLinks?.links.find(link => String(link.number) === task.hold!.ref && link.kind === task.hold!.kind)?.url
@@ -1371,7 +1371,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                   </button>
                 )}
 
-                <TaskStatusNote note={noteShownBesideSummary(task.note, task.summary)} nowMs={now * 1000} full />
+                <TaskStatusNote note={noteShownBesideSummary(task.note, task.summary)} nowMs={now * 1000} />
 
                 {/* The standing tick notice opens the panel that holds the setting it describes. */}
                 {tickNotice ? (

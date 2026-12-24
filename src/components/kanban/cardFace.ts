@@ -1,6 +1,8 @@
 import { browserZone, clockText, intlLocale } from "@/components/activity/format";
 import { accountWallText } from "@/components/rateLimit";
+import { mobileRowState } from "@/components/mobile/mobileBoardModel";
 import { humanizeDuration } from "@/components/turnDuration";
+import { fmtAgeWith } from "@/components/utils";
 import { laneMergeWord, mergeReasonText, pendingCheckNames, pipelineReason } from "@/components/pipelines/pipelineBlockModel";
 import { laneQuestion } from "@/components/pipelines/laneQuestion";
 import { attemptStateLabel, stageNames } from "@/components/pipelines/pipelineModel";
@@ -11,6 +13,7 @@ import type { LaneStopKind } from "@/lib/pipelines/laneStop";
 import { latestAttempt } from "@/lib/pipelines/stageChip";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { formatDue, isOverdue } from "@/lib/tasks/helpers";
+import type { FileEntry } from "@/lib/types";
 
 import { cardStatePopover, cardStateText, clearedWho, laneState, laneStopWhy, type CardState, type LaneState } from "./cardState";
 import type { KanbanCard } from "./kanbanModel";
@@ -231,8 +234,20 @@ function laneSpeaks(card: FaceInput, state: CardState | null, lane: LaneState): 
   return key === "done" && lane.owner === "done";
 }
 
+const TALK_WORDS = { killed: "mobile2.board.killedAge", stalled: "mobile2.board.stalled", returned: "mobile2.board.returned", done: "mobile2.board.done" } as const;
+
+/** A conversation no task holds that is not at work: it ran, so its own last turn says how it stands. */
+function restingTalk(card: FaceInput): { file: FileEntry; state: keyof typeof TALK_WORDS } | null {
+  const { key, reason } = card.motion;
+  const member = card.members?.[0];
+  if (card.task || card.pipelines.length || reason || !member || (key !== "not-started" && key !== "stopped")) return null;
+  return member.state in TALK_WORDS ? { file: member.file, state: member.state as keyof typeof TALK_WORDS } : null;
+}
+
 function motionDoing(card: FaceInput): CardDoing {
   const { key, reason } = card.motion;
+  const talk = restingTalk(card);
+  if (talk) return talk.state === "killed" || talk.state === "stalled" ? "fail" : "idle";
   if (key === "needs-you") return "ask";
   if (key === "working") return "run";
   if (key === "done") return "done";
@@ -251,6 +266,8 @@ function motionWords(words: FaceWords, card: FaceInput): string {
   /* An account's limit lifts by its own clock, so the card says when. */
   const wall = card.members?.find((member) => member.file.rateLimit)?.file.rateLimit;
   if (wall && (key === "stopped" || key === "not-started") && !card.motion.reason) return accountWallText(t, { account: wall.accountId ?? null, resetAt: wall.resetAt ?? null }, nowMs / 1000);
+  const talk = restingTalk(card);
+  if (talk) return t(TALK_WORDS[talk.state], { age: fmtAgeWith(t, mobileRowState(talk.file, nowMs / 1000).seconds ?? 0) });
   if (key === "not-started") return t("boardCard.notStarted");
   const target = card.holdTarget?.title;
   const label = motionLabel(t, locale, card.motion, card.working, target);
@@ -269,7 +286,7 @@ export function overdueText(words: FaceWords, task: FaceInput["task"]): string |
 
 /** The state in its owner's tone, for a card whose state is not its lane's. */
 function ownDoing(card: FaceInput, state: CardState | null): CardDoing {
-  if (!state) return "idle";
+  if (!state) return restingTalk(card) ? motionDoing(card) : "idle";
   if (state.subject.kind === "motion") return motionDoing(card);
   if (state.owner === "you") return "ask";
   if (state.subject.kind === "fault") return "fail";

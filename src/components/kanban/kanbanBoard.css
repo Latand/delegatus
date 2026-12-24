@@ -1742,9 +1742,6 @@
 :is(.kb, [data-phone-kanban]) .remote-agent-asof { grid-column: 2 / -1; }
 .kb .remote-unbound { padding: 4px 10px; }
 
-/* Task motion stays visible when card contents fold. */
-.motion-line { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-height: 2lh; overflow: hidden; }
-.motion-line[data-motion-full] { display: block; -webkit-line-clamp: unset; max-height: none; overflow: visible; }
 .motion-line a { text-decoration: underline; }
 .motion-line button { display: inline; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: inherit; }
 
@@ -1754,18 +1751,6 @@
 .hold-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .hold-actions button { padding: 6px 8px; border: 1px solid var(--color-border); border-radius: 4px; }
 @media (pointer: coarse) { .hold-editor input, .hold-editor select, .hold-actions button { min-height: 44px; } }
-/* Keyboard focus and an open reader expose the full note. Pointer focus keeps
-   the compact note; a note already expanded by the keyboard holds its geometry
-   until the pointer click has landed, even on a neighbouring card. */
-.kb .card [data-task-note="full"] { display: none; }
-.kb .card:not(.folded):has(:focus-visible) [data-task-note="full"],
-.kb .card:not(.folded):focus-visible [data-task-note="full"],
-.kb .card:not(.folded)[data-note-pointer-full] [data-task-note="full"],
-.kb .card:not(.folded).has-reader [data-task-note="full"] { display: flex; }
-.kb .card:not(.folded):has(:focus-visible) [data-task-note="compact"],
-.kb .card:not(.folded):focus-visible [data-task-note="compact"],
-.kb .card:not(.folded)[data-note-pointer-full] [data-task-note="compact"],
-.kb .card:not(.folded).has-reader [data-task-note="compact"] { display: none; }
 
 /* The orchestrator's wires (docs/design/orchestrator-arrows.md, Variant 2): a
    layer that exists only for a while after the seat acted on a card
