@@ -118,7 +118,7 @@ landing stops. Check the outcome of any existing batch PR, then use a fresh
 
 `build` fetches fresh main and each listed PR, checks its open/non-draft/main
 base and reviewed head, and allocates a temporary worktree on a unique
-`merge-batch/…` branch. It leaves the caller's checkout untouched. In list
+`batch/<uuid>` branch. It leaves the caller's checkout untouched. In list
 order, it squash-applies each PR as one commit. A conflict or a different
 stable patch-id from a binary, zero-context diff defers that PR for the entire
 pass, including rebuilds. The commit contains the title, PR number, first
@@ -185,12 +185,13 @@ and closes each still-unchanged original with its landed SHA and batch URL.
 
 A merger stage pushes under the stage Git guard
 (`src/lib/git/stageAttemptGuard.ts`), which otherwise admits only the lane's
-own history. A push to `merge-batch/…` passes when all of this holds:
+own history. A push to `batch/<uuid>`, or to a `merge-batch/…` branch of an
+earlier run, passes when all of this holds:
 
 * The attempt holds a gate receipt for that exact tip. `gate --local` writes
   it when every check passes. A main-only refresh writes one for the rebuilt
   tip if the tip it replaces had one.
-* The branch is the `merge-batch/<uuid>` the receipt names, on the lane's own
+* The branch is the `batch/<uuid>` (or earlier `merge-batch/<uuid>`) the receipt names, on the lane's own
   repository.
 * `origin` still reports the receipt's main and every member's PR head.
 * The tip is one commit per member on that main, each created in this attempt,

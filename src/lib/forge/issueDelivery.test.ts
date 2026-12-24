@@ -302,9 +302,13 @@ test("partial note omits a title refused by the publication inspector", async ()
   f.primary.title = "Widget ".repeat(20); await f.sweep();
   expect(f.comments[0]?.body).toBe("Part of this issue landed in #3909.");
 });
-test.each(["cached", "receipt"])("batch %s closes both carried lanes, naming the batch", async kind => {
+test.each([
+  ["cached", "merge-batch/widgets"],
+  ["cached", "batch/11111111-1111-1111-1111-111111111111"],
+  ["receipt", "merge-batch/widgets"],
+] as const)("batch %s on %s closes both carried lanes, naming the batch", async (kind, branch) => {
   const f = fixture([lane("first", 3909), lane("second", 3910)]); f.lanes[1]!.workLinks = [link(3902)];
-  f.primary.number = 4000; f.primary.head.ref = "merge-batch/widgets"; f.primary.title = "Merge batch: #3909, #3910";
+  f.primary.number = 4000; f.primary.head.ref = branch; f.primary.title = "Merge batch: #3909, #3910";
   if (kind === "cached") {
     for (const p of f.lanes) { delete p.merge; cached(f, p.delivery!.target.pr!, "closed"); }
     cached(f, 4000, "merged", f.primary.title, f.primary.head.ref);

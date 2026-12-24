@@ -1781,10 +1781,10 @@ test.each(["merge-batch", "review-export", "attribution"])("with the foreign opt
   expect(fs.existsSync(dir)).toBe(false);
 });
 
-function mergerBatch() {
+function mergerBatch(prefix = "merge-batch") {
   const root = repository();
   const run = path.join(caseDir, "tmp/llv-merger-run");
-  const branch = "merge-batch/11111111-1111-1111-1111-111111111111";
+  const branch = `${prefix}/11111111-1111-1111-1111-111111111111`;
   const { dir, tip } = lane(root, path.join(run, "merge-batch-fixture/checkout"), branch);
   const file = path.join(run, "merge-batch.json");
   const base = git(["rev-parse", "main"], root);
@@ -1819,8 +1819,8 @@ test("a merged batch keeps its checkout and branch for four days, including 25 m
   expect(branchExists(batch.root, batch.branch)).toBe(true);
 });
 
-test("landed merger state protects deferred resolve work without a process in its checkout", async () => {
-  const batch = mergerBatch();
+test.each(["merge-batch", "batch"])("landed %s state protects deferred resolve work without a process in its checkout", async prefix => {
+  const batch = mergerBatch(prefix);
   const old = await sweepMergedWorktrees({ ...batch.options, now: () => RETAIN_NOW - FINISHED_WORKTREE_RETENTION_MS });
   batch.save();
   const active = await sweepMergedWorktrees({ ...batch.options, previous: old });
@@ -3413,8 +3413,11 @@ test.each(["checkout", "git-file", "bare", "damaged-bare"].flatMap(kind => ["ini
 });
 
 
-for (const version of [1, 3]) test(`a settled supported merger state version ${version} releases after retention`, async () => {
-  const batch = mergerBatch();
+test.each([
+  ["merge-batch", 1], ["merge-batch", 3],
+  ["batch", 1], ["batch", 3],
+] as const)("a settled %s state version %i releases after retention", async (prefix, version) => {
+  const batch = mergerBatch(prefix);
   batch.state.rows[1]!.status = "needs-review";
   fs.writeFileSync(batch.file, JSON.stringify({ ...batch.state, version }));
   if (version === 3) {
