@@ -12,6 +12,7 @@ import { ENGINE_MODELS } from "@/lib/agent/models";
 import { dateTimeFormatter } from "@/lib/dateTimeFormatter";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
 
+import { nativeSubagentsLabel, NativeSubagentsPopover, useNativeSubagents, workingSubagentEngines, type AgentRef } from "./NativeSubagents";
 import { COMPACT_SUFFIX, clearOf, coversNothingForbidden, inGap, rankSpendPlacement, scrollOffsets, scrollersOf, settleSpendPlacement, spendCandidates, spendGaps, spendRanker, windowTextScanner, type Box, type SpendGap, type SpendKind, type SpendRanker, type WindowTextBoxes } from "./spendPopoverPlacement";
 import { useTaskSpend } from "./taskSpendSummaries";
 
@@ -58,12 +59,21 @@ export function taskSpendAria(t: TFunction, summary: TaskSpendSummary, locale: L
   return t("taskSpend.aria", { parts: parts.join(", ") });
 }
 
-function Marks({ summary }: { summary: TaskSpendSummary }) {
+const NO_ENGINES: ReadonlySet<string> = new Set();
+const NO_AGENTS: readonly AgentRef[] = [];
+
+/** One mark per engine with its tokens. An engine whose subagents are there before any of its tokens are counted shows its mark alone; one with subagents at work wears the working dot. */
+function Marks({ summary, engines = NO_ENGINES, working = NO_ENGINES }: { summary: TaskSpendSummary | null; engines?: ReadonlySet<string>; working?: ReadonlySet<string> }) {
   const { locale } = useLocale();
-  return summary.providers.map(provider => (
-    <span key={provider.engine} className="spend-p" data-engine={provider.engine}>
-      <EngineMark engine={provider.engine} size={12} />
-      <span className="spend-n">{compact(provider.tokens, locale)}</span>
+  const counted = summary?.providers ?? [];
+  const marks: { engine: string; tokens: number | null }[] = [
+    ...counted.map(provider => ({ engine: provider.engine, tokens: provider.tokens })),
+    ...[...engines].filter(engine => !counted.some(provider => provider.engine === engine)).map(engine => ({ engine, tokens: null })),
+  ];
+  return marks.map(mark => (
+    <span key={mark.engine} className="spend-p" data-engine={mark.engine} data-working={working.has(mark.engine) ? "" : undefined}>
+      <EngineMark engine={mark.engine} size={12} />
+      {mark.tokens === null ? null : <span className="spend-n">{compact(mark.tokens, locale)}</span>}
     </span>
   ));
 }
@@ -143,10 +153,19 @@ function SpendLines({ summary }: { summary: TaskSpendSummary }) {
  * the popover by mouse hover, keyboard focus or tap, as the state dot does; on the phone's
  * card face, which is one button, they are passive and the task screen lists
  * the numbers. A task with no counted work draws nothing.
+ *
+ * `agents` are the conversations the card holds. When one of them started
+ * subagents with its engine's own tool, a press opens their list with the same
+ * numbers under it, and the hover bubble says so.
  */
-export function TaskSpendMarks({ taskId, interactive }: { taskId: string; interactive: boolean }) {
+export function TaskSpendMarks({ taskId, interactive, agents = NO_AGENTS }: { taskId: string | null; interactive: boolean; agents?: readonly AgentRef[] }) {
   const { t, locale } = useLocale();
-  const summary = useTaskSpend(taskId);
+  const counted = useTaskSpend(taskId);
+  const summary = counted?.providers.length ? counted : null;
+  const families = useNativeSubagents(agents);
+  const [list, setList] = useState<HTMLElement | null>(null);
+  /** Set while the closing list hands focus back: the bubble does not answer that focus. */
+  const returning = useRef(false);
   const ref = useRef<HTMLSpanElement>(null);
   const pressed = useRef(false);
   const kind = useRef<SpendKind | null>(null);
@@ -170,7 +189,7 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
   /** A pointer event at the spot where the mouse came in: the browser's report of content moving under it, not a movement of the mouse. */
   const standing = (event: { clientX: number; clientY: number }) => atPosition(pointerAt.current, event);
   const hover = (event: React.PointerEvent) => {
-    if (event.pointerType !== "mouse" || open) return;
+    if (event.pointerType !== "mouse" || open || list) return;
     deferredHover.current = atPosition(displacedHover, event);
     if (deferredHover.current) return;
     pointerAt.current = { x: event.clientX, y: event.clientY };
@@ -201,8 +220,14 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
       searching.current = false;
     };
   }, [open]);
-  if (!summary?.providers.length) return null;
-  const label = taskSpendAria(t, summary, locale);
+  if (!summary && !families.length) return null;
+  const subagents = families.length ? nativeSubagentsLabel(t, families) : null;
+  const label = [summary ? taskSpendAria(t, summary, locale) : null, subagents].filter(Boolean).join(". ");
+  const toggle = () => {
+    if (!subagents) { setOpen((value) => !value); return; }
+    setOpen(false);
+    setList((current) => (current ? null : ref.current));
+  };
   /** Where the bubble opens on a board card; null off the board, where the bubble's own placement above or below the marks stands. */
   const placeOnCard = (bubble: HTMLElement): BubblePosition | null | typeof PLACEMENT_PENDING => {
     const card = ref.current?.closest<HTMLElement>("[data-kanban-card]");
@@ -218,7 +243,7 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
         viewport: { width: window.innerWidth, height: window.innerHeight }, card: card.getBoundingClientRect(), anchor,
         bounds: board, avoid: seat.filter(box => box.bottom <= anchor.top + 1 || box.top >= anchor.bottom - 1),
         /* Two providers can stand side by side; one has nothing to rearrange. */
-        compactable: summary.providers.length > 1, gaps: fitted,
+        compactable: (summary?.providers.length ?? 0) > 1, gaps: fitted,
       };
       const sizeAt = (maxWidth: number, compact = false) => {
         const key = `${compact ? 1 : 0}:${maxWidth}`;
@@ -391,44 +416,71 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
     return { left: chosen.left, top: chosen.top, maxWidth: Math.max(chosen.maxWidth, chosen.width), width: widened, minHeight: taller };
   };
   if (!interactive) return <span className="spend" data-spend={taskId} aria-hidden><Marks summary={summary} /></span>;
+  const engines = new Set(families.map(family => family.engine));
   return (
-    <span
-      ref={ref}
-      className="spend"
-      data-spend={taskId}
-      role="button"
-      tabIndex={0}
-      aria-label={label}
-      aria-expanded={open}
-      aria-describedby={open ? bubbleId : undefined}
-      /* A mouse opens it by hovering, and its first click keeps what the hover opened; a tap focuses and clicks it, so only the click toggles it. */
-      onPointerEnter={hover}
-      onPointerMove={(event) => { if (deferredHover.current) hover(event); }}
-      onPointerLeave={(event) => { if (event.pointerType === "mouse" && !(scrolled.current && standing(event))) setOpen(false); }}
-      onPointerDown={() => { deferredHover.current = false; pressed.current = true; }}
-      onFocus={() => { if (!pressed.current) setOpen(true); }}
-      onBlur={() => { pressed.current = false; setOpen(false); }}
-      onClick={(event) => {
-        event.stopPropagation();
-        pressed.current = false;
-        if (hoverOpened.current) { hoverOpened.current = false; setOpen(true); } else setOpen((value) => !value);
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") { event.stopPropagation(); setOpen(false); }
-        else if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); setOpen((value) => !value); }
-      }}
-    >
-      <Marks summary={summary} />
-      {open ? (
-        <TooltipBubble id={bubbleId} anchorRef={ref} side="top" align="right" className="card-state-pop spend-pop"
-          place={(bubble) => timedPlacement(() => placeOnCard(bubble))}>
-          <span data-spend-pop={taskId}>
-            <span className="pop-title"><SpendTitle summary={summary} /></span>
-            <SpendLines summary={summary} />
-          </span>
-        </TooltipBubble>
+    <>
+      <span
+        ref={ref}
+        className="spend"
+        data-spend={taskId ?? ""}
+        data-native-subagents={subagents ? families.reduce((sum, family) => sum + family.subagents.length, 0) : undefined}
+        role="button"
+        tabIndex={0}
+        aria-label={label}
+        aria-haspopup={subagents ? "dialog" : undefined}
+        aria-expanded={subagents ? list !== null : open}
+        aria-describedby={open ? bubbleId : undefined}
+        /* A mouse opens it by hovering, and its first click keeps what the hover opened; a tap focuses and clicks it, so only the click toggles it. */
+        onPointerEnter={hover}
+        onPointerMove={(event) => { if (deferredHover.current) hover(event); }}
+        onPointerLeave={(event) => { if (event.pointerType === "mouse" && !(scrolled.current && standing(event))) setOpen(false); }}
+        onPointerDown={() => { deferredHover.current = false; pressed.current = true; }}
+        /* A window opened from the list hands focus back when it closes; after a mouse click that is not the keyboard's arrival, so no bubble answers it. */
+        onFocus={(event) => { if (!pressed.current && !returning.current && !(subagents && !event.currentTarget.matches(":focus-visible"))) setOpen(true); }}
+        onBlur={() => { pressed.current = false; setOpen(false); }}
+        onClick={(event) => {
+          event.stopPropagation();
+          pressed.current = false;
+          if (subagents) toggle();
+          else if (hoverOpened.current) { hoverOpened.current = false; setOpen(true); } else setOpen((value) => !value);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") { event.stopPropagation(); setOpen(false); }
+          else if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); toggle(); }
+        }}
+      >
+        <Marks summary={summary} engines={engines} working={workingSubagentEngines(families)} />
+        {open ? (
+          <TooltipBubble id={bubbleId} anchorRef={ref} side="top" align="right" className="card-state-pop spend-pop"
+            place={(bubble) => timedPlacement(() => placeOnCard(bubble))}>
+            <span data-spend-pop={taskId ?? ""}>
+              {summary ? <><span className="pop-title"><SpendTitle summary={summary} /></span><SpendLines summary={summary} /></> : null}
+              {subagents ? <span className="pop-note" data-native-subagents-hint="">{t("nativeSubagents.hint", { label: subagents })}</span> : null}
+            </span>
+          </TooltipBubble>
+        ) : null}
+      </span>
+      {list && subagents ? (
+        <NativeSubagentsPopover
+          anchor={list}
+          families={families}
+          onClose={(refocus) => {
+            setList(null);
+            if (!refocus || !list.isConnected) return;
+            returning.current = true;
+            list.focus();
+            returning.current = false;
+          }}
+        >
+          {summary ? (
+            <div className="spend-pop" data-spend-pop={taskId ?? ""}>
+              <span className="pop-title"><SpendTitle summary={summary} /></span>
+              <SpendLines summary={summary} />
+            </div>
+          ) : null}
+        </NativeSubagentsPopover>
       ) : null}
-    </span>
+    </>
   );
 }
 

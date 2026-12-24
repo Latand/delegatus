@@ -1,7 +1,7 @@
-import { conversationIdentity } from "@/lib/accounts/identity";
+import { conversationIdentity, isArchivedPredecessor } from "@/lib/accounts/identity";
 import type { Engine, FileEntry } from "@/lib/types";
 
-import { badgeState, currentGenerationChildrenOf, type SubagentBadgeState } from "./subagentTray";
+import { badgeState, childrenByConversation, currentGenerationChildrenOf, isEngineNativeChild, type SubagentBadgeState } from "./subagentTray";
 
 export type { SubagentBadgeState } from "./subagentTray";
 
@@ -30,22 +30,10 @@ function spawnTime(entry: FileEntry): number {
   return Number.isFinite(started) ? started : entry.mtime * 1_000;
 }
 
-/**
- * Direct spawned children of one stable conversation, ordered for bottom-up
- * display. `exclude` drops any child already placed on another surface — a tray
- * member folded into the parent card must not also enumerate as a promoted
- * badge (issue #142: a card renders in exactly one place). `now` is epoch
- * SECONDS: chip state is a function of transcript freshness, so it moves with
- * the clock and not only with the next scan (issue #669).
- */
-export function subagentsOf(
-  conversationId: string,
-  entries: readonly FileEntry[],
-  exclude: ReadonlySet<string> = new Set(),
-  now = 0,
-): SubagentBadge[] {
-  return currentGenerationChildrenOf(conversationId, entries)
-    .filter((entry) => !exclude.has(entry.path) && !exclude.has(conversationIdentity(entry)))
+/** Children in the order every list shows them: working first, then a silent
+    host, then the finished, each by when it was started. */
+function badgesOf(children: readonly FileEntry[], now: number): SubagentBadge[] {
+  return children
     .map((entry) => ({ entry, state: badgeState(entry, now) }))
     .sort((left, right) =>
       activeRank(left.state) - activeRank(right.state)
@@ -63,4 +51,59 @@ export function subagentsOf(
         avatarSeed: id,
       };
     });
+}
+
+/**
+ * Direct spawned children of one stable conversation, ordered for bottom-up
+ * display. `exclude` drops any child already placed on another surface — a tray
+ * member folded into the parent card must not also enumerate as a promoted
+ * badge (issue #142: a card renders in exactly one place). `now` is epoch
+ * SECONDS: chip state is a function of transcript freshness, so it moves with
+ * the clock and not only with the next scan (issue #669).
+ */
+export function subagentsOf(
+  conversationId: string,
+  entries: readonly FileEntry[],
+  exclude: ReadonlySet<string> = new Set(),
+  now = 0,
+): SubagentBadge[] {
+  return badgesOf(currentGenerationChildrenOf(conversationId, entries)
+    .filter((entry) => !exclude.has(entry.path) && !exclude.has(conversationIdentity(entry))), now);
+}
+
+/** One conversation that started subagents with its engine's own tool. */
+export interface NativeSubagentFamily {
+  /** The parent conversation's identity. */
+  id: string;
+  /** Its title, or null when its transcript is outside the scan. */
+  title: string | null;
+  engine: Engine;
+  subagents: readonly SubagentBadge[];
+}
+
+/**
+ * Every conversation of the scan that has engine-native subagents, by its
+ * identity. The rows are {@link subagentsOf}'s, narrowed to what the engine
+ * itself started: a worker launched through Delegatus is a conversation with a
+ * card of its own and is not one of these.
+ */
+export function nativeSubagentFamilies(entries: readonly FileEntry[], now = 0): Map<string, NativeSubagentFamily> {
+  const children = childrenByConversation(entries, isEngineNativeChild);
+  const parents = new Map<string, FileEntry>();
+  if (children.size) {
+    for (const entry of entries) {
+      const id = conversationIdentity(entry);
+      if (children.has(id) && (!parents.has(id) || !isArchivedPredecessor(entry))) parents.set(id, entry);
+    }
+  }
+  return new Map([...children].map(([id, list]) => {
+    const parent = parents.get(id);
+    const subagents = badgesOf(list, now);
+    return [id, { id, title: parent?.title ?? null, engine: parent?.engine ?? subagents[0]!.engine, subagents }];
+  }));
+}
+
+/** Whether a subagent is doing something now, by the state its row shows. */
+export function subagentIsWorking(state: SubagentBadgeState): boolean {
+  return state === "running" || state === "live";
 }

@@ -9,7 +9,7 @@ import { forEachCooperatively, mapCooperatively } from "../cooperative";
 import { sessionProjectProjection } from "../session/titleProjection";
 import { scheduleTranscriptIndex, type TranscriptIndexFeed } from "../search/transcriptFeed";
 import { conversationSearchProjection } from "./conversationSearchProjection";
-import { isClaudeWorkflowBookkeeping } from "./claudeNative";
+import { claudeSessionIdFromName, claudeSubagentLineage, isClaudeWorkflowBookkeeping } from "./claudeNative";
 import { codexThreadIdFromPath, nativeCodexParentThreadId } from "./codexNative";
 import { isOpenclawTranscript } from "./openclawNative";
 import { isAntigravityTranscriptPath } from "./antigravityNative";
@@ -117,7 +117,7 @@ async function walkPaths(
   return complete;
 }
 
-async function hydrateRawPath(entry: RawPath, roots: Roots): Promise<Discovery> {
+async function hydrateRawPath(entry: RawPath, tasksRoot: string, claudeRoots: readonly string[]): Promise<Discovery> {
   const pathname = entry.path;
   let st: fs.Stats;
   try {
@@ -128,21 +128,25 @@ async function hydrateRawPath(entry: RawPath, roots: Roots): Promise<Discovery> 
   // Workflow bookkeeping (journal.jsonl event logs, *.meta.json sidecars) lives
   // under a parent session's subagents/ tree but is never a conversation
   // (issue #339). Drop it before it can surface as a phantom card.
-  if (entry.rootName === "claude-projects" && isClaudeWorkflowBookkeeping(path.relative(roots["claude-projects"], pathname))) {
+  if (entry.rootName === "claude-projects" && isClaudeWorkflowBookkeeping(path.relative(entry.root, pathname))) {
     return { raw: [], complete: true };
   }
-  const isTask = entry.rootName === "claude-tasks" ? taskParts(roots["claude-tasks"], pathname) : null;
+  const isTask = entry.rootName === "claude-tasks" ? taskParts(tasksRoot, pathname) : null;
   if (entry.rootName === "claude-tasks" && !isTask) return { raw: [], complete: true };
   if (st.size === 0 && !isTask) return { raw: [], complete: true };
   if (isTask) {
     const [slug, sid, tid] = isTask;
-    const twin = path.join(roots["claude-projects"], slug, sid, "subagents", "agent-" + tid + ".jsonl");
-    try {
-      await fs.promises.access(twin);
-      return { raw: [], complete: true };
-    } catch (error) {
-      if (!isMissing(error)) {
-        return { raw: [], complete: discoveryFailure("access task-output twin", twin, error) };
+    /* A task whose subagent wrote a transcript is that transcript, whichever
+       account's home holds it. */
+    for (const claudeRoot of claudeRoots) {
+      const twin = path.join(claudeRoot, slug, sid, "subagents", "agent-" + tid + ".jsonl");
+      try {
+        await fs.promises.access(twin);
+        return { raw: [], complete: true };
+      } catch (error) {
+        if (!isMissing(error)) {
+          return { raw: [], complete: discoveryFailure("access task-output twin", twin, error) };
+        }
       }
     }
   }
@@ -222,11 +226,12 @@ async function discoverRaw(
   includeOpenCode: boolean,
   onResourcePaths?: (paths: RawPath[]) => void,
 ): Promise<Discovery> {
-  const staticRoots = Array.isArray(roots) ? ROOTS : roots;
+  const tasksRoot = (Array.isArray(roots) ? ROOTS : roots)["claude-tasks"];
+  const claudeRoots = rootEntries(roots).flatMap(([rootName, root]) => (rootName === "claude-projects" ? [root] : []));
   const raw: RawEntry[] = [];
   let complete = true;
   const hydrate = async (batch: RawPath[]) => {
-    const results = await Promise.all(batch.map(entry => hydrateRawPath(entry, staticRoots)));
+    const results = await Promise.all(batch.map(entry => hydrateRawPath(entry, tasksRoot, claudeRoots)));
     for (const result of results) {
       if (!result.complete) complete = false;
       raw.push(...result.raw);
@@ -457,6 +462,104 @@ async function canonicalProjectCatalog(
   };
 }
 
+/** Finished subagents one parent brings into the window beside it, newest
+    first, and the most a whole scan adds for them. */
+const NATIVE_CHILDREN_PER_PARENT = 40;
+const NATIVE_CHILDREN_PER_SCAN = 400;
+
+/**
+ * Keeps an engine-native family together across the scheme window.
+ *
+ * The window ranks transcripts by recency, so it can hold a subagent whose
+ * parent was elided, or a parent whose finished subagents were. The first
+ * would draw a subagent with no conversation to stand under, the second would
+ * lose the only way to its transcript. Both ride along, children within a
+ * bound. A parent is matched by its native session id, which is the one part of
+ * its path an account switch keeps, and a Codex fork also answers for the
+ * threads it was forked from.
+ */
+function nativeFamilies(
+  raw: readonly RawEntry[],
+  rawByCodexThread: ReadonlyMap<string, RawEntry>,
+  summaryByPath: ReadonlyMap<string, ParsedFileSummary> | undefined,
+  demoted: ReadonlySet<string> | undefined,
+): (selected: RawEntry[], paths: Set<string>) => Promise<void> {
+  const sessionsById = new Map<string, RawEntry>();
+  const childrenByParent = new Map<string, RawEntry[]>();
+  const taken = new Map<string, number>();
+  let total = 0;
+  let indexed = false;
+  /* `path.relative` for the whole corpus, without resolving both paths each time. */
+  const nameOf = (entry: RawEntry) => entry.path.startsWith(entry.root + path.sep)
+    ? entry.path.slice(entry.root.length + path.sep.length) : path.relative(entry.root, entry.path);
+  const parentKeyOf = (entry: RawEntry, readHeader: boolean): string | null => {
+    if (entry.rootName === "claude-projects") {
+      if (!entry.path.includes(`${path.sep}subagents${path.sep}`)) return null;
+      const lineage = claudeSubagentLineage(nameOf(entry));
+      return lineage ? `claude:${lineage.parentSessionId}` : null;
+    }
+    if (entry.rootName !== "codex-sessions" || !entry.path.endsWith(".jsonl")) return null;
+    const persisted = summaryByPath?.get(entry.path)?.nativeParentThreadId;
+    const parentThreadId = persisted === undefined && readHeader
+      ? nativeCodexParentThreadId(entry.path, entry.st.size, entry.st.mtimeMs)
+      : persisted;
+    return parentThreadId ? `codex:${parentThreadId}` : null;
+  };
+  const ownKeysOf = (entry: RawEntry): string[] => {
+    if (entry.rootName === "claude-projects") {
+      const sid = claudeSessionIdFromName(nameOf(entry));
+      return sid ? [`claude:${sid}`] : [];
+    }
+    if (entry.rootName !== "codex-sessions") return [];
+    const keys: string[] = [];
+    let threadId = codexThreadIdFromPath(entry.path);
+    while (threadId && !keys.includes(`codex:${threadId}`)) {
+      keys.push(`codex:${threadId}`);
+      const generation = rawByCodexThread.get(threadId);
+      threadId = generation ? summaryByPath?.get(generation.path)?.nativeForkSourceThreadId ?? null : null;
+    }
+    return keys;
+  };
+  return async (selected, paths) => {
+    if (!indexed) {
+      indexed = true;
+      await forEachCooperatively(raw, (entry) => {
+        if (entry.rootName === "claude-projects") {
+          for (const key of ownKeysOf(entry)) if (!sessionsById.has(key)) sessionsById.set(key, entry);
+        }
+        /* The whole corpus is indexed from cached headers alone. */
+        const key = parentKeyOf(entry, false);
+        if (!key || demoted?.has(entry.path)) return;
+        const children = childrenByParent.get(key);
+        if (children) children.push(entry);
+        else childrenByParent.set(key, [entry]);
+      });
+    }
+    const include = (entry: RawEntry) => {
+      paths.add(entry.path);
+      selected.push(entry);
+    };
+    /* Entries pushed here are visited in the same pass, so a grandparent and a
+       subagent's own subagents follow without another walk. */
+    await forEachCooperatively(selected, (entry) => {
+      const parentKey = parentKeyOf(entry, true);
+      const parent = parentKey
+        ? parentKey.startsWith("codex:") ? rawByCodexThread.get(parentKey.slice("codex:".length)) : sessionsById.get(parentKey)
+        : undefined;
+      if (parent && !paths.has(parent.path)) include(parent);
+      for (const key of ownKeysOf(entry)) {
+        for (const child of childrenByParent.get(key) ?? []) {
+          if (total >= NATIVE_CHILDREN_PER_SCAN || (taken.get(key) ?? 0) >= NATIVE_CHILDREN_PER_PARENT) break;
+          if (paths.has(child.path)) continue;
+          taken.set(key, (taken.get(key) ?? 0) + 1);
+          total += 1;
+          include(child);
+        }
+      }
+    });
+  };
+}
+
 async function entriesFromRaw(
   raw: RawEntry[],
   projectByPath?: ReadonlyMap<string, string>,
@@ -493,23 +596,10 @@ async function entriesFromRaw(
     selected = cappedEntries(ranked, projectByPath ?? new Map(), hosted);
   }
   const selectedPaths = new Set(selected.map((entry) => entry.path));
+  const includeFamilies = nativeFamilies(raw, rawByCodexThread, summaryByPath, demoted);
+  await includeFamilies(selected, selectedPaths);
   const globalPaths = pin?.size ? new Set(selectedPaths) : undefined;
   const rawByPath = pin?.size ? new Map(raw.map((entry) => [entry.path, entry] as const)) : null;
-  const includeNativeParents = async (entries: RawEntry[], paths: Set<string>) => {
-    await forEachCooperatively(entries, (entry) => {
-      if (entry.rootName !== "codex-sessions" || !entry.path.endsWith(".jsonl")) return;
-      const persistedParent = summaryByPath?.get(entry.path)?.nativeParentThreadId;
-      const parentThreadId = persistedParent === undefined
-        ? nativeCodexParentThreadId(entry.path, entry.st.size, entry.st.mtimeMs)
-        : persistedParent;
-      const parent = parentThreadId ? rawByCodexThread.get(parentThreadId) : undefined;
-      if (parent && !paths.has(parent.path)) {
-        paths.add(parent.path);
-        entries.push(parent);
-      }
-    });
-  };
-  if (globalPaths) await includeNativeParents([...selected], globalPaths);
   /* Deep-link targets ride along even when demotion or the cap excluded
      them: the client needs the requested entry and its current generation in
      one payload to resolve the conversation id and redirect the link. */
@@ -521,7 +611,7 @@ async function entriesFromRaw(
       selected.push(pinned);
     }
   }
-  await includeNativeParents(selected, selectedPaths);
+  if (globalPaths && selectedPaths.size > globalPaths.size) await includeFamilies(selected, selectedPaths);
   const files = await mapCooperatively<RawEntry, FileEntry>(selected, (entry) => {
     const meta = summaryByPath?.get(entry.path) ?? (entry.rootName === "opencode-sessions"
       ? entry.description : describe(entry.rootName, entry.root, entry.path, entry.st, stateKey));

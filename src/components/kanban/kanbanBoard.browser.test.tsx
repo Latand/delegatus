@@ -56394,6 +56394,201 @@ describe("the model mark says what a stage runs on next", () => {
   }, 1_200_000);
 });
 
+/* docs/design/native-subagents.md: what an engine started with its own tool, behind the engine icon of the agent
+   that started it. */
+describe("native subagents behind the engine icon", () => {
+  const card = (id: string) => `.card[data-id="task:${id}"]`;
+  const POPOVER = "[data-native-subagents-popover]";
+  const dialog = `[role="dialog"]:has(> ${POPOVER})`;
+  /** What the open list shows, and whether every row of it can be read and pressed. */
+  const readList = (page: Page, trigger: Locator) => trigger.evaluate((anchor, dialog) => {
+    const pop = document.querySelector<HTMLElement>(dialog)!;
+    const body = pop.firstElementChild as HTMLElement;
+    const box = pop.getBoundingClientRect();
+    const own = anchor.getBoundingClientRect();
+    const rows = [...pop.querySelectorAll<HTMLButtonElement>(".subagent-row")].map((row) => {
+      row.scrollIntoView({ block: "nearest" });
+      const at = row.getBoundingClientRect();
+      const top = document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2);
+      return { state: row.dataset.state, text: row.innerText.replace(/\s+/g, " ").trim(), height: Math.round(at.height), reached: Boolean(top && row.contains(top)),
+        inside: at.left >= box.left - 0.5 && at.right <= box.right + 0.5 && at.top >= box.top - 0.5 && at.bottom <= box.bottom + 0.5 };
+    });
+    body.scrollTop = 0;
+    return {
+      rows, parents: pop.querySelectorAll(".subagents-parent").length, spend: pop.querySelectorAll("[data-spend-pop]").length,
+      sideways: body.scrollWidth > body.clientWidth + 1,
+      inWindow: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight,
+      coversTrigger: box.left < own.right - 0.5 && own.left < box.right - 0.5 && box.top < own.bottom - 0.5 && own.top < box.bottom - 0.5,
+    };
+  }, dialog);
+  const dot = (mark: Locator) => mark.evaluate((element) => {
+    const style = getComputedStyle(element, "::after");
+    return style.content === "none" ? null : { width: style.width, colour: style.backgroundColor };
+  });
+
+  browserTest("the card, the orchestrator and the conversation window open the list, by mouse, keyboard and touch", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "native-subagents");
+    const bundle = path.join(out, "bundle-server");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(bundle);
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    try {
+      await Promise.all([1440, 1024].map(async (width) => {
+        for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+          const label = `${width}-${lang}-${theme}`;
+          const word = (state: "running" | "silent" | "closed") => translate(lang, `subagentTray.state.${state}`);
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=1&subagents=1&cards=closed`, { width, height: 900 }, theme, lang, "reduce");
+          const frame = (name: string) => page.screenshot({ path: path.join(out, `${label}-${name}.png`) });
+          const marks = (id: string) => page.locator(`${card(id)} [data-spend="${id}"]`);
+          const show = async (id: string) => {
+            if (!await page.locator(card(id)).isVisible()) await page.locator('.tabs-nav [data-tab="assigned"]').first().click();
+            await page.locator(card(id)).evaluate((element) => element.scrollIntoView({ block: "center" }));
+            await marks(id).waitFor({ timeout: 30_000 });
+          };
+          const closed = () => page.locator(dialog).waitFor({ state: "detached", timeout: 5_000 });
+          try {
+            await page.locator(card("t-export")).waitFor({ state: "attached", timeout: 30_000 });
+            await show("t-export");
+            /* Not one of the sixteen has a card, a row on a card or a share of a card's agents. */
+            expect(await page.locator('[data-kanban-card*="/repo/sub-"], [data-kanban-card*="conversation_sub-"], [data-member^="/repo/sub-"]').count()).toBe(0);
+            /* Closed, the icon is where it was, with the board's working dot on the engine whose subagent works. */
+            for (const engine of ["claude", "codex"]) {
+              const mark = marks("t-export").locator(`[data-engine-mark="${engine}"]`);
+              expect(await dot(mark)).toMatchObject({ width: "6px" });
+            }
+            await page.mouse.move(2, 2);
+            await frame("closed");
+
+            /* Both engines on one card. */
+            await marks("t-export").click();
+            const both = await readList(page, marks("t-export"));
+            expect(both.rows.map((row) => row.state)).toEqual(["live", "closed", "live", "closed"]);
+            expect(both.rows.map((row) => row.text.includes(word("running")))).toEqual([true, false, true, false]);
+            expect([both.parents, both.spend]).toEqual([2, 1]);
+            await frame("card-both-engines");
+            await marks("t-export").click();
+            await closed();
+
+            /* More than ten: the list scrolls inside itself. */
+            await show("t-search");
+            await marks("t-search").click();
+            const many = await readList(page, marks("t-search"));
+            expect(many.rows).toHaveLength(12);
+            expect(many.rows.slice(0, 3).map((row) => row.text.includes(word("silent")))).toEqual([false, false, true]);
+            await frame("card-twelve");
+            await page.keyboard.press("Escape");
+            await closed();
+
+            /* None: the icon says what it said, and opens no list. */
+            await show("t-links");
+            await marks("t-links").hover();
+            await page.locator('[data-spend-pop="t-links"]').waitFor({ timeout: 5_000 });
+            await marks("t-links").click();
+            expect([await page.locator(dialog).count(), await marks("t-links").getAttribute("aria-haspopup")]).toEqual([0, null]);
+            await frame("card-none");
+            await page.mouse.move(2, 2);
+
+            /* The orchestrator's header. */
+            const seat = page.locator("[data-orchestrator-incumbent] .subagents-trigger");
+            await seat.scrollIntoViewIfNeeded();
+            await seat.click();
+            const ofSeat = await readList(page, seat);
+            expect(ofSeat.rows.map((row) => row.state)).toEqual(["live", "closed"]);
+            await frame("orchestrator");
+            await page.keyboard.press("Escape");
+            await closed();
+            expect(await seat.evaluate((element) => element === document.activeElement)).toBe(true);
+
+            /* By keyboard, a finished subagent opens from its parent's card in the board's window. */
+            await show("t-search");
+            await marks("t-search").focus();
+            await page.keyboard.press("Enter");
+            await page.locator(dialog).waitFor();
+            await page.keyboard.press("End");
+            await page.keyboard.press("Enter");
+            const transcript = page.locator('[data-agent-window] [data-link-path^="/repo/sub-shard-"]').first();
+            await transcript.waitFor({ timeout: 10_000 });
+            await frame("transcript");
+            await page.keyboard.press("Escape");
+            await page.locator("[data-agent-window]").waitFor({ state: "detached", timeout: 10_000 });
+            expect(await marks("t-search").evaluate((element) => element === document.activeElement)).toBe(true);
+            await page.keyboard.press("Escape");
+
+            /* The conversation window's own engine mark: the parent is opened from its card, then its subagent. */
+            await show("t-export");
+            await page.locator(`${card("t-export")} .fold`).click();
+            const tile = page.locator(`${card("t-export")} [data-member="/repo/export-explore.jsonl"]`);
+            await tile.waitFor({ timeout: 10_000 });
+            await tile.click();
+            const header = page.locator('[data-agent-window] [data-kanban-reader] .subagents-trigger').first();
+            await header.waitFor({ timeout: 10_000 });
+            await header.click();
+            const ofWindow = await readList(page, header);
+            expect(ofWindow.rows.map((row) => row.state)).toEqual(["live", "closed"]);
+            await frame("window");
+            await page.locator(`${dialog} .subagent-row`).nth(1).click();
+            await page.locator('[data-agent-window] [data-link-path="/repo/sub-callers.jsonl"]').first().waitFor({ timeout: 10_000 });
+
+            for (const [name, list] of Object.entries({ both, many, ofSeat, ofWindow })) {
+              readings[`${label}-${name}`] = list;
+              expect([name, list.sideways, list.inWindow, list.coversTrigger, list.rows.every((row) => row.reached && row.inside)]).toEqual([name, false, true, false, true]);
+            }
+            expect(pageErrors).toEqual([]);
+          } catch (error) {
+            await frame("failure").catch(() => undefined);
+            throw new Error(`${label}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+          } finally { await context.close(); }
+        }
+      }));
+
+      /* A tablet's finger: every row and every engine mark that opens the list takes 44 px, and the card's menu button keeps its own. */
+      const context = await browser.newContext({ viewport: { width: 1180, height: 820 }, hasTouch: true, isMobile: true, colorScheme: "light", reducedMotion: "reduce" });
+      const page = await context.newPage();
+      await page.goto(`${server.base}?spend=1&subagents=1&cards=closed`);
+      /** How far a tap still lands on the control, straight up and down and straight across its middle. */
+      const reach = (control: Locator) => control.evaluate((element) => {
+        const box = element.getBoundingClientRect();
+        const x = box.left + box.width / 2, y = box.top + box.height / 2;
+        const along = (dx: number, dy: number) => { let step = 0; while (step < 60 && element.contains(document.elementFromPoint(x + dx * (step + 1), y + dy * (step + 1)))) step += 1; return step; };
+        return { height: along(0, -1) + along(0, 1) + 1, width: along(-1, 0) + along(1, 0) + 1 };
+      });
+      const touch: Record<string, { height: number; width: number }> = {};
+      const listed = async (name: string, control: Locator) => {
+        touch[name] = await reach(control);
+        await control.tap();
+        const list = await readList(page, control);
+        readings[`1180-touch-${name}`] = { reach: touch[name], list };
+        await page.screenshot({ path: path.join(out, `1180-en-light-touch-${name}.png`) });
+        return list.rows.map((row) => row.height >= 44 && row.reached);
+      };
+      const seat = page.locator("[data-orchestrator-incumbent] .subagents-trigger");
+      await seat.waitFor({ timeout: 30_000 });
+      expect(await listed("orchestrator", seat)).toEqual([true, true]);
+      await page.keyboard.press("Escape");
+      if (!await page.locator(card("t-export")).isVisible()) await page.locator('.tabs-nav [data-tab="assigned"]').first().tap();
+      const marks = page.locator(`${card("t-export")} [data-spend="t-export"]`);
+      await marks.waitFor({ timeout: 30_000 });
+      await page.locator(card("t-export")).evaluate((element) => element.scrollIntoView({ block: "center" }));
+      touch.menu = await reach(page.locator(`${card("t-export")} [data-menu="task:t-export"]`));
+      expect(await listed("card", marks)).toEqual([true, true, true, true]);
+      await page.keyboard.press("Escape");
+      await page.locator(`${card("t-export")} .fold`).tap();
+      await page.locator(`${card("t-export")} [data-member="/repo/export-explore.jsonl"]`).tap();
+      const header = page.locator("[data-agent-window] [data-kanban-reader] .subagents-trigger").first();
+      await header.waitFor({ timeout: 10_000 });
+      expect(await listed("window", header)).toEqual([true, true]);
+      expect(Object.entries(touch).filter(([, area]) => area.height < 44 || area.width < 44)).toEqual([]);
+      await context.close();
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
+      await browser.close();
+      server.stop();
+      fs.rmSync(bundle, { recursive: true, force: true });
+    }
+  }, 600_000);
+});
+
 describe("Year in Delegatus", () => {
   browserTest("owner Help, one local snapshot, every step and the downloadable year", async () => {
     const { ActivityStore } = await import("@/lib/activity/store");

@@ -905,6 +905,33 @@ const orchestrator = add(conversation("orchestrator", "Orchestrator for atlas", 
   plan: { current: "Watching the search fix" },
   ...(SEAT_HEAD ? { model: "claude-opus-4-5-1m", ctx: { usedTokens: 520_825, windowTokens: 1_000_000, pct: 52, confidence: "exact" } } : {}),
 })));
+/* Subagents the engines started with their own tools (`&subagents=1`, docs/design/native-subagents.md), as
+   `/api/files` names them: the engine's provenance and the conversation that started them. On the export card
+   the Claude agent and the Codex agent have one at work and one finished each; the search verifier has twelve,
+   one of them gone silent; the seat has two. No other agent has any. */
+if (new URLSearchParams(location.search).get("subagents") === "1") {
+  const start = (parent: FileEntry, id: string, title: string, over: Record<string, unknown> = {}) => add(conversation(`sub-${id}`, title, {
+    engine: parent.engine, fmt: parent.fmt, spawnOrigin: "engine", parent: parent.path,
+    ...(parent.engine === "codex" ? { root: "codex-sessions", model: "gpt-6.3-astra" } : { kind: "subagent", model: "claude-haiku-5-5" }),
+    durableLineage: { kind: "spawn", role: null, parentConversationId: parent.conversationId, reviewsConversationId: null, memberships: [] },
+    ...over,
+  }));
+  /* A subagent runs inside its parent's process: it has a turn and no process of its own. */
+  const atWork = { ...working(), proc: null, pid: null };
+  const ended = (minutesAgo: number) => ({ mtime: now - minutesAgo * MIN, sessionStartedAt: iso((minutesAgo + 6) * MIN), authoritativeTurn: { state: "terminal", source: "lifecycle", terminalAt: iso(minutesAgo * MIN) } });
+  start(exportImpl, "presets", L("Map each toggle to a preset", "Зіставити кожен перемикач із набором"), atWork);
+  start(exportImpl, "wording", L("Check the wording of the advanced section", "Перевірити тексти розширеного розділу"), ended(9));
+  start(exportExplore, "formats", L("List the formats the exporter writes", "Перелічити формати, які пише експорт"), atWork);
+  start(exportExplore, "callers", L("Find every caller of the export route", "Знайти всі виклики маршруту експорту"), ended(110));
+  start(searchVer2, "traffic", L("Replay an hour of recorded queries against the new index", "Прогнати годину записаних запитів на новому індексі"), atWork);
+  start(searchVer2, "alias", L("Watch the alias during the swap", "Стежити за псевдонімом під час заміни"), atWork);
+  start(searchVer2, "stuck", L("Wait for the cold shard to answer", "Дочекатися відповіді холодного шарда"), { ...atWork, mtime: now - 12 * MIN });
+  for (let index = 0; index < 9; index += 1) {
+    start(searchVer2, `shard-${index + 1}`, L(`Compare shard ${index + 1} before and after the rebuild`, `Порівняти шард ${index + 1} до і після перебудови`), ended(80 - index * 6));
+  }
+  start(orchestrator, "stalled", L("Read why the queue lane waits", "Прочитати, чому лейн черги чекає"), atWork);
+  start(orchestrator, "digest", L("Collect yesterday's merges", "Зібрати вчорашні злиття"), ended(35));
+}
 const SEAT_HOST_IDLE = SEAT_HOST === null || SEAT_HOST === "running" ? null : Number(SEAT_HOST);
 if (SEAT_HOST_IDLE !== null) {
   Object.assign(orchestrator, {

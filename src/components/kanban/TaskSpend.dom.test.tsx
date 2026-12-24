@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import { PRICE_TABLE_DATE } from "@/lib/activity/tokenPrices";
+import type { FileEntry } from "@/lib/types";
 import type { TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
 
 const dom = new Window({ url: "http://localhost/", width: 1440, height: 900 });
@@ -93,6 +94,7 @@ globalThis.fetch = (async (input: RequestInfo | URL) => {
 }) as unknown as typeof fetch;
 
 const { TaskSpendMarks, PhoneTaskSpend } = await import("./TaskSpend");
+const { NativeSubagentsProvider } = await import("./NativeSubagents");
 const { resetTaskSpend, flushTaskSpend, pendingTaskSpendRefresh, setTaskSpendClock } = await import("./taskSpendSummaries");
 /* A clock that never fires: each read runs when a test flushes it. */
 setTaskSpendClock({ set: () => ({}), clear: () => {} });
@@ -231,6 +233,57 @@ test("a tap opens the popover and the next tap closes it: a touch pointer neithe
   await tap(false);
   expect(document.querySelector("[data-spend-pop='two']")).toBeNull();
   expect(trigger.getAttribute("aria-expanded")).toBe("false");
+});
+
+const agentRow = (name: string, extra: Partial<FileEntry> = {}): FileEntry => ({
+  path: `/fixture/${name}.jsonl`, conversationId: `conversation_${name}`, root: "codex-sessions", name: `${name}.jsonl`, project: "fixture", title: name,
+  engine: "codex", kind: "session", fmt: "codex", parent: null, mtime: 1_800_000_000, size: 1, activity: "idle", proc: null, pid: null, model: null,
+  pendingQuestion: null, waitingInput: null, ...extra,
+});
+
+test("a card whose agent started subagents opens their list behind the same marks, with the numbers under it", async () => {
+  const lead = agentRow("lead");
+  const helper = agentRow("Read the scanner", { spawnOrigin: "engine", parent: lead.path, activity: "live", proc: "running" });
+  const opened: string[] = [];
+  const onOpen = (path: string) => { opened.push(path); };
+  const agents = [{ conversationId: lead.conversationId, path: lead.path }];
+  const card = (id: string | null, files: FileEntry[]) => (
+    <div className="kb"><NativeSubagentsProvider files={files} now={1_800_000_000} onOpen={onOpen}><TaskSpendMarks taskId={id} agents={agents} interactive /></NativeSubagentsProvider></div>
+  );
+  const host = await mount(card("two", [lead, helper]));
+  const trigger = host.querySelector<HTMLElement>("[data-spend='two']")!;
+  const click = (element: Element) => act(async () => { element.dispatchEvent(new dom.MouseEvent("click", { bubbles: true }) as unknown as Event); });
+  const press = (key: string) => act(async () => { document.activeElement!.dispatchEvent(new dom.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as unknown as Event); });
+  /* The dot is on the engine whose subagent works. */
+  expect([...host.querySelectorAll(".spend-p[data-working]")].map((mark) => mark.getAttribute("data-engine"))).toEqual(["codex"]);
+  expect(trigger.getAttribute("aria-label")).toContain("1 subagent, 1 working");
+
+  await act(async () => trigger.focus());
+  await press("Enter");
+  const dialog = document.querySelector("[role='dialog']")!;
+  expect(dialog.querySelectorAll(".subagent-row")).toHaveLength(1);
+  expect(dialog.querySelector("[data-spend-pop='two']")).not.toBeNull();
+  /* One surface at a time: the hover bubble gave way to the list. */
+  expect(document.querySelectorAll("[data-spend-pop='two']")).toHaveLength(1);
+  await press("Escape");
+  expect([document.querySelector("[role='dialog']"), document.querySelector("[data-spend-pop]"), document.activeElement === trigger]).toEqual([null, null, true]);
+
+  await click(trigger);
+  await click(document.querySelector(".subagent-row")!);
+  expect(opened).toEqual([helper.path]);
+});
+
+test("a card with subagents and no counted tokens shows their engine's mark; with neither it shows nothing", async () => {
+  const lead = agentRow("lead");
+  const helper = agentRow("Read the scanner", { spawnOrigin: "engine", parent: lead.path, proc: "done" });
+  const agents = [{ conversationId: null, path: lead.path }];
+  const card = (files: FileEntry[]) => (
+    <div className="kb"><NativeSubagentsProvider files={files} now={1_800_000_000} onOpen={() => {}}><TaskSpendMarks taskId={null} agents={agents} interactive /></NativeSubagentsProvider></div>
+  );
+  const withHelper = await mount(card([lead, helper]));
+  expect(marks(withHelper, "")).toEqual([["codex", undefined]]);
+  expect(withHelper.querySelector("[data-working]")).toBeNull();
+  expect((await mount(card([lead]))).querySelector("[data-spend]")).toBeNull();
 });
 
 test("a single engine keeps its only total in the row and a sub-cent cost stays visible", async () => {

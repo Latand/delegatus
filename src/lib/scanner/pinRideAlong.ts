@@ -70,7 +70,7 @@ function realpath(pathname: string): string | null {
     sidecars, empty transcripts, task outputs that are not
     `<slug>/<sid>/tasks/<tid>.output`, and outputs mirrored by a subagent
     transcript. */
-function discoverable(owner: Owner, st: fs.Stats): boolean {
+function discoverable(owner: Owner, st: fs.Stats, roots: readonly ScanRoot[]): boolean {
   const { rootName, name, path: pathname } = owner;
   if (!st.isFile()) return false;
   if (!EXTS.some((ext) => pathname.endsWith(ext))) return false;
@@ -82,7 +82,8 @@ function discoverable(owner: Owner, st: fs.Stats): boolean {
   const parts = taskParts(ROOTS["claude-tasks"], pathname);
   if (!parts) return false;
   const [slug, sid, tid] = parts;
-  return !fs.existsSync(path.join(ROOTS["claude-projects"], slug, sid, "subagents", `agent-${tid}.jsonl`));
+  return !roots.some((item) => item.rootName === "claude-projects"
+    && fs.existsSync(path.join(item.root, slug, sid, "subagents", `agent-${tid}.jsonl`)));
 }
 
 /**
@@ -126,7 +127,7 @@ export function pinnedIdentityEntries(
     } catch {
       continue;
     }
-    if (!discoverable(owner, st)) continue;
+    if (!discoverable(owner, st, roots)) continue;
     const meta = describe(rootName, root, pathname, st, stateKey);
     const mtime = st.mtimeMs / 1000;
     const verdict = activityVerdict(rootName, pathname, mtime, st.size);

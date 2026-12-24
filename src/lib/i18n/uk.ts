@@ -3784,6 +3784,9 @@ export const uk: Record<keyof typeof en, Message> = {
   "subagentTray.state.silent": "живий, але мовчить",
   "subagentTray.state.closed": "простій",
   "subagentTray.state.dead": "недоступний",
+  // kanban/NativeSubagents — список за іконкою рушія агента
+  "nativeSubagents.title": "Підагенти",
+  "nativeSubagents.hint": "{label}. Натисніть, щоб побачити список.",
 
   "flowState.waiting_ready": "чекає READY",
   "flowState.spawn_pending": "готовий спавнити ревʼюера",

@@ -187,37 +187,33 @@ export function rollUpState(states: readonly SubagentBadgeState[]): SubagentBadg
 }
 
 /**
- * Direct current-generation children of one stable conversation, deduplicated
- * by conversation identity (the newest generation wins, mtime breaking a tie),
- * archived predecessors and shell tasks dropped. Shared authority consumed by
- * both the badge model and the tray projection so their membership can never
- * drift. `filter` narrows to a provenance subset without re-deriving lineage.
+ * Direct current-generation children of every conversation, keyed by the
+ * parent's identity, deduplicated by conversation identity (the newest
+ * generation wins, mtime breaking a tie), archived predecessors and shell tasks
+ * dropped. One pass over the catalog, and the one membership rule: the phone's
+ * list, the board's engine icons and the tray projection all read it, so they
+ * can never disagree about whose subagent a conversation is. `filter` narrows
+ * to a provenance subset without re-deriving lineage.
  */
-export function currentGenerationChildrenOf(
-  conversationId: string,
+export function childrenByConversation(
   entries: readonly FileEntry[],
   filter: (entry: FileEntry) => boolean = () => true,
-): FileEntry[] {
-  const parentPaths = new Set(
-    entries
-      .filter((entry) => conversationIdentity(entry) === conversationId)
-      .map((entry) => entry.path),
-  );
-  const currentById = new Map<string, FileEntry>();
+): Map<string, FileEntry[]> {
+  const identityByPath = new Map(entries.map((entry) => [entry.path, conversationIdentity(entry)] as const));
+  const byParent = new Map<string, Map<string, FileEntry>>();
   for (const entry of entries) {
     if (isArchivedPredecessor(entry)) continue;
     if (entry.engine === "shell") continue;
-    const id = conversationIdentity(entry);
-    if (id === conversationId) continue;
     /* Same precedence the board's lineage model applies (issue #828): a record
        that NAMES its parent is a child of that conversation and of no other, so
        a stale transcript pointer can never hand it to a second host — which is
        how a tray/badge could show a conversation under its own descendant. */
-    const durableParent = durableParentConversationId(entry);
-    if (durableParent !== null) {
-      if (durableParent !== conversationId) continue;
-    } else if (!entry.parent || !parentPaths.has(entry.parent)) continue;
+    const parentId = durableParentConversationId(entry) ?? (entry.parent ? identityByPath.get(entry.parent) : undefined);
+    const id = conversationIdentity(entry);
+    if (!parentId || parentId === id) continue;
     if (!filter(entry)) continue;
+    let currentById = byParent.get(parentId);
+    if (!currentById) byParent.set(parentId, currentById = new Map());
     const current = currentById.get(id);
     const generation = entry.generation ?? 0;
     const currentGeneration = current?.generation ?? 0;
@@ -225,7 +221,16 @@ export function currentGenerationChildrenOf(
       currentById.set(id, entry);
     }
   }
-  return [...currentById.values()];
+  return new Map([...byParent].map(([parentId, children]) => [parentId, [...children.values()]]));
+}
+
+/** {@link childrenByConversation} for one conversation. */
+export function currentGenerationChildrenOf(
+  conversationId: string,
+  entries: readonly FileEntry[],
+  filter: (entry: FileEntry) => boolean = () => true,
+): FileEntry[] {
+  return childrenByConversation(entries, filter).get(conversationId) ?? [];
 }
 
 /** Engine-native provenance marker (issue #339): a Codex `spawn_agent` rollout

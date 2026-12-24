@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 import { canonicalProject } from "@/lib/projects/aliases";
+import { isNativeSubagentTranscript } from "@/lib/scanner/nativeSubagent";
 
 import { isoNow } from "./helpers";
 import { withTaskCompletion } from "./completion";
@@ -471,7 +472,8 @@ const isCovered = (index: CoveredIndex, entry: Pick<FileEntry, "path" | "convers
  * (`internalConversations.ts`). A child joins the task its parent holds: it
  * is planned once the parent is covered (already held, or planned earlier in
  * this pass), so parent and child never split across two placeholders; a
- * child whose parent transcript is gone gets its own placeholder.
+ * child whose parent transcript is gone gets its own placeholder. A subagent
+ * its engine started never gets one: it joins its parent's task or none.
  */
 export function planAdmissions(
   entries: readonly FileEntry[],
@@ -532,14 +534,14 @@ export function planAdmissions(
   };
   for (const entry of entries) {
     if (plans.length >= batch) break;
-    if (entry.parent || claimed.has(entry.path) || !admissibleConversation(entry) || isCovered(covered, entry)) continue;
+    if (entry.parent || isNativeSubagentTranscript(entry) || claimed.has(entry.path) || !admissibleConversation(entry) || isCovered(covered, entry)) continue;
     plan(entry, []);
   }
   for (const entry of entries) {
     if (plans.length >= batch) break;
     if (!entry.parent || claimed.has(entry.path) || !admissibleConversation(entry) || isCovered(covered, entry)) continue;
     const parent = byPath.get(entry.parent);
-    if (parent && !isCovered(covered, parent)) continue;
+    if (parent ? !isCovered(covered, parent) : isNativeSubagentTranscript(entry)) continue;
     plan(entry, parent ? [{ conversationId: parent.conversationId ?? null, path: parent.path }] : []);
   }
   return plans;

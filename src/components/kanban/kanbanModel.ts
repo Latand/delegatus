@@ -7,6 +7,7 @@ import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import { groupHideState, isSeatConversation, seatAssignment, seatOnlyTask, type GroupHideState, type GroupResurfaceReason, type SeatRefs } from "@/lib/tasks/groupHide";
 import { LAUNCH_NOT_STARTED_ERROR, TASK_COLORS, taskPriority, type BoardTask, type TaskColor, type TaskPriority, type TaskStatus } from "@/lib/tasks/types";
+import { isNativeSubagent } from "@/components/projectModel";
 import { taskMotion, type TaskMotion } from "@/lib/tasks/motion";
 import { deriveTaskSteps, type TaskStepsSummary } from "@/lib/tasks/steps";
 import { priorityRank } from "@/lib/tasks/priority";
@@ -871,6 +872,9 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     const countReference = (reference: { kind: string; state: string; conversationId: string | null; launchId: string | null; path: string | null; file: FileEntry | null }) => {
       if (reference.kind === "planned") return;
       if (isSeatConversation(input.seat, reference.file ?? reference)) return;
+      /* A subagent its engine started shares its parent's task record and is
+         listed behind the parent's engine icon, never as the card's own. */
+      if (reference.file && isNativeSubagent(reference.file)) return;
       const identity = referenceIdentity(reference);
       /* A row with neither a conversation id nor a path: a launch that never
          minted a conversation, when it has a launch id to name it by. */

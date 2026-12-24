@@ -26,7 +26,7 @@ import { forEachCooperatively } from "../cooperative";
 import { performanceSpans } from "../performanceSpans";
 import type { FileEntry } from "../types";
 import { globalCache } from "./caches";
-import { claudeSubagentLineage } from "./claudeNative";
+import { claudeSessionIdFromName, claudeSubagentLineage, transcriptRootOf } from "./claudeNative";
 import { codexThreadIdFromPath, nativeCodexParentThreadId } from "./codexNative";
 import { persistWorktreeMap } from "./describe";
 import { taskParts } from "./discover";
@@ -327,8 +327,12 @@ async function globWalk(dir: string, pred: (pathname: string) => boolean, limit:
   return chunks.flat();
 }
 
-async function sessionTranscripts(sid: string, limit: Limit, slug?: string | null): Promise<[string | null, string[]]> {
-  const base = ROOTS["claude-projects"];
+async function sessionTranscripts(
+  sid: string,
+  limit: Limit,
+  slug?: string | null,
+  base: string = ROOTS["claude-projects"],
+): Promise<[string | null, string[]]> {
   let realSlug = slug ?? sidSlugCache.get(sid) ?? null;
   if (!realSlug) {
     const hit = (await globWalk(base, (p) => path.basename(p) === sid + ".jsonl", limit))[0];
@@ -772,7 +776,15 @@ export async function linkEntries(
   const nestedNeedleBudget = { remaining: NESTED_SUBAGENT_NEEDLE_BUDGET_BYTES };
   const byPath = new Map(entries.map((entry) => [entry.path, entry]));
   const backgroundTasks = new Map<FileEntry, [string, string, string]>();
+  /* Claude sessions by id, for a subagent whose parent transcript now lives
+     under another account's root: the folder it was written in stays behind. */
+  const claudeSessions = new Map<string, string>();
   await forEachCooperatively(entries, (entry) => {
+    if (entry.root === "claude-projects") {
+      const sid = claudeSessionIdFromName(entry.name);
+      if (sid && !claudeSessions.has(sid)) claudeSessions.set(sid, entry.path);
+      return;
+    }
     if (entry.root !== "claude-tasks") return;
     const parts = taskParts(ROOTS["claude-tasks"], entry.path);
     if (parts) backgroundTasks.set(entry, parts);
@@ -786,7 +798,10 @@ export async function linkEntries(
       // parent transcript is absent from this scan.
       const lineage = claudeSubagentLineage(entry.name);
       if (lineage) {
-        const [main, subs] = await sessionTranscripts(lineage.parentSessionId, limit, lineage.slug);
+        /* Every account keeps its own transcript root, so the parent is looked
+           for where this subagent was found, never in the default home alone. */
+        const [ownMain, subs] = await sessionTranscripts(lineage.parentSessionId, limit, lineage.slug, transcriptRootOf(entry));
+        const main = ownMain && byPath.has(ownMain) ? ownMain : claudeSessions.get(lineage.parentSessionId) ?? ownMain;
         entry.parent = main;
         const meta = readJson(entry.path.slice(0, -".jsonl".length) + ".meta.json") ?? {};
         const toolUse = stringValue(meta.toolUseId);
