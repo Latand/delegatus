@@ -101,7 +101,21 @@ const PHONE = { width: 416, height: 848 };
 const MONITOR_ALARM_TEXT = ["Orchestrator seat cannot use its", "Viewer MCP"];
 
 const clickLabel = (page: Page, label: string) => page.locator(`[aria-label="${label}"]`).first().click();
-const clickText = (page: Page, text: string) => page.getByText(text, { exact: false }).first().click();
+/** Unfold every finished block of calls, then open the calls named. */
+async function openCalls(page: Page, titles: string[]): Promise<void> {
+  const folded = page.locator('[data-block="folded"] [data-block-line]');
+  await folded.first().waitFor();
+  while (await folded.count()) {
+    await folded.first().click();
+    await page.waitForTimeout(300);
+  }
+  for (const title of titles) {
+    const call = page.locator("[data-call]", { hasText: title }).first();
+    await call.locator(".tl-line").click();
+    await call.locator("[data-call-detail]").waitFor();
+  }
+  await page.waitForTimeout(500);
+}
 /* A project without an orchestrator opens with the create draft unfolded;
    the board shots fold it to its one-line bar. A screen too short for the
    chat opens with it folded already. */
@@ -192,7 +206,7 @@ async function alignReadersToMessages(page: Page, scope: string): Promise<void> 
 async function restFeedOnStep(page: Page, scope: string, label: string): Promise<void> {
   const rested = await page.evaluate(({ scope, label }) => {
     for (const scroller of document.querySelectorAll<HTMLElement>(`${scope} [data-log-feed-scroller]`)) {
-      const row = [...scroller.querySelectorAll<HTMLElement>("li")].find((item) => item.textContent?.includes(label));
+      const row = [...scroller.querySelectorAll<HTMLElement>("[data-call]")].find((item) => item.textContent?.includes(label));
       if (!row) continue;
       const bottom = scroller.scrollHeight - scroller.clientHeight;
       const start = Math.round(row.getBoundingClientRect().top - (scroller.getBoundingClientRect().top - scroller.scrollTop));
@@ -200,6 +214,8 @@ async function restFeedOnStep(page: Page, scope: string, label: string): Promise
         const padding = Number.parseFloat(getComputedStyle(scroller).paddingBottom) || 0;
         scroller.style.setProperty("padding-bottom", `${padding + start - bottom}px`, "important");
       }
+      /* The reader's own hand: a feed puts back a move nobody made. */
+      scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
       scroller.scrollTop = scroller.scrollHeight;
       return true;
     }
@@ -234,6 +250,7 @@ export async function alignFeedsToWholeLines(page: Page, scope: string): Promise
       if (Number.isFinite(next) && !cuts(edge + Math.floor(next - edge))) shift = Math.floor(next - edge);
       const padding = Number.parseFloat(getComputedStyle(scroller).paddingBottom) || 0;
       scroller.style.setProperty("padding-bottom", `${padding + shift}px`, "important");
+      scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
       scroller.scrollTop = scroller.scrollHeight;
     }
   }, scope);
@@ -364,15 +381,11 @@ export const SHOTS: ReadmeShot[] = [
     subjects: [".reader.conv"],
     target: { kind: "conversation", key: "refunds-builder" },
     viewport: { width: 1440, height: 1080 },
-    requiredText: ["Idempotency-Key", "4 pass", "UPDATE"],
+    requiredText: ["Idempotency-Key", "4 pass", "idempotency.lookup"],
     /* A conversation opens in the agent window; the frame is its reader. */
     prepare: async (page) => {
-      await clickText(page, "1 search");
-      await page.waitForTimeout(500);
-      await clickText(page, "wrote 1 file");
-      await page.waitForTimeout(500);
-      /* The reader rests on the second step, whole: its top edge would
-         otherwise cut the first step's diff box under the pinned bar. */
+      await openCalls(page, ["Edit handler.ts", "Run the refunds tests"]);
+      /* The reader rests on the edit, whole. */
       await restFeedOnStep(page, ".reader.conv", "Edit handler.ts");
       await alignFeedsToWholeLines(page, ".reader.conv");
     },
@@ -452,16 +465,19 @@ export const SHOTS: ReadmeShot[] = [
   },
   {
     id: "phone-conversation",
-    subjects: ['li:has-text("bun test src/refunds")'],
+    subjects: ['[data-call]:has-text("bun test src/refunds")'],
     target: { kind: "conversation", key: "refunds-builder" },
     viewport: PHONE,
     requiredText: ["Idempotency-Key", "4 pass"],
     prepare: async (page) => {
-      await clickText(page, "wrote 1 file");
-      await page.waitForTimeout(800);
+      await openCalls(page, ["Run the refunds tests"]);
       /* The shot is the test run: scroll its call to the top of the feed, as
          a reader would; the phone then rests the call on the feed's edge. */
-      await page.getByText("bun test src/refunds", { exact: false }).first().evaluate((element) => element.closest("li")?.scrollIntoView({ block: "start" }));
+      await page.getByText("bun test src/refunds", { exact: false }).first().evaluate((element) => {
+        const call = element.closest("[data-call]");
+        call?.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
+        call?.scrollIntoView({ block: "start" });
+      });
     },
     description: "The same conversation on a phone screen, its test run expanded.",
   },

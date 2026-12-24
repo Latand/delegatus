@@ -2071,8 +2071,8 @@ export async function captureFastTtsHeaders(browser: Browser, mobile: boolean): 
       const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${mobile ? "fast-tts=1&runtime=structured#c=conversation_running" : "scenario=fast-tts#c=conversation_export-impl"}`, { width, height: mobile ? 844 : 900 }, scheme, "en", "reduce", mobile);
       try {
         /* The phone reads aloud from the control beside the message (its header carries none). */
-        const control = page.locator(mobile ? '[data-mobile-message-actions] [data-tts-trigger]' : '[data-kanban-reader="conversation_export-impl"] [data-tts-header]').last();
-        const phase = mobile ? '[data-mobile-message-actions] [data-tts-trigger]' : '[data-tts-header]';
+        const control = page.locator(mobile ? '[data-tts-message] [data-tts-trigger]' : '[data-kanban-reader="conversation_export-impl"] [data-tts-header]').last();
+        const phase = mobile ? '[data-tts-message] [data-tts-trigger]' : '[data-tts-header]';
         await control.waitFor({ timeout: 20000 });
         await page.waitForFunction((selector) => !!document.querySelector(`${selector}:enabled`), phase);
         const prefix = `${mobile ? "phone" : "desktop"}-${width}-${scheme}`;
@@ -2142,7 +2142,7 @@ export async function captureFastTtsHeaders(browser: Browser, mobile: boolean): 
     if (mobile) {
       const { context, page } = await openFixture(browser, `${server.base}?fast-tts=1&seatnoise=ii&runtime=structured#c=conversation_running`, { width: 390, height: 844 }, "dark", "uk", "reduce", true);
       try {
-        await page.locator('[data-mobile-message-actions] [data-tts-trigger]:enabled').last().waitFor();
+        await page.locator('[data-tts-message] [data-tts-trigger]:enabled').last().waitFor();
         /* The seat's report button stays on the bar next to the attention badge, and the bar carries no speech control. */
         expect(await page.locator('[data-mobile2-bar] [data-mobile2-open="reports"]').count()).toBe(1);
         expect(await page.locator('[data-mobile2-bar] [data-tts-header], [data-mobile2-bar] [data-tts-trigger]').count()).toBe(0);
@@ -2167,7 +2167,7 @@ export async function captureFastTtsHeaders(browser: Browser, mobile: boolean): 
       clockMode = true;
       const { context, page } = await openFixture(browser, `${server.base}?fast-tts=1&runtime=structured#c=conversation_running`, { width: 390, height: 844 }, "light", "en", "reduce", true);
       try {
-        const control = page.locator('[data-mobile-message-actions] [data-tts-trigger]:enabled').last(); await control.waitFor();
+        const control = page.locator('[data-tts-message] [data-tts-trigger]:enabled').last(); await control.waitFor();
         await page.evaluate(async () => {
           const context = new AudioContext({ sampleRate: 24000 });
           const nativeClose = context.close.bind(context);
@@ -2186,10 +2186,10 @@ export async function captureFastTtsHeaders(browser: Browser, mobile: boolean): 
           window.AudioContext = function () { return context; } as unknown as typeof AudioContext;
           (window as unknown as { capturedSpeech: { chunks: number[][]; frames: number[]; clock: AudioContext; close: () => Promise<void> } }).capturedSpeech = { chunks, frames, clock: context, close: nativeClose };
         });
-        await control.click(); await page.waitForFunction(() => document.querySelector('[data-mobile-message-actions] [data-tts-trigger][data-tts-phase="playing"]'));
+        await control.click(); await page.waitForFunction(() => document.querySelector('[data-tts-message] [data-tts-trigger][data-tts-phase="playing"]'));
         await page.waitForTimeout(2000);
         await page.evaluate(() => { const until = performance.now() + 500; while (performance.now() < until) { /* stall UI across the queued join */ } });
-        await page.waitForFunction(() => document.querySelector('[data-mobile-message-actions] [data-tts-trigger][data-tts-phase="idle"]'), undefined, { timeout: 15000 });
+        await page.waitForFunction(() => document.querySelector('[data-tts-message] [data-tts-trigger][data-tts-phase="idle"]'), undefined, { timeout: 15000 });
         await page.waitForTimeout(50);
         const output = await page.evaluate(() => {
           const evidence = (window as unknown as { capturedSpeech: { chunks: number[][]; clock: AudioContext } }).capturedSpeech;
@@ -2202,7 +2202,7 @@ export async function captureFastTtsHeaders(browser: Browser, mobile: boolean): 
         expect(providerTexts).toHaveLength(3);
         // Cached replay buys nothing, and Stop removes old samples promptly.
         await page.evaluate(() => { const evidence = (window as unknown as { capturedSpeech: { chunks: number[][]; frames: number[] } }).capturedSpeech; evidence.chunks.length = 0; evidence.frames.length = 0; });
-        await control.click(); await page.waitForFunction(() => document.querySelector('[data-mobile-message-actions] [data-tts-trigger][data-tts-phase="playing"]'));
+        await control.click(); await page.waitForFunction(() => document.querySelector('[data-tts-message] [data-tts-trigger][data-tts-phase="playing"]'));
         const stopped = await control.evaluate((node) => {
           const evidence = (window as unknown as { capturedSpeech: { clock: AudioContext } }).capturedSpeech;
           (node as HTMLButtonElement).click(); return evidence.clock.currentTime;
@@ -2256,7 +2256,7 @@ import { SpeakButton } from "@/components/feed/SpeakButton";
 import { conversationSpeech } from "@/components/feed/conversationSpeech";
 const text = ${JSON.stringify(answer)};
 conversationSpeech("measurement").select({ id: "answer", text, roots: () => Array.from(document.querySelectorAll("[data-tts-body]")) });
-createRoot(document.getElementById("root")!).render(<div data-feed-kind="prose"><header><h1>Speech measurement</h1>{location.search.includes("base") ? <Base text={text}/> : <SpeakButton scope="measurement" header/>}</header><div data-tts-message="answer"><div data-tts-body>{text}</div></div></div>);`);
+createRoot(document.getElementById("root")!).render(<div data-feed-kind="answer"><header><h1>Speech measurement</h1>{location.search.includes("base") ? <Base text={text}/> : <SpeakButton scope="measurement" header/>}</header><div data-tts-message="answer"><div data-tts-body>{text}</div></div></div>);`);
   const configRoot = path.join(os.homedir(), ".config");
   const readSetting = (name: string): string | null => {
     for (const folder of ["delegatus", "agent-log-viewer", "live-log-viewer"]) {
@@ -2458,8 +2458,8 @@ export async function captureSeatMandateHandover(browser: Browser, base: string,
           expect(Math.abs(state.top - initial.top)).toBeLessThanOrEqual(2);
         }
         expect(held.beforeReply).toBe(true); expect(resolved.beforeReply).toBe(true);
-        expect(held.recordKind).toBe("mandate");
-        expect(resolved.recordKind).toBe(engine === "claude" ? "sysmsg" : "user");
+        /* One card for both engines, whatever record the mandate arrived in. */
+        expect([held.recordKind, resolved.recordKind]).toEqual(["card", "card"]);
         expect(lapses).toEqual([]); expect(pageErrors).toEqual([]);
       } finally { await context.close(); }
     }
@@ -2591,7 +2591,7 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
         for (const next of states) {
           state = next; const beforeCalls = listCalls; const beforeSaves = saves.length;
           await page.reload();
-          const control = page.locator(mobile ? "[data-mobile-message-actions] [data-tts-trigger]" : "[data-kanban-reader=conversation_export-impl] [data-tts-message] [data-tts-trigger]").last();
+          const control = page.locator(mobile ? "[data-tts-message] [data-tts-trigger]" : "[data-kanban-reader=conversation_export-impl] [data-tts-message] [data-tts-trigger]").last();
           await control.waitFor({ timeout: 20000 });
           await page.waitForFunction(() => [...document.querySelectorAll("[data-tts-trigger]")].some((node) => !(node as HTMLButtonElement).disabled));
           const prefix = `${mobile ? "phone" : "desktop"}-${width}-${locale}-${scheme}-${state}`;
@@ -7140,7 +7140,7 @@ export async function readVoiceOverlap(page: Page) {
     const drawn = (node: Element) => node.checkVisibility?.({ checkVisibilityCSS: true, checkOpacity: true }) !== false;
     const boxes = (nodes: Iterable<Element>) => [...nodes].flatMap((node) => (drawn(node) ? cut(node, node.getBoundingClientRect()) : []));
     const parts = boxes(document.querySelectorAll("[data-voice-companion] .vc-block, [data-voice-companion] .vc-shape, [data-phone-voice-head]"));
-    const own = (node: Element) => node.closest("[data-voice-companion], [data-phone-voice]") !== null;
+    const own = (node: Element) => node.closest("[data-voice-companion], [data-phone-voice], [data-phone-voice-head]") !== null;
     const covered = (rects: ReturnType<typeof boxes>) => Math.round(rects.reduce((sum, box) => sum + parts.reduce((area, part) => {
       const width = Math.min(box.x + box.width, part.x + part.width) - Math.max(box.x, part.x);
       const height = Math.min(box.y + box.height, part.y + part.height) - Math.max(box.y, part.y);
@@ -7162,7 +7162,9 @@ export async function readVoiceOverlap(page: Page) {
     }
     return {
       parts,
-      over: { header: over("header, [data-legatus-lines]"), controls: over("button, a[href], textarea, input, select"), composer: over("form:has([data-composer-field])"), forms: over("[data-decision-column]"),
+      /* The phone's conversation keeps the head a place in the composer's own row. */
+      docked: document.querySelector("form:has([data-composer-field]) [data-phone-voice-head]") !== null,
+      over: { header: over("header, [data-legatus-lines]"), controls: over("button, a[href], textarea, input, select"), composer: over("form:has([data-composer-field]):not(:has([data-phone-voice-head]))"), forms: over("[data-decision-column]"),
         text: covered(lines), pictures: over("svg, img") },
     };
   });

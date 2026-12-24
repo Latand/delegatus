@@ -855,6 +855,7 @@ export function OrchestratorPanel({
               rotating={rotating}
               opening={rotateOpening}
               onRotate={() => void openRotate(state.conversationId)}
+              hostControls={file && !rotating ? <ProcessStatusControls file={file} hideChip compact /> : null}
             />
           )}
           {/* The transition banner is how a designation in flight — or one that
@@ -927,7 +928,7 @@ export function OrchestratorPanel({
             />
           ) : file && reportsOpen && reportsSplit ? (
             <div className="flex min-h-0 min-w-0 flex-1" data-report-log-layout="beside">
-              <OrchestratorConversation file={file} projectName={projectName} hostControls={false} />
+              <OrchestratorConversation file={file} projectName={projectName} />
               <div
                 className="flex min-h-0 shrink-0 flex-col border-l border-border"
                 style={{ width: `clamp(${REPORT_LOG_MIN_WIDTH}px, 34%, ${REPORT_LOG_MAX_WIDTH}px)` }}
@@ -944,7 +945,6 @@ export function OrchestratorPanel({
             <OrchestratorConversation
               file={file}
               projectName={projectName}
-              hostControls={variant !== "seat"}
               transcriptSlot={reportsOpen && reportsAvailable ? decisionColumn : undefined}
             />
           ) : (

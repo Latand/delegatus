@@ -179,7 +179,7 @@ test("issue 626 handoff preserves two commentary items until their canonical res
     fmt: "codex",
     showSvc: false,
     lineFilter: "",
-  }).feed(lines, 0, false);
+  }).feed(lines, 0);
   const chronology = fullFeed.items.map(({ item }) => {
     if (item.kind === "user") {
       return {
@@ -267,7 +267,7 @@ test("issue 626 refresh after turn completion retains both handoffs until adopte
       fmt: "codex",
       showSvc: false,
       lineFilter: "",
-    }).feed(fixture.transcriptRecords.map((record) => JSON.stringify(record)), 0, false);
+    }).feed(fixture.transcriptRecords.map((record) => JSON.stringify(record)), 0);
     expect(visibleRuntimeLiveTurnItems(liveTurn, fullFeed.items)).toEqual([]);
   } finally {
     journal.close();

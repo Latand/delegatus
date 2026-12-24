@@ -13,7 +13,7 @@ export function BlobCard({ bytes, text }: { bytes: number; text: string }) {
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="my-2 ml-9 flex items-center gap-2 rounded-surface border border-border bg-card px-3 py-1.5 text-[13px]"
+        className="flex items-center gap-2 rounded-surface border border-border bg-card px-3 py-1.5 text-[13px]"
       >
         <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-sunken">
           <GlyphIcon name="blob" className="h-3.5 w-3.5" />
@@ -24,7 +24,7 @@ export function BlobCard({ bytes, text }: { bytes: number; text: string }) {
     );
   }
   return (
-    <div className="my-2 ml-9 overflow-hidden rounded-surface border border-border bg-card">
+    <div className="overflow-hidden rounded-surface border border-border bg-card">
       <pre className="max-h-[340px] overflow-auto whitespace-pre-wrap break-all bg-sunken px-3 py-2 font-mono text-[11.5px]">
         {text}
       </pre>

@@ -11,7 +11,7 @@ import { clearDraftStorage, draftInFlight, useDraftLaunch } from "../DraftAgentP
 import { DraftLaunchStatus } from "../DraftLaunchStatus";
 import { AGENT_LAUNCH_ENGINES, launchEngineLabel, openLaunchSignIn, type LaunchEngine } from "../draft/AgentLaunchControls";
 import { EngineMark } from "../EngineMark";
-import { ImagePreviewStrip } from "../imageAttachments";
+import { WaitingPictures } from "../composer/WaitingPictures";
 import { projectDraftWorkingDirectory } from "../projectModel";
 import { pushTaskToast } from "../tasks/taskToast";
 import { engineOffered } from "../team/projectAccountsClient";
@@ -222,7 +222,12 @@ function QuestionWindow({ launch: { attempt, attentionRef, blockedReason, compos
           }}
           className="max-h-[40vh] resize-none rounded-control border border-border bg-canvas px-3 py-2 text-body outline-none [field-sizing:content] min-h-[104px] placeholder:text-muted focus:border-accent disabled:text-secondary"
         />
-        <ImagePreviewStrip attachments={attachments.attachments} onRemove={attachments.remove} onRetry={attachments.retry} onClearAll={attachments.clearAll} />
+        {/* The tray is drawn by the message field's rules, so it stands in a field's root. */}
+        {attachments.attachments.length ? (
+          <div className="fld">
+            <WaitingPictures phone={false} attachments={attachments.attachments} onRemove={attachments.remove} onRetry={attachments.retry} onClearAll={attachments.clearAll} />
+          </div>
+        ) : null}
         {pick("project", t("nav.start.project"), projectName, <Folder className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />)}
         {pick("agent", t("nav.start.agent"), agentName, <EngineMark engine={launch.engine} size={12} />)}
         {sent && (phase === "booting-slow" || phase === "confirming-slow" || phase === "attention" || attempt?.error)

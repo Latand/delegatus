@@ -263,7 +263,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang} phone: «Показат�
   expect(row.textContent).toBe(lang === "uk" ? "Показати голос" : "Show voice");
   await click(row);
   expect(closed).toBe(1);
-  expect(readPhoneVoice()).toEqual({ hidden: false, side: "right", available: true });
+  expect(readPhoneVoice()).toMatchObject({ hidden: false, side: "right", available: true });
   expect(keys()).not.toContain("voice-show");
 });
 

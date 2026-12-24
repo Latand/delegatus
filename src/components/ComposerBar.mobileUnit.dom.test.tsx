@@ -6,25 +6,13 @@ import { createRoot } from "react-dom/client";
 import { useComposer } from "@/hooks/useComposer";
 import { setLocale } from "@/lib/i18n";
 
-import { ComposerBar, composerSlotKind, type ComposerSendSlot } from "./ComposerBar";
+import { ComposerBar, type ComposerQueue } from "./ComposerBar";
 
 /*
- * Mobile v2 lane 5 (#1439) — the phone's composer UNIT, README §2 rule 8 and
- * §3.4. This file used to hold the #419/#499 contract it replaces: an input
- * row, a 44 px model/reasoning pill row UNDER it, and the attachment picker
- * folded behind a disclosure toggle on the input row. The operator photographed
- * that stack — pill row, status row, live-tail pill — above the keyboard and
- * asked for one unit, so the assertions move with the design:
- *
- *  - one box, the field on top and ONE tools row inside it: the chip at the
- *    left edge, attach, dictate and the send slot at the right edge (#1484);
- *  - no row under the box and no disclosure to find;
- *  - every control a real 44 px box, not a 32 px one with a pseudo-element (the
- *    capture's hit gate reads bounding boxes);
- *  - the send slot is Stop / send / Queue, and Stop acts instead of
- *    submitting.
- *
- * Desktop keeps the input row plus one inline options row, unchanged.
+ * The phone's composer unit (docs/design/conversation-rewrite, "The field"):
+ * the text on top and ONE row of tools under it, the model at its left edge,
+ * attach, dictate, Stop and Send at its right. Nothing stands under that row
+ * and there is no disclosure to find. Sizes are the browser cases'.
  */
 
 const dom = new Window();
@@ -54,11 +42,12 @@ afterEach(() => {
   mobile = false;
 });
 
-function Harness({ onAttachFiles, sendDisabledReason, onSendBlockedRecover, sendSlot, showImage = true, leftSlot = <span data-testid="left-marker">runtime</span> }: {
+function Harness({ onAttachFiles, sendDisabledReason, onSendBlockedRecover, queue, stopControl, showImage = true, leftSlot = <span data-testid="left-marker">runtime</span> }: {
   onAttachFiles?: (files: File[]) => void;
   sendDisabledReason?: string;
   onSendBlockedRecover?: () => void;
-  sendSlot?: ComposerSendSlot | null;
+  queue?: ComposerQueue | null;
+  stopControl?: React.ReactNode;
   showImage?: boolean;
   leftSlot?: React.ReactNode;
 }) {
@@ -70,11 +59,11 @@ function Harness({ onAttachFiles, sendDisabledReason, onSendBlockedRecover, send
       textareaAriaLabel="Prompt"
       imageAriaLabel="Add images"
       leftSlot={leftSlot}
-      sendSlot={sendSlot}
+      queue={queue}
+      stopControl={stopControl}
       showImage={showImage}
       sendLabelIdle="Send"
       sendLabelRecording="Stop"
-      sendIdleClassName="bg-accent"
       onAttachFiles={onAttachFiles}
       sendDisabledReason={sendDisabledReason}
       onSendBlockedRecover={onSendBlockedRecover}
@@ -99,7 +88,6 @@ test("desktop keeps the model/attachment second row inline with no disclosure to
   expect(host.querySelector('[data-testid="composer-options-toggle"]')).toBeNull();
   /* And no phone hooks leak onto the desktop composer. */
   expect(host.querySelector("[data-mobile2-composer]")).toBeNull();
-  expect(host.querySelector("[data-mobile2-field]")).toBeNull();
   flushSync(() => root.unmount());
 });
 
@@ -124,67 +112,17 @@ test("the phone composer is ONE box: the field, then one tools row inside it", (
   flushSync(() => root.unmount());
 });
 
-test("the tools row reserves 44 px and every control in it is a real 44 px box", () => {
+test("the model holds the row's left edge and the actions its right edge (#1484)", () => {
   mobile = true;
-  const { host, root } = mount(<Harness />);
+  const { host, root } = mount(<Harness stopControl={<button type="button" data-composer-interrupt="">stop</button>} />);
   const tools = host.querySelector("[data-mobile2-tools]")!;
-  expect(tools.className).toContain("min-h-11");
-  const picker = host.querySelector('button[aria-label="Add images"]') as HTMLButtonElement;
-  const send = host.querySelector("[data-mobile2-send]") as HTMLButtonElement;
-  for (const control of [picker, send]) {
-    expect(control.className).toContain("h-11");
-    /* The retired recipe was a 32 px control with a pseudo-element hit area,
-       which measures 32 px to anything reading a bounding box. */
-    expect(control.className).not.toContain("before:-inset-1.5");
-  }
-  /* MicButton's own idle face is that 32 px control and lives outside this
-     lane, so the unit sizes it from its wrapper instead. */
-  const micWrap = [...tools.querySelectorAll("span")].find((child) => child.className.includes("[&>span>button]:h-11"));
-  expect(micWrap).toBeTruthy();
+  const order = [...tools.querySelectorAll('[data-testid="left-marker"], .fld-spacer, button')]
+    .map((part) => part.getAttribute("data-testid") ?? (part.className === "fld-spacer" ? "spacer" : part.getAttribute("aria-label") ?? part.textContent));
+  expect(order).toEqual(["left-marker", "spacer", "Add images", "Dictate", "stop", "Send"]);
   flushSync(() => root.unmount());
 });
 
-test("settings hold the row's left edge and the actions its right edge (#1484)", () => {
-  mobile = true;
-  const { host, root } = mount(<Harness />);
-  const tools = host.querySelector("[data-mobile2-tools]")!;
-  const settings = tools.querySelector("[data-mobile2-tools-settings]")!;
-  const actions = tools.querySelector("[data-mobile2-tools-actions]")!;
-  /* Two groups, settings first, nothing else on the row. */
-  expect([...tools.children]).toEqual([settings, actions]);
-  expect(settings.querySelector('[data-testid="left-marker"]')).toBeTruthy();
-  for (const action of ['button[aria-label="Add images"]', "[data-mobile2-send]", 'button[aria-label="Dictate"]']) {
-    expect(actions.querySelector(action)).toBeTruthy();
-    expect(settings.querySelector(action)).toBeNull();
-  }
-  /* The actions are pushed to the right edge and never shrink; the settings
-     group is the one that yields width (the chip truncates its label). */
-  expect(actions.className.split(" ")).toEqual(expect.arrayContaining(["ml-auto", "shrink-0"]));
-  expect(settings.className.split(" ")).toContain("min-w-0");
-  expect(tools.className.split(" ")).not.toContain("flex-wrap");
-  flushSync(() => root.unmount());
-});
-
-test("with no settings to show, the actions still sit at the right edge", () => {
-  mobile = true;
-  const { host, root } = mount(<Harness leftSlot={null} />);
-  const tools = host.querySelector("[data-mobile2-tools]")!;
-  expect(tools.querySelector("[data-mobile2-tools-settings]")).toBeNull();
-  const actions = tools.querySelector("[data-mobile2-tools-actions]")!;
-  expect([...tools.children]).toEqual([actions]);
-  expect(actions.className.split(" ")).toContain("ml-auto");
-  expect(actions.querySelector("[data-mobile2-send]")).toBeTruthy();
-  flushSync(() => root.unmount());
-});
-
-test("the phone field is 16 px so iOS never zooms the page to reach it", () => {
-  mobile = true;
-  const { host, root } = mount(<Harness />);
-  expect(host.querySelector("[data-mobile2-field]")!.className).toContain("text-[16px]");
-  flushSync(() => root.unmount());
-});
-
-test("the send slot is the ordinary submit with no slot handed in", () => {
+test("Send is the ordinary submit", () => {
   mobile = true;
   const { host, root } = mount(<Harness />);
   const send = host.querySelector("[data-mobile2-send]") as HTMLButtonElement;
@@ -193,53 +131,13 @@ test("the send slot is the ordinary submit with no slot handed in", () => {
   flushSync(() => root.unmount());
 });
 
-test("Stop acts instead of submitting, and stays live with an empty field", () => {
+test("offline, Send says Queue and still submits", () => {
   mobile = true;
-  let stopped = 0;
-  const { host, root } = mount(
-    <Harness sendSlot={{ kind: "stop", label: "Stop the agent", onAct: () => { stopped += 1; } }} />,
-  );
-  const stop = host.querySelector('[data-mobile2-send="stop"]') as HTMLButtonElement;
-  expect(stop).toBeTruthy();
-  /* Not a submit: an empty composer cannot send, and Stop must still act. */
-  expect(stop.getAttribute("type")).toBe("button");
-  expect(stop.disabled).toBe(false);
-  expect(stop.getAttribute("aria-label")).toBe("Stop the agent");
-  flushSync(() => stop.click());
-  expect(stopped).toBe(1);
-  flushSync(() => root.unmount());
-});
-
-test("Queue names itself on the slot and submits", () => {
-  mobile = true;
-  const queue = mount(<Harness sendSlot={{ kind: "queue", label: "Queue — delivers when reconnected", text: "Queue" }} />);
+  const queue = mount(<Harness queue={{ label: "Queue — delivers when reconnected", text: "Queue" }} />);
   const queueBtn = queue.host.querySelector('[data-mobile2-send="queue"]') as HTMLButtonElement;
   expect(queueBtn.textContent).toContain("Queue");
   expect(queueBtn.getAttribute("type")).toBe("submit");
   flushSync(() => queue.root.unmount());
-});
-
-test("a busy slot action cannot be fired twice", () => {
-  mobile = true;
-  let acted = 0;
-  const { host, root } = mount(
-    <Harness sendSlot={{ kind: "stop", label: "Stop the agent", busy: true, onAct: () => { acted += 1; } }} />,
-  );
-  const stop = host.querySelector('[data-mobile2-send="stop"]') as HTMLButtonElement;
-  expect(stop.disabled).toBe(true);
-  expect(acted).toBe(0);
-  flushSync(() => root.unmount());
-});
-
-test("the slot's kind: offline first, then a working turn with nothing typed", () => {
-  const base = { offline: false, working: false, hasDraft: false };
-  expect(composerSlotKind(base)).toBe("send");
-  /* Working with an empty draft is the Stop case; the first keystroke flips it
-     back to send and the message queues behind the turn (§4.2). */
-  expect(composerSlotKind({ ...base, working: true })).toBe("stop");
-  expect(composerSlotKind({ ...base, working: true, hasDraft: true })).toBe("send");
-  expect(composerSlotKind({ ...base, offline: true })).toBe("queue");
-  expect(composerSlotKind({ ...base, offline: true, working: true })).toBe("queue");
 });
 
 test("a blocked Send explains itself inline and offers the recovery action", () => {
@@ -286,7 +184,7 @@ test("the phone textarea still owns paste, with the picker on the row beside it"
   flushSync(() => root.unmount());
 });
 
-test("with images off, the tools row is the chip, the mic and the slot", () => {
+test("with images off, the tools row is the model, the mic and Send", () => {
   mobile = true;
   const { host, root } = mount(<Harness showImage={false} />);
   const tools = host.querySelector("[data-mobile2-tools]")!;

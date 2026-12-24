@@ -464,7 +464,7 @@ three steps, each before any layout code runs:
    |---|---|---|
    | Flowchart | Nodes and edges of the layout input (`getData()`); a subgraph counts as a node | 50 nodes, 40 edges |
    | Sequence | Entries of the message list (`getMessages()`), in which notes, block boundaries and activations count beside messages (4 messages with a note, a loop, an alternative and one activation gave 12), and participants (`getActorKeys()`) | 60 entries, 12 participants |
-   | State | Nodes and edges of the layout input (`getData()`), which includes nested states, start and end points and notes (a composite source for which `getStates()` reports 3 and `getRelations()` 2 gave 8 nodes and 5 edges) | 30 nodes, 40 edges |
+   | State | Nodes and edges of the layout input (`getData()`), which includes nested states, start and end points and notes (a composite source for which `getStates()` reports 3 and `getRelations()` 2 gave 8 nodes and 5 edges) | 20 nodes, 25 edges (30 and 40 before the stage 2 measurement) |
 
    A count over its limit, or a count that cannot be read, is an error. These getters are internal names of
    12.4.0, so the Mermaid version is pinned exactly and the above-limit fixtures of the acceptance table fail
@@ -519,7 +519,7 @@ A block over any limit renders as the raw block.
 | Chart numbers | Finite, at most 1e15 in absolute value; every coordinate finite before it is written | Differences and stacked totals stay finite (section 3, numbers and extents) |
 | Diagram source | 4 KiB and 50 lines, checked by the host | Bounds what is sent to the frame |
 | Diagram type | Flowchart, sequence, state, read before a parser loads | No code is fetched for a refused type |
-| Diagram structure | Flowchart 50 nodes and 40 edges; sequence 60 entries and 12 participants; state 30 nodes and 40 edges; counted after parse | Layout time on a phone (admission before layout) |
+| Diagram structure | Flowchart 50 nodes and 40 edges; sequence 60 entries and 12 participants; state 20 nodes and 25 edges; counted after parse | Layout time on a phone (admission before layout). The state limit was 30 and 40 until the stage 2 prototype measured it over the deadline (`docs/design/intelligent-ui/record-2026-12.md`) |
 | Diagram render | 2 s deadline, then the raw block | Releases the queue; see the budget rules |
 | Diagram output | 1 MiB of SVG | Bounds the XML pass and the image |
 | Sortable table | 500 rows; above that the table renders unsorted as today | Sort cost per click |
@@ -587,7 +587,10 @@ Each case names the stage that proves it: P is the prototype, B is the first bui
 
 The chart component and the diagram host load as their own chunks on first use, the way highlight.js does
 (`src/components/feed/highlight.ts:59-95`). The Mermaid code loads inside the render frame only. A component
-reserves a stable height while its block is open or queued, so drawing it moves nothing.
+reserves a stable height while its block is open or queued, so drawing it moves nothing. The stage 2 prototype
+holds this for a chart and cannot hold it for a diagram, whose height is known only after layout: the queued
+row reserves an estimate read from the diagram's text, and the feed keeps the words being read in place
+(`docs/design/intelligent-ui/README.md`).
 
 ## 4. Text fallback for Telegram and bridge reports
 
@@ -914,7 +917,7 @@ example 8 go ahead, and whether the measured diagram stall on the phone is accep
 | Charts with tooltips and a legend, light and dark | First build |
 | Sequence, flow, architecture, state, trees | First build: sequence, flow and state as their own types; architecture and trees as flowcharts |
 | Sortable tables | First build |
-| Timelines, comparison cards, key metrics | Sketched in example 8 for a decision; built second |
+| Timelines, comparison cards, key metrics | Sketched in example 8 for a decision; built second (moved into the first build by the 2026-12-01 decision, `docs/design/intelligent-ui/README.md`) |
 | Optional interactivity without credential access | Sort and series toggle; components are data-only, and diagram code runs in an origin with no credentials (section 3) |
 | Fixed set, no arbitrary HTML or JavaScript, limits, fallback | Section 3 |
 | Text fallback for Telegram | Section 4: every reply producer, with literal labels and inside the negotiated limits |
@@ -928,7 +931,9 @@ example 8 go ahead, and whether the measured diagram stall on the phone is accep
 - **The diagram stall on a real phone.** Probe D throttled a desktop processor under load. The prototype
   measures the phone driver at 4× and the operator's decision form reports the number.
 - **Whether any browser gives the render frame its own thread.** In the probe's headless Chromium it shared the
-  page's. The design assumes that everywhere.
+  page's. The design assumes that everywhere. The stage 2 prototype since found that Chrome for Testing 149
+  gives a sandboxed frame a process of its own unless that isolation is turned off; its numbers for both
+  cases are in `docs/design/intelligent-ui/record-2026-12.md`. A WebKit engine and a phone remain unmeasured.
 - **Mermaid on Safari.** The vendor's floor is 17.4. The installed browser drivers are Chromium only, so the
   first build needs one check on a WebKit engine or a phone, and one below the floor for the fallback.
 - **Real chunk sizes here.** Section 5 measures upstream files only and rests no verdict on a product chunk
@@ -980,10 +985,11 @@ tarball (sha256 `025eb705…17f515`), private state and a loopback server on an 
 
 ## Deferred — not currently justified
 
-- **An MCP render tool.** It would give the model schema feedback. It costs a round trip per figure, three
-  transcript shapes and a live path that cannot show arguments. Revisit if invalid blocks prove common in use.
+- **An MCP render tool.** No longer deferred: the operator asked for it on 2026-12-22 beside the fenced blocks.
+  `show_visual` checks the same schemas and names the wrong field; its call is drawn as the figure
+  (`docs/design/intelligent-ui/README.md`).
 - **An MCP Apps (`ui://`) host.** Revisit when a component must also run in another vendor's host.
-- **Timeline, metrics and comparison components.** Second build, once example 8 has an answer.
+- **Timeline, metrics and comparison components.** No longer deferred: the operator's 2026-12-01 answer to example 8 moved them into the first build (`docs/design/intelligent-ui/README.md`).
 - **Filters and richer controls** beyond sorting and series toggles.
 - **Growth of a component while its own block streams.** Needs a line-oriented body or a partial parser.
 - **Live deltas for transcript-only conversations.** They need the session to be hosted; the record-by-record

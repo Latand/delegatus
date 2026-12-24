@@ -27,7 +27,6 @@ function itemOrder(items: readonly Item[], includeReasoning = true): string[] {
     if (item.kind === "prose") return [item.text];
     if (item.kind === "think") return includeReasoning ? [item.text] : [];
     if (item.kind === "tool") return [item.id];
-    if (item.kind === "cmd-group") return item.calls.map((call) => call.id);
     return [];
   });
 }
@@ -51,7 +50,7 @@ describe("Codex current-generation turn chronology (#1395)", () => {
 
   test("a streamed reasoning block settles as a collapsed row in its streamed position", () => {
     const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-    const completed = session.feed(fixture, 0, false);
+    const completed = session.feed(fixture, 0);
     const reasoning = completed.items.find((entry) => entry.item.kind === "think")?.item;
     const streamed: RuntimeLiveTurn = {
       turnId: "turn-chronology",
@@ -86,8 +85,8 @@ describe("Codex current-generation turn chronology (#1395)", () => {
 
   test("the live turn and its completed re-render keep the same shared row order", () => {
     const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-    const live = session.feed(fixture.slice(0, finalStart), 0, true);
-    const completed = session.feed(fixture, 0, false);
+    const live = session.feed(fixture.slice(0, finalStart), 0);
+    const completed = session.feed(fixture, 0);
     const liveOrder = itemOrder(entryItems(live.items));
     const completedOrder = itemOrder(entryItems(completed.items));
 

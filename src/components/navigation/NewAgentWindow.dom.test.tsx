@@ -187,3 +187,19 @@ test("a start that finishes behind a closed window opens nothing; a refusal ther
   await show();
   expect(question().value).toBe("");
 });
+
+test("a pasted picture stands in the message field's own tray and can be cleared", async () => {
+  await mount();
+  const props = (question() as unknown as Record<string, { onPaste(event: unknown): void }>)[Object.keys(question()).find((name) => name.startsWith("__reactProps$"))!]!;
+  expect(panel()!.querySelector("[data-testid='attachment-tray']")).toBeNull();
+  await act(async () => props.onPaste({ clipboardData: { files: [new File([new Uint8Array([1, 2, 3])], "shot.png", { type: "image/png" })] }, preventDefault() {} }));
+  await rest();
+  const tray = panel()!.querySelector("[data-testid='attachment-tray']");
+  expect(tray).toBeTruthy();
+  /* Its rules and its press size are named under the field (composer/field.css). */
+  expect(tray!.closest(".fld")).toBeTruthy();
+  expect(tray!.querySelectorAll("[data-testid='attachment-tile']")).toHaveLength(1);
+  await click(tray!.querySelector("[data-clear-all]"));
+  expect(panel()!.querySelector("[data-testid='attachment-tray']")).toBeNull();
+  expect(panel()!.querySelector(".fld")).toBeNull();
+});
