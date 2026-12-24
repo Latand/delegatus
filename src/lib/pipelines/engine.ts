@@ -40,6 +40,7 @@ import { assertOperationLease, awaitLeasedOperation, currentOperationLease, leas
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { pipelineRuntimeReads } from "./runtimeReads";
 import { readRuntimeSnapshot } from "@/lib/runtime/snapshotReads";
+import { mergeStageRefusal, MergeStageRefusedError } from "./mergeStageAdmission";
 import { pipelinePublishesRemoteBranch, MISSING_DELIVERY_REMOTE, LOCAL_DELIVERY_PUBLISH_REFUSAL, publicationDeadlineKind, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { controllerSnapshotPorts } from "./controllerSnapshot";
@@ -724,6 +725,14 @@ function sizingBriefer(briefer: PipelineBriefer, fallbackConversationId: string 
   if (briefer.kind === "operator") return briefer;
   const conversationId = briefer.conversationId ?? fallbackConversationId;
   return { kind: "agent", runtime: conversationId ? ports.conversationRuntime?.(conversationId) ?? null : null };
+}
+
+/** The merge-stage rule of creation over a graph edit of a stored lane: refused
+    when a merge stage admissible in `before`, or absent from it, no longer is. */
+function mergeStageEditRefusal(pipeline: Pipeline, before: PipelineStage[], stages: PipelineStage[]) {
+  const target = pipeline.delivery?.target;
+  return mergeStageRefusal({ ...pipeline, stages }, target, pipeline.delivery?.disposition === "comparison",
+    () => target ? pipelineDeliveryLookup({ ...target, active: true }) : null, before);
 }
 
 /** The sizing rules (docs/design/model-sizing-tiers.md §2) over stages already
@@ -17539,6 +17548,16 @@ async function admitPipelineFromRequest(
   if (taskLinkError) return { error: taskLinkError, status: 400 };
   const elsewhere = pipelineTasksRunElsewhere(taskIds, tasks);
   if (elsewhere) return elsewhere;
+  /* Read before anything is reserved or queued for this lane. Ownership can
+     still change until the record is stored, so both creation paths below
+     decide it again in the mutation that assigns the delivery. */
+  const activeOwner = () => pipelineDeliveryLookup({ ...target, active: true });
+  const mergeRefusal = mergeStageRefusal(pipeline, target, targetInput?.comparison === true, () => {
+    const owner = activeOwner();
+    // A concurrent call with the same key stored this lane; the create below replays it.
+    return owner?.creationRequest && owner.creationRequest.key === pipeline.creationRequest?.key ? null : owner;
+  });
+  if (mergeRefusal) return mergeRefusal;
   try {
     await reserveProactiveLane(pipeline, options.creationRequest?.key ?? options.spawnParams?.launchId ?? pipeline.id);
   } catch (error) { return { error: error instanceof Error ? error.message : String(error), status: 403 }; }
@@ -17555,6 +17574,7 @@ async function admitPipelineFromRequest(
       });
     } catch (error) {
       if (options.refreshOf && error instanceof Error && error.message.startsWith("target already owned")) return { error: error.message, status: 409 };
+      if (error instanceof MergeStageRefusedError) return { error: error.message, status: error.status };
       if (!options.queueWhenBusy || !(error instanceof StoreBusyBeforeAdmissionError)) throw error;
       const entry = queuePipelineCreation(pipeline, target, targetInput?.comparison === true, error.message);
       if (pipeline.state === "provisioning") reportProvisioningPhase(pipeline.id, { phase: "accepted", admission: "queued" }, entry.queuedAt);
@@ -17587,6 +17607,8 @@ async function admitPipelineFromRequest(
     if (taskLinkError) return { error: taskLinkError, status: 400 };
     const elsewhere = pipelineTasksRunElsewhere(taskIds, tasks);
     if (elsewhere) return elsewhere;
+    const mergeRefusal = mergeStageRefusal(pipeline, target, targetInput?.comparison === true, activeOwner);
+    if (mergeRefusal) return mergeRefusal;
     assignPipelineDelivery(pipeline, target, targetInput?.comparison);
     pipelines.push(pipeline);
     await persist();
@@ -19372,6 +19394,7 @@ async function applyPipelinePatch(
       const displaced = startedStagePositionRefusal(pipeline, inputs);
       if (displaced) return displaced;
       if (predecessor) predecessor.next = inserted.id;
+      const stagesBefore = pipeline.stages;
       const replaced = pipeline.state === "draft"
         ? replaceDraftStages(pipeline, inputs, ports.roleLookup)
         : replaceStartedStages(pipeline, inputs, ports.roleLookup);
@@ -19387,6 +19410,8 @@ async function applyPipelinePatch(
       const added = new Set(pipeline.stages.map((stage) => stage.id).filter((stageId) => !before.has(stageId)));
       const addedSizingRefusal = stageSizingRefusal(pipeline.stages, graphEditBriefer(actor, pipeline, ports), ports, added);
       if (addedSizingRefusal) return addedSizingRefusal;
+      const addedMergeRefusal = mergeStageEditRefusal(pipeline, stagesBefore, pipeline.stages);
+      if (addedMergeRefusal) return addedMergeRefusal;
       legacyAnswer = newLegacyReviewAnswer(replaced.legacyReview);
       const fixer = legacyAnswer.convertedStages?.[0]?.fixer;
       graphEdit = recordGraphEdit(pipeline, ports, actor, {
@@ -19421,8 +19446,11 @@ async function applyPipelinePatch(
         if (input.next === removed.id) input.next = bypass;
         if (input.onFail?.to === removed.id) input.onFail = null;
       }
+      const stagesBefore = pipeline.stages;
       const replaced = replaceDraftStages(pipeline, inputs, ports.roleLookup);
       if (replaced.error) return { error: replaced.error, status: 400, ...(replaced.violations ? { violations: replaced.violations } : {}) };
+      const mergeRefusal = mergeStageEditRefusal(pipeline, stagesBefore, pipeline.stages);
+      if (mergeRefusal) return mergeRefusal;
       graphEdit = recordGraphEdit(pipeline, ports, actor, { action: "remove-stage", stageId: removed.id, effect: "applied", appliesFromAttempt: null, summary: `removed stage ${removed.id}` });
     } else if (req.action === "reorder-stage") {
       const closed = closedGraphRefusal(pipeline);
@@ -19449,10 +19477,13 @@ async function applyPipelinePatch(
       }
       const displaced = startedStagePositionRefusal(pipeline, ordered);
       if (displaced) return displaced;
+      const stagesBefore = pipeline.stages;
       const replaced = pipeline.state === "draft"
         ? replaceDraftStages(pipeline, ordered, ports.roleLookup)
         : replaceStartedStages(pipeline, ordered, ports.roleLookup);
       if (replaced.error) return { error: replaced.error, status: 400, ...(replaced.violations ? { violations: replaced.violations } : {}) };
+      const mergeRefusal = mergeStageEditRefusal(pipeline, stagesBefore, pipeline.stages);
+      if (mergeRefusal) return mergeRefusal;
       graphEdit = recordGraphEdit(pipeline, ports, actor, {
         action: "reorder-stage",
         stageId: Array.isArray(req.stageIds) ? null : req.stageId ?? null,
@@ -19486,6 +19517,8 @@ async function applyPipelinePatch(
         const candidate = pipeline.stages.map((item) => (item.id === from.id ? { ...item, next: req.to as string | null } : item));
         const graphError = pipelineGraphError(candidate);
         if (graphError) return { error: graphError, status: 400 };
+        const mergeRefusal = mergeStageEditRefusal(pipeline, pipeline.stages, candidate);
+        if (mergeRefusal) return mergeRefusal;
         from.next = req.to;
         graphEdit = recordGraphEdit(pipeline, ports, actor, {
           action: "set-edge", stageId: from.id, effect: "applied", appliesFromAttempt: null,
@@ -19521,6 +19554,8 @@ async function applyPipelinePatch(
           const candidate = pipeline.stages.map((item) => (item.id === from.id ? { ...item, onFail } : item));
           const graphError = pipelineGraphError(candidate);
           if (graphError) return { error: graphError, status: 400 };
+          const mergeRefusal = mergeStageEditRefusal(pipeline, pipeline.stages, candidate);
+          if (mergeRefusal) return mergeRefusal;
           /* A fail edge makes the stage a review gate, so an agent cannot turn
              a Sonnet or Haiku stage into one (R1). */
           const gateRefusal = actor && actor.kind !== "operator" ? reviewGateRefusal(from.effectiveRole, from.role?.params, from.effectiveRole.roleId) : null;
@@ -20526,6 +20561,8 @@ async function applyPipelinePatch(
         if (!isEffectiveRole(target.effectiveRole)) return { error: "stage role is not a valid engine/model/effort combination", status: 400 };
         const overrideSizingRefusal = stageSizingRefusal(pipeline.stages.map(item => item.id === target.id ? target : item), graphEditBriefer(actor, pipeline, ports), ports, new Set([target.id]));
         if (overrideSizingRefusal) return { error: overrideSizingRefusal.error, status: 400 };
+        const overrideMergeRefusal = mergeStageEditRefusal(pipeline, pipeline.stages, pipeline.stages.map(item => item.id === target.id ? target : item));
+        if (overrideMergeRefusal) return overrideMergeRefusal;
       }
 
       if (req.agentMemoryMaxBytes !== undefined) target.agentMemoryMaxBytes = req.agentMemoryMaxBytes;
