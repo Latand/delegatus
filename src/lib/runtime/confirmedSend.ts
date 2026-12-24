@@ -108,7 +108,7 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
 
 /** One reader owns both arrival evidence and its terminal turn association. */
 export interface ConfirmedSendEvidence {
-  source: "canonical" | "claude-native-result" | "claude-native-input" | "antigravity-ledger";
+  source: "canonical" | "claude-native-result" | "claude-native-input" | "claude-native-transcript" | "antigravity-ledger";
   turnId: string | null;
   sessionId?: string;
   inputUuid?: string;
@@ -145,7 +145,6 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
       let target = states.find(state => state.entry.id === (owner.batchId ?? operationId));
       if (target?.nativeUnverified) return null;
       if (target?.native) {
-        if (!target.nativeResult && !(target.delivered && target.nativeConsumed?.turnId)) return null;
         const durable = await ledger.loadDurable(generation.id);
         target = durable.find(state => state.entry.id === (owner.batchId ?? operationId));
         if (!target?.native || target.nativeUnverified) return null;
@@ -156,9 +155,16 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
           source: "claude-native-input", turnId: target.nativeConsumed.turnId,
           sessionId: generation.id, inputUuid: target.native.inputUuid,
         };
+        // Without a result the recipient's own record of this input proves the
+        // arrival. It names no turn owner, so none is claimed.
+        if (!proof) {
+          const { claudeInputArrived } = await import("./claudeTranscriptArrival");
+          return await claudeInputArrived(generation.path, durable, target, generation.id)
+            ? { source: "claude-native-transcript", turnId: null, sessionId: generation.id, inputUuid: target.native.inputUuid } : null;
+        }
         // load() validates session, writer, process and ordered input membership
         // against the persisted intent. A transcript echo alone has no owner.
-        return target.delivered && proof && proof.sessionId === generation.id && proof.inputUuids.includes(target.native.inputUuid)
+        return target.delivered && proof.sessionId === generation.id && proof.inputUuids.includes(target.native.inputUuid)
           ? { source: "claude-native-result", turnId: proof.turnId, sessionId: proof.sessionId,
             inputUuid: target.native.inputUuid, resultUuid: proof.resultUuid } : null;
       }

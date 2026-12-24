@@ -10250,7 +10250,12 @@ describe("native evidence with admission contained", () => {
       } else {
         await until(() => store.load(sessionId).some(event => event.kind === "turn-ended" && event.turnId === "incumbent"));
         expect(outcome).toBeNull();
+        // The turn it waited behind has ended: one last window, then uncertain.
         confirmation.expire();
+        await Bun.sleep(5);
+        expect(outcome).toBeNull();
+        expect(timers.forEntry(follower.id).delay).toBe(10 * 60_000);
+        timers.forEntry(follower.id).expire();
         await expect(sent).rejects.toThrow("Claude delivery confirmation timed out");
         expect(ledger.load(sessionId).find(row => row.entry.id === follower.id)?.delivered).toBe(false);
       }
