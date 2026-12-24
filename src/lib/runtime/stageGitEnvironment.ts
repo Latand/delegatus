@@ -4,6 +4,7 @@ import type { AgentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { restoreStageGitGuard } from "@/lib/git/stageAttemptGuard";
 import { findPipelineRecord } from "@/lib/pipelines/store";
+import type { PipelineStageAttempt } from "@/lib/pipelines/types";
 import { realExec } from "@/lib/workflows/provision";
 
 /** The stable code a send carries when its only route was restarting the host
@@ -27,9 +28,10 @@ export class StageAttemptSettledError extends Error {
   }
 }
 
-function settledAttemptRefusal(pipelineId: string, stageId: string, state: string,
+function settledAttemptRefusal(pipelineId: string, stageId: string, { state, completedAt }: Pick<PipelineStageAttempt, "state" | "completedAt">,
   successorConversationId: string | null): string {
-  const action = state === "needs_decision" ? "pipeline_action resolve-decision or retry-stage" : "pipeline_action retry-stage";
+  // A park that stamped no completion holds no question for resolve-decision to answer.
+  const action = state === "needs_decision" && completedAt ? "pipeline_action resolve-decision or retry-stage" : "pipeline_action retry-stage";
   const instead = successorConversationId ? `Send to its live attempt ${successorConversationId}, or use ${action}` : `Use ${action}`;
   return `${STAGE_ATTEMPT_SETTLED_PREFIX} (${state}); its host is not restarted for new messages. ${instead} on pipeline ${pipelineId} stage ${stageId}`;
 }
@@ -67,7 +69,7 @@ async function stageRehostResolver(registry: AgentRegistry, conversationId: stri
       const successor = pipeline.runs.find(run => run.stageId === member.stageId)?.attempts
         .filter(row => row.n > member.round! && LIVE_ATTEMPT_STATES.has(row.state) && row.conversationId
           && registry.canonicalConversationId(row.conversationId as ViewerConversationId) !== current!.id).at(-1);
-      throw new StageAttemptSettledError(settledAttemptRefusal(pipeline.id, member.stageId!, attempt.state,
+      throw new StageAttemptSettledError(settledAttemptRefusal(pipeline.id, member.stageId!, attempt,
         successor?.conversationId ?? null));
     }
     return { launchId: attempt.launchId, identity: JSON.stringify([pipeline.id, member.stageId, member.round, current!.id, attempt.launchId]) };
