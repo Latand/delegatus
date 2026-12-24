@@ -19,7 +19,7 @@ const previousStateDir = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = sandbox;
 seedForgeCommitAccount(sandbox);
 
-const { MERGE_POLL_MS, MERGE_SETTLE_MS, MERGE_WAIT_LIMIT_MS, MERGE_REASONS, mergeAdmission, productionAutoMergePorts, resetAutoMergeForTests, sweepAutoMerge, sweepTaskFinishes } = await import("./autoMerge");
+const { MERGE_POLL_MS, MERGE_SETTLE_MS, MERGE_WAIT_LIMIT_MS, MERGE_REASONS, mergeAdmission, mergeEligible, productionAutoMergePorts, resetAutoMergeForTests, sweepAutoMerge, sweepTaskFinishes } = await import("./autoMerge");
 const { refreshRequest, refreshReservation } = await import("./autoRefresh");
 const { defaultPipelinePorts, normalizeStages, patchPipeline } = await import("@/lib/pipelines/engine");
 const { pipelineRoleLookup } = await import("@/lib/pipelines/roles");
@@ -896,6 +896,73 @@ process.exit(1);
     const [output, error, code] = await Promise.all([new Response(reader.stdout).text(), new Response(reader.stderr).text(), reader.exited]);
     expectMergeChildSuccess(code, error);
     expect(JSON.parse(output)).toEqual([["missed-admission", HEAD]]);
+  });
+
+  test("only an authorized explicit retry admits a pre-setting completion and records the exception", async () => {
+    resetAutoMergeForTests();
+    setMergeOnReview(PROJECT, false, "operator", iso(T0 - 100));
+    const lane = missingPrLane("older-completion");
+    lane.delivery!.target.pr = 7;
+    lane.publishedCommit = HEAD;
+    savePipelines([lane]);
+    const ports = { now: () => iso(T0 + 1) } as never;
+    const retry = { action: "retry-merge", admitBeforeSetting: true } as const;
+    expect((await patchPipeline(lane.id, retry, ports)).error).toContain("setting is off");
+    setMergeOnReview(PROJECT, true, "operator", iso(T0));
+    expect(mergeAdmission(lane, T0)).toEqual({ reason: "lane did not complete after the merge setting was enabled" });
+    const impostor = { kind: "agent", conversationId: "conversation_other", role: "orchestrator", designatedSeat: true } as const;
+    expect((await patchPipeline(lane.id, retry, ports, impostor)).status).toBe(403);
+    expect((await patchPipeline(lane.id, { ...retry, admitBeforeSetting: "true" } as never, ports)).status).toBe(400);
+    expect((await patchPipeline(lane.id, retry, ports, { kind: "operator" }, undefined, "member")).status).toBe(403);
+    expect(loadPipelines()[0]!.merge).toBeUndefined();
+    expect((await patchPipeline(lane.id, retry, ports, { kind: "operator" })).error).toBeUndefined();
+    expect(loadPipelines()[0]!.merge).toMatchObject({ state: "queued", policyChangedAt: iso(T0),
+      explicitAdmission: { beforeSetting: true, actor: { kind: "operator" }, at: iso(T0 + 1) } });
+  });
+
+  test("a separate review binds a terminal pass to the build, project, delivery and published SHA", async () => {
+    resetAutoMergeForTests();
+    setMergeOnReview(PROJECT, false, "operator", iso(T0 - 8_000_000));
+    setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
+    const lane = missingPrLane("external-review");
+    lane.delivery!.target.pr = 7;
+    lane.publishedCommit = HEAD;
+    lane.runs[1]!.attempts = [];
+    lane.runs[0]!.attempts[0]!.conversationId = "conversation_build";
+    savePipelines([lane]);
+    expect(mergeAdmission(lane, T0)).toEqual({ reason: "lane has not met the review merge bar" });
+    const file = path.join(sandbox, "review.jsonl");
+    const answer = (head: string, verdict: string) => fs.writeFileSync(file, JSON.stringify({
+      type: "assistant", timestamp: iso(T0 - 500), message: { role: "assistant", stop_reason: "end_turn",
+        content: [{ type: "text", text: `Reviewed head: ${head}\nVerdict: ${verdict}` }] },
+    }) + "\n");
+    const req = { action: "retry-merge", reviewConversationId: "conversation_review" } as const;
+    const source = { project: PROJECT, build: "conversation_build", path: file, engine: "claude" as const };
+    const ports = { ...defaultPipelinePorts(), now: () => iso(T0), sourcePathAllowed: () => true, separateReview: () => source };
+    answer(HEAD, "fail");
+    expect((await patchPipeline(lane.id, req, ports)).status).toBe(409);
+    answer("b".repeat(40), "pass");
+    expect((await patchPipeline(lane.id, req, ports)).status).toBe(409);
+    answer(HEAD, "pass");
+    expect((await patchPipeline(lane.id, req, ports, null)).status).toBe(403);
+    const changed = await patchPipeline(lane.id, req, { ...ports, durableTurnEvidence: async (...args) => {
+      const current = await ports.durableTurnEvidence(...args);
+      answer(HEAD, "needs_decision");
+      return current;
+    } });
+    expect(changed.status).toBe(409);
+    answer(HEAD, "pass");
+    for (const mismatch of [{ project: "other" }, { build: "conversation_other" }]) {
+      expect((await patchPipeline(lane.id, req, { ...ports, separateReview: () => ({ ...source, ...mismatch }) })).status).toBe(409);
+    }
+    expect(loadPipelines()[0]!.merge).toBeUndefined();
+    expect((await patchPipeline(lane.id, req, ports)).error).toBeUndefined();
+    const stored = loadPipelines()[0]!;
+    expect(stored.merge?.explicitAdmission?.review).toEqual({ conversationId: req.reviewConversationId,
+      buildConversationId: source.build, head: HEAD, at: iso(T0 - 500), epoch: 1 });
+    expect(mergeEligible(stored)).toBe(true);
+    stored.delivery!.epoch++;
+    expect(mergeEligible(stored)).toBe(false);
   });
 
   test("retry-merge creates a missing record for a completed eligible lane and preserves it on a duplicate retry", async () => {

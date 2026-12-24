@@ -7,7 +7,7 @@ import { dependencyInstallFailure, prepareLockedDependencies } from "./lockedDep
 import { stateDir } from "@/lib/configDir";
 import { shortId } from "@/lib/shortIds";
 export { preparePipelineSetup } from "./setupRecipe";
-import { publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyConfigurationFault, publicationPrivacyRefusal } from "./publicationHistory";
+import { INTERRUPTED_PUBLICATION_NOT_LANDED, notLandedPublicationPark, publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyConfigurationFault, publicationPrivacyRefusal, UNCONFIRMED_PUBLICATION_NOT_LANDED } from "./publicationHistory";
 export { publicationFailurePhase } from "./publicationHistory";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -37,7 +37,8 @@ import { clipPublicationText, keepPublicationRefusal, publicationRecordText } fr
 import { decisiveRefusal, publicationApp403, publicationDeadlineKind, publicationFrozenInstallFailure, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
 import type { Pipeline, PipelinePublicationFailure, PipelinePublicationResult } from "./types";
 import { pathIsDeclaredOutput } from "./stageAccess";
-import { readWorktreeProvenance, recordWorktreeProvenance } from "./worktreeProvenance";
+import { readWorktreeProvenance, recordWorktreeProvenance, worktreeRegistration } from "./worktreeProvenance";
+import { recoverLaneIndexLock, withLaneIndexLockRecovery } from "./indexLock";
 import { CpuContainmentUnavailable, wrapWorkCommand } from "@/lib/runtime/cpuPlacement";
 import { cpuPriorityEnv } from "@/lib/runtime/cpuPriority";
 import { instanceCpuPrioritySource } from "@/lib/runtime/cpuAdmissionScope";
@@ -810,7 +811,25 @@ async function finishInterruptedCheckout(pipeline: Pipeline, branch: string, sta
     currentLock = null;
   }
   if (currentLock !== originalLock) return { ok: false, error: "the interrupted pipeline checkout index lock changed during repair admission; preserve it and retry-stage" };
-  if (currentLock !== null) fs.unlinkSync(indexLock);
+  if (currentLock !== null) {
+    const absoluteGitDir = fs.realpathSync(gitDir.stdout.trim());
+    const recoveryRegistration = worktreeRegistration(pipeline.worktreeDir);
+    if (!recoveryRegistration || fs.realpathSync(recoveryRegistration.admin) !== absoluteGitDir) {
+      return { ok: false, error: "the interrupted pipeline checkout Git directory could not be tied to its registration; preserve its index" };
+    }
+    const recoveryExec: ExecPort = (command, args, cwd, env, options) => exec(command, args, cwd,
+      options?.signal ?? signal, { env, timeoutMs: options?.timeoutMs });
+    const recovery = await recoverLaneIndexLock(pipeline, indexLock, recoveryExec,
+      "interrupted checkout initialization", undefined, { signal }, true, () => {
+        try {
+          const current = worktreeRegistration(pipeline.worktreeDir);
+          return fs.realpathSync(pipeline.worktreeDir) === registeredPath
+            && current !== null && fs.realpathSync(current.admin) === absoluteGitDir
+            && fs.readFileSync(path.join(absoluteGitDir, "HEAD"), "utf8").trim() === `ref: refs/heads/${branch}`;
+        } catch { return false; }
+      });
+    if (recovery) return { ok: false, error: `the interrupted pipeline checkout index could not be safely recovered: ${recovery}` };
+  }
   const index = await exec("git", ["read-tree", "HEAD"], pipeline.worktreeDir, signal);
   if (index.code !== 0) return failure("rebuilding the interrupted pipeline checkout index", index);
   // Checkout only files proven missing. If one appears after the scan, Git
@@ -1008,9 +1027,14 @@ async function commitStageTree(pipeline: Pipeline, parent: string, tree: string,
   if (branch.code !== 0 || !branch.stdout.trim().startsWith("refs/heads/")) return failure("pinning the stage commit branch", branch);
   const locations = await exec("git", ["rev-parse", "--path-format=absolute", "--git-path", "index"], cwd);
   if (locations.code !== 0 || !path.isAbsolute(locations.stdout.trim())) return failure("locating stage index custody", locations);
-  // An observed foreign claim is never ours to remove or to spend a retry on.
-  if (fs.existsSync(`${locations.stdout.trim()}.lock`)) return { ok: false, deferred: true,
-    error: "stage index custody is held by another Git writer; retrying later" };
+  const lock = `${locations.stdout.trim()}.lock`;
+  if (fs.existsSync(lock)) {
+    // Keep a blocked commit from spending its durable hook/repair intent.
+    if (!worktreeRegistration(cwd)) return { ok: false, deferred: true,
+      error: "stage index custody is held by another Git writer; retrying later" };
+    const refusal = await recoverLaneIndexLock(pipeline, lock, exec, "commit");
+    if (refusal) return { ok: false, error: `committing the passed stage: ${refusal}` };
+  }
   if (outputPaths) {
     const changedPaths = await exec("git", ["diff", "--name-only", "--no-renames", "-z", parent, tree, "--"], cwd);
     if (changedPaths.code !== 0) return failure("verifying the stage commit output tree", changedPaths);
@@ -1066,6 +1090,7 @@ export async function commitPipelineStage(
   receiptFile?: string,
   control?: StageCommitControl,
 ): Promise<PipelineGitResult> {
+  exec = withLaneIndexLockRecovery(pipeline, exec);
   // A Viewer exit can leave a source-owned link behind. Reap it before
   // inspecting paths or recovering an already-landed commit.
   try { isolateWorktreeDependencies(pipeline); }
@@ -1186,7 +1211,7 @@ export async function commitPipelineStage(
       ...(receipt ? [`Delegatus-Stage-Commit: ${receipt.id}`] : [])], exec, allowCommit ? undefined : changedOutputPaths,
       () => control?.beforeCommit(sha));
   if (!commit.ok) {
-    if (commit.deferred) return commit;
+    if (commit.deferred || commit.error.startsWith("committing the passed stage: index.lock ")) return commit;
     return { ...commit,
       commitRefusal: await stageCommitRefusal(allowCommit ? null : changedOutputPaths, exec, pipeline.worktreeDir) };
   }
@@ -1395,6 +1420,34 @@ export async function verifyPassedHeadIntegration(pipeline: Pipeline, passed: st
     }
   }
   return { ok: true, passedSha: passed, acceptedSha: accepted, mainSha };
+}
+
+/** The delivery repository's current main tip for an integration proof a
+    running stage asks for. It is read from the remote and fetched by exact
+    SHA, never taken from a tracking ref the stage could have moved. */
+export async function fetchDeliveryBaseTip(pipeline: Pipeline, exec: ExecPort): Promise<{ ok: true; sha: string } | { ok: false; error: string }> {
+  const base = pipeline.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH;
+  if (!validBaseBranch(base)) return { ok: false, error: INVALID_BASE_BRANCH };
+  const target = pipeline.delivery?.target;
+  if (!target?.remote) return { ok: false, error: "the lane has no delivery remote" };
+  const fork = !!target.prRepository && target.prRepository.toLowerCase() !== target.repository.toLowerCase();
+  if (fork && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(target.prRepository!)) {
+    return { ok: false, error: "the verified pull request base repository is invalid" };
+  }
+  const remote = fork ? `https://github.com/${target.prRepository}.git` : target.remote;
+  const ref = `refs/heads/${base}`;
+  const read = await exec("git", ["ls-remote", "--heads", remote, ref], pipeline.worktreeDir, pipelineLiteralGitEnv(),
+    { timeoutMs: parseInt(REMOTE_READ_TIMEOUT) * 1_000 });
+  if (read.code !== 0) return killedAtBound(read)
+    ? { ok: false, error: `reading origin/${base}: git remote read timed out after ${REMOTE_READ_TIMEOUT}` } : failure(`reading origin/${base}`, read);
+  const rows = read.stdout.trim().split("\n").filter(Boolean);
+  const [sha, name, extra] = rows[0]?.trim().split(/\s+/) ?? [];
+  if (rows.length !== 1 || !sha || !/^[0-9a-f]{40}$/i.test(sha) || name !== ref || extra) {
+    return { ok: false, error: `the delivery remote returned no exact origin/${base} tip` };
+  }
+  const fetched = await exec("git", ["fetch", "--no-tags", remote, sha], pipeline.worktreeDir, pipelineLiteralGitEnv(), { timeoutMs: 30_000 });
+  if (fetched.code !== 0) return failure(`fetching origin/${base} at ${shortId(sha)}`, fetched);
+  return { ok: true, sha };
 }
 
 /** `git cherry` strips whitespace before comparing patch IDs. Keep its fast
@@ -2662,17 +2715,17 @@ async function reconcilePublication(id: string, expectedEpoch: number, exec: Exe
         ? { ok: true, sha: operation.sha, remote: "published", ...(phaseTimings ? { phaseTimings } : {}) }
         : retained
           ? { ok: false, error: failure ? publicationFailureDetail(failure)
-            : retained.ok ? "publication did not leave its accepted head on the remote; the executor completed without confirmation"
+            : retained.ok ? UNCONFIRMED_PUBLICATION_NOT_LANDED
               : redactBounded(redactPublicationText(retained.error), 4500),
             ...(failure ? { failure } : {}), ...(!retained.ok && retained.outcome ? { outcome: retained.outcome } : {}),
             ...(phaseTimings ? { phaseTimings } : {}) }
-          : { ok: false, error: "interrupted publication did not leave its accepted head on the remote" };
+          : { ok: false, error: INTERRUPTED_PUBLICATION_NOT_LANDED };
       if (!result.ok && (!retained || (retained.ok && retained.uncertain))) result.outcome = "not-landed";
       const attempt = current.runs.find((run) => run.stageId === current.cursor?.stageId)?.attempts.at(-1);
       const publicationPark = current.stateDetail?.startsWith("publishing the passed stage:") === true
         || current.stateDetail?.startsWith("the worktree moved ") === true
         || current.stateDetail?.startsWith("the accepted head cannot be verified before completion:") === true
-        || current.stateDetail === "interrupted publication did not leave its accepted head on the remote";
+        || notLandedPublicationPark(current.stateDetail);
       // Older engines parked the accepted attempt itself. Preserve its pass
       // before replacing the legacy display prefix, and upgrade the operation
       // so subsequent recovery uses durable identity rather than diagnostics.
@@ -3049,7 +3102,7 @@ export async function synchronizePipelineRetryHead(pipeline: Pipeline, exec: Exe
 
   const localIsAncestor = (await exec("git", ["merge-base", "--is-ancestor", local.sha, remoteSha], pipeline.worktreeDir));
   if (localIsAncestor.code === 0) {
-    const merge = (await exec("git", ["merge", "--ff-only", "--no-overwrite-ignore", remoteSha], pipeline.worktreeDir));
+    const merge = await withLaneIndexLockRecovery(pipeline, exec)("git", ["merge", "--ff-only", "--no-overwrite-ignore", remoteSha], pipeline.worktreeDir);
     if (merge.code !== 0) return failure("fast-forwarding the pipeline worktree to its remote repair", merge);
     return { ok: true, sha: remoteSha };
   }

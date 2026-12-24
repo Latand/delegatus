@@ -14,7 +14,7 @@ import { DEPLOY_ADMISSION_BUDGET_MS } from "@/lib/runtime/admissionBudget";
 import { hostExitText, hostExitWriterPending, readHostExit } from "@/lib/runtime/hostExit";
 import { assertProactiveTaskExecution, proactiveTaskExecutionError, proactiveConversationTaskIds, proactiveConversationContext, assertProactivePipelineExecution, proactivePipelineExecutionError, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 import { isolateWorktreeDependencies, prepareWorktreeDependencies } from "./worktreeDependencies";
-import { prepareLockedDependencies } from "./lockedDependencies";
+import { DEPENDENCY_WRITER_WAIT_MS, DependencyWriterBusy, prepareLockedDependencies } from "./lockedDependencies";
 import { settledPublicationForHead } from "./publicationEvidence";
 import { claudeCloudTaskFingerprint, codexCloudEnvironmentId, pipelineStageRuntime, reserveCloudStageAccount } from "@/lib/projects/settings";
 import { cloudAccountVersion, recordCloudEnvironmentConnectFailure, cloudEnvironmentChoiceFingerprint } from "@/lib/projects/codexCloudEnvironments";
@@ -52,7 +52,7 @@ import { resolveSendReceipt, SEND_LOST_REASON, sendReceiptFor, type SendReceipt 
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
 import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, unstartedStageLaunchRefusal } from "./interruptedLaunch";
 import { stageRepairDelivery } from "./repairDelivery";
-import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
+import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, INTERRUPTED_PUBLICATION_NOT_LANDED, notLandedPublicationPark, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
 import type { RuntimeSwitchDelivery } from "./runtimeSwitch";
 import type { PipelineAccountHold, PipelineRuntimeSwitch } from "./types";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
@@ -78,7 +78,8 @@ import { activeDrain, type DrainLease } from "@/lib/selfUpdate/drain";
 import { tryConversationActuation, withConversationActuation } from "@/lib/deliveryActuation";
 import { codexServiceTierRefusal, hiddenAccountsTierRefusal, tierOffers, CodexServiceTierUnavailableError } from "@/lib/accounts/codexServiceTiers";
 import { codexSessionRoots, listCodexAccounts } from "@/lib/accounts/codex";
-import { listAntigravityAccounts } from "@/lib/accounts/antigravity";
+import { antigravitySessionRoots, listAntigravityAccounts } from "@/lib/accounts/antigravity";
+import { isAntigravityTranscriptPath } from "@/lib/scanner/antigravityNative";
 import { accountManager, AccountAuthenticationRequiredError, ProjectAccountRefusedError, resolveProjectSpawnAfterLiveRead } from "@/lib/accounts/manager";
 import { validateMigrationTargetRoot } from "@/lib/accounts/migration/targetRoot";
 import { sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
@@ -99,7 +100,7 @@ import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/mi
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
-import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, setupTreeProvenGone, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForPath, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { transcriptAllowed } from "@/lib/agent/spawnParent";
@@ -156,7 +157,7 @@ import { EXACT_SKIP_CAPABILITY, servingControllerSupports } from "./controllerCa
 import { BACKGROUND_TASK_WAIT_DETAIL_PREFIX, describeBackgroundTasks, liveBackgroundTasks, stepBackgroundWait } from "./backgroundTasks";
 import { durableStageTurnEvidence, stageTurnEvidenceCurrent, type StageTurnEvidence } from "./durableEvidence";
 import { defaultStageFailEdge, FAIL_EDGE_BUDGET_SPENT_DETAIL, advanceFailEdgeBudgetSpent, failEdgeBudgetSpent, failEdgeExhaustion, failEdgeMaxRounds, failEdgeRoundsUsed, terminalAdvanceHandoff, terminalReviewBudgetSpent, terminalReviewPark, terminalReviewPendingFromAttempt } from "./failEdgeBudget";
-import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration } from "./git";
+import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration, fetchDeliveryBaseTip } from "./git";
 import {
   DEFAULT_FAIL_EDGE_ROUNDS,
   MAX_FAIL_EDGE_ROUNDS,
@@ -185,7 +186,7 @@ import { publicationDecisionQuestion, publicationRefusalHandoff, publicationRefu
 import { composeCloudStageInput } from "./cloudStageInput";
 import { createStageInputExec } from "./stageInputExec";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
-import { acceptedSkipInputHead, renderStagePrompt } from "./prompts";
+import { acceptedSkipInputHead, isMergerBatchStage, renderStagePrompt } from "./prompts";
 import { resolveStageTestGuidance } from "./testGuidance";
 import { PIPELINE_ROLE_IDS, pipelineRoleLookup, resolvePipelineRole, stageRuntimeIsExplicit, validatePipelineRoleParams, type PipelineRoleLookup } from "./roles";
 import { isReadOnlyLockedRole } from "@/lib/roles/locks";
@@ -215,15 +216,18 @@ import { mergeOnReviewEnabled } from "@/lib/projects/settings";
 import { ensurePipelineForTask, isTaskSpawnPipelineParams, type TaskPipelineSpawnParams, type TaskSpawnPipelineParams } from "./taskBinding";
 import { assignmentHoldsIdentity } from "@/lib/tasks/membership";
 import { MAX_DECISION_ANSWER_CHARS, PIPELINE_CONTROLLER_ROLE } from "./types";
-import { lanePullRequest, mergeAdmission, mergeEligible, nudgeAutoMerge } from "@/lib/forge/autoMerge";
+import { lanePullRequest, mergeAdmission, mergeEligible, nudgeAutoMerge, type ExplicitMergeAdmission } from "@/lib/forge/autoMerge";
 import { forgeCacheView, nudgeForgeSweep } from "@/lib/forge/cache";
 import { cachedKindOf, canonicalRepository, pipelineRepository, recordedLanePullRequest } from "@/lib/forge/resolve";
 import { boundedRepository, editStoredWorkLinks, githubRepositoryOfRemote, normalizeWorkLinkInput, resolvePipelineLinks, workLinkInputs, type NormalizedWorkLink } from "@/lib/forge/workLinks";
+import { conversationProjectKey } from "@/lib/accounts/conversationProject";
+import { indexMergeSuccessors, mergeWithdrawalReason } from "./mergeSuccessor";
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
-import { canonicalOrchestratorProject, orchestratorSeatIn, readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
+import { canonicalOrchestratorProject, orchestratorSeatIn, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
 import type {
   CreatePipelineRequest,
   EffectivePipelineRole,
+  MergeAdmissionAudit,
   PatchPipelineRequest,
   Pipeline,
   PipelineBoundedWait,
@@ -326,6 +330,8 @@ export type PipelineSpawnReceipt = PipelineStageSpawn & {
 /** What the pipeline reads of a conversation's interruption obligation: the
     continuation a Viewer release owes the turn it cut (#1835). */
 export type StageInterruption = Pick<InterruptionObligation, "state" | "recordedAt" | "resolvedAt">;
+
+type SeparateReviewSource = { project: string; build: string; path: string; engine: "claude" | "codex" };
 
 export interface PipelinePorts {
   executeProjectSetup?: import("./setupExecution").SetupExecution;
@@ -481,6 +487,7 @@ export interface PipelinePorts {
       merge is a tidy close, not an unreadable worktree. */
   worktreePresent(dir: string): boolean;
   conversationAgentActive(conversationId: string): Promise<boolean | null>;
+  separateReview?(conversationId: string): SeparateReviewSource | null;
   /** False means the durable registry has never registered this conversation. */
   conversationRegistered?(conversationId: string): boolean;
   /** The runtime a registered conversation runs on, null when unknown. The
@@ -1365,6 +1372,104 @@ function provesNoNativeStageTurn(evidence: Awaited<ReturnType<typeof durableStag
   return Boolean(evidence && evidence.promptHistoryComplete === true && evidence.turn === "unknown"
     && evidence.message === null && evidence.turnStartedAt == null && evidence.lastAgentEventAt == null
     && (evidence.prompts?.length ?? 0) === 0);
+}
+
+/** The transcript a staged Claude session would write, under every Claude
+ * root. Claude names it from its working directory and the pinned session id,
+ * so a session started under another account's root lands at the same
+ * relative path. Null when the staged path sits under no known root. */
+function claudeStagedTranscriptCandidates(artifactPath: string, sessionId: string): string[] | null {
+  if (path.basename(artifactPath) !== `${sessionId}.jsonl`) return null;
+  const roots = claudeProjectRoots().map(root => path.resolve(root));
+  const resolved = path.resolve(artifactPath);
+  const home = roots.find(root => resolved.startsWith(root + path.sep));
+  if (!home) return null;
+  const relative = path.relative(home, resolved);
+  return [...new Set([resolved, ...roots.map(root => path.join(root, relative))])];
+}
+
+/**
+ * Recipient-side proof that a staged Claude launch whose first message ended
+ * "unverified" never produced a turn and never can. Its journal operation
+ * settled uncertain, so the journal's own non-execution fence never comes.
+ * What remains provable is the recipient: every recorded process of the host
+ * and its setup tree is gone, nothing holds the writer claim, the journal saw
+ * no native turn and holds the message in a terminal non-delivered state, the
+ * registry delivery is terminal, and no transcript exists for the pinned
+ * session under any Claude root (or the one that exists records no prompt and
+ * no agent work). Any positive evidence of a started turn refuses.
+ */
+async function unverifiedFirstMessageNeverStarted(
+  registry: ReturnType<typeof agentRegistry>,
+  client: RuntimeHostClient,
+  before: NonNullable<ReturnType<ReturnType<typeof agentRegistry>["spawnReceipt"]>>,
+  signal: AbortSignal,
+  current: () => boolean,
+): Promise<boolean> {
+  const launchId = before.launchId;
+  const messageId = `spawn_message_${launchId}`;
+  const key = before.key;
+  if (before.engine !== "claude" || before.purpose !== "launch" || before.transport !== "structured"
+    || key?.engine !== "claude" || !before.artifactPath || before.pane
+    || before.admissionOwner && processIdentityMayRun(before.admissionOwner)
+    || before.hostSetup && !setupTreeProvenGone(before, before.hostSetup)
+    || !client.launchDispatchEvidence) return false;
+  const candidates = claudeStagedTranscriptCandidates(before.artifactPath, key.sessionId);
+  if (!candidates) return false;
+  const hostGone = () => {
+    const entry = registry.readOnlySnapshot().entries[sessionKeyId(key)];
+    if (!entry) return true;
+    const processes = [entry.structuredHost?.process, entry.hostExitProcess, entry.paneAgent,
+      ...(entry.pendingHostExits ?? []).map(exit => exit.process), ...(entry.structuredTerminationSurvivors ?? [])];
+    return entry.claimOwner === null && entry.pendingAction === null
+      && !processes.some(identity => identity && processIdentityMayRun(identity));
+  };
+  const journalSilent = async () => {
+    const [operation, evidence] = await Promise.all([
+      client.operationStatus(messageId, { currentRetryLeaf: true }),
+      client.launchDispatchEvidence!(before.conversationId, launchId, messageId, { signal }),
+    ]);
+    const receipt = operation?.receipt;
+    return !signal.aborted && !!operation && !!receipt && operation.operationId === messageId
+      && receipt.operationId === messageId && receipt.kind === "send" && receipt.conversationId === before.conversationId
+      && receipt.idempotencyKey === `spawn_${launchId}` && !receipt.redirectedTo && !receipt.retryOfOperationId
+      && (receipt.status === "uncertain" || receipt.status === "failed") && !receipt.turnId
+      && evidence.complete && !evidence.nativeTurnSeen && evidence.sessionHost !== "hosted"
+      ? `${receipt.status}:${evidence.admissionSeq}` : null;
+  };
+  const stamps = () => JSON.stringify(candidates.map(candidate => stageArtifactStamp(candidate) ?? null));
+  const transcriptsSilent = async () => {
+    for (const candidate of candidates) {
+      const stamp = stageArtifactStamp(candidate);
+      if (stamp === undefined) return false;
+      if (stamp === null) {
+        if (!absentStagedTranscriptAllowed(candidate)) return false;
+        continue;
+      }
+      if (!transcriptAllowed(candidate)) return false;
+      const evidence = await durableStageTurnEvidence("claude", candidate);
+      if (!provesNoNativeStageTurn(evidence) || stageArtifactStamp(candidate) !== stamp) return false;
+    }
+    return true;
+  };
+  const deliveryTerminal = () => {
+    const file = registry.deliverySnapshotForOperation(messageId, { recipientEvidence: true });
+    const owner = file.deliveryOperationOwners[messageId];
+    return (!owner || owner.terminalState === "failed")
+      && Object.values(file.heldDeliveries).every(delivery => delivery.command.operationId !== messageId
+        || delivery.state === "failed" && delivery.deliveredAt === null);
+  };
+  try {
+    if (!current() || !hostGone()) return false;
+    const journal = await journalSilent();
+    const artifacts = stamps();
+    if (!journal || !current() || !await transcriptsSilent() || !current() || !hostGone() || !deliveryTerminal()) return false;
+    // Read the journal again after the transcript reads: a turn that began in
+    // between shows up in one or the other.
+    return await journalSilent() === journal && stamps() === artifacts && current() && hostGone() && deliveryTerminal();
+  } catch {
+    return false;
+  }
 }
 
 async function stageHostProbe(target: PipelineStageHostRef): Promise<StageHostProbe | null> {
@@ -2564,7 +2669,10 @@ export function defaultPipelinePorts(
           && unstartedStageLaunchRefusal(registry.readOnlySnapshot(), before, failure) === null;
       }
       if (isUnverifiedDeliverySpawnFailure(before.error ?? "")) {
-        return fencedFirstMessageRetrySafe(client, launchId, before.conversationId, current);
+        if (await fencedFirstMessageRetrySafe(client, launchId, before.conversationId, current)) return true;
+        // The journal recorded this first message as uncertain, so it will never
+        // write the lost fence. The recipient side can still prove no turn began.
+        return await unverifiedFirstMessageNeverStarted(registry, client, before, signal, current);
       }
       // Original ids, without retry-leaf lookup. A failed receipt alone says
       // nothing about whether its first message reached the native host.
@@ -2880,6 +2988,17 @@ export function defaultPipelinePorts(
         return liveness?.state === "severed" ? "stalled" : null;
       } catch { return null; }
     },
+    separateReview: conversationId => {
+      const file = registry.livenessConversationSnapshot(conversationId);
+      const conversation = file.conversations[conversationId as ViewerConversationId];
+      const edge = file.lineageEdges[conversationId];
+      const generation = conversation?.generations.at(-1);
+      if (!generation || !conversation || (conversation.engine !== "claude" && conversation.engine !== "codex")
+        || edge?.source !== "viewer-spawn" || edge.kind !== "review" || edge.role !== "reviewer"
+        || edge.childConversationId !== conversationId || !edge.reviewsConversationId || edge.reviewsConversationId === conversationId) return null;
+      const project = conversationProjectKey(conversation.projectOwnership, generation.launchProfile);
+      return project ? { project, build: edge.reviewsConversationId, path: generation.path, engine: conversation.engine } : null;
+    },
     conversationRegistered: (conversationId) => conversationId.startsWith("conversation_")
       && Boolean(snapshot().conversations[conversationId as ViewerConversationId]),
     conversationRuntime: (conversationId) => conversationRuntime(snapshot(), conversationId),
@@ -3164,7 +3283,20 @@ export function defaultPipelinePorts(
       return remaining !== null && remaining.percent > 0;
     },
     sleep: (milliseconds) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)),
-    durableTurnEvidence: durableStageTurnEvidence,
+    durableTurnEvidence: async (engine, pathname, ...options) => {
+      // Check the native path on both the early report read and the later
+      // recovery read. Spawn parent admission keeps its own source policy.
+      if (engine === "antigravity") {
+        try {
+          const real = await fs.promises.realpath(pathname);
+          const roots = await Promise.all(antigravitySessionRoots().map(root => fs.promises.realpath(root).catch(() => null)));
+          if (!roots.some(root => root && isAntigravityTranscriptPath(root, real))
+            || !(await fs.promises.stat(real)).isFile()) return null;
+          pathname = real;
+        } catch { return null; }
+      }
+      return durableStageTurnEvidence(engine, pathname, ...options);
+    },
     headCwd: (transcriptPath) => headCwd(transcriptPath),
     lastMessage: lastAssistantMessage,
     pathForConversation: (conversationId) => conversationId.startsWith("conversation_")
@@ -4179,7 +4311,7 @@ function providerAccountRecovered(pipeline: Pipeline, attempt: PipelineStageAtte
 
 function reportTurnFinished(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null | undefined): boolean {
   return Boolean(attempt.report && durable?.turn === "terminal"
-    && (durable.lastRecordAt ?? durable.terminalProviderMessage?.ts ?? durable.message?.ts ?? 0) >= unixMs(attempt.report.at));
+    && (durable.terminalAt ?? durable.lastRecordAt ?? durable.terminalProviderMessage?.ts ?? durable.message?.ts ?? 0) >= unixMs(attempt.report.at));
 }
 
 /** Reports settle only after their turn and outstanding background work end. */
@@ -4191,17 +4323,33 @@ async function settleOnRecordedReport(
   const receipt = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
   const pathname = attempt.agentPath ?? (attempt.conversationId ? ports.pathForConversation(attempt.conversationId) : null)
     ?? receipt?.transcript ?? receipt?.stagedTranscript ?? null;
-  const durable = evidence === undefined && pathname && ports.sourcePathAllowed(pathname)
+  const durable = evidence === undefined && pathname
+    && (attempt.effectiveRole.engine === "antigravity" || ports.sourcePathAllowed(pathname))
     ? await ports.durableTurnEvidence(attempt.effectiveRole.engine, pathname, attempt.report.at, attemptEvidenceFloor(attempt))
     : evidence;
   const active = attempt.paneId ? await ports.paneAgentAlive(attempt.paneId)
     : attempt.conversationId ? await ports.conversationAgentActive(attempt.conversationId) : null;
   const recovery = stagedLaunchRecovery(receipt);
   const stopped = recovery && (recovery.stopped || unixMs(ports.now()) - recovery.startedAt >= STAGED_RECOVERY_BUDGET_MS);
-  if (!reportTurnFinished(attempt, durable) && active !== false && !(stopped && active !== true)) return false;
-  if (active !== false && durable && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length > 0) return false;
+  const finished = reportTurnFinished(attempt, durable);
+  const background = durable && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length > 0;
+  if (active !== false && (background || !finished && !(stopped && active !== true))) {
+    // The session projection can be missing or still running after the host
+    // dies. A kill request alone is insufficient evidence of exit.
+    if (attempt.paneId || !attempt.conversationId) return false;
+    const exited = ports.conversationHostExited?.(attempt.conversationId, attempt.launchId);
+    const host = await ports.conversationHostProcess?.(attempt.conversationId, { requireProcessEvidence: true });
+    if (host?.state === "alive") return false;
+    if (host?.state !== "gone" && !(exited && ports.conversationHostExited?.(attempt.conversationId, attempt.launchId))) return false;
+  }
+  // A new turn raced the host lookup. Leave the report for the next tick
+  // without letting the fenced-verdict fallback consume the old snapshot.
+  if (durable?.snapshot && !stageTurnEvidenceCurrent(durable)) return true;
   const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse);
   if (!parsed) return false;
+  // Early report settlement bypasses holdForBackgroundTasks, which normally
+  // clears this wait after the last task notification.
+  delete attempt.backgroundWait;
   if (pathname && durable && !durable.launchOnly && durable.turn !== "unknown"
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(attemptEvidenceFloor(attempt))) attempt.agentPath = pathname;
   attempt.completedAt = null;
@@ -5925,10 +6073,14 @@ function passedStagePublicationPark(pipeline: Pipeline, attempt: PipelineStageAt
   const detail = pipeline.stateDetail;
   // Older engines passed the accepted attempt to park() on HEAD verification
   // failure, so its pass verdict survived with a needs_decision state.
+  // Remote reconciliation replaces a publication park with its not-landed
+  // result. A takeover then retires that operation for a new epoch, so the
+  // text alone remains to say the passed stage still awaits publication.
   return pipeline.cursor?.state === "committing" && attempt !== null && stageHeadAccepted(attempt)
     && (detail?.startsWith("publishing the passed stage:") === true
       || ((attempt.state === "passed" || attempt.state === "needs_decision") && (detail?.startsWith("the worktree moved to ") === true
-        || detail?.startsWith("the accepted head cannot be verified before completion:") === true)));
+        || detail?.startsWith("the accepted head cannot be verified before completion:") === true
+        || notLandedPublicationPark(detail))));
 }
 
 const CUSTODY_ACCEPTANCE_RECOVERY = "To accept the stage's own work without a new lane, review the lane head, then call pipeline_action publish with acceptedSha set to that clean worktree HEAD (the lane's creator, its project's seat or the operator); resolve-decision instead continues in a fresh attempt.";
@@ -5941,6 +6093,23 @@ function passedStageCustodyPark(pipeline: Pipeline, attempt: PipelineStageAttemp
   return pipeline.cursor?.state === "committing" && attempt?.state === "needs_decision"
     && attempt.verdict?.status === "pass" && (detail?.startsWith("settling the stage push:") === true
       || detail?.startsWith("stage push refused:") === true);
+}
+
+/** A merge stage that finds its pull request behind main merges main into the
+ * lane while it runs. Its stage Git guard refuses a branch push, so the
+ * controller publishes that merge once it is proven a clean integration, and
+ * the same attempt goes on to wait for checks and merge. */
+function runningMergeStageAttempt(pipeline: Pipeline): PipelineStageAttempt | null {
+  if (pipeline.state !== "running" || pipeline.cursor?.state !== "running" || pipeline.closedAt || pipeline.hiddenAt) return null;
+  const stage = currentStage(pipeline);
+  const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
+  if (!stage || !attempt || attempt.state !== "running" || attempt.verdict || attempt.completedAt) return null;
+  return isMergerBatchStage(stage, attempt.effectiveRole) ? attempt : null;
+}
+
+function mayPublishMergeStageIntegration(pipeline: Pipeline, attempt: PipelineStageAttempt, actor: PauseResumeActor | null): boolean {
+  if (actor?.kind === "agent" && actor.conversationId && actor.conversationId === attempt.conversationId) return true;
+  return mayAnswerPipelineDecision(pipeline, actor, "decision");
 }
 
 function awaitingPassedPublication(pipeline: Pipeline): boolean {
@@ -9081,6 +9250,8 @@ function undispatchedRunAttempt(pipeline: Pipeline, stage: PipelineStage | null,
 function pendingLaunchDetail(attempt: PipelineStageAttempt, ports: PipelinePorts, activationPending = !!attempt.activation): string {
   const publication = ports.structuredDeliveryPublication?.() ?? "ready";
   if (publication !== "ready") return `stage spawn deferred: waiting for the delivery controller (${publication})`;
+  const writerWait = attempt.activation?.dependencyWriterWait;
+  if (activationPending && writerWait) return `${DEPENDENCY_WRITER_WAIT_DETAIL}; retry at ${writerWait.retryAfter}`;
   if (activationPending) return "stage spawn deferred: reconciling the original stage activation";
   const now = unixMs(ports.now());
   if (unixMs(attempt.controllerWait?.retryAfter ?? "") > now) {
@@ -9104,6 +9275,7 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
     for (const run of controllerRuns(snapshot)) for (const original of run.attempts) {
       const reservation = original.activation;
       if (!reservation || activeActivations.has(reservation.id) || !controllerAttemptSelected(snapshot.id, run.stageId, original.n)) continue;
+      if (reservation.dependencyWriterWait && unixMs(reservation.dependencyWriterWait.retryAfter) > unixMs(ports.now())) continue;
       // Both checkpoints can precede registry admission; keep their identity.
       if (ports.drainHold?.() && activationAwaitingAdmission(original)) {
         if (!reservation.owner || processIdentityStatus(reservation.owner) === "dead") {
@@ -9170,6 +9342,7 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
             };
             let finished = false;
             let admissionHeld = false;
+            let writerBusy = false;
             try {
               if (activation.phase === "settled") {
                 finished = true;
@@ -9185,13 +9358,17 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
               } else {
                 if (!stage || activation.cancelRequested || activationFence(claimed) !== activation.fence) throw new ActivationSuperseded();
                 spawnsThisProcess.add(attemptKey(claimed, stage, attempt));
-                await spawnRunStage(claimed, stage, attempt, activation.input, ports, checkpoint);
+                await spawnRunStage(claimed, stage, attempt, activation.input, ports, checkpoint, false, true);
                 finished = true;
               }
             } catch (error) {
               // No receipt was admitted. Retain the checkpoint and its original
               // downstream key so release can recover it without another attempt.
               if (error instanceof PipelineAdmissionHeld) { admissionHeld = true; return; }
+              // Another lane's dependency writer holds the repository fence.
+              // This drain runs activations one after another, so waiting here
+              // would hold every other lane's launch behind that install.
+              if (error instanceof DependencyWriterBusy) { writerBusy = true; return; }
               if (!(error instanceof ActivationSuperseded)) throw error;
               // The callback has not granted a permit when its fresh-state CAS fails.
               finished = true;
@@ -9208,6 +9385,13 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
                   // Leave uncertain dispatch in custody, readable by every generation.
                   if (admissionHeld) holdActivationAdmission(current, ports.now());
                   else delete current.activation.owner;
+                  if (writerBusy) {
+                    const now = ports.now();
+                    const retryAfter = new Date(unixMs(now) + DEPENDENCY_WRITER_RETRY_MS).toISOString();
+                    current.activation.dependencyWriterWait = { since: current.activation.dependencyWriterWait?.since ?? now, retryAfter };
+                    if (live.state === "running") live.stateDetail = `${DEPENDENCY_WRITER_WAIT_DETAIL}; retry at ${retryAfter}`;
+                    ports.scheduleTick?.(DEPENDENCY_WRITER_RETRY_MS);
+                  }
                   await persist([live]);
                   return;
                 }
@@ -9547,16 +9731,32 @@ async function spawnRunStage(
   pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   spawnInput: Parameters<PipelinePorts["spawnAgent"]>[0],
   ports: PipelinePorts, persist: () => void | Promise<void>,
-  prepareInput = false,
+  prepareInput = false, deferBusyWriter = false,
 ): Promise<void> {
   return withPrivacyWorkerOwner(pipeline.id, stage.id, attempt.n,
-    () => spawnCorrelatedRunStage(pipeline, stage, attempt, spawnInput, ports, persist, prepareInput));
+    () => spawnCorrelatedRunStage(pipeline, stage, attempt, spawnInput, ports, persist, prepareInput, deferBusyWriter));
+}
+
+/** An activation that finds another lane's dependency writer gives up its
+ * turn and retries; the wait across turns and restarts keeps one bound. */
+const DEPENDENCY_WRITER_RETRY_MS = 5_000;
+const DEPENDENCY_WRITER_WAIT_DETAIL = "stage spawn deferred: waiting for another lane's dependency preparation to release the repository writer fence";
+
+function dependencyWriterTurn(attempt: PipelineStageAttempt, ports: PipelinePorts): (identity: string) => never {
+  return identity => {
+    const since = attempt.activation?.dependencyWriterWait?.since;
+    const waitedMs = since ? unixMs(ports.now()) - unixMs(since) : 0;
+    if (waitedMs >= DEPENDENCY_WRITER_WAIT_MS) {
+      throw new Error(`another lane's dependency preparation held the repository writer fence for ${Math.round(waitedMs / 60_000)} min, beyond the wait bound; retry-stage after it finishes`);
+    }
+    throw new DependencyWriterBusy(identity);
+  };
 }
 
 async function spawnCorrelatedRunStage(
   pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   spawnInput: Parameters<PipelinePorts["spawnAgent"]>[0],
-  ports: PipelinePorts, persist: () => void | Promise<void>, prepareInput: boolean,
+  ports: PipelinePorts, persist: () => void | Promise<void>, prepareInput: boolean, deferBusyWriter = false,
 ): Promise<void> {
   const recoveringReservation = attempt.activation?.replay === true;
   let roleMemoryWaitReady = false;
@@ -9588,6 +9788,7 @@ async function spawnCorrelatedRunStage(
       lockedDependencies = await performanceSpans.wait("pipeline.shared",
         () => prepareLockedDependencies(pipeline.worktreeDir, {
           exec: ports.exec, signal: setupAbort.signal, assertCurrent: assertSetupCurrent, repository: pipeline.repoDir,
+          ...(deferBusyWriter && attempt.activation ? { onWriterWait: dependencyWriterTurn(attempt, ports) } : {}),
         }));
       assertSetupCurrent();
       if (!lockedDependencies) isolateWorktreeDependencies(pipeline);
@@ -9714,6 +9915,8 @@ async function spawnCorrelatedRunStage(
     assertSetupCurrent();
     assertInputCurrent();
     spawnInput = preparedInput;
+    // The writer wait ended; the next persist of this attempt drops the mark.
+    if (attempt.activation?.dependencyWriterWait) delete attempt.activation.dependencyWriterWait;
     if (attempt.activation?.prepareInput || prepareInput) {
       if (attempt.activation) {
         attempt.activation.input = spawnInput;
@@ -9978,6 +10181,7 @@ async function spawnCorrelatedRunStage(
       || pipeline.stateDetail?.startsWith("stage spawn deferred: ")) pipeline.stateDetail = null;
   } catch (error) {
     if (error instanceof ActivationSuperseded) throw error;
+    if (error instanceof DependencyWriterBusy && attempt.activation) throw error;
     if (roleMemoryDeferralReason(error)) {
       if (attempt.launchId) {
         attempt.roleMemoryDispatchWait ??= { launchId: attempt.launchId,
@@ -15384,6 +15588,7 @@ export async function settlePendingStageGit(ports: PipelinePorts = defaultPipeli
       if (abort.signal.aborted) return { code: null, stdout: "", stderr: "stage settlement superseded" };
       return await performanceSpans.wait("controller.git-wait", async () => await ports.exec(command, args, cwd, env, { ...options, signal: abort.signal, inheritFd: descriptor, timeoutMs: command === "timeout" ? 5_000 : options?.timeoutMs ?? 60_000 }));
     };
+    exec.authoritySignal = () => abort.signal;
     const candidate = cloneControllerPipeline(preview);
     const effects: Array<() => Promise<void>> = [];
     stageSettlementEffects.set(candidate, effects);
@@ -16160,7 +16365,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         if (operation?.state === "settled" && operation.result?.ok === false
           && operation.sha === pipeline.lastPassedCommit && operation.epoch === pipeline.delivery?.epoch
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery!.target, active: true }))
-          && (operation.result.outcome === "not-landed" || operation.result.error === "interrupted publication did not leave its accepted head on the remote")
+          && (operation.result.outcome === "not-landed" || operation.result.error === INTERRUPTED_PUBLICATION_NOT_LANDED)
           // A passed stage's own retry counts this failure and waits its turn.
           && pipeline.state === "running" && !(passed && awaitingPassedPublication(pipeline))) {
           recordSettledPublicationFailure(pipeline, passed, lanePorts);
@@ -18808,6 +19013,24 @@ async function applyPipelinePatch(
   const legacyAction = (pipeline: Pipeline | null) => hasRetiredStage(pipeline?.stages)
     && !["preview-legacy-review", "convert-legacy-review", "revert-legacy-review", "remove-stage", "attach-link", "detach-link"].includes(req.action);
   if (req.action !== "close" && legacyAction(await withViewerOperation("pipelines.revalidate", () => waitForStateLock("pipelines.retired-definition", () => findPipelineRecord(id))))) return STAGE_RETIREMENT;
+  // Read the native transcript outside the pipeline write lock. Recheck
+  // lineage, transcript identity, actor and publication inside the mutation.
+  if (req.admitBeforeSetting !== undefined && (req.action !== "retry-merge" || typeof req.admitBeforeSetting !== "boolean"))
+    return { error: "admitBeforeSetting requires retry-merge and a boolean", status: 400 };
+  let reviewProof: { source: SeparateReviewSource; evidence: StageTurnEvidence } | undefined;
+  if (req.reviewConversationId !== undefined) {
+    if (req.action !== "retry-merge" || typeof req.reviewConversationId !== "string" || !req.reviewConversationId.startsWith("conversation_"))
+      return { error: "reviewConversationId requires retry-merge and a reviewer conversation", status: 400 };
+    const lane = findPipelineRecord(id);
+    if (!lane || workspaceMemberId || !mergeRetryActor(lane, actor)) return { error: "only the project seat or operator may attach a review", status: 403 };
+    const source = ports.separateReview?.(req.reviewConversationId);
+    if (!source || source.project !== canonicalOrchestratorProject(lane.project) || !ports.sourcePathAllowed(source.path))
+      return { error: "no linked reviewer in this project", status: 409 };
+    const evidence = await ports.durableTurnEvidence(source.engine, source.path);
+    if (!evidence || evidence.turn !== "terminal" || evidence.terminalProviderMessage || !evidence.message)
+      return { error: "no terminal reviewer answer", status: 409 };
+    reviewProof = { source, evidence };
+  }
   let draftRepository: string | undefined;
   if (req.action === "update-draft" && typeof req.repoDir === "string" && req.repoDir.trim()) {
     const remote = (await ports.exec("git", ["remote", "get-url", "origin"], req.repoDir.trim()));
@@ -18928,6 +19151,62 @@ async function applyPipelinePatch(
     const moved = accepted !== pipeline.lastPassedCommit;
     const publicationFence = remoteActionFence(pipeline);
     const publicationEvidence = passedPublicationEvidence(pipeline);
+    const mergeAttempt = moved ? runningMergeStageAttempt(pipeline) : null;
+    if (mergeAttempt) {
+      // The same proof a parked passed stage's moved head needs, asked for by
+      // the running merge stage itself: a clean worktree at acceptedSha, the
+      // published head as its ancestor, and nothing added after the passed
+      // head but conflict-free merges of the delivery remote's main.
+      if (!mayPublishMergeStageIntegration(pipeline, mergeAttempt, actor)) {
+        return { error: "only the running merge stage's own conversation, the pipeline creator conversation, the project's current designated seat, or a direct user action can publish its main integration", status: 403 };
+      }
+      if (!/^[0-9a-f]{40}$/i.test(accepted)) return { error: "publication requires an exact accepted SHA", status: 400 };
+      const published = pipeline.publishedCommit;
+      if (!published || !/^[0-9a-f]{40}$/i.test(published)) {
+        return { error: "the lane has no published head to integrate main into; a merge stage publishes only a refresh of its published pull request", status: 409 };
+      }
+      const head = await currentPipelineBranchHead(pipeline, ports.exec);
+      if (!head.ok) return { error: head.error, status: 409 };
+      if (head.sha !== accepted) return { error: `worktree HEAD ${shortId(head.sha)} does not equal acceptedSha ${shortId(accepted)}`, status: 409 };
+      const status = await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv());
+      if (status.code !== 0 || status.stdout.trim()) return { error: status.code === 0
+        ? "the lane worktree has uncommitted changes; commit or remove them before publishing its main integration"
+        : "could not verify the lane worktree is clean", status: 409 };
+      const ancestor = await ports.exec("git", ["merge-base", "--is-ancestor", published, accepted], pipeline.worktreeDir, pipelineLiteralGitEnv());
+      if (ancestor.code !== 0) return { error: ancestor.code === 1
+        ? "the published head is not an ancestor of acceptedSha"
+        : "could not verify the published head is an ancestor of acceptedSha", status: 409 };
+      const main = await fetchDeliveryBaseTip(pipeline, ports.exec);
+      if (!main.ok) return { error: main.error, status: 409 };
+      const verified = await verifyPassedHeadIntegration(pipeline, pipeline.lastPassedCommit, accepted, ports.exec, main.sha);
+      if (!verified.ok) return { error: verified.error, status: 409 };
+      const conversationId = actor?.kind === "agent" ? actor.conversationId : null;
+      return scopedMutation(async (pipelines, persist) => {
+        const current = pipelines.find((item) => item.id === id);
+        if (!current) return { error: "pipeline not found", status: 404 };
+        if (legacyAction(current)) return STAGE_RETIREMENT;
+        if (current.delivery?.epoch !== pipeline.delivery?.epoch) return { error: "delivery changed before publication admission", status: 409 };
+        if (current.delivery && !current.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
+        const attempt = runningMergeStageAttempt(current);
+        if (!attempt || attempt.n !== mergeAttempt.n || attempt.conversationId !== mergeAttempt.conversationId
+          || remoteActionFence(current) !== publicationFence || current.publishedCommit !== published) {
+          return { error: "the lane changed during main integration verification; read it again", status: 409 };
+        }
+        const ownerError = current.delivery && deliveryOwnerError(current, pipelineDeliveryLookup({ ...current.delivery.target, active: true }));
+        if (ownerError) return { error: ownerError, status: 409 };
+        if (current.delivery?.operation?.state === "running") return { error: "publisher is still in flight; wait for it before publishing a new head", status: 409 };
+        if (!current.delivery) return { error: "the lane has no delivery claim to publish through", status: 409 };
+        // The pass key binds this attempt: when the stage later passes at this
+        // head, its settlement reuses the settled receipt and pushes nothing.
+        const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha: accepted, publishedSha: published }, true);
+        if (!reserved.ok) return { error: reserved.error, status: 409 };
+        deliveryJournal(current, "recovery", `merge stage ${current.cursor!.stageId} attempt ${attempt.n} asked to publish ${accepted}: `
+          + `a verified clean integration of origin/${current.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH} at ${verified.mainSha} over published ${published}`, conversationId);
+        await persist();
+        requestPipelineTick();
+        return { pipeline: current };
+      });
+    }
     const movedHead = req.acceptedSha === undefined && pipeline.state !== "paused"
       ? await movedRefusedPublicationHead(pipeline, ports) : null;
     let integration: PipelineStageAttempt["publicationIntegration"];
@@ -19196,7 +19475,28 @@ async function applyPipelinePatch(
       return result;
     }
     if (req.action === "retry-merge") {
-      const refused = retryMerge(pipeline, ports.now(), pipelines);
+      const explicit = req.admitBeforeSetting === true || !!reviewProof;
+      const by = explicit && !workspaceMemberId ? mergeRetryActor(pipeline, actor) : null;
+      if (explicit && !by) return { error: "only the project seat or operator may explicitly admit a merge", status: 403 };
+      if (explicit && pipeline.merge) return { error: "explicit admission requires a missing merge record", status: 409 };
+      const now = ports.now();
+      let review: MergeAdmissionAudit["review"];
+      if (reviewProof && req.reviewConversationId) {
+        const { source, evidence } = reviewProof;
+        const message = evidence.message!;
+        const lines = message.text.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        const head = lines.at(-2)?.match(/^Reviewed head: ([0-9a-f]{40})$/i)?.[1];
+        if (!pipeline.delivery || source.project !== canonicalOrchestratorProject(pipeline.project)
+          || JSON.stringify(ports.separateReview?.(req.reviewConversationId)) !== JSON.stringify(source)
+          || evidence.snapshot?.path !== source.path || stageTurnEvidenceCurrent(evidence) !== true
+          || !head || head !== pipeline.lastPassedCommit || !/^Verdict: pass$/i.test(lines.at(-1) ?? "")
+          || lines.slice(0, -2).some(line => /^(?:[*_#]*\s*verdict\b|reviewed head:)/i.test(line))
+          || !(message.ts > 0 && message.ts <= Date.parse(now)))
+          return { error: "a current, unambiguous reviewer pass on this published head is required before admission", status: 409 };
+        review = { conversationId: req.reviewConversationId, buildConversationId: source.build,
+          at: new Date(message.ts).toISOString(), head, epoch: pipeline.delivery.epoch };
+      }
+      const refused = retryMerge(pipeline, now, pipelines, by ? { actor: by, review, admitBeforeSetting: req.admitBeforeSetting === true } : undefined);
       if (refused) return refused;
       await persist();
       return { pipeline };
@@ -20886,6 +21186,13 @@ function upsertCloseLaunchNote(report: PipelineCloseReport, target: PipelineStag
   report.notes = [...report.notes.filter(note => closeHostIdentity(note) !== closeHostIdentity(target)), { ...target, detail }];
 }
 
+function mergeRetryActor(lane: Pipeline, actor: PauseResumeActor | null): MergeAdmissionAudit["actor"] | null {
+  if (actor?.kind === "operator") return { kind: "operator" };
+  if (!actor?.conversationId) return null;
+  const { active } = orchestratorSeatSlotFor(canonicalOrchestratorProject(lane.project));
+  return active?.conversationId === actor.conversationId ? { kind: "seat", conversationId: actor.conversationId } : null;
+}
+
 /**
  * Try a stopped merge again (#2187 §4.6): the merge runner takes the lane back
  * into its repository's queue at its place in completion order. The head chain
@@ -20893,11 +21200,16 @@ function upsertCloseLaunchNote(report: PipelineCloseReport, target: PipelineStag
  * attempt is counted. Refused while the project's setting is off, because the
  * runner would cancel it again at once.
  */
-function retryMerge(pipeline: Pipeline, now: string, pipelines: readonly Pipeline[], visited = new Set<string>()): PipelinePatchResult | null {
+function retryMerge(pipeline: Pipeline, now: string, pipelines: readonly Pipeline[],
+  explicit?: ExplicitMergeAdmission, visited = new Set<string>()): PipelinePatchResult | null {
   if (visited.has(pipeline.id)) return { error: "refresh lineage contains a cycle", status: 409 };
   visited.add(pipeline.id);
   if (!pipeline.merge) {
-    const admission = mergeAdmission(pipeline, Date.parse(now));
+    const admission = mergeAdmission(pipeline, Date.parse(now), undefined, explicit);
+    if ("merge" in admission && admission.merge.explicitAdmission) {
+      const withdrawal = mergeWithdrawalReason(pipeline, indexMergeSuccessors(pipelines, true));
+      if (withdrawal) return { error: withdrawal, status: 409 };
+    }
     if ("reason" in admission) return { error: admission.reason, status: 409 };
     pipeline.merge = admission.merge;
     nudgeAutoMerge();
@@ -20922,7 +21234,7 @@ function retryMerge(pipeline: Pipeline, now: string, pipelines: readonly Pipelin
       // Keep review authority on the successor's head. Retry its stopped or
       // missing record in this same transaction; a running merge only needs a nudge.
       if (!successor.merge || ["blocked", "cancelled", "refreshing"].includes(successor.merge.state)) {
-        const refused = retryMerge(successor, now, pipelines, visited);
+        const refused = retryMerge(successor, now, pipelines, undefined, visited);
         if (refused) return refused;
       }
       merge.state = successor.merge!.state === "merged" ? "refreshing" : successor.merge!.state;

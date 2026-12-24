@@ -6,7 +6,8 @@ import path from "node:path";
 import { copyCandidateState } from "../../scripts/candidate-state-rehearsal";
 import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "@/lib/agent/registryPerformanceDataset";
 import { CANDIDATE_REHEARSAL_PREFIX, candidateRehearsalBudget, compareCandidateRehearsal, type CandidateRehearsalReport } from "./candidateStateRehearsal";
-import { clean } from "./fixtures/candidateArtifactEvidence";
+import { HostCommandViewerDeploymentAdapter } from "./deploymentAdapter";
+import { clean, passingArtifact } from "./fixtures/candidateArtifactEvidence";
 
 async function probe(root: string): Promise<{ code: number; report: CandidateRehearsalReport }> {
   const state = path.join(root, "copy");
@@ -86,6 +87,49 @@ function observation(boardMs: number, load = clean): CandidateRehearsalReport {
     load,
   };
 }
+
+test("missing steal keeps local timing inconclusive and survives the deployment evidence reader", async () => {
+  const candidate = observation(6_200, { ...clean, stealPercent: null });
+  const result = await compareCandidateRehearsal(false, async () => ({
+    base: null, candidate: { report: candidate },
+  }), () => false, () => 0);
+  const detail = "local rehearsal inconclusive: missing load sensors (stealPercent)";
+  const stored = { candidate, base: null, spoiled: false, signals: [], missingSensors: ["stealPercent"] };
+  expect(result).toMatchObject({
+    storage: { ok: true }, board: { ok: true }, timing: { ok: false, detail }, retryable: true, attempts: [stored],
+  });
+  const { artifact, producer, scenario } = passingArtifact();
+  const endpoint = "http://127.0.0.1:19312";
+  const adapter = new HostCommandViewerDeploymentAdapter(async () => JSON.parse(JSON.stringify({
+    checkedAt: "2026-01-01T00:00:00.000Z", endpoint, processReady: true, rootStatus: 200,
+    authenticatedStatus: null, unauthorizedStatus: null, assets: [], ok: false, detail,
+    artifactPerformance: {
+      expected: true, revision: artifact.revision, tree: artifact.tree, candidateImage: artifact.image.id,
+      measuredImage: artifact.image.id, scenarioVersion: scenario.version, producerRunId: producer.runId,
+    },
+    localChecks: {
+      readiness: { ok: true }, rollback: { ok: true }, storage: result.storage, board: result.board, timing: result.timing,
+      rehearsal: { attempts: result.attempts, copyCpuSeconds: 1 },
+    },
+  })));
+  expect(await adapter.verifyCandidate({
+    revision: artifact.revision, artifactEvidence: true, image: "viewer:test", container: "viewer-test", endpoint,
+  })).toMatchObject({
+    ok: false, detail, localChecks: { timing: { ok: false, detail }, rehearsal: { attempts: [stored] } },
+  });
+});
+
+test("a missing serving rehearsal keeps its reason separate from measured load", async () => {
+  const baseFailure = "the serving rehearsal did not report";
+  const result = await compareCandidateRehearsal(true, async () => ({
+    base: { failed: { ok: false, detail: baseFailure }, retryable: true },
+    candidate: { report: observation(6_200) },
+  }), () => false, () => 0);
+  expect(result).toMatchObject({
+    timing: { ok: false, detail: `local rehearsal inconclusive: ${baseFailure}` },
+    retryable: true, attempts: [{ spoiled: false, signals: [], baseFailure }],
+  });
+});
 
 test("the local rehearsal confirms a slowdown with three clean alternating pairs", async () => {
   for (const last of [12_000, 11_999]) {
@@ -183,7 +227,10 @@ test("outside load requires a clean repeat and never overrides storage failure",
     base: { report: observation(6_000) }, candidate: { report: ++attempts === 1 ? noisy : observation(6_200) },
   }), () => true);
   expect(attempts).toBe(2);
-  expect(result).toMatchObject({ timing: { ok: true }, retryable: false });
+  expect(result).toMatchObject({
+    timing: { ok: true }, retryable: false,
+    attempts: [{ spoiled: true, signals: ["CPU steal averaged 14.0%"] }, { spoiled: false, signals: [] }],
+  });
   const bad = await compareCandidateRehearsal(false, async () => ({
     base: null, candidate: { report: { ...noisy, storage: { ok: false, detail: "incompatible" }, board: null } },
   }), () => { throw new Error("storage refusal must not repeat"); });

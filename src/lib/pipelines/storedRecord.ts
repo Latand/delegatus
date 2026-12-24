@@ -479,6 +479,13 @@ function isSpawnAdmissionBudget(value: unknown): boolean {
       || typeof budget[key] === "string" && (budget[key] as string).length <= 2_000);
 }
 
+function isDependencyWriterWait(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const wait = value as Record<string, unknown>;
+  return ["since", "retryAfter"].every(key => typeof wait[key] === "string" && Number.isFinite(Date.parse(wait[key] as string)));
+}
+
 function isSpawnActivation(value: unknown): boolean {
   if (value === undefined) return true;
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -494,6 +501,7 @@ function isSpawnActivation(value: unknown): boolean {
     && (activation.prepareInput === undefined || typeof activation.prepareInput === "boolean")
     && (activation.cancelRequested === undefined || typeof activation.cancelRequested === "boolean")
     && (activation.closeRequested === undefined || typeof activation.closeRequested === "boolean")
+    && isDependencyWriterWait(activation.dependencyWriterWait)
     && (!owner || (Number.isSafeInteger(owner.pid) && Number(owner.pid) > 0
       && isNullableString(owner.startIdentity) && isNullableString(owner.bootEpoch)))
     && !!input && isEffectiveRole(input.role) && typeof input.prompt === "string"
@@ -983,6 +991,17 @@ function isMergeRefresh(value: unknown): boolean {
 export function isPipelineMerge(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const merge = value as Record<string, unknown>;
+  const audit = merge.explicitAdmission as import("./types").MergeAdmissionAudit | undefined;
+  if (audit !== undefined) {
+    if (!audit || typeof audit.at !== "string" || !Number.isFinite(Date.parse(audit.at))
+      || typeof audit.beforeSetting !== "boolean"
+      || !(audit.actor?.kind === "operator" || audit.actor?.kind === "seat" && typeof audit.actor.conversationId === "string" && audit.actor.conversationId)) return false;
+    const review = audit.review;
+    if (review !== undefined && (!review || typeof review.conversationId !== "string" || !review.conversationId
+      || typeof review.buildConversationId !== "string" || !review.buildConversationId
+      || typeof review.at !== "string" || !Number.isFinite(Date.parse(review.at)) || !Number.isSafeInteger(review.epoch)
+      || typeof review.head !== "string" || !/^[0-9a-f]{40}$/i.test(review.head) || review.head !== merge.reviewedHead)) return false;
+  }
   const retry = merge.authorRetry as Record<string, unknown> | undefined;
   return MERGE_STATES.has(String(merge.state))
     && (retry === undefined || Boolean(retry && typeof retry.repository === "string" && retry.repository
