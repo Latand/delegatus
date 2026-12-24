@@ -280,6 +280,9 @@ stage_binding_retired() {
   [ "$(cat "$receipt/owner" 2>/dev/null)" = '${RETIRED_STAGE_OWNER}' ]
 }
 stage_owner_check() {
+  # The history guard proved this directory is not a repository yet, so it
+  # cannot be the lane this stage owns.
+  [ -z "\${unfinished_git_dir:-}" ] || return 0
   # Only lane mutations need the fence. Fetches and unrelated fixture repos
   # retain their repository hooks and ordinary argv/stdin.
   if [ "$hook" = pre-push ] || { [ "$hook" = reference-transaction ] && [ "\${1:-}" = prepared ] && printf '%s\\n' "$input" | grep -Eq ' (HEAD|refs/heads/[^ ]+)$'; }; then
