@@ -5,7 +5,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { seatIdentityResolver } from "@/lib/bridge/seatIdentity";
 
-import { bridgeDirectiveBody, bridgeDirectiveId } from "@/lib/bridge/directive";
+import { bridgeDirectiveId, telegramReplyBody } from "@/lib/bridge/directive";
 import { recordBridgeDirectiveAnswer, recordBridgeDirectivePendingAnswer } from "@/lib/bridge/service";
 import { readBridgeReportLog } from "@/lib/bridge/store";
 import type { BridgeReportV1 } from "@/lib/bridge/types";
@@ -113,9 +113,9 @@ export function admitReportReplies(store: TelegramBotStore, botId: string, updat
     if (!report?.project || !workspaceDirectiveChatAllowed(store, report.project, chatId)) continue;
     // Identity is per message, independent of update id, seat, and process lifetime.
     const identity = crypto.createHash("sha256").update(`${botId}:${chatId}:${message.message_id}`).digest("hex");
-    const text = message.text?.trim() || message.caption?.trim() || "A non-text reply to this report arrived in Telegram; its media is not supported.";
+    const text = message.text?.trim() || message.caption?.trim() || null;
     store.admitReportReply({ key: identity, botId, senderId: operatorId, chatId, project: canonicalOrchestratorProject(report.project), seq: report.seq,
-      text: bridgeDirectiveBody(`Operator reply from Telegram:\n\n${text}`, { ref: report.seq }),
+      text: telegramReplyBody(text, report.seq),
       state: "pending", attempt: 0, recipient: null, operationId: null, refused: false, revision: 0 });
   }
 }

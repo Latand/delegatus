@@ -47,7 +47,7 @@ test("the manager draft defaults to the Claude Opus alias on low effort through 
 /* Seats record the mandate version they were spawned on; `get_orchestrator` reports
    this constant as defaultPromptVersion, so an older seat reads as stale without a diff. */
 test("the default mandate advances and marks the previous seat stale", () => {
-  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(81);
+  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(82);
   /* #1720, and again #1760 — a seat already running keeps the mandate it was
      delivered, so the version bump is the only thing that surfaces a changed
      section until its next spawn, adoption or rotation. #1749 is the change
@@ -147,7 +147,8 @@ test("the default mandate advances and marks the previous seat stale", () => {
   expect(orchestratorMandateStale(78)).toBe(true);
   expect(orchestratorMandateStale(79)).toBe(true);
   expect(orchestratorMandateStale(80)).toBe(true);
-  expect(orchestratorMandateStale(81)).toBe(false);
+  expect(orchestratorMandateStale(81)).toBe(true);
+  expect(orchestratorMandateStale(82)).toBe(false);
 });
 
 test("Legatus mandates distinguish a passed final fix from a failed fixer", () => {
@@ -268,6 +269,10 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   80: "e2463c80242e05c14424f95ffc6f972341426e37137223cc307a61f1b7dd2a72",
   // v81 drops the duty to point the operator's view with request_attention.
   81: "0bb151564faf5a5cbc9afa48aea7bfc3795a0ef24999d2ffafc0cb4e470a991f",
+  // The chat-decision branch independently used v81 with fingerprint
+  // 784ba8a9cf6f0ebfb9b1a364b9bd7be9e46a1e3fc42e8a24b800001d7f9cd88c.
+  // v82 adds its line to main's mandate.
+  82: "c7b63f0f002649b1cf7fdc2194b0a25e0ad480fcc326ac592c2422d53a6dfe1b",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what
@@ -692,8 +697,9 @@ test("the role table keeps the delivered default inside the structured envelope"
      same 536 bytes take from a rotation's history. */
   /* v59 adds the correction duty once in rule 13, spending 250 bytes of the
      reserved history room; the actual structured envelope remains the bound. */
+  /* v82 adds the chat-decision line, 67 bytes. */
   expect(Buffer.byteLength(delivered)).toBeLessThan(MAX_STRUCTURED_TEXT_BYTES - 1_600);
-  expect(Buffer.byteLength(delivered) + launchOverheadBytes("spawn", { mode: "standard" })).toBeLessThan(MAX_STRUCTURED_TEXT_BYTES - 1_400);
+  expect(Buffer.byteLength(delivered) + launchOverheadBytes("spawn", { mode: "standard" })).toBeLessThan(MAX_STRUCTURED_TEXT_BYTES - 1_400 + 67);
 });
 
 /* docs/design/model-sizing-tiers.md §4: the seat sizes every lane, reads each
