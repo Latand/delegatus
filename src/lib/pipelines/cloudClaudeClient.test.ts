@@ -539,6 +539,19 @@ test.each([
 });
 
 test.each([
+  ["object findings", '{"status":"fail","findings":[{"severity":"P1","file":"src/a.ts","line":12,"summary":"a defect"}]}'],
+  ["malformed JSON", '{"status":"pass",}'],
+  ["an unknown status", '{"status":"approved","findings":[]}'],
+])("a progress note with the receipt, then a verdict with %s and no receipt, is reported as a missing receipt", async (_name, payload) => {
+  const turn = await hookedWriterTurn();
+  turn.reply(`Receipt ${turn.token}\nReading the change.`);
+  turn.reply(`All checked.\n\n\`\`\`json\n${payload}\n\`\`\``);
+  turn.end();
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("without the receipt") });
+  await expect(turn.client.readFinalMessage(turn.bound)).rejects.toThrow("not bound");
+});
+
+test.each([
   ["a verdict", verdict("fail"), verdict("pass")],
   ["a malformed verdict", '```json\n{"status":"pass",}\n```', verdict("pass")],
   ["two conflicting verdicts", `${verdict("pass")}\n\n${verdict("fail")}`, verdict("pass")],

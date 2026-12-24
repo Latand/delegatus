@@ -116,12 +116,15 @@ test("the session receipt survives a real process restart and the session comple
   } finally { fake.stop(); }
 });
 
-test("a verdict given without the receipt an earlier note carried falls back with that cause, never as a pass", async () => {
+test.each([
+  ["a pass", '{"status":"pass","findings":[]}'],
+  ["a fail with object findings", '{"status":"fail","findings":[{"severity":"P1","file":"src/a.ts","line":12,"summary":"a defect"}]}'],
+])("%s given without the receipt an earlier note carried falls back with that cause, never as a verdict", async (_name, payload) => {
   const { h, fake } = await fixture({ onSend: (text, id) => {
     if (!text.startsWith("Input part")) return null;
     fake.push(id, { type: "user", uuid: "last", message: { role: "user", content: text } });
     fake.assistant(id, [{ type: "text", text: `Receipt ${/token ([a-f0-9]+),/.exec(text)![1]}\nReading the change.` }]);
-    fake.assistant(id, [{ type: "text", text: 'All checked.\n\n```json\n{"status":"pass","findings":[]}\n```' }]);
+    fake.assistant(id, [{ type: "text", text: `All checked.\n\n\`\`\`json\n${payload}\n\`\`\`` }]);
     fake.endTurn(id, "last");
     return { state: "queued" };
   } });

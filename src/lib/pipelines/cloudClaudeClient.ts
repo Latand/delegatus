@@ -11,7 +11,7 @@ import type { CloudEnvironmentPreparation, PrepareCloudEnvironmentInput } from "
 import { cloudInputTurn, splitCloudInput } from "./cloudStageInput";
 import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { HostedCloudError } from "./cloudHostedErrors";
-import { fencedBlocks, parseStageVerdict } from "./verdict";
+import { fencedBlocks } from "./verdict";
 import { CLAUDE_SUBMISSION_FORMAT, type CloudStageClient, type CloudStageSubmitInput, type CloudSubmissionReceipt, type CloudTaskAccess } from "./cloudStage";
 
 /* A Claude Code cloud session on the account's subscription login. The login
@@ -161,8 +161,8 @@ const answers = (text: string) => fencedBlocks(text).some(block => /"status"\s*:
  * event, then an assistant message opening with its receipt, then the end of the
  * turn that read it. Once that turn ended nothing later can bind, so it settles.
  * The result is the last message with the receipt: a stop hook can draw a reply
- * without one after it. A progress note with the receipt is no result when the
- * verdict came later without one. `after` stops at the result, so nothing run later can
+ * without one after it. A progress note with the receipt is no result when a
+ * verdict, readable or not, came later without one. `after` stops at the result, so nothing run later can
  * change the diff it describes. */
 function boundTurn(events: Event[], token: string): { state: "pending" } | { state: "failed"; error: string } | { state: "completed"; message: string; model: string | null; after: Event[] } {
   const start = events.findIndex(event => carriesPart(event, token));
@@ -175,7 +175,7 @@ function boundTurn(events: Event[], token: string): { state: "pending" } | { sta
   }
   const at = turn.findLastIndex(event => event.type === "assistant" && assistantText(event)?.split("\n")[0]!.trim() === `Receipt ${token}`);
   const receipt = turn[at], later = turn.slice(at + 1);
-  const note = receipt && !answers(assistantText(receipt)!) && later.some(event => event.type === "assistant" && parseStageVerdict(assistantText(event) ?? ""));
+  const note = receipt && !answers(assistantText(receipt)!) && later.some(event => event.type === "assistant" && answers(assistantText(event) ?? ""));
   const final = note ? undefined : receipt;
   if (!final) return { state: "failed", error: "Claude Cloud session ended its turn without the receipt of the last input part" };
   const model = record(final.payload.message).model;
