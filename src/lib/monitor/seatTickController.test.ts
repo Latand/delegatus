@@ -5,6 +5,7 @@ import type { SeatTickControllerDependencies, SeatTickProjectState, AgentLivenes
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { spawn, RuntimeJournal, journalClient } from "./seatTickController.fixture";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
+import { readClaudeAccountDecisions } from "@/lib/accounts/claudeAccountDecisions";
 
 function instructionReviewAllowance(settings: Parameters<typeof seatTickInstructionLines>[0]): number {
   const review = seatTickInstructionReview(seatTickInstructionLines(settings), {
@@ -1436,7 +1437,22 @@ describe("seat authentication recovery through production seams", () => {
     const storedBinding = JSON.stringify(persistedAccountSource(BINDINGS_SOURCE));
     const transcript = path.join(transcriptRoot(a), "fixture", `${crypto.randomUUID()}.jsonl`);
     fs.mkdirSync(path.dirname(transcript), { recursive: true });
+    /** One authentication-failed turn in the engine's own transcript format. */
+    function failedTurn(at: string, prompt = "seat tick") {
+      if (engine === "codex") return JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "task_started" } }) + "\n"
+        + JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "error", message: ERROR_TEXT, error_type: "authentication_failed" } }) + "\n"
+        + JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "task_complete", error: { message: ERROR_TEXT, codex_error_info: "authentication_failed" } } }) + "\n";
+      return JSON.stringify({ type: "user", timestamp: at, message: { role: "user", content: prompt } }) + "\n"
+        + JSON.stringify({ type: "assistant", timestamp: at, error: "authentication_failed", isApiErrorMessage: true,
+          message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: ERROR_TEXT }] } }) + "\n";
+    }
     function appendTurn(error: string | null = "authentication_failed", at = AUTH_AT, providerText = ERROR_TEXT) {
+      if (engine === "codex" && error === null) {
+        fs.appendFileSync(transcript, JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "task_started" } }) + "\n"
+          + JSON.stringify({ type: "response_item", timestamp: at, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Work is complete." }] } }) + "\n"
+          + JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "task_complete", last_agent_message: "Work is complete." } }) + "\n");
+        return;
+      }
       if (engine === "codex") {
         fs.appendFileSync(transcript, JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "task_started" } }) + "\n"
           + JSON.stringify({ type: "event_msg", timestamp: at, payload: { type: "error", message: providerText, error_type: error } }) + "\n"
@@ -1628,7 +1644,16 @@ describe("seat authentication recovery through production seams", () => {
         mcp = { bind, disconnect, close };
       } catch (error) { await close(); throw error; }
     }
-    return { a, b, original, successor, transcript, registry, command, rig, spawns, telegram, transport, appendTurn, capacity, sendRequests, restartAuthentication, migrateAccount, mcp, directory, ...clone,
+    if (engine === "codex") {
+      // A Codex wake needs a live MCP owner; the fixture registers one only for
+      // the original seat, so the rotated successor's owner reads as healthy.
+      const ownMcp = rig.deps.mcpHealth;
+      rig.deps.mcpHealth = (conversationId, designatedAt, now) => conversationId === successor.id
+        ? { status: "healthy", detail: "fixture successor MCP owner" }
+        // An absent port reads the real registration, as production does.
+        : ownMcp?.(conversationId, designatedAt, now) as ReturnType<NonNullable<typeof ownMcp>>;
+    }
+    return { a, b, original, successor, transcript, registry, command, rig, spawns, telegram, transport, appendTurn, failedTurn, capacity, sendRequests, restartAuthentication, migrateAccount, mcp, directory, ...clone,
       setBeforeCloneAuthorityRefresh: (fn?: () => void) => { beforeCloneAuthorityRefresh = fn; },
       botSends: () => transport.calls.filter(call => call.method.startsWith("send")),
       check: async () => { const result = await runSeatTickCheck(PROJECT, rig.deps); clock += 5 * MINUTE; return result; },
@@ -2227,7 +2252,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.row().authTelegramOwed ?? []).toHaveLength(0);
       if (!allowed) expect(f.row().authIncident?.notice?.telegram).toBe("sent");
       expect(new Set(f.sendRequests).size).toBe(1);
-    });
+    }, allowed ? "codex" : "claude");
   });
 
   test("an uncertain Telegram send keeps its original receipt and is never posted twice", async () => {
@@ -2269,10 +2294,32 @@ describe("seat authentication recovery through production seams", () => {
     });
   });
 
+  test("a Claude seat whose sign-in failed stays on its account and raises one login form", async () => {
+    await authFixture(true, async (f) => {
+      let rotations = 0;
+      f.rig.deps.seatAuth!.rotate = async () => { rotations++; return { status: 202, body: { ok: true } }; };
+      await f.check();
+      const id = f.row().authIncident!.id;
+      expect(f.row().authIncident?.rotation.state).toBe("none-allowed");
+      for (let n = 0; n < 3; n++) await f.check();
+      expect(rotations).toBe(0); expect(f.spawns).toHaveLength(0);
+      expect(f.seat().seatEpoch).toBe(f.original.seatEpoch);
+      expect(readClaudeAccountDecisions()).toMatchObject([{ accountId: f.a.id, problem: "login", state: "requested",
+        work: { kind: "seat", project: PROJECT, seatEpoch: f.original.seatEpoch, episode: id } }]);
+      expect(f.reports()).toHaveLength(1); expect(f.reports()[0]!.class).toBe("blocked");
+      f.appendTurn(null, "2026-10-08T00:09:00Z");
+      await f.check(); await f.check();
+      expect(f.row().authIncident).toBeUndefined();
+      expect(readClaudeAccountDecisions()).toMatchObject([{ state: "closed" }]);
+    });
+  });
+
   test("first failure rotates once to the allowed account with handoff and one independent notice", async () => {
     await authFixture(true, async (f) => {
       await f.check();
       expect(f.row().authIncident?.rotation).toMatchObject({ state: "rotated" });
+      // The seat moved before its wakes stopped, so Legatus has nothing to hear.
+      expect(f.row().authWakeStop).toBeUndefined();
       expect(f.spawns).toHaveLength(1); expect(f.spawns[0]!.accountId).toBe(f.b.id);
       expect(f.spawns[0]!.prompt).toContain("Automatic rotation after authentication failure");
       expect(f.seat().seatEpoch).toBe(f.original.seatEpoch + 1);
@@ -2285,7 +2332,7 @@ describe("seat authentication recovery through production seams", () => {
       f.appendTurn("authentication_failed", "2026-10-08T00:08:00Z");
       for (let n = 0; n < 3; n++) await f.check();
       expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
-    });
+    }, "codex");
   });
 
   test("authentication recovery parks when the only other account is fallback-only", async () => {
@@ -2309,7 +2356,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.registry.spawnReceiptForClientAttempt(f.seat().intent.clientRequestId)?.accountId).toBe(f.b.id);
       expect(f.reports().map(report => report.class)).toEqual(["status"]);
       expect(f.cards().every(card => card.status === "done")).toBe(true);
-    });
+    }, "codex");
   });
 
   test("none allowed parks once, names the outside account and resumes after re-login without stale reopening", async () => {
@@ -2388,7 +2435,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.spawns).toHaveLength(0); expect(f.rig.sent).toHaveLength(0);
       expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
       expect(JSON.stringify(persistedAccountSource(BINDINGS_SOURCE))).toBe(before);
-    });
+    }, "codex");
   });
 
   test.each(["binding", "capacity"] as const)("automatic recovery refuses a target whose %s changes during handoff", async (race) => {
@@ -2463,7 +2510,7 @@ describe("seat authentication recovery through production seams", () => {
       await f.check(); await f.check();
       expect(f.spawns).toHaveLength(1); expect(f.spawns[0]!.clientAttemptId).toBe(attempt);
       expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
-    });
+    }, "codex");
   });
 
   test("the first terminal authentication failure fences an outstanding original-key wake retry", async () => {
@@ -2518,7 +2565,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(checked?.detail).toContain("no other allowed account has capacity");
       expect(f.cards()[0]?.text).toContain("вільним лімітом немає");
       expect(f.reports()).toHaveLength(1); f.unchangedBinding();
-    });
+    }, "codex");
   });
 
   test("a newer normal terminal turn clears the fence and resolves the notice card", async () => {
@@ -2604,9 +2651,8 @@ describe("seat authentication recovery through production seams", () => {
         expect(f.row().authIncident?.accountId).toBe(f.b.id);
         expect((await f.restartAuthentication()).authIncident?.id).toBe(successorId);
         let decisions = 0;
-        f.rig.deps.seatAuth!.rotate = async (body) => {
+        f.rig.deps.seatAuth!.rotate = async () => {
           decisions++;
-          expect(body.accountId).toBe(f.a.id);
           return { status: 503, body: { error: "fixture migration recovery refused" } };
         };
         releaseDrain(drainFile(), lease.id);
@@ -2618,11 +2664,14 @@ describe("seat authentication recovery through production seams", () => {
         expect(f.cards().map(card => card.status).sort()).toEqual(["done", "inbox"]);
         expect(f.cards()[0]?.text).toContain("Account A"); expect(f.cards().some(card => card.text.includes("Account B"))).toBe(true);
         expect(f.row().authIncident?.id).toBe(successorId);
-        expect(f.row().authIncident?.rotation.state).toBe("refused");
-        expect(f.rig.sent).toHaveLength(0); expect(decisions).toBe(1);
+        // A Claude seat stays on the account it was moved to and asks the operator.
+        expect(f.row().authIncident?.rotation.state).toBe("none-allowed");
+        expect(readClaudeAccountDecisions().filter(row => row.state !== "closed")).toMatchObject([
+          { accountId: f.b.id, problem: "login", work: { kind: "seat", episode: successorId } }]);
+        expect(f.rig.sent).toHaveLength(0); expect(decisions).toBe(0);
         await f.restartAuthentication(); await f.check(); await f.check();
         expect(f.reports()).toHaveLength(2); expect(f.sendRequests).toEqual([predecessorId, successorId]);
-        expect(decisions).toBe(1);
+        expect(decisions).toBe(0);
       } finally { releaseDrain(drainFile(), lease.id); }
     });
   });
@@ -2678,7 +2727,7 @@ describe("seat authentication recovery through production seams", () => {
       try { await f.check(); expect(f.row().authIncident?.rotation.state).toBe("held"); expect(f.spawns).toHaveLength(0); expect(f.reports()).toHaveLength(0); expect(f.rig.sent).toHaveLength(0); }
       finally { releaseDrain(drainFile(), lease.id); }
       await f.check(); expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
-    });
+    }, "codex");
   });
 
   test("a drain starting after the rotation decision holds unsent authentication notices", async () => {
@@ -2734,7 +2783,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.reports()).toHaveLength(1);
       expect(f.cloneSends).toHaveLength(1);
       expect(f.spawns).toHaveLength(1);
-    });
+    }, "codex");
   });
 
   test.each(["reported", "drain-held"] as const)("a failed authentication successor gets its own notice while its predecessor's %s board card is owed", async (noticeState) => {
@@ -2751,9 +2800,7 @@ describe("seat authentication recovery through production seams", () => {
         const predecessorId = f.row().authIncident!.id;
         const transcript = f.registry.conversation(f.successor.id)!.generations.at(-1)!.path;
         const at = "2026-10-08T00:08:00Z";
-        fs.appendFileSync(transcript, JSON.stringify({ type: "user", timestamp: at, message: { role: "user", content: "initial mandate" } }) + "\n"
-          + JSON.stringify({ type: "assistant", timestamp: at, error: "authentication_failed", isApiErrorMessage: true,
-            message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: ERROR_TEXT }] } }) + "\n");
+        fs.appendFileSync(transcript, f.failedTurn(at, "initial mandate"));
         releaseDrain(drainFile(), "auth-board-debt-drain");
         let successorRotations = 0;
         f.rig.deps.seatAuth!.rotate = async () => {
@@ -2785,7 +2832,7 @@ describe("seat authentication recovery through production seams", () => {
         expect(f.cloneSends).toHaveLength(2);
         expect(successorRotations).toBe(1);
       } finally { releaseDrain(drainFile(), "auth-board-debt-drain"); }
-    });
+    }, "codex");
   });
 
   test("a successor authentication failure stays independent of its predecessor's held notice", async () => {
@@ -2800,9 +2847,7 @@ describe("seat authentication recovery through production seams", () => {
         await f.check();
         const transcript = f.registry.conversation(f.successor.id)!.generations.at(-1)!.path;
         const at = "2026-10-08T00:08:00Z";
-        fs.appendFileSync(transcript, JSON.stringify({ type: "user", timestamp: at, message: { role: "user", content: "initial mandate" } }) + "\n"
-          + JSON.stringify({ type: "assistant", timestamp: at, error: "authentication_failed", isApiErrorMessage: true,
-            message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: ERROR_TEXT }] } }) + "\n");
+        fs.appendFileSync(transcript, f.failedTurn(at, "initial mandate"));
         await f.check();
         expect(f.row().authIncident?.lastFailedTs).toBe(AUTH_TS);
         expect(f.reports()).toHaveLength(0);
@@ -2817,7 +2862,7 @@ describe("seat authentication recovery through production seams", () => {
         expect(f.rig.sent).toHaveLength(0);
         expect((await f.restartAuthentication()).authIncident?.lastFailedTs).toBe(Date.parse(at));
       } finally { releaseDrain(drainFile(), "auth-successor-drain"); }
-    });
+    }, "codex");
   });
 
   test("unreadable Codex credentials cannot clear an incident or suppress its notice", async () => {
@@ -2911,12 +2956,16 @@ describe("seat authentication recovery through production seams", () => {
 
   test("a lost final state write replays the real bridge, bot and board receipts without another notice", async () => {
     await authFixture(false, async (f) => {
-      let failOnce = true;
+      // The first check loses every write that carries the finished notice.
+      let lost = true;
       f.rig.deps.writeState = (project, row) => {
-        if (failOnce && row.authIncident?.notice?.card) { failOnce = false; throw new Error("lost state write"); }
+        if (lost && row.authIncident?.notice?.card) throw new Error("lost state write");
         writeSeatTickState(project, row);
       };
-      await f.check(); await f.check();
+      await f.check();
+      expect(f.row().authIncident?.notice?.card).not.toBe(true);
+      lost = false;
+      await f.check();
       expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1); expect(f.cards()).toHaveLength(1);
       expect(f.row().authIncident?.notice?.card).toBe(true);
       expect(f.sendRequests).toHaveLength(2); expect(new Set(f.sendRequests).size).toBe(1);
@@ -2936,7 +2985,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1);
       expect(f.cloneSends).toHaveLength(1); expect(f.cards()).toHaveLength(1);
       expect(f.cards()[0]!.status).toBe("done");
-    });
+    }, "codex");
   });
 
   test("a refused allowed-account rotation parks the seat and tells the operator the refusal", async () => {
@@ -2947,7 +2996,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.rig.sent).toHaveLength(0); expect(f.reports()).toHaveLength(1);
       expect(f.cards()[0]!.text).toContain("fixture launch refused");
       expect(f.cloneSends).toHaveLength(1);
-    });
+    }, "codex");
   });
 
   test("a failed launch receipt returned with HTTP 200 cannot claim authentication recovery", async () => {
@@ -2961,7 +3010,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.cards()[0]?.text).toContain("fixture terminal launch failure");
       expect(f.cards()[0]?.status).toBe("inbox");
       expect(f.rig.sent).toHaveLength(0);
-    });
+    }, "codex");
   });
 
   test("login before provisional successor materialization uses its launch credential baseline", async () => {
@@ -2976,10 +3025,8 @@ describe("seat authentication recovery through production seams", () => {
       await f.check();
       const transcript = f.registry.conversation(f.successor.id)!.generations.at(-1)!.path;
       const at = "2026-10-08T00:08:00Z";
-      fs.writeFileSync(transcript, JSON.stringify({ type: "user", timestamp: at, message: { role: "user", content: "seat tick" } }) + "\n"
-        + JSON.stringify({ type: "assistant", timestamp: at, error: "authentication_failed", isApiErrorMessage: true,
-          message: { model: "<synthetic>", content: [{ type: "text", text: ERROR_TEXT }] } }) + "\n");
-      const credentials = path.join(f.b.home, ".credentials.json");
+      fs.writeFileSync(transcript, f.failedTurn(at));
+      const credentials = path.join(f.b.home, "auth.json");
       fs.writeFileSync(credentials, '{"repaired":true}', { mode: 0o600 });
       const login = new Date("2026-10-08T00:09:00Z"); fs.utimesSync(credentials, login, login);
       confirmOrchestratorSeatMaterialization({ project: PROJECT, clientRequestId: f.seat().intent.clientRequestId,
@@ -2991,7 +3038,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.reports()).toHaveLength(1);
       expect(f.rig.sent.length).toBeGreaterThan(0);
       expect((await f.restartAuthentication()).authIncident).toBeUndefined();
-    });
+    }, "codex");
   });
 
   test("a provisional authentication rotation keeps the incident through rollback and restart", async () => {
@@ -3017,14 +3064,14 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
       expect((await f.restartAuthentication()).authIncident?.rotation.state).toBe("refused");
       if (repair === "login") {
-        fs.writeFileSync(path.join(f.a.home, ".credentials.json"), "{\"repaired\":true}");
-        fs.utimesSync(path.join(f.a.home, ".credentials.json"), new Date(AUTH_TS + MINUTE), new Date(AUTH_TS + MINUTE));
+        fs.writeFileSync(path.join(f.a.home, "auth.json"), "{\"repaired\":true}");
+        fs.utimesSync(path.join(f.a.home, "auth.json"), new Date(AUTH_TS + MINUTE), new Date(AUTH_TS + MINUTE));
       } else f.appendTurn(null, new Date(AUTH_TS + MINUTE).toISOString());
       await f.check();
       expect(f.row().authIncident).toBeUndefined(); expect(f.cards()[0]?.status).toBe("done");
       expect(f.rig.sent).toHaveLength(1);
-    });
-  });
+    }, "codex");
+  }, 20_000);
 
   test("a lost rotation-outcome write cannot clear authentication when the accepted successor rolls back", async () => {
     for (const trimHistory of [false, true]) await authFixture(true, async (f) => {
@@ -3053,7 +3100,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.reports()).toHaveLength(1); expect(f.reports()[0]?.class).toBe("blocked");
       expect(f.cards()[0]?.status).toBe("inbox"); expect(f.cloneSends).toHaveLength(1);
       expect((await f.restartAuthentication()).authIncident?.rotation.state).toBe("refused");
-    });
+    }, "codex");
   });
 
   test("a provisional authentication rotation resolves only after successor materialization", async () => {
@@ -3069,7 +3116,7 @@ describe("seat authentication recovery through production seams", () => {
       await f.check();
       expect(f.row().authIncident).toBeUndefined(); expect(f.cards()[0]?.status).toBe("done");
       expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
-    });
+    }, "codex");
   });
 
   test("a concurrent manual designation fences automatic rotation before it can replace the new seat", async () => {
@@ -3083,6 +3130,6 @@ describe("seat authentication recovery through production seams", () => {
         expect(result.status).toBe(409); expect(result.body.code).toBe("incumbent_changed"); return result;
       };
       await f.check(); expect(f.spawns).toHaveLength(0); expect(f.row().authIncident).toBeUndefined(); expect(f.reports()).toHaveLength(0); expect(f.cloneSends).toHaveLength(0);
-    });
+    }, "codex");
   });
 });

@@ -61,13 +61,14 @@ export function fsyncPath(filename: string, platform: NodeJS.Platform = process.
 }
 
 /** The same durable write for a body that is already serialized. */
-export function writeTextDurably(target: string, text: string, sync = true): void {
+export function writeTextDurably(target: string, text: string | Iterable<string>, sync = true): void {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const temp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.${crypto.randomUUID()}.tmp`);
   let descriptor: number | null = null;
   try {
     descriptor = fs.openSync(temp, "wx", 0o600);
-    fs.writeFileSync(descriptor, text, "utf8");
+    if (typeof text === "string") fs.writeFileSync(descriptor, text, "utf8");
+    else for (const chunk of text) fs.writeFileSync(descriptor, chunk, "utf8");
     if (sync) fs.fsyncSync(descriptor);
     fs.closeSync(descriptor);
     descriptor = null;

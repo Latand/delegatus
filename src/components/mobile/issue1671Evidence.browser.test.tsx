@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { chromium, type BrowserContext, type CDPSession, type Page } from "playwright-core";
+import type { BrowserContext, CDPSession, Page } from "playwright-core";
 
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
@@ -21,7 +21,7 @@ import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { deliveredMessageOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import type { TranscriptEntry } from "@/lib/voiceCompanion/transcriptRecord";
 import { firedSentence } from "@/lib/voiceCompanion/timerWords";
-import { captureProjectSetupHosts, captureAttentionRing, captureWorkerLimitFrames, capturePrototypeQuestions, captureSeatMandateHandover, openFixture, serveEvidenceFixture, captureLaneReviewFrames, captureTaskTimelinePrototype, readOneLine, readTimerFoldedRows } from "@/components/kanban/issue1695BrowserHarness";
+import { caseChromium as chromium, captureProjectSetupHosts, captureAttentionRing, captureWorkerLimitFrames, capturePrototypeQuestions, captureSeatMandateHandover, openFixture, serveEvidenceFixture, captureLaneReviewFrames, captureTaskTimelinePrototype, readOneLine, readTimerFoldedRows } from "@/components/kanban/issue1695BrowserHarness";
 import { playPath, recordDrag } from "@/components/kanban/dragFrameMeter";
 import { measureStageChain, stageChainFailures, type StageChainLane } from "@/components/pipelines/stageChainMeasure";
 import { stubVoiceDevices } from "@/test-helpers/voiceDevicesStub";
@@ -11432,7 +11432,7 @@ describe("role memory curation: reversible window", () => {
           const id = store.newRuleId(tx); const held = tx.get(`s:${role}`);
           const row = { kind: "rule" as const, id, scope: role, rule, why: "An earlier write placed guidance with the wrong readers.", state: "active" as const, hints: [], source, createdAt: stamp, changedAt: stamp };
           if (index === 1) {
-            store.versionedRule(tx, { ...row, source: { origin: "decision", project: "atlas", roleId: null, fixRound: false, author: "typed", reviewId: "fixture-review" } },
+            store.versionedRule(tx, row,
               { rule: "The archival decision keeps the latest wording.", why: row.why, hints: [] },
               { by: "agent", at: stamp, source: { origin: "seat", project: "atlas", roleId: "legatus", fixRound: false, conversationId: source.conversationId } });
           } else tx.put(row);
@@ -11443,6 +11443,15 @@ describe("role memory curation: reversible window", () => {
         applyCuration(pass, { scopes: [{ scope: role, revision: current!.kind === "scope" ? current!.revision : 0, order: [ids[2]] }, { scope: every, revision: 0, order: [ids[0]] }, { scope: project, revision: 0, order: [] }],
           rewrite: [{ id: ids[0], rule: "Inspect stored guidance and its readers before changing the scope.", note: "This class is useful to builders in every repository." }], move: [{ id: ids[0], to: every, note: "This class guides builders in every repository." }], archive: [{ id: ids[1], reason: "task-specific", note: "This records one completed task." }] });
         curation.patchPass(pass.id, { state: "succeeded", endedAt: new Date().toISOString() });
+        /* A curator no longer archives an operator decision; a store from before that rule still holds such rows. */
+        store.roleMemoryCollection()!.boundedPatch(8, tx => {
+          const archived = tx.get(`r:${ids[1]}`);
+          if (archived?.kind !== "rule") throw new Error("the archived fixture rule is missing");
+          for (const id of [archived.id, ...archived.versions ?? []]) {
+            const row = tx.get(`r:${id}`);
+            if (row?.kind === "rule") tx.put({ ...row, source: { origin: "decision", project: "atlas", roleId: null, fixRound: false, author: "typed", reviewId: "fixture-review" } });
+          }
+        });
         store.recordLessonRequest({ ...source, attempt: 2, at: new Date().toISOString() });
         const candidate = store.leaveLessons({ request: { ...source, attempt: 2 }, source: { ...source, attempt: 2 }, lessons: [{ scope: "role", rule: "Read the current scope revision before proposing a stored rewrite.", why: "A stale write had changed the record underneath the reader." }], none: null }).left[0].id;
         for (const taskId of ["task-two", "task-three"]) {
@@ -11530,10 +11539,12 @@ describe("role memory curation: reversible window", () => {
           expect(skipped).toBe(translate(lang, "roleMemory.pass.skipped", { count: 2 }));
           expect(await page.locator("[data-curation-pass]").first().innerText()).not.toMatch(/\br_[0-9a-f]{8,}/);
           /* The undo skipped the later writes, so the rule sits in whichever level the pass left it: open that one. */
-          await openLevel(await page.evaluate(async (id) => ((await (await fetch("/api/role-memory?project=atlas")).json()).scopes as { scope: string; active: { id: string }[] }[]).find(entry => entry.active.some(rule => rule.id === id))!.scope, ids[0]!));
+          await openLevel(await page.evaluate(async (id) => ((await (await fetch(`/api/role-memory?project=atlas&panel=rule&target=${id}`)).json()).items as { scope: string }[])[0]!.scope, ids[0]!));
           const returned = page.locator(`[data-learned-rule="${ids[0]}"]`);
           if (!await returned.locator(`[data-rule-versions="${ids[0]}"]`).count()) await returned.locator("button").first().click();
           const earlier = returned.locator(`[data-rule-versions="${ids[0]}"] li`);
+          if (!await returned.locator(`[data-rule-versions="${ids[0]}"][open]`).count()) await returned.locator(`[data-rule-versions="${ids[0]}"] summary`).click();
+          await earlier.first().waitFor();
           expect(await earlier.count()).toBe(1);
           expect(await earlier.first().innerText()).not.toContain(texts[0]);
           /* The pane is the one scroller: nothing inside it scrolls on its own. */
@@ -17458,3 +17469,57 @@ browserTest("lane question: the phone task screen asks it, refuses a stale revis
   } finally { await browser.close(); stop(); }
   expect(failures).toEqual([]);
 }, 600_000);
+
+browserTest("folder picker above System on first open at 390 px", async () => {
+  const out = path.join(process.env.LLV_EVIDENCE_DIR ?? OUT, "folder-picker");
+  fs.mkdirSync(out, { recursive: true });
+  const drives = ["/mnt/c", "/mnt/d"];
+  const server = await serveFixture({
+    "/api/projects/directories": { dirs: ["/projects/atlas"], wsl: { mountRoot: "/mnt/", distro: "Ubuntu", drives } },
+    "/api/resources": { sessions: [], system: {
+      ramTotal: 16 * 2 ** 30, ramAvailable: 8 * 2 ** 30, swapTotal: 0, swapUsed: 0,
+      loadAverage: 2, cpuCores: 8, capturedAt: "2026-11-30T10:00:00Z",
+    } },
+  });
+  const sockets = ownedBrowserSocketEnvironment();
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
+  try {
+    for (const lang of ["uk", "en"] as const) for (const theme of SCHEMES) {
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}/?scenario=folder-picker`,
+        { width: 390, height: 844 }, theme, lang, "reduce", true, 1, new Date("2026-11-30T10:00:01Z"));
+      try {
+        await page.locator('[data-mobile2-open="projects"]').first().click();
+        const sheet = page.locator('[data-mobile2-sheet="projects"]');
+        await sheet.locator("[data-resources-footer]").waitFor();
+        await sheet.locator("[data-mobile2-project-create]").click();
+        // In dark mode the list grows after the empty popup has opened.
+        if (theme === "dark") await page.route("**/api/projects/directories*", async route => {
+          await sheet.locator('[data-directory-picker="open"]').waitFor();
+          await route.continue();
+        });
+        await sheet.getByRole("button", { name: translate(lang, "rail.useExistingFolder"), exact: true }).click();
+        await sheet.locator("[data-directory-trigger]").click();
+        const group = sheet.locator("[data-directory-drives]");
+        await group.waitFor();
+        // A page screenshot leaves both the sheet and the list at their opening positions.
+        await page.screenshot({ path: path.join(out, `390-${lang}-${theme}-open.png`) });
+        expect(pageErrors).toEqual([]);
+        expect(await group.getByRole("option").evaluateAll(rows => rows.map(row => row.getAttribute("data-directory-option")))).toEqual(drives);
+        const reading = await group.evaluate(group => {
+          const list = group.closest('[role="listbox"]')!;
+          const popup = list.parentElement!.getBoundingClientRect();
+          const body = list.closest("[data-mobile2-sheet-body]")!.getBoundingClientRect();
+          const footer = list.closest("[data-mobile2-sheet]")!.querySelector("[data-resources-footer]")!.getBoundingClientRect();
+          return {
+            top: popup.top - Math.max(body.top, 0),
+            bottom: Math.min(body.bottom, footer.top, innerHeight) - popup.bottom,
+            overflow: list.scrollHeight - list.clientHeight,
+          };
+        });
+        expect(reading.top).toBeGreaterThanOrEqual(-0.5);
+        expect(reading.bottom).toBeGreaterThanOrEqual(-0.5);
+        expect(reading.overflow).toBe(0);
+      } finally { await context.close(); }
+    }
+  } finally { await browser.close(); sockets.close(); server.stop(); }
+}, 120_000);

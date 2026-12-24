@@ -509,7 +509,7 @@ export const EXAMPLE_RULES = {
 
 export const RULE_IDS = { O1: "rule-o1", O2: "rule-o2", B1: "rule-b1", R1: "rule-r1", A1: "rule-a1", P1: "rule-p1", M1: "rule-m1", M2: "rule-m2", P0: "rule-p0" } as const;
 
-/** The project's learned rules as `GET /api/role-memory` answers them. */
+/** The project's learned rules, whole; `rolePanelAnswer` answers `GET /api/role-memory` from them page by page. */
 export function buildRoleMemory(lang: Lang, bootSeconds: number): RoleMemoryProjectView {
   const i = lang === "uk" ? 1 : 0;
   const ago = (seconds: number) => isoAt(bootSeconds - seconds);
