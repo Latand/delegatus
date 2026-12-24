@@ -82,24 +82,46 @@ describe("role costumes", () => {
       const target = [1, 3, 5].map((offset) => parseInt(hex.slice(offset, offset + 2), 16));
       return pixel[3]! > 240 && target.every((value, channel) => Math.abs(value - pixel[channel]!) <= 6);
     };
-    /* A steel bowl on both sides of the crest and across the brow. */
-    expect(near(at(13, 16), "#C3CDD9")).toBe(true);
-    expect(near(at(51, 16), "#C3CDD9")).toBe(true);
-    expect(near(at(20, 18), "#C3CDD9")).toBe(true);
-    /* The cheek guards show below the glasses on both sides. */
-    expect(near(at(15.5, 39), "#C3CDD9")).toBe(true);
-    expect(near(at(48.5, 39), "#C3CDD9")).toBe(true);
-    /* The crimson crest stands on a gold holder at the midline. */
-    expect(near(at(28.6, 6.6), "#B91C1C")).toBe(true);
-    expect(near(at(35.4, 6.6), "#B91C1C")).toBe(true);
-    expect(near(at(32, 15.7), "#F2B530")).toBe(true);
-    /* The crest is narrower than the bowl, so the canvas is clear above the bowl's shoulders on both sides,
-       and clear where the plain mark's hair sweeps to its tip at the top right. */
-    expect(at(12, 8)[3]).toBe(0);
-    expect(at(52, 8)[3]).toBe(0);
-    expect(at(57, 3)[3]).toBe(0);
-    /* No gold sits on the brow between the bowl's rim and the glasses, so nothing reads as a goggle strap. */
-    for (let y = 19; y <= 24; y += 0.25) for (let x = 10; x <= 54; x += 0.25) expect(near(at(x, y), "#F2B530")).toBe(false);
+    /* A steel bowl across the whole brow, down to the glasses. */
+    for (const x of [16, 24, 32, 40, 48]) expect(near(at(x, 20), "#C3CDD9")).toBe(true);
+    /* The cheek guards show below the glasses on both sides, and no steel stands beside the lenses. */
+    expect(near(at(15.5, 42), "#C3CDD9")).toBe(true);
+    expect(near(at(48.5, 42), "#C3CDD9")).toBe(true);
+    for (let y = 28.5; y <= 32; y += 0.25) for (const x of [9, 10, 10.8, 53.2, 54, 55]) expect(near(at(x, y), "#C3CDD9")).toBe(false);
+    /* The crest arches over the bowl from temple to temple, the same on both sides. */
+    for (const [x, y] of [[28, 8], [36, 8], [15, 13], [49, 13], [8.4, 19.4], [55.6, 19.4]] as const) expect(near(at(x, y), "#DC2626")).toBe(true);
+    /* It is a rounded arch, not a flat lid: the canvas is clear above its shoulders on both sides. */
+    for (const [x, y] of [[10, 5], [54, 5], [5, 10], [59, 10]] as const) expect(at(x, y)[3]).toBe(0);
+    /* No gold anywhere, so nothing repeats the merger's badge or reads as a goggle strap. */
+    for (let y = 2; y <= 62; y += 0.5) for (let x = 3; x <= 61; x += 0.5) expect(near(at(x, y), "#F2B530") || near(at(x, y), "#FBBF24")).toBe(false);
+  });
+
+  test("Legatus's silhouette is an arch that widens down to the temples past the head, where the merger's cap is widest at its flat top", async () => {
+    const scale = 8;
+    /* How wide the outline is at one height of the 64 grid. */
+    const outline = async (role: string) => {
+      const { data, info } = await sharp(Buffer.from(costumeSvg(role, "dark")), { density: 72 * scale }).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+      return (y: number) => {
+        const row = Array.from({ length: info.width }, (_, x) => data[(y * scale * info.width + x) * info.channels + 3]! > 127);
+        return (row.lastIndexOf(true) + 1 - row.indexOf(true)) / scale;
+      };
+    };
+    const [legatus, merger] = [await outline("legatus"), await outline("merger")];
+    /* From the top of the hat to the temples: the arch grows by a third of the canvas, the cap narrows. */
+    expect(legatus(20) - legatus(4)).toBeGreaterThan(20);
+    expect(merger(15) - merger(6)).toBeLessThan(0);
+    /* The crest stands out past the head at the glasses, at least a pixel a side at 18 px; the cap stays inside it. */
+    expect(legatus(20) - legatus(31)).toBeGreaterThan(2 * (64 / 18));
+    expect(merger(6) - merger(31)).toBeLessThan(0);
+  });
+
+  test("Legatus's crest keeps a 3:1 edge against the dark card", () => {
+    const luminance = (hex: string) => [1, 3, 5].map((offset) => parseInt(hex.slice(offset, offset + 2), 16) / 255)
+      .map((value) => (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4))
+      .reduce((sum, value, channel) => sum + value * [0.2126, 0.7152, 0.0722][channel]!, 0);
+    const crest = costumeSvg("legatus", "dark").match(/<path d="M5\.2 22[^"]*" fill="(#[0-9A-F]{6})"/)![1]!;
+    /* `--surface-card` of the dark theme (src/styles/tokens.css). */
+    expect((luminance(crest) + 0.05) / (luminance("#191b23") + 0.05)).toBeGreaterThanOrEqual(3);
   });
 
   test("all ink sits inside x 3–61, y 2–62 of the 64 grid, so the keyline never meets the edge", async () => {

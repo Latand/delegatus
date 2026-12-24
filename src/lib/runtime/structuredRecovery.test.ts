@@ -2358,8 +2358,7 @@ test.each(["claude", "codex"] as const)("a %s host whose owner process is gone i
 /* The engine's own transcript records for a turn: one still running, and one
    that ended. A Claude background shell started inside a turn that then ended
    is work in flight with no open turn. */
-function orphanTurnRecords(engine: "claude" | "codex", state: "running" | "ended" | "background shell"): string {
-  const at = "2026-07-12T23:59:50.000Z";
+function orphanTurnRecords(engine: "claude" | "codex", state: "running" | "ended" | "background shell", at = "2026-07-12T23:59:50.000Z"): string {
   const claudeShell = {
     type: "user", timestamp: at,
     message: { role: "user", content: [{ tool_use_id: "toolu_orphan_shell", type: "tool_result", content: "Command running in background with ID: orphanshell." }] },
@@ -2439,7 +2438,7 @@ test.each(["busy transcript, no recorded turn", "recorded turn, torn transcript"
   const torn = evidence === "recorded turn, torn transcript";
   const fixture = orphanHostFixture("claude", {
     host: hostIdentity, owner, activeTurnRef: torn ? "turn-cut-by-handover" : null,
-    records: torn ? `${orphanTurnRecords("claude", "ended")}{"type":"assistant","message":` : orphanTurnRecords("claude", "running"),
+    records: torn ? `${orphanTurnRecords("claude", "ended")}{"type":"assistant","message":` : orphanTurnRecords("claude", "running", new Date().toISOString()),
   });
   const admitted = Date.parse(ORPHAN_ADMITTED_AT);
   const request = { path: fixture.artifactPath, conversationId: fixture.conversation.id, admittedAt: ORPHAN_ADMITTED_AT };
@@ -2460,6 +2459,36 @@ test.each(["busy transcript, no recorded turn", "recorded turn, torn transcript"
   }
 });
 
+/* A restart cut the turn and the engine that resumed the session never ran
+   it: the open turn in the transcript is older than that engine. Waiting for
+   it to end would hold the conversation for as long as the idle engine lives. */
+test.each(["nothing", "a task notification"] as const)("an idle orphan that wrote %s over a turn cut before it launched is stopped", async wrote => {
+  const host = orphanFixtureChild();
+  const ended = orphanFixtureChild();
+  const owner = captureProcessIdentity(ended.pid!);
+  await stopFixtureTree(ended);
+  const identity = captureProcessIdentity(host.pid!);
+  const notice = { type: "user", timestamp: new Date().toISOString(), origin: "task-notification", promptSource: "system", queueTranscriptOnly: true,
+    message: { role: "user", content: "<task-notification><task-id>check</task-id><status>failed</status></task-notification>" } };
+  const f = orphanHostFixture("claude", { host: identity, owner,
+    records: orphanTurnRecords("claude", "running") + (wrote === "nothing" ? "" : `${JSON.stringify(notice)}\n`) });
+  const at = Date.parse(ORPHAN_ADMITTED_AT);
+  const stop = (now: number) => stopOrphanedStructuredHost(f.registry, f.key,
+    { now: () => now, admittedAt: null, graceMs: 60_000, refusedHoldMs: 100 }, { graceMs: 200, deadlineMs: 3_000 });
+  try {
+    if (wrote !== "nothing") {
+      // The engine may be answering the notification: the ordinary grace applies.
+      expect(await stop(at)).toMatchObject({ state: "grace", until: at + 60_000 });
+      expect(processIdentityStatus(identity)).toBe("alive");
+    }
+    expect((await stop(at + 60_000)).state).toBe("stopped");
+    expect(processIdentityStatus(identity)).toBe("dead");
+  } finally {
+    f.registry.close();
+    if (host.exitCode === null && host.signalCode === null) await stopFixtureTree(host);
+  }
+});
+
 /* The turn read closed, and the orphan wrote again before the first signal:
    the stop that read it closed may not proceed. */
 test("an orphan whose transcript moves after its turn was read closed is not signalled", async () => {
@@ -2474,7 +2503,7 @@ test("an orphan whose transcript moves after its turn was read closed is not sig
     const stop = await stopOrphanedStructuredHost(f.registry, f.key, {
       now: () => Date.parse(ORPHAN_ADMITTED_AT), admittedAt: ORPHAN_ADMITTED_AT, graceMs: 0, refusedHoldMs: 100,
       recheck: () => {
-        fs.appendFileSync(f.artifactPath, orphanTurnRecords("claude", "running"));
+        fs.appendFileSync(f.artifactPath, orphanTurnRecords("claude", "running", new Date().toISOString()));
         moved = true;
       },
     });

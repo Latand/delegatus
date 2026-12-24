@@ -236,7 +236,10 @@ the mandate at delivery is the one the seat follows. A pipeline stage or a role
 reference resolves through the registry, and an explicit `engine`, `model` or
 `effort` on the stage overrides it. Every launch surface offers the same effort
 scale: `low`, `medium`, `high`, `xhigh`, plus `max` and `ultra` where the model
-has them.
+has them. A row can also belong to one project, with or without an end date
+(**This project** under **Agent mapping**, or `role_presets` with `project`);
+the seat writes your order about an engine, model or effort there, so the next
+seat reads it from the same table.
 
 ## Where to read more
 

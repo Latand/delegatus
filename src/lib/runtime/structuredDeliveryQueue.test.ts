@@ -1539,6 +1539,31 @@ test("a host that cannot answer for a send it was handed settles it unverified",
   ]);
 });
 
+test.each<[string, NonNullable<StructuredDeliveryQueuePort["confirmedDelivery"]>, string]>([
+  ["proof", async () => ({ source: "claude-native-transcript" as const, turnId: null, sessionId: "fixture", inputUuid: "fixture-input" }), "delivered"],
+  ["no proof", async () => null, "uncertain"],
+  ["unreadable evidence", async () => { throw new Error("fixture transcript is unavailable"); }, "uncertain"],
+  ["evidence that never answers", () => new Promise<never>(() => {}), "uncertain"],
+])("a host that gives up on a send settles it from the recipient's record: %s", async (_name, confirmedDelivery, status) => {
+  const transitions: Array<[string, string]> = [];
+  let sends = 0;
+  let open = true;
+  const port: StructuredDeliveryQueuePort = {
+    effects: async () => open ? [{
+      id: "effect:op-given-up", kind: "runtime.send", eventSeq: 20,
+      payload: { kind: "send", operationId: "op-given-up", conversationId: "conversation-one", text: "hello", idempotencyKey: "given-up", policy: "queue" },
+    }] : [],
+    confirmedDelivery,
+    transition: async (operationId, next) => { transitions.push([operationId, next]); if (next !== "delivering") open = false; },
+  };
+  const queue = new StructuredDeliveryQueue(port, () => host(async () => { sends += 1; throw new Error("Claude delivery confirmation timed out; outcome is uncertain"); }),
+  undefined, undefined, undefined, undefined, undefined, undefined, { reconcileReadMs: 50 });
+  await queue.drain();
+  await queue.drain();
+  expect(transitions).toEqual([["op-given-up", "delivering"], ["op-given-up", status]]);
+  expect(sends).toBe(1);
+});
+
 test("a Codex thread/read timeout retries within the bounded drain", async () => {
   const transitions: Array<[string, string, string | null | undefined]> = [];
   let attempts = 0;

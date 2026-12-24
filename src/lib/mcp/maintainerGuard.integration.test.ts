@@ -2,7 +2,7 @@ import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, expect, test, spyOn } from "bun:test";
+import { afterAll, expect, test, spyOn, setSystemTime } from "bun:test";
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-maintenance-mcp-"));
 const original = process.env.LLV_STATE_DIR; process.env.LLV_STATE_DIR = root;
 const { AgentRegistry } = await import("@/lib/agent/registry");
@@ -236,4 +236,106 @@ test("the real transcript projection permits gone history and refuses a verified
   const live = await tools.callTool("agent_activity", { clientRequestId: "real-live-idle-activity", conversationId: historyId, full: true });
   expect((live as unknown as { conversations: unknown[] }).conversations[0]).toMatchObject({ lifecycle: "waiting", reason: "host_alive_turn_idle", turnState: "idle", host: { state: "alive" }, evidenceSource: "transcript" });
   expect(await tools.callTool("update_task", { clientRequestId: "real-live-idle-closure", taskId, status: "done" })).toMatchObject({ ok: false, code: "maintainer_done_refused" });
+});
+
+test("explicit done checks the current exit receipt for each busy turn at mutation time", async () => {
+  const { recordHostExit, recordHostStop } = await import("@/lib/runtime/hostExit");
+  const { mutateTasks } = await import("@/lib/tasks/store");
+  const at = "2026-10-02T12:00:00.000Z";
+  const now = Date.parse(at), ended = now - 3600000;
+  const taskId = "fixture-exit-task";
+  const maintainer = "conversation_fixture-exit-maintainer";
+  const id = "conversation_fixture-exit-worker";
+  const transcript = path.join(root, "exit-worker.jsonl");
+  const registry = structuredClone(snapshot);
+  registry.conversations[maintainer] = { id: maintainer, agentRole: "maintainer", projectOwnership: { project }, generations: [], continuityPaths: [] } as never;
+  registry.conversations[id] = { id, generations: [{ path: transcript }], continuityPaths: [], abandonedContinuityPaths: [] } as never;
+  const key = "codex:exit-worker";
+  const killed = { pid: 432101, startIdentity: "first", bootEpoch: "boot" };
+  const clean = { ...killed, startIdentity: "second" };
+  const unknown = { ...killed, startIdentity: "third" };
+  const stopped = { ...killed, startIdentity: "fourth" };
+  const replacement = { ...killed, pid: 432102, startIdentity: "replacement" };
+  function install(process: typeof killed, exitProcess = process) {
+    registry.entries[key] = { key: { engine: "codex", accountId: null, sessionId: "exit-worker" }, status: "dead",
+      artifactPath: transcript, updatedAt: at, hostExitProcess: exitProcess, structuredHost: { process } } as never;
+  }
+  const assignment = { conversationId: id, path: transcript, panePid: null, state: "linked" as const, error: null, at };
+  const reset = (assignments = [assignment]) => mutateTasks(tasks => ({ tasks: [...tasks.filter(t => t.id !== taskId),
+    { id: taskId, project, text: "Check completion", status: "assigned", placement: "unplaced", assignments, createdAt: at, updatedAt: at }], result: undefined }));
+  let verified = true, readable = true, open = false;
+  let duringRead: (() => void) | undefined;
+  const sources = {
+    now: () => now, registrySnapshot: () => structuredClone(registry), pipelines: () => [], flows: () => [],
+    describeTranscript: async (file: string) => file === transcript ? { path: file, project, title: "Work", engine: "codex", mtimeMs: ended, conversationId: id } : null,
+    transcriptEvidence: async () => {
+      duringRead?.();
+      duringRead = undefined;
+      return readable ? { turn: "busy", lastRecordTs: ended, activityFacts: { lastRecordAt: ended, turnBoundaryVerified: verified } } : null;
+    },
+    probe: { now: () => now, pidAlive: (pid: number) => pid === replacement.pid, processIdentity: () => replacement.startIdentity },
+  };
+  const manual = { ...domain, registrySnapshot: () => registry, callerAttribution: () => ({ kind: "agent", conversationId: maintainer }),
+    livenessSources: () => sources, listPipelineRecords: () => open ? [{ id: "fixture-exit-lane", state: "running", taskIds: [taskId] }] : [] };
+  const tools = createMcpToolService(viewerMcpBindings(undefined, undefined, manual as never), new MemoryMcpReceiptStore(), viewerMcpToolPolicy(manual as never));
+  const close = (name: string, extra = {}) => tools.callTool("update_task", { clientRequestId: `exit-${name}`, taskId, status: "done", ...extra });
+  const denied = async (name: string, reason: string) => {
+    const reply = await close(name);
+    expect(reply).toMatchObject({ ok: false, code: "maintainer_done_refused", error: expect.stringContaining(reason) });
+    expect(loadTasks().find(t => t.id === taskId)?.status).toBe("assigned");
+  };
+  setSystemTime(now);
+  try {
+    expect(recordHostExit(killed, null, "SIGKILL")).toBe(true);
+    expect(recordHostExit(clean, 0, null)).toBe(true);
+    expect(recordHostExit(unknown, null, null)).toBe(true);
+    recordHostStop(stopped, "SIGKILL", "fixture");
+    reset();
+    install(killed);
+    expect(await close("open", { appendLine: "Product checked separately" })).toMatchObject({ ok: true,
+      notes: [expect.stringContaining(`${at} (SIGKILL). Last turn open (busy)`)] });
+    reset();
+    verified = false;
+    install(clean);
+    registry.entries[key].structuredHost = null;
+    expect(await close("unverified")).toMatchObject({ ok: true, notes: [expect.stringContaining(`${at} (code 0). Last turn unverified (busy)`)] });
+    reset();
+    install(stopped);
+    await denied("stop", "stop recorded without exit");
+    install(unknown);
+    await denied("unknown", "invalid or unknown host exit");
+    install(clean, killed);
+    await denied("stale", "host exit process mismatch");
+    install(replacement, killed);
+    await denied("replacement", "a live agent");
+    install(killed);
+    readable = false;
+    await denied("unreadable", "unresolved evidence");
+    readable = true;
+    registry.entries.duplicate = structuredClone(registry.entries[key]);
+    await denied("ambiguous", "ambiguous host ownership");
+    delete registry.entries.duplicate;
+    duringRead = () => install(replacement);
+    await denied("race", "a live agent");
+    install(killed);
+    duringRead = () => install(clean);
+    await denied("changed-start", "host exit process mismatch");
+    install(killed);
+    duringRead = () => {
+      registry.receipts["fixture-resume"] = { launchId: "fixture-resume", conversationId: id, state: "completed",
+        verifiedHost: { agent: replacement } } as never;
+    };
+    await denied("new-owner", "a live agent");
+    delete registry.receipts["fixture-resume"];
+    duringRead = () => { open = true; };
+    await denied("lane", "open pipeline fixture-exit-lane");
+    open = false;
+    for (const extra of [{ hide: true }, { board: "hidden" }]) {
+      expect(await close(Object.keys(extra)[0], extra)).toMatchObject({ ok: false, code: "maintainer_delete_refused" });
+    }
+    const missing = { ...assignment, conversationId: "conversation_fixture-missing", path: path.join(root, "missing.jsonl") };
+    duringRead = () => reset([assignment, missing]);
+    await denied("changed", "assignments changed");
+    await denied("mixed", "missing liveness record");
+  } finally { setSystemTime(); }
 });

@@ -1,4 +1,61 @@
-import { expect, test, crypto, fs, path, IDLE_TURN_QUIET_MS, defaultPipelinePorts, tickPipelines, AgentRegistry, loadPipelines, savePipelines, durableStageTurnEvidence, withRuntimeSnapshot, stageTranscript, readFixtures, providerQuotaRecord, recoveryReport, providerRecoveryHarness, BASE_NOTIFICATION_CANCELLATIONS, SAVED_NOTIFICATION_SCENARIOS } from "./engine.fixture";
+import { expect, test, crypto, fs, path, IDLE_TURN_QUIET_MS, defaultPipelinePorts, tickPipelines, AgentRegistry, loadPipelines, savePipelines, durableStageTurnEvidence, withRuntimeSnapshot, stageTranscript, readFixtures, providerQuotaRecord, recoveryReport, providerRecoveryHarness, BASE_NOTIFICATION_CANCELLATIONS, SAVED_NOTIFICATION_SCENARIOS, engineModule } from "./engine.fixture";
+
+test.each(["report", "transcript", "operator stop", "operator prompt"] as const)("a surviving Codex stage reconciles a host-death wait with %s", async completion => {
+  const f = await providerRecoveryHarness("codex", "turn_aborted", "stage turn aborted before completion");
+  const lane = loadPipelines()[0]!;
+  const attempt = lane.runs[0]!.attempts[0]!;
+  const turnTs = Date.parse(attempt.startedAt!) + 1;
+  const observedAt = f.h.ports.now();
+  attempt.providerWait = { condition: { kind: "host_death", scope: null, resetLabel: null, label: "stage host died without output" },
+    text: "stage host died without output", accountId: null, turnTs, startedAt: observedAt, resumeAt: observedAt, resetsAt: null, tries: 0, retryCancelled: true };
+  if (completion !== "report") {
+    lane.state = attempt.state = "needs_decision";
+    lane.stateDetail = attempt.error = "provider recovery cancelled by operator control; waiting for operator decision";
+  }
+  savePipelines([lane]);
+  // The new runtime's stale row says dead. The old native listener still
+  // verifies with its recorded process identity.
+  Object.assign(f.h.ports, { conversationRestartSurvivor: () => true });
+  f.h.ports.conversationOperatorStopped = async () => completion === "operator stop";
+  const file = stageTranscript("surviving-codex", [
+    { type: "event_msg", timestamp: new Date(turnTs + 1).toISOString(), payload: { type: "user_message", message: "Initial stage instructions" } },
+    { type: "event_msg", timestamp: new Date(turnTs + 2).toISOString(), payload: { type: "task_started", turn_id: "surviving-turn" } },
+    ...(completion === "operator prompt" ? [{ type: "event_msg", timestamp: new Date(turnTs + 1).toISOString(),
+      payload: { type: "user_message", message: "Wait for my review" } }] : []),
+  ]);
+  readFixtures(f.h, { "/codex/stage-1.jsonl": file });
+  const finish = () => {
+    f.advance(1000);
+    fs.appendFileSync(file, [
+      { type: "event_msg", timestamp: f.h.ports.now(), payload: { type: "agent_message",
+        message: completion === "report" ? "Committed and checked." : 'Committed.\n\n```json\n{"status":"pass"}\n```' } },
+      { type: "event_msg", timestamp: f.h.ports.now(), payload: { type: "task_complete", turn_id: "surviving-turn" } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  };
+  if (completion !== "report") finish();
+  const read = f.h.ports.durableTurnEvidence;
+  if (completion === "report") f.h.ports.durableTurnEvidence = async () => null;
+  await tickPipelines([], f.h.ports);
+  if (completion === "report") {
+    expect(loadPipelines()[0]!.state).toBe("running");
+    f.h.ports.durableTurnEvidence = read;
+    const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Committed and checked." },
+      { kind: "agent", role: "builder", conversationId: attempt.conversationId! }, f.h.ports);
+    expect(report).toHaveProperty("report.verdict.status", "pass");
+    finish();
+    await tickPipelines([], f.h.ports);
+  }
+  const settled = loadPipelines()[0]!;
+  if (completion === "operator stop" || completion === "operator prompt") {
+    expect(settled.state).toBe("needs_decision");
+    expect(settled.runs[0]!.attempts[0]!.verdict).toBeNull();
+  } else {
+    if (completion === "transcript") await tickPipelines([], f.h.ports);
+    expect(loadPipelines()[0]!.runs[0]!.attempts.map(row => row.verdict?.status)).toEqual(["pass"]);
+  }
+  expect(f.h.spawnInputs.filter(input => input.clientAttemptId.startsWith(`pipeline_${lane.id}_plan_`))).toHaveLength(1);
+  expect(f.sends).toHaveLength(0);
+});
 
 test("a deploy cut followed by restored Codex settings takes restart recovery before opening a provider wait", async () => {
   const f = await providerRecoveryHarness("codex", "turn_aborted", "stage turn aborted before completion");

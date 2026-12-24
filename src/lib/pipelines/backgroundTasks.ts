@@ -65,6 +65,9 @@ export type BackgroundTaskLedger = {
   /** Epoch ms of the newest delivered completion notification or stop: the
       moment the agent last heard that background work ended. */
   lastReportedAt: number | null;
+  /** Epoch ms of the newest notice that a task ran to its own end. A stop, a
+      kill or a restart's word that the work is over does not move it. */
+  lastFinishedAt?: number;
   wakeupClearedAt?: number;
 };
 
@@ -84,19 +87,20 @@ function recordTs(record: RecordLike): number {
     scan marker with this prefix that names no task. */
 const ORPHAN_SUMMARY_PREFIX = "__orphan_summary";
 
-function taskNotifications(text: string): Array<{ id: string; terminal: boolean }> {
+function taskNotifications(text: string): Array<{ id: string; terminal: boolean; finished: boolean }> {
   const trimmed = text.trim();
   if (!trimmed.startsWith("<task-notification")) return [];
-  const found: Array<{ id: string; terminal: boolean }> = [];
+  const found: Array<{ id: string; terminal: boolean; finished: boolean }> = [];
   for (const block of trimmed.matchAll(/<task-notification\b[^>]*>([\s\S]*?)<\/task-notification>/g)) {
     const body = block[1] ?? "";
     /* A Monitor's expiry is terminal for the watch even if the watched
        stream remains alive. Claude reports that notice without <status>. */
     const terminal = /<status>\s*(?:completed|failed|killed|stopped)\s*<\/status>/i.test(body)
       || /\[Monitor expired after\s+\d+(?:\.\d+)?\s*[smh]\b/i.test(body);
+    const finished = /<status>\s*(?:completed|failed)\s*<\/status>/i.test(body);
     for (const match of body.matchAll(/<task-id>\s*([^<\s]+)\s*<\/task-id>/g)) {
       const id = match[1]!;
-      if (!id.startsWith(ORPHAN_SUMMARY_PREFIX)) found.push({ id, terminal });
+      if (!id.startsWith(ORPHAN_SUMMARY_PREFIX)) found.push({ id, terminal, finished });
     }
   }
   return found;
@@ -120,7 +124,7 @@ const KILLED_WORK_OPENING = "background work you started was still running (";
 const KILLED_WORK_CLOSINGS = ["). The restart ended your previous process", "). The restart stopped it with your previous process"];
 const WAKEUP_NAME = "a scheduled wakeup";
 
-function backgroundTaskName(task: Pick<RunningBackgroundTask, "id" | "kind">): string {
+export function backgroundTaskName(task: Pick<RunningBackgroundTask, "id" | "kind">): string {
   return task.kind === "wakeup" ? WAKEUP_NAME : `${task.kind === "monitor" ? "monitor" : "background task"} ${task.id}`;
 }
 
@@ -218,8 +222,9 @@ function noTaskFoundId(text: string): string | null {
   return text.match(/\bNo task found with ID:\s*([^<\s]+)/i)?.[1] ?? null;
 }
 
-function end(ledger: BackgroundTaskLedger, id: string, ts: number): void {
+function end(ledger: BackgroundTaskLedger, id: string, ts: number, finished = false): void {
   delete ledger.running[id];
+  if (finished) ledger.lastFinishedAt = Math.max(ledger.lastFinishedAt ?? 0, ts);
   if (!ledger.ended.includes(id)) ledger.ended = [...ledger.ended, id].slice(-MAX_ENDED_IDS);
   ledger.lastReportedAt = Math.max(ledger.lastReportedAt ?? 0, ts) || null;
 }
@@ -252,7 +257,7 @@ export function foldBackgroundTaskRecord(ledger: BackgroundTaskLedger, record: R
     if (attachment?.type !== "queued_command") return next;
     const prompt = stringValue(attachment.prompt) ?? "";
     for (const notice of taskNotifications(prompt)) {
-      if (notice.terminal) end(next, notice.id, ts);
+      if (notice.terminal) end(next, notice.id, ts, notice.finished);
     }
     const killed = killedBackgroundWork(prompt);
     for (const id of killed.ids) end(next, id, ts);
@@ -297,7 +302,7 @@ export function foldBackgroundTaskRecord(ledger: BackgroundTaskLedger, record: R
   }
   const text = claudeUserText(recordValue(record.message)?.content);
   for (const notice of taskNotifications(text)) {
-    if (notice.terminal) end(next, notice.id, ts);
+    if (notice.terminal) end(next, notice.id, ts, notice.finished);
   }
   const killed = killedBackgroundWork(text);
   for (const id of killed.ids) end(next, id, ts);

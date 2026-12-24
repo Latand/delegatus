@@ -144,8 +144,12 @@ export type PipelineStageInput = {
 };
 
 export type PipelineStage = PipelineStageInput & {
-  /** Immutable registry resolution captured when the pipeline is created. */
+  /** The resolved runtime, prompt text and access. What nobody named follows
+      the role table until the stage starts (`tableRuntime.ts`). */
   effectiveRole: EffectivePipelineRole;
+  /** Fields stated above that came from a default all the same: a cloud stage
+      must carry its model, and may have inherited the project's cloud runtime. */
+  tableDefaults?: ("runtime" | "model")[];
 };
 
 export type StageVerdictStatus = "pass" | "fail" | "needs_decision";
@@ -343,6 +347,8 @@ export type PipelineStageReport = {
   /** Shared with the pipeline's attributed journal entry for this call. */
   seq: number;
   at: string;
+  /** Native turn that owned this report when its transcript exposed one. */
+  turnStartedAt?: number | null;
   /** The calling conversation, resolved by the server from the call itself. */
   actor: PauseResumeActor;
   verdict: StageVerdict;
@@ -389,6 +395,9 @@ export type PipelineDecisionAnswer = {
   answer: string;
   actor: import("@/lib/pauseResumeActor").PauseResumeActor;
   at: string;
+  /** The parked attempt's own conversation was asked first; `nextAttempt`
+      starts only when it cannot take the answer. */
+  sameConversation?: true;
 };
 
 export type PipelineRuntimeSeat = {
@@ -434,6 +443,9 @@ export type PipelineRuntimeSwitch = {
 export type PipelineAccountHold = { accountId: string; resetsAt: number | null; observedAt: string | null };
 
 export type PipelineStageAttempt = {
+  /** A fresh start that has not launched: it reads the role table until it does.
+      A recovery of work that already ran never carries it. */
+  readsRoleTable?: true;
   /** An explicit operator waiver admitted while this stage was a visual critic. */
   operatorCriticSkip?: true;
   accounting?: import("./accounting").AttemptAccounting;
@@ -673,7 +685,18 @@ export type PipelineStageAttempt = {
     acceptedAt?: string;
     waitUntil?: string;
     attempts?: StageCheckDeliveryAttempt[];
+    /** Background work whose host is gone, by the names its transcript's fold
+        reads back, for the message that says no notification is coming. */
+    lostTasks?: string;
+    /** The decision this continuation carries to a parked attempt's own
+        conversation. Cleared once the conversation has it. */
+    decisionAnswerId?: string;
   };
+  /** Continuations this attempt was given because its host went away while it
+      waited on background work, since a task last ran to its end or somebody
+      answered the parked stage. A host that dies again after every resume
+      spends it, whatever new work the agent starts in between. */
+  lostWorkContinuations?: { count: number; at: string };
   /** One durable automatic replacement attempt per interrupted attempt and boot. */
   restartRecovery?: {
     bootId: string;
@@ -873,6 +896,13 @@ export type PipelineStageAttempt = {
       until its turn completes and settlement reads it. Absent on an attempt
       that never called, which settles from its fenced JSON verdict. */
   report?: PipelineStageReport | null;
+  /** The newest completion refused because the agent's background work was
+      still running. It becomes the report when that work ends with its host
+      and nothing followed it; otherwise the resumed agent, or the attempt that
+      replaces this one, is shown it. An accepted report clears it. `worktree`
+      identifies the head and the uncommitted files it was filed over, null
+      when they could not be read. */
+  refusedReport?: Pick<PipelineStageReport, "at" | "turnStartedAt" | "actor" | "verdict" | "summary" | "result" | "taskSummary"> & { worktree?: string | null };
   /** Exclusions revalidated at final settlement, including fenced fallback
       verdicts that have no explicit stage report. */
   excludedRecordedChecks?: import("@/lib/recordedChecks/reportGate").RecordedCheckExclusion[];
@@ -1149,6 +1179,10 @@ export type PipelinePublicationFailure = {
   privacyCommitContentRefused?: true;
   /** The scanner instead identified the accepted head's single parent. */
   privacyRefusedParent?: string;
+  /** Role memory stayed busy under another state writer through the
+      publisher's bounded wait, so the privacy gate's learned-rule values were
+      never read and nothing was sent. Retried like any other unfinished push. */
+  roleMemoryBusy?: true;
   /** Git refused HTTP access after its App credential helper verified a fresh mint. */
   retryableApp403?: boolean;
   /** Observation clock captured with the refusal, before recovery can restart. */
@@ -1562,8 +1596,10 @@ export type PipelineMerge = {
   /** One entry per base update: an older runner's `update-branch`, or the
       runner's own merge of the base tip `base` into the chain tip, the exact
       `commit` it recorded before pushing. `head` stays null until the update's
-      commit is seen on the PR and admitted to the chain. */
-  updates: Array<{ requestedAt: string; head: string | null; commit?: string; base?: string }>;
+      commit is seen on the PR and admitted to the chain. `attempt` is the value
+      of `attempts` that issued it: a red check on its head is final only within
+      that attempt. Records from an older runner lack it until their next read. */
+  updates: Array<{ requestedAt: string; head: string | null; commit?: string; base?: string; attempt?: number }>;
   /** Every check name seen on any head of this PR, a union. */
   seenChecks: string[];
   /** Optional red checks on the last observed open head; retained after landing. */

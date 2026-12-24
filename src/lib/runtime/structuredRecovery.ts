@@ -611,6 +611,7 @@ async function stopStalledClaudeHost(
     authorize, authorizeAsync,
     onFirstEffect: () => { stopping = true; },
     terminateOwnedHost: async () => false,
+    keepReleasedScopes: true,
     persistCapturedTree: identities => write(() => {
       if (authorize()) return false;
       capture = registry.captureStructuredTerminationSurvivors(key, process, identities, source);

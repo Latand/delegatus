@@ -12,6 +12,7 @@ import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIden
 import { stopFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { AgentScopeIdentity } from "./agentScope";
+import * as leftovers from "./agentScopeLeftovers";
 import { backgroundCommandSpare } from "./backgroundCommandSpare";
 import type { RuntimeHostClient } from "./client";
 import { orphanWriterTree } from "./fixtures/orphanWriterTree";
@@ -129,20 +130,22 @@ test("a background command that already reported ends with the orphan's tree", a
   } finally { await s.close(); }
 }, 20_000);
 
-test("a foreign process left in the scope keeps refusing the resume, and the spared command is never signalled", async () => {
+test("a foreign process left in the scope runs on beside the spared command, and the resume claims the row", async () => {
   const s = await orphan();
   const foreign = Bun.spawn(["sleep", "300"]);
   try {
     s.foreign.push(captureProcessIdentity(foreign.pid));
     const stop = await stopOrphanedStructuredHost(s.registry, s.key, stopOptions,
       { scopeLoadState: async () => "loaded", scopeProcesses: s.scopeProcesses });
-    // The engine went down; the row keeps the scope, so the stop reports no success.
-    expect(stop.state).not.toBe("stopped");
+    // Only the engine went down; the scope is released to what is left and stays on record.
+    expect(stop).toEqual({ state: "stopped" });
     expect(s.tree.engineAlive()).toBe(false);
     expect(s.tree.toolAlive()).toBe(true);
     expect(processIdentityStatus(s.foreign[0]!)).toBe("alive");
-    expect(s.row().structuredHost?.scope).toEqual(s.scope);
-    expect(s.resumeClaim()).toBeNull();
+    expect((await leftovers.releasedAgentScopes(s.registry.filename)).map(record => record.scope)).toEqual([s.scope]);
+    expect(s.resumeClaim()?.claimOwner).toContain(`"pid":${process.pid}`);
+    expect(await s.outputGrows()).toBe(true);
+    expect(processIdentityStatus(s.foreign[0]!)).toBe("alive");
   } finally {
     foreign.kill("SIGKILL");
     await foreign.exited;
@@ -179,7 +182,7 @@ test("an engine that died on its own beside its running command no longer blocks
   } finally { await s.close(); }
 }, 20_000);
 
-test("the spare covers a command's descendants and nothing that left its chain", () => {
+test("the spare holds a command's descendants and nothing outside its chain", () => {
   const session = "fixture-session-spare";
   const descriptors = new Map<number, string>([
     [20, `/tmp/claude-1000/-cwd/${session}/tasks/bpxrk164j.output`],
@@ -191,11 +194,6 @@ test("the spare covers a command's descendants and nothing that left its chain",
   // engine 10 → command shell 20 → client 21 → ssh 22; finished task 30; another session's 40.
   const parents = new Map([[10, 1], [20, 10], [21, 20], [22, 21], [30, 10], [40, 10], [50, 10], [60, 1]]);
   expect([...spare.spared([10, 20, 21, 22, 30, 40, 50], parents)].sort((a, b) => a - b)).toEqual([20, 21, 22, 50]);
-  expect(spare.covers([20, 21, 22], parents)).toBe(true);
-  // A daemon that reparented away from the command proves nothing.
-  expect(spare.covers([20, 21, 60], parents)).toBe(false);
-  expect(spare.covers([30], parents)).toBe(false);
-  expect(spare.covers([], parents)).toBe(false);
   expect(backgroundCommandSpare(session, [])).toBeNull();
   expect(backgroundCommandSpare("../escape", ["bpxrk164j"])).toBeNull();
 });
@@ -275,7 +273,7 @@ test("a resume after a restart releases the claim an abandoned resume setup left
   try {
     const epochBefore = s.row().claimEpoch;
     const resumed = await resume(s);
-    expect(resumed.outcome).not.toBe("structured resume host claim is unavailable");
+    expect(resumed.outcome).toBe("fixture host start");
     expect(resumed.startedHost).toEqual([resumed.receipt.launchId]);
     // The new resume claimed past the abandoned epoch; a late step of the old setup is fenced.
     expect(s.row().claimEpoch).toBeGreaterThan(epochBefore);
@@ -287,7 +285,7 @@ test("a resume does not take a claim whose earlier launch is still open", async 
   try {
     const before = s.row();
     const resumed = await resume(s);
-    expect(resumed.outcome).toBe("structured resume host claim is unavailable");
+    expect(resumed.outcome).toBe("structured resume host claim is unavailable: writer-owned");
     expect(resumed.startedHost).toEqual([]);
     expect(s.row()).toMatchObject({ claimOwner: before.claimOwner, claimEpoch: before.claimEpoch });
   } finally { s.journal.close(); s.registry.close(); }
