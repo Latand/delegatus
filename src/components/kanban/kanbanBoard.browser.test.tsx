@@ -4841,17 +4841,17 @@ describe("CPU admission queue", () => {
           const target = page.locator(selector);
           const line = target.locator(width === 390 ? "[data-chain-line]" : '.wk-fold[data-halt="cpu-queue"] .wk-now').last();
           await line.waitFor(); await target.scrollIntoViewIfNeeded();
-          /* The chain stands at «CPU queue», so its line gives the place and the wait alone. */
+          /* The phone's chain stands at «CPU queue», so its line gives the place and the wait alone; the opened card's heading says both. */
           const waited = (minutes: number) => [Math.floor(minutes / 60) ? `${Math.floor(minutes / 60)}${lang === "en" ? "h" : " год"}` : "", `${minutes % 60}${lang === "en" ? "m" : " хв"}`].filter(Boolean).join(" ");
           const said = translate(lang, stalled ? "boardCard.cpuStalled" : state === "pressure" ? "boardCard.cpuPressure" : "boardCard.cpuQueue",
-            stalled ? { position: 7, waited: waited(62) } : state === "pressure" ? { position: 1, waited: waited(4) } : { position: 2, waited: waited(7) }).replace(/^./, (letter) => letter.toUpperCase());
+            stalled ? { position: 7, waited: waited(62) } : state === "pressure" ? { position: 1, waited: waited(4) } : { position: 2, waited: waited(7) }).replace(/^./, (letter) => (width === 390 ? letter.toUpperCase() : `${translate(lang, "boardCard.halt.cpu-queue")}, ${letter}`));
           const text = stalled
             ? lang === "en" ? "CPU queue is stalled · 7th · nothing started for 62 min · High" : "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
             : state === "pressure"
               ? lang === "en" ? "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High" : "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
               : lang === "en" ? "Waiting for the CPU queue · 2nd · waited 7 min · High" : "Чекає черги CPU · 2-й · чекає 7 хв · Високий";
           expect((await line.textContent())!.replace(/\u00a0/g, " ")).toBe(said);
-          expect(await target.locator(width === 390 ? '[data-halt="cpu-queue"]' : '.wk-fold[data-halt="cpu-queue"] .wk-now').first().innerText()).toContain(translate(lang, "boardCard.halt.cpu-queue"));
+          expect(await target.locator(width === 390 ? '[data-halt="cpu-queue"]' : '.wk-fold[data-halt="cpu-queue"] .wk-now').first().textContent()).toContain(translate(lang, "boardCard.halt.cpu-queue"));
           expect(await target.locator('[data-motion="working"], [data-stage-live], .bc-dot[data-doing="run"]').count()).toBe(0);
           const geometry = await line.evaluate(element => ({ clipped: element.scrollWidth > element.clientWidth + 1, width: element.clientWidth, text: element.textContent }));
           expect(geometry.clipped).toBe(false);
@@ -8743,9 +8743,9 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
 
       await production("light", "pipeline actions", async (page) => {
         const section = card("t-upload");
-        /* The stage's agent keeps working through a pause and the card says so; the lane's own chain is what says it is paused. */
-        const chain = `${section} [data-full-chain="p-upload"]`;
-        const standing = async () => (await page.locator(`${chain} [data-halt="paused"]`).count()) ? "paused" : "running";
+        /* The stage's agent keeps working through a pause and the card says so; the pipeline's own heading is what says it is paused. */
+        const chain = `${section} [data-work-fold="p-upload"]`;
+        const standing = async () => (await page.locator(`${chain}[data-halt="paused"]`).count()) ? "paused" : "running";
         await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "center" }));
         await laneMenu(page, section);
         await page.waitForTimeout(350);
@@ -8753,7 +8753,7 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
         await page.evaluate(() => { (window as unknown as Hook).evidence.holdPipelinePatch = true; });
         await page.locator('.menu [role="menuitem"]', { hasText: "Pause" }).first().click();
         await page.waitForFunction(() => Boolean((window as unknown as Hook).evidence.releasePipelinePatch));
-        await page.waitForSelector(`${chain} [data-halt="paused"]`, { timeout: 5_000 });
+        await page.waitForSelector(`${chain}[data-halt="paused"]`, { timeout: 5_000 });
         const pending = await standing();
         if (await page.locator('[data-kanban-receipt] .msg', { hasText: 'Paused «Redesign attachment upload for large files»' }).count()) failures.push("pause: confirmed receipt before the answer");
         await page.evaluate(() => {
@@ -8775,7 +8775,7 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
         await shot(page, "production", "pipeline-refused", "light");
         await page.click("[data-kanban-receipt].error .act");
         await page.waitForFunction(() => [...document.querySelectorAll('[data-kanban-receipt] .msg')].some((node) => node.textContent === 'Resumed «Redesign attachment upload for large files»'), undefined, { timeout: 5_000 });
-        await page.waitForSelector(`${chain} [data-halt]`, { state: "detached", timeout: 5_000 });
+        await page.waitForSelector(`${chain}[data-halt]`, { state: "detached", timeout: 5_000 });
         /* The pause is carried out and its answer lost: not confirmed, and Check again only reads. */
         await page.evaluate(() => { (window as unknown as Hook).evidence.loseNextPipelineAnswer = true; });
         await laneMenu(page, section);
@@ -15340,7 +15340,7 @@ describe("the agent window: a click on the board opens the agent in one window, 
      attention toast; no frame shows the window with an
      empty or skeleton reader; closing one agent never takes the window off
      the screen; an incoming agent keeps one toolbar layout; the window's
-     margins hold no board text; ‹ › are absent with one agent and stand in
+     margins hold no board text; ‹ › step round the task's own list and stand in
      one place at both widths; the focus ring follows the keyboard only; Tab
      and Shift+Tab go round the window with one agent open and with two, and
      never reach the board, the header or the sidebar under it.
@@ -15536,7 +15536,8 @@ describe("the agent window: a click on the board opens the agent in one window, 
               const one = await readWindow(page);
               steps["02-one-stage"] = one;
               await shot("02-one-stage");
-              if (one.steps.length) fail(`‹ › shown with one agent open (${JSON.stringify(one.steps)})`);
+              /* The task has a second conversation, so its list steps with one agent open. */
+              if (one.steps.length !== 2) fail(`‹ › with one agent of a task of two: ${JSON.stringify(one.steps)}`);
               if (one.rows.length !== 1 || !one.rows[0]!.current) fail(`one open agent lists ${JSON.stringify(one.rows)}`);
               await phase(page, "tab-one");
               const trapOne = { forward: await tabRound(page, "Tab"), backward: await tabRound(page, "Shift+Tab") };
@@ -15580,9 +15581,10 @@ describe("the agent window: a click on the board opens the agent in one window, 
               await page.mouse.move(viewport.width / 2, viewport.height / 2);
               await settle(page);
               const three = await readWindow(page);
+              /* The task's own conversations, newest first, then what is open from other tasks. */
               steps["04-three-review"] = three;
               const threeShot = await shot("04-three-review");
-              if (three.rows.map((row) => row.key).join(",") !== [KEY.build, KEY.export, KEY.review].join(",")) fail(`three open agents list ${three.rows.map((row) => row.key).join(",")}`);
+              if (three.rows.map((row) => row.key).join(",") !== [KEY.review, KEY.build, KEY.export].join(",")) fail(`three open agents list ${three.rows.map((row) => row.key).join(",")}`);
               if (three.steps.length !== 2) fail(`‹ › with three agents: ${JSON.stringify(three.steps)}`);
               if (three.window) {
                 const ring = await margins(threeShot, three.window, viewport);
@@ -15601,7 +15603,8 @@ describe("the agent window: a click on the board opens the agent in one window, 
               if (row.readerRing) fail("a mouse switch drew the reader's focus ring");
 
               await phase(page, "switch-next");
-              await page.locator('[data-agent-window-step="next"]').click();
+              /* The arrows walk the task's own list; the keys go round every open agent. */
+              await page.keyboard.press("Alt+KeyJ");
               await showing(page, KEY.review);
               await settle(page);
               steps["06-next"] = await readWindow(page);
@@ -16781,7 +16784,7 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
           const says = (cardElement: Locator) => cardElement.locator(".wk-now").first();
           await waiting.locator('[data-full-chain="p-merge-wait"]').waitFor({ state: "visible", timeout: 30_000 });
           await waiting.screenshot({ path: path.join(OUT, `required-checks-${label}.png`) });
-          expect((await says(waiting).textContent())!.replace(/\u00a0/g, " ")).toBe("PR #2240, runtime-gate");
+          expect((await says(waiting).textContent())!.replace(/\u00a0/g, " ")).toBe(`${translate(lang, "boardCard.halt.checks")}, PR #2240, runtime-gate`);
           expect((await waiting.innerText()).match(/runtime-gate/g)).toHaveLength(1);
           const draft = translate(lang, "pipelineBlock.mergeReason.draft");
           for (const [key, detail] of [
@@ -16856,7 +16859,7 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
               const pr = "PR\u00a0#2240";
               const reason = t("pipelineBlock.mergeReason.check", { name: "privacy-publication" });
               const [merged] = t("boardCard.merged", { pr: 2240, when: "\u0000" }).split("\u0000");
-              const want = { waiting: `${pr}, ${t("boardCard.checksWait")}`, updating: `${pr}, ${t("boardCard.updating")}`, stopped: `${pr}: ${reason}`, merged: merged! }[lane.word];
+              const want = { waiting: `${t("boardCard.halt.checks")}, ${pr}, ${t("boardCard.checksWait")}`, updating: `${t("boardCard.halt.merge")}, ${pr}, ${t("boardCard.updating")}`, stopped: `${t("boardCard.halt.merge")}, ${pr}: ${reason}`, merged: merged! }[lane.word];
               const same = (text: string) => text.replace(/\u00a0/g, " ");
               if (!got.state || !(lane.word === "merged" ? same(got.state).startsWith(same(want)) : same(got.state) === same(want))) fail(`state ${JSON.stringify(got.state)}, expected ${JSON.stringify(want)}`);
               if (got.note !== lane.note) fail(`note ${got.note}`);
@@ -27072,8 +27075,9 @@ describe("a stage parked on a hidden account", () => {
           await surface.waitFor();
           await surface.scrollIntoViewIfNeeded();
           /* The card says it on the stage it stopped at. */
-          const note = surface.locator(phone ? "[data-chain-line] .bc-say" : '[data-full-chain] [data-at="here"] .bc-say > span:last-child');
-          const text = (await note.textContent())?.trim();
+          const note = surface.locator(phone ? "[data-chain-line] .bc-say" : "[data-work-fold] .wk-now");
+          /* The opened card's heading names the stage first. */
+          const text = (await note.textContent())?.trim().replace(/^[^:]+: /, "");
           if (text !== expected.replace(/\.$/, "")) failures.push(`${key}: the card's note reads «${text}», not «${expected}»`);
           const geometry = await note.evaluate(element => ({ height: element.clientHeight, fullHeight: element.scrollHeight }));
           if (geometry.fullHeight > geometry.height + 1) failures.push(`${key}: the note is cut (${geometry.fullHeight} of ${geometry.height})`);
@@ -33801,7 +33805,7 @@ describe("disk warning destinations", () => {
               if (size.width < 640) await page.locator('[data-phone-kanban-tab="assigned"]').click();
               /* The card says it where the chain stands. */
               const phone = size.width < 640;
-              const reasonSelector = phone ? '[data-phone-card] [data-chain="p-admitted"] [data-chain-line] .bc-say' : '[data-full-chain="p-admitted"] [data-at="here"] .bc-say, [data-chain="p-admitted"] [data-chain-line] .bc-say';
+              const reasonSelector = phone ? '[data-phone-card] [data-chain="p-admitted"] [data-chain-line] .bc-say' : '[data-work-fold="p-admitted"] .wk-now, [data-chain="p-admitted"] [data-chain-line] .bc-say';
               const reason = page.locator(reasonSelector).first();
               await reason.waitFor({ state: "visible" });
               await reason.scrollIntoViewIfNeeded();
@@ -33824,7 +33828,7 @@ describe("disk warning destinations", () => {
                 document.dispatchEvent(new Event("visibilitychange"));
               });
               await page.waitForFunction(({ selector, said }) => !document.querySelector(selector)?.textContent?.includes(said), { selector: reasonSelector, said });
-              expect(await page.locator(phone ? '[data-phone-card][data-doing="run"]:has([data-chain="p-admitted"])' : '[data-kanban-board] .card[data-doing="run"]:has([data-full-chain="p-admitted"], [data-chain="p-admitted"])').count()).toBeGreaterThan(0);
+              expect(await page.locator(phone ? '[data-phone-card][data-doing="run"]:has([data-chain="p-admitted"])' : '[data-kanban-board] .card[data-doing="run"]:has([data-work-fold="p-admitted"], [data-chain="p-admitted"])').count()).toBeGreaterThan(0);
               expect(pageErrors).toEqual([]);
               await page.screenshot({ path: path.join(out, frame + "-recovered.png") });
               readings.push({ frame, waiting: detail, recovered: true, ...geometry });
@@ -38884,11 +38888,11 @@ describe("automatic conflict refresh", () => {
           };
           const parent = await openTask("t-merge-wait");
           await parent.scrollIntoViewIfNeeded();
-          /* The desktop's opened card says a merge on the chain, where it stands; the phone's block in its own rows. */
+          /* The desktop's opened card says a merge in its pipeline's heading; the phone's block in its own rows. */
           if (width === 390) {
             await parent.locator('[data-merge-state="updating"]').waitFor();
             expect(await parent.locator('[data-merge-state="updating"]').textContent()).toBe(translate(lang, "pipelineBlock.merge.updating"));
-          } else expect(await parent.locator('[data-full-chain] [data-halt="merge"] .bc-say').first().textContent()).toContain(translate(lang, "boardCard.updating"));
+          } else expect(await parent.locator('[data-work-fold][data-halt="merge"] .wk-now').first().textContent()).toContain(translate(lang, "boardCard.updating"));
           expect(await parent.locator('[data-answer-action="retry-merge"]').count()).toBe(0);
           expect(await parent.textContent()).toContain(lang === "en" ? "Refresh the delivery branch" : "Оновити гілку PR");
           await parent.screenshot({ path: path.join(out, `refresh-${width}-${lang}.png`) });
@@ -38906,7 +38910,7 @@ describe("automatic conflict refresh", () => {
               const range = document.createRange();
               range.selectNodeContents(element);
               const ink = [...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0);
-              const controls = [...element.closest(".pblock, .wk-rows, .wk-fold")!.querySelectorAll("button")].map(button => button.getBoundingClientRect());
+              const controls = [...element.closest(".pblock, .wk-rows, .wk-fold")!.querySelectorAll("button")].filter(button => !button.contains(element)).map(button => button.getBoundingClientRect());
               return {
                 escapes: ink.filter(rect => rect.left < frame.left - 1 || rect.right > frame.right + 1).length,
                 overlaps: ink.filter(rect => controls.some(control => Math.min(rect.right, control.right) - Math.max(rect.left, control.left) > 1 && Math.min(rect.bottom, control.bottom) - Math.max(rect.top, control.top) > 1)).length,
@@ -38927,7 +38931,7 @@ describe("automatic conflict refresh", () => {
 });
 
 describe("true agent activity", () => {
-  browserTest("a row says working, checking or how long ago, and the opened agent says the same", async () => {
+  browserTest("a row says working, waiting on a check or idle, and the opened agent says the same", async () => {
     const out = path.resolve(".artifacts/true-activity/desktop"); fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
     const browser = await chromium.launch(LAUNCH);
@@ -38938,22 +38942,22 @@ describe("true agent activity", () => {
         await page.locator('[data-member="/repo/activity-working.jsonl"]').waitFor({ state: "attached" });
         const inboxTab = page.locator('[data-tab="inbox"], [data-phone-kanban-tab="inbox"]');
         if (await inboxTab.isVisible()) await inboxTab.click();
-        /* The agent's row on the opened card: a word for one at work or waiting on a check, the time since its last action for an idle one. */
+        /* The agent's row on the opened card: at work, at work while it waits on a check, or gone quiet over an open turn. */
         for (const state of ["working", "checking", "idle"] as const) {
           const row = page.locator(`[data-member="/repo/activity-${state}.jsonl"]`);
           if (!await row.isVisible()) await page.locator(".card").filter({ hasText: `Activity ${state}` }).first().locator(".title-trigger").click();
           await row.scrollIntoViewIfNeeded();
           const reading = await row.evaluate((element) => ({
-            says: element.querySelector("time")!.textContent!, name: element.getAttribute("aria-label"), height: element.getBoundingClientRect().height,
-            cut: [element, ...element.querySelectorAll<HTMLElement>("*")].some((node) => node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).overflow !== "visible" && !node.classList.contains("bc-talk")),
+            says: element.querySelector(".wk-result")!.textContent!, stands: element.getAttribute("data-state"), name: element.getAttribute("aria-label"), height: element.getBoundingClientRect().height,
+            cut: [element, ...element.querySelectorAll<HTMLElement>("*")].some((node) => node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).overflow !== "visible" && !node.closest("[data-late]")),
           }));
           const label = `${state} ${theme} ${width} ${lang}`;
           const working = translate(lang, "kanban.memberState.working");
-          if (state === "working") expect(reading.says, label).toBe(working);
-          else expect(reading.says, label).not.toContain(working);
-          if (state === "checking") expect(reading.says, label).toBe(translate(lang, "cardStatus.checking"));
-          if (state === "idle") expect(reading.says, label).toMatch(/14/);
-          expect(reading.name, label).toContain(translate(lang, state === "working" ? "kanban.memberState.working" : state === "checking" ? "cardStatus.checking" : "cardStatus.idle"));
+          expect(reading.stands, label).toBe(state === "idle" ? "wait" : "run");
+          if (state === "idle") expect(reading.name, label).not.toContain(working);
+          const word = state === "working" ? "" : translate(lang, state === "checking" ? "cardStatus.checking" : "cardStatus.idle");
+          expect(reading.says, label).toBe(word.replace(/^./, (letter) => letter.toUpperCase()));
+          expect(reading.name, label).toContain(state === "working" ? working : word.slice(1));
           expect(reading.cut, `${label} row is whole`).toBe(false);
           readings.push({ theme, width, lang, state, ...reading });
           await page.screenshot({ path: path.join(out, `row-${state}-${theme}-${width}-${lang}.png`), fullPage: true });
@@ -39568,19 +39572,23 @@ describe("stale working status", () => {
           const quiet = surface.locator(`[data-member="${response.quiet.path}"]`);
           const dead = surface.locator(`[data-member="${response.dead.path}"]`);
           const live = surface.locator(`[data-member="${response.live.path}"]`);
-          await quiet.waitFor(); await dead.waitFor(); await live.waitFor();
-          expect(await surface.innerText()).toContain(word("kanban.motion.workingN").replace("{count}", "1"));
+          await live.waitFor();
+          /* Earlier days are one line each until they are opened. */
+          for (const head of await surface.locator('.wk-head[aria-expanded="false"]').all()) await head.click();
+          for (const more of await surface.locator("[data-more-talks]:visible").all()) await more.click();
+          await quiet.waitFor(); await dead.waitFor();
+          expect((await surface.innerText()).replace(/\u00a0/g, " ")).toContain(translate(lang, "taskWork.workingNow", { count: 1 }).replace(/\u00a0/g, " "));
           for (const row of [quiet, dead]) {
-            expect(await row.innerText()).not.toContain(word("kanban.memberState.working"));
-            expect(await row.locator('.bg-success, .animate-pulse, [data-card-status="running"]').count()).toBe(0);
+            expect(await row.getAttribute("aria-label")).not.toContain(word("taskWork.state.run"));
+            expect(await row.locator('.bc-dot[data-doing="run"], [data-glyph-state="running"], .animate-pulse').count()).toBe(0);
           }
-          expect(await surface.locator('[data-card-status="running"]').count()).toBe(1);
-          expect(await live.locator('[data-card-status="running"]').count()).toBe(1);
-          expect(await live.locator(".bg-success").count()).toBe(1);
+          expect(await surface.locator('.wk-row[data-state="run"]').count()).toBe(1);
+          expect(await live.locator('.bc-dot[data-doing="run"]').count()).toBe(1);
           /* One word with the phone: «готово» for the launch whose turn ended, the
              killed reading for the host that died over its open turn. */
-          expect(await quiet.locator(".state").innerText()).toContain(word("kanban.memberState.done"));
-          expect(await dead.locator(".state").innerText()).toContain(word("kanban.memberState.killed"));
+          expect(await quiet.getAttribute("aria-label")).toContain(word("taskWork.state.done"));
+          expect(await dead.getAttribute("aria-label")).toContain(word("taskWork.state.fail"));
+          expect(await dead.locator(".wk-result").innerText()).toBe(word("kanban.memberState.killed").replace(/^./, (letter) => letter.toUpperCase()));
           const reading: Record<string, unknown> = { quiet: await quiet.innerText(), dead: await dead.innerText(), live: await live.innerText() };
           await surface.screenshot({ path: path.join(out, "task.png") });
 
@@ -39606,32 +39614,31 @@ describe("stale working status", () => {
             await agentWindow.screenshot({ path: path.join(out, `${name}-reader.png`) });
             reading[`${name}Window`] = { state: await header.innerText(), launchChips: 0, placeholder };
           }
-          /* A turn that ended four minutes ago on a live host, top level and sub-agent: the tile, the reader's
-             header and the open-agents rail read the phone's word, and none of them cuts it. */
+          /* A turn that ended four minutes ago on a live host, top level and sub-agent: the row says it
+             finished, the reader's header reads the phone's word, and neither cuts it. */
           const returnedWord = word("kanban.memberState.returned");
           for (const [name, file] of [["finished", response.recent.topLevel], ["finishedSub", response.recent.subAgent]] as const) {
             await scrim.click({ position: { x: 2, y: 2 } }).catch(() => undefined);
             const tile = surface.locator(`[data-member="${file.path}"]`);
             await tile.waitFor();
-            const tileState = tile.locator(".state");
-            expect((await tileState.innerText()).trim()).toBe(returnedWord);
+            expect(await tile.getAttribute("data-state")).toBe("done");
             await tile.click();
             await agentWindow.waitFor();
             const header = agentWindow.locator(".ch-state").first();
             expect((await header.innerText()).trim()).toContain(returnedWord);
-            const rail = page.locator('[data-open-agent-jump][aria-current="true"]').first();
+            const rail = page.locator('[data-agent-window] .wk-row[aria-current="true"]').first();
             const fits = await page.evaluate(([tilePath]) => {
               const cut = (cell: Element | null) => cell ? (cell as HTMLElement).scrollWidth > (cell as HTMLElement).clientWidth + 0.5 : null;
               return {
-                tile: cut(document.querySelector(`[data-member="${tilePath}"] .state`)),
+                tile: cut(document.querySelector(`[data-member="${tilePath}"] .wk-who`)),
                 header: cut(document.querySelector("[data-agent-window-frame] .ch-state")),
               };
             }, [file.path]);
             expect(fits).toEqual({ tile: false, header: false });
             const railLabel = (await rail.getAttribute("aria-label")) ?? "";
-            expect(railLabel).toContain(returnedWord);
+            expect(railLabel).toContain(word("taskWork.state.done"));
             await agentWindow.screenshot({ path: path.join(out, `${name}-reader.png`) });
-            reading[`${name}Window`] = { tileWord: (await tileState.innerText()).trim(), headerWord: (await header.innerText()).trim(), rail: railLabel, ...fits };
+            reading[`${name}Window`] = { headerWord: (await header.innerText()).trim(), rail: railLabel, ...fits };
           }
           expect(pageErrors).toEqual([]);
           readings[`${lang}-${scheme}`] = reading;
@@ -47024,8 +47031,8 @@ describe("task progress estimate", () => {
             const wantLine = spec.value === null ? "" : translate(lang, spec.stale ? "cardState.progress.lineStale" : "cardState.progress.line", { value: spec.value, age: lang === "en" ? `${age} ago` : `${age} тому`, who });
             const norm = (text: string | null) => (text ?? "").replace(/\u00a0/g, " ");
             const fail = (text: string) => failures.push(`${label} ${spec.id}: ${text}`);
-            /* The card, open and closed: the estimate beside the dot, on the line of the place the lane stands at. Its
-               number, age and author are in the dot's popover; on the phone, where nothing hovers, the technical details say them. */
+            /* The closed card draws the estimate beside the dot, on the line of the place the lane stands at. Its
+               number, age and author are in the dot's popover, and in the technical details of the opened card. */
             const isClosed = async () => (frame.phone ? (await card.getAttribute("data-open")) === null : (await card.getAttribute("data-collapsed")) === "1");
             for (const closed of [false, true]) {
               if ((await isClosed()) !== closed) await card.locator(".title-trigger").click();
@@ -47051,16 +47058,19 @@ describe("task progress estimate", () => {
               /* A finished chain has no place left to stand at: its last estimate is only in the dot's facts. */
               const ended = spec.status === "done";
               readings.push({ label, card: spec.id, state, bar });
+              /* A closed card whose state is told by who works on it keeps the estimate in the dot's facts alone. An
+                 opened card may have no bar: its technical details say the estimate in words. */
+              const told = await card.locator(".bc-state [data-working-talk]").count() > 0;
               if (spec.value === null) { if (bar) fail(`a ${state} card with no estimate draws one`); continue; }
               if (ended && bar) fail(`${state}: a finished chain still draws an estimate`);
-              if (!bar && !ended) { fail(`no estimate on the ${state} card`); continue; }
+              if (!bar && !ended && closed && !told) { fail(`no estimate on the ${state} card`); continue; }
               if (bar) {
                 if (bar.value !== spec.value || Math.abs(bar.fill - spec.value / 100) > 0.03) fail(`${state}: ${JSON.stringify(bar)} for ${spec.value}%`);
                 if (norm(bar.text) !== wantLine) fail(`${state}: accessible value "${norm(bar.text)}" is not "${wantLine}"`);
                 if (bar.met || !bar.inside) fail(`${state}: the estimate meets the words or leaves the card ${JSON.stringify(bar)}`);
               }
-              if (frame.phone) {
-                if (closed) continue;
+              if (frame.phone && closed) continue;
+              if (!closed) {
                 const details = card.locator("[data-technical-toggle]");
                 if ((await details.getAttribute("aria-expanded")) !== "true") await details.click();
                 const said = norm(await card.locator("[data-technical-progress]").innerText({ timeout: 10_000 }));
@@ -47810,7 +47820,7 @@ describe("the stage chain board", () => {
       cards: cards.map((element) => ({
         id: element.dataset.id!, doing: element.dataset.doing!, folded: element.dataset.collapsed === "1",
         dots: element.querySelectorAll('.bc-dot[role="button"]').length,
-        live: element.querySelectorAll('[data-stage-live], .bc-dot[data-doing="run"]').length,
+        live: element.querySelectorAll('[data-stage-live], .bc-dot[data-doing="run"]').length, lanes: element.querySelectorAll("[data-card-lane]").length,
         line: element.querySelector<HTMLElement>("[data-card-line] .bc-say, [data-chain-line] .bc-say, [data-at='here'] .bc-say, .wk-now")?.textContent ?? null,
       })),
       facts: board.querySelectorAll(".bc-dot-pop > span").length,
@@ -47846,7 +47856,8 @@ describe("the stage chain board", () => {
             const closed = await read("closed");
             for (const one of closed.cards) {
               if (one.dots > 1) failures.push(`${surface}: ${one.id} has ${one.dots} dots to press`);
-              if (one.live && one.doing !== "run") failures.push(`${surface}: ${one.id} is ${one.doing} and a mark on it works`);
+              /* The state is about one pipeline; another of the card's own may be at work under it. */
+              if (one.live && one.lanes < 2 && one.doing !== "run") failures.push(`${surface}: ${one.id} is ${one.doing} and a mark on it works`);
               if (!one.line?.trim()) failures.push(`${surface}: ${one.id} says nothing of its state`);
             }
             for (const head of closed.heads) if (head.buttons !== 1 || !head.named) failures.push(`${surface}: a column's header is not its name and one button`);
@@ -51131,23 +51142,23 @@ describe("a lane's question is answered from its card (#5088)", () => {
           if (!asked.inside) failures.push(`${key} the form leaves its card`);
           if (!asked.textWhole) failures.push(`${key} the question is clipped`);
           if (!asked.send) failures.push(`${key} an empty answer can be sent`);
-          /* The chain's current place leads with the operator's answer, amber,
-             beside the stage's own name; the question is printed once, whole,
+          /* The pipeline's heading leads with the operator's answer, amber,
+             after the stage's own name; the question is printed once, whole,
              and stands bare, so only the answer field reads as one. */
           const head = await page.locator(lane).evaluate((element) => {
-            const state = element.querySelector<HTMLElement>('[data-full-chain] [data-at="here"]')!;
+            const state = element.querySelector<HTMLElement>("[data-work-fold]")!;
             const question = element.querySelector<HTMLElement>("[data-lane-question-text]")!;
             const style = getComputedStyle(question);
             const visible = (element as HTMLElement).innerText;
             return {
-              doing: element.getAttribute("data-doing"), dot: state.querySelector<HTMLElement>("[data-state-dot]")!.dataset.doing,
-              stage: state.querySelector<HTMLElement>(".bc-name")!.innerText.trim(), words: state.querySelector<HTMLElement>(".bc-say")!.innerText,
+              doing: element.getAttribute("data-doing"), dot: state.querySelector<HTMLElement>(".wk-head .bc-dot")!.dataset.doing,
+              words: state.querySelector<HTMLElement>(".wk-now")!.innerText,
               asked: visible.split(question.innerText.slice(0, 40)).length - 1,
               rawId: /(^|[^\p{L}])implement([^\p{L}]|$)/u.test(visible),
               questionBox: parseFloat(style.borderTopWidth) > 0 || !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(style.backgroundColor),
             };
           });
-          if (head.doing !== "ask" || head.dot !== "ask" || head.stage !== "Implement" || head.words !== translate(lang, "cardState.you.plain")) failures.push(`${key} head «${head.stage}: ${head.words}» (${head.doing}, ${head.dot})`);
+          if (head.doing !== "ask" || head.dot !== "ask" || head.words !== `Implement: ${translate(lang, "cardState.you.plain")}`) failures.push(`${key} head «${head.words}» (${head.doing}, ${head.dot})`);
           if (head.asked !== 1) failures.push(`${key} the card prints the question ${head.asked} times`);
           if (head.rawId) failures.push(`${key} the raw stage id is visible`);
           if (head.questionBox) failures.push(`${key} the question is drawn as a box`);
@@ -51197,7 +51208,7 @@ describe("a lane's question is answered from its card (#5088)", () => {
           /* While the answer waits for its launch nothing says the lane works: the current place names the wait and nothing draws running. */
           const waiting = await page.locator(lane).evaluate((element) => ({
             doing: element.getAttribute("data-doing"),
-            words: element.querySelector<HTMLElement>('[data-full-chain] [data-at="here"] .bc-say')?.innerText ?? "",
+            words: element.querySelector<HTMLElement>("[data-work-fold] .wk-now")?.innerText ?? "",
             running: element.querySelectorAll('[data-doing="run"], [data-glyph-state="running"]').length,
           }));
           if (waiting.doing !== "wait" || !waiting.words) failures.push(`${key} delivery head «${waiting.words}» (${waiting.doing})`);

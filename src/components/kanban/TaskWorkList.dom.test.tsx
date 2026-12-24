@@ -65,6 +65,14 @@ test("a row says who, when, how long and what came of it, and a press opens its 
   expect(opened).toEqual(["plan:plan:1", "plan/review"]);
 });
 
+test("on the phone the stages still to come are one press", () => {
+  const { host, opened } = mount(workCard([lane("plan", ["plan", "build", "review", "verify"], [{ stage: "plan", from: 90, to: 80 }, { stage: "build", from: 60 }])]), { wholeNext: true });
+  const presses = host.querySelectorAll("[data-ahead] button");
+  expect([...presses].map((press) => press.textContent)).toEqual(["Next Review, Verify"]);
+  click(presses[0]!);
+  expect(opened).toEqual(["plan/review"]);
+});
+
 test("a lone pipeline of the task's own name is named by its state alone", () => {
   const { host, render } = mount(workCard([moving], [], { title: "Pipeline plan" }));
   expect(host.querySelector(".wk-name")?.textContent).toBe("Working on Build");

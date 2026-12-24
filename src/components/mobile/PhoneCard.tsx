@@ -165,7 +165,7 @@ export const PhoneCard = memo(function PhoneCard({ card, kind, open, nowMs, wait
       {card.creations?.map((creation) => <PipelineCreationBlock key={creation.id} creation={creation} />)}
       {holdEditing ? <div data-phone-hold-editor={task?.id ?? card.id} data-card-still=""><TaskHoldEditor hold={task?.hold} onSave={(hold) => ports.onSaveHold(card.id, hold)} onCancel={ports.onCancelHold} /></div> : null}
       {open ? <>
-        <OpenedCard {...ports} {...NO_EDIT} card={card} title={title} nowMs={nowMs} face={face} words={words} plain={plain} answer={answer} asked={asked}
+        <OpenedCard {...ports} {...NO_EDIT} card={card} title={title} nowMs={nowMs} face={face} words={words} plain={plain} answer={answer} asked={asked} wholeNext
           remote={remote} remoteAgents={remoteAgents} seatConversationIds={seatConversationIds}
           ask={task && asks ? <AskButton card={card} taskId={task.id} title={title} onAsk={() => ports.onAsk(card)} /> : null}
           progress={task?.progress ? progressLine(t, task.progress, nowMs) : null} />

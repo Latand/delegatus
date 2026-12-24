@@ -1,4 +1,3 @@
-import { browserZone, clockText } from "@/components/activity/format";
 import { needLabel } from "@/components/attention/decision";
 import { rowStateWord } from "@/components/mobile/mobileBoardModel";
 import { attemptStateLabel, stageNames } from "@/components/pipelines/pipelineModel";
@@ -150,8 +149,9 @@ function runsOf(words: FaceWords, card: WorkCard, face: LaneFace, members: Reado
         engine: values.engine,
         model: values.model,
         subject: null,
-        result: state === "run" ? member?.latest ?? null
+        result: state === "run" ? member ? doingNow(words, member) : null
           : state === "back" && back ? [t("taskWork.backTo", { stage: names.get(back) ?? back }), said].filter(Boolean).join(": ")
+          : state === "wait" && member && quiet(member) ? stateWord(words, member)
           : said ?? (state === "fail" || state === "skip" ? sentence(words, attemptStateLabel(t, state === "fail" ? "failed" : "skipped")) : null),
         startedMs,
         sinceMs: state === "run" ? startedMs : null,
@@ -204,8 +204,9 @@ function looseTalk(words: FaceWords, card: Pick<WorkCard, "task">, member: Known
   const startedMs = msOf(file.sessionStartedAt) ?? msOf(taken?.at) ?? file.lastTurn?.startedAt ?? null;
   const ended = file.lastTurn?.endedAt ?? file.lastAgentWorkAt ?? null;
   const need = "need" in member && member.needsYou ? member.need : null;
-  const state: TalkState = member.working ? "run" : need ? "ask" : member.state === "killed" || member.state === "stalled" ? "fail"
-    : member.state === "limit" || member.state === "held" || member.state === "waiting" ? "wait" : "done";
+  /* An agent gone quiet over an open turn is alive: it waits, and has neither finished nor failed. */
+  const state: TalkState = member.working || member.state === "working" ? "run" : need ? "ask" : member.state === "killed" ? "fail"
+    : member.state === "stalled" || member.state === "limit" || member.state === "held" || member.state === "waiting" ? "wait" : "done";
   return {
     key: member.key,
     state,
@@ -214,7 +215,7 @@ function looseTalk(words: FaceWords, card: Pick<WorkCard, "task">, member: Known
     engine: file.engine,
     model: file.model ?? file.launchModel ?? null,
     subject: cleanTitle(file.title ?? "", 80) || t("kanban.untitledConversation"),
-    result: state === "run" ? member.latest : need ? needLabel(t, need) : state === "fail" || state === "wait" ? sentence(words, rowStateWord(t, { key: member.state, activity: "activity" in member ? member.activity : undefined })) : null,
+    result: state === "run" ? doingNow(words, member) : need ? needLabel(t, need) : state === "fail" || state === "wait" ? stateWord(words, member) : null,
     startedMs,
     /* A conversation taken up again works since this turn, not since it was first opened. */
     sinceMs: state === "run" ? (file.lastTurn?.endedAt === null ? file.lastTurn.startedAt : startedMs) : null,
@@ -227,6 +228,12 @@ function looseTalk(words: FaceWords, card: Pick<WorkCard, "task">, member: Known
 }
 
 const sentence = ({ locale }: Pick<FaceWords, "locale">, line: string) => line.charAt(0).toLocaleUpperCase(locale) + line.slice(1);
+
+/** What the scan sees of an open turn: its agent waits on a check, or has gone quiet. */
+const quiet = (member: Known) => "activity" in member && (member.activity === "checking" || member.activity === "idle");
+/** An agent at work in its own words, or that it waits on a check. */
+const doingNow = (words: FaceWords, member: Known) => (quiet(member) ? stateWord(words, member) : member.latest);
+const stateWord = (words: FaceWords, member: Known) => sentence(words, rowStateWord(words.t, { key: member.state, activity: "activity" in member ? member.activity : undefined }));
 
 /** Everything the task's agents did, for an opened card, the window beside it and the phone's list. */
 export function taskWork(words: FaceWords, card: WorkCard, lead: LaneFace | null = null): TaskWork {
@@ -291,8 +298,10 @@ export interface ClosedWork {
 export function closedWork(words: FaceWords, card: WorkCard, face: CardFace, state: { answers: boolean; remote: boolean }): ClosedWork {
   const lanes = cardLanes(words, card, face);
   /* A row that is no task is one conversation, and its title already names it. */
-  const loose = card.task ? [...card.members, ...card.folded].filter((member) => !("stage" in member && member.stage)).map((member) => looseTalk(words, card, member)) : [];
-  const working = newestFirst(loose.filter((talk) => talk.state === "run"));
+  const outside = card.task ? [...card.members, ...card.folded].filter((member) => !("stage" in member && member.stage)) : [];
+  const loose = outside.map((member) => looseTalk(words, card, member));
+  /* Whom the board counts as working: a command left running is a row of the opened card only. */
+  const working = newestFirst(loose.filter((_, index) => outside[index]!.working));
   const now = working.slice(0, CARD_DRAWN - lanes.open);
   const beside = lanes.open + now.length > 0;
   return {
@@ -307,7 +316,11 @@ export function closedWork(words: FaceWords, card: WorkCard, face: CardFace, sta
 
 /* ── Words ─────────────────────────────────────────────────────────────── */
 
-export const clockOf = ({ locale }: Pick<FaceWords, "locale">, ms: number) => clockText(ms, locale, browserZone());
+/** «14:46» in the browser's zone, the same in both languages. Built by hand: a date formatter's first use costs a phone a frame or two of the press. */
+export const clockOf = (ms: number) => {
+  const at = new Date(ms);
+  return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+};
 
 /** «9 min», or «for 19 min» while it works; null where no record gives an end. */
 export function lengthText(words: FaceWords, talk: Pick<Talk, "startedMs" | "sinceMs" | "endedMs">): string | null {
@@ -319,7 +332,7 @@ export function lengthText(words: FaceWords, talk: Pick<Talk, "startedMs" | "sin
 export function spokenTalk(words: FaceWords, talk: Talk): string {
   const { t, nowMs } = words;
   const day = talk.startedMs !== null && dayKey(talk.startedMs) !== dayKey(nowMs) ? `${dayText(words, talk.startedMs)}, ` : "";
-  return [talk.role, talk.round, talk.subject, t(`taskWork.state.${talk.state}`), talk.startedMs === null ? null : t("taskWork.started", { time: `${day}${clockOf(words, talk.startedMs)}` }), lengthText(words, talk), talk.result]
+  return [talk.role, talk.round, talk.subject, t(`taskWork.state.${talk.state}`), talk.startedMs === null ? null : t("taskWork.started", { time: `${day}${clockOf(talk.startedMs)}` }), lengthText(words, talk), talk.result]
     .filter(Boolean).join(", ");
 }
 

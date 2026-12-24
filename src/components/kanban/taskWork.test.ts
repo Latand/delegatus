@@ -88,7 +88,15 @@ test("a conversation outside a pipeline says its role, its title and its state f
   expect([loose[2]!.result, loose[3]!.result]).toEqual(["Stopped", null]);
   /* One taken up again has worked since this turn, whenever it was first opened. */
   expect(plain(lengthText(words, loose[4]!))).toBe("4m so far");
-  expect(plain(spokenTalk(words, loose[3]!))).toBe(`Verifier, Talk old, finished, started ${clockOf(words, loose[3]!.startedMs!)}, 20m`);
+  expect(plain(spokenTalk(words, loose[3]!))).toBe(`Verifier, Talk old, finished, started ${clockOf(loose[3]!.startedMs!)}, 20m`);
+});
+
+test("an agent over an open turn has not finished: it says it waits on a check, or that it has gone quiet", () => {
+  const checking = { ...member("check", { from: 9, latest: "Reading the log" }), activity: "checking" as const };
+  const silent = { ...member("silent", { from: 40, state: "stalled" }), activity: "idle" as const };
+  const card = workCard([], [checking, silent]);
+  expect(taskWork(words, card).loose.map((talk) => [talk.key, talk.state, talk.result])).toEqual([["check", "run", "Waiting on a check"], ["silent", "wait", "Idle"]]);
+  expect(closedWork(words, card, face(card), { answers: false, remote: false }).finished).toEqual({ pipelines: 0, talks: 0, failed: 0 });
 });
 
 test("a review loop's rounds are rows of their own, once each", () => {

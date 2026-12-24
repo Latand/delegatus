@@ -507,7 +507,8 @@ button.pc-more { position: absolute; z-index: 3; top: -22px; right: 4px; display
 :is(.phone-card, .wk-sheet) button.wk-head[aria-expanded="true"] { min-height: 44px; padding: 18px 0 2px; }
 :is(.phone-card, .wk-sheet) .wk-ahead { align-items: center; min-height: 44px; }
 :is(.phone-card, .wk-sheet) .wk-rows[data-chained] > .wk-ahead::before { top: 33px; }
-:is(.phone-card, .wk-sheet) .wk-ahead button::after { inset: -13px auto -13px 50%; width: max(100%, 44px); translate: -50%; }
+.phone-card .wk-ahead:has(> button) { padding: 0; }
+.phone-card .wk-ahead > button { min-height: 44px; text-align: left; }
 .phone-card :is(.wk-lane-name, .wk-working) { font-size: var(--text-ui); }
 .phone-card .bc-links-row .wl-chip::after { inset: -13px -2px; }
 .phone-card :is(.unstarted-row :is(.open, .dismiss, .fold), .notice button) { min-height: 44px; min-width: 44px; }

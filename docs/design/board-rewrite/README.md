@@ -75,11 +75,14 @@ Under the summary stands the work of the task's agents, pipelines first.
   the subject, the start, the length and the result. A mark at its left gives the
   state: a tick, the green dot of work, a ring for a pause or a wait, a turned
   arrow for a run that sent the work back, a cross for one that did not finish.
-  The words are in the row's accessible name. A fact with no record has nothing in
-  its place.
+  The words are in the row's accessible name. An agent that waits on a check says
+  so as its result; one gone quiet over an open turn has the ring and "Idle", since
+  it has neither finished nor failed. A fact with no record has nothing in its
+  place.
 - **A press on a row** opens its conversation in the large window, on the phone
   full screen. The card holds no conversation text and no composer. A stage's
-  name in the top line opens its first message.
+  name in the top line opens its first message; on the phone the whole line is one
+  press, which opens the pipeline's stages.
 - **A long list** keeps its newest eight rows, three in a card under 420 px. One
   line says how many stand below and from when to when, and a press shows them
   with the focus on the first. A single row left over is drawn, not counted.
@@ -157,7 +160,7 @@ One column at a time, the same card stood up in it (`PhoneCard.tsx` over
 | Attach a link, checks, review changes | The pipeline's menu in the technical details |
 | How often a finding was seen again, and when last | Technical details |
 | Description, agent notes | Technical details; editing the description is also in the card menu |
-| Progress estimate | A small bar beside the stage the task stands at, or beside the state line; its number, age and author are in the dot's facts. A finished chain keeps them only there. |
+| Progress estimate | A small bar beside the stage the task stands at, or beside the state line; its number, age and author are in the dot's facts. A finished chain keeps them only there, and so does a card whose state is told by who works on it. An opened card says them in its technical details. |
 | Status pill | The dot, with its facts on hover or focus |
 | Collapse the card | A press on the title or the body |
 | ⋯ always on the face | Under the pointer or the focus, and on the opened card; the right button; on the phone a held finger |

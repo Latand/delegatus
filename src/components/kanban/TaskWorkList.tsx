@@ -47,6 +47,8 @@ export interface TaskWorkListProps extends TaskWorkPorts {
   under?: (pipeline: Pipeline) => ReactNode;
   /** The pipeline the card's state is about: open when none moves. */
   lead?: string | null;
+  /** A finger gets the line of stages still to come as one press: on the phone every one of them opens on its pipeline's screen. */
+  wholeNext?: boolean;
   /** The conversations open in the window, each with a × beside its row. */
   open?: ReadonlySet<string>;
   onClose?: (identity: string) => void;
@@ -100,7 +102,7 @@ function Row({ talk, words, layout, current, open, onOpenTalk, onClose, late, la
   const body = <>
     <span className="wk-node"><TalkMark talk={talk} /></span>
     <span className="wk-line"><TalkWho talk={talk} />{talk.subject ? <> <span className="wk-about">{talk.subject}</span></> : null}</span>
-    <time>{talk.startedMs === null ? "" : clockOf(words, talk.startedMs)}</time>
+    <time>{talk.startedMs === null ? "" : clockOf(talk.startedMs)}</time>
     {list ? null : <>
       <span className="wk-result">{talk.result}</span>
       <span className="wk-long">{lengthText(words, talk)}</span>
@@ -144,7 +146,7 @@ function Rows({ talks, lane, days, ...props }: { talks: readonly Talk[]; lane?: 
     if (cut >= talks.length) return null;
     const rest = talks.slice(cut);
     const timed = rest.flatMap((talk) => (talk.startedMs === null ? [] : [talk.startedMs]));
-    const when = (ms: number) => (dayKey(ms) === today ? clockOf(words, ms) : `${dayText(words, ms)}, ${clockOf(words, ms)}`);
+    const when = (ms: number) => (dayKey(ms) === today ? clockOf(ms) : `${dayText(words, ms)}, ${clockOf(ms)}`);
     return (
       <li className="wk-rest" data-room={room}>
         <button type="button" data-more-talks={rest.length} onClick={() => { from.current = cut; setWhole(true); }}>
@@ -155,14 +157,21 @@ function Rows({ talks, lane, days, ...props }: { talks: readonly Talk[]; lane?: 
     );
   };
   const ahead = lane?.ahead ?? [];
+  const opens = ({ stage }: LaneWork["ahead"][number]) => Boolean(props.onOpenStage && stageDraftable(lane!.pipeline, stage.id));
+  const firstOpen = props.wholeNext ? ahead.find(opens) : undefined;
+  const next = <>{t("taskWork.next")} {ahead.map((place, index) => {
+    const { stage, name } = place;
+    const runs = identityTitle(t, stageIdentity(lane!.pipeline, stage));
+    return <Fragment key={stage.id}>{index ? ", " : null}{!props.wholeNext && opens(place)
+      ? <button type="button" data-stage={stage.id} aria-label={t("boardCard.stageAria", { stage: name })} title={runs} onClick={() => props.onOpenStage!(lane!.pipeline, stage)}>{name}</button>
+      : <span data-stage={stage.id} title={runs}>{name}</span>}</Fragment>;
+  })}</>;
   return (
     <ol ref={ref} className="wk-rows" data-full-chain={lane?.id} data-chained={lane ? "" : undefined}>
       {ahead.length ? (
         <li className="wk-ahead" data-ahead="">
           <span className="wk-node"><PlaceNode place={{ at: "ahead", end: null }} /></span>
-          <span>{t("taskWork.next")} {ahead.map(({ stage, name }, index) => <Fragment key={stage.id}>{index ? ", " : null}{props.onOpenStage && stageDraftable(lane!.pipeline, stage.id)
-            ? <button type="button" data-stage={stage.id} aria-label={t("boardCard.stageAria", { stage: name })} title={identityTitle(t, stageIdentity(lane!.pipeline, stage))} onClick={() => props.onOpenStage!(lane!.pipeline, stage)}>{name}</button>
-            : <span data-stage={stage.id} title={identityTitle(t, stageIdentity(lane!.pipeline, stage))}>{name}</span>}</Fragment>)}</span>
+          {firstOpen ? <button type="button" onClick={() => props.onOpenStage!(lane!.pipeline, firstOpen.stage)}>{next}</button> : <span>{next}</span>}
         </li>
       ) : null}
       {talks.slice(0, wide).map((talk, index) => {
@@ -248,7 +257,7 @@ export function TaskWorkList(props: TaskWorkListProps) {
         const spent = talks.reduce((sum, talk) => sum + (talk.endedMs !== null && talk.startedMs !== null ? talk.endedMs - talk.startedMs : 0), 0);
         const started = talks.at(-1)!.startedMs;
         const now = working ? t("taskWork.workingNow", { count: working }) : [
-          started === null ? null : t("taskWork.since", { time: clockOf(words, started) }),
+          started === null ? null : t("taskWork.since", { time: clockOf(started) }),
           failed ? t("taskWork.unfinished", { count: failed }) : spent ? t("taskWork.inAll", { span: spanText(words, spent) }) : null,
         ].filter(Boolean).join(", ");
         return <Fold key={key} {...fold(key, index === 0 || holds(talks))} mark={looseMark(talks)} name={sentence(dayText(words, atMs), words)} now={list ? undefined : now} count={talks.length}><Rows {...props} talks={talks} days={false} /></Fold>;

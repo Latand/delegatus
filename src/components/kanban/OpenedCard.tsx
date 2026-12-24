@@ -99,6 +99,8 @@ export interface OpenedCardProps extends CardEditing, OpenedCardPorts {
   remoteAgents?: readonly RemoteAgentView[];
   /** «Ask about this task», where a seat can take it. */
   ask: ReactNode;
+  /** The phone: the stages still to come are one press. */
+  wholeNext?: boolean;
   /** The estimate in words: no dot of an opened card opens the facts. */
   progress?: string | null;
   /** The project's seat conversations: the news names their answers the orchestrator's. */
@@ -116,7 +118,7 @@ export function openTalk(talk: Talk, cardId: string, ports: Pick<OpenedCardPorts
 }
 
 /** Everything under the title of an opened card, from what a returning person reads first to the technical details. */
-export function OpenedCard({ title, face, words, plain, answer, asked, remote, ask, progress = null, ...props }: OpenedCardProps) {
+export function OpenedCard({ title, face, words, plain, answer, asked, remote, ask, wholeNext, progress = null, ...props }: OpenedCardProps) {
   const { card, editing, failedEdit, incomingEdit, nowMs } = props;
   const { t } = useLocale();
   const { task } = card;
@@ -162,7 +164,7 @@ export function OpenedCard({ title, face, words, plain, answer, asked, remote, a
         task ? <button type="button" className="bc-text" data-describe={card.id} aria-label={t("kanban.editDescription")} onClick={() => props.onStartEdit(card, "description")}>{card.description}</button> : <p className="bc-text">{card.description}</p>
       ) : null}
       {task && isSeatTickNotice(task.text) ? <SeatTickNoticeButton project={card.project} /> : null}
-      <TaskWorkList work={work} words={words} layout="card" title={title} lead={lead?.summary.pipeline.id ?? null} under={under}
+      <TaskWorkList work={work} words={words} layout="card" title={title} lead={lead?.summary.pipeline.id ?? null} wholeNext={wholeNext} under={under}
         onOpenTalk={(talk) => openTalk(talk, card.id, props)}
         onOpenStage={(pipeline, stage) => props.onOpenStage(pipeline, stage, card.id)} />
       {remote ? <><RemoteLanes remote={remote} title={title} nowMs={nowMs} /><HostChip remote={remote} /></> : null}

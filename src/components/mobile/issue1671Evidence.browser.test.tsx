@@ -17580,7 +17580,7 @@ describe("the stage chain board on the phone", () => {
       cards: cards.map((card) => ({
         id: card.dataset.phoneCard!, doing: card.dataset.doing!, height: Math.round(card.getBoundingClientRect().height), lanes: card.querySelectorAll("[data-card-lane]").length,
         live: card.querySelectorAll('[data-stage-live], .bc-dot[data-doing="run"]').length, buttons: [...card.querySelectorAll("button")].filter((button) => !button.matches("[data-phone-card-title], [data-spend], [data-phone-card-pictures]")).map((button) => button.innerText.trim()),
-        says: [...card.querySelectorAll<HTMLElement>(".bc-say")].filter(shown).map((line) => line.innerText.replace(/\s+/g, " ").trim()),
+        says: [...card.querySelectorAll<HTMLElement>(".bc-say, .wk-working")].filter(shown).map((line) => line.innerText.replace(/\s+/g, " ").trim()),
       })),
       tabs: [...document.querySelectorAll<HTMLElement>("[data-phone-kanban-tab]")].map((tab) => ({ text: tab.innerText.replace(/\s+/g, " ").trim(), whole: tab.getBoundingClientRect().left >= 0 && tab.getBoundingClientRect().right <= innerWidth + 0.5 })),
     };
