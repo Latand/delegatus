@@ -329,7 +329,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       const older = operatorWordDate(standing, source, decisionWordDate);
       const yields = standing.state === "active" && (item.reason === "contradicted" && !!newer && !!older && newer > older
         || item.reason === "stale" && ruleExpired(standing, now));
-      if (against !== undefined && (standing.holdsOver?.includes(against) || covered.get(item.id) === against && !counterpart?.expiresAt)) {
+      if (against !== undefined && (standing.holdsOver?.includes(against) || covered.get(item.id) === against && !(counterpart?.kind === "rule" && counterpart.expiresAt))) {
         refuse("CURATE_CONFLICT", "the operator has not answered which of these two rules holds; keep both until then");
       }
       if (item.reason === "contradicted" && older && !yields) refuse("CURATE_DECISION", "the operator's word stands above a lesson and an earlier word; keep it, or report two operator words with conflict");

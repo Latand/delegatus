@@ -36,7 +36,7 @@ export function validateSwarmPack(value: unknown): SwarmPack {
     ids.add(entry.id);
   }
   if (SWARM_ROLE_IDS.some(role => scopeChars(pack.rules.filter(entry => entry.role === role).map(entry => ({ ...entry, why: "" }))) > SWARM_ROLE_BOUND)
-    || [...pack.rules.map(entry => ruleLine({ ...entry, why: "" })).join("\n")].length > SWARM_PACK_BOUND) throw Error("Swarm pack exceeds its bound");
+    || [...pack.rules.map(entry => ruleLine({ id: entry.id, rule: entry.rule })).join("\n")].length > SWARM_PACK_BOUND) throw Error("Swarm pack exceeds its bound");
   return pack;
 }
 

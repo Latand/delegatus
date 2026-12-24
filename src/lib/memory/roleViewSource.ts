@@ -1187,7 +1187,7 @@ export function activeRoleRuleRows(input: { project?: string; reader?: "legatus"
   const conditions = unicodeTerms ? [] : terms.map(() => `(instr(lower(json_extract(r.value_json, '$.rule')), lower(?)) > 0 OR instr(json_extract(r.value_json, '$.id'), ?) > 0)`);
   // Active membership comes from each scope's per-row digest. Joining the
   // scope rows here parsed every retained history on each search.
-  const members = scopes.flatMap(scope => { const digest = scopeHistoryDigest(scope); return digest.kind === "scope" ? digest.active : []; });
+  const members = scopes.flatMap(scope => { const digest = scopeHistoryDigest(scope); return digest.kind === "scope" ? digest.active.filter((id): id is string => typeof id === "string") : []; });
   const out = rulesOutOfForce(members);
   const active = out.size ? members.filter(id => !out.has(id)) : members;
   const rows = reader().query<Pick<RoleMemoryRule, "id" | "scope" | "rule" | "changedAt">, SQLQueryBindings[]>(`
