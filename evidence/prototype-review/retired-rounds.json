@@ -1,11 +1,6 @@
 {
   "driver": "src/components/kanban/kanbanBoard.browser.test.tsx",
   "readings": {
-    "desktop-1440-en-light-menu": [
-      "t-links",
-      "t-search",
-      "t-upload"
-    ],
     "desktop-1440-en-light-plaque": {
       "count": "3",
       "rounds": [
@@ -38,8 +33,8 @@
       ]
     },
     "desktop-1440-en-light-superseded": {
-      "line": "Superseded by round 2, decided on 3 Sept 2026.Open round 2Decide this round anyway",
-      "footer": "Superseded by round 2, decided on 3 Sept 2026.Open round 2Decide this round anyway",
+      "line": "Superseded by round 2, decided on 16 Nov 2026.Open round 2Decide this round anyway",
+      "footer": "Telegram: no post recorded yetSend to Telegram againSuperseded by round 2, decided on 16 Nov 2026.Open round 2Decide this round anyway",
       "save": false,
       "choose": 0,
       "marks": {
@@ -52,7 +47,7 @@
           12
         ]
       },
-      "title": "Export presets, first take · 31 Aug, 19:37 · superseded by round 2",
+      "title": "Export presets, first take · 13 Nov, 02:03 · superseded by round 2",
       "layout": {
         "mark": {
           "left": 117,
@@ -65,7 +60,7 @@
           "bottom": 825
         },
         "link": {
-          "left": 400,
+          "left": 403,
           "top": 809,
           "bottom": 825
         },
@@ -76,11 +71,6 @@
         }
       }
     },
-    "desktop-1440-en-dark-menu": [
-      "t-links",
-      "t-search",
-      "t-upload"
-    ],
     "desktop-1440-en-dark-plaque": {
       "count": "3",
       "rounds": [
@@ -113,8 +103,8 @@
       ]
     },
     "desktop-1440-en-dark-superseded": {
-      "line": "Superseded by round 2, decided on 3 Sept 2026.Open round 2Decide this round anyway",
-      "footer": "Superseded by round 2, decided on 3 Sept 2026.Open round 2Decide this round anyway",
+      "line": "Superseded by round 2, decided on 16 Nov 2026.Open round 2Decide this round anyway",
+      "footer": "Telegram: no post recorded yetSend to Telegram againSuperseded by round 2, decided on 16 Nov 2026.Open round 2Decide this round anyway",
       "save": false,
       "choose": 0,
       "marks": {
@@ -127,7 +117,7 @@
           12
         ]
       },
-      "title": "Export presets, first take · 31 Aug, 19:37 · superseded by round 2",
+      "title": "Export presets, first take · 13 Nov, 02:04 · superseded by round 2",
       "layout": {
         "mark": {
           "left": 117,
@@ -140,7 +130,7 @@
           "bottom": 825
         },
         "link": {
-          "left": 400,
+          "left": 403,
           "top": 809,
           "bottom": 825
         },
@@ -151,11 +141,6 @@
         }
       }
     },
-    "desktop-1440-uk-light-menu": [
-      "t-links",
-      "t-search",
-      "t-upload"
-    ],
     "desktop-1440-uk-light-plaque": {
       "count": "3",
       "rounds": [
@@ -188,8 +173,8 @@
       ]
     },
     "desktop-1440-uk-light-superseded": {
-      "line": "Замінено раундом 2, рішення від 3 вер. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
-      "footer": "Замінено раундом 2, рішення від 3 вер. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
+      "line": "Замінено раундом 2, рішення від 16 лист. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
+      "footer": "Telegram: публікацію ще не записаноНадіслати в Telegram ще разЗамінено раундом 2, рішення від 16 лист. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
       "save": false,
       "choose": 0,
       "marks": {
@@ -202,7 +187,7 @@
           12
         ]
       },
-      "title": "Пресети експорту, перша спроба · 31 серп., 19:37 · замінено раундом 2",
+      "title": "Пресети експорту, перша спроба · 13 лист., 02:04 · замінено раундом 2",
       "layout": {
         "mark": {
           "left": 117,
@@ -215,7 +200,7 @@
           "bottom": 825
         },
         "link": {
-          "left": 403,
+          "left": 414,
           "top": 809,
           "bottom": 825
         },
@@ -226,11 +211,6 @@
         }
       }
     },
-    "desktop-1440-uk-dark-menu": [
-      "t-links",
-      "t-search",
-      "t-upload"
-    ],
     "desktop-1440-uk-dark-plaque": {
       "count": "3",
       "rounds": [
@@ -263,8 +243,8 @@
       ]
     },
     "desktop-1440-uk-dark-superseded": {
-      "line": "Замінено раундом 2, рішення від 3 вер. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
-      "footer": "Замінено раундом 2, рішення від 3 вер. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
+      "line": "Замінено раундом 2, рішення від 16 лист. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
+      "footer": "Telegram: публікацію ще не записаноНадіслати в Telegram ще разЗамінено раундом 2, рішення від 16 лист. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
       "save": false,
       "choose": 0,
       "marks": {
@@ -277,7 +257,7 @@
           12
         ]
       },
-      "title": "Пресети експорту, перша спроба · 31 серп., 19:37 · замінено раундом 2",
+      "title": "Пресети експорту, перша спроба · 13 лист., 02:04 · замінено раундом 2",
       "layout": {
         "mark": {
           "left": 117,
@@ -290,7 +270,7 @@
           "bottom": 825
         },
         "link": {
-          "left": 403,
+          "left": 414,
           "top": 809,
           "bottom": 825
         },
@@ -301,14 +281,9 @@
         }
       }
     },
-    "phone-390-en-light-menu": [
-      "t-links",
-      "t-search",
-      "t-upload"
-    ],
     "phone-390-en-light-plaque": {
       "count": "3",
-      "label": "Prototype ready: Restore search results after the index rebuild. Go to prototype"
+      "label": "Needs you · 3: Restore search results after the index rebuild. Go to prototype"
     },
     "phone-390-en-light-card": {
       "state": "decided",
@@ -334,8 +309,8 @@
       ]
     },
     "phone-390-en-light-superseded": {
-      "line": "Superseded by round 2, decided on 3 Sept 2026.Open round 2Decide this round anyway",
-      "footer": "Superseded by round 2, decided on 3 Sept 2026.Open round 2Decide this round anyway",
+      "line": "Superseded by round 2, decided on 16 Nov 2026.Open round 2Decide this round anyway",
+      "footer": "Superseded by round 2, decided on 16 Nov 2026.Open round 2Decide this round anyway",
       "save": false,
       "choose": 0,
       "marks": {
@@ -348,7 +323,7 @@
           12
         ]
       },
-      "title": "Export presets, first take · 31 Aug, 19:37 · superseded by round 2",
+      "title": "Export presets, first take · 13 Nov, 02:04 · superseded by round 2",
       "layout": {
         "mark": {
           "left": 16,
@@ -361,7 +336,7 @@
           "bottom": 790
         },
         "link": {
-          "left": 299,
+          "left": 302,
           "top": 774,
           "bottom": 790
         },
@@ -372,14 +347,9 @@
         }
       }
     },
-    "phone-390-en-dark-menu": [
-      "t-links",
-      "t-search",
-      "t-upload"
-    ],
     "phone-390-en-dark-plaque": {
       "count": "3",
-      "label": "Prototype ready: Restore search results after the index rebuild. Go to prototype"
+      "label": "Needs you · 3: Restore search results after the index rebuild. Go to prototype"
     },
     "phone-390-en-dark-card": {
       "state": "decided",
@@ -405,8 +375,8 @@
       ]
     },
     "phone-390-en-dark-superseded": {
-      "line": "Superseded by round 2, decided on 3 Sept 2026.Open round 2Decide this round anyway",
-      "footer": "Superseded by round 2, decided on 3 Sept 2026.Open round 2Decide this round anyway",
+      "line": "Superseded by round 2, decided on 16 Nov 2026.Open round 2Decide this round anyway",
+      "footer": "Superseded by round 2, decided on 16 Nov 2026.Open round 2Decide this round anyway",
       "save": false,
       "choose": 0,
       "marks": {
@@ -419,7 +389,7 @@
           12
         ]
       },
-      "title": "Export presets, first take · 31 Aug, 19:37 · superseded by round 2",
+      "title": "Export presets, first take · 13 Nov, 02:04 · superseded by round 2",
       "layout": {
         "mark": {
           "left": 16,
@@ -432,7 +402,7 @@
           "bottom": 790
         },
         "link": {
-          "left": 299,
+          "left": 302,
           "top": 774,
           "bottom": 790
         },
@@ -443,14 +413,9 @@
         }
       }
     },
-    "phone-390-uk-light-menu": [
-      "t-links",
-      "t-search",
-      "t-upload"
-    ],
     "phone-390-uk-light-plaque": {
       "count": "3",
-      "label": "Прототип готовий: Restore search results after the index rebuild. До прототипу"
+      "label": "Потрібні ви · 3: Restore search results after the index rebuild. До прототипу"
     },
     "phone-390-uk-light-card": {
       "state": "decided",
@@ -476,8 +441,8 @@
       ]
     },
     "phone-390-uk-light-superseded": {
-      "line": "Замінено раундом 2, рішення від 3 вер. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
-      "footer": "Замінено раундом 2, рішення від 3 вер. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
+      "line": "Замінено раундом 2, рішення від 16 лист. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
+      "footer": "Замінено раундом 2, рішення від 16 лист. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
       "save": false,
       "choose": 0,
       "marks": {
@@ -490,7 +455,7 @@
           12
         ]
       },
-      "title": "Пресети експорту, перша спроба · 31 серп., 19:38 · замінено раундом 2",
+      "title": "Пресети експорту, перша спроба · 13 лист., 02:04 · замінено раундом 2",
       "layout": {
         "mark": {
           "left": 16,
@@ -514,14 +479,9 @@
         }
       }
     },
-    "phone-390-uk-dark-menu": [
-      "t-links",
-      "t-search",
-      "t-upload"
-    ],
     "phone-390-uk-dark-plaque": {
       "count": "3",
-      "label": "Прототип готовий: Restore search results after the index rebuild. До прототипу"
+      "label": "Потрібні ви · 3: Restore search results after the index rebuild. До прототипу"
     },
     "phone-390-uk-dark-card": {
       "state": "decided",
@@ -547,8 +507,8 @@
       ]
     },
     "phone-390-uk-dark-superseded": {
-      "line": "Замінено раундом 2, рішення від 3 вер. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
-      "footer": "Замінено раундом 2, рішення від 3 вер. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
+      "line": "Замінено раундом 2, рішення від 16 лист. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
+      "footer": "Замінено раундом 2, рішення від 16 лист. 2026 р.Відкрити раунд 2Все одно вирішити цей раунд",
       "save": false,
       "choose": 0,
       "marks": {
@@ -561,7 +521,7 @@
           12
         ]
       },
-      "title": "Пресети експорту, перша спроба · 31 серп., 19:38 · замінено раундом 2",
+      "title": "Пресети експорту, перша спроба · 13 лист., 02:04 · замінено раундом 2",
       "layout": {
         "mark": {
           "left": 16,

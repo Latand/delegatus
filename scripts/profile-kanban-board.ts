@@ -24,8 +24,9 @@
  *             commits per event are kept.
  *
  * - `open`  — cards of the board opened and closed one at a time, each to the
- *             second frame after the press: twelve on the desktop, twenty on
- *             the phone with the CPU throttled (`PROFILE_CPU`). A phone tree
+ *             second frame after the press: twelve on the desktop; on the
+ *             phone the Assigned cards, three rounds of them, with the CPU
+ *             throttled (`PROFILE_CPU`). A phone tree
  *             whose card leads to a screen of its own is timed to that screen.
  *
  * Diagnostics, all opt-in so a timing run stays a timing run:
@@ -420,9 +421,10 @@ try {
     const opened = await page.evaluate(async (phone) => {
       const column = '[data-phone-kanban-column="assigned"] [data-phone-card^="task:"]';
       const inPlace = !phone || Boolean(document.querySelector(`${column} [data-phone-card-title][aria-expanded]`));
-      const keys = phone && !inPlace ? [...document.querySelectorAll<HTMLElement>(column)].slice(0, 20).map((card) => card.dataset.phoneCard!) : [];
+      const keys = phone && !inPlace ? [...document.querySelectorAll<HTMLElement>(column)].map((card) => card.dataset.phoneCard!) : [];
+      const rounds = <T,>(cards: T[]) => (phone ? [...cards, ...cards, ...cards] : cards);
       const buttons = phone
-        ? [...document.querySelectorAll<HTMLElement>(`${column} [data-phone-card-title]`)].slice(0, 20)
+        ? [...document.querySelectorAll<HTMLElement>(`${column} [data-phone-card-title]`)]
         : [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card :is(.fold, .title-trigger)[aria-expanded]")].slice(0, 12);
       const press = async (button: HTMLElement, arrived: () => boolean = () => true) => {
         const begin = performance.now();
@@ -436,10 +438,10 @@ try {
       };
       const openMs: number[] = [];
       const closeMs: number[] = [];
-      if (inPlace) for (const button of buttons) {
+      if (inPlace) for (const button of rounds(buttons)) {
         openMs.push(await press(button));
         closeMs.push(await press(button));
-      } else for (const key of keys) {
+      } else for (const key of rounds(keys)) {
         const screen = () => document.querySelector(`[data-phone-task-body="${key.slice(5)}"]`);
         openMs.push(await press(document.querySelector<HTMLElement>(`[data-phone-card="${key}"]`)!, () => Boolean(screen())));
         closeMs.push(await press(document.querySelector<HTMLElement>("[data-mobile2-back]")!, () => !screen()));

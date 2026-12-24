@@ -23117,7 +23117,9 @@ describe("linked board sync health", () => {
             await page.reload();
             if (width === 390) {
               await page.locator('[data-phone-kanban-tab="assigned"]').click();
-              await page.locator('[data-phone-card]:has([data-remote-line]) [data-phone-card-title]').first().click();
+              /* The phone remembers which card is open, across a reload too. */
+              await page.locator("[data-phone-card].remote").first().waitFor();
+              if (!await page.locator("[data-phone-card].remote[data-open]").count()) await page.locator("[data-phone-card].remote [data-phone-card-title]").first().click();
             }
             const chip = page.locator('.host-chip').first();
             await chip.waitFor();
