@@ -28,7 +28,9 @@ export const orderId = (decisionId: string) => `o_${createHash("sha256").update(
 /** One line of a project's standing note, named by its text: an edited line has another id. */
 export const noteLineId = (project: string, line: string) => `note:${createHash("sha256").update(`${project}\0${line}`).digest("hex").slice(0, 12)}`;
 
-export const ordersReadable = (db: Database) => Boolean(db.query("SELECT 1 FROM pragma_table_info('operator_decisions') WHERE name = 'order_scope'").get());
+/** Whether this release's schema stands: the order columns and the table that holds their words. */
+export const ordersReadable = (db: Database) => Boolean(db.query(`SELECT 1 FROM pragma_table_info('operator_decisions') WHERE name = 'order_scope'
+  AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'operator_decision_revisions')`).get());
 
 /** A date alone means through that day, by this machine's clock. */
 function orderInstant(until: string): number {
