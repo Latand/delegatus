@@ -1,4 +1,5 @@
 import { afterAll, afterEach, expect, setSystemTime, test } from "bun:test";
+import { claudeSignIn } from "@/lib/accounts/claudeSignIn.fixture";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { Database } from "bun:sqlite";
@@ -835,7 +836,7 @@ test.each(["fresh", "stale", "stale-with-fallback", "spent", "threshold", "unbou
       const project = "fixture-capacity", at = new Date(CUT).toISOString();
       const [target, fallback] = ["capacity-primary", "capacity-fallback"].map(id => {
         const account = createManagedClaudeAccount(id, undefined, { id });
-        fs.writeFileSync(path.join(account.home, ".credentials.json"), "{}", { mode: 0o600 });
+        fs.writeFileSync(path.join(account.home, ".credentials.json"), claudeSignIn(), { mode: 0o600 });
         expect(bindAccountToProject("claude", account.id, project, () => at, id === "capacity-fallback").ok).toBe(true);
         return account.id;
       });

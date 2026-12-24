@@ -11,6 +11,7 @@ import { useIsMobile } from "@/hooks/useIsMobile";
 import type { CreateProjectOutcome, CreateProjectRequestOptions } from "@/hooks/useProjectCuration";
 import { projectMatchesQuery, projectNamesakePlaces } from "@/lib/displayNames";
 import { PRODUCT_NAME } from "@/lib/brand";
+import { accountPanelRequestWaiting, onAccountPanelRequest } from "@/lib/accounts/openPanel";
 import { useLocale } from "@/lib/i18n";
 import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -787,6 +788,15 @@ function RailFooter() {
   const [folded, toggleFold] = useStoredChoice(RAIL_FOOTER_STORAGE_KEY, "folded", "open");
   const [detail, toggleDetail] = useStoredChoice(RAIL_FOOTER_DETAIL_STORAGE_KEY, "full", "line");
   const density = detail ? "detail" : "line";
+  /* The accounts screen opens from the account lines inside, so a request for it
+     unfolds the block, whose lines claim the request as they mount. A rail that
+     was hidden mounts after the request and finds it waiting. */
+  const unfold = useRef(toggleFold);
+  useEffect(() => { unfold.current = folded ? toggleFold : () => {}; });
+  useEffect(() => {
+    if (accountPanelRequestWaiting()) unfold.current();
+    return onAccountPanelRequest(() => unfold.current());
+  }, []);
   return (
     <div className="shrink-0" data-rail-footer={folded ? "folded" : "open"}>
       {/* A span, so the block's only <div> child is the readings: folded, no subtree is left under it. */}

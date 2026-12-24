@@ -67,8 +67,9 @@ mock.module("@/hooks/runtimeBus", () => ({
 }));
 
 const { Viewer } = await import("./Viewer");
-const { RAIL_HIDDEN_STORAGE_KEY } = await import("./ProjectRail");
+const { RAIL_FOOTER_STORAGE_KEY, RAIL_HIDDEN_STORAGE_KEY } = await import("./ProjectRail");
 const { translate } = await import("@/lib/i18n");
+const { consumePendingAccountPanel, requestAccountPanel } = await import("@/lib/accounts/openPanel");
 const { resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
 
 const PROJECT = "atlas";
@@ -199,4 +200,43 @@ test("the B key toggles the whole rail, and stays quiet inside a field", async (
 
   await press(dom.document.body as unknown as EventTarget);
   expect(railIn(host)).not.toBeNull();
+});
+
+test("a request for the accounts screen brings a hidden rail back, whose footer answers it", async () => {
+  dom.localStorage.setItem("llvProject", PROJECT);
+  const host = await mountViewer();
+  await act(async () => { requestAccountPanel("claude", "main"); });
+  expect(railIn(host)).not.toBeNull();
+  await act(async () => { hideIn(host)!.click(); });
+  expect(railIn(host)).toBeNull();
+  await act(async () => { requestAccountPanel("claude", "main"); });
+  expect(railIn(host)).not.toBeNull();
+  consumePendingAccountPanel("claude");
+});
+
+const accountsDialogIn = (host: HTMLElement) =>
+  host.querySelector(`[role="dialog"][aria-label="${translate("en", "accounts.titleFor", { engine: "Claude" })}"]`);
+
+test.each([["shown", "open"], ["shown", "folded"], ["hidden", "open"], ["hidden", "folded"]])("a request opens the accounts screen with the rail %s and its system block %s", async (rail, block) => {
+  dom.localStorage.setItem("llvProject", PROJECT);
+  dom.localStorage.setItem(RAIL_HIDDEN_STORAGE_KEY, rail);
+  dom.localStorage.setItem(RAIL_FOOTER_STORAGE_KEY, block);
+  const host = await mountViewer();
+  expect(accountsDialogIn(host)).toBeNull();
+  await act(async () => { requestAccountPanel("claude", "main"); });
+  await act(async () => { await Bun.sleep(20); });
+  expect(host.querySelector("[data-rail-footer]")?.getAttribute("data-rail-footer")).toBe("open");
+  expect(accountsDialogIn(host)).not.toBeNull();
+  expect(consumePendingAccountPanel("claude")).toBeNull();
+});
+
+test("an answered request does not unfold a block that is folded afterwards", async () => {
+  dom.localStorage.setItem("llvProject", PROJECT);
+  const host = await mountViewer();
+  await act(async () => { requestAccountPanel("claude", "main"); });
+  await act(async () => { (host.querySelector("[data-rail-footer-toggle]") as HTMLButtonElement).click(); });
+  await act(async () => { hideIn(host)!.click(); });
+  await act(async () => { restoreIn(host)!.click(); });
+  expect(host.querySelector("[data-rail-footer]")?.getAttribute("data-rail-footer")).toBe("folded");
+  expect(accountsDialogIn(host)).toBeNull();
 });

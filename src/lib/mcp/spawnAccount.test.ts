@@ -400,7 +400,7 @@ test("a member's automatic launch refused for capacity names no account and no l
   try {
     const { routeDependencies } = harness();
     /* The real resolver: its tier refusal is the one that lists accounts. */
-    routeDependencies.resolveHealthySpawnAccount = async () => { const { ProjectAccountRefusedError } = await import("@/lib/accounts/manager"); throw new ProjectAccountRefusedError({ kind: "exhausted", resetsAt: null, allowedAccountIds: [hidden.id] }, "codex", projectForCwd(sandbox)); };
+    routeDependencies.resolveHealthySpawnAccount = async () => { const { ProjectAccountRefusedError } = await import("@/lib/accounts/manager"); throw new ProjectAccountRefusedError({ kind: "exhausted", resetsAt: null, allowedAccountIds: [hidden.id], signInAgain: [hidden.id] }, "codex", projectForCwd(sandbox)); };
     const launch = async (clientAttemptId: string, cookie: string) => {
       const response = await POST.withDependencies(new NextRequest("http://127.0.0.1/api/spawn", {
         method: "POST", headers: { host: "127.0.0.1", origin: "http://127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json", cookie: `llv_member=${cookie}` },
@@ -415,8 +415,8 @@ test("a member's automatic launch refused for capacity names no account and no l
     expect(registry.spawnReceiptForClientAttempt("tier-member")).toBeNull();
     const operator = await launch("tier-owner", ownerCookie);
     expect(operator.status).toBe(409);
-    expect(operator.body.error).toContain(hidden.id);
-    expect(member.body.error).not.toContain("resetsAt");
+    expect(operator.body.error).toContain(`sign in again: ${hidden.id}`);
+    expect(member.body.error).not.toMatch(/resetsAt|sign in again/);
     expect(member.body.error).not.toMatch(/allowed codex accounts/);
   } finally { resetTeamStoreForTests(); }
 });

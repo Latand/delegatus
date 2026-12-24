@@ -243,7 +243,7 @@ export type RowState = {
   id: string;
   set: RowSet;
   engine: RowEngine;
-  /** The project's next pick the scene marks, for the next-for-unpinned note. */
+  /** The project's next pick, marked on the phone's accounts screen for the next-for-unpinned note. */
   next?: string;
   refuse?: Partial<{ spend: boolean; remove: boolean }>;
   /** The model carries accounts the operator hid, at the bottom of each engine's list. */
@@ -573,7 +573,7 @@ export async function captureAccountRowFrames(options: FrameOptions): Promise<{ 
   const readings: Record<string, unknown> = {};
   let frames = 0;
   const only = options.only?.filter(Boolean) ?? [];
-  const states = ROW_STATES.filter((state) => only.length === 0 || only.some((needle) => state.id.includes(needle)));
+  const states = ROW_STATES.filter((state) => (phone || !state.next) && (only.length === 0 || only.some((needle) => state.id.includes(needle))));
   for (const width of widths) for (const locale of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const state of states) {
     routes.control.reset(state.set, state.next ?? null, state.hidden ?? false);
     Object.assign(routes.control.refuse, state.refuse ?? {});

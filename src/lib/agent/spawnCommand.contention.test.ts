@@ -238,6 +238,56 @@ for (const guard of ["account", "authority"] as const) test.each(["reservation",
   }
 });
 
+/* A seat replacement is admitted in the writer on the account picked before it.
+   The catalog's own row decides there, so a sign-in that lost its plan since the
+   pick is refused, and a store that cannot be read is not taken for one. */
+for (const pass of ["first request", "same-key replay"] as const) test.each([
+  ["intact", 202], ["unread", 202], ["without its plan", 409], ["without its token", 409],
+] as const)(`a seat replacement on a sign-in found %s at the ${pass}'s admission answers %p`, async (state, status) => {
+  const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
+  const { claudeSignIn } = await import("@/lib/accounts/claudeSignIn.fixture");
+  const { AccountAdmissionChangedError } = await import("@/lib/accounts/accountMutation");
+  const attempt = `seat_sign_in_${pass}_${state}`.replace(/\W+/g, "_");
+  const cwd = statePath(attempt);
+  fs.mkdirSync(cwd, { recursive: true });
+  const registry = agentRegistry();
+  const account = createManagedClaudeAccount(attempt.slice(0, 40));
+  const signIn = (text: string) => fs.writeFileSync(path.join(account.home, ".credentials.json"), text, { mode: 0o600 });
+  const settle = () => signIn({ intact: claudeSignIn(), unread: "{", "without its plan": claudeSignIn({ subscriptionType: null }),
+    "without its token": claudeSignIn({ ["access" + "Token"]: "" }) }[state]);
+  signIn(claudeSignIn());
+  const now = new Date().toISOString();
+  registry.recordQuotaObservations([{ engine: "claude", accountId: account.id, authenticated: true, observedAt: now, authCheckedAt: now,
+    limits: { session: { usedPercent: 10, resetsAt: Math.floor(Date.now() / 1_000) + 3_600 }, weekly: null, plan: "max", capturedAt: Math.floor(Date.now() / 1_000) },
+    provenance: { source: "live", reason: null, staleSince: null }, bootId: "fixture" }]);
+  const context = { engine: "claude" as const, accountId: account.id, kind: "managed" as const, home: account.home,
+    transcriptRoot: account.projectsDir, env: { NODE_ENV: "test" as const } };
+  const dependencies = structuredRouteDependencies(cwd);
+  const deferred: Array<() => Promise<void>> = [];
+  let interrupt = pass === "same-key replay";
+  dependencies.defer = work => { deferred.push(work); };
+  dependencies.seatRecovery = true;
+  dependencies.resolveHealthySpawnAccount = async () => { if (!interrupt) settle(); return context; };
+  dependencies.resolveSpawnAccount = () => context;
+  dependencies.assertAccountAdmission = () => {
+    if (interrupt && registry.spawnReceiptForClientAttempt(attempt)) throw new AccountAdmissionChangedError();
+  };
+  const send = () => executeSpawnRequest(new NextRequest("http://127.0.0.1/api/spawn", {
+    method: "POST", headers: { origin: "http://127.0.0.1", "sec-fetch-site": "same-origin", host: "127.0.0.1", "content-type": "application/json" },
+    body: JSON.stringify({ clientAttemptId: attempt, title: "Seat replacement fixture", engine: "claude", cwd, prompt: "Take over the fixture board", mcpServers: [] }),
+  }), dependencies);
+  if (interrupt) {
+    expect((await send()).status).toBe(503);
+    expect(registry.spawnReceiptForClientAttempt(attempt)).toMatchObject({ state: "starting", admissionOwner: null });
+    interrupt = false;
+    settle();
+  }
+  const response = await send();
+  expect(response.status).toBe(status);
+  expect(deferred).toHaveLength(status === 202 ? 1 : 0);
+  if (status === 409) expect((await response.json()).error).toContain(`sign in again: ${account.id}`);
+});
+
 test("exhausted spawn reservation admission preserves the retryable response and same-key retry", async () => {
   const { executeOrchestratorSeatRequest } = await import("@/lib/orchestrator/seatCommand");
   const { orchestratorSeatFor } = await import("@/lib/orchestrator/seats");
@@ -664,7 +714,7 @@ test("Claude replacement leaves the Viewer responsive while the reservation disc
     return read(home, { platform: "darwin", security: async () => {
       entered.resolve();
       await release.promise;
-      return { status: 0, stdout: JSON.stringify({ claudeAiOauth: { ["accessToken"]: "fixture", expiresAt } }) };
+      return { status: 0, stdout: JSON.stringify({ claudeAiOauth: { ["accessToken"]: "fixture", expiresAt, subscriptionType: "max" } }) };
     } });
   });
   const usage = spyOn(limits, "fetchClaudeLimits").mockResolvedValue({

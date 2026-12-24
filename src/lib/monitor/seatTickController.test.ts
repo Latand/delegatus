@@ -1,6 +1,7 @@
 // Reconciliation and deploy settlement retain the original path so existing
 // main-side failures keep their test identities after the suite split.
 import { describe, expect, spyOn, test, fs, path, SANDBOX, runSeatTickCheck, SEAT_TICK_WAKE_UNRESOLVED_REF, startSeatTick, stopSeatTick, writeDrain, drainFile, releaseDrain, DEFAULT_SEAT_TICK_POLICY, defaultSeatTickSettings, settleRecordFromJournal, readSeatTickState, writeSeatTickState, SeatTickAccounting, FileRuntimeEventStore, statePath, AgentRegistry, setAgentRegistryForTests, emptyLaunchProfile, emptySeatTickState, PROJECT, CONVERSATION, SUCCESSOR, NOW, MINUTE, pipelineRecord, harness, OVERDUE, RECENT, OPEN_LANE, HELD, childFixture, childRig, ago, ownLane, ageTranscript, sweepRegistryRow, agendaOf, endedTurnUnderADeadHost, STANDING_BOARD, unresolvedCardsOn, standingProject, MIGRATION_REFUSAL, REPORT_SHA, reportDeploys, settledLane, reportPort } from "./seatTickController.fixture";
+import { claudeSignIn } from "@/lib/accounts/claudeSignIn.fixture";
 import type { SeatTickControllerDependencies, SeatTickProjectState, AgentLivenessRecord, ConversationMessage, DeliveryOutcome } from "./seatTickController.fixture";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { spawn, RuntimeJournal, journalClient } from "./seatTickController.fixture";
@@ -1421,7 +1422,7 @@ describe("seat authentication recovery through production seams", () => {
     const transcriptRoot = (account: typeof a) => "projectsDir" in account ? account.projectsDir : account.sessionsDir;
     for (const account of [a, b]) {
       const credentials = path.join(account.home, engine === "claude" ? ".credentials.json" : "auth.json");
-      fs.writeFileSync(credentials, "{}", { mode: 0o600 });
+      fs.writeFileSync(credentials, engine === "claude" ? claudeSignIn() : "{}", { mode: 0o600 });
       const beforeFailure = new Date(AUTH_TS - MINUTE);
       fs.utimesSync(credentials, beforeFailure, beforeFailure);
     }

@@ -1,6 +1,10 @@
 import { installIsolationStream, isolationCorpus } from "./composerIsolation.fixture";
 import { AccountsPanel, MobileAccountsPanel } from "@/components/AccountsPanel";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
+import { DelegatusMark } from "@/components/brand/BrandMark";
+import { ProjectAccounts } from "@/components/ProjectAccounts";
+import { DashboardBar } from "@/components/ProjectBar";
+import { FIXTURE_PROJECT } from "@/components/projectAccountsFixture";
 import type { Flow as ArchivedReview } from "@/lib/reviewHistory/types";
 import { RoundDeck } from "@/components/flows/RoundDeck";
 import { directReviewFlows } from "@/components/flows/directReviewGroups";
@@ -2211,6 +2215,12 @@ const accountsBody = {
     mutationLocked: false, migration: null, autoBalance: null,
   },
 };
+/* `?signedout=<id>`: that Claude account has lost its sign-in. */
+const SIGNED_OUT = new URLSearchParams(location.search).get("signedout");
+if (SIGNED_OUT) {
+  accountsBody.claude.accounts = accountsBody.claude.accounts.map((row) => row.id === SIGNED_OUT
+    ? { ...row, authPresent: false, loginState: "idle", auth: { ...row.auth, state: "signed_out" } } : row);
+}
 /* `?railaccounts=N` (the compact footer, one line per account): each engine knows N accounts, the active one
    first. From the third on the readings are the states a line has to draw: an aged reading, and no reading at all. */
 const RAIL_ACCOUNTS = Number(new URLSearchParams(location.search).get("railaccounts")) || 0;
@@ -2228,11 +2238,17 @@ if (RAIL_ACCOUNTS) {
 }
 /* Claude work in this project may use accounts A, C and E; Codex is unbound. */
 const CLAUDE_ALLOWED = ["default", "account-c", "account-e"];
+/* The accounts whose agents the board shows at work; a transcript outside an account's folder is the default's. */
+const boardWork = (engine: "claude" | "codex") => {
+  const busy = files.filter((file) => file.project === PROJECT && file.engine === engine && file.authoritativeTurn?.state === "busy");
+  const ids = new Set(busy.map((file) => new RegExp(`^/repo/accounts/${engine}/([^/]+)/`).exec(file.path)?.[1] ?? "default"));
+  return { carrying: [...ids].sort().map((accountId) => ({ accountId, label: accountId })), idle: busy.length === 0 };
+};
 const bindingsBody = {
   project: PROJECT, projectName: PROJECT, bindings: [],
   engines: {
-    claude: { engine: "claude", restricted: true, allowed: CLAUDE_ALLOWED.map((accountId) => ({ accountId, label: accountId })), carrying: [], outsidePool: [] },
-    codex: { engine: "codex", restricted: false, allowed: accountsBody.codex.accounts.map((row) => ({ accountId: row.id, label: row.label })), carrying: [], outsidePool: [] },
+    claude: { engine: "claude", restricted: true, bound: CLAUDE_ALLOWED, allowed: CLAUDE_ALLOWED.map((accountId) => ({ accountId, label: accountId })), outsidePool: [] },
+    codex: { engine: "codex", restricted: false, allowed: accountsBody.codex.accounts.map((row) => ({ accountId: row.id, label: row.label })), outsidePool: [] },
   },
 };
 
@@ -4879,7 +4895,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
   if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
   if (SCENARIO === "spend-credits" && url.pathname.startsWith("/api/accounts")) return serverFetch(input, init);
-  if (SCENARIO === "account-row" && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
+  if ((SCENARIO === "account-row" || SCENARIO === "project-accounts") && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
   if (SECRETS && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
   const method = (init?.method ?? "GET").toUpperCase();
   // #4273's rendered driver owns the board window, the seat reads and the
@@ -5701,11 +5717,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const params = new URLSearchParams(location.search);
     const nextClaude = params.get("nextchoice");
     const nextCodex = params.get("codexnextchoice");
-    const view = nextClaude || nextCodex ? { ...bindingsBody, engines: {
-      ...bindingsBody.engines,
-      claude: { ...bindingsBody.engines.claude, ...(nextClaude ? { nextChosenAccountId: nextClaude } : {}) },
-      codex: { ...bindingsBody.engines.codex, ...(nextCodex ? { nextChosenAccountId: nextCodex } : {}) },
-    } } : bindingsBody;
+    const view = { ...bindingsBody, engines: {
+      claude: { ...bindingsBody.engines.claude, ...boardWork("claude"), ...(nextClaude ? { nextChosenAccountId: nextClaude } : {}) },
+      codex: { ...bindingsBody.engines.codex, ...boardWork("codex"), ...(nextCodex ? { nextChosenAccountId: nextCodex } : {}) },
+    } };
     return evidence.bindingsUnreadable ? json({ error: "the account binding record is unreadable in the evidence fixture", code: "RECORD_UNREADABLE" }, 409) : json(view);
   }
   const migrationRoute = ACCOUNTS && method === "POST" ? /^\/api\/conversations\/([^/]+)\/migration$/.exec(url.pathname) : null;
@@ -6410,9 +6425,20 @@ function AccountRowScene() {
     return <main data-account-row-scene="phone" className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-canvas text-primary"><MobileAccountsPanel project={next ? "atlas" : null} /></main>;
   }
   const state = params.get("engine") === "claude" ? claude : codex;
-  const projectContext = next ? { project: "atlas", nextChosenAccountId: next, restricted: false, allowed: [], carrying: [], outsidePool: [] } : undefined;
   return <main data-account-row-scene="dialog" className="relative flex min-h-screen items-start justify-center bg-canvas p-2 pt-4 text-primary">
-    <div className="relative w-full max-w-[400px]"><AccountsPanel state={state} onClose={() => {}} placement="header" projectContext={projectContext} /></div>
+    <div className="relative w-full max-w-[400px]"><AccountsPanel state={state} onClose={() => {}} placement="header" /></div>
+  </main>;
+}
+
+/* The project's own accounts in the engine popover (`scenario=project-accounts`): the header bar's real switch and panel over
+   the real stores, answered by the case's routes (`projectAccountsFixture.ts`). */
+function ProjectAccountsScene() {
+  return <main className="min-h-screen bg-canvas text-primary">
+    <DashboardBar
+      lead={() => <h1 className="flex items-center gap-2 text-title font-bold"><DelegatusMark size={24} />{FIXTURE_PROJECT}</h1>}
+      status={null} trail={() => null}
+      find={<div className="w-fit sm:fixed sm:left-1/2 sm:top-2 sm:-translate-x-1/2"><ProjectAccounts project={FIXTURE_PROJECT} appearance="bar" /></div>}
+    />
   </main>;
 }
 
@@ -6427,7 +6453,7 @@ if (SCENARIO === "accepted-creation") Object.assign(window, {
   refreshAcceptedEvidence: () => acceptedFilesCache.retryPipelineCreationRead?.(),
 });
 
-createRoot(document.getElementById("root")!).render(location.pathname === "/year" ? <YearDeck /> : SCENARIO === "link-authorize" ? <LinkAuthorize /> : SCENARIO === "account-row" ? <AccountRowScene /> : SCENARIO === "spend-credits" ? <SpendCreditsScene /> : SCENARIO === "retired-review" && new URLSearchParams(location.search).has("surface") ? <RetiredReviewScene /> : SCENARIO === "workspaces-team" ? <TeamPage initialTab={WORKSPACE_PARAMS.has("members") ? "members" : "workspaces"} initialCreate={WORKSPACE_PARAMS.has("create")} />
+createRoot(document.getElementById("root")!).render(location.pathname === "/year" ? <YearDeck /> : SCENARIO === "link-authorize" ? <LinkAuthorize /> : SCENARIO === "account-row" ? <AccountRowScene /> : SCENARIO === "project-accounts" ? <ProjectAccountsScene /> : SCENARIO === "spend-credits" ? <SpendCreditsScene /> : SCENARIO === "retired-review" && new URLSearchParams(location.search).has("surface") ? <RetiredReviewScene /> : SCENARIO === "workspaces-team" ? <TeamPage initialTab={WORKSPACE_PARAMS.has("members") ? "members" : "workspaces"} initialCreate={WORKSPACE_PARAMS.has("create")} />
   : SCENARIO === "workspaces-page" ? <WorkspacePage id={FIXTURE_WORKSPACE_IDS[(WORKSPACE_PARAMS.get("page") ?? "client") as keyof typeof FIXTURE_WORKSPACE_IDS]} />
   /* `attach`: the draft is created and attaching its issue fails, so the picker keeps it with the reason. */
   : PIPELINE_LINK ? <PipelineTemplatePicker repoDir="/project" onCreate={async () => (PIPELINE_LINK === "attach" ? { pipeline: linkDraft, warning: "the pipeline store is busy; retry" } : {})} onCreated={() => {}} onClose={() => {}} />

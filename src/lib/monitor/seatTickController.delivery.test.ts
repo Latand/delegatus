@@ -1,4 +1,5 @@
 import { expect, test, fs, path, SANDBOX, runSeatTickCheck, defaultSeatTickSettings, writeSeatTickState, readSeatTickState, emptySeatTickState, setAgentRegistryForTests, emptyLaunchProfile, PROJECT, CONVERSATION, NOW, MINUTE, harness, OVERDUE, RECENT, outstandingWake, OPEN_LANE, childFixture, childRig, ago, successorSeat, frozen, hostedSeat, RuntimeJournal, journalClient } from "./seatTickController.fixture";
+import { claudeSignIn } from "@/lib/accounts/claudeSignIn.fixture";
 import type { AgentLivenessRecord } from "./seatTickController.fixture";
 import { setSystemTime } from "bun:test";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorRevocations, orchestratorSeatFor } from "@/lib/orchestrator/seats";
@@ -934,7 +935,7 @@ test.each([
     setSystemTime(NOW - MINUTE);
     const make = (id: string) => {
       const account = engine === "claude" ? createManagedClaudeAccount(id, undefined, { id }) : createManagedCodexAccount(id, { id });
-      fs.writeFileSync(path.join(account.home, engine === "claude" ? ".credentials.json" : "auth.json"), "{}", { mode: 0o600 });
+      fs.writeFileSync(path.join(account.home, engine === "claude" ? ".credentials.json" : "auth.json"), engine === "claude" ? claudeSignIn() : "{}", { mode: 0o600 });
       return account.id;
     };
     const [main, best, alternate, reserve, outside, aged] = ["fixture-a", "fixture-b", "fixture-c", "fixture-d", "fixture-e", "fixture-f"].map(make);

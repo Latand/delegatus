@@ -268,9 +268,9 @@ function EngineLimitsBlock({
   };
 
   // A tapped account badge (issue #229) asks this engine's panel to open focused
-  // on one account. Desktop: this block is always mounted, so the window event
-  // lands directly. Mobile: it mounts with the project drawer, so a request
-  // dispatched a moment earlier is claimed from the retained pending slot here.
+  // on one account. Mounted, the block hears the window event. A folded or hidden
+  // rail and the phone's accounts screen mount it after the request, which is
+  // then claimed from the retained pending slot here.
   useEffect(() => {
     const openFocused = (accountId: string) => {
       setChartAccountId(null);
@@ -280,7 +280,9 @@ function EngineLimitsBlock({
     const pending = consumePendingAccountPanel(engine);
     if (pending) openFocused(pending.accountId);
     return onAccountPanelRequest((request) => {
-      if (request.engine === engine) openFocused(request.accountId);
+      if (request.engine !== engine) return;
+      consumePendingAccountPanel(engine);
+      openFocused(request.accountId);
     });
   }, [engine]);
 
