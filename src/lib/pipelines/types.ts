@@ -1456,6 +1456,15 @@ export type Pipeline = {
   taskFinishWaits?: PipelineTaskFinishWait[];
   /** The conflict and base movement this successor was created to refresh. */
   refreshOf?: PipelineRefreshOf;
+  /** Board summary only: the stored lane's revision, the value
+      `GET /api/pipelines/:id` answers as `revision`. Never stored. */
+  boardRevision?: string;
+  /** Board summary only, on a lane that names no task: the tasks its own
+      conversations link to it that the summary did not carry, by the task's
+      project. The lane's menu reads them by id. Never stored. */
+  boardLinkedTaskIds?: Record<string, string[]>;
+  /** Board summary only: long texts and attempt bodies were left out. */
+  omitted?: { texts: true };
 };
 
 export type PipelineTaskFinish = {

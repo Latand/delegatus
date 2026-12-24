@@ -25,6 +25,7 @@ mock.module("./runtimeBus", () => ({
 }));
 
 const { createFilesClientCache, filesApiUrl, resetFilesClientCacheForTests, persistFilesSnapshotForTests, useFiles } = await import("./useFiles");
+const { FILES_AUTHORITY_HEADER, filesAuthorityStamp, memberAuthoritySignature } = await import("@/lib/filesAuthority");
 const { FILES_SNAPSHOT_MAX_AGE_MS, FILES_SNAPSHOT_VERSION, memoryFilesSnapshotStore, usableSnapshot } = await import("@/lib/client/filesSnapshotStore");
 
 const dom = new Window();
@@ -42,7 +43,11 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   document.body.replaceChildren();
 });
-beforeEach(() => {
+beforeEach(async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  setTeamViewForTests({ mode: "solo", me: null, members: [], methods: {
+    approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+  } });
   resetFilesClientCacheForTests();
 });
 
@@ -57,6 +62,7 @@ const BODY = {
 };
 const ETAG = '"files-v1-abc"';
 const record = (overrides: Partial<{ etag: string; text: string; savedAt: number; version: number }> = {}) => ({
+  authority: { owner: "solo", signature: "solo" },
   version: FILES_SNAPSHOT_VERSION,
   savedAt: Date.now(),
   etag: ETAG,
@@ -202,6 +208,7 @@ test("a snapshot is never painted over an answer this document already has", asy
 test("a stored record is used only while current, fresh, bounded and revalidatable", () => {
   const now = Date.now();
   expect(usableSnapshot(record(), now)).toBe(true);
+  expect(usableSnapshot({ ...record(), authority: undefined }, now)).toBe(false);
   expect(usableSnapshot(record({ version: FILES_SNAPSHOT_VERSION + 1 }), now)).toBe(false);
   expect(usableSnapshot(record({ savedAt: now - FILES_SNAPSHOT_MAX_AGE_MS - 1 }), now)).toBe(false);
   expect(usableSnapshot(record({ etag: "" }), now)).toBe(false);
@@ -213,9 +220,12 @@ function Probe() {
   return <div data-loaded={String(data.loaded)} data-cached={String(Boolean(data.cached))}>{data.files.map((file) => file.path).join(",") || "empty"}</div>;
 }
 
-for (const phase of ["headers", "body"] as const) {
+/* `held`: the superseded reply stays unanswered until the replacement has
+   painted. The catalog reads share one queue, so a reply nobody may paint
+   must not keep the new reader's board empty for as long as it takes. */
+for (const held of [false, true]) for (const phase of ["headers", "body"] as const) {
   test.each(["solo confirmation", "team confirmation", "replacement", "rescope"] as const)(
-    `a live board reloads after %s while its first catalog awaits ${phase}`, async (transition) => {
+    `a live board reloads after %s while its first catalog ${held ? "stays held in its" : "awaits"} ${phase}`, async (transition) => {
       const { setTeamViewForTests } = await import("@/components/team/teamClient");
       const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
       const { buildPipeline } = await import("@/lib/pipelines/store");
@@ -235,11 +245,13 @@ for (const phase of ["headers", "body"] as const) {
       const firstRequest = new Promise<void>(resolve => { started = resolve; });
       let answer!: () => void;
       const requests: string[] = [];
+      let firstSignal: AbortSignal | null | undefined;
       globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
         if (init?.method === "HEAD") return new Response(null);
         expect(init?.method ?? "GET").toBe("GET");
         requests.push(String(input));
         if (requests.length === 1) {
+          firstSignal = init?.signal;
           if (phase === "headers") return new Promise<Response>(resolve => {
             answer = () => resolve(Response.json(stale));
             started();
@@ -280,12 +292,22 @@ for (const phase of ["headers", "body"] as const) {
         else setTeamViewForTests(team(transition === "replacement" ? "member-b" : "member-a"));
         // A confirmed refresh with the same signature owes no additional read.
         setWorkspacesForTests(workspaces(transition === "rescope" ? "harbor" : "atlas"));
-        answer();
+        if (!held) answer();
         await Promise.race([currentPainted, new Promise<never>((_, reject) => {
           deadline = setTimeout(() => reject(new Error("authority replacement did not repaint the board")), 1500);
         })]);
         expect(host.textContent).toBe("/sessions/current.jsonl,Idempotent refunds");
         expect(requests).toEqual([filesApiUrl(null, "/sessions/pinned.jsonl"), filesApiUrl(null, "/sessions/pinned.jsonl")]);
+        if (held) {
+          /* The earlier reader's request was cancelled, and its reply, let go
+             only now, paints over nothing. */
+          expect(firstSignal?.aborted).toBe(true);
+          answer();
+          for (let turn = 0; turn < 10; turn += 1) await new Promise(resolve => setTimeout(resolve, 0));
+          flushSync(() => undefined);
+          expect(host.textContent).toBe("/sessions/current.jsonl,Idempotent refunds");
+          expect(requests.length).toBe(2);
+        }
         expect(seen.flat()).not.toContain("/sessions/alpha.jsonl");
         expect(seen.flat()).not.toContain("/sessions/beta.jsonl");
         expect(seen.flat()).not.toContain("Stale card");
@@ -336,6 +358,231 @@ test.each(["confirmation", "replacement", "rescope", "revocation"] as const)(
   },
 );
 
+for (const phase of ["headers", "body"] as const) {
+  test.each(["confirmation", "replacement", "rescope", "revocation"] as const)(
+    `a superseded catalog held in its ${phase} frees the queue at authority %s and publishes nothing when released`, async (transition) => {
+      let authority: { owner: string; signature: string } | null = transition === "confirmation"
+        ? null : { owner: "member-a", signature: "member-a:atlas" };
+      let started!: () => void;
+      const reading = new Promise<void>(resolve => { started = resolve; });
+      let finish!: () => void;
+      const signals: Array<AbortSignal | null | undefined> = [];
+      let cancelled = 0;
+      const cache = createFilesClientCache(async (_input, init) => {
+        signals.push(init?.signal);
+        if (signals.length > 1) return Response.json(BODY, { headers: { ETag: ETAG } });
+        const response = Response.json({ ...BODY, files: [{ ...BODY.files[0], path: "/sessions/stale.jsonl" }] }, { headers: { ETag: '"stale"' } });
+        const cancel = response.body!.cancel.bind(response.body);
+        response.body!.cancel = async (reason?: unknown) => { cancelled += 1; return cancel(reason); };
+        if (phase === "headers") return new Promise<Response>(resolve => { finish = () => resolve(response); started(); });
+        const read = response.text.bind(response);
+        response.text = async () => {
+          await new Promise<void>(resolve => { finish = resolve; started(); });
+          return read();
+        };
+        return response;
+      }, { authority: () => authority });
+      const seen: string[] = [];
+      const unsubscribe = cache.subscribe(data => { seen.push(...data.files.map(file => file.path)); });
+      const within = <T,>(work: Promise<T>, what: string) => {
+        let timer: ReturnType<typeof setTimeout>;
+        return Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(what)), 1000); })])
+          .finally(() => clearTimeout(timer));
+      };
+      try {
+        const superseded = cache.revalidate();
+        const queued = cache.revalidate();
+        await reading;
+        authority = transition === "revocation" ? null : { owner: transition === "replacement" ? "member-b" : "member-a",
+          signature: transition === "rescope" ? "member-a:harbor" : "current" };
+        cache.refreshCreationAuthority();
+        /* The reply is still held: the earlier read ends with nothing, and the
+           read queued behind it goes out for the reader that stands now. */
+        expect((await within(superseded, "the superseded read kept the catalog queue")).files).toEqual([]);
+        expect(signals[0]?.aborted).toBe(true);
+        expect((await within(queued, "the queued read never left")).files.map(file => file.path)).toEqual(BODY.files.map(file => file.path));
+        expect(signals.length).toBe(2);
+        expect(signals[1]?.aborted).toBe(false);
+        expect(cache.certifiedGlobal()?.etag).toBe(ETAG);
+        finish();
+        for (let turn = 0; turn < 10; turn += 1) await new Promise(resolve => setTimeout(resolve, 0));
+        /* Its body is let go unread, and what this document certified stands. */
+        expect(cancelled).toBe(1);
+        expect(cache.read().files.map(file => file.path)).toEqual(BODY.files.map(file => file.path));
+        expect(cache.certifiedGlobal()?.etag).toBe(ETAG);
+        expect(seen).not.toContain("/sessions/stale.jsonl");
+        expect(signals.length).toBe(2);
+      } finally { unsubscribe(); cache.dispose(); }
+    },
+  );
+}
+
+test("a superseded catalog released after the replacement is never stored for the next document", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const store = memoryFilesSnapshotStore();
+  setTeamViewForTests(null);
+  resetFilesClientCacheForTests(store);
+  const stamped = (body: unknown, etag: string) => Response.json(body, { headers: { ETag: etag, [FILES_AUTHORITY_HEADER]: filesAuthorityStamp("solo", "solo") } });
+  const current = { ...BODY, files: [{ ...BODY.files[0], path: "/sessions/current.jsonl" }] };
+  let started!: () => void;
+  const reading = new Promise<void>(resolve => { started = resolve; });
+  let release!: () => void;
+  let requests = 0;
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    if (init?.method === "HEAD") return new Response(null);
+    if (++requests > 1) return stamped(current, '"current"');
+    const response = stamped({ ...BODY, files: [{ ...BODY.files[0], path: "/sessions/stale.jsonl" }] }, '"stale"');
+    const read = response.text.bind(response);
+    response.text = async () => {
+      await new Promise<void>(resolve => { release = resolve; started(); });
+      return read();
+    };
+    return response;
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host as unknown as Element);
+  const settle = async () => {
+    for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync(() => undefined);
+  };
+  try {
+    flushSync(() => root.render(<Probe />));
+    await reading;
+    setTeamViewForTests({ mode: "solo", me: null, members: [], methods: {
+      approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+    } });
+    await settle();
+    expect(host.textContent).toBe("/sessions/current.jsonl");
+    expect(requests).toBe(2);
+    release();
+    await settle();
+    persistFilesSnapshotForTests();
+    expect(host.textContent).toBe("/sessions/current.jsonl");
+    expect(store.current()?.etag).toBe('"current"');
+    expect(store.current()?.text).toBe(JSON.stringify(current));
+  } finally {
+    flushSync(() => root.unmount());
+  }
+});
+
+/* The order a slow network gives: the catalog read goes out before the
+   reader is known, the reader's answer ends that read, and the browser idles
+   before the replacement answers. The idle turns are scripted; no seam
+   writes for the document. */
+test("a first read superseded by its reader still stores the replacement catalog, and never the superseded body", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { FILES_CHANGED_EVENT } = await import("@/lib/filesEvents");
+  const solo = { mode: "solo", me: null, members: [], methods: {
+    approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+  } } as TeamView;
+  const store = memoryFilesSnapshotStore();
+  setTeamViewForTests(null);
+  resetFilesClientCacheForTests(store);
+  const idle: Array<() => void> = [];
+  const runIdle = () => { for (const turn of idle.splice(0)) turn(); };
+  Object.assign(globalThis, { requestIdleCallback: (turn: () => void) => idle.push(turn) });
+  const stamp = filesAuthorityStamp("solo", "solo");
+  const stamped = (body: unknown, etag: string) => Response.json(body, { headers: { ETag: etag, [FILES_AUTHORITY_HEADER]: stamp } });
+  const current = { ...BODY, files: [{ ...BODY.files[0], path: "/sessions/current.jsonl" }] };
+  const answers: Array<(response: Response) => void> = [];
+  globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) => {
+    if (init?.method === "HEAD") return Promise.resolve(new Response(null));
+    return new Promise<Response>(resolve => { answers.push(resolve); });
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host as unknown as Element);
+  const settle = async () => {
+    for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync(() => undefined);
+  };
+  try {
+    flushSync(() => root.render(<Probe />));
+    await settle();
+    expect(answers.length).toBe(1);
+    // The reader answers while the first read is out: that read ends, a replacement goes out.
+    setTeamViewForTests(solo);
+    await settle();
+    expect(answers.length).toBe(2);
+    // The browser idles before the replacement answers: nothing is certified, nothing is stored.
+    expect(idle.length).toBe(1);
+    runIdle();
+    await settle();
+    expect(store.current()).toBeNull();
+    // The superseded body arrives late and is never stored, on any idle turn.
+    answers[0]!(stamped({ ...BODY, files: [{ ...BODY.files[0], path: "/sessions/stale.jsonl" }] }, '"stale"'));
+    await settle();
+    runIdle();
+    await settle();
+    expect(store.current()).toBeNull();
+    expect(host.textContent).toBe("empty");
+    // The replacement answers: its catalog reaches the store on the next idle turn, under the reader's stamp.
+    answers[1]!(stamped(current, '"current"'));
+    await settle();
+    expect(host.textContent).toBe("/sessions/current.jsonl");
+    expect(idle.length).toBe(1);
+    runIdle();
+    await settle();
+    expect(store.current()?.etag).toBe('"current"');
+    expect(store.current()?.text).toBe(JSON.stringify(current));
+    expect(store.current()?.authority).toEqual({ owner: "solo", signature: "solo" });
+    // The first write is done: a later load asks for no further idle turn.
+    window.dispatchEvent(new Event(FILES_CHANGED_EVENT));
+    await settle();
+    expect(answers.length).toBe(3);
+    answers[2]!(new Response(null, { status: 304, headers: { ETag: '"current"', [FILES_AUTHORITY_HEADER]: stamp } }));
+    await settle();
+    expect(idle.length).toBe(0);
+  } finally {
+    flushSync(() => root.unmount());
+    delete (globalThis as { requestIdleCallback?: unknown }).requestIdleCallback;
+  }
+});
+
+/* The other side of the same count: a certified catalog that cannot be
+   stored as it is settles the first write, so later loads serialize nothing. */
+test("a certified catalog that is not storable settles the first write, and an unstamped one is asked about again without being stored", async () => {
+  const { FILES_CHANGED_EVENT } = await import("@/lib/filesEvents");
+  const stamp = filesAuthorityStamp("solo", "solo");
+  for (const [name, body, headers, asksAgain] of [
+    ["a catalog carrying secret request notices", { ...BODY, secretRequestNotices: [{ id: "notice" }] }, { [FILES_AUTHORITY_HEADER]: stamp }, false],
+    ["an answer that names no reader", BODY, {}, true],
+  ] as const) {
+    const store = memoryFilesSnapshotStore();
+    resetFilesClientCacheForTests(store);
+    const idle: Array<() => void> = [];
+    Object.assign(globalThis, { requestIdleCallback: (turn: () => void) => idle.push(turn) });
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => init?.method === "HEAD"
+      ? new Response(null) : Response.json(body, { headers: { ETag: ETAG, ...headers } })) as typeof fetch;
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host as unknown as Element);
+    const settle = async () => {
+      for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync(() => undefined);
+    };
+    try {
+      flushSync(() => root.render(<Probe />));
+      await settle();
+      expect({ name, loaded: host.firstElementChild?.getAttribute("data-loaded"), turns: idle.length }).toEqual({ name, loaded: "true", turns: 1 });
+      for (const turn of idle.splice(0)) turn();
+      await settle();
+      expect({ name, stored: store.current() }).toEqual({ name, stored: null });
+      window.dispatchEvent(new Event(FILES_CHANGED_EVENT));
+      await settle();
+      expect({ name, turns: idle.length }).toEqual({ name, turns: asksAgain ? 1 : 0 });
+      for (const turn of idle.splice(0)) turn();
+      await settle();
+      expect({ name, stored: store.current() }).toEqual({ name, stored: null });
+    } finally {
+      flushSync(() => root.unmount());
+      document.body.replaceChildren();
+      delete (globalThis as { requestIdleCallback?: unknown }).requestIdleCallback;
+    }
+  }
+});
+
 test("the board's rows paint from the stored answer before the request answers, then certify on a 304", async () => {
   const store = memoryFilesSnapshotStore(record());
   resetFilesClientCacheForTests(store);
@@ -372,7 +619,7 @@ test("the board's rows paint from the stored answer before the request answers, 
 test("what a document certified is stored for the next one, and an unchanged answer is not rewritten", async () => {
   const store = memoryFilesSnapshotStore();
   resetFilesClientCacheForTests(store);
-  globalThis.fetch = mock(async () => new Response(JSON.stringify(BODY), { status: 200, headers: { ETag: ETAG } })) as unknown as typeof fetch;
+  globalThis.fetch = mock(async () => new Response(JSON.stringify(BODY), { status: 200, headers: { ETag: ETAG, [FILES_AUTHORITY_HEADER]: filesAuthorityStamp("solo", "solo") } })) as unknown as typeof fetch;
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host as unknown as Element);
@@ -518,4 +765,229 @@ test("receipt envelopes merge concurrent documents, survive expired catalogs, an
   expect(usableCreationLocators(maximum)).toBe(true);
   expect(new TextEncoder().encode(JSON.stringify(maximum)).byteLength).toBeLessThan(1024);
   expect(usableCreationLocators({ ...maximum, entries: [...maximum.entries, { id: "ninth" }] })).toBe(false);
+});
+
+test("a receipt-free catalog never paints after an owner switch while network and storage reads are held", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  const store = memoryFilesSnapshotStore(record());
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const read = store.read;
+  store.read = async () => { const saved = await read(); await held; return saved; };
+  resetFilesClientCacheForTests(store);
+  const headers: Headers[] = [];
+  globalThis.fetch = ((_url: string, init: RequestInit) => {
+    headers.push(new Headers(init.headers));
+    return new Promise<Response>(() => {});
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host as unknown as Element);
+  try {
+    flushSync(() => root.render(<Probe />));
+    setWorkspacesForTests({ mode: "team", canManage: false, workspaces: [
+      { id: "second", name: "Other", color: "sky", createdAt: "2030-01-01T00:00:00Z", projects: ["other"] },
+    ] });
+    setTeamViewForTests({ mode: "team", me: {
+      id: "member-b", name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null,
+    }, members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
+    expect(store.current()).toBeNull();
+    release();
+    const deadline = performance.now() + 2000;
+    while (!headers.length && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 0));
+    expect(headers.length).toBeGreaterThan(0);
+    expect(headers.some(row => row.has("if-none-match"))).toBe(false);
+    expect(host.textContent).toBe("empty");
+  } finally {
+    flushSync(() => root.unmount());
+    setTeamViewForTests(null);
+    setWorkspacesForTests(null);
+  }
+});
+
+const memberView = (id: string): TeamView => ({ mode: "team", me: {
+  id, name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null,
+}, members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
+const memberWorkspaces = (project: string, reach?: string): WorkspacesView => ({ mode: "team", canManage: false, workspaces: [
+  { id: `space-${project}`, name: "Space", color: "sky", createdAt: "2030-01-01T00:00:00Z", projects: [project] },
+], ...(reach === undefined ? {} : { reach }) });
+const memberStamp = (id: string, project: string, reach = "") => filesAuthorityStamp(id, memberAuthoritySignature({
+  memberId: id, role: "member", canManage: false, managedWorkspaceIds: [], workspaces: [{ id: `space-${project}`, projects: [project] }], reach,
+}));
+
+test("a catalog is stored only for the member it was served to, whoever the tab still shows", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  const bodyOf = (project: string) => ({ ...BODY, files: [{ path: `/sessions/${project}.jsonl`, title: "Private", project }] });
+  const open = async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host as unknown as Element);
+    flushSync(() => root.render(<Probe />));
+    for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync(() => undefined);
+    return { text: () => host.textContent, close: () => flushSync(() => root.unmount()) };
+  };
+  try {
+    setTeamViewForTests(memberView("member-a"));
+    setWorkspacesForTests(memberWorkspaces("atlas"));
+    for (const [name, stamp, kept] of [
+      ["another member's session", memberStamp("member-b", "secret"), false],
+      ["the same member with another reach", memberStamp("member-a", "secret"), false],
+      ["an answer that names no scope", null, false],
+      ["this member", memberStamp("member-a", "atlas"), true],
+    ] as const) {
+      const store = memoryFilesSnapshotStore();
+      resetFilesClientCacheForTests(store);
+      globalThis.fetch = (async () => Response.json(bodyOf("secret"), { headers: { ETag: ETAG, ...(stamp ? { [FILES_AUTHORITY_HEADER]: stamp } : {}) } })) as unknown as typeof fetch;
+      const first = await open();
+      expect(first.text()).toBe("/sessions/secret.jsonl");
+      persistFilesSnapshotForTests();
+      await Promise.resolve();
+      expect({ name, stored: store.current()?.text ?? null }).toEqual({ name, stored: kept ? JSON.stringify(bodyOf("secret")) : null });
+      first.close();
+      // The next document of the same member, its network held: only its own catalog paints.
+      resetFilesClientCacheForTests(store);
+      globalThis.fetch = (() => new Promise<Response>(() => {})) as unknown as typeof fetch;
+      const second = await open();
+      expect({ name, text: second.text() }).toEqual({ name, text: kept ? "/sessions/secret.jsonl" : "empty" });
+      second.close();
+    }
+  } finally {
+    setTeamViewForTests(null);
+    setWorkspacesForTests(null);
+  }
+});
+
+test("a saved board is not painted once the member's project reach moved under unchanged workspace lists", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  /* A manager read an unassigned project; it was then placed into a workspace
+     they are not in. Their workspaces and managed ids read the same. */
+  const body = { ...BODY, files: [{ path: "/sessions/unassigned.jsonl", title: "Earlier run", project: "unassigned" }] };
+  const open = async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host as unknown as Element);
+    flushSync(() => root.render(<Probe />));
+    for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync(() => undefined);
+    return { text: () => host.textContent, close: () => flushSync(() => root.unmount()) };
+  };
+  try {
+    setTeamViewForTests(memberView("member-a"));
+    setWorkspacesForTests(memberWorkspaces("atlas", "reach-with-unassigned"));
+    const store = memoryFilesSnapshotStore();
+    resetFilesClientCacheForTests(store);
+    globalThis.fetch = (async () => Response.json(body, { headers: { ETag: ETAG, [FILES_AUTHORITY_HEADER]: memberStamp("member-a", "atlas", "reach-with-unassigned") } })) as unknown as typeof fetch;
+    const first = await open();
+    expect(first.text()).toBe("/sessions/unassigned.jsonl");
+    persistFilesSnapshotForTests();
+    await Promise.resolve();
+    expect(store.current()?.text).toBe(JSON.stringify(body));
+    first.close();
+    // Control: the same reach in the next document paints the saved board with its network held.
+    resetFilesClientCacheForTests(store);
+    globalThis.fetch = (() => new Promise<Response>(() => {})) as unknown as typeof fetch;
+    const same = await open();
+    expect(same.text()).toBe("/sessions/unassigned.jsonl");
+    same.close();
+    // The placement moved: the server's view names another reach, and nothing saved paints.
+    for (const reach of ["reach-without-unassigned", undefined]) {
+      setWorkspacesForTests(memberWorkspaces("atlas", reach));
+      resetFilesClientCacheForTests(store);
+      const headers: Headers[] = [];
+      globalThis.fetch = ((_url: string, init: RequestInit) => {
+        headers.push(new Headers(init.headers));
+        return new Promise<Response>(() => {});
+      }) as unknown as typeof fetch;
+      const moved = await open();
+      expect({ reach, text: moved.text() }).toEqual({ reach, text: "empty" });
+      expect(headers.length).toBeGreaterThan(0);
+      expect(headers.some(row => row.has("if-none-match"))).toBe(false);
+      moved.close();
+    }
+    // An answer stamped for the earlier reach is not stored under the current one.
+    setWorkspacesForTests(memberWorkspaces("atlas", "reach-without-unassigned"));
+    const fresh = memoryFilesSnapshotStore();
+    resetFilesClientCacheForTests(fresh);
+    globalThis.fetch = (async () => Response.json(body, { headers: { ETag: ETAG, [FILES_AUTHORITY_HEADER]: memberStamp("member-a", "atlas", "reach-with-unassigned") } })) as unknown as typeof fetch;
+    const late = await open();
+    persistFilesSnapshotForTests();
+    await Promise.resolve();
+    expect(fresh.current()).toBeNull();
+    late.close();
+  } finally {
+    setTeamViewForTests(null);
+    setWorkspacesForTests(null);
+  }
+});
+
+test("a change of reach asks for the new catalog without waiting for storage, and a change of member still reads it", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  const store = memoryFilesSnapshotStore();
+  const read = store.read;
+  let reads = 0;
+  let hold = false;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  store.read = async () => { reads += 1; const saved = await read(); if (hold) await held; return saved; };
+  const turns = async () => { for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setTimeout(resolve, 0)); };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host as unknown as Element);
+  try {
+    setTeamViewForTests(memberView("member-a"));
+    setWorkspacesForTests(memberWorkspaces("atlas"));
+    resetFilesClientCacheForTests(store);
+    let requests = 0;
+    globalThis.fetch = (async () => { requests += 1; return Response.json(BODY, { headers: { ETag: ETAG } }); }) as unknown as typeof fetch;
+    flushSync(() => root.render(<Probe />));
+    await turns();
+    expect(reads).toBe(1);
+    // The same member, one project moved, with every storage read held.
+    hold = true;
+    requests = 0;
+    setWorkspacesForTests(memberWorkspaces("harbor"));
+    await turns();
+    flushSync(() => undefined);
+    expect({ reads, asked: requests > 0, text: host.textContent }).toEqual({ reads: 1, asked: true, text: "/sessions/alpha.jsonl,/sessions/beta.jsonl" });
+    // Another member may have a board saved here: that read is awaited.
+    requests = 0;
+    setTeamViewForTests(memberView("member-b"));
+    await turns();
+    expect({ reads, requests }).toEqual({ reads: 2, requests: 0 });
+    release();
+    await turns();
+    expect(requests).toBeGreaterThan(0);
+  } finally {
+    release();
+    flushSync(() => root.unmount());
+    setTeamViewForTests(null);
+    setWorkspacesForTests(null);
+  }
+});
+
+test("an unchanged answer re-stamps the catalog it confirms", async () => {
+  const first = memberStamp("member-a", "atlas");
+  const second = memberStamp("member-b", "atlas");
+  let stamp: string | null = first;
+  let status = 200;
+  const { fetcher } = recordingFetcher(() => {
+    const headers = { ETag: ETAG, ...(stamp ? { [FILES_AUTHORITY_HEADER]: stamp } : {}) };
+    return status === 200 ? Response.json(BODY, { headers }) : new Response(null, { status, headers });
+  });
+  const cache = createFilesClientCache(fetcher);
+  await cache.revalidate();
+  expect(cache.certifiedGlobal()?.served).toBe(first);
+  status = 304;
+  stamp = second;
+  await cache.revalidate();
+  expect(cache.certifiedGlobal()?.served).toBe(second);
+  stamp = null;
+  await cache.revalidate();
+  expect(cache.certifiedGlobal()?.served).toBeUndefined();
+  cache.dispose();
 });
