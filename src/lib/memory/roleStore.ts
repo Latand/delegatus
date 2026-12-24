@@ -755,7 +755,7 @@ type AgentRuleChange = { revision: number; at: string; order: number };
 type CuratorRuleReview = { revision: number; order: number };
 
 /** Curation records agent edits by rule and keeps the latest scope review. */
-function curationRevisions(history: RoleMemoryScopeRow["history"], rules: ReadonlyMap<string, RoleMemoryRule>) {
+export function curationRevisions(history: RoleMemoryScopeRow["history"], rules: ReadonlyMap<string, RoleMemoryRule>) {
   let curator = 0;
   const agent = new Map<string, AgentRuleChange>();
   const curatorByRule = new Map<string, CuratorRuleReview>();
@@ -789,7 +789,7 @@ function curationRevisions(history: RoleMemoryScopeRow["history"], rules: Readon
   return { agent, curator, curatorByRule };
 }
 
-function view(row: RoleMemoryRule, now: number, byId: ReadonlyMap<string, RoleMemoryRule>, tasks: number, agentChange?: AgentRuleChange, curatorRevision = 0, curatorRuleOrder?: number): RuleView {
+export function view(row: RoleMemoryRule, now: number, byId: ReadonlyMap<string, RoleMemoryRule>, tasks: number, agentChange?: AgentRuleChange, curatorRevision = 0, curatorRuleOrder?: number): RuleView {
   const agentRevisedAt = row.revisedBy?.by === "agent" ? row.revisedBy.at : "";
   // Budget archival advances changedAt. Use the rule's own edits and review time.
   const awaitingCuration = !row.curatedAt || (row.operatorCorrection && row.state === "archived" && row.reason === "budget"

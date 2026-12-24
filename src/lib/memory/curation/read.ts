@@ -10,12 +10,12 @@ import { defaultRoleParameterValue } from "@/lib/roles/parameters";
 import { canonicalProject, projectAliasSnapshot, withProjectAliasSnapshot } from "@/lib/projects/aliases";
 import { canonicalScope, curatorScopeViews, roleMemoryCollection, RoleMemoryRefusal } from "../roleStore";
 import { scopeRole, scopeProject } from "../roleScopes";
-import { legacyDecisionPairs, scopeChars } from "../roleConsolidate";
 import { ROLE_MEMORY_BOUND, type RuleView, type ScopeView } from "../roleTypes";
-import { leftRuleCounts, otherProjectRoleRules, roleScopeReadMetadata, ruleUsageCounts, scopeMembershipRows } from "../roleViewSource";
+import { otherProjectRoleRules, roleScopeReadMetadata, ruleUsageCounts } from "../roleViewSource";
 import { swarmRulesForRole } from "../swarmPack";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { readDecisionEvidence } from "./decisionEvidence";
+import { readInventory } from "./inventory";
 import { recordDecisionEvidenceRead, type CuratorPass } from "./store";
 import { readabilityHint } from "./readability";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -74,19 +74,19 @@ async function readRuleCuration(pass: CuratorPass, scope: string | undefined, cu
 }
 
 async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined, cursor: string | undefined, now: number, signal?: AbortSignal) {
+  if (!scope) return readInventory(pass, now, signal);
   const aliases = projectAliasSnapshot();
-  const { scopes, resolvedScope, project } = withProjectAliasSnapshot(aliases, () => {
+  const { resolvedScope, project } = withProjectAliasSnapshot(aliases, () => {
     const scopes = [...new Set(pass.scopes.map(canonicalScope))];
-    const resolvedScope = scope ? canonicalScope(scope) : null;
-    if (resolvedScope && !scopes.includes(resolvedScope)) throw new RoleMemoryRefusal("CURATE_SCOPE", "scope does not belong to this pass");
-    return { scopes, resolvedScope, project: canonicalProject(resolvedScope && scopeProject(resolvedScope) || pass.project) };
+    const resolvedScope = canonicalScope(scope);
+    if (!scopes.includes(resolvedScope)) throw new RoleMemoryRefusal("CURATE_SCOPE", "scope does not belong to this pass");
+    return { resolvedScope, project: canonicalProject(scopeProject(resolvedScope) ?? pass.project) };
   });
-  if (resolvedScope) pipelineSelectionSource();
-  const attempts = resolvedScope ? await readHistoryProjection(db => historyAttemptCounts(db, project, now), { collections: ["pipelines", "pipelines_archive"], signal }) : {};
+  pipelineSelectionSource();
+  const attempts = await readHistoryProjection(db => historyAttemptCounts(db, project, now), { collections: ["pipelines", "pipelines_archive"], signal });
   const views = await curatorScopeViews(project, resolvedScope, now, signal);
   signal?.throwIfAborted();
   if (JSON.stringify(projectAliasSnapshot().aliases) !== JSON.stringify(aliases.aliases)) throw new StateSnapshotChangedError();
-  if (!resolvedScope) return withProjectAliasSnapshot(aliases, () => inventory(pass, scopes, views));
 
   const held = roleScopeReadMetadata(resolvedScope, pass.id);
   const rules = views[0]!;
@@ -122,39 +122,6 @@ async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined
     ? Buffer.from(JSON.stringify({ pass: pass.id, scope: resolvedScope, revision, order, offset: next })).toString("base64url") : null };
 }
 
-function inventory(pass: CuratorPass, scopes: string[], views: ScopeView[]) {
-  const byScope = new Map(views.map(view => [view.scope, view]));
-  const foreign = scopes.filter(scope => !byScope.has(scope));
-  const membership = new Map(scopeMembershipRows(foreign).map(row => [row.scope, row]));
-  const leftCounts = leftRuleCounts(foreign.filter(scope => membership.has(scope) || pass.budgetSweepCandidates?.[scope]?.length));
-  const collection = roleMemoryCollection();
-  const correctionCounts = new Map(views.map(s => [s.scope, s.active.filter(isPendingCorrection).length + s.left.filter(isPendingCorrection).length]));
-  const corrections = (key: string) => correctionCounts.get(key) ?? 0;
-  const ordered = scopes.slice().sort((a, b) => Number(corrections(b) > 0) - Number(corrections(a) > 0));
-  const rows = ordered.map(key => {
-    const held = byScope.get(key);
-    const row = membership.get(key);
-    const active = row?.active.flatMap(id => { const rule = collection?.get(`r:${id}`); return rule?.kind === "rule" ? [rule] : []; }) ?? [];
-    const revision = held?.revision ?? row?.revision ?? 0;
-    const mark = held?.curationCheckpoint ?? row?.curationCheckpoint;
-    const committed = mark?.revision === revision && (mark.pass === pass.id || pass.checkpoint?.[key] === revision);
-    return { scope: key, corrections: corrections(key), revision, chars: held?.chars ?? scopeChars(active), bound: ROLE_MEMORY_BOUND,
-      active: held?.active.length ?? active.length, left: held?.left.length ?? leftCounts.get(key) ?? 0,
-      ...(committed ? { committed: true } : {}) };
-  });
-  const last = (key: string) => (byScope.get(key) ?? membership.get(key))?.curationCheckpoint?.at ?? "";
-  const reviewScopes = rows.filter(row => !row.committed && (row.active || row.corrections || byScope.get(row.scope)?.left.some(rule => rule.reason === "budget")))
-    .sort((a, b) => Number(b.corrections > 0) - Number(a.corrections > 0)
-      || Number(b.chars > b.bound) - Number(a.chars > a.bound) || last(a.scope).localeCompare(last(b.scope)))
-    .slice(0, 4).map(row => row.scope);
-  return { pass: pass.id, reviewScopes, ...(pass.resumedFrom ? { resumedFrom: pass.resumedFrom } : {}),
-    ...(pass.decisionRecoveryCopies?.length ? { decisionRecoveryCopies: pass.decisionRecoveryCopies,
-      decisionRecoveryPairs: legacyDecisionPairs.filter(pair => pass.decisionRecoveryCopies!.includes(pair.copy)) } : {}),
-    ...(pass.budgetSweepCandidates ? { budgetSweep: Object.entries(pass.budgetSweepCandidates).map(([scope, ids]) => ({ scope, candidates: ids.length })) } : {}),
-    ...(roleMemoryEnabled() && pass.decisionEvidence?.length ? { decisions: { scope: "decisions", count: pass.decisionEvidence.length } } : {}),
-    ...(pass.importBatch ? { import: { candidates: pass.importBatch.candidates.length, scope: "imports" } } : {}), scopes: rows };
-}
-
 const staleScope = () => new RoleMemoryRefusal("CURATE_STALE", "scope or cursor changed; read it again");
 function readScopeCursor(cursor: string, pass: string, scope: string, revision: number): { offset: number; order: string } {
   try {
@@ -174,13 +141,13 @@ type ScopePageEntries = {
   reviewEnd: number;
 };
 type ScopePageMemo = ScopePageEntries & {
-  views: WeakRef<ScopeView[]>; scope: string; pass: WeakRef<CuratorPass>; memoryRevision: string | undefined;
+  views: WeakRef<ScopeView[]>; scope: string; pass: string; memoryRevision: string | undefined;
 };
 const pageOwner = globalThis as typeof globalThis & { __llvCuratorScopePage?: ScopePageMemo };
 function scopePageEntries(pass: CuratorPass, scope: string, views: ScopeView[], since: string, departuresSince: string): ScopePageEntries {
   const memoryRevision = roleMemoryCollection()?.signature();
   const cached = pageOwner.__llvCuratorScopePage;
-  if (cached?.views.deref() === views && cached.scope === scope && cached.pass.deref() === pass && cached.memoryRevision === memoryRevision) return cached;
+  if (cached?.views.deref() === views && cached.scope === scope && cached.pass === pass.id && cached.memoryRevision === memoryRevision) return cached;
 
   const rules = views[0]!;
   const candidates = new Set(pass.budgetSweepCandidates?.[scope]);
@@ -214,7 +181,7 @@ function scopePageEntries(pass: CuratorPass, scope: string, views: ScopeView[], 
   // while its frozen scope view is live, with a fixed serialized byte bound.
   delete pageOwner.__llvCuratorScopePage;
   if (Buffer.byteLength(JSON.stringify(value)) <= 8 * 1024 * 1024) {
-    pageOwner.__llvCuratorScopePage = { ...value, views: new WeakRef(views), scope, pass: new WeakRef(pass), memoryRevision };
+    pageOwner.__llvCuratorScopePage = { ...value, views: new WeakRef(views), scope, pass: pass.id, memoryRevision };
   }
   return value;
 }
