@@ -18723,11 +18723,14 @@ export async function patchPipeline(
   actor: PauseResumeActor | null = OPERATOR_PAUSE_RESUME_ACTOR,
   assertAuthority?: () => void,
   workspaceMemberId?: string,
+  /** False when a request was admitted without a capability or direct operator
+      proof. Only a lane held by its publication retry gate reads it. */
+  callerProven = true,
 ): Promise<PipelinePatchResult> {
   let before: BriefTextSnapshot | undefined;
   try {
     const result = await applyPipelinePatch(id, req, ports, actor, assertAuthority, workspaceMemberId,
-      pipeline => { before = briefTextSnapshot(pipeline); });
+      pipeline => { before = briefTextSnapshot(pipeline); }, callerProven);
     return result.pipeline ? withBriefWarnings(result, before ?? briefTextSnapshot(result.pipeline)) : result;
   } catch (error) {
     if (req.action !== "retry-stage" || !(error instanceof InterruptionJournalBusyError)) throw error;
@@ -18743,6 +18746,7 @@ async function applyPipelinePatch(
   assertAuthority?: () => void,
   workspaceMemberId?: string,
   observeText?: (pipeline: Pipeline) => void,
+  callerProven = true,
 ): Promise<PipelinePatchResult> {
   if (req.repeatReason !== undefined && (!repeatReasonSchema.safeParse(req.repeatReason).success || !["retry-stage", "resolve-decision"].includes(req.action)))
     return { error: "invalid repeatReason for this action", status: 400 };
@@ -18891,14 +18895,13 @@ async function applyPipelinePatch(
   }
 
   if (req.action === "publish") {
-    if (!actor || actor.kind === "agent" && !actor.conversationId) return { error: "publish requires an identified caller", status: 403 };
     const pipeline = findPipelineRecord(id);
     if (!pipeline) return { error: "pipeline not found", status: 404 };
     if (pipeline.delivery && !pipeline.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
     const deliveryError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
     if (deliveryError) return { error: deliveryError, status: 409 };
     if (pipeline.publicationRetryGate?.after) {
-      if (!mayAnswerPipelineDecision(pipeline, actor, "decision")) return { error: "publication retry requires a lane owner", status: 403 };
+      if (!callerProven || !mayAnswerPipelineDecision(pipeline, actor, "decision")) return { error: "publication retry requires a lane owner", status: 403 };
       if (!req.publicationRetryChallenge || req.publicationRetryChallenge !== publicationChallenge(pipeline)
         || req.acceptedSha !== pipeline.lastPassedCommit) return { error: retryRequired, status: 409 };
     }
@@ -18974,11 +18977,11 @@ async function applyPipelinePatch(
       if (ownerError) return { error: ownerError, status: 409 };
       const after = current.publicationRetryGate?.after;
       const challenge = req.publicationRetryChallenge;
-      if (after && !mayAnswerPipelineDecision(current, actor, "decision")) return { error: "publication retry requires a lane owner", status: 403 };
+      if (after && (!callerProven || !mayAnswerPipelineDecision(current, actor, "decision"))) return { error: "publication retry requires a lane owner", status: 403 };
       if (challenge !== publicationChallenge(current) || after && (!challenge || req.acceptedSha !== current.lastPassedCommit)) {
         return { error: retryRequired, status: 409 };
       }
-      const origin: PublicationOrigin = { source: "owner-action", actor, decisionId: crypto.randomUUID(),
+      const origin: PublicationOrigin = { source: "owner-action", actor: actor ?? { kind: "agent", role: null, conversationId: null }, decisionId: crypto.randomUUID(),
         ...(workspaceMemberId ? { memberId: workspaceMemberId } : {}),
         ...(after && challenge ? { retry: { after, challenge } } : {}) };
       if (movedHead) {

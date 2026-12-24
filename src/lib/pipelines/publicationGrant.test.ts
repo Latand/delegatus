@@ -2,6 +2,10 @@ import { expect, test, tickPipelines, savePipelines, rawPatchPipeline } from "./
 import { current, fixture, isolatePublicationGit } from "./publicationRecovery.fixture";
 import { publicationChallenge } from "./publicationGrant";
 import { publishPipelineBranch } from "./git";
+import { NextRequest } from "next/server";
+import { soloBrowserSession } from "@/lib/agent/operatorSession";
+import { internalServiceHeaders } from "@/lib/agent/operatorAuthority";
+import { PATCH } from "@/app/api/pipelines/[id]/route";
 
 isolatePublicationGit();
 
@@ -99,5 +103,40 @@ test.each(["ordinary", "owner", "revoked", "during", "refused again"] as const)(
     }
     expect(pushes).toBe(2);
     expect(await f.git(f.remote, "rev-parse", failed.delivery!.target.branch)).toBe(sha);
+  } finally { f.close(); }
+}, 30_000);
+
+test("a held retry stays held for an admitted caller without a capability or direct operator proof", async () => {
+  const f = await fixture(undefined, undefined, true);
+  try {
+    const sha = await f.commit("Accepted change");
+    const { ports } = f.h;
+    ports.now = () => "2026-11-06T10:00:00.000Z";
+    let pushes = 0;
+    ports.exec = async (command, args, ...rest) => {
+      if (command !== "git" || args[0] !== "push") return f.execute(command, args, ...rest);
+      pushes++;
+      return { code: 75, stdout: "", stderr: "pre-push: touched tests\ntouched-tests: no verdict: head: test run exceeded its 15 minute budget; 58 of 70 files completed; nothing was judged\npre-push: touched tests: failed (75)" };
+    };
+    await f.finish();
+    ports.now = () => "2026-11-06T10:02:00.000Z";
+    await tickPipelines([], ports);
+    const held = current();
+    expect(held.publicationRetryGate?.after).toBe(held.delivery!.operation!.id);
+    const publicationRetryChallenge = publicationChallenge(held);
+    expect(publicationRetryChallenge).toBeTruthy();
+    const publish = (headers: Record<string, string>) => PATCH(new NextRequest(`http://127.0.0.1/api/pipelines/${held.id}`, {
+      method: "PATCH", headers: { host: "127.0.0.1", ...headers },
+      body: JSON.stringify({ action: "publish", acceptedSha: sha, publicationRetryChallenge }),
+    }), { params: Promise.resolve({ id: held.id }) });
+    for (const headers of [{}, internalServiceHeaders("mcp")]) {
+      expect((await publish(headers)).status).toBe(403);
+      expect(current().publicationRetryGate).toEqual(held.publicationRetryGate);
+      expect(current().delivery!.operation).toEqual(held.delivery!.operation);
+    }
+    const proven = await publish({ cookie: `llv_operator=${soloBrowserSession()}` });
+    expect(proven.status, await proven.text()).toBe(200);
+    expect(current().delivery!.operation).toMatchObject({ state: "pending", origin: { source: "owner-action", actor: { kind: "operator" } } });
+    expect(pushes).toBe(1);
   } finally { f.close(); }
 }, 30_000);

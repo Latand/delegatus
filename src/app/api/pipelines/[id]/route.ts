@@ -131,7 +131,9 @@ async function workspacePATCH(
     if (!authority.ok) return NextResponse.json({ error: authority.error }, { status: authority.status });
   }
   try {
-    // A gated retry also requires an authenticated decision maker.
+    // publish passes the admitted caller; the engine decides what it may accept.
+    // Admission alone names a capability-free local caller the operator, so the
+    // engine also learns whether that is proven: a held publication retry needs it.
     // An omitted capability proves no operator waiver. Capabilities were
     // authenticated above; a capability-free skip needs direct user authority.
     let skipActor = body.action === "skip-stage" && !req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER) && !directOperatorActivityAuthority(req).ok ? null : admission.actor;
@@ -146,10 +148,11 @@ async function workspacePATCH(
     }
     const actor = body.action === "skip-stage" ? skipActor
       : body.action === "resolve-decision" || body.action === "retry-stage" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
+      || body.action === "publish"
       ? admission.actor
-      : body.action === "publish" ? (req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER) || directOperatorActivityAuthority(req).ok ? admission.actor : null)
       : undefined;
-    const result = await patchPipeline(id, body, undefined, actor, undefined, human.kind === "member" ? human.memberId : undefined);
+    const callerProven = Boolean(req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER)) || directOperatorActivityAuthority(req).ok;
+    const result = await patchPipeline(id, body, undefined, actor, undefined, human.kind === "member" ? human.memberId : undefined, callerProven);
     if (!result.pipeline) return NextResponse.json({
       error: result.error ?? "could not update pipeline",
       /* A malformed guard names its field without a code: each travels on its own. */
