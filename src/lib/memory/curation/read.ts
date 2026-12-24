@@ -18,6 +18,7 @@ import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { readDecisionEvidence } from "./decisionEvidence";
 import { recordDecisionEvidenceRead, type CuratorPass } from "./store";
 import { readabilityHint } from "./readability";
+import { checksByScope, checksFor, recordChecksRead } from "./checks";
 import { waitForStateLock } from "@/lib/state/lockWait";
 
 const PAGE_BYTES = 24_000;
@@ -117,6 +118,7 @@ async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined
     }
     page.push(entry); bytes += size;
   }
+  await recordChecksRead(pass.id, page, signal);
   const next = offset + page.length;
   return { ...meta, rules: page, reviewComplete: next >= reviewEnd, cursor: next < entries.length
     ? Buffer.from(JSON.stringify({ pass: pass.id, scope: resolvedScope, revision, order, offset: next })).toString("base64url") : null };
@@ -130,21 +132,23 @@ function inventory(pass: CuratorPass, scopes: string[], views: ScopeView[]) {
   const collection = roleMemoryCollection();
   const correctionCounts = new Map(views.map(s => [s.scope, s.active.filter(isPendingCorrection).length + s.left.filter(isPendingCorrection).length]));
   const corrections = (key: string) => correctionCounts.get(key) ?? 0;
-  const ordered = scopes.slice().sort((a, b) => Number(corrections(b) > 0) - Number(corrections(a) > 0));
+  const checks = checksByScope(pass, scopes), marked = (key: string) => checks.has(key);
+  const ordered = scopes.slice().sort((a, b) => Number(marked(b)) - Number(marked(a)) || Number(corrections(b) > 0) - Number(corrections(a) > 0));
   const rows = ordered.map(key => {
     const held = byScope.get(key);
     const row = membership.get(key);
     const active = row?.active.flatMap(id => { const rule = collection?.get(`r:${id}`); return rule?.kind === "rule" ? [rule] : []; }) ?? [];
     const revision = held?.revision ?? row?.revision ?? 0;
     const mark = held?.curationCheckpoint ?? row?.curationCheckpoint;
-    const committed = mark?.revision === revision && (mark.pass === pass.id || pass.checkpoint?.[key] === revision);
+    // A mark this pass has not read reopens the scope: a report moves no revision.
+    const committed = mark?.revision === revision && !checks.get(key)?.unread && (mark.pass === pass.id || pass.checkpoint?.[key] === revision);
     return { scope: key, corrections: corrections(key), revision, chars: held?.chars ?? scopeChars(active), bound: ROLE_MEMORY_BOUND,
       active: held?.active.length ?? active.length, left: held?.left.length ?? leftCounts.get(key) ?? 0,
-      ...(committed ? { committed: true } : {}) };
+      ...(marked(key) ? { worthACheck: checks.get(key)!.count } : {}), ...(committed ? { committed: true } : {}) };
   });
   const last = (key: string) => (byScope.get(key) ?? membership.get(key))?.curationCheckpoint?.at ?? "";
   const reviewScopes = rows.filter(row => !row.committed && (row.active || row.corrections || byScope.get(row.scope)?.left.some(rule => rule.reason === "budget")))
-    .sort((a, b) => Number(b.corrections > 0) - Number(a.corrections > 0)
+    .sort((a, b) => Number(marked(b.scope)) - Number(marked(a.scope)) || Number(b.corrections > 0) - Number(a.corrections > 0)
       || Number(b.chars > b.bound) - Number(a.chars > a.bound) || last(a.scope).localeCompare(last(b.scope)))
     .slice(0, 4).map(row => row.scope);
   return { pass: pass.id, reviewScopes, ...(pass.resumedFrom ? { resumedFrom: pass.resumedFrom } : {}),
@@ -192,11 +196,12 @@ function scopePageEntries(pass: CuratorPass, scope: string, views: ScopeView[], 
   const window = 32;
   const start = ((rules.curationCheckpoint?.archiveRound ?? 0) % Math.max(1, Math.ceil(optional.length / window))) * window;
   const reviewEnd = rules.active.length + required.length + Math.min(window, optional.length - start);
+  const checks = checksFor(rules.active.map(rule => rule.id));
   const local = [
-    ...rules.active.slice().reverse().map(({ versions, ...rule }) => ({ kind: "active", ...rule, newSincePass: !!rule.awaitingCuration || rule.changedAt > since, versionCount: versions?.length ?? 0, earlierText: versions?.at(-1) })),
+    ...rules.active.slice().reverse().map(({ versions, ...rule }) => ({ kind: "active", ...rule, ...(checks.has(rule.id) ? { worthACheck: checks.get(rule.id) } : {}), newSincePass: !!rule.awaitingCuration || rule.changedAt > since, versionCount: versions?.length ?? 0, earlierText: versions?.at(-1) })),
     ...[...required, ...optional.slice(start), ...optional.slice(0, start)]
       .map(({ versions, ...rule }) => ({ kind: "left", ...rule, ...(candidates.has(rule.id) ? { sweepCandidate: true } : {}), newSincePass: rule.changedAt > departuresSince, versionCount: versions?.length ?? 0 })),
-  ].sort((a, b) => Number(isPendingCorrection(b)) - Number(isPendingCorrection(a)));
+  ].sort((a, b) => Number(checks.has(b.id)) - Number(checks.has(a.id)) || Number(isPendingCorrection(b)) - Number(isPendingCorrection(a)));
   for (const entry of local) {
     if (entry.mergedFrom && entry.mergedFrom.length > 16) {
       Object.assign(entry, { mergedFromCount: entry.mergedFrom.length, mergedFrom: entry.mergedFrom.slice(-16) });

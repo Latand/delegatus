@@ -835,6 +835,30 @@ known-values file. The pass row counts the call in its own collection
 afterwards; the history entries in `role_memory` are the record a revert
 reads.
 
+**Rules worth a check, 2026-12-24.** A rule in use is marked for two reasons:
+its wording may hold private data (its `hints`), or an agent reported that the
+rule misled it. `src/lib/memory/ruleMarks.ts` decides this for the rules window
+and the curator alike. No person has to settle a mark; the curator does
+(`curation/checks.ts`).
+
+- The inventory gives `worthACheck`, the number of marked rules, on a scope and
+  puts marked scopes first in `reviewScopes`. A scope's page puts marked rules
+  first, each with `worthACheck` (`reasons`, `at`, `misled`). The page size, the
+  number of scopes and the pass's time stay as they were.
+- `apply` takes `keep: [{ id, note }]` for a rule that is right as it stands.
+  Any other edit of the rule is a decision too: `reword` when its text changed,
+  `remove` when it left. The note becomes the reason. The rule stores `check`
+  (`at`, `through`, `pass`, `decision`, `why`) in the same transaction.
+- A decision settles only the mark that this pass read, which the pass keeps in
+  `checksRead`. A report that comes later is a new mark, and it reopens a scope
+  that the pass had committed. A new wording with a private data hint is a new
+  mark as well.
+- A marked rule that the pass leaves without a decision keeps its mark and leads
+  the next pass.
+- Rules the operator accepted or returned keep their protection. `keep` settles
+  their mark, and the refusals of a rewrite or an archive stay.
+- Undoing the pass takes its decisions back, so the marks return.
+
 **Revert a pass**, `revertCuratorPass(passId)`, for the operator (slice C's
 control): every rule the pass changed and nothing has changed since (its
 `changedAt` still equals the call's time) gets its `prior` fields back and,

@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { curationNextAt } from "@/lib/memory/curation/store";
 import { readRoleMemoryPanel, ROLE_MEMORY_RULE_ID, ROLE_PANEL_RULE_IDS, RolePanelInputError } from "@/lib/memory/rolePanel";
+import { RULE_SEARCH_CHARS, type RuleListQuery } from "@/lib/memory/rulePanelLists";
 import { deleteRule, restoreRule, revertRule, RoleMemoryRefusal } from "@/lib/memory/roleStore";
 import type { RoleMemoryRule } from "@/lib/memory/roleTypes";
 import { runPrivacyWork } from "@/lib/links/taskPageWorker";
@@ -18,21 +19,40 @@ const changed = ({ id, state, changedAt }: RoleMemoryRule) => Response.json({ ru
 /* What stopped a read. Errors that carry a code can name a file in their text, so the code speaks for them. */
 const failureReason = (error: unknown) => error instanceof Error
   ? "code" in error && typeof error.code === "string" ? error.code : error.message : "unknown";
+const PASS_ID = /^curate_[0-9a-f]{24}$/;
+/* The options of a `rules` read, or null when one is unknown or two do not go together. */
+function ruleListQuery(params: URLSearchParams, scope: string): RuleListQuery | null {
+  const list = params.get("list") ?? "active", order = params.get("order") ?? (list === "removed" ? "left" : "oldest");
+  const only = params.get("only") ?? undefined, search = params.get("q")?.trim() || undefined;
+  if (list !== "active" && list !== "removed" || order !== "oldest" && order !== "newest" && !(order === "left" && list === "removed")
+    || only !== undefined && !(list === "active" && (only === "new" || only === "reworded" || only === "marked"))
+    || search !== undefined && (search.length > RULE_SEARCH_CHARS || search.includes("\0"))) return null;
+  return { list, order, ...(only ? { only } : {}), ...(scope ? { scope } : {}), ...(search ? { search } : {}) };
+}
 export async function GET(request: NextRequest) {
   const params = request.nextUrl.searchParams;
   const project = params.get("project");
   const kind = params.get("panel");
-  const target = params.get("target") ?? "";
+  let target = params.get("target") ?? "";
   const cursor = params.get("cursor") ?? "";
   const scoped = kind === "active" || kind === "left";
   const byRule = kind === "versions" || kind === "rule";
   if (!project?.trim() || project.length > 256 || project.includes("\0") || target.length > 512 || target.includes("\0")
     || cursor.length > 2048 || !/^[A-Za-z0-9_-]*$/.test(cursor)
-    || !(kind === "overview" || kind === "passes" || kind === "schedule" || scoped || byRule)
-    || (scoped || byRule) !== Boolean(target) || (kind === "versions" && !ROLE_MEMORY_RULE_ID.test(target))
+    || !(kind === "overview" || kind === "passes" || kind === "schedule" || kind === "rules" || kind === "changes" || kind === "run" || scoped || byRule)
+    || (kind !== "rules" && (scoped || byRule || kind === "run") !== Boolean(target)) || (kind === "run" && !PASS_ID.test(target)) || (kind === "versions" && !ROLE_MEMORY_RULE_ID.test(target))
     || (kind === "rule" && !(target.split(",").length <= ROLE_PANEL_RULE_IDS && target.split(",").every(id => ROLE_MEMORY_RULE_ID.test(id))))
     || ((kind === "rule" || kind === "schedule") && cursor)) {
     return Response.json({}, { status: 400, ...NO_STORE });
+  }
+  if (kind === "rules") {
+    const wanted = ruleListQuery(params, target);
+    if (!wanted) return Response.json({}, { status: 400, ...NO_STORE });
+    target = JSON.stringify(wanted);
+  }
+  if (kind === "changes") {
+    target = params.get("only") ?? "";
+    if (!["", "added", "reworded", "removed"].includes(target)) return Response.json({}, { status: 400, ...NO_STORE });
   }
   try {
     // The next pass depends on the scope histories. Its reader yields between
@@ -54,7 +74,7 @@ export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
     if (typeof body.project !== "string" || !body.project.trim() || body.project.length > 256
-      || typeof body.ruleId !== "string" || (body.action === "revert-pass" ? !/^curate_[0-9a-f]{24}$/.test(body.ruleId) : !ROLE_MEMORY_RULE_ID.test(body.ruleId)) || !["delete", "restore", "revert", "revert-pass"].includes(body.action)) return Response.json({}, { status: 400 });
+      || typeof body.ruleId !== "string" || (body.action === "revert-pass" ? !PASS_ID.test(body.ruleId) : !ROLE_MEMORY_RULE_ID.test(body.ruleId)) || !["delete", "restore", "revert", "revert-pass"].includes(body.action)) return Response.json({}, { status: 400 });
     if (body.action === "delete") return changed(deleteRule(body.ruleId));
     if (body.action === "restore") return changed(restoreRule(body.ruleId));
     if (body.action === "revert") return changed(revertRule(body.ruleId));

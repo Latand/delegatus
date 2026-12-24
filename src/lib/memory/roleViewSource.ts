@@ -528,6 +528,9 @@ export function ruleUsageCounts(ids: readonly string[]): Record<string, { applie
   return result;
 }
 
+/** The narrow rule facts (ruleFactsSchema.ts), on the connection that never holds a history cursor. */
+export const ruleFactsDatabase = () => reader("__llvCurationVersionReader");
+
 /** Status retains membership, a counted lesson total and compact pass receipts.
  * Retained source history and Undo never enter the cache.
  * A claim changes the counting boundary; a rule edit leaves these inputs intact. */

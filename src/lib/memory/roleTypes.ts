@@ -185,6 +185,26 @@ export interface RoleMemoryRule {
   problem?: ProblemInput;
   problemEpisode?: string;
   problemDeliveredAt?: string;
+  /** The curator's last decision on a mark of this rule (ruleMarks.ts). */
+  check?: RuleCheck;
+}
+
+export type CheckDecision = "keep" | "reword" | "remove";
+export interface RuleCheck {
+  at: string;
+  /** Reports up to this time were in front of the curator; a later one is a new mark. */
+  through: string;
+  pass: string;
+  decision: CheckDecision;
+  /** One line. */
+  why: string;
+}
+/** Why a rule in use is worth a check. The curator settles it, never a person. */
+export interface RuleMark {
+  reasons: ("private" | "misled")[];
+  at: string;
+  /** Reports since the last decision. */
+  misled?: number;
 }
 
 export interface ProblemInput {
@@ -263,6 +283,8 @@ export interface LessonRequestRow {
   /** Self-reported use, validated against this attempt's delivery ledger. */
   applied?: string[];
   misled?: string[];
+  /** When the agent gave them; `at` is when it was asked. */
+  usageAt?: string;
   rewrote?: string;
   problem?: ProblemInput;
   problemDeliveredAt?: string;
@@ -311,6 +333,7 @@ export interface RuleView {
   mergedFrom?: string[];
   movedFrom?: string;
   splitFrom?: string;
+  check?: Pick<RuleCheck, "at" | "decision" | "why">;
   versions?: { id: string; rule: string; why: string; hints: RulePrivacyHint[]; createdAt: string; decisionAuthor?: DecisionAuthor; revisedBy?: RuleRevisionView }[];
 }
 

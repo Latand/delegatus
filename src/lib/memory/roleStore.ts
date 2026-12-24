@@ -500,6 +500,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       if ([...applied, ...misled].some(id => !delivered.has(id))) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "applied and misled must name rules this attempt actually received");
       if (input.applied !== undefined) request.applied = [...applied];
       if (input.misled !== undefined) request.misled = [...misled];
+      request.usageAt = now;
     }
     const policyFor = (scope: string) => ({
       get canCurate() { return basePolicy.forScope(scope).canCurate; },
@@ -833,6 +834,7 @@ export function ruleViewDetails(row: RoleMemoryRule, now: number): RuleView {
     ...(row.keptByOperatorAt ? { keptByOperatorAt: row.keptByOperatorAt } : {}),
     ...(row.note ? { note: row.note } : {}), ...(row.where ? { where: row.where } : {}), ...(row.against ? { against: row.against } : {}),
     ...(row.movedFrom ? { movedFrom: row.movedFrom } : {}), ...(row.splitFrom ? { splitFrom: row.splitFrom } : {}),
+    ...(row.check ? { check: { at: row.check.at, decision: row.check.decision, why: row.check.why } } : {}),
   };
 }
 

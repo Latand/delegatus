@@ -17,6 +17,7 @@ import { taskIdentifier } from "../roleStage";
 import { assertGenericRule, problemInput } from "../roleProblems";
 import { canonicalScope, joinMovedScopes, newRuleId, refreshLessonKnownValues, lessonKnownValuesFile, roleMemoryCollection, recoverCuratorWording, RoleMemoryRefusal, versionedRule, rulePrivacyHints } from "../roleStore";
 import { decisionRuleSource, LEGATUS_SCOPE } from "./decisionEvidence";
+import { settleChecks } from "./checks";
 import { scopeKind, scopeProject, scopeRole, isCrossProjectRoleScope } from "../roleScopes";
 import { lessonText, lessonTextLength, ROLE_MEMORY_BOUND, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type CuratorReason, type RoleMemoryRule, type RoleMemoryRow, type RoleMemoryScopeRow, type ProblemInput } from "../roleTypes";
 import { claimedDecisionCopy, patchPass, readPass, readPassAuthority, passIsLive, curationCollection, curationOperationId, validCurationOperation, type CurationOperation, type CuratorPass } from "./store";
@@ -34,6 +35,8 @@ export interface CurationApply {
   defer?: { candidate: string; occurrences: string[] }[];
   adoptDecision?: { evidence: string; quote?: string; to: string; rule: string; why: string; note: string }[];
   restore?: string[];
+  /** A marked rule that is right as it stands, with the reason. */
+  keep?: { id: string; note: string }[];
   problem?: (ProblemInput & { id: string; note: string })[];
 }
 /** Supplied by the production binding, never decoded from tool arguments. */
@@ -247,7 +250,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
             row.revisedBy = row.wordingRevision = { by: "curator", at: now };
           }
           // A new part has left nothing yet: the source's departures stay the source's.
-          delete row.keptByOperatorAt; delete row.versionOf; delete row.departures;
+          delete row.keptByOperatorAt; delete row.versionOf; delete row.departures; delete row.check;
           created.set(id, row); work.set(id, row); placeholders[`split:${item.id}:${index}`] = id;
         }
       });
@@ -367,6 +370,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         if (rule.against === id || against?.kind !== "rule" || against.versionOf || against.state !== "active" || !allowedScopes.has(canonicalScope(against.scope))) refuse("CURATE_INVALID", "against must name a rule active after this call");
       }
     }
+    settleChecks({ pass: fresh, keep: input.keep, now, before, work, note, refuse });
     // Rank is a change too; keep its prior metadata without manufacturing a text version.
     const prior = new Map<string, { id: string; version: string | null; fields: Omit<RoleMemoryRule, "rule" | "why" | "hints"> }>();
     for (const [id, row] of before) {

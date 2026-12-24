@@ -44,6 +44,8 @@ export interface CuratorPass extends CuratorPassView {
   decisionEvidence?: DecisionEvidenceRef[];
   decisionEvidenceHasMore?: boolean;
   decisionReadIds?: string[];
+  /** Marked rules whose page this pass read, with the time of the mark it was shown (checks.ts). */
+  checksRead?: Record<string, string>;
   decisionArchiveSweep?: true;
   decisionRecoveryCopies?: string[];
   budgetSweepCandidates?: Record<string, string[]>;

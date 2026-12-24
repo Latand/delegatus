@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 
 const memoryRows = (prefix: string) => `${prefix}collection='role_memory'`;
-const scopeRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 's:' AND ${prefix}row_key < 's;'`;
-const ruleRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 'r:' AND ${prefix}row_key < 'r;'`;
-const requestRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 'q:' AND ${prefix}row_key < 'q;'`;
+export const scopeRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 's:' AND ${prefix}row_key < 's;'`;
+export const ruleRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 'r:' AND ${prefix}row_key < 'r;'`;
+export const requestRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 'q:' AND ${prefix}row_key < 'q;'`;
 export const leftScope = "json_extract(value_json, '$.scope')";
 export const ruleChangedAt = "coalesce(json_extract(value_json, '$.changedAt'), '')";
 export const leftRules = `${ruleRows()} AND json_valid(value_json) AND json_extract(value_json, '$.kind')='rule'
@@ -13,7 +13,7 @@ export const passClaimedAt = "coalesce(json_extract(value_json, '$.claimedAt'), 
 export const passRows = `collection='role_memory_curation' AND row_key >= 'r:' AND row_key < 'r;' AND json_valid(value_json)
   AND json_extract(value_json, '$.kind')='pass'`;
 
-const validJson = (prefix: string) => `CASE WHEN json_valid(${prefix}value_json) THEN ${prefix}value_json END`;
+export const validJson = (prefix: string) => `CASE WHEN json_valid(${prefix}value_json) THEN ${prefix}value_json END`;
 const scopes = (prefix: string, from = "") => `INSERT INTO role_memory_panel_scopes
   SELECT ${prefix}row_key, ${prefix}row_revision,
     json_extract(${validJson(prefix)}, '$.revision'), json_array_length(${validJson(prefix)}, '$.active'),
