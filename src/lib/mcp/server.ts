@@ -5070,6 +5070,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   send_message: z.object({
     clientRequestId: clientRequestIdSchema,
+    urgent: z.boolean().optional().describe("Project seat only. For a stop or urgent instruction, request delivery during the current turn at the next supported boundary. Otherwise the message waits for the next turn."),
     conversationId: z.string().optional(),
     transcriptPath: z.string().optional(),
     text: z.string().min(1),

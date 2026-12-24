@@ -2080,6 +2080,7 @@ async function sendMessage(
       text: message,
       images: [],
       policy: "steer-or-queue",
+      ...(args.urgent === true && !orchestratorRelayProject ? { urgent: true } : {}),
       /* #1117: an MCP send is inter-agent traffic by definition; the sender role
          is the server's own caller attribution, so the feed can say WHO relayed. */
       origin: mcpSenderOrigin(dependencies),
@@ -2087,7 +2088,7 @@ async function sendMessage(
       ...(orchestratorRelayProject && context?.binding?.sendPayload?.requesterRequestId
         ? { requesterRequestId: context.binding.sendPayload.requesterRequestId } : {}),
     };
-    outcome = await withNativeRelayHandoff(body, nativeOrchestratorRelayCaller(!orchestratorRelayProject),
+    outcome = await withNativeRelayHandoff(body, nativeOrchestratorRelayCaller(!orchestratorRelayProject && args.urgent !== true),
       headers => dispatchControl(control)(orchestratorRelayProject ? "/api/orchestrator/message" : "/api/conversation-host", body,
         { ...callerCapabilityHeaders(), ...headers }));
   } catch (error) {
@@ -2130,7 +2131,11 @@ async function sendMessage(
     settled: settledOutcome === "delivered",
     deliveryConfirmed: settledOutcome === "delivered",
     ...(settledOutcome !== "delivered" ? {
-      notice: typeof outcome.detail === "string" ? outcome.detail : "Accepted for delivery; arrival is unconfirmed.",
+      notice: args.urgent === true && !orchestratorRelayProject
+        ? (outcome.waitReason === "awaiting-turn" || !["codex", "claude"].includes(conversation?.engine ?? "")
+          ? "Accepted. The message will wait for the next turn. Arrival is unconfirmed."
+          : "Urgent delivery requested. If the running turn cannot accept input, the message will wait for the next turn. Arrival is unconfirmed.")
+        : typeof outcome.detail === "string" ? outcome.detail : "Accepted for delivery; arrival is unconfirmed.",
       ...(typeof outcome.waitReason === "string" ? { waitReason: outcome.waitReason } : {}),
       ...(typeof outcome.deadlineAt === "string" ? { deadlineAt: outcome.deadlineAt } : {}),
     } : {}),

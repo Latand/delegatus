@@ -211,6 +211,10 @@ import { pipelineStageRuntimeProfile, type PipelineStageRuntimeProfile } from ".
 import { pipelineValidationError, type PipelineValidationViolation } from "./validation";
 import { firstRunsElsewhere, TASK_RUNS_ELSEWHERE } from "@/lib/links/linked";
 import { parkedCodexRefusal, parkedProviderError, pipelineAttemptMayBeWorking, pipelineAttemptReleased, pipelineHostHasLiveWork, pipelinePublicationHoldsHost, providerRecoveryTurnMatches, stageLaunchMatches } from "./hostRetirement";
+import { procBackend } from "@/lib/proc";
+import { verifiedSignalDomainProcesses } from "@/lib/runtime/agentSignalSandbox";
+import { branchSharesRootHost } from "@/lib/conversation/branchControl";
+import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "@/lib/runtime/agentScope";
 import { recordedAttemptReceipts, recordedHostHeld } from "@/lib/recordedChecks/store";
 import { recordedReportReceipts } from "@/lib/recordedChecks/reportGate";
 import { pipelineRecordRevalidator } from "./revalidation";
@@ -451,7 +455,7 @@ export interface PipelinePorts {
   paneAgentAlive(paneId: string): Promise<boolean>;
   /** Terminates the host that owns a stage attempt's agent. `not-running` means
       no host was resident, so a close can tell an idle lane from one it stopped. */
-  stopStageAgent(target: PipelineStageHostRef, options?: { onlyIfIdle?: true; operationId?: string; automatic?: true; recordedIdentity?: true; eligible?: () => boolean;
+  stopStageAgent(target: PipelineStageHostRef, options?: { onlyIfIdle?: true; operationId?: string; automatic?: true; pause?: true; recordedIdentity?: true; eligible?: () => boolean;
     requireIdleEvidence?: true;
     expectedSessionId?: string;
     providerRecovery?: import("@/lib/runtime/contracts").RuntimeProviderRecoveryRef;
@@ -1233,6 +1237,8 @@ function idleStopHadNoEffect(receipt: RuntimeOperationResult | null | undefined,
 }
 
 export type StageStopProbes = {
+  pause?: true;
+  eligible?: () => boolean;
   operationId?: string;
   automatic?: true;
   onlyIfIdle?: import("@/lib/runtime/contracts").RuntimeIdleKillFence;
@@ -1296,7 +1302,7 @@ type StageHostProbe = {
   transcriptPath: string;
   /** The conversation's current generation: the one registry row a stop may act on. */
   key: SessionKey;
-  resident(): boolean;
+  resident(includeScope?: boolean): boolean;
   entryPresent(): boolean;
   launchMatches(launchId: string): boolean;
   stopIdentities(): ProcessIdentity[];
@@ -1421,16 +1427,15 @@ async function stageHostProbe(target: PipelineStageHostRef): Promise<StageHostPr
     conversationId: conversation.id,
     transcriptPath: generation.path,
     key: { engine: conversation.engine, sessionId: generation.id },
-    entryPresent: () => Boolean(registry.readOnlySnapshot().entries[sessionKey]),
+    entryPresent: () => Boolean(registry.hostEntry(sessionKey)),
     launchMatches: launchId => {
-      const snapshot = registry.readOnlySnapshot();
-      const current = snapshot.conversations[conversation.id]?.generations.at(-1);
+      const current = registry.conversation(conversation.id)?.generations.at(-1);
       return current?.id === generation.id && current.path === generation.path
         && stageLaunchMatches({ conversationId: conversation.id, sessionId: generation.id, engine: conversation.engine, agentPath: generation.path },
-          launchId, snapshot.entries[sessionKey], snapshot.receipts[launchId]);
+          launchId, registry.hostEntry(sessionKey) ?? undefined, registry.spawnReceipt(launchId) ?? undefined);
     },
     stopIdentities: () => {
-      const entry = registry.readOnlySnapshot().entries[sessionKey];
+      const entry = registry.hostEntry(sessionKey);
       const host = entry?.structuredHost;
       const domain = host?.signalDomain;
       return [host?.process, host?.exitProcess, entry?.hostExitProcess, domain?.monitor, domain?.bubblewrap, domain?.init, domain?.native]
@@ -1447,10 +1452,10 @@ async function stageHostProbe(target: PipelineStageHostRef): Promise<StageHostPr
        generation that ends in between leaves the agent writing under a
        terminal row. Reading that row as "not running" let a replacement start
        beside it (#2790). */
-    resident: () => {
-      const entry = registry.readOnlySnapshot().entries[sessionKey];
+    resident: (includeScope) => {
+      const entry = registry.hostEntry(sessionKey);
       if (!entry) return false;
-      if (engineProcessMayRun(entry)) return true;
+      if (engineProcessMayRun(entry) || includeScope && recordedAgentScope(entry.structuredHost)) return true;
       /* A host stop captures its child's tree before the first signal, and a
          tool that left the group outlives the engine. Until each captured
          process is proven gone, the agent is still at work in the worktree. */
@@ -1459,13 +1464,13 @@ async function stageHostProbe(target: PipelineStageHostRef): Promise<StageHostPr
       return Boolean(entry.host);
     },
     orphaned: () => {
-      const entry = registry.readOnlySnapshot().entries[sessionKey];
+      const entry = registry.hostEntry(sessionKey);
       if (!entry) return false;
       if (engineProcessMayRun(entry)) return entry.status === "dead" || entry.status === "unhosted";
       return capturedTreeMayRun(entry);
     },
     onlyRecordedSurvivorsRun: (recorded) => {
-      const entry = registry.readOnlySnapshot().entries[sessionKey];
+      const entry = registry.hostEntry(sessionKey);
       if (!entry || entry.host || engineProcessMayRun(entry)) return false;
       const known = new Set(recorded.map(identity => `${identity.pid}:${identity.startIdentity}`));
       return (entry.structuredTerminationSurvivors ?? []).filter(identity => processIdentityMayRun(identity))
@@ -1571,6 +1576,69 @@ async function stopReleasedStageScopes(probe: StageHostProbe, probes: StageStopP
   return stopped.length ? { outcome: "stopped", detail: `ended what the exited host left running: ${stopped.join(", ")}` } : { outcome: "not-running" };
 }
 
+/** Pause cannot wait behind a send that needs the current turn to end.
+ * Capture the tool tree before the host can exit, then use the identity
+ * ladder directly. No late journal kill can reach a resumed writer. */
+async function stopPausedHost(target: PipelineStageHostRef, probe: StageHostProbe, probes: StageStopProbes): Promise<PipelineStageStopResult> {
+  const registry = agentRegistry();
+  const entry = registry.hostEntry(probe.key);
+  const root = recordedScopeProcess(entry?.structuredHost);
+  const scope = recordedAgentScope(entry?.structuredHost);
+  const domain = entry?.structuredHost?.signalDomain;
+  if (!entry || !root || !target.launchId || domain && !sameRecordedProcessIdentity(domain.native, root)) {
+    return { outcome: "failed", error: "paused stage host identity is unavailable" };
+  }
+  const signal = stageStopSignal(probes);
+  let capture: StructuredTerminationCapture | null = null;
+  let stopping = false;
+  const guard = () => {
+    const row = registry.hostEntry(probe.key);
+    const current = recordedScopeProcess(row?.structuredHost);
+    if (signal?.aborted || probes.eligible?.() === false || !target.launchId || !probe.launchMatches(target.launchId)
+      || probe.conversationId !== target.conversationId || probe.transcriptPath !== target.agentPath
+      || !row || row.claimEpoch !== entry.claimEpoch
+      || capture && row.structuredTerminationCaptureId !== capture.captureId
+      || row.claimOwner !== entry.claimOwner && !(stopping && capture && row.claimOwner === null)
+      || JSON.stringify(row.structuredHost?.signalDomain) !== JSON.stringify(domain)
+      || row.structuredHost?.writerClaimEpoch !== entry.structuredHost?.writerClaimEpoch
+      || !current || !sameRecordedProcessIdentity(root, current)
+      || !sameAgentScope(recordedAgentScope(row.structuredHost), scope)
+      || branchSharesRootHost(registry, registry.conversation(probe.conversationId))) {
+      return { status: 409 as const, error: "paused stage host ownership changed or could not be verified" };
+    }
+    return null;
+  };
+  const refusal = guard();
+  if (refusal) return { outcome: "failed", error: refusal.error };
+  if (recordedHostHeld(probe.conversationId)) {
+    const { cancelRecordedHost } = await import("@/lib/recordedChecks/service");
+    await cancelRecordedHost(probe.conversationId, { launch: target.launchId, host: root, guard });
+    // The existing recorder owns cleanup. Its terminal receipt releases
+    // the same host fence used by the signal ladder below.
+    if (recordedHostHeld(probe.conversationId)) return { outcome: "deferred", detail: "waiting for recorded check cancellation" };
+  }
+  // The domain init owns reparented and namespace-entering tools, including
+  // gate services that are no longer descendants of the native process.
+  const members = domain ? verifiedSignalDomainProcesses(domain) : [];
+  if (!members) return { outcome: "failed", error: "paused stage signal domain could not be verified" };
+  return stopStageHostByRecordedIdentity(target, probe, {
+    ...probes.termination, fenceWaitMs: 750,
+    scope, retainedSurvivors: [...entry.structuredTerminationSurvivors ?? [], ...members],
+    registryCustody: { claimEpoch: entry.claimEpoch, claimOwner: entry.claimOwner,
+      writerClaimEpoch: entry.structuredHost?.writerClaimEpoch ?? null, process: root },
+    pidAlive: probes.termination?.pidAlive ?? (pid => procBackend.pidAlive(pid) && !procBackend.processExited(pid)),
+    terminateOwnedHost: async () => false,
+    // A native exit may release its own claim while our capture still
+    // fences the tree. Never retire a different claim or a newer capture.
+    retireRegistryEntry: probes.termination?.retireRegistryEntry ?? ((key, expected, confirmed, custody, confirmedScope) =>
+      registry.deliveryWriteOrBusy({ label: "pipeline.pause-retire" }, () => {
+        const claimOwner = registry.hostEntry(key)?.claimOwner;
+        if (claimOwner === undefined || !custody || guard()) return false;
+        return registry.terminateStructuredHost(key, expected, confirmed, { ...custody, claimOwner }, confirmedScope);
+      })),
+  }, guard, value => { capture = value; }, () => { stopping = true; });
+}
+
 export async function stopPipelineStageAgent(
   target: PipelineStageHostRef,
   probes: StageStopProbes = {},
@@ -1590,10 +1658,11 @@ export async function stopPipelineStageAgent(
     const refusal = stageStopOwnershipRefusal(target, probe, probes);
     if (refusal) return { outcome: "deferred", detail: refusal };
     if (!probe) return { outcome: "not-running" };
-    if (!strictLaunch && !probe.resident()) {
+    if (!strictLaunch && !probe.resident(probes.pause)) {
       return probes.automatic || probes.onlyIfIdle || probes.providerRecovery ? { outcome: "not-running" }
         : await stopReleasedStageScopes(probe, probes);
     }
+    if (probes.pause) return await stopPausedHost(target, probe, probes);
     if (ownerKey) {
       if (ownerKey !== terminalIdleStopKey(target) || target.agentPath && target.agentPath !== probe.transcriptPath)
         return { outcome: "deferred" };
@@ -1949,14 +2018,15 @@ async function stopStageHostByRecordedIdentity(
   if (!target.launchId) {
     return refused("unresolved ownership: the attempt records no launch identity, so the host cannot be bound to a Viewer launch");
   }
-  const receipt = registry.readOnlySnapshot().receipts[target.launchId] ?? null;
+  const receipt = registry.spawnReceipt(target.launchId);
   if (!receipt) {
     return refused(`unresolved ownership: no launch receipt exists for launch ${target.launchId}`);
   }
   if (!receipt.conversationId || registry.canonicalConversationId(receipt.conversationId) !== probe.conversationId) {
     return refused(`contradictory ownership: the attempt's launch receipt names ${receipt.conversationId ?? "no conversation"}, not ${probe.conversationId}`);
   }
-  const built = structuredHostKillRefFromRegistry(probe.key);
+  const snapshot = () => registry.startupHostSnapshot(probe.key);
+  const built = structuredHostKillRefFromRegistry(probe.key, { snapshot });
   const generation = describeStructuredHostOwnerGeneration(built.owner);
   if (!built.ok) {
     return refused(`${built.error}; ${generation}`);
@@ -1968,7 +2038,7 @@ async function stopStageHostByRecordedIdentity(
   const authorize = (): { status: 403 | 409; error: string } | null => {
     const changed = observationGuard?.();
     if (changed) return changed;
-    const current = structuredHostKillRefFromRegistry(probe.key);
+    const current = structuredHostKillRefFromRegistry(probe.key, { snapshot });
     if (!current.ok) return { status: 409, error: `authority lost before signalling: ${current.error}` };
     if (current.ref.pid !== ref.pid
       || current.ref.startIdentity !== ref.startIdentity
@@ -1978,7 +2048,7 @@ async function stopStageHostByRecordedIdentity(
     if (current.ref.conversationId !== ref.conversationId) {
       return { status: 409, error: `authority lost before signalling: the registry row is now the current generation of ${current.ref.conversationId}` };
     }
-    return structuredHostKillRefusal(current.ref, { kind: "row" }, false);
+    return structuredHostKillRefusal(current.ref, { kind: "row" }, false, { snapshot });
   };
   const refusal = authorize();
   if (refusal) {
@@ -1995,7 +2065,7 @@ async function stopStageHostByRecordedIdentity(
      once the engine is gone those processes have no parent to be found by,
      and only their recorded identities reach them (#2790). */
   const retainedSurvivors = termination.retainedSurvivors
-    ?? registry.readOnlySnapshot().entries[sessionKeyId(probe.key)]?.structuredTerminationSurvivors ?? [];
+    ?? registry.hostEntry(probe.key)?.structuredTerminationSurvivors ?? [];
   const outcome = await terminateStructuredHostTree(ref, {
     ...termination,
     stopOrigin: { path: "pipeline-stage-stop", operationId: `${target.launchId}:${target.stageId}:${target.attempt}` },
@@ -2808,6 +2878,7 @@ export function defaultPipelinePorts(
         requireIdleEvidence: options.requireIdleEvidence, expectedSessionId: options.expectedSessionId,
         admissionGuard: options.admissionGuard })
       : stopPipelineStageAgent(target, { operationId: options?.operationId, automatic: options?.automatic,
+        pause: options?.pause, eligible: options?.eligible, termination: dependencies.termination,
         ...(options?.recordedSurvivors ? { recordedSurvivors: options.recordedSurvivors } : {}) }),
     stopInterruptedStageAgent: async (target, options) => {
       const probe = await stageHostProbe(target);
@@ -11476,8 +11547,13 @@ function suspensionStopKey(pipeline: Pipeline, stage: PipelineStage, attempt: Pi
 /** Persist the stop before contacting the runtime. Replays use the same key and
  * retain custody until termination and pending delivery settlement are proven. */
 async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
-  ports: PipelinePorts, persist: () => void | Promise<void>, accountBlocked = false): Promise<boolean> {
+  ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
   const suspension = attempt.suspension!;
+  // The attempt keeps its stable recovery reason across resume. Only the
+  // paused lane's display includes the actor who requested the stop.
+  const detail = suspension.reason === "pause" && pipeline.state === "paused"
+    ? pauseResumeDetail("paused", pipeline.pause?.actor ?? null) ?? suspension.detail
+    : suspension.detail;
   await persist();
   const withdraw = async (): Promise<string | undefined> => {
     try {
@@ -11503,8 +11579,16 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
     }
     if (suspension.stoppedAt) return true;
     try {
-      let stopped = await ports.stopStageAgent(target,
-      { automatic: true, operationId: suspensionStopKey(pipeline, stage, attempt),
+      const pause = pipeline.state === "paused" || suspension.reason === "pause";
+      const operationId = suspensionStopKey(pipeline, stage, attempt);
+      const revalidate = pause && pipelineRecordRevalidator(pipeline.id, current => {
+        const owner = current && currentAttempt(current, stage.id);
+        if (!current || current.controlGeneration !== pipeline.controlGeneration || !owner?.suspension
+          || owner.launchId !== target.launchId || owner.n !== target.attempt || suspensionStopKey(current, stage, owner) !== operationId)
+          throw new Error("stage suspension changed before termination");
+      });
+      let stopped = await ports.stopStageAgent(target, {
+        automatic: true, operationId, ...(revalidate ? { pause: true, eligible: () => { revalidate(); return true; } } : {}),
         recordedSurvivors: attempt.unresolvedTermination?.survivors });
       if (stopped.outcome === "not-running" && target.paneId) {
         const pane = await ports.stopStagePane(target);
@@ -11512,30 +11596,34 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
       }
       if (stopped.outcome !== "stopped" && stopped.outcome !== "not-running") {
         if (stopped.outcome === "unresolved") rememberUnresolvedTermination(attempt, stopped, ports.now());
-        pipeline.stateDetail = `${suspension.detail}; waiting for host termination: ${"error" in stopped ? stopped.error : stopped.outcome}`;
+        pipeline.stateDetail = `${detail}; waiting for host termination: ${"error" in stopped ? stopped.error : stopped.detail ?? stopped.outcome}`;
+        await persist(); ports.scheduleTick?.(1_000); return false;
+      }
+      const standing = unresolvedTerminationRefusal(attempt);
+      if (standing) {
+        pipeline.stateDetail = `${detail}; waiting for host termination: ${standing}`;
         await persist(); ports.scheduleTick?.(1_000); return false;
       }
       suspension.stoppedAt = ports.now();
+      if (pipeline.state === "paused") pipeline.stateDetail = `${detail}; host stopped`;
       await persist();
     } catch (error) {
-      pipeline.stateDetail = `${suspension.detail}; stop pending: ${redactBounded(String(error), 300)}`;
+      pipeline.stateDetail = `${detail}; stop pending: ${redactBounded(String(error), 300)}`;
       await persist(); ports.scheduleTick?.(1_000); return false;
     }
     return true;
   };
-  const stopFirst = accountBlocked || suspension.reason === "account";
-  // Termination of an ineligible host gets its own bounded port before a
-  // multi-read withdrawal can use the rest of the detached lane's budget.
-  if (stopFirst && !await stop()) return false;
+  // A slow continuation withdrawal must never leave a running turn free
+  // to launch more tools. Recheck residency after the withdrawal yields.
+  if (!await stop()) return false;
   const withdrawalFailure = await withdraw();
-  if (!stopFirst && !await stop()) return false;
   if (withdrawalFailure !== undefined) {
-    pipeline.stateDetail = `${suspension.detail}; host stopped, waiting to withdraw queued continuation: ${withdrawalFailure}`;
+    pipeline.stateDetail = `${detail}; host stopped, waiting to withdraw queued continuation: ${withdrawalFailure}`;
     await persist(); ports.scheduleTick?.(1_000); return false;
   }
-  if (stopFirst && !await stop()) return false;
+  if (!await stop()) return false;
   if (pipelineSurvivorRefusal(pipeline) || attempt.conversationId && ports.conversationDeliveryOutstanding?.(attempt.conversationId)) {
-    pipeline.stateDetail = `${suspension.detail}; host stopped, waiting for pending delivery settlement`;
+    pipeline.stateDetail = `${detail}; host stopped, waiting for pending delivery settlement`;
     await persist(); ports.scheduleTick?.(1_000); return false;
   }
   return true;
@@ -11548,6 +11636,12 @@ function terminalCloudResultRejected(attempt: PipelineStageAttempt): boolean {
 
 async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
+  if (pipeline.state === "paused" && stage.kind === "run" && attempt.suspension && !attempt.suspension.stoppedAt) {
+    // A report, account read failure or runtime switch cannot strand an
+    // already requested pause. Paused attempts never select a replacement.
+    await stopSuspendedStage(pipeline, stage, attempt, ports, persist);
+    return true;
+  }
   if (stage.kind !== "run" || attempt.report || attempt.verdict || terminalCloudResultRejected(attempt) || openRuntimeSwitch(attempt)
     || !["running", "needs_decision"].includes(attempt.state)) return false;
   // Cloud custody is reconciled through its original subscription receipt.
@@ -11596,7 +11690,7 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   }
   attempt.suspension ??= { reason: "account", detail: blocked!, requestedAt: ports.now() };
   recordAccountHold(attempt, blocked, ports);
-  if (!await stopSuspendedStage(pipeline, stage, attempt, ports, persist, blocked !== null)) return true;
+  if (!await stopSuspendedStage(pipeline, stage, attempt, ports, persist)) return true;
   if (pipeline.state === "paused" || attempt.report) return true;
   const retryCancelledByPause = attempt.error === PROVIDER_RETRY_CANCELLED_BY_PAUSE || attempt.error === SUSPENDED_RETRY_CANCELLED_BY_PAUSE;
   if (attempt.suspension.retryRequestedAt && retryCancelledByPause) attempt.error = null;
@@ -11683,7 +11777,7 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   }
   // Transcript and operator-evidence reads above yielded custody. Reconfirm
   // the current host immediately before allocating a replacement.
-  if (!await stopSuspendedStage(pipeline, stage, attempt, ports, persist, blocked !== null)) return true;
+  if (!await stopSuspendedStage(pipeline, stage, attempt, ports, persist)) return true;
   if (configuredRetry && await settleStoppedReport()) return true;
   let finalBlock: string | null;
   try { finalBlock = stageAccountBlocked(pipeline, targetAttempt(target), ports); }
@@ -20791,15 +20885,17 @@ async function applyPipelinePatch(
         pipeline.stateDetail = pauseResumeDetail("paused", actor);
         if (flow && flow.state !== "paused" && flow.state !== "closed") ports.patchFlow(flow.id, "pause", undefined, actor);
       }
-      if (pipeline.state === "paused" && stage?.kind === "run" && attempt?.state === "running" && !attempt.report) {
-        await persist();
-        // A terminal turn may still be waiting for its verdict or reset. Pause
-        // retains that evidence; only a working or unproven host needs a stop.
+      if (pipeline.state === "paused" && stage?.kind === "run" && attempt?.state === "running") {
+        // A resident writer can still launch tools even if the runtime
+        // reports no active turn. Do not wait on a remote read to stop it.
         let working = true;
-        try { working = (attempt.paneId ? await ports.paneAgentAlive(attempt.paneId)
-          : attempt.conversationId ? await ports.conversationAgentActive(attempt.conversationId) : null) !== false; }
-        catch { /* Unknown liveness still requires confirmed termination. */ }
-        if (working || attempt.suspension) {
+        try {
+          working = !!attempt.suspension || await ports.stageHostResident({ stageId: stage.id, attempt: attempt.n,
+            launchId: attempt.launchId, conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: attempt.paneId })
+            || (attempt.paneId ? await ports.paneAgentAlive(attempt.paneId)
+              : attempt.conversationId ? await ports.conversationAgentActive(attempt.conversationId) : null) !== false;
+        } catch { /* Unknown liveness still requires confirmed termination. */ }
+        if (working) {
           attempt.suspension ??= { reason: "pause", detail: "pipeline paused", requestedAt: pipeline.pausedAt ?? ports.now() };
           await stopSuspendedStage(pipeline, stage, attempt, ports, persist);
         }
