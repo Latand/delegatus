@@ -87,7 +87,7 @@ test("a timed-out account retains its probe slot while a spare keeps committing 
   } finally { registry.close(); fs.rmSync(root, { recursive: true, force: true }); jest.useRealTimers(); }
 });
 
-test.each(["session", "weekly"] as const)("partial Claude observations cannot create verified headroom in %s", async omitted => {
+test.each(["session", "weekly"] as const)("a Claude observation without a %s window keeps the exhausted one read before it", async omitted => {
   const registry = new AgentRegistry(path.join(QUOTA_SANDBOX, `partial-${omitted}.json`));
   const now = Date.parse("2026-07-12T10:00:00Z");
   const account: ClaudeAccount = { id: "fixture-primary", label: "Fixture", home: QUOTA_SANDBOX,
@@ -103,7 +103,8 @@ test.each(["session", "weekly"] as const)("partial Claude observations cannot cr
   const pick = () => selectHeadlessAccount([account, verified], registry.quotaObservations("claude"), null, [], now, undefined, undefined, "seat");
   try {
     recordLiveObservation(partial, "managed", { registry });
-    expect(pick()).toEqual({ kind: "unavailable" });
+    // The weekly window alone is enough; without it capacity stays unknown.
+    expect(pick()).toEqual(omitted === "session" ? { kind: "available", accountId: account.id } : { kind: "unavailable" });
     registry.recordQuotaObservation(durableQuotaObservation(reading(account.id, now - 1_000,
       omitted === "session" ? 100 : 15, omitted === "weekly" ? 100 : 15), "fixture"));
     recordLiveObservation(reading(verified.id, now, 40, 40), "managed", { registry });
