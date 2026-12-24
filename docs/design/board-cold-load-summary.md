@@ -247,7 +247,9 @@ Desktop, 1440×900, no limits, 14 pairs: first card 4,950 → 4,346 ms, the bran
 
 **The server's first read.** With no saved copy of the board, the first read after a process start took 25–55 s in the quieter job and 78–85 s in the busy one, the same on both sides. Run from source with nothing else in the process, the build alone is 17–23 s. The process start and the first full scan and board build add up here, and this change does not touch them. #5529 is the separate change for it: it builds the first answer before a restarted server takes traffic. A start with no saved copy still needs the full scan and build.
 
-**What still stands before 5 s.** At 5 MB/s the median is under 5 s. At 200 kB/s it is not: the downloads of page and catalog take about 14 s of the 18 by themselves. The next cuts are the task rows (about two thirds of the compressed catalog, mostly text, notes and assignments) and the shared board code of the page.
+**What these numbers do not settle.** Both sides were built before main took the timeline conversation (#5430), and neither job had a calm machine. Taking turns, as the job in the table did, keeps the difference between the sides fair. The absolute seconds are not a promise for a real phone. The same comparison has to be repeated on the merged code with a one-minute load under 10.
+
+**What still stands before 5 s.** At 5 MB/s the median of this job is under 5 s. At 200 kB/s it is not: the downloads of page and catalog take about 14 s of the 18 by themselves. The next cuts are the task rows (about two thirds of the compressed catalog, mostly text, notes and assignments) and the shared board code of the page.
 
 ## Tests the build adds
 
