@@ -14,7 +14,10 @@ import { RoleMemoryRefusal } from "../roleStore";
 import { CURATION_TURN_LIMIT_MS } from "../roleTypes";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isCrossProjectRoleScope, MACHINE_SCOPE, scopeProject } from "../roleScopes";
-import { machinePassAuthority, patchPass, readPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { isLegatusScope } from "./decisionEvidence";
+import { IMPORT_GAP, judgePass } from "./outcome";
+import { committedScopes, machinePassAuthority, openDecisions, patchPass, readPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { curatorCallerOf, curatorOwnerOf } from "./guard";
 import { importBatchAccountingGap } from "../importCuration";
@@ -108,12 +111,13 @@ export function curationAvailable(project: string, sources = defaultSeatTickAdmi
 }
 
 /** Whether a pass could read `scope`. Every host's pass covers the machine and
- * cross-project role scopes, so any active seat can host a pass for them; a
+ * cross-project role scopes, so any active seat can host a pass for them. The
+ * service project's scopes travel the same way, because it hosts no pass. A
  * project's own scopes belong to that project's host alone. */
 export function curationAvailableForScope(scope: string, writer: string, sources = defaultSeatTickAdmissionSources()): boolean {
-  const shared = scope === MACHINE_SCOPE || isCrossProjectRoleScope(scope);
+  const shared = scope === MACHINE_SCOPE || isCrossProjectRoleScope(scope) || isLegatusScope(scope);
   const hosts = shared ? [...sources.activeSeats(), writer] : [scopeProject(scope) ?? writer];
-  return [...new Set(hosts.map(canonicalProject))].sort().some(project => curationAvailable(project, sources));
+  return [...new Set(hosts.map(canonicalProject))].filter(project => !isLegatusProject(project)).sort().some(project => curationAvailable(project, sources));
 }
 
 export async function hostAdmission(project: string, ports: CurationAdmissionPorts, pass?: CuratorPass, callerId?: string) {
@@ -176,23 +180,28 @@ function archive(pass: CuratorPass, sources: SeatTickAdmissionSources) {
   const paths = [...new Set([...(conversation?.generations.map(g => g.path) ?? []), ...(pass.transcriptPath ? [pass.transcriptPath] : []), ...(pass.launchId ? [`spawn:${pass.launchId}`] : [])])];
   if (paths.length) archiveConversationPaths(pass.project, "archive", paths, snapshot, { boardFor, applyBoardCommand: (input, record) => applyBoardCommand(input, { registrySnapshot: () => record }) });
 }
-export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure: string | null, finalText?: string | null) {
+export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure: string | null, finalText?: string | null, detail: string | null = null) {
   const current = readPassAuthority(pass.id);
   if (!current || !passIsLive(current)) return current?.failure?.startsWith("abandoned:") ? `curation: failed, ${current.failure}` : null;
   const accountingGap = !failure ? importBatchAccountingGap(current) : null;
-  const settledFailure = failure ?? (accountingGap ? `import-accounting: ${accountingGap}` : null);
+  const settledFailure = failure ?? (accountingGap ? `${IMPORT_GAP}: ${accountingGap}` : null);
+  // A pass claimed by an earlier release left no record of its reads. It keeps
+  // the reading that release gave it.
+  const verdict = current.evidence
+    ? judgePass(current, settledFailure, readPass(current.id)?.counts ?? current.counts, committedScopes(current),
+      settledFailure ? openDecisions(current, []) : 0)
+    : settledFailure === "timed-out" ? { state: "partial" as const, failure: null, partialReason: "timed-out" as const }
+      : { state: settledFailure ? "failed" as const : "succeeded" as const, failure: settledFailure };
   // Final state releases the machine claim even if archive placement is unavailable.
-  const partial = settledFailure === "timed-out";
   const next = patchPass(pass.id, {
-    state: partial ? "partial" : settledFailure ? "failed" : "succeeded",
-    failure: partial ? null : settledFailure, ...(partial ? { partialReason: "timed-out" } : {}),
-    endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}),
+    ...verdict, endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}), launchWait: null,
+    launchDetail: detail ?? (verdict.state !== "succeeded" ? current.evidence?.readFailure ?? null : null),
   })!;
   const counts = readPass(next.id)?.counts ?? next.counts;
-  const status = next.state === "partial" ? `partial, resumable (${next.partialReason})` : "settled";
-  const detail = next.state === "failed" ? `curation: failed, ${next.failure}`
+  const status = next.state === "partial" ? `partial, resumable (${next.failure ?? next.partialReason})` : "settled";
+  const message = next.state === "failed" ? `curation: failed, ${next.failure}`
     : `curation: ${status} ${pass.id}, ${counts.calls} calls, ${counts.changed} rules changed`;
   try { (ports.archive ?? (p => archive(p, ports.sources)))(next); }
-  catch { return `${detail}; archive placement pending`; }
-  return detail;
+  catch { return `${message}; archive placement pending`; }
+  return message;
 }

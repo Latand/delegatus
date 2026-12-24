@@ -82,6 +82,7 @@ import { boardMaintenanceAnswer } from "@/lib/boardMaintenance/answer";
 import { curatorCallerOf } from "@/lib/memory/curation/guard";
 import { applyCuration, readCurationOperation, curationOperationResult, completeCurationMaintenance, type CurationOperationContext, type CurationApply } from "@/lib/memory/curation/apply";
 import { readCuration } from "@/lib/memory/curation/read";
+import { recordApplyRefusal } from "@/lib/memory/curation/store";
 import { isMutatingMcpTool } from "./server";
 import { ROLE_WRITE_BOUNDARIES } from "./toolAllowlist";
 import { boardSelection } from "./boardSelection";
@@ -10459,7 +10460,11 @@ export function viewerMcpBindings(
           if (saved) return curationOperationResult(saved);
           await withViewerOperation("memory.import.curation", () => waitForStateLock("memory.import.curate", () => {
             assertCurrent();
-            return applyCuration(authority.pass, args as unknown as CurationApply, undefined, { refreshKnownValues: false, operation });
+            try { return applyCuration(authority.pass, args as unknown as CurationApply, undefined, { refreshKnownValues: false, operation }); }
+            catch (error) {
+              if (error instanceof RoleMemoryRefusal) recordApplyRefusal(authority.pass.id, args.scopes);
+              throw error;
+            }
           }, { signal: context?.signal }));
           assertCurrent();
           // Ancillary maintenance is attempted once, outside the apply retry.

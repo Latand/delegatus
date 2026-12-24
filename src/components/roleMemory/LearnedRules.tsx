@@ -358,6 +358,7 @@ export function RulesWindow({ project, focusRule, projectNames = {}, onClose }: 
   const failures: Record<string, string> = {
     "no-account": t("roleMemory.failure.noAccount"), "no-repository": t("roleMemory.failure.noRepository"),
     "launch-refused": t("roleMemory.failure.launchRefused"), "launch-failed": t("roleMemory.failure.launchFailed"),
+    "launch-preparation": t("roleMemory.failure.launchPreparation"), "host-died": t("roleMemory.failure.hostDied"),
     "turn-error": t("roleMemory.failure.turnError"), "timed-out": t("roleMemory.failure.timedOut"),
   };
   const { reading: view, served, failed, saveFailed, lists, act, retry, store } = useProjectRules(project);
