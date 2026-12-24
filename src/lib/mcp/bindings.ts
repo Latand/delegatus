@@ -57,6 +57,7 @@ import { autonomyActive, proactiveActive, autonomyMandate, autonomyReportKey, pe
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 import { endedTurbo, turboActive, turboMandate, turboNeedsPlan, turboProgress } from "@/lib/monitor/turbo";
 import { turboChangeContext } from "@/lib/monitor/turboRuntime";
+import { seatTickNoteOrigins } from "@/lib/monitor/seatTickNote";
 import { autoRotateMaxAgeHours, changeSeatTickSettings, markAutonomyReported, markAutonomyDecisionReview } from "@/lib/monitor/seatTickSettings";
 import { pipelinePublishesRemoteBranch } from "@/lib/pipelines/publication";
 import { recordSeatProjectSuccessions, seatLaunchCwd } from "@/lib/orchestrator/seatProjectIdentity";
@@ -5849,6 +5850,8 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
   if (args.wakeIntervalMinutes !== undefined) change.wakeIntervalMinutes = args.wakeIntervalMinutes as number | null;
   if (args.reason !== undefined) change.reason = args.reason as string | null;
   if (args.monitorPrompt !== undefined) change.monitorPrompt = args.monitorPrompt as string | null;
+  if (args.noteOrigin !== undefined) change.noteOrigin = args.noteOrigin as SeatTickSettingsChange["noteOrigin"];
+  if (args.noteSource !== undefined) change.noteSource = args.noteSource as string;
   const lineEdits: SeatTickNoteLineEdits = {
     ...(args.replaceLine !== undefined ? { replaceLine: args.replaceLine as SeatTickNoteLineEdits["replaceLine"] } : {}),
     ...(args.removeLine !== undefined ? { removeLine: args.removeLine as SeatTickNoteLineEdits["removeLine"] } : {}),
@@ -5954,7 +5957,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
   const verbose = args.verbose === true || args.full === true;
   const curationRead = changed && !verbose ? null : await readSeatCuration(project, settings, readSettings, context);
   if (curationRead) settings = curationRead.settings;
-  const { monitorPrompt: storedPrompt, reason: storedReason, instructionLines: storedInstructions, ...settingsWithoutPrompt } = settings;
+  const { monitorPrompt: storedPrompt, reason: storedReason, instructionLines: storedInstructions, monitorPromptLines: _noteLines, ...settingsWithoutPrompt } = settings;
   if (!verbose) delete settingsWithoutPrompt.legatusScheduleHistory;
   delete settingsWithoutPrompt.maintenance;
   delete settingsWithoutPrompt.curation;
@@ -5987,6 +5990,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
      `monitorPrompt` (#2030); every other answer carries its length, which is
      how a caller sees it is there. */
   const echoPrompt = verbose;
+  const noteOrigins = verbose ? seatTickNoteOrigins(settings) : [];
   /* The same rule for the other repeats: the stored reason is carried once,
      under `effective`, unless an expiry has already set the two apart, and the
      defaults block and the fence sentence are a verbose read's. */
@@ -6003,7 +6007,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
     settings: verbose ? { ...settingsWithoutPrompt, reason: storedReason, instructionLines: storedInstructions } : compactSettings,
     /* The stored note is an explicit read; its length acknowledges a write. The wake shows
        only a marked preview of a long note; this is the whole of it. */
-    ...(echoPrompt ? { monitorPrompt: storedPrompt } : {}),
+    ...(echoPrompt ? { monitorPrompt: storedPrompt, ...(noteOrigins.length ? { monitorPromptOrigins: noteOrigins } : {}) } : {}),
     monitorPromptLength: storedPrompt?.length ?? 0,
     revision: recordRevision(settings),
     ...(changed ? { changedFields: Object.keys(change) } : {}),

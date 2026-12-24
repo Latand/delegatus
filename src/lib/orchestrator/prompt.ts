@@ -130,7 +130,11 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v79 separates local evidence retention from checks on outgoing copies.
 // v80 delegates authorized batch discovery to the merger.
 // v81 drops the duty to point the operator's view: an agent's request never moves it.
-export const ORCHESTRATOR_PROMPT_VERSION = 81;
+// v82 keeps an answer to its own question: a missing permission is asked for once, never written down as a ban.
+export const ORCHESTRATOR_PROMPT_VERSION = 82;
+
+const BOARD_STATE_FENCE = "- Derive board state from bounded snapshots each turn; retain none.";
+const ORCHESTRATOR_ANSWER_SCOPE = "- An answer settles its own question; it neither grants nor ends a wider permission. When a permission seems missing or used up, ask the operator once; write no ban into a brief or the monitor note.";
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -716,7 +720,8 @@ ${ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE}
 ## Fences
 - Project playbooks govern builds, checks and releases; this mandate wins on agent coordination.
 - Coordinate the operator's manual agents without taking them over.
-- Derive board state from bounded snapshots each turn; retain none.`;
+${BOARD_STATE_FENCE}
+${ORCHESTRATOR_ANSWER_SCOPE}`;
 
 /** Identifies the generated role table inside a delivered mandate. The table
     runs from this heading to the first blank line, and delivery replaces it
@@ -921,6 +926,7 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   mandate = mandate.split(SHIPPED_PROMOTION_WORKING_RULE_15).join("15. Error, timeout or status proves nothing. Read affected state before retry. If uncertain, reuse key and arguments or its recovery read. On proved no-effect refusal, refresh and correct with a new key. Keep each key's arguments. Delivery needs destination proof; unresolved stays unknown.");
   for (const previous of SHIPPED_TASK_CURRENT_BULLETS) mandate = mandate.split(previous).join(ORCHESTRATOR_TASK_CURRENT_BULLET);
   if (!mandate.includes(ORCHESTRATOR_MAINTENANCE_PRACTICE)) mandate = mandate.replace(ORCHESTRATOR_OUTPUTS_BULLET, `${ORCHESTRATOR_OUTPUTS_BULLET}\n${ORCHESTRATOR_MAINTENANCE_PRACTICE}`);
+  if (!mandate.includes(ORCHESTRATOR_ANSWER_SCOPE)) mandate = mandate.replace(BOARD_STATE_FENCE, `${BOARD_STATE_FENCE}\n${ORCHESTRATOR_ANSWER_SCOPE}`);
   mandate = mandate.replace(SHIPPED_ATTENTION_LINE, "").replace(SHIPPED_ATTENTION_SECTION, "");
   if (!mandate.includes(ORCHESTRATOR_SECRET_DIRECTIVE)) mandate = mandate.replace(SECRET_DIRECTIVE_ANCHOR, (paragraph) => `${paragraph}\n${ORCHESTRATOR_SECRET_DIRECTIVE}`);
   if (!mandate.includes(OPERATOR_CORRECTION_RULE)) mandate = `${mandate}\n\n${OPERATOR_CORRECTION_RULE}`;
