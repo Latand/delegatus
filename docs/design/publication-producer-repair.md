@@ -105,6 +105,28 @@ reserves a replacement only through its current ownership checks and admission
 fence. Supersession after a remote write begins retains the existing uncertain
 publication recovery.
 
+## What the next attempt is told
+
+A refusal is redacted whole, then `src/lib/pipelines/publicationRefusal.ts`
+takes the comparator's NEW and FLAKY entries out of it before anything is
+clipped. The lane record keeps at most 4,000 characters: the hook phases, every
+such failure's name, their first diagnostics, then what else fits.
+PRE-EXISTING entries go first. A line that only looks like Git or test-runner
+output never ends a NEW or FLAKY entry, because diagnostics quote such lines. When the names alone exceed the bound, the record
+says how many are missing and names the file that holds them.
+
+That file is `pipelines/<lane>/publication-refusal-<operation>.md` in the state
+directory. Its first line names the operation and the accepted head, and a
+reader that expects another operation or head ignores it. A lane keeps its last
+eight. The repair turn, the fresh producer, `retry-stage` and an answered
+publication park all read the newest settled refusal through
+`publicationRefusalHandoff`. An attempt's input holds a refusal between two marks
+that carry the digest of its text. The next request replaces that block and
+keeps what was appended after it, such as an operator's answer. The recorded
+decision keeps the bounded question. Text too long for one message
+goes through the protected worktree file that oversized previous output uses.
+`publicationRefusal.test.ts` and `publicationRefusalHandoff.test.ts` cover this.
+
 The regression cases in `stagePublicationRepair.test.ts` cover dirty refusals,
 restart during cleanup, concurrent changes, superseded admission and takeover.
 `publicationHistory.test.ts` checks counter preservation and reader compatibility.

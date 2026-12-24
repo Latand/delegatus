@@ -181,6 +181,11 @@ export async function selectControllerPipelines(kind: import("@/lib/state/pipeli
   return pipelineStore().pipelineControllerSelection(kind, throughOrder, controllerPipelineKeys());
 }
 
+export function selectForgePipelines(kind: import("@/lib/state/pipelineControllerSchedule").ForgeSelection) {
+  return withViewerOperation("forge.auto-merge", () => waitForStateLock("pipelines.controller-read", () =>
+    pipelineStore().forgeSelection(kind, lane => lane.delivery)));
+}
+
 export async function selectProvisioningSlice(throughOrder: number, now: number): Promise<Pipeline[]> {
   return pipelineStore().pipelineControllerSelection("provisioning", throughOrder, controllerPipelineKeys(), { now, limit: 4 });
 }
@@ -208,6 +213,7 @@ export async function controllerAttemptWindow(id: string, after: number, stage: 
   return withViewerOperation("pipelines.controller-read", () => waitForStateLock("pipelines.controller-attempts", () =>
     stateLockAttempt("pipelines.controller-attempts", () => performanceSpans.sync("controller.lane", () => ({
       window: pipelineStore().pipelineAttemptWindow(id, after, 16), current: pipelineStore().pipelineCurrentReferences(id, stage),
+      total: pipelineStore().pipelineAttemptCount(id),
     })))));
 }
 export async function controllerOtherTerminalHosts(id: string, selected: readonly number[]): Promise<boolean> {
@@ -276,8 +282,8 @@ export async function deferPipelineControllerWork(work: import("@/lib/state/pipe
 export async function pipelineControllerReady(now: number, excluded: readonly string[]) {
   return waitForStateLock("pipelines.controller-schedule", () => stateLockAttempt("pipelines.controller-schedule", () => pipelineStore().pipelineTickReady(now, excluded)));
 }
-export async function acknowledgePipelineControllerWork(work: import("@/lib/state/pipelineControllerSchedule").PipelineTickWork, cursor: number, dueAt: number) {
-  return (await waitForStateLock("pipelines.controller-schedule", pipelineStore)).acknowledgePipelineTick(work, cursor, dueAt);
+export async function acknowledgePipelineControllerWork(work: import("@/lib/state/pipelineControllerSchedule").PipelineTickWork, cursor: number, dueAt: number, parked = false) {
+  return (await waitForStateLock("pipelines.controller-schedule", pipelineStore)).acknowledgePipelineTick(work, cursor, dueAt, parked);
 }
 
 export type PipelineStartupOwnership = { id: string; attempts: Array<{ conversationId: string | null; agentPath: string | null; sessionId: string | null; state: string; suspended?: true }>;
@@ -950,8 +956,11 @@ function cachedPipelines(): readonly Pipeline[] {
     Every call still returns independently mutable records via the same revive
     pass `loadPipelines` uses, so a projection overlay can never write into the
     cache. */
-export function loadPipelinesForProjection(): Pipeline[] {
-  return cachedPipelines().map((pipeline) => withDeliveryPublicationDetail(cloneLoadedPipeline(pipeline)));
+export function loadPipelinesForProjection(onSource?: (source: Pipeline) => void): Pipeline[] {
+  return cachedPipelines().map((pipeline) => {
+    onSource?.(pipeline);
+    return withDeliveryPublicationDetail(cloneLoadedPipeline(pipeline));
+  });
 }
 
 /** Reuse the lane card's existing publication/detail slot. Never persist this

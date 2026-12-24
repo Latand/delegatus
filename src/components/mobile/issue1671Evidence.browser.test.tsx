@@ -1,3 +1,5 @@
+import { computePace, type PaceProjection } from "@/lib/burndown";
+import type { BurndownSeries, LimitHit } from "@/lib/types";
 import { captureAppConnectForms, ownedBrowserSocketEnvironment, withAppConnectBrowserTemp, captureTaskDueFrames, captureTaskSummaryFrames, taskSummaryResponses } from "@/components/kanban/issue1695BrowserHarness";
 import { staleWorkingResponse } from "@/lib/agent/spawnProjection.fixture";
 import { MOBILE_NAV_STATE_KEY } from "@/components/mobile/mobileNav";
@@ -281,6 +283,239 @@ describe("voice timers", () => {
       fs.writeFileSync("evidence/voice-timers/screens.json", JSON.stringify({ readings, burst, failures }, null, 2) + "\n");
       expect(failures).toEqual([]);
     } finally { await browser.close(); stop(); }
+  }, 300_000);
+});
+
+describe("projects sheet system line", () => {
+  /* The phone's visible page: a bottom address bar leaves 720 of 956 and 640 of 844; one size between them. */
+  const sheets = [{ width: 440, height: 720 }, { width: 415, height: 680 }, { width: 390, height: 640 }] as const;
+  const gib = 2 ** 30;
+  const readings = {
+    sessions: [],
+    system: { ramTotal: 16 * gib, ramAvailable: 6 * gib, swapTotal: 8 * gib, swapUsed: 1.5 * gib, loadAverage: 3.2, cpuCores: 8, capturedAt: "2026-11-30T10:00:00Z" },
+    viewer: { rssBytes: 1.4 * gib, swapBytes: 0, procCount: 4, processes: [] },
+    servicePriority: { viewer: { cpu: 100, io: 100 }, agents: { cpu: 20, io: 20 }, warning: true },
+    memoryPressure: { tmp: { usedBytes: 2 * gib, totalBytes: 8 * gib, tmpfs: true }, at: "2026-11-30T10:00:00Z", episode: null, reasons: [], swapWarnPercent: 80, tmpWarnBytes: 4e9 },
+  };
+
+  /* The team install is the operator's shape (switcher and a heading per workspace); the chosen
+     workspace drops the headings; the solo install has neither switcher nor headings. */
+  const scenes = [
+    { name: "all-spaces", query: "scenario=workspaces-sheet" },
+    { name: "one-space", query: "scenario=workspaces-sheet&ws=research" },
+    { name: "solo", query: "scenario=projects-sheet" },
+  ] as const;
+
+  browserTest("the list takes the sheet, the system block is one line that opens and folds", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? OUT, "projects-sheet");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveFixture({ "/api/resources": readings, "/api/projects/directories": { dirs: ["/projects/atlas", "/projects/ledger"] } });
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
+    const failures: string[] = [];
+    const measured: Array<Record<string, unknown>> = [];
+
+    /* What the sheet shows where it rests: the block's height, the whole project rows, and whether any text in the block is cut. */
+    const read = (page: Page) => page.locator('[data-mobile2-sheet="projects"]').evaluate((sheet) => {
+      const body = sheet.querySelector<HTMLElement>("[data-mobile2-sheet-body]")!;
+      const block = sheet.querySelector<HTMLElement>("[data-resources-footer]")!;
+      const edges = body.getBoundingClientRect();
+      const box = block.getBoundingClientRect();
+      const rows = [...body.querySelectorAll<HTMLElement>("[data-mobile2-project-row]")].map((row) => row.getBoundingClientRect());
+      const whole = rows.filter((row) => row.top >= edges.top - 0.5 && row.bottom <= Math.min(edges.bottom, box.top, innerHeight) + 0.5).length;
+      const cut: string[] = [];
+      const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!(node.textContent ?? "").trim() || node.parentElement!.closest("[data-resources-readings], [data-resources-panel]")) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const rect = range.getBoundingClientRect();
+        const holder = node.parentElement!;
+        if (rect.left < -0.5 || rect.right > innerWidth + 0.5 || rect.bottom > innerHeight + 0.5 || holder.scrollWidth > holder.clientWidth + 1) cut.push(node.textContent!);
+      }
+      /* The line stands on the rows' edges. */
+      const row = body.querySelector<HTMLElement>("[data-mobile2-project]")!;
+      const icon = row.firstElementChild!.getBoundingClientRect();
+      const status = row.lastElementChild!.getBoundingClientRect();
+      const line = block.querySelector<HTMLElement>("[data-resources-fold]")!;
+      const inset = {
+        left: line.querySelector("span > span")!.getBoundingClientRect().left - icon.left,
+        right: status.right - line.lastElementChild!.getBoundingClientRect().right,
+      };
+      return {
+        inset,
+        block: box.height, under: box.bottom - edges.bottom, bottom: innerHeight - box.bottom, rows: rows.length, whole, cut,
+        body: edges.height, sideways: body.scrollWidth - body.clientWidth, text: (block.textContent ?? "").replace(/\s+/g, " "),
+      };
+    });
+
+    /* How far the dot's middle stands from the middle of the digits beside it, read off the
+       painted line: glyphs snap to device pixels, which the layout boxes do not show. */
+    const dotOffset = async (page: Page) => {
+      const line = page.locator('[data-mobile2-sheet="projects"] [data-resources-fold]');
+      const painted = (await line.screenshot()).toString("base64");
+      return line.evaluate(async (line, data) => {
+        const image = new Image();
+        image.src = `data:image/png;base64,${data}`;
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.width; canvas.height = image.height;
+        const context = canvas.getContext("2d")!;
+        context.drawImage(image, 0, 0);
+        const box = line.getBoundingClientRect();
+        const scale = image.width / box.width;
+        const ground = context.getImageData(1, Math.round(4 * scale), 1, 1).data;
+        const middle = (element: Element) => {
+          const rect = element.getBoundingClientRect();
+          const width = Math.round(rect.width * scale);
+          const pixels = context.getImageData(Math.round((rect.left - box.left) * scale), 0, width, image.height).data;
+          const inked: number[] = [];
+          /* The first rows hold the line's top border. */
+          for (let y = Math.round(3 * scale); y < image.height; y += 1) {
+            for (let x = 0; x < width; x += 1) {
+              const at = (y * width + x) * 4;
+              if (Math.abs(pixels[at]! - ground[0]!) + Math.abs(pixels[at + 1]! - ground[1]!) + Math.abs(pixels[at + 2]! - ground[2]!) > 90) { inked.push(y); break; }
+            }
+          }
+          return (inked[0]! + inked.at(-1)! + 1) / 2 / scale;
+        };
+        const digits = [...line.children].find((child) => child.textContent!.startsWith("RAM"))!;
+        return middle(line.querySelector("[data-resources-attention]")!) - middle(digits);
+      }, painted);
+    };
+
+    try {
+      for (const viewport of sheets) for (const scene of scenes) {
+        for (const lang of ["en", "uk"] as const) for (const theme of SCHEMES) {
+          const tag = `${viewport.width}x${viewport.height}-${scene.name}-${lang}-${theme}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}/?overview=1&${scene.query}`,
+            viewport, theme, lang, "reduce", true, 2, new Date("2026-11-30T10:00:01Z"));
+          const fail = (what: string) => failures.push(`${tag}: ${what}`);
+          try {
+            /* The operator has long since seen the long-press hint. */
+            await page.evaluate(() => localStorage.setItem("llv:project-menu-hint:v1", "seen"));
+            await page.locator('[data-mobile2-open="projects"]').first().click();
+            const sheet = page.locator('[data-mobile2-sheet="projects"]');
+            await sheet.locator("[data-resources-footer]").waitFor();
+            await sheet.locator("[data-mobile2-project-row]").nth(4).waitFor();
+            await page.screenshot({ path: path.join(out, `${tag}-folded.png`) });
+            const folded = await read(page);
+            const dotOff = await dotOffset(page);
+            measured.push({ tag, state: "folded", ...folded, dotOff });
+            if (folded.block > 44.5) fail(`the system block takes ${folded.block} px`);
+            if (folded.under > 44.5) fail(`${folded.under} px of the sheet lie under the list`);
+            if (folded.whole < 5) fail(`${folded.whole} of ${folded.rows} project rows are whole, not 5`);
+            if (Object.values(folded.inset).some((off) => Math.abs(off) > 1)) fail(`the line is off the rows' edges: ${JSON.stringify(folded.inset)}`);
+            if (!(Math.abs(dotOff) <= 1)) fail(`the dot stands ${dotOff} px off the middle of the text`);
+            if (folded.cut.length) fail(`cut in the block: ${folded.cut.join(" | ")}`);
+            for (const word of [translate(lang, "rail.footerLabel"), "RAM", "63%", "CPU", "40%"]) if (!folded.text.includes(word)) fail(`the line does not say ${word}: ${folded.text}`);
+            if (folded.text.includes("/tmp")) fail("the folded block shows the full readings");
+            const line = sheet.locator("[data-resources-fold]");
+            if (await line.count() !== 1) { fail("there is no line to tap"); continue; }
+            if (await line.getAttribute("aria-expanded") !== "false") fail("the line does not open folded");
+            const dot = line.locator("[data-resources-attention]");
+            if (await dot.getAttribute("data-resources-attention") !== "warning") fail("no amber dot for the priority warning");
+
+            /* The end of the list stands whole above the line. */
+            await sheet.locator("[data-mobile2-sheet-body]").evaluate((body) => { body.scrollTop = body.scrollHeight; });
+            const end = await sheet.locator("[data-mobile2-sheet-body]").evaluate((body) => ({
+              bottom: body.lastElementChild!.getBoundingClientRect().bottom,
+              edge: Math.min(body.getBoundingClientRect().bottom, body.parentElement!.querySelector("[data-resources-footer]")!.getBoundingClientRect().top),
+            }));
+            if (end.bottom > end.edge + 0.5) fail(`the last row ends ${end.bottom - end.edge} px behind the line`);
+            await sheet.locator("[data-mobile2-sheet-body]").evaluate((body) => { body.scrollTop = 0; });
+
+            await line.tap();
+            const open = sheet.locator("[data-resources-readings]");
+            await open.waitFor();
+            if (await line.getAttribute("aria-expanded") !== "true") fail("the line does not say it is open");
+            await page.screenshot({ path: path.join(out, `${tag}-open.png`) });
+            const text = (await open.textContent() ?? "").replace(/\s+/g, " ");
+            for (const word of ["RAM", "CPU", "Swap", "Delegatus", "/tmp", translate(lang, "resources.priorityViewer"), translate(lang, "resources.priorityAgents"), translate(lang, "resources.priorityWarning")]) {
+              if (!text.includes(word)) fail(`the open readings lack ${word}`);
+            }
+            /* The last words of the block come into view by scrolling the readings alone. */
+            await open.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+            await page.screenshot({ path: path.join(out, `${tag}-open-end.png`) });
+            const reach = await sheet.evaluate((sheet) => {
+              const hit = (element: Element | null) => {
+                if (!element) return false;
+                const rect = element.getBoundingClientRect();
+                return rect.top >= -0.5 && rect.bottom <= innerHeight + 0.5 && element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+              };
+              const readings = sheet.querySelector<HTMLElement>("[data-resources-readings]")!.getBoundingClientRect();
+              const body = sheet.querySelector<HTMLElement>("[data-mobile2-sheet-body]")!;
+              /* Every name starts where the row icons do; every meter and value ends where the row statuses do. */
+              const row = body.querySelector<HTMLElement>("[data-mobile2-project]")!;
+              const left = row.firstElementChild!.getBoundingClientRect().left;
+              const right = row.lastElementChild!.getBoundingClientRect().right;
+              const off = [...sheet.querySelectorAll<HTMLElement>("[data-resources-readings] [data-meter-line]")].flatMap((meter) => [
+                meter.firstElementChild!.getBoundingClientRect().left - left,
+                meter.lastElementChild!.getBoundingClientRect().right - right,
+              ]).concat([...sheet.querySelectorAll<HTMLElement>("[data-resources-readings] :is([data-service-priority], [data-meter-note])")].map((text) => text.getBoundingClientRect().left - left));
+              return {
+                edges: off.length ? Math.max(...off.map(Math.abs)) : null,
+                close: hit(sheet.querySelector("[data-mobile2-close]")),
+                line: hit(sheet.querySelector("[data-resources-fold]")),
+                list: body.getBoundingClientRect().height,
+                first: hit(body.querySelector("[data-mobile2-project]")),
+                warningEnd: [...sheet.querySelectorAll("[data-resources-readings] [data-memory-pressure]")].every((block) => block.getBoundingClientRect().bottom <= readings.bottom + 0.5),
+              };
+            });
+            measured.push({ tag, state: "open", ...reach });
+            if (reach.edges === null || reach.edges > 1) fail(`the open readings stand ${reach.edges} px off the rows' edges`);
+            if (!reach.close || !reach.line || !reach.first) fail(`out of reach with the readings open: ${JSON.stringify(reach)}`);
+            if (reach.list < 88) fail(`the open readings leave the list ${reach.list} px`);
+            if (!reach.warningEnd) fail("the end of the readings cannot be scrolled into view");
+
+            /* The agent hosts stay one tap away, inside the open readings. */
+            await open.evaluate((element) => { element.scrollTop = 0; });
+            await open.locator("button[aria-expanded]").first().tap();
+            const panel = sheet.locator("[data-resources-panel]");
+            await panel.waitFor();
+            const hosts = await panel.evaluate((element) => { const rect = element.getBoundingClientRect(); return rect.top >= 0 && rect.bottom <= innerHeight && rect.left >= 0 && rect.right <= innerWidth; });
+            if (!hosts) fail("the agent sessions panel leaves the screen");
+            await panel.getByRole("button", { name: translate(lang, "resources.close"), exact: true }).tap();
+            await panel.waitFor({ state: "detached" });
+
+            await line.tap();
+            await open.waitFor({ state: "detached" });
+            if (await line.getAttribute("aria-expanded") !== "false") fail("a second tap does not fold");
+            /* Closed while open, the sheet comes back folded. */
+            await line.tap();
+            await open.waitFor();
+            await sheet.locator("[data-mobile2-close]").tap();
+            await sheet.waitFor({ state: "detached" });
+            await page.locator('[data-mobile2-open="projects"]').first().click();
+            await sheet.locator("[data-resources-fold]").waitFor();
+            if (await open.count() !== 0) fail("the sheet reopened with the readings open");
+            /* The folder picker still comes whole into the taller list. Where it rests on
+               opening is recorded; scrolling it there on open is the picker's own case. */
+            await sheet.locator("[data-mobile2-project-create]").click();
+            await sheet.locator("[data-mobile2-project-existing-toggle]").click();
+            await sheet.locator("[data-directory-trigger]").click();
+            const option = sheet.locator('[data-directory-option="/projects/ledger"]');
+            await option.waitFor();
+            const edges = () => option.evaluate((element) => {
+              const popup = element.closest('[role="listbox"]')!.parentElement!.getBoundingClientRect();
+              const body = element.closest("[data-mobile2-sheet-body]")!.getBoundingClientRect();
+              return { above: popup.top - body.top, below: body.bottom - popup.bottom };
+            });
+            const opened = await edges();
+            await option.evaluate((element) => element.closest('[role="listbox"]')!.parentElement!.scrollIntoView({ block: "nearest" }));
+            const picker = await edges();
+            await page.screenshot({ path: path.join(out, `${tag}-folder-picker.png`) });
+            measured.push({ tag, state: "folder-picker", opened, ...picker });
+            if (picker.above < -0.5 || picker.below < -0.5) fail(`the folder picker does not fit the list: ${JSON.stringify(picker)}`);
+            if (pageErrors.length) fail(`page errors: ${pageErrors.join(" | ")}`);
+          } finally { await context.close(); }
+        }
+      }
+    } finally {
+      await browser.close(); sockets.close(); server.stop();
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ measured, failures }, null, 2) + "\n");
+    }
+    expect(failures).toEqual([]);
   }, 300_000);
 });
 
@@ -1384,13 +1619,13 @@ browserTest("onboarding v2 roles step on a phone: one row per role and the More 
   type Stored = { roles: Array<{ id: string; config: { engine: string }; variants?: Record<string, { engine: string }>; shipped: { config: { engine: string }; variants?: Record<string, { engine: string }> } }> };
   /* Every row of the mapping as the store holds it now, with the engine it ships on. */
   const stored = async () => {
-    const body = await (await roles.GET()).json() as Stored;
+    const body = await (await roles.GET(new NextRequest("http://127.0.0.1/api/roles"))).json() as Stored;
     return MAPPING_GROUPS.flatMap((group) => group.rows).map((row) => {
       const role = body.roles.find((entry) => entry.id === row.roleId)!;
       return { id: rowId(row), engine: (row.variant ? role.variants![row.variant]! : role.config).engine, shipped: (row.variant ? role.shipped.variants![row.variant]! : role.shipped.config).engine };
     });
   };
-  const { base, stop } = await serveFixture({ "/api/roles": (request: Request) => request.method === "PUT" ? roles.PUT(new NextRequest(request)) : roles.GET() });
+  const { base, stop } = await serveFixture({ "/api/roles": (request: Request) => request.method === "PUT" ? roles.PUT(new NextRequest(request)) : roles.GET(new NextRequest(request)) });
   const sockets = ownedBrowserSocketEnvironment();
   const launched = await chromium.launchServer({ env: sockets.env, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"],
     ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) }).catch(error => {
@@ -6931,7 +7166,8 @@ browserTest("telegram per orchestrator: the seat's Reports section, a chat added
         check("added by id", added);
         await page.screenshot({ path: path.join(out, `${key}-3-add-by-id.png`) });
 
-        await page.locator(`${body} [data-seat-reports-save]`).click();
+        /* Adding the chat stores it at once; the section has no Save button. */
+        if (await page.locator(`${body} [data-seat-reports-save]`).count()) failures.push(`${key}: the section still has a Save button`);
         await page.waitForSelector(`${body} [data-seat-reports-saved]`, { timeout: 5_000 });
         await page.locator(`${body} [data-seat-reports-line]`).scrollIntoViewIfNeeded();
         await pause(page, 400);
@@ -11432,7 +11668,7 @@ describe("role memory curation: reversible window", () => {
           const id = store.newRuleId(tx); const held = tx.get(`s:${role}`);
           const row = { kind: "rule" as const, id, scope: role, rule, why: "An earlier write placed guidance with the wrong readers.", state: "active" as const, hints: [], source, createdAt: stamp, changedAt: stamp };
           if (index === 1) {
-            store.versionedRule(tx, { ...row, source: { origin: "decision", project: "atlas", roleId: null, fixRound: false, author: "typed", reviewId: "fixture-review" } },
+            store.versionedRule(tx, row,
               { rule: "The archival decision keeps the latest wording.", why: row.why, hints: [] },
               { by: "agent", at: stamp, source: { origin: "seat", project: "atlas", roleId: "legatus", fixRound: false, conversationId: source.conversationId } });
           } else tx.put(row);
@@ -11443,6 +11679,15 @@ describe("role memory curation: reversible window", () => {
         applyCuration(pass, { scopes: [{ scope: role, revision: current!.kind === "scope" ? current!.revision : 0, order: [ids[2]] }, { scope: every, revision: 0, order: [ids[0]] }, { scope: project, revision: 0, order: [] }],
           rewrite: [{ id: ids[0], rule: "Inspect stored guidance and its readers before changing the scope.", note: "This class is useful to builders in every repository." }], move: [{ id: ids[0], to: every, note: "This class guides builders in every repository." }], archive: [{ id: ids[1], reason: "task-specific", note: "This records one completed task." }] });
         curation.patchPass(pass.id, { state: "succeeded", endedAt: new Date().toISOString() });
+        /* A curator no longer archives an operator decision; a store from before that rule still holds such rows. */
+        store.roleMemoryCollection()!.boundedPatch(8, tx => {
+          const archived = tx.get(`r:${ids[1]}`);
+          if (archived?.kind !== "rule") throw new Error("the archived fixture rule is missing");
+          for (const id of [archived.id, ...archived.versions ?? []]) {
+            const row = tx.get(`r:${id}`);
+            if (row?.kind === "rule") tx.put({ ...row, source: { origin: "decision", project: "atlas", roleId: null, fixRound: false, author: "typed", reviewId: "fixture-review" } });
+          }
+        });
         store.recordLessonRequest({ ...source, attempt: 2, at: new Date().toISOString() });
         const candidate = store.leaveLessons({ request: { ...source, attempt: 2 }, source: { ...source, attempt: 2 }, lessons: [{ scope: "role", rule: "Read the current scope revision before proposing a stored rewrite.", why: "A stale write had changed the record underneath the reader." }], none: null }).left[0].id;
         for (const taskId of ["task-two", "task-three"]) {
@@ -11530,10 +11775,12 @@ describe("role memory curation: reversible window", () => {
           expect(skipped).toBe(translate(lang, "roleMemory.pass.skipped", { count: 2 }));
           expect(await page.locator("[data-curation-pass]").first().innerText()).not.toMatch(/\br_[0-9a-f]{8,}/);
           /* The undo skipped the later writes, so the rule sits in whichever level the pass left it: open that one. */
-          await openLevel(await page.evaluate(async (id) => ((await (await fetch("/api/role-memory?project=atlas")).json()).scopes as { scope: string; active: { id: string }[] }[]).find(entry => entry.active.some(rule => rule.id === id))!.scope, ids[0]!));
+          await openLevel(await page.evaluate(async (id) => ((await (await fetch(`/api/role-memory?project=atlas&panel=rule&target=${id}`)).json()).items as { scope: string }[])[0]!.scope, ids[0]!));
           const returned = page.locator(`[data-learned-rule="${ids[0]}"]`);
           if (!await returned.locator(`[data-rule-versions="${ids[0]}"]`).count()) await returned.locator("button").first().click();
           const earlier = returned.locator(`[data-rule-versions="${ids[0]}"] li`);
+          if (!await returned.locator(`[data-rule-versions="${ids[0]}"][open]`).count()) await returned.locator(`[data-rule-versions="${ids[0]}"] summary`).click();
+          await earlier.first().waitFor();
           expect(await earlier.count()).toBe(1);
           expect(await earlier.first().innerText()).not.toContain(texts[0]);
           /* The pane is the one scroller: nothing inside it scrolls on its own. */
@@ -17107,7 +17354,7 @@ describe("account burndown chart on the phone", () => {
                 keys: { estimated: dash("estimated"), ideal: dash("ideal"), actual: dash("actual") }, keyWidth: keySize?.width ?? 0,
                 keyPresent: { estimated: dialog.querySelector('[data-burndown-key="estimated"]') !== null, ideal: dialog.querySelector('[data-burndown-key="ideal"]') !== null, actual: dialog.querySelector('[data-burndown-key="actual"]') !== null },
                 scrim: (() => { const rect = document.querySelector("[data-burndown-scrim]")?.getBoundingClientRect(); return rect ? { w: rect.width, h: rect.height } : null; })(),
-                level: (() => { const frame = dialog.querySelector("svg[role=img] rect")?.getBoundingClientRect(); const line = dialog.querySelector("svg[role=img] [data-burndown-estimated]")?.getBoundingClientRect(); return frame && line ? { top: line.top - frame.top, bottom: frame.bottom - line.bottom } : null; })(),
+                level: (() => { const plot = dialog.querySelector("svg[role=img]")?.getBoundingClientRect(); const line = dialog.querySelector<SVGPathElement>("svg[role=img] [data-burndown-estimated]"); if (!plot || !line) return null; const box = line.getBBox(); const half = Number.parseFloat(getComputedStyle(line).strokeWidth) / 2; return { top: box.y - half, bottom: plot.height - box.y - box.height - half }; })(),
                 pressOpen: document.querySelector(`[data-account-chart="${id}"]`)?.getAttribute("aria-expanded"),
                 dialogs: document.querySelectorAll("[data-burndown-dialog]").length,
               };
@@ -17120,13 +17367,13 @@ describe("account burndown chart on the phone", () => {
             if (scene.id === "backup" && reading.known < 1) failures.push(`${key}: no solid reading is drawn`);
             // The legend keys only the lines the chart draws: a chart with no reading draws a dashed level and nothing else.
             const noReading = scene.id === "no-reading";
-            if (reading.keys.estimated !== "2 3" || reading.keys.ideal !== (noReading ? null : "4 3") || reading.keys.actual !== null) failures.push(`${key}: legend keys read ${JSON.stringify(reading.keys)}`);
+            if (reading.keys.estimated !== "2 3" || reading.keys.ideal !== null || reading.keys.actual !== null) failures.push(`${key}: legend keys read ${JSON.stringify(reading.keys)}`);
             if (reading.keyPresent.estimated !== true || reading.keyPresent.ideal !== !noReading || reading.keyPresent.actual !== !noReading) failures.push(`${key}: legend lists ${JSON.stringify(reading.keyPresent)}`);
             // Docked to the bottom edge over a scrim that covers the screen: no background text shows beneath the sheet.
             if (Math.abs(reading.box.bottom - reading.inner.h) > 0.5 || Math.abs(reading.box.left) > 0.5 || Math.abs(reading.box.right - reading.inner.w) > 0.5) failures.push(`${key}: the sheet is not docked ${JSON.stringify(reading.box)}`);
             if (!reading.scrim || reading.scrim.w < reading.inner.w - 0.5 || reading.scrim.h < reading.inner.h - 0.5) failures.push(`${key}: no scrim dims the screen behind the sheet`);
-            // A level is a line inside the plot, clear of the frame's top and bottom edges.
-            if (!reading.level || reading.level.top < 4) failures.push(`${key}: the dashed level sits on the frame (${JSON.stringify(reading.level)})`);
+            // 100% is the plot's top edge, and a level there is a whole line inside it.
+            if (!reading.level || reading.level.top < 0 || reading.level.top > 0.1 && noReading) failures.push(`${key}: the dashed level at 100% is off the top edge or cut by it (${JSON.stringify(reading.level)})`);
             if (reading.keyWidth < 13) failures.push(`${key}: the estimated key is ${reading.keyWidth} px wide`);
             if (reading.pressOpen !== "true" || reading.dialogs !== 1) failures.push(`${key}: press expanded=${reading.pressOpen}, ${reading.dialogs} dialogs`);
             if (scene.id === "no-reading" && !reading.readout.includes(translate(locale, "burndown.noReading"))) failures.push(`${key}: the readout says «${reading.readout}»`);
@@ -17146,6 +17393,323 @@ describe("account burndown chart on the phone", () => {
     } finally { await browser.close(); server.stop(); }
     expect(failures).toEqual([]);
   }, 900_000);
+
+  /* The weekly chart of a week with 5-hour windows (docs/design/limits-chart-5h-windows.md): the `backup` row's chart
+     answers with one week of the grid fixture per page, on the phone's accounts screen and in the desktop footer, in both
+     languages and schemes. `LLV_ACCOUNT_CHART_WEEK=<file>` adds a week read from an installation's own history: a JSON
+     `{ now, weekly }` with the series `GET /api/limits/history` answered and the second it was read at.
+     Fails when a mark crosses the plot's frame, 100% or 0% is not the frame's edge, the curve is not one opaque 2 px
+     stroke, an untouched week's projection is painted on other pixel rows than its curve, the projection ends anywhere but at 0% or at the reset, is drawn solid, fades, is under 3:1 on the card or is
+     as wide as the curve, its date is not under its ring in a row below the days, what is left at the reset is neither
+     there nor within 8 px of its ring, either comes within 4 px of a line or names a moment the sentence does not, a day of the week loses its
+     name, a window's tick meets a dot or the frame, a spent week marks now like a limit hit, two texts meet, or a popover
+     hides the curve, the projection, its label or other text.
+     Frames, cropped to the panel: `<LLV_ACCOUNT_CHART_OUT>/weekly/*.png`. */
+  browserTest("the weekly chart draws the 5-hour windows and the projection on desktop and phone", async () => {
+    const { accountRowRoutes } = await import("@/components/accountRowFrames");
+    const { limitsGridWeekly } = await import("@/components/burndownGridFixture");
+    const sharp = (await import("sharp")).default;
+    const root = path.resolve(process.env.LLV_ACCOUNT_CHART_OUT ?? ".artifacts/account-chart");
+    const out = path.join(root, "weekly"); fs.mkdirSync(out, { recursive: true });
+    const rows = accountRowRoutes();
+    rows.control.history = true;
+    rows.control.reset("core");
+    const server = await serveEvidenceFixture(root, undefined, rows.routes);
+    const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"], ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
+    const failures: string[] = [];
+    const recorded = process.env.LLV_ACCOUNT_CHART_WEEK ? JSON.parse(fs.readFileSync(process.env.LLV_ACCOUNT_CHART_WEEK, "utf8")) as { now: number; weekly: BurndownSeries } : null;
+    type Week = Parameters<typeof limitsGridWeekly>[0] | "recorded";
+    interface Shot { week: Week; width: number; locale: "en" | "uk"; theme: "light" | "dark" }
+    const expectedOf = ({ fiveHour, hits, windowStart }: BurndownSeries, projection: PaceProjection | null) => {
+      const source = (hit: LimitHit) => hit.sources.length > 1 ? "both" : hit.sources[0]!;
+      return {
+        kind: projection?.kind ?? null, windows: fiveHour?.windows.length ?? 0, noData: (fiveHour?.noData ?? []).map((span) => span.reason as string),
+        hits: [...(fiveHour?.windows ?? []).flatMap((item) => item.hit && item.hit.at >= windowStart! ? [source(item.hit)] : []), ...(hits ?? []).map(source)] as string[],
+      };
+    };
+    const FORECAST: Record<Week, ReturnType<typeof expectedOf>> = {
+      "claude-h": { kind: "runs-out", hits: ["reading"], noData: ["no-readings"], windows: 10 },
+      "codex-i": { kind: "spent", hits: ["provider-event", "both", "reading"], noData: ["no-reset-moment"], windows: 8 },
+      "lasts": { kind: "lasts", hits: [], noData: ["no-readings"], windows: 7 },
+      "hour": { kind: "runs-out", hits: [], noData: [], windows: 1 },
+      "little": { kind: "lasts", hits: [], noData: ["no-readings"], windows: 10 },
+      "full": { kind: "lasts", hits: [], noData: [], windows: 0 },
+      "single": { kind: null, hits: [], noData: ["no-readings"], windows: 1 },
+      "legacy": { kind: "runs-out", hits: [], noData: ["no-reset-moment"], windows: 0 },
+      "recorded": recorded ? expectedOf(recorded.weekly, computePace(recorded.weekly, recorded.now)?.projection ?? null) : { kind: null, hits: [], noData: [], windows: 0 },
+    };
+    const readChart = () => {
+      type Box = { left: number; right: number; top: number; bottom: number };
+      const box = (element: Element): Box => { const r = element.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; };
+      const meet = (a: Box, b: Box, by = 0.5) => a.left < b.right - by && a.right > b.left + by && a.top < b.bottom - by && a.bottom > b.top + by;
+      const dialog = document.querySelector<HTMLElement>("[data-burndown-dialog]")!;
+      const chart = dialog.querySelector<SVGSVGElement>('svg[role="img"]')!;
+      const frame = box(chart);
+      const texts: { text: string; box: Box }[] = [];
+      const walker = document.createTreeWalker(dialog, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!node.textContent?.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        for (const r of range.getClientRects()) if (r.width > 0.5) texts.push({ text: node.textContent, box: { left: r.left, right: r.right, top: r.top, bottom: r.bottom } });
+      }
+      // Marks at their drawn size: the geometry and half its stroke, except where a line ends flat on the plot's side.
+      const outside: string[] = [];
+      for (const mark of chart.querySelectorAll<SVGGraphicsElement>("path, circle, rect, line")) {
+        if (mark.closest("defs")) continue;
+        const b = mark.getBBox();
+        const half = getComputedStyle(mark).stroke === "none" ? 0 : Number.parseFloat(getComputedStyle(mark).strokeWidth) / 2;
+        const level = mark.tagName === "line" && b.height === 0;
+        const upright = mark.tagName === "line" && b.width === 0;
+        const across = mark.tagName === "path" || level ? 0 : half;
+        const down = upright ? 0 : mark.hasAttribute("data-burndown-ideal") ? 0 : half;
+        if (b.x - across < -0.51 || b.x + b.width + across > frame.right - frame.left + 0.51 || b.y - down < -0.01 || b.y + b.height + down > frame.bottom - frame.top + 0.01) outside.push(`${mark.tagName} ${mark.getAttributeNames().filter((name) => name.startsWith("data-")).join(" ")} ${JSON.stringify([b.x, b.y, b.width, b.height, half])}`);
+      }
+      const points: { x: number; y: number }[] = [];
+      for (const line of chart.querySelectorAll<SVGGeometryElement>("path[data-burndown-known], path[data-burndown-estimated], path[data-burndown-projected]")) {
+        const length = line.getTotalLength();
+        for (let at = 0; at <= length; at += 1) { const p = line.getPointAtLength(at); points.push({ x: frame.left + p.x, y: frame.top + p.y }); }
+      }
+      const over = (b: Box) => points.filter((p) => p.x > b.left && p.x < b.right && p.y > b.top && p.y < b.bottom).length;
+      const label = dialog.querySelector<HTMLElement>("[data-burndown-forecast]");
+      const labelText = label?.textContent ?? null;
+      /* The least room between the label's letters and any stroke of the scale, the curve, the projection or a tick. */
+      const labelGap = (() => {
+        if (!label) return null;
+        const b = box(label);
+        let least = Infinity;
+        for (const mark of chart.querySelectorAll<SVGGeometryElement>("path, line, rect[data-burndown-frame], circle")) {
+          if (mark.closest("defs") || mark.hasAttribute("data-burndown-selected")) continue;
+          const style = getComputedStyle(mark);
+          const half = style.stroke === "none" ? 0 : Number.parseFloat(style.strokeWidth) / 2;
+          const length = mark.getTotalLength();
+          for (let at = 0; at <= length; at += 1) {
+            const p = mark.getPointAtLength(at);
+            const x = frame.left + p.x, y = frame.top + p.y;
+            least = Math.min(least, Math.hypot(Math.max(b.left - x, 0, x - b.right), Math.max(b.top - y, 0, y - b.bottom)) - half);
+          }
+        }
+        return least;
+      })();
+      /* Upright window ticks against every dot and the frame: the least room to each, in px. */
+      const dots = [...chart.querySelectorAll<SVGCircleElement>("circle:not([data-burndown-ring])")].map((dot) => ({ x: dot.cx.baseVal.value, y: dot.cy.baseVal.value, r: dot.r.baseVal.value + (getComputedStyle(dot).stroke === "none" ? 0 : Number.parseFloat(getComputedStyle(dot).strokeWidth) / 2) }));
+      const ticks = [...chart.querySelectorAll<SVGLineElement>("line[data-burndown-window]")].map((tick) => {
+        const x = tick.x1.baseVal.value, top = tick.y1.baseVal.value, bottom = tick.y2.baseVal.value;
+        return { length: bottom - top, foot: frame.bottom - frame.top - bottom, side: Math.min(x, frame.right - frame.left - x) - 0.5, dot: Math.min(Infinity, ...dots.map((dot) => Math.hypot(dot.x - x, dot.y - Math.max(top, Math.min(bottom, dot.y))) - dot.r - 0.5)) };
+      });
+      const end = chart.querySelector<SVGCircleElement>("[data-burndown-projection-end]")?.getBBox() ?? null;
+      const projected = chart.querySelector<SVGPathElement>("[data-burndown-projected]");
+      const projectedEnd = projected ? projected.getPointAtLength(projected.getTotalLength()) : null;
+      const popover = document.querySelector<HTMLElement>("[data-burndown-window-popover]");
+      const bubble = popover?.closest<HTMLElement>('[role="tooltip"]') ?? null;
+      const known = chart.querySelector<SVGPathElement>("[data-burndown-known]");
+      /* Colours as they are painted, through a canvas, so a mix is read as the browser resolves it. */
+      const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+      const lumOf = (color: string) => {
+        canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = color; canvas.fillRect(0, 0, 1, 1);
+        const [r, g, b, a] = [...canvas.getImageData(0, 0, 1, 1).data] as [number, number, number, number];
+        const f = (v: number) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+        return { lum: 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b), opaque: a === 255 };
+      };
+      const inkOf = (mark: Element) => {
+        const stroke = getComputedStyle(mark).stroke;
+        if (stroke.includes("url(")) return { contrast: 0, width: 0 };
+        const ink = lumOf(stroke), card = lumOf(getComputedStyle(dialog).backgroundColor);
+        return { contrast: ink.opaque ? (Math.max(ink.lum, card.lum) + 0.05) / (Math.min(ink.lum, card.lum) + 0.05) : 0, width: Number.parseFloat(getComputedStyle(mark).strokeWidth) };
+      };
+      const legendRows = new Set([...dialog.querySelectorAll("[data-burndown-legend] > *")].map((item) => Math.round(item.getBoundingClientRect().top))).size;
+      const pairs: string[] = [];
+      texts.forEach((a, i) => texts.slice(i + 1).forEach((b) => { if (a.text !== b.text && meet(a.box, b.box, 1)) pairs.push(`«${a.text}» and «${b.text}»`); }));
+      return {
+        windows: chart.querySelectorAll("[data-burndown-window]").length,
+        noData: [...chart.querySelectorAll("[data-burndown-nodata]")].map((node) => node.getAttribute("data-reason")),
+        hits: [...chart.querySelectorAll("[data-burndown-hit]")].map((node) => node.getAttribute("data-source")),
+        size: { w: frame.right - frame.left, h: frame.bottom - frame.top },
+        labelGap, ticks,
+        days: [...dialog.querySelectorAll("[data-burndown-day]")].map((day) => ({ text: day.textContent ?? "", today: day.hasAttribute("data-today") })),
+        now: chart.querySelectorAll("[data-burndown-now]").length,
+        dash: projected ? getComputedStyle(projected).strokeDasharray : null,
+        ink: projected ? inkOf(projected) : null,
+        curveWidths: [...chart.querySelectorAll("path[data-burndown-known]")].map((path) => inkOf(path).width),
+        /** The dot a moment is written under: the projection's ring, or the hit that spent the week. */
+        ring: (() => { const dot = chart.querySelector("[data-burndown-projection-end], [data-hit-kind='weekly']"); if (!dot) return null; const r = dot.getBoundingClientRect(); const half = getComputedStyle(dot).stroke === "none" ? 0 : Number.parseFloat(getComputedStyle(dot).strokeWidth) / 2; return { left: r.left - half, right: r.right + half, top: r.top - half, bottom: r.bottom + half }; })(),
+        daysBottom: Math.max(...[...dialog.querySelectorAll("[data-burndown-day]")].map((day) => day.getBoundingClientRect().bottom)),
+        plotBox: frame,
+        outside, pairs, legendRows,
+        /** The top of the first stroke, at 100%: the frame's own edge. */
+        firstTop: known && known.tagName === "path" ? known.getBBox().y - Number.parseFloat(getComputedStyle(known).strokeWidth) / 2 : null,
+        projection: chart.querySelector("[data-burndown-projection]")?.getAttribute("data-burndown-projection") ?? null,
+        projectedEnd: projectedEnd ? { x: projectedEnd.x, y: projectedEnd.y } : null,
+        /** The box of the dot the projection ends in, with its stroke. */
+        end: end ? { left: end.x, right: end.x + end.width, bottom: end.y + end.height, half: Number.parseFloat(getComputedStyle(chart.querySelector("[data-burndown-projection-end]")!).strokeWidth) / 2 } : null,
+        label: label ? { text: labelText!, box: box(label), overCurve: label.getBoundingClientRect().bottom <= frame.bottom ? over(box(label)) : 0 } : null,
+        readout: dialog.querySelector("[data-burndown-readout]")?.textContent ?? "",
+        panel: box(dialog),
+        inner: { w: innerWidth, h: innerHeight },
+        popover: popover && bubble ? {
+          state: popover.getAttribute("data-state"), lines: popover.querySelectorAll("[data-line]").length,
+          rows: new Set([...popover.querySelectorAll("[data-line]")].flatMap((line) => { const range = document.createRange(); range.selectNodeContents(line.querySelector(".text-balance") ?? line); return [...range.getClientRects()].filter((r) => r.width > 10).map((r) => Math.round(r.top)); })).size, text: popover.textContent ?? "", box: box(bubble), overCurve: over(box(bubble)),
+          foreign: texts.filter((item) => meet(item.box, box(bubble))).map((item) => item.text),
+        } : null,
+      };
+    };
+    const shoot = async ({ week, width, locale, theme }: Shot) => {
+      const phone = width < 768;
+      const key = `${week}-${width}-${locale}-${theme}`;
+      const must = (ok: boolean, message: string) => { if (!ok) failures.push(`${key}: ${message}`); };
+      const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=account-row&surface=${phone ? "phone" : "footer"}&engine=claude`, { width, height: phone ? 844 : 800 }, theme, locale, "no-preference", phone);
+      try {
+        await page.route("**/api/limits/history*", (route) => {
+          const url = new URL(route.request().url());
+          const account = url.searchParams.get("account") ?? "";
+          const weekly = week === "recorded" ? recorded!.weekly : limitsGridWeekly(week, Math.floor(Date.now() / 1000));
+          const session = { windowStart: null, resetsAt: null, windowSeconds: 5 * 3_600, samples: [] };
+          return route.fulfill({ json: { claude: { session, weekly }, codex: null, claudeAccountId: account, codexAccountId: null, historySince: null } });
+        });
+        if (week === "recorded") await page.clock.setFixedTime(recorded!.now * 1000);
+        const press = page.locator(phone ? '[data-account-chart="backup"]' : '[data-footer-chart="backup"]');
+        await press.waitFor({ timeout: 15_000 });
+        await press.scrollIntoViewIfNeeded();
+        if (phone) await press.tap(); else await press.click();
+        await page.locator("[data-burndown-dialog] [data-burndown-plot]").waitFor({ timeout: 10_000 });
+        await page.waitForTimeout(120);
+        const rest = await page.evaluate(readChart);
+        const frame = async (name: string) => {
+          const { left, right, top, bottom } = rest.panel;
+          const margin = 6;
+          const x = Math.max(0, left - margin), y = Math.max(0, top - margin);
+          await page.screenshot({ path: path.join(out, `${name}.png`), clip: { x, y, width: Math.min(width, right + margin) - x, height: Math.min(rest.inner.h, bottom + margin) - y } });
+        };
+        const expected = FORECAST[week];
+        must(rest.windows === expected.windows, `${rest.windows} window marks, expected ${expected.windows}`);
+        must(JSON.stringify(rest.noData) === JSON.stringify(expected.noData), `no-data spans ${JSON.stringify(rest.noData)}`);
+        must(JSON.stringify(rest.hits) === JSON.stringify(expected.hits), `hit marks ${JSON.stringify(rest.hits)}`);
+        must(rest.outside.length === 0, `marks cross the frame: ${rest.outside.join("; ")}`);
+        must(rest.pairs.length === 0, `texts meet: ${rest.pairs.join("; ")}`);
+        must(rest.legendRows === 1, `the legend takes ${rest.legendRows} rows`);
+        if (week === "single") must(rest.curveWidths.length === 0, "a single reading draws a line");
+        else if (week === "hour") must(rest.curveWidths.length === 0, "a speck of the first hour's curve shows beside the dot on now");
+        else if (week !== "recorded") must(rest.firstTop !== null && Math.abs(rest.firstTop) < 0.1, `the curve at 100% starts ${rest.firstTop} px under the frame's top`);
+        // Six whole days fit any week; its two ends are named when they are long enough, and the hour-old week's today is such an end.
+        const todays = rest.days.filter((day) => day.today).length;
+        must(rest.days.length >= 6 && (week === "hour" ? todays <= 1 : todays === 1), `the days read ${JSON.stringify(rest.days)}`);
+        if (expected.kind !== null) must(rest.labelGap !== null && rest.labelGap >= 4, `the label stands ${rest.labelGap?.toFixed(1)} px from a line`);
+        must(rest.curveWidths.every((stroke) => stroke === 2), `the curve is drawn ${JSON.stringify(rest.curveWidths)} px wide`);
+        if (rest.ink) must(rest.ink.contrast >= 3 && rest.ink.width < 2, `the projection is ${rest.ink.contrast.toFixed(2)}:1 on the card and ${rest.ink.width} px wide`);
+        for (const [i, tick] of rest.ticks.entries()) must(tick.side >= 2 && tick.dot >= 0.3 && tick.length === 7 && (tick.foot === 0 || expected.kind === "spent"), `window ${i + 1}'s tick ${JSON.stringify(tick)} meets a dot or the frame, or is off the 0% edge`);
+        if (expected.kind === "spent") {
+          must(rest.projection === null, "a spent week draws a projection");
+          must(rest.now === 0, "a spent week marks now with a dot beside the one that says when it ran out");
+        } else if (expected.kind === null) {
+          must(rest.now === 1 && rest.projection === null && rest.label === null, "a week with no pace draws a projection or its label");
+        } else {
+          must(rest.now === 1, "now has no dot");
+          must(rest.dash !== null && rest.dash !== "none", "the projection is a solid line");
+          must(rest.projection === expected.kind, `the projection is «${rest.projection}»`);
+          const { end, projectedEnd, size } = rest;
+          must(end !== null && projectedEnd !== null && projectedEnd.x > end.left && projectedEnd.x < end.right && projectedEnd.y < end.bottom, `the line ends at ${JSON.stringify(projectedEnd)}, off its dot ${JSON.stringify(end)}`);
+          if (expected.kind === "runs-out") must(end !== null && Math.abs(end.bottom + end.half - size.h) < 0.1 && end.right < size.w, `the projection's dot ${JSON.stringify(end)} does not rest on the 0% edge of ${JSON.stringify(size)}`);
+          else must(end !== null && Math.abs(end.right + end.half - size.w) < 0.1 && end.bottom < size.h - 4, `the lasting projection's dot is at ${JSON.stringify(end)} of ${JSON.stringify(size)}`);
+        }
+        if (expected.kind === null) { /* Nothing is projected, so nothing is labelled. */ }
+        else if (!rest.label) must(false, "no label on the projection");
+        else {
+          must(rest.label.box.left >= rest.panel.left + 8 && rest.label.box.right <= rest.panel.right - 8, `the label leaves the panel ${JSON.stringify(rest.label.box)}`);
+          must(rest.label.overCurve === 0, "the label lies on a line");
+          const { ring, label: { box: at } } = rest;
+          if (!ring) must(false, "the label has no dot to stand by");
+          else if (expected.kind === "lasts" && at.bottom <= rest.plotBox.bottom) {
+            const away = Math.hypot(Math.max(at.left - ring.right, 0, ring.left - at.right), Math.max(at.top - ring.bottom, 0, ring.top - at.bottom));
+            must(away <= 8 && away >= 3.9, `what is left stands ${away.toFixed(1)} px from its ring`);
+          } else {
+            const off = Math.abs((at.left + at.right) / 2 - (ring.left + ring.right) / 2);
+            const held = at.left - rest.plotBox.left < 1 || rest.plotBox.right - at.right < 1;
+            must(at.top >= rest.daysBottom && (off <= 1.5 || (held && at.left <= ring.left && at.right >= ring.right)), `the date stands ${off.toFixed(1)} px off its ring, ${(at.top - rest.daysBottom).toFixed(1)} px under the days`);
+          }
+          must(expected.kind === "lasts" ? rest.readout.includes(/\d+%/u.exec(rest.label.text)![0]) : rest.readout.includes(rest.label.text), `the label «${rest.label.text}» is not in the sentence «${rest.readout}»`);
+        }
+        if (week === "full") {
+          /* Read from the painted frame: which pixel rows under the plot's top edge carry the curve, and which the projection. */
+          const { data, info } = await sharp(await page.screenshot({ clip: { x: rest.plotBox.left, y: rest.plotBox.top, width: rest.size.w, height: 14 } })).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+          const rowsOf = (from: number, to: number) => {
+            const [first, last] = [from, to].map((share) => Math.round(share * info.width)) as [number, number];
+            const pixel = (x: number, y: number) => [0, 1, 2].map((i) => data[(y * info.width + x) * info.channels + i]!);
+            const card = pixel(first, info.height - 1);
+            const ink = Array.from({ length: info.height }, (_, y) => Math.max(...Array.from({ length: last - first }, (_, i) => Math.hypot(...pixel(first + i, y).map((value, c) => value - card[c]!)))));
+            return ink.flatMap((value, y) => (value > 0.35 * Math.max(...ink) ? [y] : []));
+          };
+          // Now is at 3/7 of the week: each stretch keeps clear of its dot, of the ring and of the label.
+          const curve = rowsOf(0.15, 0.38), dashes = rowsOf(0.48, 0.7);
+          must(curve[0] === 0 && JSON.stringify(curve) === JSON.stringify(dashes), `at 100% the curve is painted on rows ${JSON.stringify(curve)} and the projection on rows ${JSON.stringify(dashes)}`);
+        }
+        const plain = week === "claude-h";
+        if (locale === "uk" && theme === "dark" && !(phone && plain)) await frame(`${phone ? "phone-" : ""}${plain ? "desktop" : week === "codex-i" ? "spent" : week}`);
+        if (!phone && plain && locale === "uk" && theme === "light") await frame("light");
+        if (!phone && plain && locale === "en" && theme === "light") await frame("light-en");
+        if (phone && plain && width === 390 && locale === "uk" && theme === "light") await frame("phone-light");
+        if ((week === "recorded" || week === "full") && theme === "light") await frame(`${phone ? "phone-" : ""}${week}-light`);
+
+        /* Each kind of stretch, by mouse or finger. */
+        const plot = (await page.locator("[data-burndown-plot]").boundingBox())!;
+        const hours = (ago: number) => plot.x + (72 - ago) / 168 * plot.width;
+        const span = recorded ? recorded.weekly.resetsAt! - recorded.weekly.windowStart! : 1;
+        const targets: { name: string; x: number; state: string; says: string }[] = week === "recorded" ? (recorded!.weekly.fiveHour?.windows ?? []).slice(-1).map((item) => {
+          const middle = (Math.max(item.start, recorded!.weekly.windowStart!) + item.endedAt) / 2;
+          return { name: "recorded-window", x: plot.x + (middle - recorded!.weekly.windowStart!) / span * plot.width, state: item.hit ? "hit" : item.endedAt > recorded!.now ? "running" : "ended", says: "" };
+        }) : !plain ? [] : [
+          { name: "window", x: hours(17.5), state: "ended", says: "88%" },
+          { name: "running", x: hours(1), state: "running", says: "29%" },
+          { name: "gap", x: hours(43), state: "no-readings", says: "" },
+          { name: "idle", x: hours(22), state: "idle", says: "" },
+          { name: "hit", x: hours(57.5), state: "hit", says: "" },
+        ];
+        for (const target of targets) {
+          if (phone) await page.touchscreen.tap(target.x, plot.y + plot.height * 0.7); else await page.mouse.move(target.x, plot.y + plot.height * 0.7);
+          await page.locator(`[data-burndown-window-popover][data-state="${target.state}"]`).waitFor({ timeout: 3_000 });
+          await page.waitForTimeout(60);
+          const read = await page.evaluate(readChart);
+          const pop = read.popover;
+          if (!pop) { must(false, `${target.name} opened no popover`); continue; }
+          must(pop.text.includes(target.says), `the ${target.name} popover reads «${pop.text}»`);
+          if (target.name === "hit") must(pop.lines === 2 && pop.rows <= 3, `the hit popover takes ${pop.rows} rows for ${pop.lines} facts`);
+          must(pop.overCurve === 0, `the ${target.name} popover hides ${pop.overCurve} px of the curve or its projection`);
+          must(pop.foreign.length === 0, `the ${target.name} popover lies over ${JSON.stringify(pop.foreign)}`);
+          must(read.outside.length === 0, `with ${target.name} selected, marks cross the frame: ${read.outside.join("; ")}`);
+          must(pop.box.left >= read.panel.left && pop.box.right <= read.panel.right && pop.box.top >= read.panel.top && pop.box.bottom <= read.panel.bottom, `the ${target.name} popover leaves the panel`);
+          if (locale === "uk" && theme === "dark" && width !== 430) {
+            if (target.name === "window") await frame(phone ? "phone-tap" : "desktop-hover");
+            if (target.name === "hit") await frame(phone ? "phone-tap-hit" : "desktop-hover-hit");
+            if (target.name === "gap") await frame(phone ? "phone-tap-gap" : "desktop-hover-gap");
+            if (target.name === "recorded-window") await frame(phone ? "phone-recorded-tap" : "recorded-hover");
+          }
+        }
+        if (phone && plain && width === 390) {
+          /* A drag to the next stretch moves the selection with the finger. */
+          const cdp = await context.newCDPSession(page);
+          const y = plot.y + plot.height * 0.7;
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: hours(57.5), y }] });
+          for (let step = 1; step <= 6; step++) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: hours(57.5 - step), y }] });
+          await page.waitForTimeout(80);
+          const dragged = await page.evaluate(readChart);
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          must(dragged.popover?.state === "ended" && dragged.popover.text.includes("58%"), `the drag left the popover at «${dragged.popover?.text}»`);
+        }
+        must(pageErrors.length === 0, `page errors ${pageErrors.join(" | ")}`);
+      } catch (error) {
+        must(false, error instanceof Error ? error.message.split("\n")[0]! : String(error));
+      } finally { await context.close(); }
+    };
+    try {
+      const shots: Shot[] = [
+        ...[1280, 390, 430].flatMap((width) => (["uk", "en"] as const).flatMap((locale) => (["dark", "light"] as const).map((theme): Shot => ({ week: "claude-h", width, locale, theme })))),
+        ...(["lasts", "codex-i", "hour", "little", "full", "single", "legacy"] as const).flatMap((week) => [1280, 390].flatMap((width) => ([["uk", "dark"], ["en", "light"]] as const).map(([locale, theme]): Shot => ({ week, width, locale, theme })))),
+        ...(recorded ? [1280, 390].flatMap((width) => (["dark", "light"] as const).map((theme): Shot => ({ week: "recorded", width, locale: "uk", theme }))) : []),
+      ];
+      // Four pages at a time: each has its own context, and the server only reads.
+      await Promise.all(Array.from({ length: 4 }, async () => { for (let shot = shots.shift(); shot; shot = shots.shift()) await shoot(shot); }));
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
 });
 
 describe("ChatGPT plan settings", () => {
@@ -17347,6 +17911,286 @@ describe("a closed conversation does not come back through Forward or a reload o
       fs.writeFileSync(path.join(out, "url-sequence.json"), JSON.stringify(sequences, null, 2) + "\n");
     } finally { await browser.close(); stop(); }
   }, 240_000);
+});
+
+/* The board's cold load on a phone (docs/design/board-cold-load-summary.md,
+   "Measurement before and after"). The driver serves a recorded board summary
+   from `LLV_COLD_SUMMARY_BODY`, gzip-encoded with its ETag, to the real Viewer
+   in the fixture, and reads the first screen on a throttled phone: 390×844
+   touch, uk, CPU ×4, 200,000 bytes/s each way with 150 ms latency. A cold run
+   is a new browser context; a reload is the same context, so the browser's
+   saved catalog applies. The body holds private text: it stays where the
+   caller keeps it, and only the aggregate readings leave this test.
+
+   One more document opens in the order a slow network gives (`team=late`):
+   the reader is named while the first summary read is in flight. That read is
+   superseded and the driver answers it late with another catalog; the
+   replacement's catalog must be the saved one within seconds, and stay it. */
+describe("cold summary", () => {
+  browserTest("an older task opens over Overview, survives reload and distinguishes retry from gone", async () => {
+    const root = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "summary-link");
+    fs.mkdirSync(root, { recursive: true });
+    const date = "2026-10-01T00:00:00.000Z";
+    const old = { id: "older", project: "atlas", text: "Review export history", details: "Archive notes",
+      status: "done", placement: "unplaced", assignments: [], revision: "r1", createdAt: date, updatedAt: date, doneAt: date };
+    let reads = 0;
+    const server = await serveEvidenceFixture(root, "src/components/mobile/issue1671Evidence.fixture.tsx", {
+      "/api/files": () => Response.json({ files: [], tasks: [], pipelines: [], flows: [], workflows: [],
+        projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 1 }],
+        boardWindow: { retainedAt: "2026-11-01T00:00:00.000Z", textClip: 600, omitted: { atlas: { tasks: 1 } } } }),
+      "/api/tasks": (request: Request) => {
+        if (new URL(request.url).searchParams.get("id") !== old.id) return Response.json({ tasks: [] });
+        reads++;
+        return reads === 1 ? new Response(null, { status: 503 }) : Response.json({ tasks: [old] });
+      },
+    });
+    const browser = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+      const url = server.base + "?scenario=cold-summary&overview=1#task=";
+      await page.goto(url + old.id);
+      await page.locator("[data-task-read=failed] button").click({ timeout: 10000 });
+      const title = page.locator("[data-phone-task-title]");
+      await title.waitFor({ timeout: 10000 });
+      expect(await title.innerText()).toContain(old.text);
+      await page.screenshot({ path: path.join(root, "opened.png") });
+      await page.reload();
+      await title.waitFor({ timeout: 10000 });
+      expect(reads).toBe(3);
+      await page.goto(url + "gone");
+      await page.locator("[data-phone-task-gone]").waitFor({ timeout: 10000 });
+    } finally { await browser.close(); server.stop(); }
+  }, 90000);
+  browserTest("an older task's link notice stays clear of the release notice, the top bar and the column tabs on a phone, in one type and border, with 44 px targets", async () => {
+    const { captureShellNoticeFrames } = await import("@/components/kanban/issue1695BrowserHarness");
+    const browser = await launchChromium();
+    try {
+      const result = await captureShellNoticeFrames(browser, path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "shell-notices/phone"), true);
+      expect(result.failures).toEqual([]);
+      /* 390 and 320 px, en and uk, light and dark, each read failed, loading and gone. */
+      expect(result.frames).toBe(24);
+      /* The same eight screens with the link notice alone, before the release notice. */
+      expect(result.alone).toBe(8);
+    } finally { await browser.close(); }
+  }, 300_000);
+  browserTest("the Hidden tasks sheet lists a task that joins at the same count as the retention start moves on, and Show on an older task, also one from a hidden group, says it is back only with its card in Done", async () => {
+    const { captureOlderSheetFrames } = await import("@/components/kanban/issue1695BrowserHarness");
+    const browser = await launchChromium();
+    try {
+      const result = await captureOlderSheetFrames(browser, path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "older-sheet/phone"));
+      expect(result.failures).toEqual([]);
+      /* 390 and 320 px, en and uk, light and dark, each read at the sheet, with the joined task, at the held read,
+         its refusal, the opened card, the task that is gone and the card that stands over its group's hide. */
+      expect(result.frames).toBe(56);
+    } finally { await browser.close(); }
+  }, 600_000);
+  const bodyFile = process.env.LLV_COLD_SUMMARY_BODY;
+  const coldTest = bodyFile ? browserTest : test.skip;
+  coldTest("cold summary: the first phone card over a throttled network", async () => {
+    const text = fs.readFileSync(bodyFile!, "utf8");
+    const parsed = JSON.parse(text) as { tasks?: Array<{ project: string }>; boardWindow?: { omitted?: Record<string, { tasks: number }> } };
+    const counts = new Map<string, number>();
+    for (const row of parsed.tasks ?? []) counts.set(row.project, (counts.get(row.project) ?? 0) + 1);
+    const project = process.env.LLV_COLD_SUMMARY_PROJECT ?? [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+    expect(project).toBeTruthy();
+    const gzip = Bun.gzipSync(Buffer.from(text), { level: 6 });
+    const etag = `"${new Bun.CryptoHasher("sha1").update(text).digest("hex")}"`;
+    const root = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "cold-summary");
+    fs.mkdirSync(root, { recursive: true });
+    let served = 0;
+    let reused = 0;
+    const { FILES_SNAPSHOT_MAX_BYTES, FILES_SNAPSHOT_VERSION, usableSnapshot } = await import("@/lib/client/filesSnapshotStore");
+    const { FILES_AUTHORITY_HEADER, SOLO_AUTHORITY, filesAuthorityStamp } = await import("@/lib/filesAuthority");
+    const cacheable = text.length <= FILES_SNAPSHOT_MAX_BYTES;
+    /* Every catalog answer names the scope it was served under, as the real
+       route does for an installation without a team; the browser saves the
+       catalog only for that scope. `no-store` keeps the browser's own HTTP
+       cache out of the reload: a conditional request then comes only from the
+       page's saved catalog. */
+    const answer = { [FILES_AUTHORITY_HEADER]: filesAuthorityStamp(SOLO_AUTHORITY, SOLO_AUTHORITY), "cache-control": "no-store", ETag: etag };
+    /* The next summary read is answered late, with another catalog under another ETag. */
+    const superseded = { next: false, served: 0, answered: Promise.resolve() };
+    const server = await serveEvidenceFixture(root, "src/components/mobile/issue1671Evidence.fixture.tsx", {
+      "/api/files": async (request: Request) => {
+        if (request.method === "HEAD") return new Response(null, { status: 204 });
+        if (superseded.next && new URL(request.url).searchParams.get("view") === "summary") {
+          superseded.next = false;
+          superseded.served += 1;
+          let done!: () => void;
+          superseded.answered = new Promise<void>((resolve) => { done = resolve; });
+          await Bun.sleep(1_500);
+          done();
+          return new Response(JSON.stringify({ ...parsed, tasks: [] }), { headers: { ...answer, ETag: '"superseded"', "content-type": "application/json" } });
+        }
+        if (request.headers.get("if-none-match") === etag) {
+          reused++;
+          return new Response(null, { status: 304, headers: answer });
+        }
+        served += 1;
+        return new Response(gzip, { headers: { ...answer, "content-type": "application/json", "content-encoding": "gzip" } });
+      },
+      "/api/tasks": () => Response.json({ tasks: [], nextCursor: null }),
+    });
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"] });
+    const version = browser.version();
+    const runs = Number(process.env.LLV_COLD_SUMMARY_RUNS ?? 3);
+    const readings: Array<Record<string, unknown>> = [];
+    /* The app shell loads first, unthrottled, as a returning phone has it
+       cached; then the network is throttled and the board's held read is
+       released. Every reading is in ms from that release. */
+    const measure = async (page: Page, cdp: CDPSession, kind: "cold" | "reload" | "held", run: number) => {
+      await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 150, downloadThroughput: 200_000, uploadThroughput: 200_000 });
+      await page.evaluate(() => (window as unknown as { coldRelease: () => void }).coldRelease());
+      await page.waitForFunction(() => (window as unknown as { coldFirstCardMs?: number }).coldFirstCardMs !== undefined, undefined, { timeout: 600_000, polling: 100 });
+      await page.waitForFunction(() => performance.getEntriesByType("resource").some((entry) => entry.name.includes("/api/files?view=summary")), undefined, { timeout: 600_000, polling: 100 });
+      const reading = await page.evaluate(() => {
+        const files = performance.getEntriesByType("resource").filter((entry) => entry.name.includes("/api/files")) as PerformanceResourceTiming[];
+        /* The summary read itself: a presence check shares the path. */
+        const first = files.filter((entry) => entry.name.includes("view=summary")).sort((a, b) => b.decodedBodySize - a.decodedBodySize)[0];
+        const state = window as unknown as { coldFirstCardMs: number; coldParses: number[]; coldReleasedAt: number };
+        const from = (value: number | undefined) => value === undefined ? null : Math.round(value - state.coldReleasedAt);
+        return {
+          filesRequests: files.length,
+          responseStartMs: from(first?.responseStart),
+          transferEndMs: from(first?.responseEnd),
+          transferBytes: first?.transferSize ?? null,
+          decodedBytes: first?.decodedBodySize ?? null,
+          filesDecodedBytes: files.reduce((sum, entry) => sum + entry.decodedBodySize, 0),
+          parseMs: state.coldParses.length ? Math.round(Math.max(...state.coldParses)) : null,
+          firstCardMs: from(state.coldFirstCardMs),
+          shellMs: Math.round(state.coldReleasedAt),
+        };
+      });
+      readings.push({ kind, run, ...reading });
+      await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+      return reading;
+    };
+    /* The page's saved catalog, read straight from IndexedDB: with an ETag,
+       whether the record carries it (a plain boolean, cheap to poll); without
+       one, the record itself. */
+    const savedCatalog = (page: Page, expected: string | null) => page.evaluate(async (wanted): Promise<unknown> => {
+      const record = (await indexedDB.databases()).some((db) => db.name === "delegatus-boot") ? await new Promise<{ etag?: unknown } | null>((resolve) => {
+        const open = indexedDB.open("delegatus-boot");
+        open.onerror = () => resolve(null);
+        open.onsuccess = () => {
+          const db = open.result;
+          if (!db.objectStoreNames.contains("snapshot")) { db.close(); resolve(null); return; }
+          const read = db.transaction("snapshot").objectStore("snapshot").get("files");
+          read.onsuccess = () => resolve(read.result ?? null);
+          read.onerror = () => resolve(null);
+          db.close();
+        };
+      }) : null;
+      return wanted === null ? record : record?.etag === wanted;
+    }, expected);
+    let heldOrder: Record<string, unknown> | null = null;
+    const openCold = async (query = "") => {
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "uk-UA" });
+      try {
+        await context.addInitScript(() => {
+          localStorage.setItem("llv_lang", "uk");
+          let release!: () => void;
+          const ready = new Promise<void>((resolve) => { release = resolve; });
+          const parses: number[] = [];
+          Object.assign(window, { coldReady: ready, coldParses: parses, coldRelease: () => { Object.assign(window, { coldReleasedAt: performance.now() }); release(); } });
+          const parse = JSON.parse;
+          JSON.parse = function (value: string, reviver?: Parameters<typeof JSON.parse>[1]) {
+            if (typeof value !== "string" || value.length < 100_000) return parse(value, reviver);
+            const started = performance.now();
+            try { return parse(value, reviver); } finally { parses.push(performance.now() - started); }
+          } as typeof JSON.parse;
+          const seen = () => [...document.querySelectorAll("[data-phone-card] [data-phone-card-title]")].some((node) => node.textContent?.trim());
+          new MutationObserver((_, observer) => {
+            if (!seen()) return;
+            Object.assign(window, { coldFirstCardMs: performance.now() });
+            observer.disconnect();
+          }).observe(document, { childList: true, subtree: true, characterData: true });
+        });
+        const page = await context.newPage();
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+        await cdp.send("Network.enable");
+        await page.goto(`${server.base}?scenario=cold-summary${query}#p=${encodeURIComponent(project!)}`, { timeout: 300_000 });
+        return { context, page, cdp };
+      } catch (error) {
+        await context.close();
+        throw error;
+      }
+    };
+    try {
+      for (let run = 1; run <= runs; run += 1) {
+        const { context, page, cdp } = await openCold();
+        try {
+          await measure(page, cdp, "cold", run);
+          /* The saved catalog is written on idle or when the page hides. Each
+             poll is one awaited read that answers a plain boolean, under one
+             deadline. */
+          if (cacheable) {
+            const deadline = Date.now() + 30_000;
+            let saved = false;
+            while (!saved && Date.now() < deadline) {
+              saved = (await savedCatalog(page, etag)) === true;
+              if (!saved) await Bun.sleep(250);
+            }
+            const record = await savedCatalog(page, null);
+            expect(record).not.toBeNull();
+            const stored = record as { etag: string; version: number; text: string; authority?: { owner: string; signature: string } };
+            expect(stored.etag).toBe(etag);
+            expect(stored.version).toBe(FILES_SNAPSHOT_VERSION);
+            expect(stored.authority).toEqual({ owner: SOLO_AUTHORITY, signature: SOLO_AUTHORITY });
+            expect(usableSnapshot(record, Date.now())).toBe(true);
+            const catalog = JSON.parse(stored.text) as { tasks?: unknown[] };
+            expect(catalog.tasks?.length ?? 0).toBeGreaterThan(0);
+            expect(catalog.tasks?.length).toBe(parsed.tasks?.length);
+          }
+          const before = { reused, served };
+          await page.reload({ timeout: 300_000 });
+          const reload = await measure(page, cdp, "reload", run);
+          if (cacheable) {
+            expect(reused).toBeGreaterThan(before.reused);
+            expect(served).toBe(before.served);
+            /* Revalidated from the saved catalog: no catalog bytes came back. */
+            expect(reload.filesDecodedBytes).toBe(0);
+            expect(reload.decodedBytes).toBe(0);
+          } else expect(served).toBeGreaterThan(before.served);
+        } finally { await context.close(); }
+      }
+      if (cacheable) {
+        superseded.next = true;
+        const { context, page, cdp } = await openCold("&team=late");
+        try {
+          const before = served;
+          await measure(page, cdp, "held", 1);
+          const from = Date.now();
+          let saved = false;
+          while (!saved && Date.now() - from < 10_000) {
+            saved = (await savedCatalog(page, etag)) === true;
+            if (!saved) await Bun.sleep(250);
+          }
+          const savedAfterMs = saved ? Date.now() - from : null;
+          /* The superseded answer comes after the reader changed: once it is out, the record still holds the replacement. */
+          await superseded.answered;
+          await Bun.sleep(1_000);
+          const record = await savedCatalog(page, null) as { etag?: string; authority?: { owner: string; signature: string } } | null;
+          heldOrder = { supersededReads: superseded.served, replacementReads: served - before, savedAfterMs, savedEtag: record?.etag === etag ? "replacement" : record?.etag ? "other" : null };
+          expect(superseded.served).toBe(1);
+          expect(served).toBeGreaterThan(before);
+          expect({ savedAfterMs: savedAfterMs !== null, savedEtag: heldOrder.savedEtag }).toEqual({ savedAfterMs: true, savedEtag: "replacement" });
+          expect(record?.authority).toEqual({ owner: SOLO_AUTHORITY, signature: SOLO_AUTHORITY });
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    const summary = {
+      driver: "src/components/mobile/issue1671Evidence.browser.test.tsx",
+      conditions: { viewport: "390x844", touch: true, locale: "uk", cpuThrottling: 4, network: { bytesPerSecond: 200_000, latencyMs: 150, appliesAfter: "app shell load" }, readingsFrom: "release of the board read", browser: version },
+      body: { decodedBytes: Buffer.byteLength(text), gzipBytes: gzip.length, tasks: parsed.tasks?.length ?? 0,
+        omittedTasks: Object.values(parsed.boardWindow?.omitted ?? {}).reduce((sum, entry) => sum + entry.tasks, 0), projectTasks: counts.get(project!) ?? 0 },
+      served, reused, readings, heldOrder,
+    };
+    fs.writeFileSync(path.join(root, `readings-${process.env.LLV_COLD_SUMMARY_LABEL ?? "run"}.json`), JSON.stringify(summary, null, 2) + "\n");
+    expect(readings.filter((entry) => entry.kind === "cold")).toHaveLength(runs);
+    expect(readings.filter((entry) => entry.kind === "reload")).toHaveLength(runs);
+  }, 3_600_000);
 });
 
 /* #5088: the phone answers a lane's question on the task screen, under the stage

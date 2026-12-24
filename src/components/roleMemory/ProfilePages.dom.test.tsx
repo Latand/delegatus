@@ -5,6 +5,7 @@ import { installActEnv } from "@/test-helpers/actEnv";
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
 import type { HistoryPage, LocalProfile, ProfileAction, ProfilePanel, RuleListPage } from "@/lib/memory/localProfile/contract";
 import type { RoleMemoryProjectView, RuleView } from "@/lib/memory/roleTypes";
+import { rolePanelAnswer } from "./rolePanel.fixture";
 
 /* The memory profile kept on this machine, pressed through the real window
    over a server that keeps what it was told (docs/design/memory-profiles.md §10). */
@@ -55,7 +56,7 @@ async function withWindow(server: Server, check: (screen: Screen) => Promise<voi
   let reads = 0, closed = 0;
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const url = new URL(String(input), "http://localhost");
-    if (url.pathname === "/api/role-memory") return Response.json(rules);
+    if (url.pathname === "/api/role-memory") return rolePanelAnswer(rules, String(input));
     if (url.pathname === "/api/memory-profile/export") return server.exported!();
     if (url.pathname === "/api/memory-profile/history") { const page = server.history!(url.searchParams.get("cursor")); return page ? Response.json(page) : Response.json({ code: "git_deadline" }, { status: 503 }); }
     if (url.pathname === "/api/memory-profile/rules") return Response.json(server.list!(url.searchParams.get("kind")!));

@@ -12,7 +12,7 @@ import { ENGINE_MODELS } from "@/lib/agent/models";
 import { dateTimeFormatter } from "@/lib/dateTimeFormatter";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
 
-import { COMPACT_SUFFIX, clearOf, coversNothingForbidden, rankSpendPlacement, scrollOffsets, scrollersOf, settleSpendPlacement, spendCandidates, spendRanker, windowTextScanner, type Box, type SpendKind, type SpendRanker, type WindowTextBoxes } from "./spendPopoverPlacement";
+import { COMPACT_SUFFIX, clearOf, coversNothingForbidden, inGap, rankSpendPlacement, scrollOffsets, scrollersOf, settleSpendPlacement, spendCandidates, spendGaps, spendRanker, windowTextScanner, type Box, type SpendGap, type SpendKind, type SpendRanker, type WindowTextBoxes } from "./spendPopoverPlacement";
 import { useTaskSpend } from "./taskSpendSummaries";
 
 /** The bubble's compact arrangement (the providers side by side) is a data attribute the stylesheet reads; the placement sets it while it measures. */
@@ -150,6 +150,8 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
   const ref = useRef<HTMLSpanElement>(null);
   const pressed = useRef(false);
   const kind = useRef<SpendKind | null>(null);
+  /** The gaps the chosen place was fitted to; empty while it is one of the standard places. */
+  const gaps = useRef<SpendGap[]>([]);
   const ownText = useRef<{ card: Box; boxes: Box[] } | null>(null);
   /** Set when the placement scrolled the card to make room: the marks have moved from under a stationary mouse, which the browser reports as a leave. */
   const scrolled = useRef(false);
@@ -178,7 +180,7 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
   useEffect(() => {
     if (!open) {
       pointerAt.current = null;
-      kind.current = null; ownText.current = null; scrolled.current = false; hoverOpened.current = false;
+      kind.current = null; gaps.current = []; ownText.current = null; scrolled.current = false; hoverOpened.current = false;
       return;
     }
     const away = (event: PointerEvent) => {
@@ -208,7 +210,7 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
     /* The bubble's size at a width does not change while it is placed, a scroll included: it is measured once per width, so a step of the search below lays nothing out again. */
     const sizes = new Map<string, { width: number; height: number }>();
     /** The board, the seat and the bubble's places as they stand now. */
-    const read = () => {
+    const read = (fitted: SpendGap[] = gaps.current) => {
       const anchor = ref.current!.getBoundingClientRect();
       const board = card.closest<HTMLElement>("[data-kanban-board]")?.getBoundingClientRect();
       const seat = [...document.querySelectorAll<HTMLElement>("[data-kanban-seat]")].map(el => el.getBoundingClientRect()).filter(box => box.width > 0 && box.height > 0);
@@ -216,7 +218,7 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
         viewport: { width: window.innerWidth, height: window.innerHeight }, card: card.getBoundingClientRect(), anchor,
         bounds: board, avoid: seat.filter(box => box.bottom <= anchor.top + 1 || box.top >= anchor.bottom - 1),
         /* Two providers can stand side by side; one has nothing to rearrange. */
-        compactable: summary.providers.length > 1,
+        compactable: summary.providers.length > 1, gaps: fitted,
       };
       const sizeAt = (maxWidth: number, compact = false) => {
         const key = `${compact ? 1 : 0}:${maxWidth}`;
@@ -247,8 +249,8 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
          keeps the bubble hidden until the last. The opening reads nothing, so the layout its new bubble needs is not forced
          inside it; the next tasks walk the window's structure, each stopping at its budget; the one after them reads the board,
          the seat, the bubble's sizes and the window's text together, so they agree;
-         the ones after it rank the places, each stopping at its budget; the last ones search the scrollers when nothing in
-         the window is clean. A measure before the search (a render, a scroll) starts the work over against the window as it
+         the ones after it rank the places, each stopping at its budget; when nothing in the window is clean, one more fits the
+         compact bubble to the gaps above the card, and the last ones search the scrollers. A measure before the search (a render, a scroll) starts the work over against the window as it
          now stands; one during the search comes from the search's own scrolls and leaves it to finish. */
       if (choosing.current) {
         if (searching.current) return PLACEMENT_PENDING;
@@ -329,13 +331,28 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
         };
         go();
       };
+      /* The compact bubble at the exact width of a gap the controls above the card leave: a clean place there needs no scroll. */
+      const fit = (first: Chosen) => {
+        const { ownTitle, ownState, controls, headerControls, chrome } = first.text;
+        const found = spendGaps(first.view.candidates, [...ownTitle, ...ownState, ...controls, ...headerControls, ...chrome], first.view.frame);
+        if (found.length) {
+          const fitted = read(found);
+          const ranked = rankSpendPlacement(fitted.candidates.filter(c => inGap(c.kind)), { ...first.text, anchor: fitted.anchor, keepOut: fitted.input.avoid }, fitted.frame);
+          if (ranked && coversNothingForbidden(ranked.score)) {
+            gaps.current = found;
+            return done({ view: fitted, text: first.text, ranked });
+          }
+        }
+        if (scrollersOf(card).length) later(() => search(first));
+        else done(first);
+      };
       const rank = () => {
         const started = performance.now();
         const finished = ranker!.run(started + SPEND_TASK_BUDGET_MS);
         ranking += performance.now() - started;
         if (!finished) return later(rank);
         const chosen = { view: view!, text: text!, ranked: ranker!.best() };
-        if (chosen.ranked && !coversNothingForbidden(chosen.ranked.score) && scrollersOf(card).length) later(() => search(chosen));
+        if (chosen.ranked && !coversNothingForbidden(chosen.ranked.score)) later(() => fit(chosen));
         else done(chosen);
       };
       /* The window's structure is walked first, in tasks that each stop at the budget: on a busy page the whole walk took

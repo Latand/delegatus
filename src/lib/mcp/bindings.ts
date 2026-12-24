@@ -50,6 +50,8 @@ import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
 import { findSeatRound, issueReportConsent, mutateSeatRound } from "@/lib/prototypeReview/seatRounds";
 import type { DecidePrototypeInput, PrototypeReviewRound, PrototypeRoundRead } from "@/lib/prototypeReview/types";
 import { setFormDeadlineBinding } from "./formDeadlineTool";
+import { seatOrders } from "@/lib/decisions/orderReads";
+import { recordOperatorDecisionBinding } from "./operatorDecisionTool";
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound } from "@/lib/prototypeReview/store";
 import { acknowledgePrototypeDelivery, PrototypeAcknowledgementError } from "@/lib/prototypeReview/acknowledgement";
@@ -74,6 +76,7 @@ import { autoRotationCompactionAnswer, autoRotationFailureAnswer } from "@/lib/m
 import { readBridgeReportLog } from "@/lib/bridge/store";
 import { archiveConversationPaths } from "@/lib/board/archivePlacement";
 import { readDeliveryProgress, type DeliveryProgressRecord } from "@/lib/runtime/deliveryProgress";
+import { assignmentClosure, type ClosureEvidence } from "@/lib/boardMaintenance/closure";
 import { maintainerCallerOf, maintainerTaskWriteRefusal, maintenanceChange, retiredSeatTask, type MaintainerCaller } from "@/lib/boardMaintenance/guard";
 import { recordMaintenanceChange, recordMaintenanceLogGap } from "@/lib/boardMaintenance/store";
 import { maintenanceLaneIsOpen } from "@/lib/boardMaintenance/evidence";
@@ -164,6 +167,7 @@ import {
   livenessRecordIsLive,
   productionLivenessSources,
   DEFAULT_EVIDENCE_DEADLINE_MS,
+  type AgentLivenessRecord,
   type AgentLivenessSources,
 } from "@/lib/lifecycle/liveness";
 import { refreshLifecycleJournal } from "@/lib/lifecycle/projector";
@@ -260,11 +264,13 @@ import { completedScanForMcp } from "./completedScan";
 import { readCachedResourceSessions, readResources, readResourcesWithDiagnostic } from "@/lib/resources";
 import { thermalPolicySection } from "@/lib/runtime/thermalPolicy";
 import { adoptLiveRootSession, conversationRole, type RootSessionSource } from "@/lib/root/adopt";
-import { changedMappingRows, type RoleMappingAuditRow, roleLaunchChoices, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
+import { roleLaunchChoices, roleMappingRow, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
 import { listRoles, resolveSpawnRole } from "@/lib/roles/registry";
 import { spawnSizingRefusal } from "@/lib/roles/sizing";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
-import { changeRoleMapping, loadRoleRegistrySnapshotOrDefaults, parseRoleMappingPatch, RoleStoreError, type RoleMappingChange } from "@/lib/roles/store";
+import { changeProjectRoleMapping, changeRoleMapping, loadRoleDefinitions, loadRoleRegistrySnapshotOrDefaults, parseRoleMappingPatch, RoleStoreError, type RoleMappingChange } from "@/lib/roles/store";
+import { projectRoleRows } from "@/lib/roles/projectRows";
+import { plannedStagesNamingAnotherRuntime } from "@/lib/pipelines/tableRuntime";
 import { conversationRuntime } from "@/lib/agent/conversationRuntime";
 import type { RoleDefinition, RoleParameter } from "@/lib/roles/types";
 import { conversationAgentRole, isSpawnDeniedRole, readSpawnAdmissionFence, reviewerOriginSpawnGuidance, spawnTaskProjectError, type SpawnAdmissionFence } from "@/lib/agent/spawnAdmission";
@@ -1727,7 +1733,7 @@ function validateExplicitMcpLaunchModel(args: McpToolArgs, fallbackRole?: string
   if (!model) return;
   if (args.engine !== undefined && args.engine !== "claude" && args.engine !== "codex" && args.engine !== "copilot" && args.engine !== "antigravity") return;
   const roleId = text(args.role) || fallbackRole;
-  const role = roleId ? resolveSpawnRole({ role: roleId, roleParams: args.roleParams, confirm: args.confirm }) : null;
+  const role = roleId ? resolveSpawnRole({ role: roleId, roleParams: args.roleParams, confirm: args.confirm, project: args.project, cwd: args.cwd }) : null;
   let engine: "claude" | "codex" | "copilot" | "antigravity" | null = null;
   if (args.engine === "claude" || args.engine === "codex" || args.engine === "copilot" || args.engine === "antigravity") engine = args.engine;
   else if (role?.ok && role.value) engine = role.value.config.engine;
@@ -1886,7 +1892,7 @@ export function requestAttentionOperationKey(clientRequestId: string): string {
 function refuseMcpSpawnSizing(args: McpToolArgs, dependencies: Pick<ViewerMcpDomainDependencies, "callerAttribution" | "attentionAuthority" | "registrySnapshot">): void {
   const roleId = text(args.role);
   const role = roleId
-    ? resolveSpawnRole({ role: roleId, roleParams: defaultMcpSpawnRoleParams(args) ?? args.roleParams, confirm: args.confirm, engine: args.engine, model: args.model, effort: args.effort })
+    ? resolveSpawnRole({ role: roleId, roleParams: defaultMcpSpawnRoleParams(args) ?? args.roleParams, confirm: args.confirm, engine: args.engine, model: args.model, effort: args.effort, project: args.project, cwd: args.cwd })
     : null;
   /* An unresolvable role is the route's to refuse, with its own words. */
   if (role && !role.ok) return;
@@ -1937,7 +1943,7 @@ function requireMcpDeployerConfirmation(args: McpToolArgs): void {
   if (text(args.role) !== "deployer") return;
   const role = resolveSpawnRole({
     role: "deployer", roleParams: defaultMcpSpawnRoleParams(args) ?? args.roleParams,
-    confirm: args.confirm, engine: args.engine, model: args.model, effort: args.effort,
+    confirm: args.confirm, engine: args.engine, model: args.model, effort: args.effort, project: args.project, cwd: args.cwd,
   });
   if (!role.ok) throw new McpToolRefusal(role.error, { status: 400 });
 }
@@ -2224,9 +2230,9 @@ function maintenanceCaller(dependencies: ViewerMcpDomainDependencies): Maintaine
   if (!conversationId || !dependencies.registrySnapshot) return null;
   return maintainerCallerOf(conversationId, dependencies.registrySnapshot());
 }
-function assertMaintenanceWrite(caller: MaintainerCaller | null, args: McpToolArgs, task?: BoardTask, create = false, openPipeline?: string, liveAgent?: string, retiredSeat = false): void {
+function assertMaintenanceWrite(caller: MaintainerCaller | null, args: McpToolArgs, task?: BoardTask, create = false, openPipeline?: string, evidence?: ClosureEvidence, retiredSeat = false): void {
   if (!caller) return;
-  const refusal = maintainerTaskWriteRefusal({ caller, args, task, create, openPipeline, liveAgent, retiredSeat });
+  const refusal = maintainerTaskWriteRefusal({ caller, args, task, create, openPipeline, ...evidence, retiredSeat });
   if (refusal) throw new McpToolRefusal(refusal.error, { code: refusal.code, field: refusal.field, status: 403 });
 }
 function logMaintenanceWrite(caller: MaintainerCaller | null, tool: "create_task" | "update_task", before: BoardTask | undefined, after: BoardTask, fields: string[]): void {
@@ -2784,37 +2790,43 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   let changedFields: string[] = [];
   let prior: BoardTask | undefined;
   let updated: BoardTask | undefined;
-  let liveAgent: string | undefined;
-  const checkedAssignments = new Set<string>();
-  const assignmentKey = (a: BoardTask["assignments"][number]) => JSON.stringify([a.conversationId, a.launchId, a.path, a.state]);
   const closingOrHiding = args.status === "done" || args.hide === true || args.board === "hidden";
+  const allowExit = args.status === "done" && args.hide !== true && args.board !== "hidden";
+  const checked: { row?: AgentLivenessRecord; probe: AgentLivenessSources["probe"] }[] = [];
+  let checkedAssignments: string | undefined;
   if (maintainer && closingOrHiding) {
     const task = loadTasks().find(t => t.id === taskId);
-    for (const assignment of task?.assignments ?? []) {
-      checkedAssignments.add(assignmentKey(assignment));
-      const id = assignment.conversationId;
-      const transcriptPath = assignment.path;
-      if (!id && !transcriptPath) {
-        liveAgent = assignment.launchId ?? "an assignment without a resolvable identity";
-        continue;
-      }
-      const snapshot = await agentLivenessSnapshot({ ...(id ? { conversationId: id } : { transcriptPath: transcriptPath! }), limit: 1 }, dependencies.livenessSources());
-      const record = snapshot.conversations[0];
-      // Use agent_activity's lifecycle verdict. An expired unhosted transcript
-      // can be gone with an unknown host; a live idle host is still an agent.
-      // Only a freshly read settled transcript permits closure. Missing or
-      // budget-degraded evidence remains a refusal.
-      if (!record || record.lifecycle !== "gone" || record.turnState !== "idle" || record.evidenceSource !== "transcript") liveAgent = id ?? transcriptPath ?? "an unconfirmed assignment";
+    checkedAssignments = JSON.stringify(task?.assignments);
+    for (const { conversationId, path } of task?.assignments ?? []) {
+      const sources = dependencies.livenessSources();
+      const snapshot = conversationId || path ? await agentLivenessSnapshot({
+        ...(conversationId ? { conversationId } : { transcriptPath: path! }), limit: 1,
+      }, sources) : undefined;
+      checked.push({ row: snapshot?.conversations[0], probe: sources.probe });
     }
   }
   const mutate = (tasks: BoardTask[]) => {
+    const exitNotes: string[] = [];
     prior = readMutationTask(tasks, taskId);
     assertWorkspaceMcpCall(prior?.project);
     const pipelines = maintainer ? dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? [] : [];
     const open = pipelines.find(p => p.taskIds?.includes(taskId) && maintenanceLaneIsOpen(p));
-    if (maintainer && closingOrHiding && prior?.assignments.some(a => !checkedAssignments.has(assignmentKey(a)))) liveAgent = "a new assignment whose liveness has not been checked";
-    const retiredSeat = !!maintainer && closingOrHiding && !!prior && !!dependencies.registrySnapshot && retiredSeatTask(prior, dependencies.registrySnapshot());
-    assertMaintenanceWrite(maintainer ? maintenanceCaller(dependencies) : null, args, prior, false, open?.id, liveAgent, retiredSeat);
+    const evidence: ClosureEvidence = {};
+    let retiredSeat = false;
+    const currentCaller = maintainer ? maintenanceCaller(dependencies) : null;
+    if (maintainer && closingOrHiding && prior) {
+      const registry = dependencies.registrySnapshot();
+      retiredSeat = retiredSeatTask(prior, registry);
+      if (JSON.stringify(prior.assignments) !== checkedAssignments) evidence.unresolved = "assignments changed during liveness checks";
+      else prior.assignments.forEach((assignment, index) => {
+        const { row, probe } = checked[index];
+        const verdict = assignmentClosure(assignment, row, registry, probe, allowExit);
+        evidence.liveAgent ??= verdict.liveAgent;
+        evidence.unresolved ??= verdict.unresolved;
+        if (verdict.note) exitNotes.push(verdict.note);
+      });
+    }
+    assertMaintenanceWrite(currentCaller ?? maintainer, args, prior, false, open?.id, evidence, retiredSeat);
     const before = fieldValues(prior);
     const member = actionMember();
     const noteAuthor = member ? { kind: "operator" as const } : caller.kind === "manager"
@@ -2824,6 +2836,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
       workLinks: taskWorkLinkContext(() => dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? []),
       dueStepLane: dueStepLaneOf(dependencies) });
     if (outcome.ok) {
+      if (exitNotes.length) outcome.notes = [...outcome.notes ?? [], ...exitNotes];
       changedFields = changedFieldNames(before, outcome.task);
       updated = outcome.task;
     }
@@ -4147,6 +4160,19 @@ function conversationEngineForRoot(rootName: PinnedTranscript["rootName"]): "cla
   if (rootName === "copilot-sessions") return "copilot";
   if (rootName === "antigravity-sessions") return "antigravity";
   return null;
+}
+
+/** The newest messages the conversation's own agent wrote, within one page of the
+    bounded transcript read; none when the transcript cannot be read. */
+function conversationAgentTexts(conversationId: string, dependencies: Pick<ViewerMcpDomainDependencies, "pinnedTranscript">): Array<{ text: string; at: string | null }> {
+  const pathname = agentRegistry().conversation(conversationId as `conversation_${string}`)?.generations.at(-1)?.path;
+  const pinned = pathname ? (dependencies.pinnedTranscript ?? openPinnedTranscript)(pathname) : undefined;
+  if (!pinned) return [];
+  try {
+    const engine = conversationEngineForRoot(pinned.rootName);
+    return engine ? readMessagesPage({ descriptor: pinned.descriptor, size: pinned.stat.size, engine },
+      { kinds: new Set(["message"]), roles: new Set(["assistant"]), limit: 200, maxChars: 16_000 }).records.map(record => ({ text: record.text, at: record.ts })) : [];
+  } finally { fs.closeSync(pinned.descriptor); }
 }
 
 function conversationMessageSet<T extends string>(
@@ -5614,6 +5640,7 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
   const conversation = registry.conversation(active.conversationId as `conversation_${string}`);
   const generation = conversation?.generations.at(-1);
   const transcriptPath = generation?.path ?? active.path;
+  const seat = { ...active, path: transcriptPath };
   /* During the boot window the spawn receipt already exists while the registry
      conversation still has no settled generation. The seat intent carries the
      receipt's client key, so the same registry source supplies the launch
@@ -5679,7 +5706,7 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
     ...base,
     ...designation,
     designated: true,
-    seat: full ? active : compactOrchestratorSeat(active),
+    seat: full ? seat : compactOrchestratorSeat(seat),
     seatEpoch: active.seatEpoch,
     conversationId: active.conversationId,
     ...(deputies.length ? { deputies } : {}),
@@ -6013,6 +6040,8 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
     /* The stored note is an explicit read; its length acknowledges a write. The wake shows
        only a marked preview of a long note; this is the whole of it. */
     ...(echoPrompt ? { monitorPrompt: storedPrompt } : {}),
+    /* Every order in force now, whole; null says the list could not be read. */
+    ...(verbose ? { operatorOrders: seatOrders(project) } : {}),
     monitorPromptLength: storedPrompt?.length ?? 0,
     revision: recordRevision(settings),
     ...(changed ? { changedFields: Object.keys(change) } : {}),
@@ -6146,6 +6175,10 @@ function seatTickFenceAnswer(project: string, wakeIntervalMs: number, now: numbe
  *   the launch catalogue, a shape the store would refuse, or a stale
  *   `expectedRevision`. The refusal names the valid choices, or carries the
  *   current registry, and nothing is written.
+ * - **Whose row.** With `project` the write sets or clears that project's own
+ *   rows, optionally until a date; without it, the machine's.
+ * - **What it does not reach.** A planned stage whose creator named a runtime
+ *   keeps it; the answer lists those stages for `override-stage`.
  * - **What is recorded.** Every write appends who wrote it and each row's before
  *   and after to `role-presets-audit.jsonl` beside role-presets.json.
  */
@@ -6166,12 +6199,16 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
   };
   if (args.overrides === undefined && args.workerLimit === undefined) {
     if (args.expectedRevision !== undefined) throw new Error("expectedRevision applies to a write; send it with overrides");
+    if (args.until !== undefined) throw new Error("until ends a project's row; send it with overrides and project");
     const detail = args.detail === true;
     const { own, counts } = workerContext();
     const stored = readWorkerLimits();
     const machine = effectiveWorkerLimit("");
     const project = own ? canonicalOrchestratorProject(own) : null;
-    return redactPayload({ ...roleRegistryAnswer(loadRoleRegistrySnapshotOrDefaults(), { detail }), ...(detail ? { choices: roleLaunchChoices() } : {}), workerLimit: {
+    const named = text(args.project) ? await resolveOrchestratorToolProject(text(args.project), dependencies, false) : "";
+    /* Without a project the roles are the machine's; the rows of the caller's own project are named beside them. */
+    const ownRows = !named && project ? projectRowsAnswer(project) : null;
+    return redactPayload({ ...roleRegistryAnswer(loadRoleRegistrySnapshotOrDefaults(named), { detail }), ...(ownRows ? { projectRows: ownRows } : {}), ...(detail ? { choices: roleLaunchChoices() } : {}), workerLimit: {
       machine: { value: machine.machine, source: stored.machine ? "machine" : "default", changedAt: stored.machine?.changedAt ?? null, changedBy: stored.machine?.changedBy ?? null },
       here: project ? { project, value: projectWorkerLimit(project, stored)?.value ?? null, effective: effectiveWorkerLimit(project).value, source: effectiveWorkerLimit(project).source, running: counts.byProject.get(project) ?? 0 } : null,
       runningMachine: counts.machine, bounds: [1, 64],
@@ -6210,6 +6247,11 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     );
   }
 
+  if (args.until != null && (typeof args.until !== "string" || !Number.isFinite(Date.parse(args.until)))) throw new Error("until must be an ISO date and time, or null for no end");
+  if (args.project !== undefined && !text(args.project)) throw new Error("project must be non-empty");
+  const project = args.project === undefined ? null : await resolveOrchestratorToolProject(text(args.project), dependencies, false);
+  if (project === null && args.until !== undefined) throw new Error("until ends a project's row; name the project");
+
   const confirmedAntigravity = args.confirmAntigravity;
   if (confirmedAntigravity !== undefined && (!Array.isArray(confirmedAntigravity) || confirmedAntigravity.some((row) => typeof row !== "string" || !row.trim() || row.length > 64))) {
     throw new Error("confirmAntigravity must be a list of row keys such as builder or builder:frontend");
@@ -6222,11 +6264,13 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
   };
   let change: RoleMappingChange;
   try {
-    change = changeRoleMapping(patch, {
+    const options = {
       ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       writer: { actor, clientRequestId: text(args.clientRequestId) || null },
       ...(confirmedAntigravity !== undefined ? { confirmedAntigravity: confirmedAntigravity as string[] } : {}),
-    });
+    };
+    change = project === null ? changeRoleMapping(patch, options)
+      : changeProjectRoleMapping(project, patch, { ...options, until: args.until == null ? null : new Date(args.until as string).toISOString() });
   } catch (error) {
     if (error instanceof RoleStoreError || error instanceof FileTransactionBusyError) throw error;
     /* The store rolled the SQLite transaction back when the record failed. */
@@ -6235,6 +6279,7 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
       { code: "role_presets_audit_unavailable" },
     );
   }
+  if (change.state === "invalid") throw new McpToolRefusal(change.error, { code: "role_presets_invalid" });
   if (change.state === "antigravity_unconfirmed") {
     const named = change.rows.map((row) => row.row);
     throw new McpToolRefusal(
@@ -6248,14 +6293,50 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
       { code: "role_presets_stale_revision", ...roleRegistryAnswer(change.current, { detail: true }), choices: roleLaunchChoices() },
     );
   }
-  const rows: RoleMappingAuditRow[] = changedMappingRows(change.before.roles, change.merged);
+  const { rows } = change;
   return redactPayload({
     changed: rows.length > 0,
+    ...(project !== null ? { project, projectRows: change.after.projectRows ?? {} } : {}),
     revision: change.after.revision,
     previousRevision: change.before.revision,
     health: change.after.health,
     rows,
+    ...plannedStagesAnswer(new Set(Object.entries(patch).flatMap(([id, entry]) => [
+      ...(entry?.config !== undefined ? [id] : []), ...Object.keys(entry?.variants ?? {}).map((variant) => `${id}:${variant}`)])), project, dependencies),
   });
+}
+
+/** A project's own rows as an agent reads them. An unreadable file reads as unknown. */
+function projectRowsAnswer(project: string): Record<string, unknown> {
+  try {
+    return { project, rows: Object.fromEntries(Object.entries(projectRoleRows(project)).map(([row, { changedBy: _by, ...held }]) => [row, held])) };
+  } catch (error) {
+    return { project, rows: null, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+const PLANNED_STAGES_SHOWN = 50;
+
+/** The planned stages a write does not reach, because their creator named
+    another runtime: override-stage changes each. The table is already written,
+    so a board that cannot be read is said here and refuses nothing. */
+function plannedStagesAnswer(rows: ReadonlySet<string>, project: string | null, dependencies: ViewerMcpDomainDependencies): Record<string, unknown> {
+  if (!rows.size) return {};
+  try {
+    const pipelines = (dependencies.listPipelineRecords?.() ?? dependencies.getPipelines().pipelines)
+      .filter((pipeline) => project === null || canonicalProject(pipeline.project) === canonicalProject(project));
+    const tables = new Map<string, { roles: RoleDefinition[]; own: ReadonlySet<string> }>();
+    const stages = plannedStagesNamingAnotherRuntime(pipelines, rows, (laneProject, row) => {
+      const key = canonicalProject(laneProject);
+      if (!tables.has(key)) tables.set(key, { roles: loadRoleDefinitions(key), own: new Set(Object.keys(projectRoleRows(key))) });
+      const table = tables.get(key)!;
+      /* A machine row does not reach a project that holds its own. */
+      return project === null && table.own.has(row) ? null : roleMappingRow(table.roles, row);
+    });
+    return { plannedStages: stages.slice(0, PLANNED_STAGES_SHOWN), plannedStagesTotal: stages.length };
+  } catch (error) {
+    return { plannedStages: null, plannedStagesError: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 /**
@@ -10558,6 +10639,15 @@ export function viewerMcpBindings(
       },
     }),
     set_form_deadline: setFormDeadlineBinding(() => authorityOf(domainDependencies)),
+    record_operator_decision: recordOperatorDecisionBinding({
+      authority: () => domainDependencies.attentionAuthority(),
+      seatProject: id => (domainDependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources(), id))
+        .find(seat => seat.conversationId === id)?.project ?? null,
+      conversationProject: id => conversationProject(agentRegistry().conversation(id as `conversation_${string}`)),
+      deliveries: id => agentRegistry().recentTerminalDeliveryOwners(id as `conversation_${string}`),
+      agentMessages: id => conversationAgentTexts(id, domainDependencies),
+      resolveProject: named => resolveOrchestratorToolProject(named, domainDependencies, false),
+    }),
     bridge_report: (args, context) => bridgeReport(args, domainDependencies, viewerControlForCall(controlDependencies, context)),
     bridge_directive: orchestratorProjectBinding(domainDependencies, (args, context) => bridgeDirective(args, viewerControlForCall(controlDependencies, context), domainDependencies), true),
     get_orchestrator: orchestratorProjectBinding(domainDependencies, async (args, context) => {

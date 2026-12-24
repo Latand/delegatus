@@ -528,7 +528,8 @@ test("a large spare pool tries each allowed account once in the cut chain", asyn
 
 
 test.each(["parked-retry", "fresh-failover"] as const)("provider recovery retains missing host ownership on %s", async path => {
-  const f = await providerRecoveryHarness("claude", "rate_limit", "You've hit your session limit", 120_000, path === "parked-retry");
+  const engine = path === "parked-retry" ? "claude" : "codex";
+  const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", 120_000, path === "parked-retry");
   if (path === "parked-retry") {
     const lane = loadPipelines()[0]!;
     lane.runs[0]!.attempts[0]!.providerRecoveryBudget = { tries: 3, startedAt: f.h.ports.now() };
@@ -536,7 +537,7 @@ test.each(["parked-retry", "fresh-failover"] as const)("provider recovery retain
     await tickPipelines([], f.h.ports);
     f.advance(180_000);
   } else {
-    f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "claude", accountId: SPARE_ACCOUNT, kind: "managed", home: "/account-b", transcriptRoot: "/account-b/sessions", env: { NODE_ENV: "test" } } });
+    f.h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine, accountId: SPARE_ACCOUNT, kind: "managed", home: "/account-b", transcriptRoot: "/account-b/sessions", env: { NODE_ENV: "test" } } });
   }
   f.h.ports.conversationRegistered = () => false;
   f.h.ports.stopStageAgent = async () => ({ outcome: "not-running" });
@@ -552,7 +553,7 @@ test.each(["parked-retry", "fresh-failover"] as const)("provider recovery retain
 
 
 for (const engine of ["claude", "codex"] as const) {
-  test(`${engine} account preflight fallback keeps the cut-chain budget with a large allowed pool`, async () => {
+  test(`${engine} recovery respects account policy with a large allowed pool`, async () => {
     const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded",
       "You've hit your session limit", 120_000);
     const spares = Array.from({ length: 8 }, (_, index) => `test-spare-${index}`);
@@ -569,6 +570,12 @@ for (const engine of ["claude", "codex"] as const) {
       throw new (await import("@/lib/accounts/manager")).AccountAuthenticationRequiredError(engine, input.requestedAccountId!);
     };
     for (let tick = 0; tick < 12; tick++) await tickPipelines([], f.h.ports);
+    if (engine === "claude") {
+      expect(targets).toEqual([]);
+      expect(f.h.spawnInputs).toHaveLength(1);
+      expect(loadPipelines()[0]!.runs[0]!.attempts).toMatchObject([{ providerWait: { accountId: LIMITED_ACCOUNT } }]);
+      return;
+    }
     expect(targets).toEqual(spares);
     expect(loadPipelines()[0]!.state).toBe("needs_decision");
     expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.providerRecoveryBudget?.tries).toBe(spares.length);
@@ -576,7 +583,7 @@ for (const engine of ["claude", "codex"] as const) {
     expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.providerWait?.stageRetry).toBeDefined();
     expect(f.h.spawnInputs).toHaveLength(1);
   });
-  test.each([{ cause: "auth", tries: 0 }, { cause: "tier", tries: 0 }, { cause: "auth", tries: 3 }, { cause: "tier", tries: 3 }] as const)(`${engine} account-specific preflight failure tries a third allowed account before parking ($cause, budget=$tries)`, async ({ cause, tries }) => {
+  test.each([{ cause: "auth", tries: 0 }, { cause: "tier", tries: 0 }, { cause: "auth", tries: 3 }, { cause: "tier", tries: 3 }] as const)(`${engine} recovery respects account policy when the spare would fail preflight ($cause, budget=$tries)`, async ({ cause, tries }) => {
     const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded",
       "You've hit your session limit", 120_000);
     const lane = loadPipelines()[0]!;
@@ -601,6 +608,12 @@ for (const engine of ["claude", "codex"] as const) {
       return baseSpawn(input, reserved);
     };
     for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
+    if (engine === "claude") {
+      expect(targets).toEqual([]);
+      expect(f.h.spawnInputs).toHaveLength(1);
+      expect(loadPipelines()[0]!.runs[0]!.attempts).toMatchObject([{ providerWait: { accountId: LIMITED_ACCOUNT } }]);
+      return;
+    }
     expect(targets).toEqual([SPARE_ACCOUNT, third]);
     expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.providerRecoveryBudget?.tries).toBe(tries + 2);
     expect(loadPipelines()[0]!.cursor?.state).toBe("running");
@@ -812,7 +825,7 @@ for (const engine of ["claude", "codex"] as const) {
 
 
 for (const engine of ["claude", "codex"] as const) {
-  test.each([3, 5])(`${engine} an untried allowed account remains eligible in a %i account pool after the retry budget`, async count => {
+  test.each([3, 5])(`${engine} recovery respects account policy in a %i account pool after the retry budget`, async count => {
     const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", 2 * 60 * 60_000);
     const pool = [LIMITED_ACCOUNT, SPARE_ACCOUNT, "fixture-account-c", "fixture-account-d", "fixture-account-e"].slice(0, count);
     const tried = pool.slice(0, -1);
@@ -834,6 +847,11 @@ for (const engine of ["claude", "codex"] as const) {
     };
     await tickPipelines([], f.h.ports);
     await tickPipelines([], f.h.ports);
+    if (engine === "claude") {
+      expect(f.h.spawnInputs).toHaveLength(1);
+      expect(loadPipelines()[0]!.runs[0]!.attempts).toMatchObject([{ providerWait: { accountId: tried.at(-1)! } }]);
+      return;
+    }
     expect(f.h.spawnInputs).toHaveLength(2);
     expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(pool.at(-1)!);
     const successor = loadPipelines()[0]!.runs[0]!.attempts.at(-1)!;
@@ -843,7 +861,7 @@ for (const engine of ["claude", "codex"] as const) {
     f.h.setConversationActive(false);
     f.h.ports.accountForTranscript = () => ({ accountId: pool.at(-1)!, label: "last account" });
     f.h.durableTurns.set(successor.agentPath!, { turn: "terminal", message: null, terminalProviderMessage: {
-      text: "You've hit your session limit", errorClass: engine === "claude" ? "rate_limit" : "usage_limit_exceeded", ts: f.now(), usageLimit: { resetsAt: f.resetsAt },
+      text: "You've hit your session limit", errorClass: "usage_limit_exceeded", ts: f.now(), usageLimit: { resetsAt: f.resetsAt },
     } });
     await tickPipelines([], f.h.ports);
     expect(loadPipelines()[0]!.state).toBe("needs_decision");

@@ -1353,7 +1353,7 @@ async function runOrchestratorSeatRequest(
      could never be delivered and never stopped being pending. Measured here,
      before either begin, so no durable intent can exist for a mandate that
      cannot be delivered. */
-  const preflight = mandatePreflight(mandate, existingConversationId ? "existing" : "spawn", rawBody.roleParams);
+  const preflight = mandatePreflight(mandate, existingConversationId ? "existing" : "spawn", rawBody.roleParams, project);
   /* A retry of this key's own intent replays the bytes its first attempt
      admitted, which a later release's upgrade can push past the bound; it is
      reconciled and finished, never stranded. Begin enforces the refusal under
@@ -1438,7 +1438,7 @@ async function runOrchestratorSeatRequest(
       project,
       mandate,
       ...seatWorkspaceInput(adopted),
-      roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults()),
+      roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
       clientRequestId,
       mode: "existing",
       conversationId: target.conversationId,
@@ -1541,6 +1541,7 @@ async function runOrchestratorSeatRequest(
     engine: rawBody.engine,
     model: rawBody.model,
     effort: rawBody.effort,
+    project,
   });
   if (!resolvedRuntime.ok || !resolvedRuntime.value) {
     return { status: 400, body: { error: resolvedRuntime.ok ? "orchestrator runtime is unavailable" : resolvedRuntime.error, admission: "refused" } };
@@ -1574,7 +1575,7 @@ async function runOrchestratorSeatRequest(
     confirmsDesignation,
     refreshMandate: ownPending?.intent.clientRequestId === clientRequestId && unadmittedBeforeConfirmation(ownPending, dependencies),
     ...seatWorkspaceInput(seatWorkspace(project, admission, triggeredBy, incumbent)),
-    roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults()),
+    roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
     clientRequestId,
     mode: "spawn",
     engine: resolvedRuntime.value.config.engine,
@@ -1983,9 +1984,12 @@ function rotationTrigger(actor: ViewerActor): OrchestratorSeatTrigger {
  * rotated a dozen times designates exactly as cheaply as one that never has.
  *
  * Context pressure only produces a recommendation (`./health`). The seat tick
- * automatically calls this path after an authentication failure, selecting
- * another allowed account, and at the project's context threshold when
- * auto-rotation is enabled. Other rotations are explicitly requested.
+ * automatically calls this path after a Codex authentication failure,
+ * selecting another allowed account, and at the project's context threshold
+ * when auto-rotation is enabled. A Claude seat never changes account by
+ * itself: the operator's answer to a decision form calls this path with the
+ * account they chose (`src/lib/accounts/claudeAccountDecisionForms.ts`).
+ * Other rotations are explicitly requested.
  */
 export function executeOrchestratorRotation(
   rawBody: Record<string, unknown>,
@@ -2345,7 +2349,7 @@ function renderRotationMandate(
   reason: string | null,
 ): RotationMandate {
   const overhead = launchOverheadBytes("spawn", input.roleParams);
-  const roles = loadRoleDefinitionsOrDefaults();
+  const roles = loadRoleDefinitionsOrDefaults(input.project);
   const composed = composeSuccessorMandate({
     project: input.project,
     core,
