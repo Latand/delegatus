@@ -4466,17 +4466,49 @@ test.each([1, 4, 8])("board v2 shares a changed poll across %s tabs with exact f
   expect(await reset.json()).toEqual(expected);
 });
 
-/* Next drops a route response's own `content-encoding` and encodes the answer
-   itself (its compression layer, which skips a response that already names an
-   encoding). A route that gzips its body is therefore encoded twice behind one
-   label, and the browser reads gzip bytes where it expects JSON. Every board
-   answer leaves the route unencoded, whatever the caller accepts. */
-test("board bodies leave the route unencoded for a caller that accepts gzip", async () => {
+/* Next drops a route response's own `content-encoding`, so a route that only
+   gzips its body is encoded twice behind one label. The route marks its answer
+   instead, and the Node response names the encoding (gzipResponse.ts). */
+test("a board body reaches the Node response as the gzip its build made, and stays plain where nothing names the encoding", async () => {
+  const { ServerResponse } = await import("node:http");
+  const { gunzipSync } = await import("node:zlib");
   scannedFiles = retainedHistory(500);
-  const plain = await (await GET(new Request("http://127.0.0.1/api/files?view=summary"))).text();
-  const response = await GET(new Request("http://127.0.0.1/api/files?view=summary", { headers: { "accept-encoding": "gzip, deflate, br" } }));
-  expect(response.headers.get("content-encoding")).toBeNull();
-  expect(await response.text()).toBe(plain);
+  const url = "http://127.0.0.1/api/files?view=summary";
+  const accepting = () => GET(new Request(url, { headers: { "accept-encoding": "gzip, deflate, br" } }));
+  const send = async (response: Response) => {
+    const node = new ServerResponse({ method: "GET", headers: {} } as never);
+    response.headers.forEach((value, name) => { node.setHeader(name, value); });
+    return { encoding: node.getHeader("content-encoding"), vary: String(node.getHeader("vary")), etag: node.getHeader("etag"), bytes: Buffer.from(await response.arrayBuffer()) };
+  };
+  const first = await GET(new Request(url));
+  const plain = await first.text();
+  const unnamed = await accepting();
+  expect(unnamed.headers.get("content-encoding")).toBeNull();
+  expect(await unnamed.text()).toBe(plain);
+
+  const [one, two] = [await send(await accepting()), await send(await accepting())];
+  expect(one.encoding).toBe("gzip");
+  expect(one.vary).toContain("accept-encoding");
+  expect(one.etag).toBe(first.headers.get("etag")!);
+  expect(gunzipSync(one.bytes).toString()).toBe(plain);
+  expect(two.bytes.equals(one.bytes)).toBe(true);
+  for (const accept of ["br", "gzip;q=0"]) {
+    const refused = await send(await GET(new Request(url, { headers: { "accept-encoding": accept } })));
+    expect(refused.encoding).toBeUndefined();
+    expect(refused.bytes.toString()).toBe(plain);
+  }
+  const unchanged = await GET(new Request(url, { headers: { "accept-encoding": "gzip", "if-none-match": first.headers.get("etag")! } }));
+  expect(unchanged.status).toBe(304);
+  expect(await unchanged.text()).toBe("");
+
+  // A changed board is never sent under the bytes of the one before it.
+  scannedFiles = retainedHistory(500, 3);
+  await currentFileScan({ fresh: true });
+  let changed = await send(await accepting());
+  // A read may answer the held board while its successor builds.
+  for (let attempt = 0; attempt < 200 && changed.etag === one.etag; attempt++) { await Bun.sleep(20); changed = await send(await accepting()); }
+  expect(changed.etag).not.toBe(one.etag);
+  expect(gunzipSync(changed.bytes).toString()).toContain("9999");
 });
 
 test("#1994: deltas are negotiated only within the exact summary scope that certified the base", async () => {
@@ -4957,6 +4989,38 @@ test("a persisted v2 summary bootstraps exact bytes before the current board ref
   }));
   expect(refined.headers.get("x-llv-files-projection-cache")).not.toBe("bootstrap");
   expect((await refined.json()).boardProtocol).toBe(2);
+});
+
+test("a board read does not wait for a slow directory walk, and the next one sees what it found", async () => {
+  const url = "http://127.0.0.1/api/files?view=summary";
+  setFileCatalogMembershipProbeForTests(async () => "before");
+  await (await GET(new Request(url), () => undefined)).text();
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const settled = await GET(new Request(url), () => undefined);
+    await settled.body?.cancel();
+    if (settled.headers.get("x-llv-files-generation") === settled.headers.get("x-llv-files-target-generation")
+      && settled.headers.get("x-llv-files-projection-cache") === "hit") break;
+    await Bun.sleep(20);
+  }
+  let finish!: (membership: string) => void;
+  let walks = 0;
+  setFileCatalogMembershipProbeForTests(() => { walks++; return new Promise(resolve => { finish = resolve; }); });
+  const generation = async () => {
+    const response = await GET(new Request(url), () => undefined);
+    expect(response.status).toBe(200);
+    expect((await response.json()).readProjection).toBe("board-summary");
+    return [Number(response.headers.get("x-llv-files-generation")), Number(response.headers.get("x-llv-files-target-generation"))];
+  };
+  const [served, target] = await generation();
+  expect(target).toBe(served);
+  // Readers share the walk that is still running.
+  await generation();
+  expect(walks).toBe(1);
+  finish("after");
+  await Bun.sleep(0);
+  setFileCatalogMembershipProbeForTests(async () => "after");
+  const [, next] = await generation();
+  expect(next).toBeGreaterThan(served!);
 });
 
 test("a large saved summary yields to queued work while its body is consumed", async () => {
