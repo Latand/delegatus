@@ -1397,7 +1397,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => h.merges().length > 0);
       expect(h.merges()).toEqual([["pr", "merge", "11", "--repo", REPO, "--squash", "--author-email", fixtureNoreply, "--match-head-commit", HEAD_B]]);
     expect(h.merge("L1")).toMatchObject({ state: "merged", chain: [HEAD_A, HEAD_B], mergedHead: HEAD_B });
-    expect(h.merge("L1")!.updates).toEqual([{ requestedAt: iso(T0), head: HEAD_B }]);
+    expect(h.merge("L1")!.updates).toEqual([{ requestedAt: iso(T0), head: HEAD_B, attempt: 0 }]);
     expect(h.updates()).toHaveLength(0);
   });
 
@@ -3362,4 +3362,17 @@ describe("merge withdrawal", () => {
       if (change === "cleared-receipt") expect(h.merge("withdrawn")).toBeUndefined();
       if (change === "replaced-receipt") expect(h.merge("withdrawn")).toMatchObject({ state: "merging", updatedAt: iso(h.now() + 1_000) });
     });
+});
+
+test("idle discovery reads phase indexes without asking for the full board", async () => {
+  const h = harness({ lanes: [], prs: [] });
+  const selected: string[] = [];
+  const ports = {
+    ...h.ports,
+    selectPipelines: async (kind: string) => { selected.push(kind); return []; },
+    loadPipelines: () => { throw new Error("unexpected full list"); },
+  };
+  await sweepAutoMerge(ports);
+  await sweepTaskFinishes(ports);
+  expect(selected).toEqual(["admission", "queue", "finishes"]);
 });

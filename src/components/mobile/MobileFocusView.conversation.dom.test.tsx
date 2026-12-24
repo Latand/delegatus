@@ -792,8 +792,8 @@ for (const locale of ["en", "uk"] as const) {
     setLocale(locale);
     try {
       const row = await openSeatMenu("legatus:install-1");
-      /* The composer asks what to do in Legatus («що зробити в Легат?»), never in the raw project key. */
-      expect(composerPlaceholder()).toBe(translate(locale, "composer.placeholderOrchestrator", { project: translate(locale, "legatus.title") }));
+      /* The composer asks what Legatus should do, never what to do «in» it or in the raw project key. */
+      expect(composerPlaceholder()).toBe(locale === "uk" ? "що має зробити Легат?" : "what should Legatus get done?");
       expect(dom.document.querySelector('[data-mobile2-sheet="menu"] h2')!.textContent).toBe(translate(locale, "legatus.title"));
       expect(row.textContent).toBe(locale === "uk" ? "Місце Легата" : "Legatus seat");
       expect(row.querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");

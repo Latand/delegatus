@@ -33,6 +33,7 @@ import { writeJsonDurably } from "@/lib/state/durableJson";
 import { redactBounded, redactMonitorText } from "@/lib/monitor/redact";
 import { deliveryJournal, deliveryOwnerError, findPipelineRecord, pipelineArtifactsDir, pipelineDeliveryLookup, withDeliveryMutationAsync } from "./store";
 
+import { clipPublicationText, keepPublicationRefusal, publicationRecordText } from "./publicationRefusal";
 import { decisiveRefusal, publicationApp403, publicationDeadlineKind, publicationFrozenInstallFailure, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
 import type { Pipeline, PipelinePublicationFailure, PipelinePublicationResult } from "./types";
 import { pathIsDeclaredOutput } from "./stageAccess";
@@ -46,6 +47,7 @@ import { configuredGateLockDirectory, PUBLICATION_LAUNCH_PROOF_ENV } from "@/lib
 import { installedGateAdmissionEnv } from "@/lib/runtime/agentSignalSandbox";
 import { isCpuPressureDetail, machineCpuPressureGate, machineCpuPressurePollMs, waitForCpuPressure } from "@/lib/runtime/cpuPressure";
 import { lessonPublicationEnv, RoleMemoryRefusal } from "@/lib/memory/roleStore";
+import { privacyFailureOf } from "@/lib/memory/privacyFailure";
 import { CONTROLLER_ARTIFACT_GIT_PATHS, CONTROLLER_ARTIFACT_PATHSPECS, protectExistingControllerArtifacts } from "./controllerArtifacts";
 import { DEFAULT_PUBLICATION_PUSH_MS, PIPELINE_PUBLICATION_PUSH_MS, PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationHookDeadline, publicationPushBudgetMs } from "./gateBudget";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -1246,6 +1248,34 @@ export async function pipelineWorktreeChanges(
   return { ok: true, paths: paths.slice(0, limit), truncated: paths.length > limit };
 }
 
+const WORKTREE_STAMP_PATHS = 5_000;
+
+/** Identifies the head and every uncommitted file as they are now, so a later
+    reading can tell whether anything moved. A file's size and write time stand
+    for its content. Null when the checkout cannot be read, or holds more
+    changes than one reading may walk. */
+export async function pipelineWorktreeStamp(pipeline: Pick<Pipeline, "worktreeDir">, exec: ExecPort): Promise<string | null> {
+  const head = await exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir);
+  if (head.code !== 0) return null;
+  const status = await exec("git", ["status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS],
+    pipeline.worktreeDir, { GIT_OPTIONAL_LOCKS: "0" });
+  if (status.code !== 0) return null;
+  const names: string[] = [];
+  const fields = status.stdout.split("\0").filter(Boolean);
+  for (let index = 0; index < fields.length; index += 1) {
+    names.push(fields[index]!.slice(3));
+    // `-z` puts a rename's or copy's old path in its own field.
+    if (/^(?:[RC]|.[RC])/.test(fields[index]!)) index += 1;
+  }
+  if (names.length > WORKTREE_STAMP_PATHS) return null;
+  const files: string[] = [];
+  for (const name of names) {
+    const stat = await fs.promises.lstat(path.join(pipeline.worktreeDir, name), { bigint: true }).catch(() => null);
+    files.push(stat ? `${stat.size}:${stat.mtimeNs}` : "-");
+  }
+  return crypto.createHash("sha256").update(JSON.stringify([head.stdout.trim(), status.stdout, files])).digest("hex");
+}
+
 /** Controlled attributes prove containment independently of repository merge
     drivers. Shadow all merge attributes in a private bare repository that can
     read the lane's objects but writes only its own temporary proof objects. */
@@ -1897,14 +1927,6 @@ function redactPublicationOutput(stdout: string, stderr: string): string {
   return redactPublicationText(`${stdout}\n${stderr}`).trim();
 }
 
-/** A clipped line remains a continuation, even if its first retained bytes
- * spell a hook diagnostic. Complete lines retain their original prefix. */
-function publicationDiagnosticTail(output: string, limit: number): string {
-  const tail = output.slice(-limit);
-  const partialLine = output.length > limit && output[output.length - limit - 1] !== "\n" && !tail.startsWith("\n");
-  return partialLine ? `…${tail.slice(1)}` : tail;
-}
-
 function publicationFailureDetail(failure: PipelinePublicationFailure): string {
   const status = failure.code === null ? `signal ${failure.signal ?? "unknown"}` : `exit ${failure.code}`;
   const cause = failure.memoryAdmissionDeferred ? `${PUBLICATION_MEMORY_DEFERRAL}\n` : "";
@@ -1923,7 +1945,7 @@ export function publicationFailureCause(failure: PipelinePublicationFailure): st
   const phase = publicationFailurePhase(failure);
   const failed = [...new Set(lines.filter((line) => line.startsWith("(fail) ") || (line.startsWith("NEW ") && !line.includes("<runner error>")))
     .map((line) => line.slice(line.startsWith("NEW ") ? 4 : 7).replace(/ \[[\d.]+m?s\]$/, "")))];
-  const tests = failed.length ? `, ${failed.length} failing test${failed.length === 1 ? "" : "s"}, first: ${failed[0]!.slice(0, 120)}` : "";
+  const tests = failed.length ? `, ${failed.length} failing test${failed.length === 1 ? "" : "s"}, first: ${clipPublicationText(failed[0]!, 120)}` : "";
   const runner = runnerNoVerdict(failure.outputTail);
   const lost = runner ? `; the gate runner returned no verdict: ${runner}` : "";
   if (phase) return `the repository's pre-push hook failed in its "${phase}" phase (${status}${tests}${lost})`;
@@ -1953,6 +1975,7 @@ export function hookBudgetStop(output: string): { ms: number; check: string } | 
     the Viewer itself died with the push. */
 export function publicationInterruptionCause(failure?: PipelinePublicationFailure): string {
   if (failure?.memoryAdmissionDeferred) return PUBLICATION_MEMORY_DEFERRAL;
+  if (failure?.roleMemoryBusy) return PUBLICATION_ROLE_MEMORY_BUSY;
   if (failure?.privacyConfigurationFault) return "the privacy gate could not read its own configuration (configuration_error) and judged nothing; the push did not reach the remote";
   const phase = failure ? publicationFailurePhase(failure) : null;
   const runner = failure ? runnerNoVerdict(failure.outputTail) : null;
@@ -2522,28 +2545,11 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
         // Redact the whole output before taking its tail; clipping first can
         // remove the prefix that identifies a secret to the shared redactor.
         const output = dependencyFailure ? dependencyInstallFailure(executed) : redactPublicationOutput(executed.stdout, executed.stderr);
-        const tail = publicationDiagnosticTail(output, 4000);
-        const lines = output.split("\n");
-        const checkLines = lines.filter((line) => line.startsWith("pre-push: ") || line.startsWith("gate-runner: no verdict:")
-          || line.trim() === "PRIVACY GATE: PASS").map(line => line.trim() === "PRIVACY GATE: PASS" ? line.trim() : line);
-        // Keep the last occurrence in event order: a later privacy start must
-        // remain after an earlier PASS, including when markers repeat.
-        const checks = [...new Set(checkLines.reverse())].reverse().slice(-16);
-        const tests = [...new Set(lines.filter((line) => /^(?:\(fail\) |NEW (?!.*<runner error>))/.test(line)))].slice(0, 8);
-        // Reserve every retained status before clipping. Comparing with the
-        // initial tail can lose a PASS when the reserved prefix shortens it.
-        const phases = output.length > 4000 ? [...checks, ...tests].map((line) => line.slice(0, 160)).join("\n") : "";
-        // Long diagnostics must not erase the hook phases or failing test names.
         const timedOut = executed.code === null ? /^command timed out after (\d+)ms/.exec(executed.stderr) : null;
         const hookStop = preparingDependencies ? null
           : hookBudgetStop(dependencyFailure ? redactPublicationOutput(executed.stdout, executed.stderr) : output);
-        let outputTail = phases ? `${phases}\n…\n${publicationDiagnosticTail(output, 4000 - phases.length - 3)}` : tail;
-        // Check the final bound too: reserving status lines can move a real
-        // refusal outside a tail that originally contained it.
-        if (rawPhase === "privacy" && publicationFailurePhase({ outputTail }) !== "privacy") {
-          const refusal = "pre-push: privacy: refused\n";
-          outputTail = refusal + publicationDiagnosticTail(outputTail, 4000 - refusal.length);
-        }
+        const place = dependencyFailure ? null : await keepPublicationRefusal(pipeline.id, { id: reservation.operationId, sha: request.acceptedSha }, output);
+        const outputTail = publicationRecordText(output, { privacy: rawPhase === "privacy", place });
         failureEvidence = { step: dependencyFailure ? "preparing publication dependencies" : "publishing the pipeline branch",
           code: executed.code, signal: executed.signal ?? null,
           durationMs: Math.max(0, Math.round(performance.now() - started)), outputTail,
@@ -2685,7 +2691,7 @@ async function reconcilePublication(id: string, expectedEpoch: number, exec: Exe
       // and quiescence. Use the fenced transaction's latest durable evidence.
       const retained = current.delivery.operation.executor?.result;
       const failure = retained?.failure ? { ...retained.failure,
-        outputTail: redactPublicationText(retained.failure.outputTail).slice(-4000) } : undefined;
+        outputTail: publicationRecordText(redactPublicationText(retained.failure.outputTail)) } : undefined;
       const phaseTimings = retained?.phaseTimings;
       const result: PipelinePublishResult = remote.sha === operation.sha
         ? { ok: true, sha: operation.sha, remote: "published", ...(phaseTimings ? { phaseTimings } : {}) }
@@ -2799,6 +2805,47 @@ async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string
     }
   }
   return null;
+}
+
+export const PUBLICATION_ROLE_MEMORY_WAIT_MS = 30_000;
+export const PUBLICATION_ROLE_MEMORY_BUSY = "role memory stayed busy under another state writer, so the privacy gate could not read its learned-rule values; nothing was sent";
+const PUBLICATION_ROLE_MEMORY_STEP = "reading role memory for the publication privacy gate";
+let publicationRoleMemoryWaitMs = PUBLICATION_ROLE_MEMORY_WAIT_MS;
+/** Tests shorten the bound; `undefined` restores the default. */
+export function setPublicationRoleMemoryWaitMsForTests(ms: number | undefined): void {
+  publicationRoleMemoryWaitMs = ms ?? PUBLICATION_ROLE_MEMORY_WAIT_MS;
+}
+
+/** The learned-rule values the privacy gate needs. Their read takes the state
+    database's write lock without waiting (busy_timeout 0), so any other state
+    writer refuses it at once. A busy refusal is retried off the loop
+    within `waitMs`; one that outlasts it is a push that did not land, which
+    the controller retries on its bounded publication backoff. Any other
+    unreadable store stays a refusal that needs a person. */
+async function readPublicationLessons(signal: AbortSignal, waitMs: number): Promise<
+  { ok: true; env: ReturnType<typeof lessonPublicationEnv> } | { ok: false; refusal: PipelinePublishResult }> {
+  const started = performance.now();
+  let backoffMs = 50;
+  for (;;) {
+    try { return { ok: true, env: lessonPublicationEnv() }; } catch (error) {
+      const message = error instanceof RoleMemoryRefusal ? error.message : "role memory could not be read for the publication privacy gate; nothing was published";
+      const busy = error instanceof RoleMemoryRefusal && privacyFailureOf(error, "store-unreadable") === "store-busy";
+      if (!busy) return { ok: false, refusal: { ok: false, error: message } };
+      const remaining = waitMs - (performance.now() - started);
+      if (remaining > 0 && !signal.aborted) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(done, Math.min(backoffMs, remaining));
+          function done() { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); }
+          signal.addEventListener("abort", done, { once: true });
+        });
+        backoffMs = Math.min(1_000, backoffMs * 2);
+        continue;
+      }
+      return { ok: false, refusal: { ok: false, error: message, outcome: "not-landed", failure: {
+        step: PUBLICATION_ROLE_MEMORY_STEP, code: 75, signal: null, durationMs: Math.round(performance.now() - started),
+        outputTail: PUBLICATION_ROLE_MEMORY_BUSY, roleMemoryBusy: true } } };
+    }
+  }
 }
 
 async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, signal: AbortSignal, request: PipelinePublishRequest,
@@ -2915,10 +2962,9 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   /* Role memory's stored lessons are known values for the publication privacy
      gate, which refuses a push that carries one. Memory that cannot be read
      cannot be checked, so nothing is pushed. */
-  let lessons: ReturnType<typeof lessonPublicationEnv>;
-  try { lessons = lessonPublicationEnv(); } catch (error) {
-    return { ok: false, error: error instanceof RoleMemoryRefusal ? error.message : "role memory could not be read for the publication privacy gate; nothing was published" };
-  }
+  const lessonRead = await readPublicationLessons(signal, publicationRoleMemoryWaitMs);
+  if (!lessonRead.ok) return lessonRead.refusal;
+  const lessons = lessonRead.env;
   /* The hook is handed the moment it must be done by, a minute before this
      limit for git to send the pack, so it ends with its own verdict or with
      a named missing one instead of being killed (scripts/local-gate.ts). */

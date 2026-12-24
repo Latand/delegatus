@@ -29,6 +29,16 @@ type EvidencePorts = {
   retained?(row: Readonly<WorkRow>): boolean;
 };
 
+/** The host ledger closed the captured turn as completed. Claude and Codex
+    hosts both keep one, named by the session in their host key. */
+export function hostTurnCompleted(row: Readonly<Pick<WorkRow, "hostKey" | "turnRef">>, directory?: string): boolean {
+  const engine = row.hostKey?.match(/^(claude|codex):/)?.[1];
+  if (!engine || !row.turnRef) return false;
+  const record = readHostTurnRecord(row.hostKey!.slice(engine.length + 1), { frames: false, directory });
+  return record.state === "read" && record.turn?.turnId === row.turnRef
+    && record.turn.closed?.by === "turn-ended" && record.turn.closed.status === "completed";
+}
+
 const durable: EvidencePorts = {
   hosts: () => agentRegistry().deploymentHostTurns(),
   pipelines: loadPipelinesForList,
@@ -39,12 +49,7 @@ const durable: EvidencePorts = {
     const receipt = agentRegistry().deliveryAdmissionForKey(conversation, key);
     return receipt.outcome === "admitted" && receipt.state === "delivered";
   },
-  completed: row => {
-    if (!row.hostKey?.startsWith("claude:") || !row.turnRef) return false;
-    const record = readHostTurnRecord(row.hostKey.slice("claude:".length), { frames: false });
-    return record.state === "read" && record.turn?.turnId === row.turnRef
-      && record.turn.closed?.by === "turn-ended" && record.turn.closed.status === "completed";
-  },
+  completed: hostTurnCompleted,
   retained: row => {
     if (!row.hostKey || !row.process || row.claimEpoch === null) return false;
     const entry = agentRegistry().hostEntry(row.hostKey);
@@ -142,6 +147,18 @@ function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: numbe
     return { watching: false, reason: `Replacement attempt ${link.replacementAttempt} has no confirmed delivery` };
   }
   if (inWindow(attempt.report?.at)) return recovered("The interrupted attempt reported its outcome");
+  // A stage can recover without the restart link: its own verdict moved the
+  // lane on, or the controller started another attempt by another path.
+  if (attempt.verdict && inWindow(attempt.completedAt)) return recovered("The interrupted attempt settled its verdict");
+  const later = attempts?.find(candidate => candidate.n > attempt.n);
+  if (later) {
+    if (inWindow(later.report?.at) || later.launchId && delivered(later, `spawn_${later.launchId}`)) {
+      return recovered(`Fresh attempt ${later.n} received its turn`);
+    }
+    if (lane?.state !== "closed" && !["failed", "skipped", "needs_decision"].includes(later.state)) {
+      return { watching: false, reason: `Fresh attempt ${later.n} has no confirmed delivery` };
+    }
+  }
   for (const resume of [attempt.restoreContinuation, attempt.severedTurn]) {
     const at = resume && ("cutAt" in resume ? resume.cutAt : resume.sightedAt);
     if (inWindow(at) && delivered(attempt, resume?.clientMessageId)) return recovered("The stage continuation was delivered");
@@ -184,9 +201,15 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
   if (matching.length > 1) return { watching: false, reason: "Multiple interruption records match this predecessor" };
   const cut = matching[0];
   if (!cut && successor && ports.retained?.(row)) return { state: "not_interrupted", reason: "The successor adopted the same live engine" };
-  if (!cut && !row.obligationId && !row.stage && (row.completedAtHandoff
+  if (!cut && !row.stage && (row.completedAtHandoff
     || successor && row.hostKey && recognized(row.hostKey) && ports.completed?.(row))) {
     return { state: "not_interrupted", reason: "The captured turn completed before release" };
+  }
+  // Startup withdraws a release proposal once it decides the turn had already
+  // ended; a stage's withdrawn record leaves its outcome to the controller.
+  if (!cut && row.obligationId && !row.stage && !atCut.length && successor && row.hostKey
+    && recognized(row.hostKey)) {
+    return { state: "not_interrupted", reason: "Startup found the captured turn ended before the cut" };
   }
   if (!cut && row.watching && successor && row.hostKey && recognized(row.hostKey)) {
     return { state: "not_interrupted", reason: "Startup found no interruption for the predecessor" };

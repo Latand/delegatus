@@ -3,6 +3,9 @@ import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, r
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
+import type { SeatOrderPorts } from "./seatTickOrders";
+import { readOrdersInForce } from "@/lib/decisions/orderReads";
+import { compactionMark } from "@/lib/orchestrator/compactionScan";
 import { issueDeliverySeatSignals } from "@/lib/forge/issueDelivery";
 import { sendFailureSignals } from "@/lib/runtime/sendFailureNotice";
 import { createInterface } from "node:readline";
@@ -553,7 +556,7 @@ function overdueTaskInputs(sources: SeatTickSources, project: string, now: numbe
   });
 }
 
-export interface SeatTickSources {
+export interface SeatTickSources extends SeatOrderPorts {
   wakeResponse?: (row: SeatWakeResponse, project?: string) => Promise<WakeResponseEvidence>;
   wakeResponseStart?: (conversationId: string) => Promise<WakeResponseStart | undefined>;
   prepareRead?: () => Promise<void>;
@@ -571,7 +574,8 @@ export interface SeatTickSources {
   recoverQuota?: (project: string, rotate: Parameters<typeof recoverSeatQuotaFromTick>[1],
     reportRotationWait: NonNullable<Parameters<typeof recoverSeatQuotaFromTick>[2]>,
     ports?: Parameters<typeof recoverSeatQuotaFromTick>[3],
-    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4]) => Promise<boolean>;
+    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4],
+    reportWakes?: Parameters<typeof recoverSeatQuotaFromTick>[5]) => Promise<boolean>;
   /** Start a fresh host for a designated seat whose host is gone, without a
       model turn. Absent: the check records the loss and revives nothing. */
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;
@@ -867,6 +871,11 @@ export function defaultSeatTickSources(): SeatTickSources {
       const { runSeatSourceInWorker } = await import("@/lib/scanner/filesResponseWorker");
       await runSeatSourceInWorker({ type: "seat-rule-reports", project, at });
     })),
+    operatorOrders: project => readOrdersInForce(project),
+    seatCompaction: (conversationId) => {
+      const generation = agentRegistry().conversation(conversationId as never)?.generations.at(-1);
+      return generation ? compactionMark(generation.path) : null;
+    },
     seatContextUsage: (conversationId) => readSeatContextUsage(agentRegistry().conversation(conversationId as never)),
     seatTurnOutcome: async (conversationId) => {
       const conversation = agentRegistry().conversation(conversationId as never);

@@ -40,7 +40,8 @@ test("Undo pass refuses live passes and agents, then restores the whole complete
   expect((await POST(request(pass.id, true))).status).toBe(403);
   const response = await POST(request(pass.id));
   expect(response.status).toBe(200);
-  expect((await response.json()).scopes.find((s: { scope: string }) => s.scope === scope.scope).active[0].rule).toBe(original);
+  expect(Object.keys(await response.json())).toEqual(["undo"]);
+  expect(projectView(source.project).scopes.find(s => s.scope === scope.scope)!.active[0]!.rule).toBe(original);
   expect((await POST(request(pass.id))).status).toBe(200);
   expect((await POST(request("not-a-pass"))).status).toBe(400);
 });

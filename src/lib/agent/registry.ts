@@ -150,7 +150,7 @@ import {
 import { structuredTerminationDecision } from "./structuredTerminationDecision";
 import { identityMaterializationFence } from "./identityMaterialization";
 import type { ResumePaneRecord } from "@/lib/resumePanesFile";
-import { normalizeRuntimeDeliveryFailure, type RuntimeDeliveryFailure, type RuntimeDeliveryMode } from "@/lib/runtime/contracts";
+import { DELIVERY_REASON_LIMIT, normalizeRuntimeDeliveryFailure, type RuntimeDeliveryFailure, type RuntimeDeliveryMode } from "@/lib/runtime/contracts";
 import { parseMessageOrigin, sameMessageOrigin } from "@/lib/runtime/messageOrigin";
 import { normalizePendingPermissions, normalizePendingQuestions, normalizePendingToolUses, type PendingPermissionRequest, type PendingQuestionRequest, type PendingToolUse } from "@/lib/runtime/permissionRequests";
 import type { ProviderRetryEvidence } from "@/lib/runtime/engineHost";
@@ -166,7 +166,7 @@ import type { LaunchFailureReporting } from "@/lib/tasks/launchFailureReporting"
 
 export type AgentHostStatus = "starting" | "live" | "idle" | "handoff" | "unhosted" | "dead";
 
-const STRUCTURED_CLAIM_REFUSALS = ["missing-entry", "adoption-pending", "missing-host",
+const STRUCTURED_CLAIM_REFUSALS = ["missing-entry", "adoption-pending", "missing-host", "work-settled",
   "termination-survivors", "signal-domain", "agent-scope", "unhosted", "live-native", "writer-owned", "archived-writer"] as const;
 export type StructuredHostClaimRefusal = typeof STRUCTURED_CLAIM_REFUSALS[number];
 
@@ -2879,7 +2879,7 @@ function terminalizeHeldDelivery(
   delivery.generationId = null;
   delivery.assignedAt = null;
   delivery.deliveredAt = null;
-  delivery.error = terminalReason.slice(0, 240);
+  delivery.error = terminalReason.slice(0, DELIVERY_REASON_LIMIT);
   failInitialSpawnReceiptForDelivery(file, delivery);
   syncDeliveryOperationOwnerState(file, delivery, uncertain ? "unverified" : "lost");
 }
@@ -6822,6 +6822,13 @@ export class AgentRegistry {
       null when this registry keeps no journal (JSON mode). */
   latestChangeIn(collections: readonly import("./sqliteRegistryStore").RowCollection[]): number | null {
     try { return this.sqliteStore?.latestChangeIn(collections) ?? null; }
+    catch { return null; }
+  }
+
+  /** The journal position of the newest change outside `ignored`, or null when
+      this registry keeps no journal (JSON mode). */
+  latestChangeOutside(ignored: readonly import("./sqliteRegistryStore").RowCollection[]): number | null {
+    try { return this.sqliteStore?.latestChangeOutside(ignored) ?? null; }
     catch { return null; }
   }
 
@@ -12149,6 +12156,8 @@ export class AgentRegistry {
       setupHost?: StructuredHostColumns;
       setupEntry?: Pick<AgentRegistryEntry, "artifactPath" | "cwd" | "accountId" | "launchProfile">;
       decision?: StructuredHostClaimDecision;
+      /** Startup selected this generation solely because a send was open. */
+      requiredDelivery?: ViewerConversationId;
     } = {},
   ): AgentRegistryEntry | null {
     invalidateAgentState(this.filename, key);
@@ -12165,6 +12174,16 @@ export class AgentRegistry {
           claimEpoch: 0, claimOwner: null, pendingAction: "resume" as const, updatedAt: now() }
         : null);
       if (!entry) return refuse("missing-entry");
+      if (options.requiredDelivery) {
+        const conversation = file.conversations[options.requiredDelivery];
+        const canonical = resolveConversationAlias(file, options.requiredDelivery);
+        if (!conversation || conversation.supersededBy || conversation.engine !== key.engine
+          || conversation.generations.at(-1)?.id !== key.sessionId
+          || !conversationIdsResolvingTo(file, canonical).some(id =>
+            registryOpenDeliveryKeys(file, id, ["held", "assigned", "delivery-uncertain"], "", 1).length)) {
+          return refuse("work-settled");
+        }
+      }
       if (entry.structuredWriterRetired) return refuse("archived-writer");
       // Every claimant (boot, resume and retry) must retain the predecessor's
       // writer epoch until native setup has confirmed cleanup.
@@ -15475,7 +15494,7 @@ export class AgentRegistry {
           && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX))) return clone(owner);
       owner.terminalState = state;
       owner.terminalDisposition = state === "delivered" ? "delivered" : disposition ?? null;
-      owner.terminalReason = error?.slice(0, 240) ?? null;
+      owner.terminalReason = error?.slice(0, DELIVERY_REASON_LIMIT) ?? null;
       owner.primaryFailure = state === "failed" ? normalizeRuntimeDeliveryFailure(primaryFailure) : undefined;
       owner.settledAt = now();
       recordIncomingDeliveryOwner(file, owner);
@@ -15549,7 +15568,7 @@ export class AgentRegistry {
     const signature = conversation && !boundedHygiene ? migrationReadinessSignature(file, conversation.engine, paths) : "";
     delivery.state = state;
     delivery.deliveredAt = state === "delivered" ? now() : null;
-    delivery.error = error?.slice(0, 240) ?? null;
+    delivery.error = error?.slice(0, DELIVERY_REASON_LIMIT) ?? null;
     delivery.primaryFailure = state === "failed" ? normalizeRuntimeDeliveryFailure(primaryFailure) : undefined;
     if (state === "delivered") delivery.text = "";
     if (state === "failed") failInitialSpawnReceiptForDelivery(file, delivery);
@@ -15692,7 +15711,7 @@ export class AgentRegistry {
         const signature = conversation ? migrationReadinessSignature(file, conversation.engine, paths) : "";
         delivery.state = outcome.state;
         delivery.deliveredAt = outcome.state === "delivered" ? now() : null;
-        delivery.error = outcome.error?.slice(0, 240) ?? null;
+        delivery.error = outcome.error?.slice(0, DELIVERY_REASON_LIMIT) ?? null;
         delivery.primaryFailure = outcome.state === "failed" ? normalizeRuntimeDeliveryFailure(outcome.primaryFailure) : undefined;
         if (discarded) {
           delivery.text = "";
@@ -15881,11 +15900,17 @@ export class AgentRegistry {
     }, { deliveryOnly: true }));
   }
 
-  requeueUnactuatedDelivery(id: string, cause?: string): HeldDelivery {
+  /** `refundAttempt`: the pass that claimed it only waited for a bounded
+      orphan stop, so its claim does not count toward the attempt limit. */
+  requeueUnactuatedDelivery(id: string, cause?: string, refundAttempt = false): HeldDelivery {
     return this.mutate((file) => {
       const delivery = file.heldDeliveries[id];
       if (!delivery) throw new Error("held delivery is unknown");
+      const claimed = delivery.state === "delivery-uncertain";
       const retained = placeDeliveryForRetryInFile(file, delivery, true);
+      if (refundAttempt && claimed && delivery.attempts > 0 && (retained.state === "assigned" || retained.state === "held")) {
+        delivery.attempts -= 1;
+      }
       if (cause && (retained.state === "assigned" || retained.state === "held") && !retained.error) {
         delivery.error = cause.slice(0, 240);
       }
@@ -15898,6 +15923,47 @@ export class AgentRegistry {
       const delivery = file.heldDeliveries[id];
       if (!delivery) throw new Error("held delivery is unknown");
       return clone(placeDeliveryForRetryInFile(file, delivery, allowUncertain));
+    }, { deliveryOnly: true });
+  }
+
+  /** The delivery-only drain has no successor provider. Recheck ownership,
+      phase and pending sends in the same mutation, since two different
+      switches can share a revision and phase changes need not increment it. */
+  releaseUnadvancedSwitch(id: ViewerConversationId, expected: ConversationMigration, lostReason: string,
+    idle: (entry: AgentRegistryEntry | null, pathname: string) => boolean): boolean {
+    return this.mutate(file => {
+      const current = file.conversations[resolveConversationAlias(file, id)];
+      const pending = current?.migration;
+      const source = current?.generations.at(-1);
+      if (!current || !pending || !source || pending.operationId !== expected.operationId
+        || pending.revision !== expected.revision || pending.phase !== expected.phase
+        || !CANCELLABLE_SWITCH_PHASES.has(pending.phase) || pending.providerReceipt
+        || pending.sourceGenerationId !== source.id) return false;
+      const intent = file.migrationIntents[pending.intentId];
+      if (!intent || intent.state === "stopped"
+        || registryOpenDeliveryKeys(file, current.id, ["delivery-uncertain"], "", 1).length) return false;
+      const held = registryOpenDeliveryKeys(file, current.id, ["held"], "", 100)
+        .map(key => file.heldDeliveries[key]!).filter(row => row.fencedBy === pending.operationId);
+      if (!held.length) return false;
+      // Lazy routing records a manual engine intent with a generated request key.
+      const automatic = engineScopedIntent(intent) && (intent.origin === "auto"
+        || intent.requestIds.some(key => key.startsWith("lazy:") && key.endsWith(`:${current.id}`)));
+      if (current.reconfigure?.status === "applying") return false;
+      if (automatic && !pending.creditGuard) {
+        this.rollbackConversationMigrationInFile(file, current.id, pending.revision);
+        return true;
+      }
+      // An owned switch stays intact. A verified idle host cannot emit a
+      // turn end, so close only sends never handed to the runtime.
+      if (pending.phase !== "waiting-turn"
+        || !idle(file.entries[sessionKeyId({ engine: current.engine, sessionId: source.id })] ?? null, source.path)) return false;
+      for (const row of held) {
+        if (row.attempts !== 0 || row.assignedAt !== null || ownsItsSettlement(file.deliveryOperationOwners[row.command.operationId])) continue;
+        this.recordDeliveryOutcomeInFile(file, row.id, "failed", lostReason, "lost", null, {
+          status: "failed", reason: "Not delivered. The host is idle and the account switch cannot advance while automatic migration is disabled.",
+        });
+      }
+      return false;
     }, { deliveryOnly: true });
   }
 
