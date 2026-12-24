@@ -421,6 +421,8 @@ function rotationOutcomeOpen(args: McpToolArgs, result: McpToolResult): boolean 
 
 function interruptedCallIsRecoverable(toolName: McpToolName, args: McpToolArgs): boolean {
   if (INTERRUPTED_RECOVERABLE_TOOLS.has(toolName)) return true;
+  // A rich post recovers through the Viewer's send claim, as the media send does.
+  if (toolName === "telegram_bot_send") return args.format === "rich_markdown";
   if (toolName === "pipeline_action") return ["resolve-decision", "continue-review", "accept-head", "convert-legacy-review", "revert-legacy-review"].includes(String(args.action));
   if (toolName !== "conversation_action") return false;
   return args.action === "archive" || args.action === "unarchive";

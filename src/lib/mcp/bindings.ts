@@ -6654,6 +6654,9 @@ async function telegramBotSendRichMarkdown(args: McpToolArgs, control: ViewerCon
 
 async function telegramBotSend(args: McpToolArgs, control: ViewerControlDependencies): Promise<McpToolPayload> {
   if (args.format === "rich_markdown") return telegramBotSendRichMarkdown(args, control);
+  /* Posting `text` alone would publish an incomplete post as a success. */
+  const richOnly = ["markdown", "media"].filter(field => args[field] !== undefined);
+  if (richOnly.length) throw new McpToolRefusal(`${richOnly.join(" and ")} can only be sent with format "rich_markdown"; nothing was sent`, { code: "bad_request", retryable: false });
   const result = await dispatchControl(control)("/api/telegram/bot/agent", {
     op: "send",
     clientRequestId: requestId(args),

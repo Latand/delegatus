@@ -680,6 +680,29 @@ test("rich markdown screens the markdown, ids, paths and resolved aliases for cr
   expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
 });
 
+test("a credential in a photo id or reference is refused by class and location, never quoted", async () => {
+  await allowedTeam();
+  const [photo] = await richMedia(1);
+  const reference = `![](tg://photo?id=${photo!.id})`;
+  const send = (clientRequestId: string, markdown: string, items: unknown) => refusal(() => service.sendRichMarkdown({
+    conversationId: "conversation_writer", clientRequestId, chat: "team-reports", markdown, media: items }));
+  const accessKey = ["AK", "IA", "Q7Z2".repeat(4)].join("");
+  const keyed = { id: accessKey, path: photo!.path };
+  for (const [name, value, markdown, items, location] of [
+    ["reference", FORGE_TOKEN, `![](tg://photo?id=${FORGE_TOKEN})`, [], "markdown"],
+    ["duplicate", accessKey, reference, [keyed, keyed], "media[0].id"],
+    ["unused", accessKey, reference, [photo, keyed], "media[1].id"],
+    ["malformed", FORGE_TOKEN, reference, [photo, null, { id: FORGE_TOKEN }], "media[2].id"],
+  ] as const) {
+    const refused = await send(`quoted-${name}`, markdown, items);
+    expect(refused).toMatchObject({ code: "document_secret", extra: { secretClass: "api_token", line: 1, location } });
+    expect(JSON.stringify([refused.message, refused.extra])).not.toContain(value);
+  }
+  expect((await send("clean-duplicate", reference, [photo, photo])).message).toContain(`media id ${photo!.id} is used twice`);
+  expect((await send("null-entry", reference, [photo, null])).code).toBe("photo_invalid");
+  expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
+});
+
 test("rich markdown frees the key after a definite Telegram refusal", async () => {
   await allowedTeam();
   const media = await richMedia(1);

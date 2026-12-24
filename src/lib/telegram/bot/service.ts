@@ -2146,9 +2146,14 @@ export class TelegramBotService {
       if ([...markdown].length > RICH_MARKDOWN_MAX_CHARS) throw new TelegramBotError("text_too_long", `markdown is limited to ${RICH_MARKDOWN_MAX_CHARS} characters`);
       const media = input.media === undefined ? [] : input.media;
       if (!Array.isArray(media) || media.length > RICH_MEDIA_MAX) throw new TelegramBotError("photo_invalid", `a rich message carries at most ${RICH_MEDIA_MAX} photos`);
+      // Screened before any refusal below quotes an id back to the caller.
+      const entries = media.map(item => (item ?? {}) as Partial<TelegramBotRichMediaInput>);
+      assertSafeDocumentMetadataAt([
+        { location: "markdown", value: markdown },
+        ...entries.flatMap((entry, index) => [{ location: `media[${index}].id`, value: entry.id }, { location: `media[${index}].path`, value: entry.path }]),
+      ]);
       const ids = new Set<string>();
-      for (const [index, item] of media.entries()) {
-        const { id, path: filename } = (item ?? {}) as Partial<TelegramBotRichMediaInput>;
+      for (const [index, { id, path: filename }] of entries.entries()) {
         if (typeof id !== "string" || !/^[A-Za-z0-9_]{1,32}$/.test(id) || typeof filename !== "string")
           throw new TelegramBotError("photo_invalid", `media ${index + 1} needs an id of 1–32 letters, digits or underscores and a path`);
         if (RICH_RESERVED_IDS.has(id)) throw new TelegramBotError("photo_invalid", `media id ${id} is a name the upload itself uses; choose another id`);
@@ -2161,11 +2166,6 @@ export class TelegramBotService {
       if (unknown.length) throw new TelegramBotError("photo_invalid", `the markdown references photo ids with no media entry: ${unknown.join(", ")}`);
       const unused = [...ids].filter(id => !referenced.has(id));
       if (unused.length) throw new TelegramBotError("photo_invalid", `media ids the markdown never references: ${unused.join(", ")}`);
-      assertSafeDocumentMetadataAt([
-        { location: "markdown", value: markdown },
-        ...media.flatMap((item, index) => [{ location: `media[${index}].id`, value: (item as TelegramBotRichMediaInput).id },
-          { location: `media[${index}].path`, value: (item as TelegramBotRichMediaInput).path }]),
-      ]);
       const roots = this.documentRoots(store).roots;
       const environment = this.deps.documentEnvironment();
       images = [];

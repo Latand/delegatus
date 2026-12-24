@@ -172,6 +172,27 @@ test("telegram_bot_send with format rich_markdown forwards markdown and media as
   expect(dispatched[1]!.body).toMatchObject({ op: "send", text: "hello" });
 });
 
+test("markdown or media without format rich_markdown is refused before dispatch, naming the format", async () => {
+  const service = createMcpToolService(bindings(), new MemoryMcpReceiptStore());
+  const media = [{ id: "one", path: "/sandbox/handoff/one.jpg" }];
+  for (const [clientRequestId, payload] of [
+    ["text-media", { text: "hello", media }],
+    ["text-both", { text: "hello", markdown: "![](tg://photo?id=one)", media }],
+    ["markdown-alone", { markdown: "# Post" }],
+    ["html-markdown", { text: "hello", format: "html", markdown: "# Post" }],
+  ] as const) {
+    const answer = await service.callTool("telegram_bot_send", { clientRequestId, chat: "team-reports", ...payload });
+    expect(answer).toMatchObject({ ok: false, code: "bad_request", retryable: false, error: expect.stringContaining('format "rich_markdown"') });
+  }
+  expect(dispatched).toEqual([]);
+  await service.callTool("telegram_bot_send", { clientRequestId: "plain", chat: "team-reports", text: "hello" });
+  await service.callTool("telegram_bot_send", { clientRequestId: "html", chat: "team-reports", text: "<b>hello</b>", format: "html" });
+  expect(dispatched.map(call => call.body)).toEqual([
+    { op: "send", clientRequestId: "plain", chat: "team-reports", text: "hello" },
+    { op: "send", clientRequestId: "html", chat: "team-reports", text: "<b>hello</b>", format: "html" },
+  ]);
+});
+
 test("rich markdown refusals keep their code, retryability and secret location through MCP", async () => {
   dispatchAnswer = async () => { throw new McpDispatchVerdictError("secret", { status: 403, code: "document_secret", secretClass: "api_token", line: 3, location: "markdown" }); };
   const service = createMcpToolService(bindings(), new MemoryMcpReceiptStore());
@@ -216,6 +237,7 @@ test("media send preserves send_uncertain through MCP, and a repeat asks the Vie
 test.each([
   ["telegram_bot_send_media", { images: [{ path: "/sandbox/one.jpg", caption: "One" }] }],
   ["telegram_bot_send_document", { document: { path: "/sandbox/handoff/weekly.md" } }],
+  ["telegram_bot_send", { format: "rich_markdown", markdown: "# Post" }],
 ] as const)("reopened MCP %s receipt rechecks the downstream send claim without repeating HTTP", async (tool, payload) => {
   const receiptDir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-mcp-media-reopen-"));
   const filename = path.join(receiptDir, "receipts.sqlite");
