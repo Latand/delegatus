@@ -79,7 +79,7 @@ test.each([
       SweepWalkDeferred, console: { error: (...args: unknown[]) => errors.push(args) },
       FIRST_RECONCILE_DELAY_MS: 30_000, FIRST_SWEEP_DELAY_MS: 60_000,
       STRUCTURED_HOST_RETIREMENT_INTERVAL_MS: 300_000,
-      ATTENTION_RECONCILE_INTERVAL_MS: 60_000, TEMP_SWEEP_INTERVAL_MS: 3_600_000,
+      ATTENTION_RECONCILE_INTERVAL_MS: 60_000, TEMP_SWEEP_INTERVAL_MS: 3_600_000, TEMP_RETRY_MS: 60_000,
     });
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
@@ -324,7 +324,7 @@ test.each(["viewer", "runtime-host", "mcp"])("%s transaction holds identify thei
         assertOperationLease,
         stateLockAttempt: (_site: string, work: () => unknown) => work(),
         performance: { now: () => at }, process, blockingWaitRole,
-        injectWriteFault() {}, noteStateCommit() {}, noteWriterAdmitted() {},
+        injectWriteFault() {}, noteStateCommit() {}, noteWriterAdmitted() {}, forgetStateStamps() {},
         taskTimePendingCursor: () => null,
         rollbackQuietly: bind(expressions("src/lib/state/sqliteStateStore.ts", "rollbackQuietly")[0]!, {}),
         stateLockDeferral: () => false, classifyStateError: (error: unknown) => error,
