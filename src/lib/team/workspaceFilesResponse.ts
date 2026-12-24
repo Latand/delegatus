@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 
-import type { workspaceScope } from "./workspaceAccess";
+import { filesAuthorityStamp, memberAuthoritySignature, SOLO_AUTHORITY } from "@/lib/filesAuthority";
+
+import { existingTeamStore } from "./store";
+import { managedWorkspaceIds, projectReach, type workspaceScope } from "./workspaceAccess";
 import { workspaceFiles } from "./workspaceProjection";
 import { workspaceDenied } from "./workspaceRoute";
 
@@ -10,6 +13,21 @@ type AfterResponse = (work: () => Promise<void>) => void;
 type Entry = { sourceEtag: string; etag: string; bytes: Uint8Array };
 const MAX_ENTRIES = 16;
 const MAX_BYTES = 32 * 1024 * 1024;
+
+/** The stamp of the scope a catalog was served under. It is the one the
+    browser computes from `GET /api/team` and `GET /api/team/workspaces` for the
+    same member. A caller a team install serves without a member (an operator
+    token, an internal service) gets a stamp no browser view produces. */
+export function filesAuthorityFor(scope: Scope | null): string {
+  if (!scope) {
+    const owner = existingTeamStore()?.hasActiveOwner() ? "operator" : SOLO_AUTHORITY;
+    return filesAuthorityStamp(owner, owner);
+  }
+  return filesAuthorityStamp(scope.memberId, memberAuthoritySignature({
+    memberId: scope.memberId, role: scope.owner ? "owner" : "member", canManage: scope.owner,
+    managedWorkspaceIds: managedWorkspaceIds(scope), workspaces: scope.workspaces, reach: projectReach(scope),
+  }));
+}
 
 /** One bounded cache per route module. Its key includes the freshly verified
  * authority; a validator from another scope never certifies this response. */

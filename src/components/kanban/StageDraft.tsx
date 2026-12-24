@@ -1,5 +1,6 @@
 "use client";
 
+import { LaneReadNotice } from "@/components/kanban/FullRecordReader";
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 
 import { useLocale } from "@/lib/i18n";
@@ -244,6 +245,7 @@ export function StageDraftMessage({ pipeline, stage, name, drafts, ports, fromCo
  */
 export function AddedAtStart({ pipeline, stage }: { pipeline: Pipeline; stage: PipelineStage }) {
   const { t } = useLocale();
+  if (pipeline.omitted) return <LaneReadNotice id={pipeline.id} />;
   const index = stageWiringIndex(pipeline, stage.id);
   const wiring = buildStagePrompt(stage.prompt, "", index);
   const relayed = index > 0 || stageReceivesPrevOutput(wiring);

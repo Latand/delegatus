@@ -5,8 +5,9 @@ import path from "node:path";
 import { boardCursorScope } from "@/lib/boardEncoding";
 import { gzipBody } from "@/lib/http/gzipBody";
 
-/** Increment when the operator summary schema changes incompatibly. */
-const VERSION = 1;
+/** Version 3 carries assignment positions and revisions from the scan's
+    own lane snapshot. Rebuild artifacts that lack either guarantee. */
+const VERSION = 3;
 export const SUMMARY_BOOTSTRAP_FILE = "board-summary-bootstrap.bin";
 const MAX_BYTES = 256 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 4096;
