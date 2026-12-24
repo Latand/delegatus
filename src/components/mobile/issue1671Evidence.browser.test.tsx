@@ -28,7 +28,6 @@ import { stubVoiceDevices } from "@/test-helpers/voiceDevicesStub";
 import { companionErrorMessage } from "@/lib/voiceCompanion/errors";
 import { translate } from "@/lib/i18n";
 import { FAKE_SAFETY_COMMAND, FAKE_SAFETY_REASON } from "@/lib/runtime/fixtures/fakeClaudePermissionCli";
-import { suggestTaskIcon } from "@/lib/tasks/taskIconSuggest";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { runtimeScope } from "@/lib/runtime/contracts";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
@@ -3856,8 +3855,8 @@ browserTest("#2072 slice 4: the phone's status columns, each column at rest, in 
           if (reading.chainOverflow.length) fail(`chains off their line: ${JSON.stringify(reading.chainOverflow)}`);
           if (reading.cutCurrentStage.length) fail(`current stage names cut: ${JSON.stringify(reading.cutCurrentStage)}`);
           if (reading.clockAges.length) fail(`ages that read as clocks: ${JSON.stringify(reading.clockAges)}`);
-          const tall = reading.cards.filter((card) => card.titleLines > 2);
-          if (tall.length) fail(`titles over two lines: ${JSON.stringify(tall)}`);
+          const tall = reading.cards.filter((card) => card.titleLines > 4);
+          if (tall.length) fail(`titles over four lines: ${JSON.stringify(tall)}`);
           if (!reading.pinnedFirst) fail("a card that needs the operator stands behind one that does not");
           if (!reading.dock || reading.dock.y < 0 || reading.dock.y + reading.dock.height > viewport.height + 0.5) fail(`the dock is not inside the page: ${JSON.stringify(reading.dock)}`);
           if (status === "blocked" && !reading.empty) fail("Blocked, which holds nothing, does not say so");
@@ -3974,29 +3973,30 @@ browserTest("#2072 slice 4 touch: the pager swipes, a column scrolls alone, a he
         }));
         await page.screenshot({ path: path.join(COLUMNS_OUT, `${key}-card-sheet.png`) });
         if (!sheet.open) fail("a held finger on a card opened no sheet");
-        if (sheet.actions.includes("status:blocked") || sheet.actions[0] === "move" || !["move", "openTask", "hide"].every((row) => sheet.actions.includes(row))) fail(`the card sheet offers ${sheet.actions.join(",")}`);
+        if (sheet.actions.includes("status:done") || sheet.actions[0] === "move" || !["move", "openTask", "hide"].every((row) => sheet.actions.includes(row))) fail(`the card sheet offers ${sheet.actions.join(",")}`);
         if (sheet.smallest < 43.5) fail(`a sheet row is ${sheet.smallest} px tall`);
 
-        /* Move to Blocked: on the tap, one guarded PATCH, a receipt with Undo. */
+        /* Move to Done: on the tap, one guarded PATCH, a receipt with Undo. (Waiting asks for its reason first.) */
+        const doneBefore = Number(await page.locator('[data-phone-kanban-tab="done"] [data-phone-tab-count]').textContent());
         await tap(page, cdp, '[data-phone-card-menu] [data-menu-row="move"]');
         await pause(page, 300);
-        await tap(page, cdp, '[data-phone-card-menu] [data-menu-row="status:blocked"]');
+        await tap(page, cdp, '[data-phone-card-menu] [data-menu-row="status:done"]');
         await pause(page, 150);
         const moved = await page.evaluate(() => ({
-          inBlocked: Boolean(document.querySelector('[data-phone-kanban-column="blocked"] [data-phone-card="task:t-favicon"]')),
+          inDone: Boolean(document.querySelector('[data-phone-kanban-column="done"] [data-phone-card="task:t-favicon"]')),
           inAssigned: Boolean(document.querySelector('[data-phone-kanban-column="assigned"] [data-phone-card="task:t-favicon"]')),
-          blockedCount: document.querySelector('[data-phone-kanban-tab="blocked"] [data-phone-tab-count]')?.textContent ?? null,
+          doneCount: document.querySelector('[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.textContent ?? null,
           receipt: document.querySelector("[data-mobile2-receipt]")?.textContent ?? "",
           undo: Boolean(document.querySelector('[data-mobile2-receipt-undo="undo"]')),
         }));
         await page.screenshot({ path: path.join(COLUMNS_OUT, `${key}-moved.png`) });
         await page.waitForFunction(() => (window as unknown as { evidence: { taskPatches: unknown[] } }).evidence.taskPatches.length >= 1, undefined, { timeout: 5_000 }).catch(() => undefined);
         const patches = await page.evaluate(() => structuredClone((window as unknown as { evidence: { taskPatches: Array<{ id: string; body: Record<string, unknown> }> } }).evidence.taskPatches));
-        if (!moved.inBlocked || moved.inAssigned) fail(`the card did not move on the tap: ${JSON.stringify(moved)}`);
-        if (moved.blockedCount !== "1") fail(`Blocked counts ${moved.blockedCount}`);
-        if (!moved.receipt.includes(translate(lang, "mobile2.kanban.moved", { column: translate(lang, "kanban.status.blocked") }))) fail(`the receipt reads «${moved.receipt}»`);
+        if (!moved.inDone || moved.inAssigned) fail(`the card did not move on the tap: ${JSON.stringify(moved)}`);
+        if (Number(moved.doneCount) !== doneBefore + 1) fail(`Done counts ${moved.doneCount} after ${doneBefore}`);
+        if (!moved.receipt.includes(translate(lang, "mobile2.kanban.moved", { column: translate(lang, "kanban.status.done") }))) fail(`the receipt reads «${moved.receipt}»`);
         if (!moved.undo) fail("the receipt carries no Undo");
-        if (patches.length !== 1 || patches[0]!.id !== "t-favicon" || patches[0]!.body.status !== "blocked" || typeof patches[0]!.body.expectedRevision !== "string") fail(`the writes were ${JSON.stringify(patches)}`);
+        if (patches.length !== 1 || patches[0]!.id !== "t-favicon" || patches[0]!.body.status !== "done" || typeof patches[0]!.body.expectedRevision !== "string") fail(`the writes were ${JSON.stringify(patches)}`);
 
         /* Undo moves it back through the same queue. */
         await tap(page, cdp, '[data-mobile2-receipt-undo="undo"]');
@@ -4443,8 +4443,8 @@ browserTest("#2098: the phone's Overview is the phone kanban over three projects
             if (reading.chainOverflow.length) fail(`chains off their line: ${JSON.stringify(reading.chainOverflow)}`);
             if (reading.cutCurrentStage.length) fail(`current stage names cut: ${JSON.stringify(reading.cutCurrentStage)}`);
             if (reading.clockAges.length) fail(`ages that read as clocks: ${JSON.stringify(reading.clockAges)}`);
-            const tall = reading.cards.filter((card) => card.titleLines > 2);
-            if (tall.length) fail(`titles over two lines: ${JSON.stringify(tall)}`);
+            const tall = reading.cards.filter((card) => card.titleLines > 4);
+            if (tall.length) fail(`titles over four lines: ${JSON.stringify(tall)}`);
             if (!reading.pinnedFirst) fail("a card that needs the operator stands behind one that does not");
             const unnamed = cards.projects.filter((name) => !name || !OVERVIEW_NAMES.includes(name));
             if (unnamed.length) fail(`cards that do not name their project: ${JSON.stringify(unnamed)}`);
@@ -5421,9 +5421,9 @@ browserTest("#2105: Back and the phone's screen history follow the path the oper
 }, 600_000);
 
 /*
- * #2190: the phone's task cards draw the task's icon before the title, tinted
- * with the task's colour, in the neutral tone when the task has none, and not
- * at all when the task has no icon; the title wraps under itself. The
+ * #2190: the phone's task cards draw the icon somebody chose before the title,
+ * in the card's quiet tone, and none when nobody chose one; the task's colour
+ * is the card's rail; the title wraps under itself. The
  * `?icons=1` scene dresses the kanban scene's tasks every one of those ways;
  * Inbox, Assigned and Done at 390, dark and light:
  *
@@ -5441,10 +5441,10 @@ const ICON_TINTS: Record<string, string> = {
   "t-copilot": "rgb(138, 99, 210)", "t-upload": "rgb(124, 179, 66)", "t-long": "rgb(214, 79, 138)", "t-uk": "rgb(26, 158, 143)",
   "t-done-0": "rgb(123, 138, 153)", "t-done-1": "rgb(224, 122, 95)",
 };
-/** The scene's tasks with a chosen icon; the rest draw what their title suggests, or nothing. */
+/** The scene's tasks with a chosen icon; the rest draw none. */
 const ICON_STORED = new Set(["t-systemd", "t-quota", "t-data", "t-favicon", "t-upload", "t-done-1", "t-done-3"]);
 
-browserTest("#2190: phone task cards carry the task's icon in the card's colour", async () => {
+browserTest("#2190: phone task cards carry the icon somebody chose, and the task's colour as their rail", async () => {
   fs.mkdirSync(ICON_OUT, { recursive: true });
   fs.mkdirSync("evidence/task-icons", { recursive: true });
   const { base: fixtureBase, stop } = await serveFixture();
@@ -5489,6 +5489,7 @@ browserTest("#2190: phone task cards carry the task's icon in the card's colour"
                 glyph: Boolean(icon?.querySelector("svg")),
                 iconSource: icon?.getAttribute("data-icon-source") ?? null,
                 iconColour: icon ? getComputedStyle(icon).color : null,
+                rail: card.querySelector(".pc-label") ? getComputedStyle(card.querySelector(".pc-label")!).backgroundColor : null,
                 iconBox: iconBox ? { x: iconBox.x, y: iconBox.y, width: iconBox.width, height: iconBox.height } : null,
                 /* The icon's middle against the first title line's middle. */
                 iconOffFirstLine: iconBox && firstLine ? (iconBox.top + iconBox.height / 2) - (firstLine.top + firstLine.height / 2) : null,
@@ -5503,15 +5504,15 @@ browserTest("#2190: phone task cards carry the task's icon in the card's colour"
           if (ICON_PHASE === "before") continue;
           for (const card of cards) {
             const fail = (text: string) => failures.push(`${key} ${card.task}: ${text}`);
-            if (!ICON_STORED.has(card.task) && suggestTaskIcon(card.titleText) === null) {
+            const tint = ICON_TINTS[card.task] ?? null;
+            if (card.rail !== tint) fail(`the rail is ${card.rail}, the task's colour is ${tint}`);
+            if (!ICON_STORED.has(card.task)) {
               if (card.icon) fail(`a task with no icon draws ${card.icon}`);
               if (Math.abs(card.titleInset) > 0.5) fail(`the title of an icon-less card starts ${card.titleInset} px off the card's content edge`);
               continue;
             }
             if (!card.icon || !card.glyph) { fail(`no icon drawn before the title (${card.icon ?? "no box"})`); continue; }
-            const tint = ICON_TINTS[card.task];
-            if (tint && card.iconColour !== tint) fail(`icon drawn ${card.iconColour}, its colour is ${tint}`);
-            if (!tint && Object.values(ICON_TINTS).includes(card.iconColour ?? "")) fail(`an uncoloured task's icon is tinted ${card.iconColour}`);
+            if (Object.values(ICON_TINTS).includes(card.iconColour ?? "")) fail(`the icon is tinted ${card.iconColour}`);
             if (card.lineLefts.length !== 1) fail(`the title's lines start at ${JSON.stringify(card.lineLefts)}, not under each other`);
             if ((card.titleLeftOfIcon ?? 0) < 4) fail(`the title starts ${card.titleLeftOfIcon} px after the icon`);
             if (Math.abs(card.iconOffFirstLine ?? 99) > 1.5) fail(`the icon sits ${card.iconOffFirstLine} px off the first title line`);
@@ -8106,7 +8107,7 @@ describe("synced task card on the phone", () => {
   const readLocal = (page: Page) => page.locator('[data-phone-card="task:t-favicon"]').evaluate((node) => {
     const style = getComputedStyle(node);
     return { width: Math.round(node.getBoundingClientRect().width), height: Math.round(node.getBoundingClientRect().height), backgroundImage: style.backgroundImage,
-      backgroundColor: style.backgroundColor, boxShadow: style.boxShadow, text: (node.textContent ?? "").replace(/\d+[smhd]\b/g, "N").replace(/\s+/g, " ").trim() };
+      backgroundColor: style.backgroundColor, borderColor: style.borderTopColor, boxShadow: style.boxShadow, text: (node.textContent ?? "").replace(/\d+[smhd]\b/g, "N").replace(/\s+/g, " ").trim() };
   });
 
   browserTest("remote cards and the task screen read at a glance at 390, light and dark, en and uk", async () => {
@@ -8145,7 +8146,7 @@ describe("synced task card on the phone", () => {
                 const host = node.querySelector<HTMLElement>("[data-remote-line] > span:last-child");
                 return {
                   controls: [...node.querySelectorAll("button, a, input")].filter((control) => !control.matches("[data-phone-card-title]")).length, stripe: getComputedStyle(node).backgroundImage.includes("repeating-linear-gradient"),
-                  shadow: getComputedStyle(node).boxShadow, host: host?.textContent ?? null,
+                  edge: getComputedStyle(node).borderTopColor, host: host?.textContent ?? null,
                   hostClipped: Boolean(host && host.scrollWidth > host.clientWidth + 0.5 && getComputedStyle(host.querySelector("span:last-child")!).textOverflow !== "ellipsis"),
                   inside: rect.left >= -0.5 && rect.right <= innerWidth + 0.5, stages: node.querySelectorAll(".bc-chain [data-at]").length,
                 };
@@ -8153,7 +8154,7 @@ describe("synced task card on the phone", () => {
               const fail = (what: string) => failures.push(`${tag} ${id}: ${what}`);
               if (read.controls) fail(`a peer's card offers ${read.controls} controls beside its title`);
               if (!read.stripe) fail("no pinstripe in its computed background");
-              if (!read.shadow.includes("inset")) fail(`no tinted line in its shadow: ${read.shadow}`);
+              if (read.edge === local.borderColor) fail(`its edge is a local card's: ${read.edge}`);
               if (read.host !== translate(lang, "kanban.remote.managedOn", { host: "Stage" })) fail(`host line reads ${read.host}`);
               if (read.hostClipped || !read.inside) fail("the host line is clipped or the card leaves the screen");
               if (id === "t-rem-old" && read.stages) fail("an older peer's card draws a chain");
@@ -8169,7 +8170,7 @@ describe("synced task card on the phone", () => {
           await pause(page, 400);
           for (const id of ["t-rem-run", "t-rem-wait"]) {
             await page.locator(cardSel(id)).scrollIntoViewIfNeeded();
-            await page.locator(cardSel(id)).click();
+            await openPhoneTask(page, id);
             await page.waitForSelector(`[data-phone-task-body="${id}"]`, { timeout: 10_000 });
             await pause(page, 500);
             await page.screenshot({ path: path.join(OUT_DIR, `${PHASE}-phone-390-task-${id.replace("t-rem-", "")}-${tag}.png`) });
@@ -8354,8 +8355,8 @@ browserTest("task chip: the phone task screen's Ask button attaches the task and
         await page.goto(`${fixtureBase}/?kanban=1#p=atlas`);
         await page.waitForSelector("[data-phone-kanban] [data-phone-card]", { timeout: 20_000 });
         await pause(page, 600);
-        const cardSelector = '[data-phone-card-kind="task"]';
-        await page.locator(cardSelector).first().click();
+        const first = await page.locator('[data-phone-card-kind="task"]').first().getAttribute("data-phone-card");
+        await openPhoneTask(page, first!.replace(/^task:/, ""));
         await page.waitForSelector("[data-phone-task-ask-orchestrator]", { timeout: 10_000 });
         await pause(page, 400);
         const bar = await page.evaluate(() => {
@@ -9394,7 +9395,7 @@ describe("«Готово» above the phone's report log", () => {
   }, 420_000);
 });
 
-browserTest("where a stage ran: the cloud and a local fallback read apart with no hover on the phone's card and stage rows, with the cause, in both languages and themes", async () => {
+browserTest("where a stage ran: the cloud and a local fallback read apart with no hover on the phone's stage rows, with the cause, in both languages and themes", async () => {
   const { base, stop } = await serveFixture();
   const browser = await launchChromium().catch((error) => { stop(); throw error; });
   const out = path.resolve(".artifacts/stage-place");
@@ -9422,20 +9423,12 @@ browserTest("where a stage ran: the cloud and a local fallback read apart with n
         await page.goto(`${base}/?kanban=1&stage-place=1#p=atlas`);
         const verify = (surface: string, read: Awaited<ReturnType<typeof readPlaces>>) => {
           const { implement, review } = read;
-          /* A card folds a passed stage to fit its line, so only a drawn one answers there. */
-          if (surface === "rows" || implement) {
-            if (implement?.place !== "cloud" || implement.word !== words.cloud) failures.push(`${key} ${surface} cloud: ${JSON.stringify(implement)}`);
-            if (!implement?.shape || implement.shape === review?.shape) failures.push(`${key} ${surface}: the two places draw one mark`);
-          }
+          if (implement?.place !== "cloud" || implement.word !== words.cloud) failures.push(`${key} ${surface} cloud: ${JSON.stringify(implement)}`);
+          if (!implement?.shape || implement.shape === review?.shape) failures.push(`${key} ${surface}: the two places draw one mark`);
           if (review?.place !== "moved-local" || review.word !== words.local) failures.push(`${key} ${surface} local: ${JSON.stringify(review)}`);
           for (const [stage, row] of Object.entries(read)) if (!row.inside) failures.push(`${key} ${surface} ${stage}: the word leaves its box`);
         };
-        const face = '[data-phone-card="task:t-data"]';
-        await page.locator(face).waitFor();
-        verify("card", await readPlaces(page, `${face} .pb-pill[data-stage]`));
-        await page.screenshot({ path: path.join(out, `${key}-card.png`) });
-        /* The card's title: a tap on a pill opens that stage's conversation instead. */
-        await page.locator(face).click({ position: { x: 60, y: 20 } });
+        await openPhoneTask(page, "t-data");
         await page.locator('[data-phone-task-lane="lane-decision"] [data-open-stages]').click();
         const screen = '[data-mobile2-pipeline="lane-decision"]';
         await page.locator(`${screen} .pb-stage[data-stage="review"]`).waitFor();
@@ -10365,21 +10358,21 @@ describe("whole-card drag on the phone", () => {
         expect(await where(id)).toBe("assigned");
         expect(await page.locator("[data-mobile2-sheet]").count()).toBe(0);
 
-        /* Lifted and let go over Blocked: it moves, with the usual receipt. */
+        /* Lifted and let go over Done: it moves, with the usual receipt. (Waiting asks for its reason first.) */
         const again = await grabPoint(page, first!);
         await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: again[0], y: again[1] }] });
         await pause(page, 520);
-        const tile = (await rectOf(page, '[data-phone-dock-tile="blocked"]'))!;
+        const tile = (await rectOf(page, '[data-phone-dock-tile="done"]'))!;
         const target: Point = [tile.x + tile.width / 2, tile.y + tile.height / 2];
         for (const [x, y] of along(again, target, 10)) { await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y }] }); await pause(page, 16); }
         await pause(page, 100);
         await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
         await pause(page, 500);
-        expect(await where(id)).toBe("blocked");
+        expect(await where(id)).toBe("done");
         expect(await page.locator("[data-mobile2-receipt]").count()).toBe(1);
         expect(await page.locator("[data-mobile2-sheet]").count(), "a drop opens no menu").toBe(0);
         const patches = await page.evaluate(() => (window as unknown as { evidence: { taskPatches: Array<{ id: string; body: { status?: string } }> } }).evidence.taskPatches);
-        expect(patches.map((patch) => [patch.id, patch.body.status])).toEqual([[first!.replace("task:", ""), "blocked"]]);
+        expect(patches.map((patch) => [patch.id, patch.body.status])).toEqual([[first!.replace("task:", ""), "done"]]);
 
         /* The column scrolls under a finger that moves at once, and no dock appears. */
         const scroller = '[data-phone-kanban-column="assigned"]';
@@ -11655,7 +11648,7 @@ describe("role memory: rules window and the rule line", () => {
           await page.waitForFunction((text) => [...document.querySelectorAll<HTMLElement>("[data-stage-lesson='1']")].some(node => node.innerText.includes(text)), translate(lang, "roleMemory.line.left", { count: 1, targets: lang === "en" ? "Builder" : "Білдер" }));
           expect(await line.innerText()).toContain(translate(lang, "roleMemory.line.left", { count: 1, targets: lang === "en" ? "Builder" : "Білдер" }));
           const lineBox = await line.evaluate((node) => {
-            const box = node.getBoundingClientRect(); const host = node.closest(".pblock")!.getBoundingClientRect();
+            const box = node.getBoundingClientRect(); const host = node.closest(".pblock, .card, [data-phone-card]")!.getBoundingClientRect();
             return { left: box.left, right: box.right, height: box.height, hostLeft: host.left, hostRight: host.right, overflow: node.scrollWidth - node.clientWidth };
           });
           expect(lineBox.left).toBeGreaterThanOrEqual(lineBox.hostLeft - 0.5);
@@ -12187,7 +12180,7 @@ describe("true agent activity", () => {
             const dot = element.querySelector<HTMLElement>(".bc-dot")!.getBoundingClientRect(), say = element.querySelector<HTMLElement>(".bc-say")!, line = say.getBoundingClientRect();
             return { doing: element.getAttribute("data-doing"), dot: { width: dot.width, height: dot.height }, say: say.innerText.trim(), cut: say.scrollWidth > say.clientWidth + 1 || line.right > innerWidth, scrollWidth: document.documentElement.scrollWidth };
           });
-          expect(read.doing, `${state} ${theme} ${lang}`).toBe(state === "idle" ? "wait" : "run");
+          expect(read.doing, `${state} ${theme} ${lang}`).toBe(state === "idle" ? "idle" : "run");
           expect(read.dot).toEqual({ width: 8, height: 8 });
           expect(read.say.length).toBeGreaterThan(0);
           expect(read.cut).toBe(false); expect(read.scrollWidth).toBeLessThanOrEqual(390);

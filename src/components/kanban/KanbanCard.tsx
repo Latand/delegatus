@@ -13,7 +13,7 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import type { GroupResurfaceReason } from "@/lib/tasks/groupHide";
 import type { TaskHold, TaskStatus } from "@/lib/tasks/types";
 
-import { cardFace } from "./cardFace";
+import { cardFace, remoteFace } from "./cardFace";
 import { CardInlineText } from "./CardInlineText";
 import { cardLabel, tokensRoom } from "./cardLabel";
 import { RemoteLine } from "./CardNotices";
@@ -122,7 +122,9 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {t("cardState.answer")}
     </button>
   ) : null;
-  const plain = face.line === null ? null : (
+  /* The task runs on another machine: the lane that machine sent says how it stands, and nothing is said without one. */
+  const away = remote ? remoteFace(words, remote, title) : null;
+  const plain = face.line === null || (remote && !answer) ? null : (
     <div className="bc-plain" data-card-line=""><span className="bc-marks">{dot}{capsule}</span><span className="bc-say">{face.line}</span>{answer}</div>
   );
 
@@ -185,6 +187,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
         {collapsed ? (
           <div className="bc-state">
             {plain}
+            {away ? <StageChain lane={away} dot={<StillDot doing={away.doing} />} capsule={answer ? null : capsule} /> : null}
             {remote ? <RemoteLine remote={remote} /> : null}
             {/* One stage the card's own line has already spoken for adds nothing. */}
             {face.lane && (face.lane.line || face.lane.places.length > 1) ? <StageChain lane={face.lane} dot={plain ? <StillDot doing={face.lane.doing} /> : dot} capsule={plain ? null : capsule} answer={plain ? null : answer} onOpenStage={(pipeline, stage) => props.onOpenStage(pipeline, stage, card.id)} /> : null}

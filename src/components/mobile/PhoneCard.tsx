@@ -4,7 +4,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 
 import { progressLine } from "@/components/kanban/progressLine";
 import { useThumbs } from "@/components/kanban/CardFacts";
-import { cardFace, cardLanes } from "@/components/kanban/cardFace";
+import { cardFace, cardLanes, remoteFace } from "@/components/kanban/cardFace";
 import { cardLabel, tokensRoom } from "@/components/kanban/cardLabel";
 import { RemoteLine } from "@/components/kanban/CardNotices";
 import { cardAnswers, cardState, type CardState } from "@/components/kanban/cardState";
@@ -109,7 +109,9 @@ export const PhoneCard = memo(function PhoneCard({ card, kind, open, nowMs, wait
       {t("cardState.answer")}
     </button>
   ) : null;
-  const plain = face.line === null ? null : (
+  /* The task runs on another machine: the lane that machine sent says how it stands, and nothing is said without one. */
+  const away = remote ? remoteFace(words, remote, title) : null;
+  const plain = face.line === null || (remote && !answer) ? null : (
     <div className="bc-plain" data-card-line=""><span className="bc-marks">{dot}{capsule}</span><span className="bc-say">{face.line}</span>{answer}</div>
   );
   const several = chains.length > 1;
@@ -157,6 +159,7 @@ export const PhoneCard = memo(function PhoneCard({ card, kind, open, nowMs, wait
           {tokens}
           <div className="bc-state">
             {plain}
+            {away ? <StageChain lane={away} dot={<StillDot doing={away.doing} />} capsule={answer ? null : capsule} /> : null}
             {remote ? <RemoteLine remote={remote} /> : null}
             {chains.map((one) => {
               const leads = one === face.lane && !plain;

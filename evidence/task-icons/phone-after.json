@@ -7,24 +7,61 @@
         {
           "task": "t-systemd",
           "titleText": "Retire the systemd install path",
-          "edge": "warning",
+          "edge": "coral",
           "icon": "server",
           "glyph": true,
           "iconSource": "stored",
-          "iconColour": "rgb(224, 122, 95)",
+          "iconColour": "rgb(162, 162, 174)",
+          "rail": "rgb(224, 122, 95)",
           "iconBox": {
-            "x": 24,
-            "y": 185.125,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 194,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 1
+        },
+        {
+          "task": "t-chips",
+          "titleText": "PR and issue chips on pipelines and task cards",
+          "edge": null,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
+          "lineLefts": [
+            27
+          ],
+          "titleLines": 1
+        },
+        {
+          "task": "t-seat",
+          "titleText": "Seat wakes after its own deploy and keeps its mandate",
+          "edge": null,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
+          "lineLefts": [
+            27
+          ],
+          "titleLines": 2
         },
         {
           "task": "t-wrap",
@@ -34,51 +71,49 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 3
         },
         {
           "task": "t-tray",
           "titleText": "Hide the Hidden tray when it holds nothing",
-          "edge": "colour",
+          "edge": "amber",
           "icon": null,
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": "rgb(217, 164, 0)",
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
         {
           "task": "t-attention",
           "titleText": "request_attention: the target blinks, intent open opens the conversation (#1696)",
-          "edge": "colour",
-          "icon": "bell",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(138, 99, 210)",
-          "iconBox": {
-            "x": 24,
-            "y": 406.375,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "edge": "violet",
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": "rgb(138, 99, 210)",
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 2
         },
@@ -90,17 +125,18 @@
           "glyph": true,
           "iconSource": "stored",
           "iconColour": "rgb(162, 162, 174)",
+          "rail": null,
           "iconBox": {
-            "x": 24,
-            "y": 489.375,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 898,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 1
         }
@@ -111,70 +147,22 @@
       "phase": "after",
       "cards": [
         {
-          "task": "t-data",
-          "titleText": "Mobile data: stop repeated full-board downloads and hidden-tab traffic",
-          "edge": "warning",
-          "icon": "cloud-download",
-          "glyph": true,
-          "iconSource": "stored",
-          "iconColour": "rgb(61, 127, 214)",
-          "iconBox": {
-            "x": 24,
-            "y": 185.125,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
-          "lineLefts": [
-            48
-          ],
-          "titleLines": 4
-        },
-        {
-          "task": "t-copilot",
-          "titleText": "GitHub Copilot as a third engine the Viewer can launch",
-          "edge": "warning",
-          "icon": "rocket",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(138, 99, 210)",
-          "iconBox": {
-            "x": 24,
-            "y": 292.125,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
-          "lineLefts": [
-            48
-          ],
-          "titleLines": 3
-        },
-        {
           "task": "t-many",
           "titleText": "Kanban: say what each pipeline of a task does",
-          "edge": "warning",
-          "icon": "workflow",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
-          "iconBox": {
-            "x": 24,
-            "y": 399.125,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "edge": null,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
-          "titleLines": 3
+          "titleLines": 1
         },
         {
           "task": "t-favicon",
@@ -184,105 +172,95 @@
           "glyph": true,
           "iconSource": "stored",
           "iconColour": "rgb(162, 162, 174)",
+          "rail": null,
           "iconBox": {
-            "x": 24,
-            "y": 545.125,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 567,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 1
         },
         {
           "task": "t-upload",
           "titleText": "Redesign attachment upload for large files",
-          "edge": "colour",
+          "edge": "lime",
           "icon": "upload",
           "glyph": true,
           "iconSource": "stored",
-          "iconColour": "rgb(124, 179, 66)",
+          "iconColour": "rgb(162, 162, 174)",
+          "rail": "rgb(124, 179, 66)",
           "iconBox": {
-            "x": 24,
-            "y": 617.375,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 698,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 1
         },
         {
           "task": "t-uk",
           "titleText": "Перевірити, що мобільна дошка не завантажує весь проєкт при кожному опитуванні",
-          "edge": "colour",
-          "icon": "search-check",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(26, 158, 143)",
-          "iconBox": {
-            "x": 24,
-            "y": 689.625,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "edge": "teal",
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": "rgb(26, 158, 143)",
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 2
         },
         {
           "task": "t-long",
           "titleText": "Board and phone: one definition of «working» everywhere a count is shown, so the bar, the tabs, the cards, the seat and the switcher never disagree about how many agents are running; today the bar counts open turns, the switcher counts live transcripts, the seat counts its own children and the cards count members whose row state is working or held, and on a busy afternoon the phone showed three different numbers for the same five agents within one screen, which made the operator open each conversation to find out which number was true; pick the row state as the one authority and have every surface read it",
-          "edge": "colour",
-          "icon": "smartphone",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(214, 79, 138)",
-          "iconBox": {
-            "x": 24,
-            "y": 772.625,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "edge": "pink",
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": "rgb(214, 79, 138)",
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
-          "titleLines": 13
+          "titleLines": 12
         },
         {
           "task": "t-kanban",
           "titleText": "Phone kanban: a convenient board on mobile, merged with today's phone view",
           "edge": null,
-          "icon": "smartphone",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
-          "iconBox": {
-            "x": 24,
-            "y": 855.625,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 2
         },
@@ -290,65 +268,58 @@
           "task": "t-skeletons",
           "titleText": "Skeletons and state transitions on phone and desktop",
           "edge": null,
-          "icon": "smartphone",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
-          "iconBox": {
-            "x": 24,
-            "y": 944.125,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
         {
-          "task": "t-chips",
-          "titleText": "PR and issue chips on pipelines and task cards",
-          "edge": null,
-          "icon": "workflow",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
-          "iconBox": {
-            "x": 24,
-            "y": 1034.875,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "task": "t-copilot",
+          "titleText": "GitHub Copilot as a third engine the Viewer can launch",
+          "edge": "violet",
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": "rgb(138, 99, 210)",
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
-          "titleLines": 1
+          "titleLines": 2
         },
         {
-          "task": "t-seat",
-          "titleText": "Seat wakes after its own deploy and keeps its mandate",
-          "edge": null,
-          "icon": "rocket",
+          "task": "t-data",
+          "titleText": "Mobile data: stop repeated full-board downloads and hidden-tab traffic",
+          "edge": "sky",
+          "icon": "cloud-download",
           "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
+          "iconSource": "stored",
+          "iconColour": "rgb(162, 162, 174)",
+          "rail": "rgb(61, 127, 214)",
           "iconBox": {
-            "x": 24,
-            "y": 1101.625,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 1530,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 2
         }
@@ -361,44 +332,41 @@
         {
           "task": "t-done-0",
           "titleText": "The board only moves forward",
-          "edge": "colour",
-          "icon": "square-kanban",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(123, 138, 153)",
-          "iconBox": {
-            "x": 24,
-            "y": 185.125,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "edge": "slate",
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": "rgb(123, 138, 153)",
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
         {
           "task": "t-done-1",
           "titleText": "The jump strip takes its own room",
-          "edge": "colour",
+          "edge": "coral",
           "icon": "columns-3",
           "glyph": true,
           "iconSource": "stored",
-          "iconColour": "rgb(224, 122, 95)",
+          "iconColour": "rgb(162, 162, 174)",
+          "rail": "rgb(224, 122, 95)",
           "iconBox": {
-            "x": 24,
-            "y": 251.875,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 282,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 1
         },
@@ -406,21 +374,17 @@
           "task": "t-done-2",
           "titleText": "One pipeline block and one tone map",
           "edge": null,
-          "icon": "workflow",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
-          "iconBox": {
-            "x": 24,
-            "y": 318.625,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -432,17 +396,18 @@
           "glyph": true,
           "iconSource": "stored",
           "iconColour": "rgb(162, 162, 174)",
+          "rail": null,
           "iconBox": {
-            "x": 24,
-            "y": 385.375,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 458,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 1
         },
@@ -454,12 +419,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -467,21 +433,17 @@
           "task": "t-done-5",
           "titleText": "Archive TTL for closed lanes",
           "edge": null,
-          "icon": "workflow",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
-          "iconBox": {
-            "x": 24,
-            "y": 518.875,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -493,12 +455,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -506,21 +469,17 @@
           "task": "t-done-7",
           "titleText": "Voice utterances render once",
           "edge": null,
-          "icon": "mic",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
-          "iconBox": {
-            "x": 24,
-            "y": 652.375,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -532,12 +491,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -545,21 +505,17 @@
           "task": "t-done-9",
           "titleText": "Board zoom keeps the focused card",
           "edge": null,
-          "icon": "square-kanban",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
-          "iconBox": {
-            "x": 24,
-            "y": 785.875,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -571,12 +527,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -584,21 +541,17 @@
           "task": "t-done-11",
           "titleText": "Stage verdict recovery after a host restart",
           "edge": null,
-          "icon": "workflow",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
-          "iconBox": {
-            "x": 24,
-            "y": 919.375,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -610,12 +563,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -627,12 +581,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -640,21 +595,17 @@
           "task": "t-done-14",
           "titleText": "Search lands on the message",
           "edge": null,
-          "icon": "message-square",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
-          "iconBox": {
-            "x": 24,
-            "y": 1119.625,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -662,21 +613,17 @@
           "task": "t-done-15",
           "titleText": "Composer keeps its draft across screens",
           "edge": null,
-          "icon": "message-square",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
-          "iconBox": {
-            "x": 24,
-            "y": 1186.375,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -684,21 +631,17 @@
           "task": "t-done-16",
           "titleText": "Accounts screen on the phone",
           "edge": null,
-          "icon": "smartphone",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(139, 139, 152)",
-          "iconBox": {
-            "x": 24,
-            "y": 1253.125,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -710,12 +653,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -727,12 +671,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -744,12 +689,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         }
@@ -762,24 +708,61 @@
         {
           "task": "t-systemd",
           "titleText": "Retire the systemd install path",
-          "edge": "warning",
+          "edge": "coral",
           "icon": "server",
           "glyph": true,
           "iconSource": "stored",
-          "iconColour": "rgb(224, 122, 95)",
+          "iconColour": "rgb(85, 85, 95)",
+          "rail": "rgb(224, 122, 95)",
           "iconBox": {
-            "x": 24,
-            "y": 185.125,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 194,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 1
+        },
+        {
+          "task": "t-chips",
+          "titleText": "PR and issue chips on pipelines and task cards",
+          "edge": null,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
+          "lineLefts": [
+            27
+          ],
+          "titleLines": 1
+        },
+        {
+          "task": "t-seat",
+          "titleText": "Seat wakes after its own deploy and keeps its mandate",
+          "edge": null,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
+          "lineLefts": [
+            27
+          ],
+          "titleLines": 2
         },
         {
           "task": "t-wrap",
@@ -789,51 +772,49 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 3
         },
         {
           "task": "t-tray",
           "titleText": "Hide the Hidden tray when it holds nothing",
-          "edge": "colour",
+          "edge": "amber",
           "icon": null,
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": "rgb(217, 164, 0)",
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
         {
           "task": "t-attention",
           "titleText": "request_attention: the target blinks, intent open opens the conversation (#1696)",
-          "edge": "colour",
-          "icon": "bell",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(138, 99, 210)",
-          "iconBox": {
-            "x": 24,
-            "y": 406.375,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "edge": "violet",
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": "rgb(138, 99, 210)",
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 2
         },
@@ -845,17 +826,18 @@
           "glyph": true,
           "iconSource": "stored",
           "iconColour": "rgb(85, 85, 95)",
+          "rail": null,
           "iconBox": {
-            "x": 24,
-            "y": 489.375,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 898,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 1
         }
@@ -866,70 +848,22 @@
       "phase": "after",
       "cards": [
         {
-          "task": "t-data",
-          "titleText": "Mobile data: stop repeated full-board downloads and hidden-tab traffic",
-          "edge": "warning",
-          "icon": "cloud-download",
-          "glyph": true,
-          "iconSource": "stored",
-          "iconColour": "rgb(61, 127, 214)",
-          "iconBox": {
-            "x": 24,
-            "y": 185.125,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
-          "lineLefts": [
-            48
-          ],
-          "titleLines": 4
-        },
-        {
-          "task": "t-copilot",
-          "titleText": "GitHub Copilot as a third engine the Viewer can launch",
-          "edge": "warning",
-          "icon": "rocket",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(138, 99, 210)",
-          "iconBox": {
-            "x": 24,
-            "y": 292.125,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
-          "lineLefts": [
-            48
-          ],
-          "titleLines": 3
-        },
-        {
           "task": "t-many",
           "titleText": "Kanban: say what each pipeline of a task does",
-          "edge": "warning",
-          "icon": "workflow",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
-          "iconBox": {
-            "x": 24,
-            "y": 399.125,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "edge": null,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
-          "titleLines": 3
+          "titleLines": 1
         },
         {
           "task": "t-favicon",
@@ -939,105 +873,95 @@
           "glyph": true,
           "iconSource": "stored",
           "iconColour": "rgb(85, 85, 95)",
+          "rail": null,
           "iconBox": {
-            "x": 24,
-            "y": 545.125,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 567,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 1
         },
         {
           "task": "t-upload",
           "titleText": "Redesign attachment upload for large files",
-          "edge": "colour",
+          "edge": "lime",
           "icon": "upload",
           "glyph": true,
           "iconSource": "stored",
-          "iconColour": "rgb(124, 179, 66)",
+          "iconColour": "rgb(85, 85, 95)",
+          "rail": "rgb(124, 179, 66)",
           "iconBox": {
-            "x": 24,
-            "y": 617.375,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 698,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 1
         },
         {
           "task": "t-uk",
           "titleText": "Перевірити, що мобільна дошка не завантажує весь проєкт при кожному опитуванні",
-          "edge": "colour",
-          "icon": "search-check",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(26, 158, 143)",
-          "iconBox": {
-            "x": 24,
-            "y": 689.625,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "edge": "teal",
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": "rgb(26, 158, 143)",
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 2
         },
         {
           "task": "t-long",
           "titleText": "Board and phone: one definition of «working» everywhere a count is shown, so the bar, the tabs, the cards, the seat and the switcher never disagree about how many agents are running; today the bar counts open turns, the switcher counts live transcripts, the seat counts its own children and the cards count members whose row state is working or held, and on a busy afternoon the phone showed three different numbers for the same five agents within one screen, which made the operator open each conversation to find out which number was true; pick the row state as the one authority and have every surface read it",
-          "edge": "colour",
-          "icon": "smartphone",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(214, 79, 138)",
-          "iconBox": {
-            "x": 24,
-            "y": 772.625,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "edge": "pink",
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": "rgb(214, 79, 138)",
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
-          "titleLines": 13
+          "titleLines": 12
         },
         {
           "task": "t-kanban",
           "titleText": "Phone kanban: a convenient board on mobile, merged with today's phone view",
           "edge": null,
-          "icon": "smartphone",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
-          "iconBox": {
-            "x": 24,
-            "y": 855.625,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 2
         },
@@ -1045,65 +969,58 @@
           "task": "t-skeletons",
           "titleText": "Skeletons and state transitions on phone and desktop",
           "edge": null,
-          "icon": "smartphone",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
-          "iconBox": {
-            "x": 24,
-            "y": 944.125,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
         {
-          "task": "t-chips",
-          "titleText": "PR and issue chips on pipelines and task cards",
-          "edge": null,
-          "icon": "workflow",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
-          "iconBox": {
-            "x": 24,
-            "y": 1034.875,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "task": "t-copilot",
+          "titleText": "GitHub Copilot as a third engine the Viewer can launch",
+          "edge": "violet",
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": "rgb(138, 99, 210)",
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
-          "titleLines": 1
+          "titleLines": 2
         },
         {
-          "task": "t-seat",
-          "titleText": "Seat wakes after its own deploy and keeps its mandate",
-          "edge": null,
-          "icon": "rocket",
+          "task": "t-data",
+          "titleText": "Mobile data: stop repeated full-board downloads and hidden-tab traffic",
+          "edge": "sky",
+          "icon": "cloud-download",
           "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
+          "iconSource": "stored",
+          "iconColour": "rgb(85, 85, 95)",
+          "rail": "rgb(61, 127, 214)",
           "iconBox": {
-            "x": 24,
-            "y": 1101.625,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 1530,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 2
         }
@@ -1116,44 +1033,41 @@
         {
           "task": "t-done-0",
           "titleText": "The board only moves forward",
-          "edge": "colour",
-          "icon": "square-kanban",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(123, 138, 153)",
-          "iconBox": {
-            "x": 24,
-            "y": 185.125,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "edge": "slate",
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": "rgb(123, 138, 153)",
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
         {
           "task": "t-done-1",
           "titleText": "The jump strip takes its own room",
-          "edge": "colour",
+          "edge": "coral",
           "icon": "columns-3",
           "glyph": true,
           "iconSource": "stored",
-          "iconColour": "rgb(224, 122, 95)",
+          "iconColour": "rgb(85, 85, 95)",
+          "rail": "rgb(224, 122, 95)",
           "iconBox": {
-            "x": 24,
-            "y": 251.875,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 282,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 1
         },
@@ -1161,21 +1075,17 @@
           "task": "t-done-2",
           "titleText": "One pipeline block and one tone map",
           "edge": null,
-          "icon": "workflow",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
-          "iconBox": {
-            "x": 24,
-            "y": 318.625,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -1187,17 +1097,18 @@
           "glyph": true,
           "iconSource": "stored",
           "iconColour": "rgb(85, 85, 95)",
+          "rail": null,
           "iconBox": {
-            "x": 24,
-            "y": 385.375,
-            "width": 16,
-            "height": 16
+            "x": 27,
+            "y": 458,
+            "width": 14,
+            "height": 14
           },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "iconOffFirstLine": -1.5,
+          "titleInset": 20,
+          "titleLeftOfIcon": 6,
           "lineLefts": [
-            48
+            47
           ],
           "titleLines": 1
         },
@@ -1209,12 +1120,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -1222,21 +1134,17 @@
           "task": "t-done-5",
           "titleText": "Archive TTL for closed lanes",
           "edge": null,
-          "icon": "workflow",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
-          "iconBox": {
-            "x": 24,
-            "y": 518.875,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -1248,12 +1156,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -1261,21 +1170,17 @@
           "task": "t-done-7",
           "titleText": "Voice utterances render once",
           "edge": null,
-          "icon": "mic",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
-          "iconBox": {
-            "x": 24,
-            "y": 652.375,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -1287,12 +1192,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -1300,21 +1206,17 @@
           "task": "t-done-9",
           "titleText": "Board zoom keeps the focused card",
           "edge": null,
-          "icon": "square-kanban",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
-          "iconBox": {
-            "x": 24,
-            "y": 785.875,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -1326,12 +1228,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -1339,21 +1242,17 @@
           "task": "t-done-11",
           "titleText": "Stage verdict recovery after a host restart",
           "edge": null,
-          "icon": "workflow",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
-          "iconBox": {
-            "x": 24,
-            "y": 919.375,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -1365,12 +1264,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -1382,12 +1282,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -1395,21 +1296,17 @@
           "task": "t-done-14",
           "titleText": "Search lands on the message",
           "edge": null,
-          "icon": "message-square",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
-          "iconBox": {
-            "x": 24,
-            "y": 1119.625,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -1417,21 +1314,17 @@
           "task": "t-done-15",
           "titleText": "Composer keeps its draft across screens",
           "edge": null,
-          "icon": "message-square",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
-          "iconBox": {
-            "x": 24,
-            "y": 1186.375,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -1439,21 +1332,17 @@
           "task": "t-done-16",
           "titleText": "Accounts screen on the phone",
           "edge": null,
-          "icon": "smartphone",
-          "glyph": true,
-          "iconSource": "suggested",
-          "iconColour": "rgb(108, 108, 121)",
-          "iconBox": {
-            "x": 24,
-            "y": 1253.125,
-            "width": 16,
-            "height": 16
-          },
-          "iconOffFirstLine": 0.625,
-          "titleInset": 24,
-          "titleLeftOfIcon": 8,
+          "icon": null,
+          "glyph": false,
+          "iconSource": null,
+          "iconColour": null,
+          "rail": null,
+          "iconBox": null,
+          "iconOffFirstLine": null,
+          "titleInset": 0,
+          "titleLeftOfIcon": null,
           "lineLefts": [
-            48
+            27
           ],
           "titleLines": 1
         },
@@ -1465,12 +1354,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -1482,12 +1372,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         },
@@ -1499,12 +1390,13 @@
           "glyph": false,
           "iconSource": null,
           "iconColour": null,
+          "rail": null,
           "iconBox": null,
           "iconOffFirstLine": null,
           "titleInset": 0,
           "titleLeftOfIcon": null,
           "lineLefts": [
-            24
+            27
           ],
           "titleLines": 1
         }

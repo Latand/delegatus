@@ -116,7 +116,7 @@ One column at a time, the same card stood up in it (`PhoneCard.tsx` over
 | Skip and retry a stage | Card menu, "Retry or skip" |
 | Close the pipeline | Last row of the card menu |
 | Past attempts, return counts, the graph | The large window, through "Open stages" |
-| A stage's model, effort, place and next model | The tooltip of the stage's name; the large window shows them in full |
+| A stage's model, effort, place and next model | The tooltip of the stage's name; the large window shows them in full. On the phone the stage's row on the pipeline's screen has them. |
 | A lane's optional failed checks, merge note and links | The lane's row in the technical details; the task's row above holds every link, so a lane names its own only beside other lanes or when it has no pull request |
 | Conversations and the composer in the card | The large window, from a stage's name, the conversations link or "Ask" |
 | Attach a link, checks, review changes | The pipeline's menu in the technical details |

@@ -23291,11 +23291,13 @@ describe("synced task card", () => {
                   lineInside: Boolean(lineRect && lineRect.left >= cardRect.left - 0.5 && lineRect.right <= cardRect.right + 0.5),
                   lineCut: Boolean(line && line.scrollWidth > line.clientWidth + 0.5),
                   buttonsInLane: element.querySelectorAll(".bc-chain button, .bc-chain a").length,
-                  stages: [...element.querySelectorAll<HTMLElement>(".bc-chain [data-stage]")].map((stage) => stage.dataset.stage),
+                  stages: element.querySelectorAll(".bc-chain [data-at]").length,
                 };
               });
               expect(read.stripe).toBe(true);
               expect(read.border).not.toBe(local.borderColor);
+              /* The peer's lane is on the closed card; an older peer sends none. */
+              expect(read.stages > 0).toBe(id !== "t-rem-old");
               expect(read.line).toContain("Stage");
               expect(read.lineInside).toBe(true);
               expect(read.lineCut).toBe(false);
@@ -47062,169 +47064,60 @@ describe("task progress estimate", () => {
             const wantLine = spec.value === null ? "" : translate(lang, spec.stale ? "cardState.progress.lineStale" : "cardState.progress.line", { value: spec.value, age: lang === "en" ? `${age} ago` : `${age} тому`, who });
             const norm = (text: string | null) => (text ?? "").replace(/\u00a0/g, " ");
             const fail = (text: string) => failures.push(`${label} ${spec.id}: ${text}`);
-            if (!frame.phone) {
-              /* The board's card, open and closed: the estimate beside the dot, on the line of the place the lane stands
-                 at, and its number, age and author in the dot's popover. */
-              for (const closed of [false, true]) {
-                if (((await card.getAttribute("data-collapsed")) === "1") !== closed) await card.locator(".title-trigger").click();
-                await page.waitForFunction(([selector, want]) => document.querySelector(selector!)?.getAttribute("data-collapsed") === want, [cardSelector, closed ? "1" : "0"]);
-                await card.scrollIntoViewIfNeeded();
-                const bar = await card.evaluate((element) => {
-                  const capsule = element.querySelector<HTMLElement>("[data-progress-capsule]");
-                  const dot = element.querySelector<HTMLElement>("[data-state-dot]");
-                  if (!capsule || !dot) return null;
-                  const box = capsule.getBoundingClientRect(), dotBox = dot.getBoundingClientRect(), cardBox = element.getBoundingClientRect();
-                  const words = element.querySelector(".bc-say > span:last-child, .bc-plain > span:last-child");
-                  const range = document.createRange(); if (words) range.selectNodeContents(words);
-                  const met = words ? [...range.getClientRects()].some((rect) => rect.left < box.right && box.left < rect.right && rect.top < box.bottom && box.top < rect.bottom) : false;
-                  return { value: Number(capsule.getAttribute("aria-valuenow")), text: capsule.getAttribute("aria-valuetext"), met, width: box.width, height: box.height,
-                    fill: capsule.firstElementChild!.getBoundingClientRect().width / (box.width - 2),
-                    inside: box.left >= cardBox.left && box.right <= cardBox.right && box.top >= cardBox.top && box.bottom <= cardBox.bottom,
-                    away: Math.hypot(Math.max(0, box.left - dotBox.right, dotBox.left - box.right), Math.max(0, box.top - dotBox.bottom, dotBox.top - box.bottom)) };
-                });
-                const state = closed ? "closed" : "open";
-                /* A finished chain has no place left to stand at: its last estimate is only in the dot's facts. */
-                const ended = spec.status === "done";
-                readings.push({ label, card: spec.id, state, bar });
-                if (spec.value === null) { if (bar) fail(`a ${state} card with no estimate draws one`); continue; }
-                if (ended && bar) fail(`${state}: a finished chain still draws an estimate`);
-                if (!bar && !ended) { fail(`no estimate on the ${state} card`); continue; }
-                if (bar) {
-                  if (bar.value !== spec.value || Math.abs(bar.fill - spec.value / 100) > 0.03) fail(`${state}: ${JSON.stringify(bar)} for ${spec.value}%`);
-                  if (norm(bar.text) !== wantLine) fail(`${state}: accessible value "${norm(bar.text)}" is not "${wantLine}"`);
-                  if (bar.met || !bar.inside) fail(`${state}: the estimate meets the words or leaves the card ${JSON.stringify(bar)}`);
-                }
-                await card.locator("[data-state-dot]").hover();
-                const pop = card.locator("[data-state-pop]");
-                await pop.waitFor({ timeout: 10_000 });
-                if (!norm(await pop.innerText()).includes(wantLine)) fail(`${state}: the dot says "${norm(await pop.innerText())}", without "${wantLine}"`);
-                await page.mouse.move(2, 2);
-                await pop.waitFor({ state: "detached", timeout: 10_000 });
+            /* The card, open and closed: the estimate beside the dot, on the line of the place the lane stands at. Its
+               number, age and author are in the dot's popover; on the phone, where nothing hovers, the technical details say them. */
+            const isClosed = async () => (frame.phone ? (await card.getAttribute("data-open")) === null : (await card.getAttribute("data-collapsed")) === "1");
+            for (const closed of [false, true]) {
+              if ((await isClosed()) !== closed) await card.locator(".title-trigger").click();
+              await page.waitForFunction(([selector, phone, want]) => {
+                const element = document.querySelector(selector as string);
+                return element !== null && (phone ? !element.hasAttribute("data-open") : element.getAttribute("data-collapsed") === "1") === want;
+              }, [cardSelector, frame.phone, closed] as const);
+              await card.scrollIntoViewIfNeeded();
+              const bar = await card.evaluate((element) => {
+                const capsule = element.querySelector<HTMLElement>("[data-progress-capsule]");
+                const dot = element.querySelector<HTMLElement>(".bc-dot");
+                if (!capsule || !dot) return null;
+                const box = capsule.getBoundingClientRect(), dotBox = dot.getBoundingClientRect(), cardBox = element.getBoundingClientRect();
+                const words = element.querySelector(".bc-say > span:last-child, .bc-plain > span:last-child");
+                const range = document.createRange(); if (words) range.selectNodeContents(words);
+                const met = words ? [...range.getClientRects()].some((rect) => rect.left < box.right && box.left < rect.right && rect.top < box.bottom && box.top < rect.bottom) : false;
+                return { value: Number(capsule.getAttribute("aria-valuenow")), text: capsule.getAttribute("aria-valuetext"), met, width: box.width, height: box.height,
+                  fill: capsule.firstElementChild!.getBoundingClientRect().width / (box.width - 2),
+                  inside: box.left >= cardBox.left && box.right <= cardBox.right && box.top >= cardBox.top && box.bottom <= cardBox.bottom,
+                  away: Math.hypot(Math.max(0, box.left - dotBox.right, dotBox.left - box.right), Math.max(0, box.top - dotBox.bottom, dotBox.top - box.bottom)) };
+              });
+              const state = closed ? "closed" : "open";
+              /* A finished chain has no place left to stand at: its last estimate is only in the dot's facts. */
+              const ended = spec.status === "done";
+              readings.push({ label, card: spec.id, state, bar });
+              if (spec.value === null) { if (bar) fail(`a ${state} card with no estimate draws one`); continue; }
+              if (ended && bar) fail(`${state}: a finished chain still draws an estimate`);
+              if (!bar && !ended) { fail(`no estimate on the ${state} card`); continue; }
+              if (bar) {
+                if (bar.value !== spec.value || Math.abs(bar.fill - spec.value / 100) > 0.03) fail(`${state}: ${JSON.stringify(bar)} for ${spec.value}%`);
+                if (norm(bar.text) !== wantLine) fail(`${state}: accessible value "${norm(bar.text)}" is not "${wantLine}"`);
+                if (bar.met || !bar.inside) fail(`${state}: the estimate meets the words or leaves the card ${JSON.stringify(bar)}`);
               }
-              shots.push(await card.screenshot());
-              continue;
+              if (frame.phone) {
+                if (closed) continue;
+                const details = card.locator("[data-technical-toggle]");
+                if ((await details.getAttribute("aria-expanded")) !== "true") await details.click();
+                const said = norm(await card.locator("[data-technical-progress]").innerText({ timeout: 10_000 }));
+                if (said !== wantLine) fail(`the opened card's details say "${said}", without "${wantLine}"`);
+                continue;
+              }
+              await card.locator("[data-state-dot]").hover();
+              const pop = card.locator("[data-state-pop]");
+              await pop.waitFor({ timeout: 10_000 });
+              if (!norm(await pop.innerText()).includes(wantLine)) fail(`${state}: the dot says "${norm(await pop.innerText())}", without "${wantLine}"`);
+              await page.mouse.move(2, 2);
+              await pop.waitFor({ state: "detached", timeout: 10_000 });
             }
-            const read = await card.evaluate((element, wantPhone) => {
-              const q = (selector: string) => element.querySelector<HTMLElement>(selector);
-              const bar = q(".task-progress");
-              const textRects = (node: Element | null) => {
-                const rects: DOMRect[] = [];
-                if (!node) return rects;
-                const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-                for (let text = walker.nextNode(); text; text = walker.nextNode()) {
-                  if (!text.textContent?.trim()) continue;
-                  const range = document.createRange(); range.selectNodeContents(text);
-                  for (const rect of range.getClientRects()) if (rect.width > 0 && rect.height > 0) rects.push(rect);
-                }
-                return rects;
-              };
-              const words = q(".card-state-words");
-              const dot = q(".card-state-dot");
-              const wordRects = textRects(words);
-              const probe = document.createElement("canvas").getContext("2d")!;
-              const luminance = (color: string) => {
-                probe.clearRect(0, 0, 1, 1); probe.fillStyle = "#000"; probe.fillStyle = color; probe.fillRect(0, 0, 1, 1);
-                const [r, g, b] = probe.getImageData(0, 0, 1, 1).data;
-                const lin = (v: number) => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; };
-                return 0.2126 * lin(r!) + 0.7152 * lin(g!) + 0.0722 * lin(b!);
-              };
-              const contrast = (a: string, b: string) => { const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x); return (hi! + 0.05) / (lo! + 0.05); };
-              const surface = (node: Element) => {
-                for (let n: Element | null = node; n; n = n.parentElement) {
-                  const c = getComputedStyle(n).backgroundColor;
-                  if (c !== "rgba(0, 0, 0, 0)" && c !== "transparent") return c;
-                }
-                return "rgb(255, 255, 255)";
-              };
-              const base = {
-                phone: wantPhone,
-                hasBar: Boolean(bar),
-                stateWords: words?.textContent?.trim() ?? null,
-              };
-              if (!bar || !dot || !words) return base;
-              const box = bar.getBoundingClientRect();
-              const dotBox = dot.getBoundingClientRect();
-              const cardBox = element.getBoundingClientRect();
-              const fill = bar.querySelector<HTMLElement>(".task-progress-fill")!;
-              const glow = bar.querySelector<HTMLElement>(".task-progress-glow");
-              const inner = bar.clientWidth;
-              const style = getComputedStyle(bar);
-              const stale = bar.getAttribute("data-task-progress") === "stale";
-              const swatch = document.createElement("span");
-              swatch.style.color = "var(--task-progress-stripe)";
-              bar.appendChild(swatch);
-              const stripe = getComputedStyle(swatch).color;
-              swatch.remove();
-              const fillColour = stale ? stripe : getComputedStyle(fill).backgroundColor;
-              const card = surface(element);
-              const sweep = glow ? getComputedStyle(glow, "::after") : null;
-              const wordsAfterBar = wordRects.every((rect) => rect.left >= box.right - 0.5);
-              const lines = new Set(wordRects.map((rect) => Math.round(rect.top))).size;
-              return {
-                ...base,
-                value: Number(bar.getAttribute("aria-valuenow")),
-                valueText: bar.getAttribute("aria-valuetext"),
-                label: bar.getAttribute("aria-label"),
-                stale,
-                box: { width: box.width, height: box.height, left: box.left, right: box.right },
-                dotRight: dotBox.right,
-                gapToDot: box.left - dotBox.right,
-                wordsAfterBar,
-                firstWordLeft: Math.min(...wordRects.map((rect) => rect.left)),
-                lines,
-                wordsClipped: words.scrollHeight > words.clientHeight + 1,
-                /* The same line with the bar taken out: a clamp that also cuts it there is not the bar's doing. */
-                wordsClippedWithoutBar: (() => { bar.style.display = "none"; const clipped = words.scrollHeight > words.clientHeight + 1; bar.style.display = ""; return clipped; })(),
-                insideCard: box.left >= cardBox.left && box.right <= cardBox.right && box.top >= cardBox.top && box.bottom <= cardBox.bottom,
-                inViewport: box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight,
-                verticalCentreOffset: (box.top + box.height / 2) - (dotBox.top + dotBox.height / 2),
-                fillRatio: fill.getBoundingClientRect().width / inner,
-                running: bar.hasAttribute("data-running"),
-                glow: glow ? { animationName: sweep!.animationName, background: sweep!.backgroundImage.slice(0, 80), left: glow.getBoundingClientRect().left - box.left } : null,
-                trackContrast: contrast(style.borderTopColor, card),
-                insideColour: style.backgroundColor,
-                fillColour,
-                fillContrastInside: contrast(fillColour, style.backgroundColor),
-                fillContrastCard: contrast(fillColour, card),
-                cardColour: card,
-              };
-            }, frame.phone);
-            readings.push({ label, lang, theme, motion, card: spec.id, ...read });
-            const r = read as unknown as { hasBar: boolean; box: { width: number; height: number }; value: number; fillRatio: number; wordsAfterBar: boolean; gapToDot: number; verticalCentreOffset: number; insideCard: boolean; inViewport: boolean; wordsClipped: boolean; wordsClippedWithoutBar: boolean; running: boolean; stale: boolean; trackContrast: number; fillContrastInside: number; glow: { animationName: string; left: number } | null; valueText: string | null };
-            if (spec.value === null) {
-              if (r.hasBar) fail("a card with no estimate draws a bar");
-              shots.push(await card.screenshot());
-              continue;
-            }
-            if (!r.hasBar) { fail("no bar"); continue; }
-            if (Math.abs(r.box.width - 36) > 0.5 || Math.abs(r.box.height - 8) > 0.5) fail(`bar is ${r.box.width}x${r.box.height}, not 36x8`);
-            if (r.value !== spec.value) fail(`value ${r.value}`);
-            if (Math.abs(r.fillRatio - spec.value / 100) > 0.02) fail(`fill ${r.fillRatio} for ${spec.value}%`);
-            if (!r.wordsAfterBar) fail("state words overlap the bar");
-            if (r.gapToDot < 0 || r.gapToDot > 8) fail(`bar is ${r.gapToDot}px from the dot`);
-            if (Math.abs(r.verticalCentreOffset) > 0.5) fail(`bar centre is ${r.verticalCentreOffset}px off the dot's`);
-            if (!r.insideCard) fail("bar leaves its card");
-            if (!r.inViewport) fail("bar is outside the window");
-            if (r.wordsClipped && !r.wordsClippedWithoutBar) fail("the bar makes the state sentence run into the two-line clamp");
-            if (r.running !== spec.running) fail(`running ${r.running}`);
-            if (r.stale !== spec.stale) fail(`stale ${r.stale}`);
-            if (r.trackContrast < 3) fail(`track outline against the card is ${r.trackContrast.toFixed(2)}:1`);
-            if (r.fillContrastInside < 3) fail(`fill against the track's inside is ${r.fillContrastInside.toFixed(2)}:1`);
-            if (spec.running && spec.value < 100) {
-              if (!r.glow) fail("running work has no sweep");
-              else if (motion === "no-preference" && r.glow.animationName !== "task-progress-glow") fail(`sweep animation is ${r.glow.animationName}`);
-              else if (motion === "reduce" && r.glow.animationName !== "none") fail("the sweep moves under reduced motion");
-              else if (Math.abs(r.glow.left - (36 - 2) * spec.value / 100 - 1) > 1.5) fail(`sweep starts ${r.glow.left}px in, not at the fill's end`);
-            } else if (r.glow) fail("idle work has a sweep");
-            if (norm(r.valueText) !== wantLine) fail(`accessible value "${norm(r.valueText)}" is not "${wantLine}"`);
             shots.push(await card.screenshot());
-            if (frame.phone && motion === "no-preference") {
-              /* The phone's face is one button whose label replaces what is inside it: the estimate is read into it, and
-                 the opened task says it in words, since the passive dot opens no popover. */
-              const face = norm(await card.getAttribute("aria-label"));
-              readings.push({ label, card: spec.id, phoneFaceLabel: face });
-              if (!face.includes(wantLine)) fail(`phone card label "${face}" leaves out "${wantLine}"`);
-              await card.click();
+            if (frame.phone && spec.value !== null) {
+              /* The task's own screen says it in words too. */
+              await openPhoneTask(page, spec.id);
               const shown = page.locator("[data-phone-task-progress]");
               await shown.waitFor({ timeout: 10_000 }).catch(() => fail("the opened task shows no estimate"));
               if (await shown.count()) {

@@ -4,6 +4,7 @@ import { humanizeDuration } from "@/components/turnDuration";
 import { laneMergeWord, mergeReasonText, pendingCheckNames, pipelineReason } from "@/components/pipelines/pipelineBlockModel";
 import { laneQuestion } from "@/components/pipelines/laneQuestion";
 import { attemptStateLabel, stageNames } from "@/components/pipelines/pipelineModel";
+import { remoteLaneNote, remoteLaneSummary } from "@/components/pipelines/remoteLaneSummary";
 import type { Locale, TFunction } from "@/lib/i18n";
 import { laneCpuWait, laneWait } from "@/lib/pipelines/laneStanding";
 import type { LaneStopKind } from "@/lib/pipelines/laneStop";
@@ -17,6 +18,7 @@ import { laneChain, type ChainPlace } from "./laneChain";
 import type { KanbanPipeline } from "./pipelineSummary";
 import { motionLabel } from "./motionWords";
 import { progressLine } from "./progressLine";
+import type { RemoteCard } from "./remoteFeed";
 
 /*
  * What a board card says about its state (docs/design/board-rewrite/README.md):
@@ -171,6 +173,21 @@ function laneLine(words: FaceWords, lane: LaneState): string {
 
 export function laneFace(words: FaceWords, summary: KanbanPipeline, state = laneState(summary.pipeline)): LaneFace {
   return { summary, doing: laneDoing(state), places: laneChain(summary), line: sentence(laneLine(words, state), words.locale) };
+}
+
+/** The chain of a task another machine runs: its lane still under way, else its newest. The row says what the lane waits
+    for and when it last moved, and nothing here answers it. Null where the machine sent no stages. */
+export function remoteFace(words: FaceWords, remote: Pick<RemoteCard, "lanes" | "host">, title: string): LaneFace | null {
+  const over = (state: string) => state === "completed" || state === "closed";
+  const row = remote.lanes.find((lane) => !over(lane.s)) ?? remote.lanes[0];
+  if (!row?.g.length) return null;
+  const face = laneFace(words, remoteLaneSummary(row, title));
+  if (over(row.s)) return face;
+  const said = remoteLaneNote(words.t, row, remote.host, row.stale ? { asOf: row.asOf, locale: words.locale } : null);
+  /* An old picture of the lane is no proof that anybody works on it now, so it says its age. */
+  const waits = row.stale ? said.note : said.reason;
+  if (waits) return { ...face, doing: row.s === "paused" ? "pause" : "wait", line: sentence(waits, words.locale) };
+  return { ...face, line: row.s === "running" ? sentence(words.t("boardCard.working", { age: spanText(words, words.nowMs - row.at) }), words.locale) : "" };
 }
 
 /** The bold name of a place that is no stage. */

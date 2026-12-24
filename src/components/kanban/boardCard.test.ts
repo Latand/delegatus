@@ -7,7 +7,7 @@ import { lanesWait } from "@/lib/pipelines/laneStanding";
 import { taskMotion } from "@/lib/tasks/motion";
 import type { BoardTask } from "@/lib/tasks/types";
 
-import { cardDoing, cardFace, type FaceWords } from "./cardFace";
+import { cardDoing, cardFace, remoteFace, type FaceWords } from "./cardFace";
 import { cardNews } from "./CardFacts";
 import { cardMenuGroups, columnMenuGroups, type CardMenuPorts, type MenuRow } from "./cardMenu";
 import { cardState } from "./cardState";
@@ -256,4 +256,21 @@ test("a card whose own line asks says it once: its lane adds no second «needs y
   expect(face.doing).toBe("ask");
   expect(face.line).toContain("Keep the banner?");
   expect(face.lane?.line ?? "").not.toContain(en("cardState.you.plain"));
+});
+
+test("a card another machine runs says how that machine's lane stands, and works only on a fresh picture", () => {
+  const row = (state: string, extra: object = {}) => ({ k: "l:1", p: "project-a", tk: ["t1"], s: state, at: NOW - 240_000, peer: "Stage", install: "stage", stale: false, asOf: NOW - 3_600_000,
+    g: [{ id: "build", st: "passed", n: 1 }, { id: "review", st: state === "needs_decision" ? "needs_decision" : "running", n: 1, fc: 2 }, { id: "ship", st: "pending" }], ...extra });
+  const say = (...lanes: object[]) => remoteFace(words(), { host: "Stage", lanes: lanes as never }, "A task");
+  const works = say(row("completed", { at: NOW }), row("running"))!;
+  expect(works.places.map((place) => `${place.at}:${place.key}`)).toEqual(["past:build", "here:review", "ahead:ship"]);
+  expect([works.doing, plain(works.line)]).toEqual(["run", "At work for 4m"]);
+  const asks = say(row("needs_decision"))!;
+  expect(asks.doing).toBe("wait");
+  expect(asks.line).toContain("2 findings");
+  const old = say(row("running", { stale: true }))!;
+  expect(old.doing).toBe("wait");
+  expect(old.line).toContain("As of ");
+  expect(say(row("completed"))!.doing).toBe("done");
+  expect(say()).toBeNull();
 });

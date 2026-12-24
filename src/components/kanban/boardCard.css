@@ -72,6 +72,9 @@ button.bc-kicker:is(:hover, :focus-visible) { color: var(--color-primary); text-
 .bc-plain { display: flex; align-items: flex-start; gap: 7px; margin: 0; font-size: var(--text-ui); line-height: 16px; color: var(--color-secondary); }
 .bc-marks { display: flex; flex: none; align-items: center; gap: 7px; height: 16px; }
 .bc-plain > .bc-dot { margin-top: 4px; }
+/* Where another machine has the work: 12 px centred on the dots' column. */
+.bc-host-mark { flex: none; margin: 2px -2px 0; color: var(--color-info); }
+.phone-card .bc-host-mark { margin-top: 3px; }
 .bc-plain > :is(.bc-say, span:last-child) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .bc-say { min-width: 0; font-size: var(--text-ui); line-height: 16px; color: var(--color-secondary); overflow-wrap: anywhere; text-wrap: pretty; }
 [data-doing="ask"] > .bc-face .bc-say, [data-doing="ask"] .bc-asked .bc-say { color: var(--color-primary); }
@@ -372,6 +375,8 @@ button.gm-swatch { width: 18px; height: 18px; border-radius: 50%; background: va
 
 /* The whole card is the target; the title is its button for the keyboard and a screen reader. */
 .phone-card .bc-title > button { cursor: pointer; }
+/* Four lines hold any title of an ordinary length at 320 px; a whole paragraph in its place is read on the opened card. */
+.phone-card:not([data-open]) .bc-title > button { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
 .phone-card .bc-face { row-gap: 12px; }
 .phone-card .bc-face > .bc-title { grid-column: 1 / -1; }
 .phone-card .bc-name { font-size: var(--text-ui); }

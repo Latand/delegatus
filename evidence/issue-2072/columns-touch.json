@@ -14,7 +14,7 @@
       "afterLeft": "blocked",
       "afterRight": "assigned",
       "vertical": {
-        "scrollTop": 225,
+        "scrollTop": 274,
         "active": "assigned",
         "sheet": false,
         "before": 0
@@ -22,32 +22,41 @@
       "sheet": {
         "open": true,
         "actions": [
-          "move-inbox",
-          "move-blocked",
-          "move-done",
+          "pause",
+          "stages",
+          "again",
+          "rename",
+          "describe",
+          "look",
+          "move",
+          "openTask",
+          "details",
           "hide",
-          "open-agent"
+          "close"
         ],
-        "smallest": 56
+        "smallest": 46
       },
       "moved": {
-        "inBlocked": true,
+        "inDone": true,
         "inAssigned": false,
-        "blockedCount": "1",
-        "receipt": "Moved to BlockedUndo",
+        "doneCount": "26",
+        "receipt": "Moved to DoneUndo",
         "undo": true
       },
       "patches": [
         {
           "id": "t-favicon",
           "body": {
-            "status": "blocked",
+            "status": "done",
             "expectedProject": "atlas",
             "expectedRevision": "r-t-favicon-1"
           }
         }
       ],
-      "taskOpen": true
+      "taskOpen": {
+        "open": true,
+        "away": false
+      }
     },
     {
       "key": "430-uk-light",
@@ -63,7 +72,7 @@
       "afterLeft": "blocked",
       "afterRight": "assigned",
       "vertical": {
-        "scrollTop": 274,
+        "scrollTop": 275,
         "active": "assigned",
         "sheet": false,
         "before": 0
@@ -71,32 +80,41 @@
       "sheet": {
         "open": true,
         "actions": [
-          "move-inbox",
-          "move-blocked",
-          "move-done",
+          "pause",
+          "stages",
+          "again",
+          "rename",
+          "describe",
+          "look",
+          "move",
+          "openTask",
+          "details",
           "hide",
-          "open-agent"
+          "close"
         ],
-        "smallest": 56
+        "smallest": 46
       },
       "moved": {
-        "inBlocked": true,
+        "inDone": true,
         "inAssigned": false,
-        "blockedCount": "1",
-        "receipt": "Переміщено в «Заблоковані»Скасувати",
+        "doneCount": "26",
+        "receipt": "Переміщено в «Готові»Скасувати",
         "undo": true
       },
       "patches": [
         {
           "id": "t-favicon",
           "body": {
-            "status": "blocked",
+            "status": "done",
             "expectedProject": "atlas",
             "expectedRevision": "r-t-favicon-1"
           }
         }
       ],
-      "taskOpen": true
+      "taskOpen": {
+        "open": true,
+        "away": false
+      }
     }
   ],
   "failures": []

@@ -4167,7 +4167,7 @@ export async function captureLaneReviewFrames(browser: Browser, out: string, pho
       };
       try {
         if (phone) {
-          await page.locator('[data-phone-card="task:t-stop-once"]').click();
+          await openPhoneTask(page, "t-stop-once");
           await page.locator(`[data-phone-task-lane="${ID}"] [data-open-stages="${ID}"]`).first().click();
           await page.locator('[data-mobile2-bar] [data-mobile2-open="menu"]').click();
           await page.locator('[data-mobile2-menu-row="changes"]').click();
@@ -5028,7 +5028,7 @@ export async function captureTaskSummaryFrames(browser: Browser, base: string, o
           return;
         }
         if (await page.locator("[data-phone-task-body]").count()) { await page.locator("[data-mobile2-back]").first().click(); await page.locator("[data-phone-task-body]").waitFor({ state: "detached" }); }
-        await page.locator(`[data-phone-card="task:${id}"]`).click();
+        await openPhoneTask(page, id);
         await page.locator("[data-phone-task-body]").waitFor();
       };
       const reading: Record<string, unknown> = { lang, theme, width, phone };

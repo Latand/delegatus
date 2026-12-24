@@ -1,6 +1,6 @@
 "use client";
 
-import { Flag } from "lucide-react";
+import { ArrowLeftRight, Flag } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { requestSeatTickPanel } from "@/components/orchestrator/openSeatTick";
@@ -17,7 +17,6 @@ import type { KanbanCard, KanbanPipeline, KanbanUnstartedLaunch } from "./kanban
 import { useSeatSignal } from "./kanbanSeatStore";
 import type { RemoteCard } from "./remoteFeed";
 import { useManagedOnText } from "./RemoteLanes";
-import { StillDot } from "./StageChain";
 
 /*
  * What a card says when something needs a decision of the operator's right on
@@ -252,5 +251,5 @@ export function FinishWaitLine({ taskId, pipelines }: { taskId: string | null; p
 /** Where a remote card's work is managed, and how fresh its picture is. */
 export function RemoteLine({ remote }: { remote: RemoteCard }) {
   const { label, hint } = useManagedOnText(remote);
-  return <p className="bc-plain" data-remote-line="" title={hint}><StillDot doing="wait" /><span>{label}</span></p>;
+  return <p className="bc-plain" data-remote-line="" title={hint}><ArrowLeftRight className="bc-host-mark" size={12} aria-hidden /><span>{label}</span></p>;
 }

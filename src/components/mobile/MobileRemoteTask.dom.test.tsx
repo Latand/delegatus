@@ -134,6 +134,9 @@ test("the board card of a remote task draws the peer's chain, names its host, an
   expect(card.dataset.remote).toBe(STAGE);
   expect(card.getAttribute("aria-label")).toContain("Runs on Stage");
   expect(card.querySelector("[data-remote-line]")?.textContent).toBe("Managed on Stage");
+  /* The lane as that machine sent it, and what it waits for there. */
+  expect(card.querySelector('[data-chain] [data-at="here"]')?.textContent).toContain("Review");
+  expect(card.querySelector("[data-chain-line]")?.textContent).toBe(`${translate("en", "pipelineBlock.remote.decisionHead", { stage: "Review" })} · 1 finding`);
   /* Closed, a remote card is its title and nothing to press beside it. */
   expect([...card.querySelectorAll("button, a")].map((node) => (node as HTMLElement).dataset.phoneCardTitle)).toEqual([""]);
   const local = q(host, `[data-phone-card="task:${LOCAL_ID}"]`)!;
@@ -145,7 +148,9 @@ test("an older peer's card is marked remote from the task alone, with no chain a
   const host = await mountBoard({ agents: [], lanes: [], self: SELF, hosts: { [STAGE]: { label: "Stage", linked: true } } }, [remoteTask()]);
   const card = q(host, `[data-phone-card="task:${REMOTE_ID}"]`)!;
   expect(card.querySelector("[data-remote-line]")?.textContent).toBe("Managed on Stage");
-  expect(card.querySelector("[data-phone-card-lane]")).toBeNull();
+  expect(card.querySelector("[data-chain]")).toBeNull();
+  /* Nothing is known here about its work, so nothing is said about it. */
+  expect(card.querySelector("[data-card-line]")).toBeNull();
 });
 
 test("the task screen draws each remote lane in a remote frame with no control, and a passive pill where + Agent was", async () => {
