@@ -10,7 +10,7 @@
 @property --c-assigned { syntax: "*"; inherits: false; }
 @property --c-blocked { syntax: "*"; inherits: false; }
 @property --c-done { syntax: "*"; inherits: false; }
-@property --kb-column-width { syntax: "<length>"; inherits: false; initial-value: 244px; }
+@property --kb-column-width { syntax: "<length-percentage>"; inherits: false; initial-value: 244px; }
 
 .kb {
   --shelf-w: 264px;
@@ -255,8 +255,9 @@
 .kb .board.scroll .column { flex: 0 0 auto; width: var(--kb-column-width, 244px); scroll-snap-align: start; }
 /* The wide column stands whole beside one shelf and shows that a third follows:
    440 px at a 776 px board, 564 at 1192. It takes what a board that fits has
-   left, so its right margin is its left one. `100cqi` is the board's page. */
-.kb .board.scroll .column:where([data-status="assigned"]:not(.shelf), .wide) { --kb-column-width: clamp(440px, 100cqi - 336px, 564px); flex-grow: 1; }
+   left, so its right margin is its left one. 100% is the board inside its two
+   edges, which the sum gives back. */
+.kb .board.scroll .column:where([data-status="assigned"]:not(.shelf), .wide) { --kb-column-width: clamp(440px, 100% + 2 * var(--kb-edge) - 336px, 564px); flex-grow: 1; }
 /* Tabs (640–767 px): one column at a time under a segmented strip. */
 .kb .board.tabs { display: flex; flex-direction: column; padding: 0 12px 12px; overflow: hidden; }
 .kb .board.tabs .column { display: none; }
@@ -731,14 +732,18 @@
 /* The board's page, under the one bar (#1801). */
 .kb .kb-body { display: flex; flex: 1 1 auto; min-height: 0; min-width: 0; }
 .kb .kb-pane { position: relative; display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }
-.kb .kb-page { position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; container-type: inline-size; }
-/* The frame is the page's own height, 440px at the least. It was sized in
+.kb .kb-page { position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; }
+/* The page is no query container. Each card is one, and with a second one
+   around them every layout of the page (a streamed word in the seat is
+   enough) restyled the contents of every card in view: 830 elements and
+   0.5 s a layout on a board of 357 cards with the CPU slowed four times,
+   against 60 and 4 ms. What asks for the page's width asks nearer.
+   The frame is the page's own height, 440px at the least. It was sized in
    `cqh` against a size container, and every scroll frame of the page then
    re-resolved its style and laid the whole board out again (about 11 ms on a
    busy board). `container-type: size` also made the page's height independent
    of its content, which a percentage does not need: the page is a flexed item
-   of a definite column, so 100% resolves against it. Width queries still
-   resolve against the page (`inline-size`). */
+   of a definite column, so 100% resolves against it. */
 .kb .board-frame { flex: 0 0 auto; height: max(440px, 100%); min-height: 0; display: flex; flex-direction: column; outline: none; }
 /* The board's scrollers scroll on the compositor. At a device pixel ratio
    under 1.5 Chromium keeps a scroller whose background is not opaque on the
@@ -979,7 +984,7 @@
    wheel, a trackpad or a finger over it scrolls the page; the lock between the
    seat and the columns is untouched. It takes no layout (height 0), and the
    board is 32 px shorter so the strip covers none of its rows at the page's end. */
-.kb .kb-page > .seat-return { position: sticky; top: 0; height: 0; z-index: 5; flex: 0 0 auto; }
+.kb .kb-page > .seat-return { position: sticky; top: 0; height: 0; z-index: 5; flex: 0 0 auto; container-type: inline-size; }
 .kb .kb-page > .seat-return > button {
   position: absolute; inset: 0 0 auto 0; height: 32px; display: flex; align-items: center; justify-content: center; gap: 8px;
   background: var(--color-accent-soft); color: var(--color-accent); border: 0; border-bottom: 1px solid color-mix(in srgb, var(--color-accent) 45%, transparent);

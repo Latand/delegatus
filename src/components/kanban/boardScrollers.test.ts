@@ -36,11 +36,13 @@ test("every board scroller scrolls on the compositor", () => {
    and its style was re-resolved on every scroll frame of the page, which laid
    the whole board out again: about 11 ms per frame on a busy board, and the
    reason a conversation scrolled inside a card dropped frames. Nothing the
-   page scrolls may be sized in container-query height units. */
-test("the board frame is not sized against a size container", () => {
+   page scrolls may be sized in container-query height units. The page is no
+   query container at all: the cards are, and one around them had every layout
+   of the page restyle the contents of every card in view. */
+test("the board frame is not sized against a size container, and the page around the cards is none", () => {
   const frame = declarationsFor(".kb .board-frame");
   expect(frame.get("height")).toBe("max(440px, 100%)");
-  expect(declarationsFor(".kb .kb-page").get("container-type")).toBe("inline-size");
+  expect(declarationsFor(".kb .kb-page").get("container-type")).toBeUndefined();
   const css = sheet.replace(/\/\*[\s\S]*?\*\//g, "");
   expect(css).not.toMatch(/\d(cqh|cqb)\b/);
   expect(css).not.toMatch(/container-type:\s*size\b/);
