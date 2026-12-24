@@ -119,6 +119,8 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
         && typeof entry.version === "string" && typeof entry.line === "string",
     ) } : {}),
     ...(Array.isArray(raw.itemsShown) ? { itemsShown: conversationIds(raw.itemsShown) } : {}),
+    ...(typeof raw.legatusTaskAuthority === "string" && /^[A-Za-z0-9_-]{43}$/.test(raw.legatusTaskAuthority)
+      ? { legatusTaskAuthority: raw.legatusTaskAuthority } : {}),
     ...(Array.isArray(raw.telegramFailuresShown) ? { telegramFailuresShown: raw.telegramFailuresShown.filter(
       (entry): entry is { id: string; version: string } => !!entry && typeof entry === "object"
         && typeof entry.id === "string" && typeof entry.version === "string",

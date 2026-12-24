@@ -9,7 +9,7 @@ import path from "node:path";
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { AgentRegistry, type AgentRegistryEntry } from "@/lib/agent/registry";
+import { AgentRegistry, type AgentRegistryEntry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { AgentStateService } from "@/lib/agentState/service";
@@ -18,6 +18,9 @@ import { captureProcessIdentity } from "@/lib/processIdentity";
 import { procBackend } from "@/lib/proc";
 import { registryLockHolder } from "@/lib/agent/registryLockHolderFixture";
 import { failHeldSwitch, migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
+import { currentLegatusSeat, ensureLegatusProject, legatusTaskAuthority } from "@/lib/orchestrator/legatusSeat";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import type { RuntimeHostClient } from "./client";
 import { SEND_UNSETTLEABLE_REASON, sendReceiptFor } from "./sendSettlement";
 import {
@@ -711,6 +714,72 @@ for (const phase of ["queued", "host-write"] as const) test(`automatic wake reta
     await kickStructuredDeliveryQueue();
     expect(host.ledger.writes.filter(entry => entry.id === "mcp-wake")).toHaveLength(1);
   } finally { await f.cleanup(); }
+});
+
+test.each(["queued", "host-write"] as const)("the structured queue refuses a stale service-task grant at %s", async phase => {
+  const at = "2026-11-20T12:00:00.000Z";
+  const previous = process.env.LLV_STATE_DIR;
+  setSystemTime(new Date(at));
+  const f = migrationDeliveryFixture();
+  process.env.LLV_STATE_DIR = path.join(f.root, "state");
+  setAgentRegistryForTests(f.registry);
+  const conversationId = f.conversation.id;
+  const changedBy = { kind: "operator" as const };
+  const switchTo = (enabled: boolean) => updateOperatorSettings({ legatus: { enabled, changedBy } }, at);
+  const cycleSwitch = () => { switchTo(false); switchTo(true); };
+  let revokeAtWrite = phase === "host-write";
+  const send = f.host.send.bind(f.host);
+  const host = Object.assign(f.host, {
+    // The seat's Viewer tools are verified, so only the task grant can hold a reminder.
+    readViewerMcpObservation: (): ViewerMcpObservation => ({ ...MCP_DENIED, seq: 2, denied: [] }),
+    send: async (entry: QueueEntry, _first?: unknown, authorize?: () => void): Promise<DeliveryReceipt> => {
+      await Promise.resolve();
+      if (revokeAtWrite) {
+        revokeAtWrite = false;
+        cycleSwitch();
+      }
+      authorize?.();
+      return send(entry);
+    },
+  });
+  try {
+    const project = ensureLegatusProject();
+    const designation = { project, conversationId, clientRequestId: "reminder-queue-seat", now: at };
+    beginOrchestratorSeatIntent({ ...designation, mandate: "Review reminders", mode: "existing" });
+    expect(completeOrchestratorSeatIntent({ ...designation, path: null }).kind).toBe("activated");
+    switchTo(true);
+    const grant = () => legatusTaskAuthority(currentLegatusSeat(conversationId), project)!;
+    const enqueue = (operationId: string, authority: string) => f.journal.executeOperation({
+      kind: "send", policy: "context-or-queue", operationId, conversationId,
+      idempotencyKey: operationId, text: "Synthetic service reminder",
+      origin: { kind: "agent", role: "seat-tick", legatusTaskAuthority: authority },
+    });
+    const old = grant();
+    expect(typeof old).toBe("string");
+    await bindStructuredDeliveryQueue([{ key: f.key, host }], { registry: f.registry, client: f.client,
+      watchdogIntervalMs: 0, hostlessSettleIntervalMs: 0, settlementSweepMs: 0 });
+    enqueue("old-reminder", old);
+    if (phase === "queued") cycleSwitch();
+    await kickStructuredDeliveryQueue();
+    expect(host.ledger.writes).toEqual([]);
+    expect(f.journal.operationResult("old-reminder")?.receipt).toMatchObject({
+      status: "failed", reason: expect.stringContaining("task authority changed"),
+    });
+    const fresh = grant();
+    expect(fresh).not.toBe(old);
+    enqueue("fresh-reminder", fresh);
+    await kickStructuredDeliveryQueue();
+    expect(host.ledger.writes.map(row => row.id)).toEqual(["fresh-reminder"]);
+    expect(f.journal.operationResult("fresh-reminder")?.receipt.status).toBe("delivered");
+  } finally {
+    try { await f.cleanup(); }
+    finally {
+      setAgentRegistryForTests(null);
+      if (previous === undefined) delete process.env.LLV_STATE_DIR;
+      else process.env.LLV_STATE_DIR = previous;
+      setSystemTime();
+    }
+  }
 });
 
 for (const field of ["claimOwner", "claimEpoch", "endpoint", "artifactPath"] as const) test(`live MCP read rejects replaced ${field}`, async () => {

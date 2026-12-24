@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { LANE_STUCK_AFTER_MS } from "@/lib/pipelines/laneMovement";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
 import { TASK_DUE_LIMIT_MOVE, TASK_DUE_STEP_MOVE } from "@/lib/tasks/dueStep";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { SeatTickCheckInput, SeatTickItem, SeatTickTaskInput, SeatTickPipelineInput, SeatTickTaskPage, SeatTickLanePage } from "./types";
 
 export const SEAT_REMINDER_AFTER_MS = 60 * 60_000;
@@ -29,6 +30,22 @@ export function recentReminderVersion(version: string, now: number): boolean {
   if (!isReminderVersion(version)) return false;
   const stamp = Number(version.split("@")[1]);
   return Number.isFinite(stamp) && now - stamp < SEAT_REMINDER_REPEAT_MS;
+}
+
+/** Recover delivered service task keys before selecting the next page.
+ * Unstarted rows answer `t:<id>`. An elapsed hold answers `t:<id>:<until ms>`,
+ * so a renewed hold that elapses again is a new reminder. */
+export function shownLegatusWaitingTasks(versions: readonly string[], now: number, kind: "task" | "waiting"): string[] {
+  return versions.flatMap(version => {
+    if (!version.startsWith(`${PREFIX}${kind}:`) || !recentReminderVersion(version, now)) return [];
+    const [key = "", , encoded] = version.split("@");
+    const id = encoded && Buffer.from(encoded, "base64url").toString();
+    if (!id) return [];
+    const base = taskKey(id, kind);
+    if (kind === "task") return key === base ? [`t:${id}`] : [];
+    const deadline = key.startsWith(`${base}:`) ? key.slice(base.length + 1) : "";
+    return /^-?\d+$/.test(deadline) ? [`t:${id}:${deadline}`] : [];
+  });
 }
 
 export function pauseReminderReady(pipeline: SeatTickPipelineInput, now: number): boolean {
@@ -146,6 +163,10 @@ function waitingSweep(versions: readonly string[]): { cursor: WaitingCursor; ver
 }
 /** One bounded position survives ordinary history eviction and daily expiry. */
 export const retainedWaitingSweepVersion = (versions: readonly string[]): string | undefined => waitingSweep(versions)?.version;
+export function elapsedHoldCursor(versions: readonly string[]): readonly [number, string] | null {
+  const cursor = waitingSweep(versions)?.cursor;
+  return cursor?.[0] === 0 ? [cursor[1], `t:${cursor[2]}`] : null;
+}
 const compareWaiting = (a: WaitingCursor, b: WaitingCursor) => a[0] - b[0] || a[1] - b[1] || a[2].localeCompare(b[2]);
 
 /** One lookup per check over the already bounded delivered agenda. */
@@ -181,9 +202,10 @@ export function seatTickReminders(input: SeatTickCheckInput): SeatTickItem[] {
     const key = `${PREFIX}task:${createHash("sha256").update(task.id).digest("hex")}`;
     const last = shown.get(key);
     if (last !== undefined && input.now - last < SEAT_REMINDER_REPEAT_MS) continue;
+    const metadata = isLegatusProject(input.project) ? `@${Buffer.from(task.id).toString("base64url")}` : "";
     items.push({ dueAt: last === undefined ? since : Math.max(since, last + SEAT_REMINDER_REPEAT_MS), item: {
       kind: "task", reminderKind: "task", id: task.id, occurredAt: new Date(since).toISOString(),
-      itemVersion: `${key}@${input.now}`,
+      itemVersion: `${key}@${input.now}${metadata}`,
       label: `Accepted work, no open lane; waited ${Math.floor((input.now - since) / SEAT_REMINDER_AFTER_MS)}h — ${task.title}` } });
   }
   for (const pipeline of input.pipelines) {
@@ -243,8 +265,10 @@ export function seatTickTaskPage(input: SeatTickCheckInput, legacy: readonly Sea
     const until = Date.parse(task.hold?.until ?? "");
     const deadline = until <= input.now ? `:${until}` : "";
     const key = taskKey(task.id, "waiting");
+    // A service-task row carries its id so the bounded read can skip it.
+    const metadata = isLegatusProject(input.project) ? `@${Buffer.from(task.id).toString("base64url")}` : "";
     all.push({ kind: "task", reminderKind: "waiting", id: task.id, label: task.title,
-      itemVersion: `${key}${deadline}@${input.now}`,
+      itemVersion: `${key}${deadline}@${input.now}${metadata}`,
       // Showing an expiry also counts as today's reminder if the hold is renewed.
       ...(deadline ? { creditVersions: [`${key}@${input.now}`] } : {}) });
   }

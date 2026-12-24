@@ -128,6 +128,7 @@ test("an older schema rebuilds time columns and indexes without changing payload
     peer.exec("DROP TABLE IF EXISTS task_time_pending");
     peer.exec("DROP INDEX state_rows_task_due");
     peer.exec("DROP INDEX state_rows_task_legacy_stamp");
+    peer.exec("DROP INDEX state_rows_task_timed_hold");
     const columns = peer.query<{ name: string }, []>("PRAGMA table_info(state_rows)").all();
     for (const name of ["task_due_ms", "task_hold_ms", "task_updated_ms"]) {
       if (columns.some(column => column.name === name)) peer.exec(`ALTER TABLE state_rows DROP COLUMN ${name}`);
@@ -136,6 +137,8 @@ test("an older schema rebuilds time columns and indexes without changing payload
     try {
       expect(store.overdueTaskRows(["fixture"], MS)[0]?.eligible_at).toBe(MS);
       expect(store.maxTaskProjectStamp(["fixture"], "local")).toBe(`${MS}.000.local`);
+      expect(peer.query("SELECT name FROM sqlite_master WHERE type='index' AND name='state_rows_task_timed_hold'").get())
+        .toEqual({ name: "state_rows_task_timed_hold" });
       expect(peer.query("SELECT value_json,row_revision FROM state_rows WHERE collection='tasks'").all()).toEqual(before);
     } finally { store.close(); }
   } finally { peer.close(); }
