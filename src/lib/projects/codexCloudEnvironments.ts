@@ -12,7 +12,7 @@ import { initializeStateCollectionsAsync, readStateCollectionRevision, SqliteSta
 import { CloudEnvironmentError, CloudEnvironmentMutationRefused, configurationId, ENVIRONMENT_REASONS, openCloudEnvironmentBackend, type EnvironmentConfiguration } from "@/lib/pipelines/cloudEnvironmentClient";
 import type { HostedCloudDependencies } from "@/lib/pipelines/cloudHostedClient";
 import { readCloudRunSetup } from "./cloudRunSetupImport";
-import { carriesRequiredSetup, deriveRepositorySetup, generatedRepositorySetup, missingExtras, readGeneratedSetup, readRepositorySetup, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
+import { carriesRequiredSetup, deriveRepositorySetup, generatedRepositorySetup, hasUnread, missingExtras, readGeneratedSetup, readRepositorySetup, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
 
 export type CloudEnvironmentDependencies = HostedCloudDependencies & {
   repositorySetup?: (repository: string, ref: string, guard: () => void) => Promise<RepositorySetupFiles>;
@@ -22,6 +22,8 @@ const id = z.string().regex(/^[A-Za-z0-9_~-]{1,200}$/);
 const instant = z.number().finite().nonnegative();
 const receiptSchema = z.object({ intent: id, configId: id.optional(), draftId: id.optional(), environmentId: id.optional(), operationId: id.optional(),
   scriptHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  /** The full script whose approval failed; its additional steps stay out until the script changes. */
+  failedScriptHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   approvalAttempt: z.number().int().nonnegative().optional(), failedOperationId: id.optional(),
   draftRevision: z.number().int().nonnegative().optional(), configurationRevision: z.number().int().nonnegative().optional(),
   createDispatched: z.boolean().optional(), draftDispatched: z.boolean().optional() }).strict();
@@ -303,8 +305,15 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
   if (saved.retryAt > now() && saved.state !== "ready") return { state: "pending", retryAt: saved.retryAt, reason: "Cloud environment approval is pending" };
   let backend: Awaited<ReturnType<typeof openCloudEnvironmentBackend>> | undefined;
   let setupSteps: string[] = [];
+  let keepReady: ((failedScriptHash: string) => Promise<CloudEnvironmentPreparation | null>) | undefined;
+  const expired = () => saved.state !== "ready" && (saved.deadlineAt <= now() || saved.retries >= 3);
+  // Only a completed approval records the configuration's revision.
+  const approving = () => !choice.environmentId && saved.setup.scriptHash !== undefined && saved.setup.configurationRevision === undefined;
   try {
-    if (saved.state !== "ready" && (saved.deadlineAt <= now() || saved.retries >= 3)) throw new CloudEnvironmentError("setup_deadline_exceeded");
+    // The repair of an existing environment may have ended while nobody looked:
+    // its operation is read once more before it counts as late.
+    const startedRepair = approving() && saved.setup.operationId && !saved.setup.createDispatched;
+    if (expired() && !startedRepair) throw new CloudEnvironmentError("setup_deadline_exceeded");
     let files: RepositorySetupFiles;
     try { files = await (dependencies?.repositorySetup ?? readRepositorySetup)(repository, ref, guard); }
     catch { guard(); throw new CloudEnvironmentError("repository_setup_unavailable"); }
@@ -312,7 +321,13 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     // The script this row last put in place, or is putting in place, stands in
     // for a declaration that could not be read.
     let derived = deriveRepositorySetup(files, saved.template?.installScript);
-    const adopt = (next: typeof derived) => { derived = next; setupSteps = next.steps; };
+    let fullHash = digest(derived.installScript);
+    // Once the full script failed its approval, the root setup alone is the
+    // script to put in place; `extras` still names what it goes without.
+    const adopt = (next: typeof derived) => {
+      fullHash = digest(next.installScript); setupSteps = next.steps;
+      derived = saved.setup.failedScriptHash === fullHash && next.rootSetup ? { ...next, installScript: next.rootSetup } : next;
+    };
     // Nothing to set up is no verdict while a declaration is unread.
     const determined = () => { if (derived.undetermined) throw new CloudEnvironmentError("repository_setup_unavailable"); };
     setupSteps = derived.steps;
@@ -331,32 +346,46 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     }
     if (!saved.principal) await checkpoint({ principal: backend.principal });
     const matches = async (config: EnvironmentConfiguration) => config.ref === ref && (await backend!.repository(config.repositoryId)).name === repository;
-    const ready = async (config: EnvironmentConfiguration): Promise<CloudEnvironmentPreparation> => {
+    const ready = async (config: EnvironmentConfiguration, failed = saved.setup.failedScriptHash): Promise<CloudEnvironmentPreparation> => {
       guard();
+      // The failure stands while the repository asks for that script, or while
+      // a declaration nobody could read leaves open whether it still does.
+      const failedScriptHash = !choice.environmentId && (hasUnread(files) || failed === fullHash && digest(config.installScript ?? "") !== fullHash) ? failed : undefined;
       const missing = missingExtras(readGeneratedSetup(config.installScript)?.setup, derived);
-      const notes = [...missing.length ? [`Recommended setup missing from the selected environment: ${missing.join("; ")}`] : [],
+      const notes = [...missing.length ? [`${choice.environmentId ? "Recommended setup missing from the selected environment" : "Additional setup left out after its approval failed"}: ${missing.join("; ")}`] : [],
         ...derived.skipped.length ? [`Skipped setup: ${derived.skipped.join("; ")}`] : []].map(note => setupText(note, 900));
       await checkpoint({ environmentId: config.id, state: "ready", setupReason: notes.join("; ") || undefined, code: null, validatedAt: now(), retryAt: now() + 24 * 60 * 60_000,
         template: templateSchema.parse({ ...(config.installScript ? { installScript: config.installScript } : {}), ...(config.startSkill ? { startSkill: config.startSkill } : {}),
           ...(config.networkPolicy ? { networkPolicy: config.networkPolicy } : {}) }),
-        setup: { ...saved.setup, configId: config.id, configurationRevision: config.revision, scriptHash: digest(config.installScript ?? "") } });
+        // The receipt of a failed approval belongs to no later one.
+        setup: { ...(failedScriptHash ? { intent: saved.setup.intent } : saved.setup), configId: config.id, configurationRevision: config.revision,
+          scriptHash: digest(config.installScript ?? ""), failedScriptHash } });
       return { state: "ready", environmentId: config.id, selection, revision: saved.revision, principal: saved.principal! };
     };
     // The script under approval is the one in place from here on, so a read
     // that fails before the approval ends cannot change it.
     const pendingTemplate = () => ({ ...saved.template, installScript: derived.installScript });
+    /** Whether the version the provider runs now is ready with everything required of it. */
+    const carriesRequired = (config: EnvironmentConfiguration) => {
+      const inPlace = readGeneratedSetup(config.installScript);
+      return config.ready && inPlace !== null && carriesRequiredSetup(inPlace.setup, derived);
+    };
+    keepReady = async failedScriptHash => {
+      const config = saved.setup.configId ? await backend!.detail(saved.setup.configId) : null;
+      return config && carriesRequired(config) && await matches(config) ? ready(config, failedScriptHash) : null;
+    };
     const consider = async (config: EnvironmentConfiguration): Promise<CloudEnvironmentPreparation | null> => {
       guard();
-      // Only a completed approval records the configuration's revision. Until
-      // then the script under approval speaks for an unread declaration; after
-      // it, the script the provider runs now does.
-      const approving = !choice.environmentId && saved.setup.scriptHash !== undefined && saved.setup.configurationRevision === undefined;
+      // During an approval the script under approval speaks for an unread
+      // declaration; after it, the script the provider runs now does.
       const inPlaceScripts = [config.installScript, saved.template?.installScript];
-      adopt(deriveRepositorySetup(files, ...approving ? inPlaceScripts.reverse() : inPlaceScripts));
+      adopt(deriveRepositorySetup(files, ...approving() ? inPlaceScripts.reverse() : inPlaceScripts));
       determined();
       // An operator's selection needs the root setup; the rest is a recommendation.
-      const inPlace = readGeneratedSetup(config.installScript);
-      if (choice.environmentId && config.ready && inPlace && carriesRequiredSetup(inPlace.setup, derived)) return ready(config);
+      // After a failed approval the same is enough for an automatic environment,
+      // until a readable snapshot asks for another script.
+      const failed = saved.setup.failedScriptHash;
+      if ((choice.environmentId || failed && (failed === fullHash || hasUnread(files))) && carriesRequired(config)) return ready(config);
       if (config.installScript !== derived.installScript) {
         if (config.installScript?.trim() && !generatedRepositorySetup(config.installScript)) {
           await checkpoint({ setupReason: setupText(`Operator installScript preserved. Required setup: ${derived.steps.join("; ")}`) });
@@ -371,7 +400,7 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
           await checkpoint({ environmentId: config.id, state: "approving", validatedAt: null, retryAt: 0,
             deadlineAt: now() + 10 * 60_000, retries: 0, code: null, template: pendingTemplate(),
             setup: { intent: digest(JSON.stringify([saved.setup.intent, config.id, config.revision, derived.installScript])), configId: config.id,
-              scriptHash: digest(derived.installScript) } });
+              scriptHash: digest(derived.installScript), failedScriptHash: failed === fullHash ? failed : undefined } });
         }
         return null;
       }
@@ -473,7 +502,8 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     const draftId = saved.setup.draftId!;
     if (!saved.setup.operationId) {
       const revision = await backend.configureDraft(configId, draftId, derived.installScript); guard();
-      await checkpoint({ template: pendingTemplate(), setup: { ...saved.setup, draftRevision: revision } });
+      await checkpoint({ template: pendingTemplate(), setup: { ...saved.setup, draftRevision: revision, scriptHash: digest(derived.installScript),
+        failedScriptHash: saved.setup.failedScriptHash === fullHash ? fullHash : undefined } });
       const approvalKey = saved.setup.approvalAttempt ? digest(JSON.stringify([saved.setup.intent, saved.setup.approvalAttempt])) : saved.setup.intent;
       const operationId = await backend.begin(configId, draftId, revision, approvalKey);
       await checkpoint({ setup: { ...saved.setup, operationId } }, true); guard();
@@ -496,6 +526,7 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
         const result = await consider(approved); if (result) return result;
       }
     }
+    if (expired()) throw new CloudEnvironmentError("setup_deadline_exceeded");
     await checkpoint({ state: "approving", retryAt: now() + 2000 });
     return { state: "pending", retryAt: saved.retryAt, reason: "Cloud environment approval is pending" };
   } catch (error) {
@@ -511,13 +542,22 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     const retries = Math.min(3, saved.retries + 1);
     // Only the provider's terminal FAILED state retires an operation. Runtime
     // observations and uncertain replies keep the same resumable receipt.
-    const setup = safe.terminalOperationId && safe.terminalOperationId === saved.setup.operationId
-      ? { ...saved.setup, operationId: undefined, failedOperationId: safe.terminalOperationId, approvalAttempt: (saved.setup.approvalAttempt ?? 0) + 1 }
-      : saved.setup;
+    // These end an approval's chances; the script it was for is not approved
+    // again. A missing account prerequisite or a failed read says nothing about it.
+    const underApproval = keepReady && approving() ? saved.setup.failedScriptHash ?? saved.setup.scriptHash : undefined;
+    const failedScriptHash = ["approval_failed", "setup_deadline_exceeded", "setup_script_missing"].includes(safe.code) ? underApproval : undefined;
+    const setup = { ...saved.setup, ...(failedScriptHash ? { failedScriptHash } : {}),
+      ...(safe.terminalOperationId && safe.terminalOperationId === saved.setup.operationId
+        ? { operationId: undefined, failedOperationId: safe.terminalOperationId, approvalAttempt: (saved.setup.approvalAttempt ?? 0) + 1 } : {}) };
     await checkpoint({ setup, state: "unavailable", code: safe.code, retries,
       ...(safe.code !== "setup_pin_missing" && safe.code !== "setup_script_missing" ? { setupReason: undefined } : {}),
       ...(safe.code === "setup_script_missing" && !saved.setupReason ? { setupReason: setupText(`Operator draft installScript preserved. Required setup: ${setupSteps.join("; ")}`) } : {}),
       retryAt: now() + (retries >= 3 || safe.code === "setup_deadline_exceeded" ? 15 * 60_000 : 2000 * 2 ** (retries - 1)) });
-    return { state: "unavailable", reason: setupReasonOf(saved) ?? safe.message };
+    // What the approval was to add never takes away a version that is still
+    // ready. An effect nobody can confirm gets the window's three tries first.
+    const abandoned = failedScriptHash ?? (safe.code === "setup_uncertain" && retries >= 3 ? underApproval : undefined);
+    const kept = abandoned ? await keepReady!(abandoned).catch(() => null) : null;
+    guard();
+    return kept ?? { state: "unavailable", reason: setupReasonOf(saved) ?? safe.message };
   } finally { backend?.close(); }
 }

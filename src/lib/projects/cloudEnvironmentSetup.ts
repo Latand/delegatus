@@ -166,10 +166,12 @@ export function missingExtras(inPlace: RepositorySetup | undefined, derived: Rep
 export function carriesRequiredSetup(inPlace: RepositorySetup, derived: RepositorySetup): boolean {
   return inPlace.rootSetup === derived.rootSetup && (derived.rootSetup !== null || !missingExtras(inPlace, derived).length);
 }
+/** Whether some additional declaration could not be read in this snapshot. */
+export const hasUnread = (files: RepositorySetupFiles) => Object.values(unavailable).some(marker => Object.hasOwn(files, marker));
 /** Replace each kind that could not be read by what the first readable script
  * in `inPlace` sets up for it. Kinds that were read are untouched. */
 function retainUnavailable(files: RepositorySetupFiles, inPlace: (string | undefined)[]): RepositorySetupFiles {
-  if (!Object.values(unavailable).some(marker => Object.hasOwn(files, marker))) return files;
+  if (!hasUnread(files)) return files;
   let kept: RepositorySetupFiles | undefined;
   for (const script of inPlace) if ((kept = readGeneratedSetup(script)?.files)) break;
   const result = { ...files };
