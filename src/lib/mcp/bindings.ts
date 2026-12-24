@@ -82,7 +82,7 @@ import { curatorCallerOf } from "@/lib/memory/curation/guard";
 import { applyCuration, readCurationOperation, curationOperationResult, completeCurationMaintenance, type CurationOperationContext, type CurationApply } from "@/lib/memory/curation/apply";
 import { readCuration } from "@/lib/memory/curation/read";
 import { isMutatingMcpTool } from "./server";
-import { permitIssueReporterTool, permitMaintainerTool, permitCuratorTool } from "./toolAllowlist";
+import { ROLE_WRITE_BOUNDARIES } from "./toolAllowlist";
 import { boardSelection } from "./boardSelection";
 import { budgetPage } from "./budgetPage";
 import { fleetAgents, fleetDetailRows, fleetLimitWaits, fleetPublicRow, fleetRuntimeFor, fleetSummary, type FleetScope, type FleetFilters } from "./agentFleet";
@@ -9138,17 +9138,14 @@ export function viewerMcpToolPolicy(
       // An admitted agent's read surface is independent of role/seat identity.
       // Resolve authority only where the policy uses it. Bindings still verify
       // their own operation authority and recoverable receipts before dispatch.
-      if (!hostHealthProbe && isMutatingMcpTool(tool) && pipelineCallerRoles(domainDependencies, args.src).includes("curator")) {
-        const verdict = permitCuratorTool(tool, args);
-        if (!verdict.allowed) return verdict;
-      }
-      if (!hostHealthProbe && isMutatingMcpTool(tool) && pipelineCallerRoles(domainDependencies, args.src).includes("issue-reporter")) {
-        const verdict = permitIssueReporterTool(tool, args);
-        if (!verdict.allowed) return verdict;
-      }
-      if (!hostHealthProbe && isMutatingMcpTool(tool) && maintenanceCaller(domainDependencies)) {
-        const verdict = permitMaintainerTool(tool, args);
-        if (!verdict.allowed) return verdict;
+      if (!hostHealthProbe && isMutatingMcpTool(tool)) {
+        const roles = pipelineCallerRoles(domainDependencies, args.src);
+        for (const [role, boundary] of ROLE_WRITE_BOUNDARIES) {
+          // A scheduled maintenance run is recognized by its run record too.
+          if (role === "maintainer" ? !maintenanceCaller(domainDependencies) : !roles.includes(role)) continue;
+          const verdict = boundary.permit(tool, args);
+          if (!verdict.allowed) return verdict;
+        }
       }
       if (!hostHealthProbe && !mcpToolNeedsCallerIdentity(tool, args)) return { allowed: true };
       return policy.permit(tool, args);

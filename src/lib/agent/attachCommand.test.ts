@@ -248,7 +248,7 @@ for (const { serviceTier, fast, expectedTier } of [
 test("a worker's terminal command refuses its native message tool; a person's keeps it", () => {
   const launcher = { conversationId: "conversation_launcher" };
   const home = path.join(MCP_STUB_DIR, "worker-home");
-  const commands = [{ delegationDepth: 0, launcher }, { delegationDepth: 0, agentRole: "builder" }].flatMap((facts) => {
+  const commands = [{ delegationDepth: 0, launcher }, { delegationDepth: 0, agentRole: "builder" }, { delegationDepth: 0, launcher, agentRole: "issue-reporter" }].flatMap((facts) => {
     const byReceipt = resolveLaunchAttachCommand(launchDeps({ receipt: { ...launchDeps().receipt!, ...facts }, homeForAccount: () => home }));
     const entry = file({ path: "/repo/rollout.jsonl", engine: "codex", root: "codex-sessions", cwd: WORKTREE });
     const byPath = resolveAttachCommand(entry.path, deps([entry], {
@@ -263,6 +263,12 @@ test("a worker's terminal command refuses its native message tool; a person's ke
     expect(command).toContain("conversation_launcher");
   }
   for (const command of commands[1]!) expect(command).not.toContain("send_message_to_user_async");
+  // Delegatus refuses this role send_message, so its command names the preview instead.
+  for (const command of commands[2]!) {
+    expect(command).toContain('matcher="send_message_to_user_async"');
+    expect(command).toContain("issue_report");
+    expect(command).not.toMatch(/\bsend_message\b/);
+  }
 });
 
 for (const serviceTier of ["ultrafast", undefined]) {

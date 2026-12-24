@@ -952,7 +952,7 @@ async function nextEvent(iterable: AsyncIterable<unknown>): Promise<unknown> {
 }
 
 describe("CodexAppServerHost", () => {
-  for (const launchedWorker of [undefined, { launcherConversationId: "conversation_launcher" }])
+  for (const launchedWorker of [undefined, { launcherConversationId: "conversation_launcher", agentRole: null }])
   for (const resumed of [false, true]) test(`memory hook stays in ${resumed ? "resumed" : "fresh"} ${launchedWorker ? "worker" : "seat"} launch configuration`, async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "memory-launch-host-"));
     const server = new FakeAppServer("memory-launch-thread");

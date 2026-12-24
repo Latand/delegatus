@@ -1,8 +1,9 @@
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
 
 /** A conversation another agent or a pipeline launched. The launcher is null
- * when the launch recorded none, as for a pipeline stage. */
-export interface LaunchedWorker { launcherConversationId: string | null }
+ * when the launch recorded none, as for a pipeline stage. The role decides
+ * which Delegatus tools the worker may call. */
+export interface LaunchedWorker { launcherConversationId: string | null; agentRole: string | null }
 
 export interface LaunchedWorkerFacts {
   agentRole?: string | null;
@@ -26,7 +27,7 @@ export function launchedWorker(facts: LaunchedWorkerFacts, artifactPath?: string
     ? facts.delegationDepth > 0
     : Boolean(facts.parentConversationId));
   if (!launched || operatorDecisionFormsRequired(facts.agentRole, artifactPath)) return null;
-  return { launcherConversationId };
+  return { launcherConversationId, agentRole: facts.agentRole ?? null };
 }
 
 type StoredConversation = Omit<LaunchedWorkerFacts, "parentConversationId">

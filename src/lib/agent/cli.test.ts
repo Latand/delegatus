@@ -973,7 +973,7 @@ test("a terminal worker keeps its message refusal beside the cleanup and memory 
   const previousBinary = process.env.LLV_CODEX_BINARY;
   process.env.LLV_CODEX_BINARY = binary;
   try {
-    const options = { codexHome: home, launchedWorker: { launcherConversationId: "conversation_launcher" } };
+    const options = { codexHome: home, launchedWorker: { launcherConversationId: "conversation_launcher", agentRole: null } };
     for (const spec of [freshSpecFor("codex", SANDBOX, options), resumeSpecForSession("codex", randomUUID(), SANDBOX, home, options)!]) {
       const command = withSpawnCapability(spec, "a".repeat(43), { ...process.env, LLV_VIEWER_PORT: "1" }).command;
       // Codex keeps the last value of a repeated setting, so that one must hold every hook.

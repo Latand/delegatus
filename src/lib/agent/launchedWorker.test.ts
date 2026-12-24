@@ -18,21 +18,21 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "launched-worker-"));
 afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
 const launcher = { conversationId: "conversation_launcher" as const, notify: true };
-const named = { launcherConversationId: launcher.conversationId };
-const unnamed = { launcherConversationId: null };
+const named = (agentRole: string | null = null) => ({ launcherConversationId: launcher.conversationId, agentRole });
+const unnamed = (agentRole: string | null = null) => ({ launcherConversationId: null, agentRole });
 
 test("a launcher or a delegated depth makes a worker; a person's launch and a seat do not", () => {
   for (const [facts, expected] of [
     // A launch through the MCP is recorded at depth 0 beside its launcher.
-    [{ delegationDepth: 0, launcher }, named],
-    [{ delegationDepth: 2, launcher, agentRole: "builder" }, named],
-    [{ delegationDepth: 1, agentRole: "reviewer" }, unnamed],
+    [{ delegationDepth: 0, launcher }, named()],
+    [{ delegationDepth: 2, launcher, agentRole: "builder" }, named("builder")],
+    [{ delegationDepth: 1, agentRole: "reviewer" }, unnamed("reviewer")],
     // A person starts a role preset, or a chat beside another conversation.
     [{ delegationDepth: 0 }, null],
     [{ delegationDepth: 0, agentRole: "builder" }, null],
     [{ delegationDepth: 0, parentConversationId: "conversation_parent" }, null],
     // Records older than the recorded depth.
-    [{ delegationDepth: null, parentConversationId: "conversation_parent" }, unnamed],
+    [{ delegationDepth: null, parentConversationId: "conversation_parent" }, unnamed()],
     [{ delegationDepth: null }, null],
     [{}, null],
     [{ delegationDepth: 1, launcher, agentRole: "orchestrator" }, null],
@@ -41,16 +41,18 @@ test("a launcher or a delegated depth makes a worker; a person's launch and a se
 
 test("a conversation's birth record outlives a successor receipt without a launcher", () => {
   const conversation = { agentRole: null, delegationDepth: 0, launcher, generations: [] };
-  expect(launchedWorkerFromRecords(conversation, { delegationDepth: 0, launcher: null })).toEqual(named);
-  expect(launchedWorkerFromRecords(null, { delegationDepth: 0, launcher })).toEqual(named);
+  expect(launchedWorkerFromRecords(conversation, { delegationDepth: 0, launcher: null })).toEqual(named());
+  expect(launchedWorkerFromRecords(null, { delegationDepth: 0, launcher })).toEqual(named());
   expect(launchedWorkerFromRecords(null, null)).toBeNull();
 });
 
 const operator = { kind: "operator" as const };
 const stage = { kind: "container" as const, container: "pipeline" as const, containerId: "pipeline_worker", creatorConversationId: null };
 for (const [name, launch, expected] of [
-  ["an agent's child", { origin: operator, role: "deployer", launcher }, named],
-  ["a pipeline stage", { origin: stage, role: "builder", launcher: null }, unnamed],
+  ["an agent's child", { origin: operator, role: "deployer", launcher }, named("deployer")],
+  ["an issue reporter", { origin: operator, role: "issue-reporter", launcher }, named("issue-reporter")],
+  ["a maintainer", { origin: operator, role: "maintainer", launcher }, named("maintainer")],
+  ["a pipeline stage", { origin: stage, role: "builder", launcher: null }, unnamed("builder")],
   ["a person's own launch", { origin: operator, role: "builder", launcher: null }, null],
   ["a seat another agent started", { origin: operator, role: "orchestrator", launcher }, null],
 ] as const) test(`every path that starts a Codex host recognizes ${name}`, async () => {

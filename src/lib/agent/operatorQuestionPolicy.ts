@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { ROLE_WRITE_BOUNDARIES } from "@/lib/mcp/toolAllowlist";
 import type { LaunchedWorker } from "./launchedWorker";
 import { codexProcessCleanupConfig } from "./processCleanupPolicy";
 
@@ -9,6 +10,10 @@ const QUESTION_DENIAL = "Orchestrator operator decisions require a Delegatus for
 const WORKER_MESSAGE_MATCHER = "send_message_to_user_async";
 
 function workerMessageDenial(worker: LaunchedWorker): string {
+  const boundary = ROLE_WRITE_BOUNDARIES.get(worker.agentRole ?? "");
+  // Naming send_message to a role Delegatus refuses it would end in a second refusal.
+  if (boundary && !boundary.permit("send_message", {}).allowed)
+    return `Nothing was sent: this tool only writes into your own transcript, and your role sends no messages. ${boundary.report}`;
   const id = worker.launcherConversationId;
   const launcher = id && /^conversation_[A-Za-z0-9_-]+$/.test(id)
     ? `the conversation that launched you (conversationId ${id})`

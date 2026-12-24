@@ -37,6 +37,11 @@ hears of it. A launched worker therefore gets a trusted `PreToolUse` denial for
 that one tool, appended behind the cleanup hook. The refusal names the launching
 conversation, `send_message`, `message_receipt` and `stage_report`.
 
+Delegatus refuses `send_message` to some roles (`ROLE_WRITE_BOUNDARIES` in
+`src/lib/mcp/toolAllowlist.ts`). Their native call is refused as well, and the
+refusal names that role's own path: the `issue_report` preview for an issue
+reporter, the attention list for a maintainer, and the final message.
+
 `launchedWorker` (`src/lib/agent/launchedWorker.ts`) decides who is a worker: a
 launcher stamp, or a delegation depth above zero. Launches through the Delegatus
 MCP are recorded at depth zero, so the stamp is read first. Conversations a

@@ -100,7 +100,7 @@ const MESSAGE_TOOL = "send_message_to_user_async", QUESTION_TOOL = "request_user
 const REPORT = "Synthetic report for the launching conversation";
 const report: NativeToolCall = { name: MESSAGE_TOOL, arguments: { message: REPORT } };
 const question: NativeToolCall = { name: QUESTION_TOOL, arguments: { questions: [{ title: "Proceed with the fixture?", options: ["Proceed", "Hold"] }] } };
-const launchedBy = (launcherConversationId: string | null) => ({ launchedWorker: { launcherConversationId } });
+const launchedBy = (launcherConversationId: string | null, agentRole: string | null = null) => ({ launchedWorker: { launcherConversationId, agentRole } });
 
 async function withNativeHost(run: (host: NativeCodexToolHost, root: string) => Promise<void>) {
   // A short root keeps Codex's own socket paths within bounds.
@@ -129,6 +129,15 @@ nativeTest("native Codex refuses a launched worker's message to the user, fresh 
     const stage = await host.run([report], launchedBy(null));
     expect(stage.outputs[0]).not.toContain("accepted");
     expect(stage.userMessages).not.toContain(REPORT);
+    // A role Delegatus refuses send_message is refused here too, without being sent there.
+    const reporter = await host.run([report], launchedBy("conversation_launcher", "issue-reporter"));
+    const reporterResumed = await host.run([report], launchedBy("conversation_launcher", "issue-reporter"), reporter.threadId);
+    for (const run of [reporter, reporterResumed]) {
+      expect(run.outputs[0]).not.toContain("accepted");
+      expect(run.outputs[0]).toContain("issue_report");
+      expect(run.outputs[0]).not.toMatch(/\b(?:send_message|message_receipt|stage_report)\b/);
+      expect(run.userMessages).not.toContain(REPORT);
+    }
   });
 }, 90_000);
 
