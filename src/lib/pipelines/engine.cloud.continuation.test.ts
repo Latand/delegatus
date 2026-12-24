@@ -1,5 +1,7 @@
 import { expect, test, harness, create as createLane, loadPipelines, savePipelines, patchPipeline, pipelineRevision, rawPatchPipeline, tickPipelines, fs, path, realProvisioningRepo } from "./engine.fixture";
 import { settlePipelineControllerJobs } from "./controllerJobs";
+import { tickPipelinesController } from "./controllerPass";
+import { selectPipelineControllerWork } from "./store";
 import { setClaudeCloudTasks, setCodexCloudEnvironmentId } from "@/lib/projects/settings";
 import { createClaudeCloudStageClient } from "./cloudClaudeClient";
 import { fakeClaudeCloud } from "./claudeCloud.fixture";
@@ -507,6 +509,44 @@ test.each([true, false])("a restart mid-publication restores the lane's reason (
     expect(lane().state).toBe("completed");
   } finally { await f.cleanup(); }
 }, 120_000);
+
+test("a parked lane whose push a stopped Viewer left running is read again until that push settles", async () => {
+  const f = await partialCloudBuilder("continuation-restart-unsettled");
+  try {
+    const { h } = f, exec = h.ports.exec, id = lane().id, head = await f.head();
+    expect((await rawPatchPipeline(id, { action: "publish", acceptedSha: head }, h.ports, operator)).error).toBeUndefined();
+    const { publishPipelineBranch } = await import("./git");
+    await publishPipelineBranch(lane(), async (command, args, cwd, env, options) => {
+      const result = await exec(command, args, cwd, env, options);
+      if (args[0] === "push") throw new Error("publisher interrupted");
+      return result;
+    }, { acceptedSha: head });
+    const record = lane(), executor = record.delivery!.operation!.executor!;
+    delete executor.finished; delete executor.result; executor.pid = 999_999;
+    savePipelines([record]);
+    const now = h.ports.now(), at = Date.parse(now);
+    h.ports.now = () => now;
+    // Neither a remote that does not answer nor a push still in flight writes the lane.
+    let reads = 0;
+    h.ports.exec = async (command, args, ...rest) => {
+      if (args[0] !== "ls-remote") return exec(command, args, ...rest);
+      reads += 1;
+      return { code: 128, stdout: "", stderr: "fatal: unable to access the remote" };
+    };
+    const pass = async () => { await tickPipelinesController([], h.ports); await settlePipelineControllerJobs(); };
+    for (let i = 0; i < 4; i++) await pass();
+    expect(reads).toBeGreaterThan(0);
+    expect(lane().delivery!.operation!.state).toBe("running");
+    expect((await rawPatchPipeline(id, { action: "retry-stage" }, h.ports, operator)).status).toBe(409);
+    // The retry waits for this publication, so its lane keeps the ordinary walk.
+    expect((await selectPipelineControllerWork(at + 30_000, [])).map(row => row.row_key)).toEqual([id]);
+    h.ports.exec = exec;
+    for (let i = 0; i < 4; i++) await pass();
+    expect(lane()).toMatchObject({ stateDetail: failReason, publishedCommit: head, delivery: { operation: { state: "settled" } } });
+    // Settled, the lane rests like any other parked one.
+    expect(await selectPipelineControllerWork(at + 30_000, [])).toEqual([]);
+  } finally { await f.cleanup(); }
+}, 90_000);
 
 test("a builder that fails again after a continuation publishes its next head and continues from it", async () => {
   const f = await partialCloudBuilder("continuation-rounds");
