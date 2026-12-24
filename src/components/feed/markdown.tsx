@@ -15,7 +15,7 @@ import { useFileGrant } from "./fileGrant";
 import { useHighlighted } from "./highlight";
 import { Lightbox } from "./Lightbox";
 import { ACTION_ANCHOR, ACTION_GUTTER, MESSAGE_ACTION } from "./actionStyles";
-import { tr } from "./parse";
+import { tr } from "./tr";
 
 /* A link/image target: one unbroken run, in which a backslash escapes the
    character after it — the spelling agents use for parens inside a URL

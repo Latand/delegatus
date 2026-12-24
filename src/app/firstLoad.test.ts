@@ -27,6 +27,15 @@ const LATE: Record<string, readonly string[]> = {
     "src/components/laneReview/LaneReviewPhoneSheet.tsx",
     "src/components/pipelines/PipelineTemplatePicker.tsx",
   ],
+  conversation: [
+    "src/components/LogFeed.tsx",
+    "src/components/feed/parse.ts",
+    "src/components/feed/FeedItem.tsx",
+    "src/components/ConversationComposer.tsx",
+    "src/components/RuntimePill.tsx",
+    "src/components/conversation/OutboxBubbles.tsx",
+    "src/hooks/useBridgeReportRelay.ts",
+  ],
   voice: [
     "src/components/voiceCompanion/VoiceCompanion.tsx",
     "src/components/voiceCompanion/PhoneVoiceCompanion.tsx",

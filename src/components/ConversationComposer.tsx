@@ -101,6 +101,7 @@ import {
   type OutboxEntry,
   type OutboxState,
 } from "./conversation/outbox";
+import { appendComposerDraft, COMPOSE_EVENT, draftKey } from "./conversation/composerDraft";
 import { failureReasonKey, UNCONFIRMED_RECEIPT_PREFIX } from "./conversation/messageRow";
 import { publishMessageRowRecovery } from "./conversation/rowRecovery";
 import { useRenderedMessageRows } from "./conversation/renderedRows";
@@ -1854,9 +1855,6 @@ interface QueueHandOffSnapshot {
   files: PendingFile[];
 }
 
-const draftKey = (id: string) => "llvDraft:" + id;
-const COMPOSE_EVENT = "llv-compose-draft";
-
 
 /** Links a transcript path to the identity whose sessionStorage records hold
     that conversation's composer state, so an id rotation can find them. */
@@ -2004,12 +2002,7 @@ function settleStoredParallelDraft(id: string, text: string, images: readonly Pe
   window.dispatchEvent(new CustomEvent(COMPOSE_EVENT, { detail: { path: id, settledImageIds: images.flatMap((image) => image.id ? [image.id] : []) } }));
 }
 
-export function appendComposerDraft(id: string, text: string) {
-  const key = draftKey(id);
-  const prev = sessionStorage.getItem(key) ?? "";
-  sessionStorage.setItem(key, prev.trim() ? prev.replace(/\s*$/, "") + "\n\n" + text : text);
-  window.dispatchEvent(new CustomEvent(COMPOSE_EVENT, { detail: { path: id } }));
-}
+export { appendComposerDraft };
 
 /** Return an unsent row without duplicating its retained parallel draft. */
 export function restoreOutboxDraft(id: string, entry: OutboxEntry): void {

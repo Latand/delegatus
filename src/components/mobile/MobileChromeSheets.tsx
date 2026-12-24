@@ -9,7 +9,7 @@ import type { FileEntry } from "@/lib/types";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import { copyText } from "../feed/CopyButton";
-import { LogFeed } from "../LogFeed";
+import { LogFeed } from "../onDemand/conversation";
 import { TASK_TONES, taskTitle } from "../tasks/taskModel";
 import type { TaskRelation } from "../tasks/taskRelations";
 import { useProcessKill } from "../TaskHeader";

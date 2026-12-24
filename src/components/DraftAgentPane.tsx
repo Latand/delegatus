@@ -11,9 +11,8 @@ import {
   useAgentLaunchDraft,
   useLaunchReadiness,
 } from "@/components/draft/AgentLaunchControls";
-import { DraftRuntimePill } from "@/components/draft/DraftRuntimePill";
+import { DraftRuntimePill, FeedMessageRow } from "@/components/onDemand/conversation";
 import { offeredEngines, useIsMember, useMemberLaunchCatalog, useProjectAccounts } from "@/components/team/projectAccountsClient";
-import { FeedMessageRow } from "@/components/conversation/OutboxBubbles";
 import { FeedSkeleton, SKELETON_BAR } from "@/components/skeletons";
 import { Select } from "@/components/ui/Select";
 import { useIsMobile } from "@/hooks/useIsMobile";

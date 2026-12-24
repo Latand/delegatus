@@ -49,6 +49,25 @@ export function createPart<T>(fetchPart: () => Promise<T>): Part<T> {
   };
 }
 
+/** One of the things a shared part brings: it waits, fails and arrives with the whole. */
+export function pick<T, V>(whole: Part<T>, choose: (value: T) => V): Part<V> {
+  let seen: PartState<T> | null = null;
+  let own: PartState<V> = WAITING;
+  return {
+    load: () => whole.load().then(choose),
+    subscribe: whole.subscribe,
+    state: () => {
+      const state = whole.state();
+      /* The same state gives the same object: a subscriber compares by identity. */
+      if (state !== seen) {
+        seen = state;
+        own = state.ready ? { ready: true, value: choose(state.value), failure: null } : state;
+      }
+      return own;
+    },
+  };
+}
+
 /* Set by the test preload, so a suite that opens a dialog finds it there, as it
    did when every dialog was in the first download. */
 let eager: Set<Part<unknown>> | null = null;

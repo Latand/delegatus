@@ -8,7 +8,7 @@ import type { ReactNode } from "react";
 
 import { Badge } from "@/components/ui/Badge";
 import { EngineBadge } from "@/components/EngineMark";
-import { reasoningTierLabel } from "@/components/RuntimePill";
+import { reasoningTierLabel } from "@/components/reasoningTier";
 import { modelDisplayName, normalizeClaudeLaunchModel } from "@/lib/agent/models";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale, type TFunction } from "@/lib/i18n";

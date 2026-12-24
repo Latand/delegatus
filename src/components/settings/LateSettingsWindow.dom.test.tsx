@@ -28,14 +28,18 @@ const parts = { ...partModule };
 let current: partModule.Part<unknown>;
 let download: () => Promise<unknown>;
 let arrive = () => {};
+let declared = false;
 mock.module("@/lib/client/part", () => ({
   ...parts,
   part: (fetchPart: () => Promise<unknown>) => {
+    /* Parts of the window itself are declared later and stay as they are. */
+    if (declared) return parts.part(fetchPart);
     download = fetchPart;
     return { load: () => current.load(), state: () => current.state(), subscribe: (listener: () => void) => current.subscribe(listener) };
   },
 }));
 const { LateSettingsWindow } = await import("./LateSettingsWindow");
+declared = true;
 const { openSettings } = await import("./openSettings");
 const { openKeys } = await import("@/components/keys/openKeys");
 const { MobileNavContext } = await import("@/components/mobile/mobileNav");
