@@ -84,7 +84,7 @@ export function SeatTickOrders({ project, orders, struck, phone, disabled, now, 
         })}
       </ul>
       {folded > 0 || open ? (
-        <button type="button" data-seat-tick-orders-more aria-expanded={open} onClick={() => setOpen(value => !value)} className={`${button} self-start`}>
+        <button type="button" data-seat-tick-orders-more aria-expanded={open} onClick={() => setOpen(value => !value)} className={`${button} -ml-1 self-start`}>
           {open ? t("seatTick.orders.less") : t("seatTick.orders.more", { count: folded })}
         </button>
       ) : null}
