@@ -288,6 +288,8 @@ function isAttempt(value: unknown, index: number): boolean {
       && (attempt.n === 1 || (attempt.accounting as import("./accounting").AttemptAccounting).repeatReason !== null)) &&
     attempt.n === index + 1 && isSetupResult(attempt.setup) &&
     (attempt.cloud === undefined || isCloudStageAttempt(attempt.cloud)) &&
+    (attempt.cloudTaskStarts === undefined || !!attempt.cloudTaskStarts && typeof attempt.cloudTaskStarts === "object"
+      && !Array.isArray(attempt.cloudTaskStarts) && Object.values(attempt.cloudTaskStarts).every(value => typeof value === "boolean")) &&
     (attempt.executionRuntime === undefined || ["local", "cloud", "cloud-then-local"].includes(String(attempt.executionRuntime))) &&
     (attempt.decisionAnswerId === undefined || (typeof attempt.decisionAnswerId === "string" && attempt.decisionAnswerId.length > 0 && attempt.decisionAnswerId.length <= 200)) &&
     (attempt.historical === undefined || typeof attempt.historical === "boolean") &&

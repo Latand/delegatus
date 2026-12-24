@@ -6,6 +6,7 @@ import { operatorSafeSummary } from "@/lib/lifecycle/vocabulary";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { recordSpawnNoticeObligation } from "@/lib/spawnNotice/store";
 import { loadPipelinesForProjection, findPipelineRecord } from "@/lib/pipelines/store";
+import { cloudStartHolds } from "@/lib/pipelines/cloudTaskStart";
 import { projectInfoFromCwd } from "@/lib/scanner/describe";
 import { orchestratorSeatForOrUnknown, readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
 
@@ -312,7 +313,7 @@ export interface FailedLaunchReceipt {
  */
 export function settleFailedLaunch(
   receipt: FailedLaunchReceipt,
-  commit: (launch: FailedLaunchIdentity) => FailedLaunchTaskMove[] = commitFailedLaunchMembership,
+  commit: (launch: FailedLaunchIdentity) => FailedLaunchTaskMove[] = (launch) => commitFailedLaunchMembership(launch, undefined, cloudStartHolds),
   options: {
     announce?: boolean;
     launcherProject?: string | null;

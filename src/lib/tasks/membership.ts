@@ -7,7 +7,7 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { isoNow } from "./helpers";
 import { withTaskCompletion } from "./completion";
 import { internalConversationKind } from "./internalConversations";
-import { mutateTasks } from "./store";
+import { mutateTasks, mutateTasksAsync } from "./store";
 import { UNTITLED_TASK_TEXT, type BoardTask, type TaskAssignment, type TaskOrigin, type TaskStatus } from "./types";
 
 /**
@@ -121,6 +121,12 @@ export function identityHeldBy(tasks: readonly BoardTask[], identity: Membership
   return tasks.some((task) => task.assignments.some((assignment) => assignment.state !== "failed" && sameIdentity(assignment, identity)));
 }
 
+/** The one status rule of a start, a linked launch or a cloud submission:
+    Inbox work becomes Assigned and every other column is left as it is. */
+function statusOnStart(status: TaskStatus): TaskStatus {
+  return status === "inbox" ? "assigned" : status;
+}
+
 /** Upserts one assignment that carries the identity. An existing assignment
     (any state) keeps its state and gains the identifiers it lacked; a new one
     is `linked`, which claims membership only, never a delivery. */
@@ -155,8 +161,7 @@ function upsertLinked(task: BoardTask, identity: MembershipIdentity, now: string
     ...(identity.engine ? { engine: identity.engine } : {}),
     ...(identity.accountId ? { accountId: identity.accountId } : {}),
   };
-  const status = task.status === "inbox" ? "assigned" : task.status;
-  return { task: { ...task, status, assignments: [...task.assignments, assignment], updatedAt: now }, changed: true };
+  return { task: { ...task, status: statusOnStart(task.status), assignments: [...task.assignments, assignment], updatedAt: now }, changed: true };
 }
 
 /** The durable admission key of a launch: its launch id or client attempt id. */
@@ -332,6 +337,13 @@ export interface FailedLaunchIdentity {
 
 const LIVE_ASSIGNMENT_STATES: ReadonlySet<TaskAssignment["state"]> = new Set(["delivered", "spawning", "handoff", "linked"]);
 
+/** The one status rule of a start that proved it never ran: the task goes back
+    to Inbox only when that start moved it and nothing else still holds it. */
+function statusOnRefusedStart(status: TaskStatus, assignments: readonly TaskAssignment[], movedFromInbox: boolean, heldElsewhere: () => boolean): TaskStatus {
+  const live = assignments.some((assignment) => LIVE_ASSIGNMENT_STATES.has(assignment.state));
+  return status === "assigned" && movedFromInbox && !live && !heldElsewhere() ? "inbox" : status;
+}
+
 /**
  * A launch that fails leaves its task where it was (#2170). Admission linked
  * the launch before anything ran, and linking moved an Inbox task to Assigned;
@@ -340,6 +352,7 @@ const LIVE_ASSIGNMENT_STATES: ReadonlySet<TaskAssignment["state"]> = new Set(["d
  * is live; a task already Assigned keeps its status. Legacy rows without a
  * recorded status retain the Inbox fallback. The failed row
  * stays on the task, so its card keeps the failed launch and its Retry.
+ * `heldElsewhere` names the starts that leave no row (a cloud stage).
  *
  * Only the row this launch created is touched: a `linked` row naming this
  * launch id and, when it names one, this launch's conversation. The task a
@@ -350,6 +363,7 @@ export function failUnstartedLaunchMembership(
   existing: readonly BoardTask[],
   launch: FailedLaunchIdentity,
   now = isoNow(),
+  heldElsewhere: (taskId: string) => boolean = () => false,
 ): { tasks: BoardTask[]; changed: boolean; moves: FailedLaunchTaskMove[] } {
   const moves: FailedLaunchTaskMove[] = [];
   const launchKey = launch.clientAttemptId ?? launch.launchId;
@@ -367,8 +381,7 @@ export function failUnstartedLaunchMembership(
     });
     if (!matched) return task;
     changed = true;
-    const live = assignments.some((assignment) => LIVE_ASSIGNMENT_STATES.has(assignment.state));
-    const status = task.status === "assigned" && !live && restoreInbox ? "inbox" as const : task.status;
+    const status = statusOnRefusedStart(task.status, assignments, restoreInbox, () => heldElsewhere(task.id));
     moves.push({ taskId: task.id, from: task.status, to: status });
     return { ...task, status, assignments, updatedAt: now };
   });
@@ -382,11 +395,52 @@ export interface FailedLaunchTaskMove {
 }
 
 /** {@link failUnstartedLaunchMembership} against the task store. */
-export function commitFailedLaunchMembership(launch: FailedLaunchIdentity, filePath?: string): FailedLaunchTaskMove[] {
+export function commitFailedLaunchMembership(launch: FailedLaunchIdentity, filePath?: string, heldElsewhere?: (taskId: string) => boolean): FailedLaunchTaskMove[] {
   return mutateTasks((tasks) => {
-    const result = failUnstartedLaunchMembership(tasks, launch);
+    const result = failUnstartedLaunchMembership(tasks, launch, isoNow(), heldElsewhere);
     return { tasks: result.changed ? result.tasks : undefined, result: result.moves };
   }, filePath);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Starts without a launch                                                    */
+/* ------------------------------------------------------------------------- */
+
+/** Applies the start rule to the tasks of a cloud submission, which opens no
+    launch: no assignment row, and no named writer. Answers for every id whether
+    this start moved it out of Inbox. */
+export function commitCloudTaskStart(taskIds: readonly string[], assertCurrent: () => void): Promise<Record<string, boolean>> {
+  return mutateTasksAsync((tasks) => {
+    assertCurrent();
+    const moved: Record<string, boolean> = Object.fromEntries(taskIds.map((id) => [id, false]));
+    const now = isoNow();
+    let changed = false;
+    const next = tasks.map((task) => {
+      const status = statusOnStart(task.status);
+      if (!Object.hasOwn(moved, task.id) || status === task.status) return task;
+      moved[task.id] = changed = true;
+      return { ...task, status, updatedAt: now };
+    });
+    return { tasks: changed ? next : undefined, result: moved };
+  });
+}
+
+/** Takes that start back for the tasks it moved, under the rule a refused
+    launch follows. Answers the ids returned to Inbox. */
+export function withdrawCloudTaskStart(taskIds: readonly string[], heldElsewhere: (taskId: string) => boolean, assertCurrent: () => void): Promise<string[]> {
+  return mutateTasksAsync((tasks) => {
+    assertCurrent();
+    const returned: string[] = [];
+    const now = isoNow();
+    const next = tasks.map((task) => {
+      if (!taskIds.includes(task.id)) return task;
+      const status = statusOnRefusedStart(task.status, task.assignments, true, () => heldElsewhere(task.id));
+      if (status === task.status) return task;
+      returned.push(task.id);
+      return { ...task, status, updatedAt: now };
+    });
+    return { tasks: returned.length ? next : undefined, result: returned };
+  });
 }
 
 /* ------------------------------------------------------------------------- */

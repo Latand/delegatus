@@ -23,6 +23,7 @@ import { hostedCloudStageClient, CloudSubmissionNotStartedError } from "./cloudH
 import { claudeCloudStageClient, CLAUDE_SUBMISSION_RECOVERY_MS } from "./cloudClaudeClient";
 import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSessionTimeout } from "./cloudHostedErrors";
 import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff, type PreparedCloudDiff } from "./cloudStagePatch";
+import { syncCloudTaskStart } from "./cloudTaskStart";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
 import { restoreMissingLaneWorktree } from "./missingWorktree";
@@ -11757,6 +11758,19 @@ function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone:
   }, async () => controllerPipelineVersionNow(id), "cloud-export");
 }
 
+/** A busy task store never stops the pass; the next one applies the rule. */
+async function syncCloudStageTasks(pipeline: Pipeline): Promise<boolean> {
+  const attempt = pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId);
+  if (!attempt) return false;
+  try {
+    return await syncCloudTaskStart(pipeline, attempt, taskNoteAuthority.get(pipeline));
+  } catch (error) {
+    if (error instanceof StateSnapshotChangedError) throw error;
+    console.warn("[pipelines] cloud stage tasks await the next pass", pipeline.id, error);
+    return false;
+  }
+}
+
 /** Cloud I/O owns a bounded controller job, never the lane mutation lease.
  * Only this attempt's unchanged durable cloud intent may consume its result. */
 function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts, phaseDone?: Promise<void>): boolean {
@@ -11959,6 +11973,12 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           nonce: crypto.randomBytes(16).toString("hex"), startedAt: unixMs(ports.now()), sent: [],
         };
         if (!await checkpoint(cloud, account.accountId)) return;
+        /* The submission is durable and nothing was sent yet: its tasks start
+           now, as a launch's do. A refused write is left to the next pass. */
+        await withControllerPipelineScope([id], () => withAllPipelineControllerMutation(async (lanes, persist) => {
+          const lane = lanes.find(item => item.id === id);
+          if (lane && await syncCloudStageTasks(lane)) await persist([lane]);
+        }, undefined, true)).catch(error => console.warn("[pipelines] cloud stage start not recorded on the lane", id, error));
         const head = await currentPipelineBranchHead(pipeline, execute);
         let remote = await currentPipelineRemoteBranchHead(pipeline, execute);
         // A Cloud builder may be the lane's first stage. Publish its accepted
@@ -16863,6 +16883,10 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         // The delivery request owns this boundary until its durable outcome.
         // A comparison must not finish locally while takeover is pending.
         if (pipeline.remoteAction?.state === "pending" && pipeline.remoteAction.action === "takeover") return;
+        if (await syncCloudStageTasks(pipeline)) {
+          changed = true;
+          await persistPipeline();
+        }
         const operation = pipeline.delivery?.operation;
         const passed = pipeline.cursor?.state === "committing" ? currentAttempt(pipeline, pipeline.cursor.stageId) : null;
         const deliveryRefusalCleared = pipeline.delivery

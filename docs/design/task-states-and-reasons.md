@@ -72,6 +72,21 @@ So half of the Blocked column is waiting on nothing. Those cards lost their agen
 
 **Earlier work.** Transcript search (project-scoped and unscoped, several phrasings) found no earlier design for structured block reasons or queue states. #1695 decided that the column is the stored status and that activity is a label and an order inside the column; this design keeps that decision and gives its reasons again below.
 
+## The status a start of work gives a task
+
+This section states what the code does now.
+
+**The rule.** When work starts on a task in `inbox`, it becomes `assigned`. A task in `assigned`, `blocked` or `done` keeps its status. No writer is recorded for the move (`statusBy` is cleared), so it is never attributed to a person. The rule is `statusOnStart` in `src/lib/tasks/membership.ts`, and both kinds of start use it.
+
+- **A local launch** applies it when the launch receipt is reserved, before the process opens, and records an assignment row.
+- **A stage in Claude Cloud or Codex Cloud** opens no launch. It applies the rule to every task its pipeline lists once the submission is durable, before the provider is called, and records no assignment row (`src/lib/pipelines/cloudTaskStart.ts`). A submission whose outcome is unknown counts as started.
+
+**Once per attempt.** The cloud attempt records the tasks it has applied the rule to (`cloudTaskStarts`). A person or an agent who returns one to the Inbox is left alone by later passes and restarts; the next attempt or stage moves it again. A lane that was already running in the cloud is caught up on the first controller pass, and a task linked while the stage runs is moved on the next one.
+
+**A start that never ran is taken back.** A refused local launch and a cloud submission that proved it never started follow the same rule: the task returns to the Inbox only if that start moved it and nothing else holds it, either a live assignment row or another cloud start. A draft, or a paused or parked lane that never submitted, starts nothing. A cloud submission with a retry still due keeps the task where it is.
+
+**One limit.** Clearing a hold and changing assignments read the column from assignment rows alone. Either can return a task to the Inbox while only a cloud stage is working on it, and the next attempt moves it again.
+
 ## Question 1. Which states the operator reads at a glance
 
 ### Three models, judged against the request
