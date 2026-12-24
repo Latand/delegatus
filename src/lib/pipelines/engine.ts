@@ -5261,6 +5261,17 @@ function followRoleTable(pipeline: Pipeline, stage: PipelineStage, attempt: Pipe
   return true;
 }
 
+/** What an attempt's work runs on. Its conversation can have moved before the
+    attempt's record follows, so the conversation's own runtime comes first. */
+function runtimeOfWork(attempt: PipelineStageAttempt, ports: PipelinePorts): EffectivePipelineRole {
+  const recorded = attempt.effectiveRole;
+  const native = attempt.conversationId ? ports.conversationGeneration?.(attempt.conversationId) : null;
+  if (!native?.model || !native.effort) return recorded;
+  const role = { ...recorded, engine: native.engine, model: native.model, effort: native.effort };
+  if (role.engine !== recorded.engine || role.model !== recorded.model) delete role.serviceTierSource;
+  return role;
+}
+
 /** The stages with the runtime each would take from the table now, for a draft
     that is about to start. A table that cannot be read leaves them as planned. */
 function stagesAsTheyStart(pipeline: Pipeline, ports: PipelinePorts): PipelineStage[] {
@@ -20532,7 +20543,7 @@ async function applyPipelinePatch(
            the stage names comes from that work, so neither a switch now nor its
            recovery moves it to what the table says today. */
         const working = live && !resetRuntime && !["passed", "failed", "skipped"].includes(live.state) && !startsOnRoleTable(live);
-        const roleLookup = working ? tableForBoundWork(ports.roleLookup, live.effectiveRole, req.engine ?? target.engine) : ports.roleLookup;
+        const roleLookup = working ? tableForBoundWork(ports.roleLookup, runtimeOfWork(live, ports), req.engine ?? target.engine) : ports.roleLookup;
         const resolved = resolvePipelineRole(
           {
             role: roleRef,

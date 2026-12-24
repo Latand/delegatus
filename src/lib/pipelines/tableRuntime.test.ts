@@ -247,6 +247,15 @@ test("a switch that names an engine moves running work to the table's model on i
   expect(answer.runtimeSwitch).toMatchObject({ mode: "handoff", to: NAMED });
 });
 
+test("an effort-only switch keeps the model a conversation already moved to, before its attempt's record follows", async () => {
+  const h = await runningLane();
+  ORDERS.project(NAMED);
+  h.ports.conversationGeneration = () => ({ ...NEW, serviceTier: null, accountId: "account-a", sessionId: "session-1", agentPath: "/codex/stage-1.jsonl" });
+  const answer = await patchPipeline(h.id, { action: "override-stage", stageId: "build", effort: "low", applyNow: true }, h.ports, OPERATOR);
+  expect(attemptsOf("build")[0]!.effectiveRole).toMatchObject(OLD);
+  expect(answer.runtimeSwitch).toMatchObject({ mode: "fork", to: { ...NEW, effort: "low" } });
+});
+
 for (const cut of ["restart", "host-death", "limit"] as const) {
   test(`work cut by a ${cut} after an effort-only override stays on its engine; the next fresh round reads the table`, async () => {
     const h = await runningLane();
