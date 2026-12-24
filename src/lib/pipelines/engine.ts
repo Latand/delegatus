@@ -14,7 +14,7 @@ import { DEPLOY_ADMISSION_BUDGET_MS } from "@/lib/runtime/admissionBudget";
 import { hostExitText, hostExitWriterPending, readHostExit } from "@/lib/runtime/hostExit";
 import { assertProactiveTaskExecution, proactiveTaskExecutionError, proactiveConversationTaskIds, proactiveConversationContext, assertProactivePipelineExecution, proactivePipelineExecutionError, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 import { isolateWorktreeDependencies, prepareWorktreeDependencies } from "./worktreeDependencies";
-import { prepareLockedDependencies } from "./lockedDependencies";
+import { DEPENDENCY_WRITER_WAIT_MS, DependencyWriterBusy, prepareLockedDependencies } from "./lockedDependencies";
 import { settledPublicationForHead } from "./publicationEvidence";
 import { claudeCloudTaskFingerprint, codexCloudEnvironmentId, pipelineStageRuntime, reserveCloudStageAccount } from "@/lib/projects/settings";
 import { cloudAccountVersion, recordCloudEnvironmentConnectFailure, cloudEnvironmentChoiceFingerprint } from "@/lib/projects/codexCloudEnvironments";
@@ -9128,6 +9128,8 @@ function undispatchedRunAttempt(pipeline: Pipeline, stage: PipelineStage | null,
 function pendingLaunchDetail(attempt: PipelineStageAttempt, ports: PipelinePorts, activationPending = !!attempt.activation): string {
   const publication = ports.structuredDeliveryPublication?.() ?? "ready";
   if (publication !== "ready") return `stage spawn deferred: waiting for the delivery controller (${publication})`;
+  const writerWait = attempt.activation?.dependencyWriterWait;
+  if (activationPending && writerWait) return `${DEPENDENCY_WRITER_WAIT_DETAIL}; retry at ${writerWait.retryAfter}`;
   if (activationPending) return "stage spawn deferred: reconciling the original stage activation";
   const now = unixMs(ports.now());
   if (unixMs(attempt.controllerWait?.retryAfter ?? "") > now) {
@@ -9151,6 +9153,7 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
     for (const run of controllerRuns(snapshot)) for (const original of run.attempts) {
       const reservation = original.activation;
       if (!reservation || activeActivations.has(reservation.id) || !controllerAttemptSelected(snapshot.id, run.stageId, original.n)) continue;
+      if (reservation.dependencyWriterWait && unixMs(reservation.dependencyWriterWait.retryAfter) > unixMs(ports.now())) continue;
       // Both checkpoints can precede registry admission; keep their identity.
       if (ports.drainHold?.() && activationAwaitingAdmission(original)) {
         if (!reservation.owner || processIdentityStatus(reservation.owner) === "dead") {
@@ -9217,6 +9220,7 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
             };
             let finished = false;
             let admissionHeld = false;
+            let writerBusy = false;
             try {
               if (activation.phase === "settled") {
                 finished = true;
@@ -9232,13 +9236,17 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
               } else {
                 if (!stage || activation.cancelRequested || activationFence(claimed) !== activation.fence) throw new ActivationSuperseded();
                 spawnsThisProcess.add(attemptKey(claimed, stage, attempt));
-                await spawnRunStage(claimed, stage, attempt, activation.input, ports, checkpoint);
+                await spawnRunStage(claimed, stage, attempt, activation.input, ports, checkpoint, false, true);
                 finished = true;
               }
             } catch (error) {
               // No receipt was admitted. Retain the checkpoint and its original
               // downstream key so release can recover it without another attempt.
               if (error instanceof PipelineAdmissionHeld) { admissionHeld = true; return; }
+              // Another lane's dependency writer holds the repository fence.
+              // This drain runs activations one after another, so waiting here
+              // would hold every other lane's launch behind that install.
+              if (error instanceof DependencyWriterBusy) { writerBusy = true; return; }
               if (!(error instanceof ActivationSuperseded)) throw error;
               // The callback has not granted a permit when its fresh-state CAS fails.
               finished = true;
@@ -9255,6 +9263,13 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
                   // Leave uncertain dispatch in custody, readable by every generation.
                   if (admissionHeld) holdActivationAdmission(current, ports.now());
                   else delete current.activation.owner;
+                  if (writerBusy) {
+                    const now = ports.now();
+                    const retryAfter = new Date(unixMs(now) + DEPENDENCY_WRITER_RETRY_MS).toISOString();
+                    current.activation.dependencyWriterWait = { since: current.activation.dependencyWriterWait?.since ?? now, retryAfter };
+                    if (live.state === "running") live.stateDetail = `${DEPENDENCY_WRITER_WAIT_DETAIL}; retry at ${retryAfter}`;
+                    ports.scheduleTick?.(DEPENDENCY_WRITER_RETRY_MS);
+                  }
                   await persist([live]);
                   return;
                 }
@@ -9594,16 +9609,32 @@ async function spawnRunStage(
   pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   spawnInput: Parameters<PipelinePorts["spawnAgent"]>[0],
   ports: PipelinePorts, persist: () => void | Promise<void>,
-  prepareInput = false,
+  prepareInput = false, deferBusyWriter = false,
 ): Promise<void> {
   return withPrivacyWorkerOwner(pipeline.id, stage.id, attempt.n,
-    () => spawnCorrelatedRunStage(pipeline, stage, attempt, spawnInput, ports, persist, prepareInput));
+    () => spawnCorrelatedRunStage(pipeline, stage, attempt, spawnInput, ports, persist, prepareInput, deferBusyWriter));
+}
+
+/** An activation that finds another lane's dependency writer gives up its
+ * turn and retries; the wait across turns and restarts keeps one bound. */
+const DEPENDENCY_WRITER_RETRY_MS = 5_000;
+const DEPENDENCY_WRITER_WAIT_DETAIL = "stage spawn deferred: waiting for another lane's dependency preparation to release the repository writer fence";
+
+function dependencyWriterTurn(attempt: PipelineStageAttempt, ports: PipelinePorts): (identity: string) => never {
+  return identity => {
+    const since = attempt.activation?.dependencyWriterWait?.since;
+    const waitedMs = since ? unixMs(ports.now()) - unixMs(since) : 0;
+    if (waitedMs >= DEPENDENCY_WRITER_WAIT_MS) {
+      throw new Error(`another lane's dependency preparation held the repository writer fence for ${Math.round(waitedMs / 60_000)} min, beyond the wait bound; retry-stage after it finishes`);
+    }
+    throw new DependencyWriterBusy(identity);
+  };
 }
 
 async function spawnCorrelatedRunStage(
   pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   spawnInput: Parameters<PipelinePorts["spawnAgent"]>[0],
-  ports: PipelinePorts, persist: () => void | Promise<void>, prepareInput: boolean,
+  ports: PipelinePorts, persist: () => void | Promise<void>, prepareInput: boolean, deferBusyWriter = false,
 ): Promise<void> {
   const recoveringReservation = attempt.activation?.replay === true;
   let roleMemoryWaitReady = false;
@@ -9635,6 +9666,7 @@ async function spawnCorrelatedRunStage(
       lockedDependencies = await performanceSpans.wait("pipeline.shared",
         () => prepareLockedDependencies(pipeline.worktreeDir, {
           exec: ports.exec, signal: setupAbort.signal, assertCurrent: assertSetupCurrent, repository: pipeline.repoDir,
+          ...(deferBusyWriter && attempt.activation ? { onWriterWait: dependencyWriterTurn(attempt, ports) } : {}),
         }));
       assertSetupCurrent();
       if (!lockedDependencies) isolateWorktreeDependencies(pipeline);
@@ -9761,6 +9793,8 @@ async function spawnCorrelatedRunStage(
     assertSetupCurrent();
     assertInputCurrent();
     spawnInput = preparedInput;
+    // The writer wait ended; the next persist of this attempt drops the mark.
+    if (attempt.activation?.dependencyWriterWait) delete attempt.activation.dependencyWriterWait;
     if (attempt.activation?.prepareInput || prepareInput) {
       if (attempt.activation) {
         attempt.activation.input = spawnInput;
@@ -10025,6 +10059,7 @@ async function spawnCorrelatedRunStage(
       || pipeline.stateDetail?.startsWith("stage spawn deferred: ")) pipeline.stateDetail = null;
   } catch (error) {
     if (error instanceof ActivationSuperseded) throw error;
+    if (error instanceof DependencyWriterBusy && attempt.activation) throw error;
     if (roleMemoryDeferralReason(error)) {
       if (attempt.launchId) {
         attempt.roleMemoryDispatchWait ??= { launchId: attempt.launchId,

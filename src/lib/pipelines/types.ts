@@ -490,6 +490,9 @@ export type PipelineStageAttempt = {
     prepareInput?: boolean;
     closeRequested?: boolean;
     cancelRequested?: boolean;
+    /** Setup found another lane's dependency writer and gave up its turn.
+        `since` bounds the whole wait across turns and restarts. */
+    dependencyWriterWait?: { since: string; retryAfter: string };
   };
   effectiveRole: EffectivePipelineRole;
   /** Absent until the attempt leaves `pending`, and on attempts recorded
