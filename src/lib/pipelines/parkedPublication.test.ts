@@ -892,11 +892,14 @@ test("a failed terminal budget park cannot accept a moved head as passed publica
     savePipelines([h.lane]);
     const revision = pipelineRevision(h.current());
     expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: h.head }, h.ports)).toMatchObject({ status: 409,
-      error: expect.stringContaining("parked passed stage") });
+      error: expect.stringContaining("use accept-head") });
     await h.tick();
     expect(pipelineRevision(h.current())).toBe(revision);
     expect(h.current().delivery!.operation).toBeUndefined();
     expect(h.pushes()).toBe(0);
+    const accepted = await patchPipeline(h.lane.id, { action: "accept-head", clientRequestId: "follow-refused-publish", expectedRevision: revision }, h.ports);
+    expect(accepted.error).toBeUndefined();
+    expect(accepted.reviewAcceptance).toMatchObject({ currentHead: h.passed });
   } finally { h.cleanup(); }
 });
 
