@@ -1,21 +1,10 @@
-import type { FileEntry, FilesResponse } from "@/lib/types";
+import type { FilesResponse } from "@/lib/types";
 import type { RuntimeEvent, RuntimeSnapshot } from "@/lib/runtime/contracts";
-import { storedRecords, workspaceRecordsFor } from "./workspaceRecords";
+import { listedConversations, storedRecords, workspaceRecordsFor } from "./workspaceRecords";
 import { workspaceConversationResolver } from "./workspaceRoute";
 import type { workspaceScope } from "./workspaceAccess";
 
 type Scope = ReturnType<typeof workspaceScope>;
-
-/** The fields of a conversation row that name an account, projected for the
- * member; every other field of the row is the conversation's own. */
-export function memberFile(row: FileEntry, accounts: MemberAccounts): FileEntry {
-  const { spawn, launch, rateLimit, switchHold, migration, predecessorLabel } = row;
-  if (!spawn && !launch && !rateLimit && !switchHold && !migration && !predecessorLabel) return row;
-  const shown = { ...row, ...accounts.project({ spawn, launch, rateLimit, switchHold, migration }, row.engine) };
-  // This label is an account id.
-  if (predecessorLabel && !accounts.shows(row.engine, predecessorLabel)) delete shown.predecessorLabel;
-  return shown;
-}
 
 /** Explicit fields keep incidental installation metadata out of a member's board. */
 export function workspaceFiles(scope: Scope, source: FilesResponse): FilesResponse {
@@ -25,7 +14,8 @@ export function workspaceFiles(scope: Scope, source: FilesResponse): FilesRespon
     // The payload leaves out hidden, closed and archived records.
     tasks: () => [...source.tasks, ...storedRecords.tasks()], lanes: () => [...source.pipelines, ...storedRecords.lanes()],
   });
-  const files = source.files.filter(row => allowed(row.project)).map(row => memberFile(row, records.accounts(row.project)));
+  const placed = listedConversations(source.files);
+  const files = source.files.filter(row => allowed(row.project)).map(row => records.file(row, placed));
   const paths = new Set(files.map(row => row.path));
   const ids = new Set(files.flatMap(row => row.conversationId ? [row.conversationId] : []));
   const keyed = <T>(rows: Record<string, T> | undefined) => Object.fromEntries(Object.entries(rows ?? {}).filter(([project]) => allowed(project)));
@@ -58,9 +48,9 @@ export function workspaceFiles(scope: Scope, source: FilesResponse): FilesRespon
     pinOverlayPaths: source.pinOverlayPaths?.filter(path => paths.has(path)),
     conversationAliases: Object.fromEntries(Object.entries(source.conversationAliases ?? {}).filter(([, to]) => ids.has(to))),
     launchRoutes: Object.fromEntries(Object.entries(source.launchRoutes ?? {}).filter(([, to]) => ids.has(to))),
-    prototypeReviewNotices: source.prototypeReviewNotices?.filter(row => row.taskId !== null && taskIds.has(row.taskId)),
+    prototypeReviewNotices: source.prototypeReviewNotices?.filter(row => row.taskId !== null && taskIds.has(row.taskId)).map(row => records.answer(row.project, row)),
     // Secret request notices stay on the owner board, even for shared projects.
-    seatDecisions: source.seatDecisions?.filter(row => allowed(row.project)),
+    seatDecisions: source.seatDecisions?.filter(row => allowed(row.project)).map(row => records.answer(row.project, row)),
     systemHealth: {},
     ...(source.readProjection ? { readProjection: source.readProjection } : {}),
   };
@@ -77,7 +67,7 @@ export async function workspaceRuntime(scope: Scope, snapshot: RuntimeSnapshot, 
   scope = latest ?? { ...scope, access: () => "none" };
   const records = workspaceRecordsFor(scope);
   const seen = <T extends { conversationId: string }>(rows: readonly T[]): T[] => rows.filter(row => admitted.has(row.conversationId))
-    .map(row => records.answer(projects.get(row.conversationId), row));
+    .map(row => records.answer(projects.get(row.conversationId), row, { own: [row.conversationId] }));
   return {
     ...snapshot,
     sessions: seen(snapshot.sessions),
@@ -105,7 +95,7 @@ export function workspaceEventReader(scope: Scope | null, resolve: (conversation
     const project = resolve(event.scope.id);
     // A payload may name an account without its engine; the host kind does.
     const engine = /^(?:claude|codex|copilot|antigravity)/.exec(event.producer.kind)?.[0] ?? null;
-    return records.reads(project) ? records.accounts(project).project(event, engine) : null;
+    return records.reads(project) ? records.answer(project, event, { own: [event.scope.id], engine }) : null;
   };
 }
 

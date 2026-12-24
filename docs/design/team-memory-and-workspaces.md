@@ -829,7 +829,17 @@ conversation; an id whose record the lists leave out counts as out of reach.
 A task's assignment is judged by the project of its own conversation
 (`src/lib/team/conversationProjects.ts`), because the lane that put it there may
 since have closed, been archived or gone, and a conversation no record places
-is withheld. The observer tools of the OAuth connection carry the same reader on
+is withheld. The same reader (`conversationReader`) judges every other
+conversation a lane, a task, a board row, a flow, a runtime session or a live
+event names: its creator, an author, a parent, a successor, a source. It knows a
+reference by its value (a conversation id, a transcript path, `spawn:<launch
+id>`, a launch or native session id, alone or inside a composed key), so a
+field added later is judged without being listed. A reference out of reach reads
+as null, and an object that is nothing but the reference is left out, so a row
+whose parent is out of reach draws as a root without the mark of a removed one.
+Text a person or an agent wrote stays as written; a sentence the controller
+composed loses the conversation it names. A member's seat status counts their
+project's running agents and leaves out the installation's total. The observer tools of the OAuth connection carry the same reader on
 their principal and read what waits on the owner from the same sources as the
 panel. A «Готово» row is stored once for the installation with the words, icon
 and picture of whichever task its lane carries. A member's copy

@@ -176,7 +176,7 @@ export async function callObserverTool(name: ObserverToolName, args: Args, princ
       const needsYou = await sources.needsYou(project, text(args.cursor, "cursor", 512), principal.records);
       const heldByOwner = (await sources.tasks())
         .filter((task) => task.project === project && task.status !== "done" && task.hold?.kind === "operator")
-        .map(cardRow);
+        .map((task) => cardRow(readable(task, principal)));
       return { project, needsYou, heldByOwner, heldByOwnerCount: heldByOwner.length };
     }
 

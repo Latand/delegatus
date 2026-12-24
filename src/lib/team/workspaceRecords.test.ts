@@ -9,6 +9,8 @@ import { GET as doneGET, POST as donePOST } from "@/app/api/attention/done/route
 import { POST as needsYouPOST } from "@/app/api/attention/needs-you/route";
 import { GET as attachGET } from "@/app/api/attach-command/route";
 import { POST as migrationPOST } from "@/app/api/conversations/[conversationId]/migration/route";
+import { GET as conversationsGET } from "@/app/api/conversations/route";
+import { GET as filesGET } from "@/app/api/files/route";
 import { GET as imageGET } from "@/app/api/image/route";
 import * as incumbent from "@/app/api/orchestrator/seat/status/incumbent";
 import { GET as cloudTasksGET } from "@/app/api/projects/claude-cloud-tasks/route";
@@ -18,9 +20,11 @@ import { GET as pipelineGET, PATCH as pipelinePATCH } from "@/app/api/pipelines/
 import { GET as pipelinesGET } from "@/app/api/pipelines/route";
 import { GET as seatStatusGET } from "@/app/api/orchestrator/seat/status/route";
 import { GET as seatGET, POST as seatPOST } from "@/app/api/orchestrator/seat/route";
+import { GET as snapshotGET } from "@/app/api/runtime/snapshot/route";
 import { GET as streamGET } from "@/app/api/runtime/stream/route";
 import { PATCH as taskPATCH } from "@/app/api/tasks/[id]/route";
 import { GET as tasksGET } from "@/app/api/tasks/route";
+import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import * as migrationCommand from "@/lib/accounts/migration/conversationCommand";
 import { bindAccountToProject } from "@/lib/accounts/projectBindings";
 import * as attachCommand from "@/lib/agent/attachCommand";
@@ -30,6 +34,7 @@ import type { DoneItemV1 } from "@/lib/done/types";
 import * as lifecycle from "@/lib/lifecycle/journal";
 import { observerPrincipal, productionObserverSources } from "@/lib/mcp/observer/sources";
 import { callObserverTool, type ObserverToolName } from "@/lib/mcp/observer/tools";
+import * as workerCount from "@/lib/orchestrator/workerCount";
 import * as seatCommand from "@/lib/orchestrator/seatCommand";
 import { readOrchestratorSeatStore } from "@/lib/orchestrator/seatStore";
 import { writeStoredSeatRecord } from "@/lib/orchestrator/seatStoreFixture";
@@ -40,7 +45,10 @@ import * as cloudTasks from "@/lib/projects/claudeCloudTasks";
 import * as cloudEnvironments from "@/lib/projects/codexCloudEnvironments";
 import * as runtimeClient from "@/lib/runtime/client";
 import { runtimeScope, type RuntimeEvent, type RuntimeSnapshot } from "@/lib/runtime/contracts";
-import { conversationCatalogSnapshot, replaceConversationCatalog } from "@/lib/scanner/conversationCatalog";
+import { catalogEntryToFileEntry, conversationCatalogSnapshot, replaceConversationCatalog } from "@/lib/scanner/conversationCatalog";
+import { setFilesResponseWorkerRuntimeForTests, shutdownFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
+import { scanRootEntries } from "@/lib/scanner/roots";
+import * as scanCache from "@/lib/scanner/scanCache";
 import { readableAlbumDeps } from "@/lib/taskAlbum/world";
 import type { BoardTask } from "@/lib/tasks/types";
 import { saveTasks } from "@/lib/tasks/store";
@@ -50,7 +58,7 @@ import type { Member } from "./contract";
 import { MEMBER_COOKIE, mintSession } from "./sessions";
 import { resetTeamStoreForTests, teamStore, type TeamStore } from "./store";
 import { workspaceScope } from "./workspaceAccess";
-import { workspaceFiles, workspaceRuntime } from "./workspaceProjection";
+import { workspaceEventReader, workspaceFiles, workspaceRuntime } from "./workspaceProjection";
 import { workspaceRecordsFor } from "./workspaceRecords";
 import { createWorkspace } from "./workspaces";
 
@@ -530,4 +538,295 @@ test("what waits on the owner and the event feed name a listed account and no ot
       }
     } finally { for (const spy of spies) spy.mockRestore(); }
   }
+});
+
+/*
+ * A record of the shared project can name a conversation of another one: who
+ * created a lane, wrote a note or launched a conversation. Each record below is
+ * built twice, naming a conversation of either project in every field that can.
+ */
+const STAMP = "2026-12-24T00:00:00.000Z";
+type Named = { conversationId: string; path: string; launchId: string };
+const said = (named: Named) => [named.conversationId, named.path, named.launchId];
+const actor = (named: Named) => ({ kind: "agent", role: "orchestrator", conversationId: named.conversationId, via: { deputy: named.conversationId } });
+const memberRecords = (rows: { tasks?: BoardTask[]; lanes?: Pipeline[] } = {}) => workspaceRecordsFor(workspaceScope(store, member.id), { tasks: () => rows.tasks ?? [], lanes: () => rows.lanes ?? [] });
+const withoutBeta = (value: unknown, beta: Named, about: string) => { const text = JSON.stringify(value); for (const hidden of said(beta)) expect(text, about).not.toContain(hidden); };
+
+function laneNaming(named: Named): Pipeline {
+  const row = finishedOn("");
+  Object.assign(row, { createdAt: STAMP, updatedAt: STAMP, closedAt: STAMP, workLinks: [] });
+  Object.assign(row.runs[0]!.attempts[0]!, { startedAt: STAMP, completedAt: STAMP });
+  row.runs[0]!.attempts[0]!.usageLimitedAccounts = [];
+  row.runs[0]!.attempts[0]!.accountId = null;
+  Object.assign(row.runs[0]!.attempts[0]!, {
+    conversationId: named.conversationId, agentPath: named.path, launchId: named.launchId,
+    launchedBy: { actor: actor(named), at: STAMP }, report: { seq: 1, at: STAMP, actor: actor(named), summary: "built" },
+    restoreContinuation: { conversationId: named.conversationId, transcriptPath: named.path, clientMessageId: "m" },
+    restartContext: { previousAttempt: 1, transcriptPath: named.path }, startupOwnerWait: { launchId: named.launchId, deadline: STAMP },
+    priorWriterStops: [{ conversationId: named.conversationId, tries: 1, lastAt: STAMP, error: null }],
+    retiredLaunches: [{ launchId: named.launchId, conversationId: named.conversationId, error: "gone", retiredAt: STAMP }],
+    runtimeSwitches: [{ id: "s", actor: actor(named), from: { conversationId: named.conversationId, launchId: named.launchId, sessionId: null, agentPath: named.path } }],
+  });
+  Object.assign(row, {
+    srcPath: named.path, srcConversationId: named.conversationId, srcDeputyConversationId: named.conversationId,
+    conversationSource: { conversationId: named.conversationId, branch: "b", head: "h", capturedAt: STAMP },
+    delivery: { ...row.delivery, journal: [{ at: STAMP, kind: "claim", ownerId: "lane-alpha", epoch: 1, conversationId: named.conversationId, reason: "start" }] },
+    stateDetail: `paused by orchestrator ${named.conversationId} (parallel self ${named.conversationId})`,
+    pause: { reason: "r", actor: actor(named) }, dismissedBy: { kind: "manager", conversationId: named.conversationId, role: null, via: { deputy: named.conversationId } },
+    attentionRoute: { key: "lane:lane-alpha:lane-decision:1", owner: "seat", seat: named.conversationId },
+    remoteAction: { id: "a", action: "takeover", state: "settled", fence: "f", at: STAMP, actor: actor(named), retryReceipt: { launchId: named.launchId, state: "live" } },
+    graphEdits: [{ seq: 1, at: STAMP, actor: actor(named), summary: "edge" }], stageReports: [{ seq: 1, at: STAMP, actor: actor(named), stageId: "build", summary: null }],
+    decisionAnswers: [{ clientRequestId: "c", question: "q", answer: "a", actor: actor(named), at: STAMP }],
+    reviewGrants: [{ stageId: "build", actor: actor(named), at: STAMP }], reviewAcceptances: [{ stageId: "build", actor: actor(named), at: STAMP }],
+  });
+  return row;
+}
+
+function taskNaming(named: Named): BoardTask {
+  return { ...task("task-alpha", "repo-alpha"), createdAt: STAMP, updatedAt: STAMP, status: "done", doneAt: STAMP,
+    note: { text: "what stands now", author: { kind: "orchestrator", conversationId: named.conversationId }, updatedAt: STAMP },
+    summary: { headline: "h", text: "t", author: { kind: "agent", conversationId: named.conversationId }, updatedAt: STAMP },
+    statusBy: { actor: actor(named), from: "inbox", at: STAMP }, progress: { value: 40, setAt: STAMP, by: actor(named) },
+    hold: { kind: "worker", note: "waits", since: STAMP, by: "agent", conversationId: named.conversationId },
+    steps: [{ id: "one", text: "step", state: "open", hold: { kind: "worker", note: "n", since: STAMP, by: "agent", conversationId: named.conversationId } }],
+    dueHistory: { firstAt: STAMP, slips: 1, last: { at: STAMP, from: STAMP, to: STAMP, by: "agent", conversationId: named.conversationId } },
+    origin: { kind: "conversation", key: named.conversationId, refinement: "titled", refinedBy: named.conversationId },
+    source: { path: named.path, ts: null, text: "asked", fingerprint: "f", engine: "claude" },
+    assignments: [{ conversationId: named.conversationId, launchId: named.launchId, path: named.path, panePid: null, state: "delivered", error: null, at: STAMP }],
+    doneAdmissions: said(named).sort(), groupHidden: { at: STAMP, by: "agent", admitted: said(named).sort() } } as unknown as BoardTask;
+}
+
+function rowNaming(named: Named): FileEntry {
+  return { path: path.join(root, "own.jsonl"), conversationId: conversation, project: "repo-alpha", engine: "claude", root: "claude-projects", kind: "session", title: "own", mtime: 1,
+    parent: named.path, parentRemoved: { conversationId: named.conversationId, path: named.path },
+    supersededBy: { conversationId: named.conversationId, path: named.path, at: STAMP, reason: "stage-retry", tailConversationId: named.conversationId, tailPath: named.path },
+    continues: { conversationId: named.conversationId, path: named.path, round: 2 }, predecessorPath: named.path,
+    durableLineage: { kind: "spawn", role: "builder", depth: 1, parentConversationId: named.conversationId, reviewsConversationId: named.conversationId,
+      memberships: [{ kind: "pipeline", containerId: "lane-alpha", role: "builder", slot: "s", stageId: "build", stageOrder: 0, round: 1, parentConversationId: named.conversationId }] },
+    stuckDelivery: { since: STAMP, attempts: 1, state: "held", origin: { kind: "agent", role: "orchestrator", conversationId: named.conversationId } },
+    attentionDismissal: { at: STAMP, by: { kind: "agent", conversationId: named.conversationId, role: null } },
+    attentionRoute: { key: "reason:own", owner: "seat", seat: named.conversationId } } as unknown as FileEntry;
+}
+
+test("a lane names the conversations of readable projects and no other, in every field", () => {
+  const alpha = spawn("repo-alpha"), beta = spawn("repo-beta");
+  const records = memberRecords({ tasks: [task("task-alpha", "repo-alpha")] });
+  const seen = records.lane(laneNaming(beta));
+  withoutBeta(seen, beta, "lane");
+  expect(seen).toMatchObject({ srcPath: null, srcConversationId: null, srcDeputyConversationId: null, stateDetail: "paused by orchestrator" });
+  expect(seen.conversationSource).toBeUndefined();
+  expect(seen.graphEdits![0]!.actor).toMatchObject({ kind: "agent", role: "orchestrator", conversationId: null });
+  expect(records.lane(laneNaming(alpha))).toEqual(laneNaming(alpha));
+  expect(workspaceRecordsFor(workspaceScope(store, owner.id)).lane(laneNaming(beta)).srcPath).toBe(beta.path);
+});
+
+test("a task keeps what was written and names no author, launcher or source out of reach", () => {
+  const alpha = spawn("repo-alpha"), beta = spawn("repo-beta");
+  const seen = memberRecords().task(taskNaming(beta));
+  withoutBeta(seen, beta, "task");
+  expect(seen.note).toMatchObject({ text: "what stands now", author: { kind: "orchestrator", conversationId: null } });
+  expect(seen).toMatchObject({ summary: { headline: "h", author: { kind: "agent" } }, statusBy: { actor: { role: "orchestrator" } }, progress: { value: 40 },
+    hold: { note: "waits" }, dueHistory: { slips: 1, last: { by: "agent" } }, origin: { kind: "conversation", refinement: "titled" }, source: { text: "asked" }, assignments: [] });
+  expect(memberRecords().task(taskNaming(alpha))).toEqual(taskNaming(alpha));
+  const whole = taskNaming(beta);
+  expect(workspaceRecordsFor(workspaceScope(store, owner.id)).task(whole)).toBe(whole);
+});
+
+test("a task names no lane out of reach as its origin, its step or the writer of its summary", () => {
+  const rows = { tasks: [task("task-alpha", "repo-alpha")], lanes: [lane("lane-alpha", "repo-alpha", [], 1), lane("lane-beta", "repo-beta", [], 2)] };
+  const naming = (id: string) => ({ ...rows.tasks[0]!, origin: { kind: "pipeline", key: id, refinement: "titled" }, steps: [{ id: "one", text: "s", state: "open", ref: id }],
+    summary: { headline: "h", text: "t", author: { kind: "stage", pipelineId: id, stageId: "build", attempt: 1, conversationId: null }, updatedAt: at() } }) as unknown as BoardTask;
+  expect(JSON.stringify(memberRecords(rows).task(naming("lane-beta")))).not.toContain("lane-beta");
+  const kept = naming("lane-alpha");
+  expect(memberRecords(rows).task(kept)).toEqual(kept);
+});
+
+test("a board row whose parent is out of reach is a root, with no marker of a removed one", () => {
+  const alpha = spawn("repo-alpha"), beta = spawn("repo-beta");
+  const board = (named: Named) => ({ files: [rowNaming(named)], tasks: [taskNaming(named)], flows: [], workflows: [], pipelines: [laneNaming(named)], projectCatalog: [], systemHealth: {} }) as unknown as FilesResponse;
+  const seen = workspaceFiles(workspaceScope(store, member.id), board(beta));
+  withoutBeta(seen, beta, "board");
+  const row = seen.files[0]!;
+  expect(row).toMatchObject({ path: path.join(root, "own.jsonl"), conversationId: conversation, parent: null, durableLineage: { parentConversationId: null, reviewsConversationId: null, role: "builder" } });
+  for (const gone of ["parentRemoved", "supersededBy", "continues"]) expect(row).not.toHaveProperty(gone);
+  expect(workspaceFiles(workspaceScope(store, member.id), board(alpha)).files).toEqual([rowNaming(alpha)]);
+  const whole = board(beta);
+  expect(workspaceFiles(workspaceScope(store, owner.id), whole)).toBe(whole);
+
+  /* A parent the registry never saw is placed by its own row on the board. */
+  const loose = (project: string) => { const parent = { path: path.join(root, `${project}-loose.jsonl`), project } as FileEntry;
+    return workspaceFiles(workspaceScope(store, member.id), { ...board(alpha), files: [{ path: "/own.jsonl", project: "repo-alpha", parent: parent.path } as FileEntry, parent] }).files[0]!.parent; };
+  expect([loose("repo-alpha"), loose("repo-beta")]).toEqual([path.join(root, "repo-alpha-loose.jsonl"), null]);
+});
+
+/** The value with an unlisted field put into every object of it. */
+function planted(value: unknown, named: Named): unknown {
+  if (Array.isArray(value)) return value.map(item => planted(item, named));
+  if (!value || typeof value !== "object") return value;
+  return { ...Object.fromEntries(Object.entries(value).map(([key, item]) => [key, planted(item, named)])),
+    laterField: named.conversationId, laterPlace: named.path, laterStart: named.launchId, laterSpawn: `spawn:${named.launchId}`, laterKey: `reason:question:${named.conversationId}:1`,
+    laterPlaceKey: `ask:${named.path}`, laterList: [named.conversationId, named.path], laterRows: [{ who: { by: named.conversationId } }], [named.conversationId]: 1 };
+}
+
+test("a reference in a field nobody listed is withheld too, on every record", async () => {
+  const alpha = spawn("repo-alpha"), beta = spawn("repo-beta");
+  const records = memberRecords({ tasks: [task("task-alpha", "repo-alpha")] });
+  const readEvent = workspaceEventReader(workspaceScope(store, member.id), () => "repo-alpha");
+  const session = { conversationId: conversation, sessionKey: { engine: "claude", sessionId: "s" }, accountId: null, recentReceipts: [], attentionIds: [], pendingReconfigure: null };
+  const runtime = async (named: Named) => workspaceRuntime(workspaceScope(store, member.id), { sessions: [{ ...planted(session, named) as object, conversationId: conversation }], attentions: [], recentOperations: [], edges: [], tasks: [], flows: [], workflows: [], deployments: [] } as unknown as RuntimeSnapshot);
+  const surfaces: [string, (named: Named) => unknown][] = [
+    ["lane", named => records.lane(planted(laneNaming(alpha), named) as Pipeline)],
+    ["task", named => records.task(planted(taskNaming(alpha), named) as BoardTask)],
+    ["row", named => records.file(planted(rowNaming(alpha), named) as FileEntry)],
+    ["event", named => readEvent({ ...event(1, "session-status", ""), payload: planted({ session, item: { kind: "x" } }, named) } as RuntimeEvent)],
+    ["session", runtime],
+  ];
+  for (const [name, project] of surfaces) {
+    withoutBeta(await project(beta), beta, name);
+    const kept = JSON.stringify(await project(alpha));
+    for (const part of [`"laterField":"${alpha.conversationId}"`, `"laterPlace":"${alpha.path}"`, `"laterStart":"${alpha.launchId}"`, `"laterKey":"reason:question:${alpha.conversationId}:1"`]) expect(kept, name).toContain(part);
+  }
+});
+
+test("a conversation no record places is withheld, and a tool's name or a file is not one", () => {
+  const records = memberRecords();
+  const unknown = `conversation_${crypto.randomUUID()}`;
+  const row = { path: "/own.jsonl", conversationId: conversation, project: "repo-alpha", engine: "claude", parent: "/gone/nowhere.jsonl", seat: unknown,
+    nativeParentThreadId: crypto.randomUUID(), pendingPermission: { tool: "conversation_messages", requestId: crypto.randomUUID() }, cwd: "/w/project", title: `about ${unknown}` } as unknown as FileEntry;
+  expect(records.file(row)).toEqual({ ...row, parent: null, seat: null, nativeParentThreadId: null } as never);
+});
+
+test("a native thread id is judged by the conversation it belongs to", () => {
+  const thread = (project: string) => { const id = crypto.randomUUID(); const file = path.join(root, `rollout-${id}.jsonl`);
+    return { id, entry: { path: file, root: "codex-sessions", name: id, project, title: id, firstPrompt: "", engine: "codex", kind: "session", fmt: "codex", mtime: 1, size: 1 } }; };
+  const alpha = thread("repo-alpha"), beta = thread("repo-beta");
+  replaceConversationCatalog([alpha.entry, beta.entry] as never);
+  const seen = (id: string) => memberRecords().file({ path: "/own.jsonl", project: "repo-alpha", nativeParentThreadId: id } as FileEntry).nativeParentThreadId;
+  expect([seen(alpha.id), seen(beta.id)]).toEqual([alpha.id, null]);
+});
+
+test("the lane and task routes answer a member without the conversations out of reach, and the owner as stored", async () => {
+  const beta = spawn("repo-beta");
+  const stored = lane("lane-alpha", "repo-alpha", ["task-alpha"], 11);
+  Object.assign(stored, { srcPath: beta.path, srcConversationId: beta.conversationId });
+  savePipelines([stored]);
+  const noted = { ...task("task-alpha", "repo-alpha"), note: { text: "what stands now", author: { kind: "orchestrator", conversationId: beta.conversationId }, updatedAt: at() } } as BoardTask;
+  saveTasks([noted]);
+  saveTasks([noted], path.join(root, "tasks.json"));
+  for (const [name, handler, url, context, body] of [...LANE_READS, ["the tasks", tasksGET, "/api/tasks", undefined, undefined],
+    ["a task edit's answer", taskPATCH, "/api/tasks/task-alpha", atTask, { attachLinks: [LINK] }]] as const) {
+    const seen = await read(await call(handler, member, url, context, body));
+    expect(seen, name).toContain("task-alpha");
+    for (const hidden of said(beta)) expect(seen, name).not.toContain(hidden);
+    expect(await read(await call(handler, owner, url, context, body)), name).toContain(beta.conversationId);
+  }
+});
+
+/** A launched conversation whose transcript a scan finds, a child of `parent` when it names one. */
+function born(project: string, parentConversationId?: string): Named & { row: Record<string, unknown> } {
+  const id = crypto.randomUUID(), home = scanRootEntries().find(([key]) => key === "codex-sessions")![1];
+  const file = path.join(home, "2026/12/23", `rollout-2026-12-23T00-00-00-${id}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify({ type: "user", message: project })}\n`);
+  const begun = agentRegistry().beginSpawnRequest({ engine: "codex", cwd: root, transport: "structured", accountId: null, role: "builder", origin: { kind: "operator" }, explicitProject: project,
+    launchProfile: emptyLaunchProfile({ cwd: root, project, title: project }), ...(parentConversationId ? { parentConversationId } : {}) } as never);
+  if (begun.kind !== "created") throw new Error("the fixture launch was not created");
+  const { launchId, conversationId } = begun.receipt;
+  agentRegistry().completeSpawn(launchId, { key: { engine: "codex", sessionId: id }, artifactPath: file, cwd: root, accountId: null, status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
+  return { conversationId, path: file, launchId, row: { path: file, root: "codex-sessions", name: path.basename(file), project, title: project, firstPrompt: "", engine: "codex", kind: "session", fmt: "codex", mtime: Date.now() / 1000, size: 10 } };
+}
+
+test("the board draws a conversation launched from another project as a root", async () => {
+  // The board's worker opens the registry under its own name.
+  setAgentRegistryForTests(new AgentRegistry(path.join(root, "agent-registry.json")));
+  const beta = born("repo-beta"), first = born("repo-alpha"), child = born("repo-alpha", first.conversationId), stray = born("repo-alpha", beta.conversationId);
+  const every = [beta, first, child, stray];
+  scanCache.resetFilesRouteCacheForTests();
+  scanCache.setFileScanRunnerForTests(async () => ({ files: every.map(({ row }) => catalogEntryToFileEntry(row as never, Date.now())), complete: true, projectCatalog: [] }) as never);
+  setFilesResponseWorkerRuntimeForTests({ launch: { executable: process.execPath, workerPath: path.join(process.cwd(), "src/lib/filesResponse.worker.ts") }, timeoutMs: 30_000 });
+  try {
+    for (const view of ["?view=summary", ""]) {
+      const text = await read(await call(filesGET, member, `/api/files${view}`));
+      for (const hidden of said(beta)) expect(text, view).not.toContain(hidden);
+      const rows = new Map((JSON.parse(text) as FilesResponse).files.map(row => [row.path, row]));
+      expect([...rows.keys()].sort()).toEqual([first.path, child.path, stray.path].sort());
+      expect(rows.get(child.path)).toMatchObject({ parent: first.path, durableLineage: { parentConversationId: first.conversationId } });
+      expect(rows.get(stray.path)).toMatchObject({ parent: null, durableLineage: { parentConversationId: null } });
+      expect(rows.get(stray.path)).not.toHaveProperty("parentRemoved");
+      const whole = (JSON.parse(await read(await call(filesGET, owner, `/api/files${view}`))) as FilesResponse).files.find(row => row.path === stray.path)!;
+      expect(whole).toMatchObject({ parent: beta.path, durableLineage: { parentConversationId: beta.conversationId } });
+    }
+  } finally {
+    scanCache.setFileScanRunnerForTests(null);
+    scanCache.resetFilesRouteCacheForTests();
+    setFilesResponseWorkerRuntimeForTests(null);
+    shutdownFilesResponseWorker("test");
+    for (const row of every) fs.rmSync(row.path, { force: true });
+  }
+}, 60_000);
+
+test("the conversation list names no successor out of reach", async () => {
+  const beta = born("repo-beta"), next = born("repo-alpha"), replaced = born("repo-alpha"), stray = born("repo-alpha");
+  const refreshed = spyOn(scanCache, "refreshFileCatalogMembership").mockResolvedValue(true);
+  try {
+    agentRegistry().recordSupersedence(stray.conversationId as never, beta.conversationId as never);
+    agentRegistry().recordSupersedence(replaced.conversationId as never, next.conversationId as never);
+    replaceConversationCatalog([beta, next, replaced, stray].map(({ row }) => row) as never);
+    const items = async (who: Member) => new Map((JSON.parse(await read(await call(conversationsGET, who, "/api/conversations"))) as { items: FileEntry[] }).items.map(row => [row.path, row]));
+    const seen = await items(member);
+    expect([...seen.keys()].sort()).toEqual([next.path, replaced.path, stray.path].sort());
+    withoutBeta([...seen.values()], beta, "list");
+    expect(seen.get(replaced.path)!.supersededBy).toMatchObject({ conversationId: next.conversationId, path: next.path });
+    expect((await items(owner)).get(stray.path)!.supersededBy).toMatchObject({ conversationId: beta.conversationId, path: beta.path });
+  } finally { refreshed.mockRestore(); for (const row of [beta, next, replaced, stray]) fs.rmSync(row.path, { force: true }); }
+});
+
+test("the runtime snapshot, its stream and a replay name a parent in reach and no other", async () => {
+  const alpha = spawn("repo-alpha"), beta = spawn("repo-beta");
+  const session = (parent: Named) => ({ conversationId: conversation, sessionKey: { engine: "claude", sessionId: "native" }, accountId: null, parentConversationId: parent.conversationId, artifactPath: path.join(root, "just-started.jsonl"),
+    attentionIds: [], recentReceipts: [{ operationId: "op", conversationId: conversation, origin: { kind: "agent", role: "orchestrator", project: "repo-beta", conversationId: parent.conversationId } }] });
+  for (const parent of [alpha, beta]) {
+    const snapshot = { sessions: [session(parent)], attentions: [], recentOperations: [], edges: [], tasks: [], flows: [], workflows: [], deployments: [] };
+    const host = spyOn(runtimeClient, "runtimeHostClient").mockReturnValue({ snapshot: async () => snapshot } as never);
+    try {
+      const seen = JSON.parse(await read(await call(snapshotGET, member, "/api/runtime/snapshot"))) as RuntimeSnapshot;
+      if (parent === beta) withoutBeta(seen, beta, "snapshot");
+      expect(seen.sessions[0]).toMatchObject({ conversationId: conversation, parentConversationId: parent === alpha ? alpha.conversationId : null, artifactPath: path.join(root, "just-started.jsonl"), sessionKey: { sessionId: "native" } });
+      const whole = await read(await call(snapshotGET, owner, "/api/runtime/snapshot"));
+      expect(JSON.parse(whole).sessions).toEqual(snapshot.sessions);
+    } finally { host.mockRestore(); }
+  }
+  /* The stream serves a replay from the journal and what happens live through one reader. */
+  const events = [alpha, beta].map((parent, index) => ({ ...event(index + 1, "session-status", ""), payload: { mark: `event-${index + 1}`, ...session(parent) } })) as RuntimeEvent[];
+  const seen = await streamed(member, events);
+  for (const part of ["event-1", "event-2", `"parentConversationId":"${alpha.conversationId}"`, '"parentConversationId":null']) expect(seen).toContain(part);
+  for (const hidden of said(beta)) expect(seen).not.toContain(hidden);
+  expect(await streamed(owner, events)).toContain(`"parentConversationId":"${beta.conversationId}"`);
+});
+
+test("the seat's status counts the member's project and leaves the installation's total to the owner", async () => {
+  const counts = spyOn(workerCount, "projectWorkerCounts").mockReturnValue({ machine: 4242, byProject: new Map([["repo-alpha", 1], ["repo-beta", 4241]]) } as never);
+  try {
+    const workers = async (who: Member) => (JSON.parse(await read(await call(seatStatusGET, who, "/api/orchestrator/seat/status?project=repo-alpha"))) as { workers: Record<string, unknown> }).workers;
+    const whole = await workers(owner);
+    expect(Object.keys(whole)).toEqual(["running", "runningMachine", "limit", "source", "machine"]);
+    expect(whole).toMatchObject({ running: 1, runningMachine: 4242 });
+    const seen = await workers(member);
+    expect(seen).not.toHaveProperty("runningMachine");
+    expect({ ...seen, runningMachine: 4242 }).toEqual(whole);
+  } finally { counts.mockRestore(); }
+});
+
+test("what the owner holds is listed to an observer without the conversation that wrote it", async () => {
+  const beta = spawn("repo-beta");
+  const held = { ...taskNaming(beta), status: "blocked", doneAt: undefined, doneAdmissions: undefined, hold: { kind: "operator", note: "waits", since: at(), by: "agent" } } as unknown as BoardTask;
+  saveTasks([held]);
+  saveTasks([held], path.join(root, "tasks.json"));
+  const board_ = spyOn(board, "operatorBoardRepresentation").mockResolvedValue({ files: [], tasks: [], pipelines: [] } as never);
+  try {
+    const seen = await observed(member, "list_waiting_on_owner", { project: "repo-alpha" });
+    expect(seen).toContain("what stands now");
+    expect(seen).not.toContain(beta.conversationId);
+    expect(await observed(owner, "list_waiting_on_owner", { project: "repo-alpha" })).toContain(beta.conversationId);
+  } finally { board_.mockRestore(); }
 });

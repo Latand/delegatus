@@ -19,11 +19,11 @@ const RESETS = new Set(["resetsAt", "resetAt", "resetLabel"]);
 /** The name shown for the account beside it. */
 const ACCOUNT_LABEL = /^(?:account|source|target)Label$/;
 /** What an agent or a person wrote. The member may read it as it stands. */
-const AUTHORED = new Set(["report", "verdict", "stageReports", "decisionAnswers", "handoff",
+export const AUTHORED = new Set(["report", "verdict", "stageReports", "decisionAnswers", "handoff",
   // The same in a runtime session, its attentions and its events.
   "request", "item", "liveTurn", "voiceDeliveries", "voiceTranscript"]);
 /** Sentences the controller composes, some of them around an account. */
-const CONTROLLER_TEXT = new Set(["stateDetail", "detail", "parkDetail", "summary", "error", "failure", "reason", "pendingReason", "outcome", "lastFailure", "lastWriterFailure"]);
+export const CONTROLLER_TEXT = new Set(["stateDetail", "detail", "parkDetail", "summary", "error", "failure", "reason", "pendingReason", "outcome", "lastFailure", "lastWriterFailure"]);
 
 const engineOf = (row: Row): string | null => {
   // An answer about one conversation or seat speaks of that one's engine.

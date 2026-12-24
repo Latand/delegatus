@@ -5,7 +5,7 @@ import { pathAllowedWithRoots, scanRootEntries } from "@/lib/scanner/roots";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 
-import { assignmentReader } from "@/lib/team/conversationProjects";
+import { conversationReader } from "@/lib/team/conversationProjects";
 import { restricted, workspaceRecords } from "@/lib/team/workspaceRecords";
 
 import type { TaskAlbumDeps } from "./album";
@@ -53,7 +53,7 @@ export function productionAlbumDeps(): TaskAlbumDeps {
     can be assigned to it; neither is part of what this reader sees. */
 export function readableAlbumDeps(deps: TaskAlbumDeps, reads: (project: string | null | undefined) => boolean): TaskAlbumDeps {
   const { world } = deps;
-  const readable = assignmentReader(reads);
+  const readable = conversationReader(reads).assignment;
   return { ...deps, world: { ...world,
     pipelines: taskId => world.pipelines(taskId).filter(lane => reads(lane.project)),
     task(taskId): BoardTask | null {
