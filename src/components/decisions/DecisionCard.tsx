@@ -16,9 +16,10 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import { normalizePrototypeAnswers } from "@/lib/prototypeReview/questions";
 import type { OperatorDecisionView } from "@/lib/prototypeReview/types";
 
+import { OperatorOnlyMark, TimerChip, TimerRow } from "./AnswerTimer";
 import { AuthorBadge, decisionAuthor } from "./AuthorBadge";
 import { useDecisionOrigin, type DecisionOrigin } from "./decisionOrigin";
-import type { DecisionAnswer } from "./useOperatorDecisions";
+import type { DecisionAnswer, TimerAction } from "./useOperatorDecisions";
 
 /*
  * One operator decision as a form (docs/design/operator-decision-forms.md
@@ -149,8 +150,11 @@ export function DecisionRow({ decision, onOpen }: { decision: OperatorDecisionVi
   const { t } = useLocale();
   const origin = useDecisionOrigin();
   const Mark = decision.questions?.length ? MessageCircleQuestionMark : GalleryHorizontalEnd;
-  return <FoldedDecisionRow id={decision.id} title={decision.title} mark={Mark} wrap={Boolean(decision.decision)} onOpen={onOpen}
+  /* A saved answer's title, and a waiting form's beside its timer chip, wrap whole: on a
+     390 px phone a one-line title would lose the part that names the choice. */
+  return <FoldedDecisionRow id={decision.id} title={decision.title} mark={Mark} wrap={Boolean(decision.decision || decision.timer)} onOpen={onOpen}
     lead={origin ? <OriginLine decision={decision} origin={origin} /> : undefined}>
+    {decision.decision ? null : <TimerChip timer={decision.timer} />}
     {decision.decision ? <span data-decision-delivery={decision.decision.delivery.state} data-decision-delivery-phase={decision.decision.delivery.phase} className="shrink-0 text-caption font-semibold text-warning">{t(decision.decision.delivery.phase === "retired" ? "decisions.state.retired" : decision.decision.delivery.phase === "attention" && decision.decision.delivery.state === "pending" ? "decisions.state.failed" : `decisions.state.${decision.decision.delivery.state}`)}</span> : null}
   </FoldedDecisionRow>;
 }
@@ -175,9 +179,9 @@ export function FoldedDecisionRow({ id, title, mark: Mark, wrap, onOpen, lead, c
       {lead ? (
         <span className="flex min-w-0 flex-1 flex-col gap-1 py-2">
           {lead}
-          <span className={`min-w-0 text-ui font-semibold text-primary ${wrap ? "[overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>
+          <span data-decision-row-title="" className={`min-w-0 text-ui font-semibold text-primary ${wrap ? "[overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>
         </span>
-      ) : <span className={`min-w-0 flex-1 text-ui font-semibold text-primary ${wrap ? "py-2 [overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>}
+      ) : <span data-decision-row-title="" className={`min-w-0 flex-1 text-ui font-semibold text-primary ${wrap ? "py-2 [overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>}
       {children}
       <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden />
     </button>
@@ -214,7 +218,7 @@ export function FoldHeader({ title, frame, row, onCollapse, children }: {
   );
 }
 
-export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, error, onCollapse, withdraw }: {
+export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, error, onCollapse, withdraw, onTimer, timerBusy = false, timerError = null }: {
   decision: OperatorDecisionView;
   /** A column narrower than the card's own design: the title keeps the room
       and the source line goes, the frames draw smaller. */
@@ -228,6 +232,10 @@ export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, 
   onCollapse?: () => void;
   /** «Withdraw form» as the card's own last line; absent where the host offers none. */
   withdraw?: ReactNode;
+  /** The timer row's actions; absent where the host offers none, and the row then reads only. */
+  onTimer?: (action: TimerAction) => void;
+  timerBusy?: boolean;
+  timerError?: string | null;
 }) {
   const { t, locale } = useLocale();
   const origin = useDecisionOrigin();
@@ -285,11 +293,15 @@ export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, 
         <span data-decision-title="" className="min-w-0 [overflow-wrap:anywhere] text-ui font-semibold text-primary" title={decision.title}>{decision.title}</span>
         {narrow || origin ? null : <span data-decision-source="" className="mt-px min-w-0 shrink truncate text-label text-muted">· {source(t, decision)}</span>}
         <span className="flex-1" />
-        <time dateTime={decision.createdAt} className="mt-0.5 shrink-0 text-caption tabular-nums text-muted">{decisionClock(decision.createdAt, locale)}</time>
+        <span className="mt-0.5 flex shrink-0 flex-col items-end">
+          <time dateTime={decision.createdAt} className="text-caption tabular-nums text-muted">{decisionClock(decision.createdAt, locale)}</time>
+          <OperatorOnlyMark timer={decision.timer} />
+        </span>
       </FoldHeader>
       {origin ? <p className="m-0 flex px-3 pt-2"><OriginLine decision={decision} origin={origin} /></p>
         : narrow && decision.taskId !== null ? <p data-decision-source="" className="m-0 px-3 pt-2 text-label text-muted [overflow-wrap:anywhere]">{source(t, decision)}</p> : null}
       {decision.variants.length ? <div className="px-3 pt-3"><Thumbs decision={decision} small={narrow} /></div> : null}
+      <TimerRow decision={decision} busy={timerBusy} error={timerError} onAction={(action) => onTimer?.(action)} />
       {asks ? (
         <div className="flex flex-col gap-3 px-3 pt-3" data-prototype-questions="">
           <DecisionQuestions questions={questions} answers={answers} open={!sending} boxed={false} columns={columns} heading={!asksItsTitle(decision)}

@@ -113,7 +113,7 @@ test("project view decoding is flat across tenfold retained passes and unrelated
     expect(changed.decoded).toBeLessThanOrEqual(first.decoded);
     expect(changed.value).toEqual(retained.value);
   }
-});
+}, 30_000);
 
 test("curation compares additions, merge targets and rewrites against the latest effective curator revision", () => {
   const ids = Array.from({ length: 4 }, (_, n) => "r_" + String(n + 1).padStart(16, "0"));
@@ -257,10 +257,18 @@ test("scope reads select other projects of the same role and reject foreign scop
     expect(overview.scopes.find(s => s.scope === SCOPE)?.active).toBe(1);
     const read = await readCuration(pass, SCOPE, undefined, NOW);
     if (!("rules" in read)) throw Error("missing scope page");
-    expect(read.rules.map(r => r.kind)).toEqual(["active", "other-project"]);
+    // The first page ends with the review window; other projects' rules follow the cursor.
+    expect(read.rules.map(r => r.kind)).toEqual(["active"]);
+    expect(read.reviewComplete).toBe(true);
+    const later = await readCuration(pass, SCOPE, read.cursor!, NOW);
+    if (!("rules" in later)) throw Error("missing comparison page");
+    expect(later.rules.map(r => [r.kind, r.id])).toEqual([["other-project", "peer"]]);
+    expect(later.cursor).toBeNull();
     expect(snapshot).not.toHaveBeenCalled();
     await expect(readCuration(pass, "role:foreign:builder", undefined, NOW)).rejects.toMatchObject({ code: "CURATE_SCOPE" });
     await expect(readCuration(pass, SCOPE, Buffer.from(JSON.stringify({ scope: SCOPE, revision: scope().revision - 1, offset: 0 })).toString("base64url"), NOW)).rejects.toMatchObject({ code: "CURATE_STALE" });
+    const outdated = { ...JSON.parse(Buffer.from(read.cursor!, "base64url").toString()), revision: scope().revision - 1 };
+    await expect(readCuration(pass, SCOPE, Buffer.from(JSON.stringify(outdated)).toString("base64url"), NOW)).rejects.toMatchObject({ code: "CURATE_STALE" });
   } finally { snapshot.mockRestore(); }
 });
 

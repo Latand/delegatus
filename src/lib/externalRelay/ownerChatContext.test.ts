@@ -63,6 +63,15 @@ test("labels the owner's and the assistant's own rows and keeps media-only rows"
   expect(authors).toContainEqual(["row-2", "Counterpart", "[photo]"]);
 });
 
+test("a service event stays in the recent rows with its label and kind, under its visible sender", () => {
+  const { request, owner, history } = guestChat(6);
+  history[1]!.text = "[Gift event]";
+  history[1]!.kind = "service";
+  history[1]!.service = { kind: "gift", actor: history[1]!.author.key, raw_type: "gift" };
+  const rows = ownerChatContext(request, owner)!.recent;
+  expect(rows).toContainEqual({ message_id: "row-1", author: "Counterpart", text: '[Gift event] {"kind":"gift","raw_type":"gift"}' });
+});
+
 test("a reply to a message outside the rows keeps its quoted part, marked by where it came from", () => {
   const quoted = guestChat(2, { reply_to: "missing", quote: { text: "the quoted part" } });
   expect(ownerChatContext(quoted.request, quoted.owner)!.reply_to).toEqual(

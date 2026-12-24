@@ -273,6 +273,8 @@ export interface CommandResult {
   receipt?: RuntimeReceipt;
   status?: number;
   error?: string;
+  /** The route's machine code for a refusal, when it sent one. */
+  code?: string;
   /** The route's own three-valued classification of this command's fate
       (#1593), when it published one. `refused` means the route turned the
       message away above the delivery attempt — nothing journaled, no operation
@@ -325,6 +327,7 @@ async function postCommand(url: string, body: unknown): Promise<CommandResult> {
       ...(res.ok && json.held === true ? { held: true as const } : {}),
       ...(delivery ? { delivery } : {}),
       ...(!res.ok ? { error: typeof json.error === "string" ? json.error : undefined } : {}),
+      ...(!res.ok && typeof json.code === "string" ? { code: json.code } : {}),
     };
   } catch {
     return { ok: false, error: "network" };
@@ -517,8 +520,17 @@ export function injectRuntimeContext(options: InjectOptions): Promise<CommandRes
   });
 }
 
-export async function interruptRuntime(conversationId: string, operationId: string): Promise<CommandResult> {
-  let result = await postCommand("/api/conversation-host", { conversationId, action: "interrupt", operationId });
+/** True when an interrupt bound to a turn found another turn running, at
+    admission or when the queue reached it: nothing was stopped. */
+export function interruptFoundTurnMoved(result: CommandResult): boolean {
+  return !result.ok && (result.code === "stale-turn" || result.receipt?.reason === "stale-turn");
+}
+
+/** Stop the conversation's running turn. With `turnId`, only that turn: the
+    server refuses the interrupt once another turn runs (`interruptFoundTurnMoved`). */
+export async function interruptRuntime(conversationId: string, operationId: string, turnId?: string): Promise<CommandResult> {
+  let result = await postCommand("/api/conversation-host", { conversationId, action: "interrupt", operationId,
+    ...(turnId !== undefined ? { turnId } : {}) });
   if (!result.ok) return result;
   // Composer callers keep their pending affordance until the control settles.
   // Read the original operation only; never resend after a lost answer.
