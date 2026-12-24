@@ -58,7 +58,10 @@ and merging therefore have their own guard in `apply.ts`:
   scope, the same authority (two operator words or two lessons) and the same end
   (`CURATE_REPLACES`, `CURATE_TEMPORARY`).
 - A temporary rule never merges into a standing one, and a standing rule never
-  leaves as the duplicate of a temporary one (`CURATE_TEMPORARY`).
+  leaves as the duplicate of a temporary one (`CURATE_TEMPORARY`). A covered rule
+  is never archived for room.
+- A rule leaves as a duplicate only of one that all its readers also read
+  (`CURATE_NARROWS`): never for another project's rule or a narrower one.
 - An operator's rule is never moved, and never merged into another level
   (`CURATE_WIDENS`). The pair stays, and the seat asks the operator. Their yes is
   saved with `rewrite` and `operatorQuote`.

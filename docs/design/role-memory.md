@@ -57,14 +57,18 @@ A rule the operator holds (accepted on a form, returned to the list, spoken in a
 message, or already replaced on their word) yields only to their own word: in
 their own conversation, or through the project seat with a verified
 `operatorQuote`. The words must be newer than the rule
-(`OPERATOR_WORD_OLDER`). An agent's lesson is refused.
+(`OPERATOR_WORD_OLDER`). An agent's lesson is refused. In the operator's own
+conversation a replacement, a rewrite and a lesson with `correction:true` are
+always their word, whatever rule stood there before. A plain lesson there stays
+a lesson, because the agent also leaves its own practices.
 
 **End dates.** `lesson.until` gives a rule an end. With `replaces`, the older
 rule stays active and is listed in `covers`; a start leaves it out until the end
 and delivers it again afterwards. Nothing is written when the time comes. An
 exception that replaces another also covers what that one covered, so the standing
 rule waits for the later end; an operator's rule among them still needs the
-operator's newer word.
+operator's newer word. The emergency size limit never archives a rule that an
+unexpired one covers, from any scope, and archives rules past their end first.
 
 **Dates.** A delivered line reads `- [id] YYYY-MM-DD text`, with `*` after the
 date for the operator's own word and the end in brackets for a temporary rule.
@@ -76,7 +80,7 @@ texts as before, so the upgrade makes no rule leave.
 
 **A resumed attempt** keeps its first text. When a rule in it has since been
 replaced or covered, or an exception in it has ended, one added line names that
-rule and the one that holds now. The frozen selection and its receipt do not change.
+rule and the one that holds now, when that one stands at a level the attempt reads. The frozen selection and its receipt do not change.
 When a rule was deleted, or the block has to be cut or loses its swarm rules, the
 remaining lines and notices stay exactly as first given, without a date where
 they had none.

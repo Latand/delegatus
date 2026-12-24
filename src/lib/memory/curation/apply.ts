@@ -359,6 +359,14 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         if (item.reason === "contradicted" && !!newer !== !!older) refuse("CURATE_REPLACES", "a start already says the operator's word stands above a lesson; keep both and record the pair with conflict");
         if ((item.reason === "contradicted" || item.reason === "duplicate") && counterpart.expiresAt !== standing.expiresAt) refuse("CURATE_TEMPORARY", "a temporary rule never takes the place of one that ends at another time; let it cover the standing rule with temporary");
       }
+      // A rule leaves as a copy only when each of its readers also reads the
+      // other one. An earlier archive keeps the counterpart it was given.
+      if (item.reason === "duplicate" && counterpart?.kind === "rule" && (standing.state === "active" || standing.reason !== "duplicate" || against !== standing.against)
+        && !reaches(canonicalScope(counterpart.scope), canonicalScope(standing.scope))) {
+        refuse("CURATE_NARROWS", "a rule leaves as a duplicate only of one that all its readers also read; a rule of another project or of a narrower level never takes its place");
+      }
+      // An exception ends; the standing rule it covers has to be there then.
+      if (item.reason === "budget" && standing.state === "active") requireUncovered(item.id);
       const rule = dispose(item.id, !yields); if (!yields) requireCuratorEdit(rule);
       if (moved.has(item.id) || mergedTargets.has(item.id) || !reasons.includes(item.reason)) refuse("CURATE_PARTITION", "archive needs one valid disposition");
       note(item.note);

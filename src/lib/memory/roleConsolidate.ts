@@ -261,11 +261,15 @@ export function pendingCorrection(rule: RoleMemoryRule): boolean {
 export interface RetentionPolicy {
   canCurate: boolean;
   evidence: (rules: readonly RoleMemoryRule[]) => ReadonlyMap<string, { tasks: number; applied: number; lastAppliedAt?: string }>;
+  /** Active rules of other scopes that hold a rule back: an exception can move. */
+  holders?: () => readonly RoleMemoryRule[];
 }
 
 /** Only unavailable curation permits emergency eviction beyond 125% of target.
-    Pending operator corrections stay active until the curator reviews them. */
-export function retainRules(rules: readonly RoleMemoryRule[], at: string, protectedIds: ReadonlySet<string> = new Set(), bound = ROLE_MEMORY_BOUND, policy?: RetentionPolicy): Pick<AppendOutcome, "active" | "changed" | "archived"> {
+    Pending operator corrections stay active until the curator reviews them. A
+    rule another one holds back has to be here when that ends, so it stays; a
+    rule past its own end is delivered to nobody and leaves first. */
+export function retainRules(rules: readonly RoleMemoryRule[], at: string, protectedIds: ReadonlySet<string> = new Set(), bound = ROLE_MEMORY_BOUND, policy?: RetentionPolicy, lookup: RuleLookup = () => undefined): Pick<AppendOutcome, "active" | "changed" | "archived"> {
   const active = leavingOrder(rules);
   const changed: RoleMemoryRule[] = [];
   const archived: string[] = [];
@@ -274,9 +278,12 @@ export function retainRules(rules: readonly RoleMemoryRule[], at: string, protec
   const evidence = policy?.evidence(active);
   const newest = active.reduce((latest, rule) => rule.createdAt > latest.createdAt
     || rule.createdAt === latest.createdAt && rule.id > latest.id ? rule : latest, active[0]);
-  const candidates = active.filter(rule => rule.id !== newest?.id && !protectedIds.has(rule.id) && !operatorHeld(rule) && !pendingCorrection(rule)).sort((a, b) => {
+  const held = new Set([...active, ...(policy?.holders?.() ?? [])].flatMap(rule => heldBack(rule, at)).map(id => mergeSurvivor(id, lookup)?.id ?? id));
+  const candidates = active.filter(rule => !protectedIds.has(rule.id) && !held.has(rule.id)
+    && (ruleExpired(rule, at) || rule.id !== newest?.id && !operatorHeld(rule) && !pendingCorrection(rule))).sort((a, b) => {
     const left = evidence?.get(a.id), right = evidence?.get(b.id);
-    return (left?.tasks ?? 0) - (right?.tasks ?? 0)
+    return Number(ruleExpired(b, at)) - Number(ruleExpired(a, at))
+      || (left?.tasks ?? 0) - (right?.tasks ?? 0)
       || (left?.applied ?? 0) - (right?.applied ?? 0)
       || (left?.lastAppliedAt ?? a.createdAt).localeCompare(right?.lastAppliedAt ?? b.createdAt) || a.id.localeCompare(b.id);
   });
@@ -290,7 +297,7 @@ export function retainRules(rules: readonly RoleMemoryRule[], at: string, protec
   return { active, changed, archived };
 }
 
-export function appendRule(active: readonly RoleMemoryRule[], incoming: RoleMemoryRule, at: string, bound = ROLE_MEMORY_BOUND, policy?: RetentionPolicy): AppendOutcome {
+export function appendRule(active: readonly RoleMemoryRule[], incoming: RoleMemoryRule, at: string, bound = ROLE_MEMORY_BOUND, policy?: RetentionPolicy, lookup?: RuleLookup): AppendOutcome {
   const next = leavingOrder(active);
   const changed: RoleMemoryRule[] = [];
   const added: string[] = [];
@@ -310,7 +317,8 @@ export function appendRule(active: readonly RoleMemoryRule[], incoming: RoleMemo
     changed.push(incoming);
     added.push(incoming.id);
   }
-  const retained = retainRules(next, at, new Set([duplicate?.id ?? incoming.id]), bound, policy);
+  // A repeated text hands its cover to the rule it merges into after this.
+  const retained = retainRules(next, at, new Set([duplicate?.id ?? incoming.id, ...heldBack(incoming, at)]), bound, policy, lookup);
   return { active: retained.active, changed: [...changed, ...retained.changed], added, merged, archived: retained.archived };
 }
 

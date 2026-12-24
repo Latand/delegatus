@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { initializeStateCollectionsAsync, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
 import { frozenBlock, renderLearnedRulesSelection } from "./roleRender";
-import { roleMemoryCollection, type learnedRulesSnapshot } from "./roleStore";
+import { canonicalScope, roleMemoryCollection, type learnedRulesSnapshot } from "./roleStore";
 import { heldBack, mergeSurvivor, ruleExpired } from "./roleConsolidate";
 import { scopeMembershipRows } from "./roleViewSource";
 import type { MemoryEngineStart } from "./deliveryLedger";
@@ -128,7 +128,8 @@ function successorOf(id: string, now: string, exceptions: ReadonlyMap<string, st
     for (; exceptions.has(key) && !seen.has(key); key = exceptions.get(key)!) seen.add(key);
     return key;
   };
-  if (delivered?.kind === "rule" && delivered.state === "active") {
+  // An ended exception may since have left the list; its standing rule is back.
+  if (delivered?.kind === "rule" && (delivered.state === "active" || delivered.state === "archived" && delivered.reason !== "contradicted" && ruleExpired(delivered, now))) {
     if (exceptions.has(id)) return holding(id);
     const standing = ruleExpired(delivered, now) ? (delivered.covers ?? []).map(key => mergeSurvivor(key, lookup)).find(row => row?.state === "active" && !ruleExpired(row, now)) : undefined;
     return standing ? holding(standing.id) : null;
@@ -151,7 +152,12 @@ function replacedNotice(scopes: readonly string[], entries: RoleMemorySelection[
     const row = store?.get(`r:${id}`);
     if (row?.kind === "rule" && row.state === "active") for (const covered of heldBack(row, now)) exceptions.set(covered, id);
   }
-  const pairs = [...new Set(entries.map(([, id]) => id))].flatMap(id => { const successor = successorOf(id, now, exceptions); return successor ? [`${id} by ${successor}`] : []; });
+  // An old archive can name a rule that this attempt's levels never read.
+  const own = new Set(scopes.map(canonicalScope));
+  const pairs = [...new Set(entries.map(([, id]) => id))].flatMap(id => {
+    const successor = successorOf(id, now, exceptions), row = successor ? store?.get(`r:${successor}`) : undefined;
+    return row?.kind === "rule" && own.has(canonicalScope(row.scope)) ? [`${id} by ${successor}`] : [];
+  });
   return pairs.length ? `\n\nReplaced since these rules were first given: ${pairs.join("; ")}. Follow the successor, and read it with search_memory by its id.` : "";
 }
 

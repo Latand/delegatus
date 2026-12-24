@@ -6,6 +6,8 @@ import { memoryDeliveries, type MemoryEngineStart } from "./deliveryLedger";
 import { chooseSource } from "./fixtures/source";
 import { learnedRulesForLaunchProfile } from "./roleLaunch";
 import { memorySelection, prepareRoleSelection, roleSelectionCollection, selectionCandidate } from "./roleSelection";
+import { applyCuration } from "./curation/apply";
+import { claimPass } from "./curation/store";
 import { updatePreferences } from "@/lib/telemetry/store";
 import { swarmRulesForRole } from "./swarmPack";
 import { leaveCorrectionForRole, leaveLessonForConversation, leaveLessonForOperator, leaveLessonForSeat, type LessonAnswerArgs } from "./roleStage";
@@ -126,6 +128,39 @@ test("the operator's own conversation replaces the operator's rule directly", ()
   expect(given()).toEqual([saved.id]);
   expect(rule(saved.id).operatorWord).toEqual({ at: day(1) });
   expect(refusal(() => agent({ rule: OLDER, replaces: saved.id }, day(2)))).toMatchObject({ code: "RULE_OPERATOR_DECISION" });
+});
+
+test.each([
+  ["a replacement", (older: string) => operator(answer({ rule: NEWER, replaces: older }), day(1)).id],
+  ["an exception", (older: string) => operator(answer({ rule: NEWER, replaces: older, until: day(9) }), day(1)).id],
+  ["a link to a saved lesson", (older: string) => operator({ replace: { id: operator(answer({ rule: NEWER }), day(0)).id, replaces: older } }, day(1)).id],
+  ["a rewrite", (older: string) => operator({ rewrite: { id: older, rule: NEWER, why } }, day(1)).id],
+  ["a correction", () => operator({ correction: true, ...answer({ rule: NEWER }) }, day(1)).id],
+  ["a correction that repeats an agent's lesson", () => { const held = agent({ rule: NEWER }).id; expect(operator({ correction: true, ...answer({ rule: NEWER }) }, day(1)).mergedInto).toBe(held); return held; }],
+])("%s in the operator's own conversation is the operator's word, whatever stood there before", (_name, say) => {
+  chooseSource("active");
+  const id = say(agent({ rule: OLDER }).id), revision = roleMemoryCollection()!.revision();
+  expect(start().block).toContain(`- [${id}] ${date(1)}* ${NEWER}`);
+  expect(refusal(() => agent({ rule: UNRELATED, replaces: id }, day(2)))).toMatchObject({ code: "RULE_OPERATOR_DECISION" });
+  expect(refusal(() => seat({ rewrite: { id, rule: UNRELATED, why } }, day(2)))).toMatchObject({ code: "RULE_OPERATOR_DECISION" });
+  const pass = claimPass({ project: PROJECT, repoDir: root, now: START + 2 * DAY })!;
+  const scopes = pass.scopes.map(scope => { const held = roleMemoryCollection()!.get(`s:${scope}`); return { scope, revision: held?.kind === "scope" ? held.revision : 0, order: held?.kind === "scope" ? held.active : [] }; });
+  const note = "Read beside the other rules.", without = scopes.map(item => ({ ...item, order: item.order.filter(row => row !== id) }));
+  const moved = without.map(item => item.scope === "machine" ? { ...item, order: [...item.order, id] } : item);
+  for (const edit of [{ scopes, rewrite: [{ id, rule: UNRELATED, note }] }, { scopes: without, archive: [{ id, reason: "stale" as const, note }] }, { scopes: moved, move: [{ id, to: "machine", note }] }]) {
+    expect(refusal(() => applyCuration(pass, edit, day(2)))).toMatchObject({ code: "CURATE_DECISION" });
+  }
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+});
+
+test("a plain lesson from the operator's conversation stays a lesson, and taking a rewrite back takes the mark", () => {
+  chooseSource("active");
+  const plain = operator(answer({ rule: UNRELATED }), day(0)).id, own = agent({ rule: OLDER }).id;
+  expect(start().block).toContain(`- [${plain}] ${date(0)} ${UNRELATED}`);
+  const rewritten = operator({ rewrite: { id: own, rule: NEWER, why } }, day(1));
+  revertRule(rewritten.version!, day(2));
+  expect(start().block).toContain(`- [${own}] ${date(0)} ${OLDER}`);
+  expect(agent({ rule: NEWER, replaces: plain }, day(3)).replaced).toBe(plain);
 });
 
 test("a newer rule that names no older one cancels nothing", () => {
@@ -343,6 +378,20 @@ test("a resumed attempt learns of an exception, and of the standing rule once th
   const ended = (await learnedRulesForLaunchProfile(profile, attempt(2)))!;
   expect(ended.startsWith(during)).toBe(true);
   expect(ended).toContain(`${saved.id} by ${older}`);
+  // The ended exception may leave the list for room; the notice stays.
+  roleMemoryCollection()!.boundedPatch(1, tx => { tx.put({ ...rule(saved.id), state: "archived", reason: "budget" }); });
+  expect(await learnedRulesForLaunchProfile(profile, attempt(2))).toBe(ended);
+});
+
+test("a resumed attempt is told of a successor only when it stands at one of its own levels", async () => {
+  const older = agent({ rule: OLDER }).id;
+  const first = (await learnedRulesForLaunchProfile(profile, attempt()))!;
+  const foreign = agent({ scope: "role", role: "maintainer", rule: NEWER }, day(1)).id, wide = agent({ scope: "machine", rule: NEWER }, day(1)).id;
+  const against = (id: string) => roleMemoryCollection()!.boundedPatch(1, tx => { tx.put({ ...rule(older), state: "archived", reason: "contradicted", against: id }); });
+  against(foreign);
+  expect(await learnedRulesForLaunchProfile(profile, attempt())).toBe(first);
+  against(wide);
+  expect(await learnedRulesForLaunchProfile(profile, attempt())).toContain(`${older} by ${wide}`);
 });
 
 /** The rule lines of a block, by id. */

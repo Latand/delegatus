@@ -4,11 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { insertSeatRound } from "@/lib/prototypeReview/seatRounds";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
-import { retainRules } from "../roleConsolidate";
+import { retainRules, scopeChars } from "../roleConsolidate";
 import { memoryProblemSignals } from "../roleProblems";
-import { leaveLessonForSeat } from "../roleStage";
-import { learnedRulesSnapshot, projectScope, projectView, restoreRule, roleMemoryCollection, roleScope } from "../roleStore";
-import type { RoleMemoryRule } from "../roleTypes";
+import { leaveCorrectionForRole, leaveLessonForSeat } from "../roleStage";
+import { learnedRulesSnapshot, projectScope, projectView, restoreRule, revertRule, roleMemoryCollection, roleScope } from "../roleStore";
+import { ROLE_MEMORY_BOUND, type RoleMemoryRule } from "../roleTypes";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
 import { claimPass, curationCollection, patchPass, readPass } from "./store";
 
@@ -402,4 +402,125 @@ test("rules of two projects never merge, and an unconnected pair is left as it i
   both.scopes.push({ scope: projectScope(OTHER), revision: 1, order: [] });
   expect(refusal(() => applyCuration(p, both, at(1)))).toMatchObject({ code: "CURATE_PROJECTS" });
   expect(rule(theirs)).toMatchObject({ state: "active", rule: REHEARSAL });
+});
+
+/** Lessons that fill a scope past the emergency ceiling. */
+const crowd = (said: number) => Array.from({ length: Math.ceil(ROLE_MEMORY_BOUND * 1.25 / 280) }, (_, n) => lesson(`Check sample ${n} ${"\u754c".repeat(270)}`, said));
+const agent = (lesson: object, now: string) => leaveCorrectionForRole({ project: PROJECT, conversationId: "fixture-builder", roleId: "builder" }, { correction: true, lesson: { scope: "project", why, ...lesson } }, now).left[0]!;
+
+test.each(["project", "machine"])("in a full scope without curation a standing rule outlives its exception held at the %s level", level => {
+  // The oldest rule with no evidence behind it: the next one to leave for room.
+  const standing = lesson(ALWAYS, -9), restored = lesson(RELEASE, -8);
+  const other = lesson(REHEARSAL, 9);
+  // A live pass: nobody else can curate, so only eviction makes room.
+  const p = pass(), until = day(12);
+  const exception = agent({ rule: NEVER, replaces: standing, until }, at(1));
+  expect(exception).toMatchObject({ covers: standing, archived: [] });
+  roleMemoryCollection()!.boundedPatch(8, tx => {
+    // Reviewed, so that the exception has no protection of its own.
+    tx.put({ ...rule(exception.id), scope: level === "machine" ? "machine" : SCOPE, curatedAt: at(2) });
+    tx.put({ ...rule(restored), state: "archived", reason: "stale" });
+    const held = tx.get(`s:${SCOPE}`);
+    if (held?.kind !== "scope") throw Error("missing scope");
+    tx.put({ ...held, active: held.active.filter(id => id !== restored && (level === "project" || id !== exception.id)) });
+    if (level === "machine") tx.put({ kind: "scope", scope: "machine", revision: 1, active: [exception.id], history: [] });
+  });
+  const filler = crowd(-1);
+  const stays = (left: string[]) => {
+    expect(left.length).toBeGreaterThan(0);
+    expect(rule(standing)).toMatchObject({ state: "active", rule: ALWAYS });
+    expect(given(day(11))).toContain(exception.id);
+    expect(given(day(11))).not.toContain(standing);
+  };
+  const gone = () => filler.filter(id => rule(id).state === "archived");
+  const added = agent({ rule: "Name the reader of every finished report in its first line." }, at(3));
+  stays(added.archived);
+  /** Puts one evicted filler back, so that the next write overflows again. */
+  const refill = () => {
+    const [id] = gone();
+    roleMemoryCollection()!.boundedPatch(8, tx => {
+      const held = tx.get(`s:${SCOPE}`);
+      if (held?.kind !== "scope") throw Error("missing scope");
+      tx.put({ ...held, active: [...held.active, id] });
+      tx.put({ ...rule(id), state: "active", reason: undefined });
+    });
+    return gone();
+  };
+  const evicted = (write: () => unknown) => { const before = refill(); write(); stays(gone().filter(id => !before.includes(id))); };
+  const seat = { project: PROJECT, conversationId: "fixture-seat" };
+  let version = "";
+  evicted(() => { version = leaveLessonForSeat(seat, { rewrite: { id: other, rule: `${REHEARSAL} Say so in the report.`, why } }, at(4)).left[0]!.version!; });
+  evicted(() => revertRule(version, at(5)));
+  evicted(() => restoreRule(restored, at(6)));
+  expect(given(day(12))).toContain(standing);
+  expect(given(day(12))).not.toContain(exception.id);
+  // The ended exception goes first, before any standing lesson.
+  if (level === "project") {
+    const held = roleMemoryCollection()!.get(`s:${SCOPE}`);
+    const room = ROLE_MEMORY_BOUND * 1.25 - scopeChars(held?.kind === "scope" ? held.active.map(rule) : []);
+    // Fill up to the ceiling, so that the next short lesson needs one short rule to leave.
+    if (room > 60) lesson("x".repeat(room - 24), 9);
+    expect(agent({ rule: "Put the exact numbers of a finished report into its table." }, day(13)).archived).toEqual([exception.id]);
+    expect(rule(exception.id)).toMatchObject({ state: "archived", reason: "budget" });
+    expect(given(day(14))).toContain(standing);
+  }
+  patchPass(p.id, { state: "succeeded", endedAt: day(14) });
+});
+
+test("a repeated text that takes over a cover keeps the standing rule in that same write", () => {
+  const standing = lesson(ALWAYS, -9), until = day(14), held = put(NEVER, -8, { expiresAt: until, curatedAt: day(-8) });
+  crowd(-1); pass();
+  const repeated = agent({ rule: NEVER, replaces: standing, until }, at(1));
+  expect(repeated.mergedInto).toBe(held);
+  expect(repeated.archived.length).toBeGreaterThan(0);
+  expect(rule(held).covers).toEqual([standing]);
+  expect(rule(standing).state).toBe("active");
+  expect(given(day(14))).toContain(standing);
+});
+
+test("the curator cannot archive a covered rule for room", () => {
+  const standing = lesson(ALWAYS, 0), passing = put(NEVER, 4, { expiresAt: day(14), covers: [] });
+  const p = pass();
+  applyCuration(p, plan({ temporary: [{ id: passing, until: day(14), covers: [standing], note }] }, [standing, passing]), at(1));
+  expect(refusal(() => applyCuration(p, plan({ archive: [{ id: standing, reason: "budget", note }] }, [passing]), at(2)))).toMatchObject({ code: "CURATE_TEMPORARY" });
+  expect(rule(standing).state).toBe("active");
+});
+
+test("a rule leaves as a duplicate only of one that all its readers also read", () => {
+  const theirs = projectScope(OTHER), role = roleScope(PROJECT, "builder"), all = [SCOPE, theirs, role, "machine"];
+  const mine = lesson(ALWAYS, 0), foreign = lesson("Send each finished report to the project channel.", 2, theirs);
+  const copy = lesson("Send finished reports to the channel of this project.", 3, role), wide = lesson("Send a finished report to the channel of its project.", 4, "machine");
+  const own = pass();
+  curationCollection()!.boundedPatch(1, tx => tx.put({ ...own, scopes: all }));
+  const p = readPass(own.id)!;
+  const active = () => all.map(scope => { const held = roleMemoryCollection()!.get(`s:${scope}`); return held?.kind === "scope" ? held : { scope, revision: 0, active: [] as string[] }; });
+  const call = (id: string, against: string, edits: Partial<CurationApply> = { archive: [{ id, reason: "duplicate", against, note }] }) =>
+    ({ ...edits, scopes: active().map(held => ({ scope: held.scope, revision: held.revision, order: held.active.filter(row => row !== id) })) }) as CurationApply;
+  const revision = roleMemoryCollection()!.revision(), rows = roleMemoryCollection()!.snapshot();
+  // Another project's rule, a narrower one, and the machine's rule for a project's.
+  for (const [id, against] of [[foreign, mine], [mine, copy], [wide, mine]] as const) {
+    expect(refusal(() => applyCuration(p, call(id, against), at(1)))).toMatchObject({ code: "CURATE_NARROWS" });
+  }
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+  expect(roleMemoryCollection()!.snapshot()).toEqual(rows);
+
+  applyCuration(p, call(copy, mine), at(2));
+  applyCuration(p, call(mine, wide), at(3));
+  expect(rule(copy)).toMatchObject({ state: "archived", reason: "duplicate", against: mine });
+  expect(given()).toEqual([wide]);
+  // A review of an archive may not record what the archive itself could not.
+  const spare = lesson(REHEARSAL, 5), odd = lesson(RELEASE, 5);
+  roleMemoryCollection()!.boundedPatch(8, tx => {
+    for (const [id, fields] of [[spare, { reason: "budget" }], [odd, { reason: "duplicate", against: foreign }]] as const) tx.put({ ...rule(id), state: "archived", ...fields });
+    const held = tx.get(`s:${SCOPE}`);
+    if (held?.kind === "scope") tx.put({ ...held, active: [] });
+  });
+  const review = (id: string, against: string) => call("", "", { reviewArchive: [{ id, reason: "duplicate", against, note }] });
+  expect(refusal(() => applyCuration(p, review(spare, foreign), at(4)))).toMatchObject({ code: "CURATE_NARROWS" });
+  applyCuration(p, review(spare, wide), at(5));
+  expect(rule(spare)).toMatchObject({ reason: "duplicate", against: wide });
+  // One recorded before this check stays as it was.
+  const before = rule(odd);
+  applyCuration(p, review(odd, foreign), at(6));
+  expect(rule(odd)).toMatchObject({ state: "archived", reason: "duplicate", against: before.against! });
 });

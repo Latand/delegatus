@@ -81,6 +81,8 @@ function retentionPolicy(project: string, scopes: readonly string[]) {
     forScope: (scope: string) => ({
       get canCurate() { return available.get(scope) === true && !passIsLive(machinePassAuthority()); },
       evidence,
+      holders: () => (roleMemoryCollection()?.snapshot() ?? []).filter((row): row is RoleMemoryRule => row.kind === "rule" && row.state === "active" && !row.versionOf
+        && !!(row.covers || row.holdsOver) && canonicalScope(row.scope) !== scope),
     }),
   };
 }
@@ -221,7 +223,7 @@ export function joinMovedScopes(now = new Date().toISOString(), scopeKeys: () =>
         tx.put({ ...rule, state: "merged", reason: "duplicate", mergedInto: earlier.id, mergedAt: now, changedAt: now });
         merged.push({ from: rule.id, into: earlier.id });
       }
-      const retained = retainWithPolicy(joined, now, new Set(joined.length ? [joined.reduce((latest, rule) => rule.changedAt > latest.changedAt ? rule : latest).id] : []), ROLE_MEMORY_BOUND, policies.get(from));
+      const retained = retainWithPolicy(joined, now, new Set(joined.length ? [joined.reduce((latest, rule) => rule.changedAt > latest.changedAt ? rule : latest).id] : []), ROLE_MEMORY_BOUND, policies.get(from), id => tx.get(`r:${id}`));
       for (const changed of retained.changed) tx.put(changed);
       const archived = retained.archived;
       const revision = Math.max(current.revision, source.revision) + 1;
@@ -446,11 +448,12 @@ export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text
     ? text.wordingRevision ?? (text.revisedBy?.by === "agent" ? text.revisedBy : undefined)
     : revisedBy;
   // The operator's word travels with the text it asked for: an amendment on a
-  // newer word carries that word, and a return to an earlier text its own.
+  // newer word carries that word, a rewrite in their own conversation is one,
+  // and a return to an earlier text carries its own.
   const quote = revisedBy.operatorQuote;
   const operatorWord = revisedBy.revertedTo ? text.operatorWord
     : quote ? { at: quote.at, quote }
-    : revisedBy.by === "operator" && revisedBy.source && operatorHeld(current) ? { at: revisedBy.at } : current.operatorWord;
+    : revisedBy.by === "operator" && revisedBy.source ? { at: revisedBy.at } : current.operatorWord;
   const { operatorWord: replacedWord, ...unworded } = current;
   void replacedWord;
   const updated: RoleMemoryRule = { ...unworded, ...(operatorWord ? { operatorWord } : {}), rule: text.rule, why: text.why, hints: text.hints, changedAt: revisedBy.at,
@@ -551,13 +554,12 @@ function replaceOlder(tx: RuleTransaction, held: RoleMemoryScopeRow, successor: 
   // operator's word is needed for each of those rules.
   const lookup = (id: string) => tx.get(`r:${id}`);
   const out = successor.expiresAt ? coveredThrough(older, now, lookup).map(row => row === older ? row : readRuleForWrite(tx, row.id)!) : [older];
-  const guarded = out.filter(operatorHeld);
-  for (const row of guarded) {
+  for (const row of out.filter(operatorHeld)) {
     if (!wordAt) throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", operatorGuidanceRefusal(row, writer.origin === "seat", "replace"));
     refuseOlderWord(row, wordAt);
   }
   const word = writer.operatorQuote ? { at: writer.operatorQuote.at, quote: writer.operatorQuote }
-    : wordAt && guarded.length ? { at: wordAt } : undefined;
+    : wordAt ? { at: wordAt } : undefined;
   const inForce: RoleMemoryRule = { ...(wordAt ? settleConflict(tx, successor) : successor), ...(word ? { operatorWord: word } : {}) };
   if (successor.expiresAt) {
     if (out.some(row => row.id === survivorId) || coversReach(older, survivorId, lookup)) throw new RoleMemoryRefusal("LESSON_INVALID", "the older rule already stands in for this one until its own end date");
@@ -655,6 +657,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
     const policyFor = (scope: string) => ({
       get canCurate() { return basePolicy.forScope(scope).canCurate; },
       evidence: (active: readonly RoleMemoryRule[]) => basePolicy.evidence(active, request),
+      holders: basePolicy.forScope(scope).holders,
     });
     if (input.problem && request) {
       tx.put({ ...request, problem: input.problem });
@@ -694,7 +697,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       const { updated, version } = versionedRule(tx, answered, { rule: input.rewrite.rule, why: input.rewrite.why, hints: rulePrivacyHints(`${input.rewrite.rule}\n${input.rewrite.why}`) }, { by, at: now, source: { ...input.source, project }, ...(seatQuote ? { operatorQuote: seatQuote } : {}) });
       const order = !target.curatedAt && !target.keptByOperatorAt ? [...held.active.filter(id => id !== target.id), target.id] : held.active;
       const active = order.flatMap(id => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
-      const retained = retainWithPolicy(active, now, new Set([target.id]), ROLE_MEMORY_BOUND, policyFor(scope));
+      const retained = retainWithPolicy(active, now, new Set([target.id]), ROLE_MEMORY_BOUND, policyFor(scope), id => tx.get(`r:${id}`));
       for (const changed of retained.changed) tx.put(changed);
       const revision = held.revision + 1;
       tx.put(scopeRowWithEntry(held, { revision, active: retained.active.map(rule => rule.id) }, { revision, revisionScope: held.revisionScope ?? scope, at: now, by, added: [], merged: [], archived: retained.archived, rewritten: [{ id: target.id, version }] }));
@@ -711,12 +714,14 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
         kind: "rule", id: newRuleId(tx), scope, rule: lesson.rule, why: lesson.why,
         state: "active", hints, source: { ...input.source, project }, createdAt: now, changedAt: now,
         ...(input.correction ? { operatorCorrection: true as const, correctionAt: now } : {}),
+        // Their own conversation; a plain lesson there can be the agent's practice.
+        ...(input.correction && input.source.origin === "operator" ? { operatorWord: { at: now } } : {}),
         ...(lesson.until ? { expiresAt: lesson.until } : {}),
       };
       const { successor: incoming, archived: replaced } = lesson.replaces === undefined ? { successor: drafted, archived: null }
         : replaceOlder(tx, current, drafted, lesson.replaces, { origin: input.source.origin, operatorQuote: input.operatorQuote }, now, active.find(row => duplicateRule(row, drafted))?.id);
       const remaining = active.filter(rule => rule.id !== replaced?.id);
-      const outcome = appendWithPolicy(remaining, incoming, now, ROLE_MEMORY_BOUND, policyFor(scope));
+      const outcome = appendWithPolicy(remaining, incoming, now, ROLE_MEMORY_BOUND, policyFor(scope), id => tx.get(`r:${id}`));
       for (const changed of outcome.changed) tx.put(changed);
       const survivorId = outcome.merged[0]?.into ?? incoming.id;
       // Repeating a rule that is already here puts that rule in force over the older one.
@@ -862,7 +867,7 @@ export function restoreRule(ruleId: string, now = new Date().toISOString()): Rol
     const returned = [restored, ...(undone?.siblings ?? []).map(back)];
     const next = [...active.filter(row => row !== displaced), ...returned];
     for (const row of returned) tx.put(row);
-    const retained = retainWithPolicy(next, now, new Set([...returned.map(row => row.id), ...(undone ? [undone.survivor.id] : [])]), ROLE_MEMORY_BOUND, policy);
+    const retained = retainWithPolicy(next, now, new Set([...returned.map(row => row.id), ...(undone ? [undone.survivor.id] : [])]), ROLE_MEMORY_BOUND, policy, id => tx.get(`r:${id}`));
     for (const changed of retained.changed) tx.put(changed);
     const archived = [...(displaced ? [displaced.id] : []), ...retained.archived];
     const revision = current.revision + 1;
@@ -891,7 +896,7 @@ export function revertRule(versionId: string, now = new Date().toISOString()): R
     const saved = recoverCuratorWording(tx, version, current.versions, index);
     const { updated, version: replaced } = versionedRule(tx, current, saved, { by: "operator", at: now, revertedTo: versionId });
     const active = held.active.flatMap(id => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
-    const retained = retainWithPolicy(active, now, new Set([current.id]), ROLE_MEMORY_BOUND, policy);
+    const retained = retainWithPolicy(active, now, new Set([current.id]), ROLE_MEMORY_BOUND, policy, id => tx.get(`r:${id}`));
     for (const changed of retained.changed) tx.put(changed);
     const revision = held.revision + 1;
     tx.put(scopeRowWithEntry(held, { revision, active: retained.active.map(rule => rule.id) }, { revision, revisionScope: held.revisionScope ?? scope, at: now, by: "operator" as const, added: [], merged: [], archived: retained.archived, rewritten: [{ id: current.id, version: replaced }] }));
