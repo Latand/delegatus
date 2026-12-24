@@ -1432,7 +1432,7 @@ test("the Stages sheet's «Graph» shows its graph; a node selects its stage in 
   expect(sheet(host)).toBeNull();
 });
 
-test("first messages follow the conversations in the window's list: ‹ › walk them all, a row's × closes one, Close all closes every one; Show in Stages leaves the window for that stage", async () => {
+test("first messages stand under the task's conversations in the window's list: a row's × closes one, Close all closes every one; Show in Stages leaves the window for that stage", async () => {
   const { host } = mount(searchPipeline());
   await tick();
   click(stageOn(card(host), "merge"));
@@ -1442,11 +1442,15 @@ test("first messages follow the conversations in the window's list: ‹ › walk
   const rows = () => [...host.querySelectorAll<HTMLElement>("[data-agent-window] [data-open-agent]")].map((row) => row.getAttribute("data-open-agent"));
   const draftKey = rows().find((entry) => entry !== idOf(verify2))!;
   expect(rows()).toEqual([idOf(verify2), draftKey]);
-  click(host.querySelector('[data-agent-window-step="next"]'));
+  /* It is this task's, and no conversation yet: a group of its own, outside the count. */
+  expect(host.querySelector('[data-window-group="drafts"] [data-open-agent]')?.getAttribute("data-open-agent")).toBe(draftKey);
+  expect(host.querySelector('[data-window-group="others"]')).toBeNull();
+  const jump = (to: string) => click([...host.querySelectorAll("[data-open-agent-jump]")].find((row) => row.getAttribute("data-open-agent-jump") === to));
+  jump(draftKey);
   await tick();
   expect(draftPanel(host)).toBeTruthy();
   expect(host.querySelector("[data-agent-window]")?.getAttribute("data-agent-window")).toBe(draftKey);
-  click(host.querySelector('[data-agent-window-step="next"]'));
+  jump(idOf(verify2)!);
   await inWindow(host, verify2);
   expect(draftPanel(host)).toBeNull();
   /* The draft's ×: the conversation stays on screen and the merge pill loses its ring. */
@@ -1456,7 +1460,7 @@ test("first messages follow the conversations in the window's list: ‹ › walk
   /* Closing the conversation on screen brings the first message in at once. */
   click(stageOn(card(host), "merge"));
   await tick();
-  click(host.querySelector('[data-agent-window-step="previous"]'));
+  jump(idOf(verify2)!);
   await inWindow(host, verify2);
   click(host.querySelector(`[data-open-agent-close="${idOf(verify2)}"]`));
   await tick();

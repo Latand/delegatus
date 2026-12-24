@@ -129,7 +129,7 @@ const openPhoneTickNotice = async (page: Page) => {
 const openLaneStage = async (page: Page, selector: string, pipelineId: string, stageId: string) => {
   await openCard(page, selector);
   const stage = page.locator(`${selector} [data-full-chain="${pipelineId}"] [data-stage="${stageId}"]`);
-  if (!await stage.count()) await press(page, `${selector} [data-earlier-lanes]`);
+  if (!await stage.count()) await press(page, `${selector} [data-work-fold="${pipelineId}"] .wk-head`);
   await stage.click();
 };
 /** A row of the card's ⋯. */
@@ -3780,9 +3780,9 @@ describe("where a stage ran", () => {
             for (const [stage, row] of Object.entries(read)) if (!row.inside) failures.push(`${key} ${surface} ${stage}: the word leaves its box`);
           };
           /* The card says a stage's place in the tooltip of its name. */
-          await page.waitForSelector(`${lane} :is(.bc-chain, .bc-full) [data-stage="review"]`, { timeout: 10_000 });
+          await page.waitForSelector(`${lane} :is(.bc-chain, .wk) [data-stage="review"]`, { timeout: 10_000 });
           for (const stage of ["implement", "review"]) {
-            const title = await page.locator(`${lane} :is(.bc-chain, .bc-full) [data-stage="${stage}"]`).getAttribute("title");
+            const title = await page.locator(`${lane} :is(.bc-chain, .wk) [data-stage="${stage}"]`).getAttribute("title");
             const place = stage === "implement" ? [translate(lang, "kanban.identity.claudeCloud"), translate(lang, "kanban.identity.codexCloud")] : [translate(lang, "kanban.identity.movedLocal", { cloud: "@", reason: "" }).split("@")[0]!];
             if (!place.some((words) => title?.includes(words))) failures.push(`${key} card ${stage}: «${title}»`);
           }
@@ -4839,7 +4839,7 @@ describe("CPU admission queue", () => {
           if (width === 390) await page.locator('[data-phone-kanban-tab="assigned"]').click();
           const selector = width === 390 ? '[data-phone-card="task:t-search"]' : card("t-search");
           const target = page.locator(selector);
-          const line = target.locator(width === 390 ? "[data-chain-line]" : ".bc-full .bc-say > span").last();
+          const line = target.locator(width === 390 ? "[data-chain-line]" : '.wk-fold[data-halt="cpu-queue"] .wk-now').last();
           await line.waitFor(); await target.scrollIntoViewIfNeeded();
           /* The chain stands at «CPU queue», so its line gives the place and the wait alone. */
           const waited = (minutes: number) => [Math.floor(minutes / 60) ? `${Math.floor(minutes / 60)}${lang === "en" ? "h" : " год"}` : "", `${minutes % 60}${lang === "en" ? "m" : " хв"}`].filter(Boolean).join(" ");
@@ -4851,7 +4851,7 @@ describe("CPU admission queue", () => {
               ? lang === "en" ? "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High" : "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
               : lang === "en" ? "Waiting for the CPU queue · 2nd · waited 7 min · High" : "Чекає черги CPU · 2-й · чекає 7 хв · Високий";
           expect((await line.textContent())!.replace(/\u00a0/g, " ")).toBe(said);
-          expect(await target.locator(width === 390 ? '[data-halt="cpu-queue"]' : '.bc-full > [data-halt="cpu-queue"]').first().innerText()).toContain(translate(lang, "boardCard.halt.cpu-queue"));
+          expect(await target.locator(width === 390 ? '[data-halt="cpu-queue"]' : '.wk-fold[data-halt="cpu-queue"] .wk-now').first().innerText()).toContain(translate(lang, "boardCard.halt.cpu-queue"));
           expect(await target.locator('[data-motion="working"], [data-stage-live], .bc-dot[data-doing="run"]').count()).toBe(0);
           const geometry = await line.evaluate(element => ({ clipped: element.scrollWidth > element.clientWidth + 1, width: element.clientWidth, text: element.textContent }));
           expect(geometry.clipped).toBe(false);
@@ -8596,7 +8596,7 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
         if (tabs?.tabs !== 4 || tabs.graphNodes !== 0 || tabs.loops.length !== 1) failures.push(`stages retry, graph hidden: ${JSON.stringify({ tabs: tabs?.tabs, graphNodes: tabs?.graphNodes, loops: tabs?.loops })}`);
       });
       await production("light", "stage details and save", async (page) => {
-        const section = `${card("t-links")} :is(.bc-chain, .bc-full)`;
+        const section = `${card("t-links")} :is(.bc-chain, .wk)`;
         await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "center" }));
         await page.click(`${section} button[data-stage="review"]`);
         /* A waiting stage opens in the agent window, never in its card (docs/design/task-card-no-inline-conversations.md §2). */
@@ -8651,7 +8651,7 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
       }, "board");
 
       await production("light", "stage started during save", async (page) => {
-        const section = `${card("t-links")} :is(.bc-chain, .bc-full)`;
+        const section = `${card("t-links")} :is(.bc-chain, .wk)`;
         await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "center" }));
         await page.click(`${section} button[data-stage="review"]`);
         /* A waiting stage opens in the agent window, never in its card (docs/design/task-card-no-inline-conversations.md §2). */
@@ -8686,7 +8686,7 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
       });
 
       await production("light", "changed between read and write", async (page) => {
-        const section = `${card("t-links")} :is(.bc-chain, .bc-full)`;
+        const section = `${card("t-links")} :is(.bc-chain, .wk)`;
         await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "center" }));
         await page.click(`${section} button[data-stage="review"]`);
         /* A waiting stage opens in the agent window, never in its card (docs/design/task-card-no-inline-conversations.md §2). */
@@ -8801,7 +8801,7 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
       });
 
       await production("light", "moved cursor", async (page) => {
-        const section = `${card("t-links")} :is(.bc-chain, .bc-full)`;
+        const section = `${card("t-links")} :is(.bc-chain, .wk)`;
         await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "center" }));
         await page.evaluate(() => { (window as unknown as Hook).evidence.refuseNextPipelinePatch = { status: 409, error: "the stage worktree has uncommitted changes" }; });
         await laneMenu(page, card("t-links"));
@@ -8825,7 +8825,7 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
       });
 
       await production("light", "persistent reader and keys", async (page) => {
-        const section = `${card("t-upload")} :is(.bc-chain, .bc-full)`;
+        const section = `${card("t-upload")} :is(.bc-chain, .wk)`;
         await page.locator(section).evaluate((element) => element.scrollIntoView({ block: "center" }));
         await page.click(`${section} button[data-stage="build-ui"]`);
         /* The chip opens the stage's agent in the agent window; its corner closes the window before the card's
@@ -9563,7 +9563,7 @@ describe("#1695 K6a account chips and pickers", () => {
     const hook = <T,>(page: Page, run: (evidence: Hook["evidence"]) => T) => page.evaluate(`(${run.toString()})(window.evidence)`) as Promise<T>;
     const openVerify = async (page: Page) => {
       await page.locator(`${card("t-search")}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-      await page.click(`${card("t-search")} :is(.bc-chain, .bc-full) [data-stage="verify"]`);
+      await page.click(`${card("t-search")} :is(.bc-chain, .wk) [data-stage="verify"]`);
       await page.waitForSelector(VERIFY_CHIP, { timeout: 10_000 });
       await page.waitForTimeout(300);
     };
@@ -9607,7 +9607,7 @@ describe("#1695 K6a account chips and pickers", () => {
 
       await production("light", "stage picker", async (page) => {
         await page.locator(`${card("t-links")}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-        await page.click(`${card("t-links")} :is(.bc-chain, .bc-full) [data-stage="review"]`);
+        await page.click(`${card("t-links")} :is(.bc-chain, .wk) [data-stage="review"]`);
         await page.waitForSelector(LINKS_REVIEW_CHIP, { timeout: 10_000 });
         await openPicker(page, LINKS_REVIEW_CHIP);
         const before = await measurePicker(page, LINKS_REVIEW_CHIP);
@@ -9844,7 +9844,7 @@ describe("#1846 one account pick, every surface in the same frame", () => {
           await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
           await page.waitForTimeout(700);
           await page.locator(`${card("t-search")}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-          await page.click(`${card("t-search")} :is(.bc-chain, .bc-full) [data-stage="verify"]`);
+          await page.click(`${card("t-search")} :is(.bc-chain, .wk) [data-stage="verify"]`);
           await page.waitForSelector(CHIP, { timeout: 10_000 });
           await page.waitForSelector(`${READER} [data-runtime-pill]`, { state: "attached", timeout: 10_000 });
           await page.waitForTimeout(500);
@@ -10853,7 +10853,7 @@ describe("#1938 a spent review budget ends visibly on the phone", () => {
       const phone = await openFixture(browser, base, { width: 390, height: 844 }, "light", undefined, "no-preference", true);
       try {
         const PHONE_CARD = '[data-phone-card="task:t-review-spent"]';
-        const ROW = `${PHONE_CARD} [data-phone-card-lane="p-review-spent"]`;
+        const ROW = `${PHONE_CARD} [data-card-lane="p-review-spent"]`;
         await phone.page.waitForSelector(ROW, { state: "attached", timeout: 20_000 });
         await phone.page.locator(ROW).first().evaluate((element) => element.scrollIntoView({ block: "center" }));
         await phone.page.waitForTimeout(500);
@@ -12311,13 +12311,13 @@ describe("#1836 the phone draws a lane the moment the server admits it", () => {
           if (!drawn) failures.push(`${label}: the admitted lane's task is not on the board`);
           const listed = drawn && ((await page.locator(admittedCard).textContent()) ?? "").includes(TITLE);
           if (!listed) failures.push(`${label}: the card does not name the admitted lane`);
-          const laneOnCard = drawn && await page.locator(`${admittedCard} [data-phone-card-lane="p-admitted"]`).count() === 1;
+          const laneOnCard = drawn && await page.locator(`${admittedCard} [data-card-lane="p-admitted"]`).count() === 1;
           if (!laneOnCard) failures.push(`${label}: the card does not carry the admitted lane`);
 
           /* The server drops it: refused, or never materialized. */
           await page.evaluate(() => { (window as unknown as { evidence: LaneEvidence }).evidence.admitted = null; });
           await poll(page);
-          const gone = await page.waitForFunction((selector) => !document.querySelector(`${selector} [data-phone-card-lane="p-admitted"]`), admittedCard, { timeout: 5_000 }).then(() => true).catch(() => false);
+          const gone = await page.waitForFunction((selector) => !document.querySelector(`${selector} [data-card-lane="p-admitted"]`), admittedCard, { timeout: 5_000 }).then(() => true).catch(() => false);
           await page.screenshot({ path: path.join(out, `${label}-withdrawn.png`) });
           if (!gone) failures.push(`${label}: the dropped lane stayed on its card`);
 
@@ -13177,7 +13177,7 @@ describe("columns balanced on large screens, stage pills and heads on one line",
       };
     });
     /* A stage's name on the card's chain, the only thing its line prints there. */
-    const names = [...board.querySelectorAll('.card[data-id^="task:t-bal-"] :is(.bc-chain, .bc-full) .bc-name')].filter(name => name.getBoundingClientRect().width > 0).map(name => ({
+    const names = [...board.querySelectorAll('.card[data-id^="task:t-bal-"] :is(.bc-chain .bc-name, .wk-who > b)')].filter(name => name.getBoundingClientRect().width > 0).map(name => ({
       column: name.closest(".column").dataset.status,
       text: name.textContent,
       clipped: name.scrollWidth > name.clientWidth + 1,
@@ -14100,7 +14100,7 @@ describe("#2072 one pipeline block on the phone", () => {
           const { context, page, pageErrors } = await openFixture(browser, base, { width: 390, height: 844 }, scheme, lang, "no-preference", true);
           try {
             /* The pipelines list is the ⋯ menu's row since the board's «N pipelines» row went (§3.1). */
-            await page.waitForSelector("[data-phone-card-lane]", { timeout: 30_000 });
+            await page.waitForSelector("[data-card-lane]", { timeout: 30_000 });
             await page.waitForTimeout(600);
             const suffix = scheme === "dark" ? lang : `light-${lang}`;
             await page.click('[data-mobile2-open="menu"]');
@@ -14911,7 +14911,7 @@ describe("recent first: columns order by the newest work, and a recently worked 
                 assigned: order("assigned"), inbox: order("inbox"), done: order("done"),
                 hiddenCount: Number(bar?.getAttribute("data-hidden-count") ?? "-1"),
                 stateLines: Object.fromEntries(["t-rf-finished", "t-rf-decision", "t-rf-paused", "t-rf-old"].map((id) => [id,
-                  (document.querySelector(`[data-kanban-board] .card[data-id="task:${id}"] :is(.bc-chain, .bc-full, .bc-plain)`)?.textContent ?? "").trim()])),
+                  (document.querySelector(`[data-kanban-board] .card[data-id="task:${id}"] :is(.bc-chain, .wk, .bc-plain)`)?.textContent ?? "").trim()])),
               };
             });
             readings[label] = read;
@@ -15347,7 +15347,7 @@ describe("the agent window: a click on the board opens the agent in one window, 
      Frames and a frame-by-frame video per face go to AGENT_WINDOW_PNG_DIR,
      the readings to evidence/agent-window/built.json. */
   const ROUNDS = card("t-rounds");
-  const chip = (stage: string) => `${ROUNDS} :is(.bc-chain, .bc-full) [data-stage="${stage}"]`;
+  const chip = (stage: string) => `${ROUNDS} :is(.bc-chain, .wk) [data-stage="${stage}"]`;
   const EXPORT_TILE = `${card("t-export")} [data-member="/repo/export-impl.jsonl"]`;
   const KEY = { build: "conversation_rounds-build", review: "conversation_rounds-review", export: "conversation_export-impl" } as const;
 
@@ -15976,7 +15976,7 @@ describe("the orchestrator's expand button opens it in the agent window, like an
      ring. Gated as well: the button stands in the seat head's first row,
      beside its icon buttons and as tall as they are. Frames go to ORCHESTRATOR_WINDOW_PNG_DIR,
      the readings to evidence/orchestrator-agent-window/built.json. */
-  const BUILD = `${card("t-rounds")} :is(.bc-chain, .bc-full) [data-stage="build"]`;
+  const BUILD = `${card("t-rounds")} :is(.bc-chain, .wk) [data-stage="build"]`;
   const KEY = { build: "conversation_rounds-build", seat: "conversation_orchestrator" } as const;
   const showing = (page: Page, key: string) => page.waitForFunction((wanted) => document.querySelector(`[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader="${wanted}"]`) !== null, key, { timeout: 15_000 });
   const settle = (page: Page) => page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 350)))));
@@ -16668,7 +16668,7 @@ describe("#2187 a lane parked on a review says why in one line and answers in pl
               if (!cardElement || !line) return null;
               const a = line.getBoundingClientRect();
               const frame = cardElement.getBoundingClientRect();
-              const crossed = [...cardElement.querySelectorAll(".bc-full > li, .bc-talks, .bc-facts")].filter((other) => {
+              const crossed = [...cardElement.querySelectorAll(".wk-item, .wk-head, .bc-facts")].filter((other) => {
                 const b = other.getBoundingClientRect();
                 return Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5;
               }).length;
@@ -16729,7 +16729,7 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
     const out: MergeReading = { task, state: null, note: null, noteText: null, answers: 0, clipped: [], overlaps: [], escapes: [] };
     const cardElement = document.querySelector(`[data-kanban-board] .card[data-id="task:${task}"]`);
     if (!cardElement) return out;
-    out.state = cardElement.querySelector(".bc-full .bc-say")?.textContent?.trim() ?? null;
+    out.state = cardElement.querySelector(".wk-now")?.textContent?.trim() ?? null;
     const note = cardElement.querySelector("[data-lane-row] [data-merge-note]");
     out.note = note?.getAttribute("data-merge-note") ?? null;
     out.noteText = note?.textContent?.trim() ?? null;
@@ -16778,7 +16778,7 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
         try {
           const waiting = page.locator(card("t-merge-wait"));
           const pending = translate(lang, "pipelineBlock.mergeReason.pending", { names: "runtime-gate" });
-          const says = (cardElement: Locator) => cardElement.locator(".bc-full .bc-say").last();
+          const says = (cardElement: Locator) => cardElement.locator(".wk-now").first();
           await waiting.locator('[data-full-chain="p-merge-wait"]').waitFor({ state: "visible", timeout: 30_000 });
           await waiting.screenshot({ path: path.join(OUT, `required-checks-${label}.png`) });
           expect((await says(waiting).textContent())!.replace(/\u00a0/g, " ")).toBe("PR #2240, runtime-gate");
@@ -16796,7 +16796,7 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
             const line = says(stopped);
             expect(await line.innerText()).toContain(`${draft} · ${detail}`);
             /* The reason stands once in the state line and once in the news line that dates it. */
-            expect(await stopped.locator(".bc-full, .bc-asked").evaluateAll((nodes, words) => nodes.filter((node) => (node as HTMLElement).innerText.includes(words)).length, detail)).toBe(1);
+            expect(await stopped.locator(".wk-now, .bc-asked").evaluateAll((nodes, words) => nodes.filter((node) => (node as HTMLElement).innerText.includes(words)).length, detail)).toBe(1);
             expect(await stopped.locator('[data-news="merge-stopped"]').count()).toBe(1);
             expect(await line.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)).toBe(true);
           }
@@ -26413,7 +26413,7 @@ describe("closed-card agent open rendered evidence", () => {
       for (const lang of ["en", "uk"] as const) {
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=drag-board`, { width: 390, height: 844 }, "light", lang, "reduce", true, 2);
         try {
-          const lane = page.locator('[data-phone-kanban-column="assigned"] [data-phone-card]:has([data-phone-card-lane])').filter({ has: page.locator('[data-stage="review"], [data-at="ahead"], [data-at="here"]') }).first();
+          const lane = page.locator('[data-phone-kanban-column="assigned"] [data-phone-card]:has([data-card-lane])').filter({ has: page.locator('[data-stage="review"], [data-at="ahead"], [data-at="here"]') }).first();
           await lane.waitFor({ timeout: 20_000 });
           await page.waitForTimeout(600);
           const key = (await lane.getAttribute("data-phone-card"))!;
@@ -26427,7 +26427,7 @@ describe("closed-card agent open rendered evidence", () => {
           expect(await screenOf(), `${lang}: the card opens where it stands`).toBe("board");
           await shot(page, `phone-390-${lang}-card`, target);
           /* 2. A stage that has run opens its agent, from its word and from 10 px under it. */
-          const stage = target.locator(".bc-full button.bc-name").first();
+          const stage = target.locator(".wk button[data-talk]").first();
           for (const [dy, where] of [[0, "the stage's name"], [16, "7 px under the stage's name"]] as const) {
             await stage.evaluate((element) => element.scrollIntoView({ block: "center" }));
             const word = (await stage.boundingBox())!;
@@ -31603,7 +31603,7 @@ describe("running stage runtime switch", () => {
           } else {
             await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
             await page.locator(`${card("t-search")}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-            await page.click(`${card("t-search")} :is(.bc-chain, .bc-full) [data-stage="verify"]`);
+            await page.click(`${card("t-search")} :is(.bc-chain, .wk) [data-stage="verify"]`);
           }
           const pill = page.locator("[data-runtime-pill]:visible").first();
           await pill.waitFor({ timeout: 15_000 });
@@ -31774,7 +31774,7 @@ describe("running stage runtime switch", () => {
             await ordinary.page.locator('.pb-stage[data-stage="verify"] [data-open-conversation="verify"]').click();
           } else {
             await ordinary.page.locator(`${card("t-search")}`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-            await ordinary.page.click(`${card("t-search")} :is(.bc-chain, .bc-full) [data-stage="verify"]`);
+            await ordinary.page.click(`${card("t-search")} :is(.bc-chain, .wk) [data-stage="verify"]`);
           }
           const pill = ordinary.page.locator("[data-runtime-pill]:visible").first();
           await pill.waitFor({ timeout: 15_000 });
@@ -38898,7 +38898,7 @@ describe("automatic conflict refresh", () => {
           ] as const) {
             const target = await openTask(id);
             await target.scrollIntoViewIfNeeded();
-            const line = width === 390 ? target.locator("[data-merge-stop]") : target.locator('[data-full-chain] [data-halt="merge"] .bc-say').first();
+            const line = width === 390 ? target.locator("[data-merge-stop]") : target.locator('[data-work-fold][data-halt="merge"] .wk-now').first();
             await line.waitFor();
             expect(await line.innerText()).toContain(translate(lang, `pipelineBlock.mergeReason.${key}`, message ? { message } : undefined));
             const geometry = await line.evaluate((element) => {
@@ -38906,7 +38906,7 @@ describe("automatic conflict refresh", () => {
               const range = document.createRange();
               range.selectNodeContents(element);
               const ink = [...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0);
-              const controls = [...element.closest(".pblock, .bc-full")!.querySelectorAll("button")].map(button => button.getBoundingClientRect());
+              const controls = [...element.closest(".pblock, .wk-rows, .wk-fold")!.querySelectorAll("button")].map(button => button.getBoundingClientRect());
               return {
                 escapes: ink.filter(rect => rect.left < frame.left - 1 || rect.right > frame.right + 1).length,
                 overlaps: ink.filter(rect => controls.some(control => Math.min(rect.right, control.right) - Math.max(rect.left, control.left) > 1 && Math.min(rect.bottom, control.bottom) - Math.max(rect.top, control.top) > 1)).length,
@@ -41301,7 +41301,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
         try {
           await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
           await page.locator(`.card[data-id="task:t-search"]`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-          if (host === "window") await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .bc-full) [data-stage="verify"]');
+          if (host === "window") await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .wk) [data-stage="verify"]');
           else {
             await cardRow(page, '.card[data-id="task:t-search"]', "stages");
             await page.waitForSelector(".gsheet .pane[data-stage]", { timeout: 10_000 });
@@ -41438,7 +41438,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
         try {
           await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
           await page.locator(`.card[data-id="task:t-search"]`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-          await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .bc-full) [data-stage="verify"]');
+          await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .wk) [data-stage="verify"]');
           await page.waitForSelector("[data-agent-window] [data-file-link]", { timeout: 15_000 });
           await page.waitForTimeout(500);
           const open = (selector: string) => page.locator(selector).count();
@@ -41462,7 +41462,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
           await page.waitForFunction(() => !document.querySelector("[data-agent-window]"), undefined, { timeout: 5_000 });
 
           /* A preview that outlives the window, on the plain board: a card's menu opened after it draws above it. */
-          await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .bc-full) [data-stage="verify"]');
+          await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .wk) [data-stage="verify"]');
           await page.waitForSelector("[data-agent-window] [data-file-link]", { timeout: 15_000 });
           await page.locator("[data-agent-window] [data-file-link]", { hasText: "log" }).first().click();
           await page.waitForSelector("[data-artifact-preview]");
@@ -41484,7 +41484,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
           await page.waitForSelector("[data-artifact-preview]", { state: "detached", timeout: 5_000 });
 
           /* The same inside the agent window: its ⋯ menu opened over a preview. */
-          await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .bc-full) [data-stage="verify"]');
+          await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .wk) [data-stage="verify"]');
           await page.waitForSelector("[data-agent-window] [data-file-link]", { timeout: 15_000 });
           await page.locator("[data-agent-window] [data-file-link]", { hasText: "plan" }).first().click();
           await page.waitForSelector("[data-artifact-preview]");
@@ -41537,7 +41537,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
           await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
           if (dragged) await page.evaluate((value) => localStorage.setItem("llvPreviewWidth", String(value)), dragged);
           await page.locator(`.card[data-id="task:t-search"]`).evaluate((element) => element.scrollIntoView({ block: "center" }));
-          await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .bc-full) [data-stage="verify"]');
+          await page.click('.card[data-id="task:t-search"] :is(.bc-chain, .wk) [data-stage="verify"]');
           await page.waitForSelector("[data-agent-window] [data-file-link]", { timeout: 15_000 });
           await page.waitForTimeout(500);
           const measure = () => page.evaluate(() => {
@@ -47793,7 +47793,7 @@ describe("the stage chain board", () => {
       const all = [...text, ...marks(root)];
       all.forEach((a, index) => { for (const b of all.slice(index + 1)) if (a.holder !== b.holder && !a.holder.contains(b.holder) && !b.holder.contains(a.holder) && meet(a, b)) problems.push(`${name}: «${a.text}» lies on «${b.text}»`); });
     }
-    for (const chain of board.querySelectorAll<HTMLElement>(".bc-chain, .bc-full")) if (chain.scrollWidth > chain.clientWidth + 1) problems.push(`a chain is ${chain.scrollWidth - chain.clientWidth}px too wide`);
+    for (const chain of board.querySelectorAll<HTMLElement>(".bc-chain, .wk")) if (chain.scrollWidth > chain.clientWidth + 1) problems.push(`a chain is ${chain.scrollWidth - chain.clientWidth}px too wide`);
     for (const { element, box } of floats) {
       const kind = element.dataset.groupMenu ?? "popover";
       if (box.left < -0.5 || box.top < -0.5 || box.right > innerWidth + 0.5 || box.bottom > innerHeight + 0.5) problems.push(`the ${kind} leaves the window`);
@@ -47811,7 +47811,7 @@ describe("the stage chain board", () => {
         id: element.dataset.id!, doing: element.dataset.doing!, folded: element.dataset.collapsed === "1",
         dots: element.querySelectorAll('.bc-dot[role="button"]').length,
         live: element.querySelectorAll('[data-stage-live], .bc-dot[data-doing="run"]').length,
-        line: element.querySelector<HTMLElement>("[data-card-line] .bc-say, [data-chain-line] .bc-say, [data-at='here'] .bc-say")?.textContent ?? null,
+        line: element.querySelector<HTMLElement>("[data-card-line] .bc-say, [data-chain-line] .bc-say, [data-at='here'] .bc-say, .wk-now")?.textContent ?? null,
       })),
       facts: board.querySelectorAll(".bc-dot-pop > span").length,
       heads: [...board.querySelectorAll<HTMLElement>(".column:not(.strip) .col-head")].map((head) => ({ buttons: head.querySelectorAll("button").length, named: Boolean(head.querySelector("h2")?.textContent?.trim()), shares: head.querySelectorAll("[data-share]").length })),
@@ -47888,6 +47888,160 @@ describe("the stage chain board", () => {
       server.stop();
     }
   }, 240_000);
+});
+
+/* The opened card's work (docs/design/board-rewrite/README.md, "The opened
+   card") on the scenes it was drawn with (openedCard.fixture.ts): three
+   pipelines and two loose conversations, nine conversations over three days,
+   two pipelines side by side and one of twenty runs. Each is read closed,
+   open, with every fold open, in the menu and in the large window, for text
+   that is cut, crossed or pale, rows out of their order, a line of the chain
+   that misses a mark, and a conversation that is not one press away.
+   `LLV_OPENED_CARD_ONLY=1440-uk-dark` reruns one surface. */
+describe("the opened card's work", () => {
+  const readWork = (page: Page, root: string) => page.locator(root).evaluate((element) => {
+    type Box = { left: number; right: number; top: number; bottom: number };
+    type Line = Box & { text: string; holder: Element };
+    const problems: string[] = [];
+    const shown = (node: Element) => node.checkVisibility({ visibilityProperty: true });
+    const lines: Line[] = [];
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode, holder = node.parentElement!;
+      if (!node.textContent?.trim() || holder.closest(".sr-only, svg, .gm") || !shown(holder)) continue;
+      const range = document.createRange(); range.selectNodeContents(node);
+      for (const { left, right, top, bottom } of range.getClientRects()) if (right - left > 1 && bottom - top > 1) lines.push({ left, right, top, bottom, holder, text: node.textContent.trim().slice(0, 40) });
+    }
+    const rgb = (value: string) => {
+      const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+      canvas.fillStyle = value; canvas.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = canvas.getImageData(0, 0, 1, 1).data;
+      return { r: r!, g: g!, b: b!, a: a! / 255 };
+    };
+    const over = (top: { r: number; g: number; b: number; a: number }, under: { r: number; g: number; b: number }) => ({ r: top.r * top.a + under.r * (1 - top.a), g: top.g * top.a + under.g * (1 - top.a), b: top.b * top.a + under.b * (1 - top.a) });
+    const ground = (from: Element) => {
+      const layers = [];
+      for (let node: Element | null = from; node; node = node.parentElement) { const fill = rgb(getComputedStyle(node).backgroundColor); if (fill.a > 0) layers.push(fill); if (fill.a > 0.99) break; }
+      return layers.reverse().reduce((under, fill) => over(fill, under), { r: 255, g: 255, b: 255 });
+    };
+    const light = ({ r, g, b }: { r: number; g: number; b: number }) => [r, g, b].map((part) => { const share = part / 255; return share <= 0.04045 ? share / 12.92 : ((share + 0.055) / 1.055) ** 2.4; }).reduce((sum, part, index) => sum + part * [0.2126, 0.7152, 0.0722][index]!, 0);
+    for (const holder of new Set(lines.map((line) => line.holder))) {
+      const back = ground(holder), ink = rgb(getComputedStyle(holder).color);
+      const [high, low] = [light(over(ink, back)), light(back)].sort((a, b) => b - a);
+      const ratio = (high! + 0.05) / (low! + 0.05);
+      if (ratio < 4.5 && !holder.closest("[aria-disabled=true], :disabled")) problems.push(`«${holder.textContent!.trim().slice(0, 30)}» is pale, ${ratio.toFixed(2)}`);
+    }
+    const own = element.getBoundingClientRect();
+    for (const line of lines) if (line.left < own.left - 1 || line.right > own.right + 1) problems.push(`«${line.text}» leaves its card`);
+    for (const node of element.querySelectorAll<HTMLElement>("*:not(.sr-only, .sr-only *)")) if (node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).overflowX !== "visible" && node.innerText?.trim()) problems.push(`«${node.innerText.slice(0, 40)}» is cut`);
+    const marks: Line[] = [...element.querySelectorAll(".wk-node > *, .wk-who > svg, .wk-who > :first-child, .bc-dot, .bc-node, .wk-go")].filter((mark) => shown(mark) && !mark.closest(".gm")).map((mark) => { const { left, right, top, bottom } = mark.getBoundingClientRect(); return { left, right, top, bottom, holder: mark, text: `<${mark.classList[0] ?? mark.tagName}>` }; });
+    const meet = (a: Box, b: Box, by = 1.5) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > by && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > by;
+    const all = [...lines, ...marks];
+    all.forEach((a, index) => { for (const b of all.slice(index + 1)) if (a.holder !== b.holder && !a.holder.contains(b.holder) && !b.holder.contains(a.holder) && meet(a, b)) problems.push(`«${a.text}» lies on «${b.text}»`); });
+    /* Rows, marks and names stand on the same edges through every fold. */
+    const edge = (selector: string, side: "left" | "right") => new Set([...element.querySelectorAll(selector)].filter(shown).map((node) => Math.round(node.getBoundingClientRect()[side])));
+    for (const [selector, side] of [[".wk-who", "left"], [".wk-row > time", "right"]] as const) { const found = edge(selector, side); if (found.size > 1) problems.push(`${selector} stands at ${found.size} ${side} edges: ${[...found].join(", ")}`); }
+    /* A press is a whole row high, and a phone's a finger. */
+    const least = matchMedia("(pointer: coarse)").matches ? 44 : 24;
+    for (const button of element.querySelectorAll<HTMLElement>(".wk button")) if (shown(button) && !button.closest(".wk-ahead") && button.getBoundingClientRect().height < least - 0.5) problems.push(`«${button.innerText.slice(0, 30)}» is ${Math.round(button.getBoundingClientRect().height)} px high`);
+    const clocks = [...element.querySelectorAll<HTMLElement>("[data-work-fold]")].map((fold) => ({
+      id: fold.dataset.workFold!, open: fold.dataset.open !== undefined, name: fold.querySelector<HTMLElement>(".wk-name")?.innerText.replace(/\s+/g, " ").trim() ?? "",
+      rows: [...fold.querySelectorAll<HTMLElement>("[data-talk]")].filter(shown).map((row) => `${row.dataset.state} ${row.innerText.replace(/\s+/g, " ").trim()}`),
+      ahead: fold.querySelector<HTMLElement>("[data-ahead]")?.innerText.replace(/\s+/g, " ").trim() ?? null,
+      more: [...fold.querySelectorAll<HTMLElement>(".wk-rest")].filter(shown).map((line) => line.innerText.replace(/\s+/g, " ").trim()),
+    }));
+    return { problems: [...new Set(problems)], height: Math.round(own.height), width: Math.round(own.width), folds: clocks };
+  });
+
+  for (const [width, height] of [[1440, 900], [1024, 768]] as const) browserTest(`${width}×${height}: closed, opened, every fold, the menu and the large window, in both languages and themes`, async () => {
+    const { INVOICE_NOW, INVOICE_PROJECT, invoiceRoutes } = await import("./invoiceBoard.fixture");
+    const { openedCardRecords } = await import("./openedCard.fixture");
+    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "opened-card");
+    fs.mkdirSync(out, { recursive: true });
+    let lang: "en" | "uk" = "en";
+    const server = await serveEvidenceFixture(path.resolve(`.artifacts/opened-card/${width}`), undefined, invoiceRoutes(() => lang, (pipelines) => filesReadSummary([], pipelines).pipelines, openedCardRecords));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    const readings: Record<string, unknown> = {};
+    const only = process.env.LLV_OPENED_CARD_ONLY;
+    try {
+      for (const locale of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const surface = `${width}-${locale}-${theme}`;
+        if (only && !surface.includes(only)) continue;
+        lang = locale;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline&scene=invoices&cards=closed#p=${INVOICE_PROJECT}`, { width, height }, theme, locale, "reduce", false, 1, new Date(INVOICE_NOW));
+        const one = (id: string) => `[data-kanban-card="task:${id}"]`;
+        const read = async (name: string, root: string) => {
+          await page.waitForTimeout(120);
+          const reading = await readWork(page, root);
+          readings[`${surface}/${name}`] = reading;
+          for (const problem of reading.problems) failures.push(`${surface}/${name}: ${problem}`);
+          await page.screenshot({ path: path.join(out, `${surface}-${name}.png`) });
+          return reading;
+        };
+        const place = (root: string) => page.locator(root).evaluate((element) => element.scrollIntoView({ block: "start" }));
+        const tall = async (name: string, root: string) => { await page.setViewportSize({ width, height: 2200 }); const reading = await read(name, root); await page.setViewportSize({ width, height }); return reading; };
+        try {
+          await page.locator(one("parts")).waitFor({ timeout: 30_000 });
+          while (await page.locator("[data-attention-toast-dismiss]").count()) await page.locator("[data-attention-toast-dismiss]").first().click();
+          if (await page.locator("[data-kanban-seat]").getAttribute("data-collapsed") === "0") await page.locator("[data-seat-collapse]").click();
+          for (const id of ["parts", "receipt", "night"]) { await place(one(id)); await read(`closed-${id}`, one(id)); }
+          for (const id of ["parts", "receipt", "long"]) {
+            await page.locator(`${one(id)} .title-trigger`).click();
+            await page.locator(`${one(id)} [data-task-agents]`).waitFor();
+            await place(one(id));
+            await read(`opened-${id}`, one(id));
+            await tall(`opened-${id}-whole`, one(id));
+            if (id !== "long") {
+              for (const head of await page.locator(`${one(id)} .wk-head[aria-expanded="false"]`).all()) await head.click();
+              for (const head of await page.locator(`${one(id)} .wk-head[aria-expanded="false"]`).all()) await head.click();
+            } else {
+              const more = page.locator(`${one(id)} .wk-rest button:visible`);
+              await more.click();
+            }
+            const whole = await tall(`opened-${id}-unfolded`, one(id));
+            const rows = whole.folds.reduce((sum, fold) => sum + fold.rows.length, 0);
+            const wanted = { parts: 16, receipt: 9, long: 20 }[id]!;
+            if (rows !== wanted) failures.push(`${surface}: ${id} shows ${rows} rows of ${wanted}`);
+            if (id !== "parts") await page.locator(`${one(id)} .title-trigger`).click();
+          }
+          await place(one("parts"));
+          await page.locator(one("parts")).hover();
+          await page.locator(`${one("parts")} [data-menu]`).first().click();
+          await page.locator(".gm [data-menu-row^='lane:']").first().waitFor();
+          await page.waitForTimeout(120);
+          await page.screenshot({ path: path.join(out, `${surface}-menu.png`) });
+          await page.locator(".gm [data-menu-row^='lane:']").nth(1).click();
+          await page.waitForTimeout(120);
+          await page.screenshot({ path: path.join(out, `${surface}-menu-pipeline.png`) });
+          await page.keyboard.press("Escape");
+          /* The large window: the same list beside the conversation, every other conversation one press away. */
+          await page.locator(`${one("parts")} [data-talk="lane-parts-plan:build:1"]`).click();
+          await page.locator("[data-agent-window] [data-window-task]").waitFor();
+          await page.locator('[data-agent-window="conversation_lane-parts-plan-build-1"]').waitFor();
+          const first = await read("window", "[data-agent-window] .aw-list");
+          if (!first.folds.length) failures.push(`${surface}: the window lists nothing`);
+          await page.locator('[data-agent-window] [data-agent-window-step="next"]').click();
+          await page.locator('[data-agent-window="conversation_lane-parts-plan-critic-2"]').waitFor();
+          await page.locator('[data-agent-window] [data-work-fold="lane-parts-banks"] .wk-head').click();
+          await page.locator('[data-agent-window] [data-talk="lane-parts-banks:review:1"]').click();
+          await page.locator('[data-agent-window="conversation_lane-parts-banks-review-1"]').waitFor();
+          await read("window-other", "[data-agent-window] .aw-list");
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `${surface}-failed.png`) }).catch(() => undefined);
+          failures.push(`${surface}: ${error instanceof Error ? error.message.split("\n").slice(0, 3).join(" ") : String(error)}`);
+        } finally { await context.close(); }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, `${width}.json`), JSON.stringify({ readings, failures }, null, 2) + "\n");
+      await browser.close();
+      server.stop();
+    }
+    if (failures.length) console.error(`${failures.length} failures\n${failures.join("\n")}`);
+    expect(failures.length).toBe(0);
+  }, 300_000);
 });
 
 /* A lane's card says what the lane does now: paused, publishing, waiting for
@@ -47979,10 +48133,12 @@ describe("lane standing on the card", () => {
         const surface = `${width}-${cards}-${lang}-${theme}`;
         /* The board's card says it once: its dot's tone, the bold place of its chain, and that place's line. */
         const readCard = (page: Page) => page.locator(target).evaluate((element) => {
-          const here = element.querySelector<HTMLElement>('.bc-chain > [data-at="here"], .bc-full > [data-at="here"]');
-          const line = element.querySelector<HTMLElement>("[data-chain-line] .bc-say, .bc-full [data-at='here'] .bc-say");
+          /* The opened card says it in the pipeline's heading: the place, a comma, and the rest. */
+          const fold = element.querySelector<HTMLElement>("[data-work-fold]");
+          const here = fold ?? element.querySelector<HTMLElement>('.bc-chain > [data-at="here"]');
+          const line = fold?.querySelector<HTMLElement>(".wk-now") ?? element.querySelector<HTMLElement>("[data-chain-line] .bc-say");
           return {
-            doing: (element as HTMLElement).dataset.doing!, halt: here?.dataset.halt ?? null, place: here?.querySelector<HTMLElement>(".bc-name")?.innerText.trim() ?? null,
+            doing: (element as HTMLElement).dataset.doing!, halt: here?.dataset.halt ?? null, place: fold ? line?.innerText.split(", ")[0]!.trim() ?? null : here?.querySelector<HTMLElement>(".bc-name")?.innerText.trim() ?? null,
             line: line?.innerText.replace(/\s+/g, " ").trim() ?? "", live: element.querySelectorAll('[data-stage-live], .bc-dot[data-doing="run"]').length,
             build: Boolean(element.querySelector('[data-stage="build"][data-stage-live]')),
           };
@@ -48204,7 +48360,7 @@ describe("a task card without inline conversations", () => {
         const reading: Record<string, unknown> = {};
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stages`, { width, height }, theme, lang, "reduce");
         try {
-          const pill = (stage: string) => `${SEARCH} :is(.bc-chain, .bc-full) [data-stage="${stage}"]`;
+          const pill = (stage: string) => `${SEARCH} :is(.bc-chain, .wk) [data-stage="${stage}"]`;
           await page.waitForSelector(pill("merge"), { timeout: 30_000 });
           await page.locator(pill("merge")).evaluate((element) => element.scrollIntoView({ block: "center" }));
           await settle(page);
@@ -51142,12 +51298,12 @@ describe("the model mark says what a stage runs on next", () => {
       for (const lang of ["en", "uk"] as const) {
         const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=engine-next&lang=${lang}`, { width: 1440, height: 900 }, "light", lang, "reduce");
         try {
-          const verify = page.locator(`${card("t-engine")} :is(.bc-chain, .bc-full) [data-stage="verify"]`);
+          const verify = page.locator(`${card("t-engine")} :is(.bc-chain, .wk) [data-stage="verify"]`);
           await verify.waitFor({ timeout: 60_000 });
           const next = translate(lang, "kanban.identity.next", { values: "" }).trim();
           expect(await verify.getAttribute("title")).not.toContain(next);
           await page.evaluate(() => (window as unknown as { engineNextFixture: { override(): void } }).engineNextFixture.override());
-          await page.waitForFunction(([selector, words]) => { const title = document.querySelector(selector!)?.getAttribute("title") ?? ""; return title.includes(words!) && title.split(words!)[1]!.includes("Opus"); }, [`${card("t-engine")} :is(.bc-chain, .bc-full) [data-stage="verify"]`, next] as const, { timeout: 30_000 });
+          await page.waitForFunction(([selector, words]) => { const title = document.querySelector(selector!)?.getAttribute("title") ?? ""; return title.includes(words!) && title.split(words!)[1]!.includes("Opus"); }, [`${card("t-engine")} :is(.bc-chain, .wk) [data-stage="verify"]`, next] as const, { timeout: 30_000 });
           expect(await page.locator(card("t-engine-paused")).getAttribute("data-doing")).toBe("pause");
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }

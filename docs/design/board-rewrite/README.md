@@ -25,8 +25,12 @@ built, and of where each function of the older card went.
   left (at 1024 px), else under its first line.
 - A card that waits for your answer has the question's own reason and
   **Answer**; no other card has a button on its face.
-- With several open pipelines the lead one is drawn and one line counts the
-  others. With none, the state is one plain line.
+- Each pipeline that is not over has its own chain, under its name where the card
+  holds several things. The conversations at work outside a pipeline follow, each
+  with its time so far. At most three stand there in all. One line counts what is
+  left out and what is over, a conversation that did not finish apart from the
+  finished ones. A task with nothing under way shows the pipeline its state is
+  about, or one plain line.
 
 One module decides the state for the desktop and the phone: `cardState.ts` over
 `src/lib/pipelines/laneStanding.ts`. `cardFace.ts` turns it into words and a
@@ -50,29 +54,58 @@ technical details: description, agent notes, creation date, checklist, waiting
 reason, priority, links and one row per pipeline with its own menu (attach a
 pull request, checks, review changes, whether it finishes the task).
 
-### The agents' part
+### Who worked
 
-`TaskAgents` (`src/components/kanban/TaskAgents.tsx`) draws the task's stages and
-conversations, and nothing else on the card knows how. It receives through its
-props:
+Under the summary stands the work of the task's agents, pipelines first.
 
-- `lanes`: every pipeline of the task, open ones first, with its stages and each
-  attempt's `startedAt` and `completedAt`; `open` counts those still open;
-- `talks`: the conversations outside a pipeline, each with its engine, state,
-  `startedMs` and `endedMs` (null where no record says);
-- `conversations`: how many the task has in all;
-- `lead`: the pipeline the card's state is about, with the card's own dot;
-- `under`: what a pipeline asks or offers under its stages;
-- `onOpenStage`, `onOpenTalk`, `onOpenAll`: the ways into the large window.
+- **Each pipeline is a fold** with its name, what it does now and how many
+  conversations it has. One that runs, publishes, waits in a queue or asks is
+  open; with none moving, the one the card's state is about is. The others are a
+  line each. A pipeline that starts to move opens by itself, and what the
+  operator folded stays folded.
+- **Conversations outside a pipeline** follow in a fold of their own. A task
+  with no pipeline groups them by day: the newest day is open, earlier ones are
+  folded with their first start and their time in all.
+- **Newest first, everywhere.** What waits to run next is the top line of a
+  pipeline, over its newest run, and one line joins the marks from there down to
+  the first run. Runs of an earlier day stand under that day's name.
+- **A row** says the role with its engine mark, the try when it is not the first,
+  the subject, the start, the length and the result. A mark at its left gives the
+  state: a tick, the green dot of work, a ring for a pause or a wait, a turned
+  arrow for a run that sent the work back, a cross for one that did not finish.
+  The words are in the row's accessible name. A fact with no record has nothing in
+  its place.
+- **A press on a row** opens its conversation in the large window, on the phone
+  full screen. The card holds no conversation text and no composer. A stage's
+  name in the top line opens its first message.
+- **A long list** keeps its newest eight rows, three in a card under 420 px. One
+  line says how many stand below and from when to when, and a press shows them
+  with the focus on the first. A single row left over is drawn, not counted.
 
-Another drawing of the same facts replaces this one component. Today it is a
-plain list of each pipeline's stages, the loose conversations under them and the
-finished pipelines behind a count.
+`taskWork.ts` is the one model: `taskWork` for the opened card, the window and the
+phone, `closedWork` for the closed card. It reads only records and holds the
+order. `TaskWorkList.tsx` draws the first and `CardWork.tsx` the second, on the
+desktop and the phone alike. What a pipeline asks or offers (a question's form, a
+draft's Start) comes in through `under` and stands under its heading.
+
+### Beside the conversation
+
+The large window's left column is the same list: the task's name, where this
+conversation stands ("6 of 16"), ‹ to the newer neighbour and › to the older one,
+and every group, a name and a time to a row. A row with a × is a conversation
+that is open; one that was only passed on the way leaves the open ones by itself.
+A stage's first message stands under "First messages", and what is open from
+other tasks under those. An agent with no card has the plain list of open agents.
+
+On the phone a strip under the bar names both neighbours, and the place between
+them opens the list as a sheet.
 
 ## The menu
 
 Three groups: the pipeline, the task, and what takes the card away. "Retry or
-skip", "Look" and "Move" open in place. A row that cannot be chosen says why in
+skip", "Look" and "Move" open in place. A task with several pipelines under way
+names each of them in the first group, and what can be done with a pipeline,
+closing it too, opens under its name. A row that cannot be chosen says why in
 its tooltip. The groups are plain data (`cardMenu.ts`), and the phone's sheet
 draws the same ones.
 
@@ -85,8 +118,8 @@ One column at a time, the same card stood up in it (`PhoneCard.tsx` over
   desktop's header; an empty column says so. The timeline is the tab after the
   four columns, so the Overview, which has none, draws four.
 - **The closed card** folds the stages already passed into a count and keeps the
-  ones ahead in one line, with the place the lane stands at between them. A task
-  with several open pipelines draws one short chain for each, under its name.
+  ones ahead in one line, with the place the lane stands at between them. Several
+  pipelines and conversations at work stand as on the desktop.
   The tokens share the state's first line where there is room and take a line of
   their own where there is not. Pictures are one row that opens the album; the
   picture is read only when the card comes near the screen.
@@ -118,7 +151,7 @@ One column at a time, the same card stood up in it (`PhoneCard.tsx` over
 | Past attempts, return counts, the graph | The large window, through "Open stages" |
 | A stage's model, effort, place and next model | The tooltip of the stage's name; the large window shows them in full. On the phone the stage's row on the pipeline's screen has them. |
 | A lane's optional failed checks, merge note and links | The lane's row in the technical details; the task's row above holds every link, so a lane names its own only beside other lanes or when it has no pull request |
-| Conversations and the composer in the card | The large window, from a stage's name, the conversations link or "Ask" |
+| Conversations and the composer in the card | The large window, from a row of the opened card |
 | Attach a link, checks, review changes | The pipeline's menu in the technical details |
 | How often a finding was seen again, and when last | Technical details |
 | Description, agent notes | Technical details; editing the description is also in the card menu |
@@ -136,8 +169,15 @@ One column at a time, the same card stood up in it (`PhoneCard.tsx` over
 - The summary, the progress estimate and a stage's result appear only when an
   agent wrote them.
 - A lane paused before pauses recorded their author says only "Paused".
-- A conversation's start is the time the task took it on. A conversation the
-  task holds without that record has no start.
+- A run of a stage has no subject on record: its conversation is titled after the
+  task and the stage, so the row says the stage alone. A conversation outside a
+  pipeline has its title.
+- A conversation outside a pipeline reports no result. While it works its row has
+  the agent's own words about now, when the agent published any.
+- Such a conversation ends with its last turn; nothing records a later end. One at
+  work counts from its current turn, as it may have been taken up again after days.
+- A run stopped by a pause has a length only when the stop was recorded. A round
+  of a review loop from before reviews were stages has no length and no result.
 - A model with no public API price is named in place of a sum.
 
 ## Rendering
@@ -148,6 +188,10 @@ The kanban driver has the cases:
 LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=<chrome> LLV_STATE_DIR=<private dir> LLV_EVIDENCE_DIR=<dir> \
   bash scripts/gate-slot.sh bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "stage chain board"
 ```
+
+The opened card has its own scenes (`openedCard.fixture.ts`): three pipelines and
+two loose conversations, nine conversations over three days, two pipelines side by
+side and one of twenty runs. `-t "opened card's work"` draws them in either driver.
 
 They draw the board at 1440 and 1024 px, light and dark, in both languages, and
 fail on cut, covered or overlapping text, a menu or a flap that cuts a line, a

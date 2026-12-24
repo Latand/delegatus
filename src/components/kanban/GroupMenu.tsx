@@ -59,8 +59,7 @@ export function MenuRows({ groups, onDone, onRefused }: {
   const [section, setSection] = useState<string | null>(null);
   const pick = (row: MenuRow) => { onDone(!row.keepFocus); row.onSelect?.(); };
   return groups.map((group) => (
-    <div key={group.id} className="gm-group" role="group" aria-label={group.title}>
-      {group.title ? <div className="gm-title" role="presentation">{group.title}</div> : null}
+    <div key={group.id} className="gm-group" role="group">
       {group.rows.map((row) => {
         const open = section === row.id;
         const swatches = row.inside?.filter((entry) => entry.swatch !== undefined) ?? [];

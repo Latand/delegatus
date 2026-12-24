@@ -638,7 +638,6 @@ export function MobileKanban(props: MobileKanbanProps) {
   const onSaveHold = useStableCallback((id: string, hold: Partial<TaskHold> | null) => { const item = itemsByKey.get(id); if (item) saveHold(item, hold); });
   const onCancelHold = useStableCallback(() => setHoldEditingKey(null));
   const onOpenMember = useStableCallback((file: FileEntry) => props.onOpenConversation(file));
-  const onOpenTalks = useStableCallback((card: KanbanCardModel) => openTask(card));
   /* A stage with no conversation yet is configured on its pipeline's screen. */
   const onOpenStage = useStableCallback((pipeline: Pipeline, stage: PipelineStage) => {
     const target = attemptNavTarget(latestAttempt(pipeline, stage.id));
@@ -693,7 +692,7 @@ export function MobileKanban(props: MobileKanbanProps) {
       flag: then((on) => sendCardDismissal(item, on)),
       hide: then(() => onHide(card)),
     };
-    const groups = cardMenuGroups({ t, card, lead, busy: lead ? acts.acting(lead) : null, ports });
+    const groups = cardMenuGroups({ t, card, lead, busy: (pipeline) => acts.acting(pipeline), ports });
     if (card.task) groups.splice(-1, 0, { id: "whole", rows: [
       { id: "openTask", icon: ArrowRight, label: t("boardMenu.openTask"), keepFocus: true, onSelect: then(() => openTask(card)) },
       { id: "details", icon: ScrollText, label: t("kanban.details"), keepFocus: true, onSelect: then(() => openTask(card, { edit: "details" })) },
@@ -712,8 +711,8 @@ export function MobileKanban(props: MobileKanbanProps) {
 
   /* One object for the board's life, so a poll re-renders only the cards it changed. */
   const cardPorts = useMemo<PhoneCardPorts>(
-    () => ({ onToggle, onFollow, onSheet, onMove, onAnswer, onAsk, onSaveHold, onCancelHold, onOpenMember, onOpenTalks, onOpenStage, onFocusCard, onOpenConversations, onStartEdit, onHide, onOpenAttempt, onDismissLaunch, onPipelineMenu, onWorkLinks, pipelinePorts: browserPipelinePorts }),
-    [onToggle, onFollow, onSheet, onMove, onAnswer, onAsk, onSaveHold, onCancelHold, onOpenMember, onOpenTalks, onOpenStage, onFocusCard, onOpenConversations, onStartEdit, onHide, onOpenAttempt, onDismissLaunch, onPipelineMenu, onWorkLinks],
+    () => ({ onToggle, onFollow, onSheet, onMove, onAnswer, onAsk, onSaveHold, onCancelHold, onOpenMember, onOpenStage, onFocusCard, onOpenConversations, onStartEdit, onHide, onOpenAttempt, onDismissLaunch, onPipelineMenu, onWorkLinks, pipelinePorts: browserPipelinePorts }),
+    [onToggle, onFollow, onSheet, onMove, onAnswer, onAsk, onSaveHold, onCancelHold, onOpenMember, onOpenStage, onFocusCard, onOpenConversations, onStartEdit, onHide, onOpenAttempt, onDismissLaunch, onPipelineMenu, onWorkLinks],
   );
   const { seatRefs, projectLabel } = props;
   const seatConversationIds = useMemo(() => [...(seatRefs?.conversationIds ?? []), ...(seatRefs?.previous?.conversationIds ?? [])], [seatRefs]);

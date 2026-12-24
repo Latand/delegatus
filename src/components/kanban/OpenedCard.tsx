@@ -3,8 +3,6 @@
 import { MessageCircleQuestion } from "lucide-react";
 import type { ReactNode } from "react";
 
-import { needLabel } from "@/components/attention/decision";
-import { rowStateWord } from "@/components/mobile/mobileBoardModel";
 import { isSeatTickNotice } from "@/components/orchestrator/openSeatTick";
 import { useTaskChipAttached, useTaskChipsFull, type TaskChip } from "@/components/orchestrator/taskChips";
 import type { ConversationDrafts } from "@/components/pipelines/conversationDraftClient";
@@ -12,25 +10,24 @@ import { conversationDraftLane, DraftStartButton, DraftStartNote } from "@/compo
 import { laneQuestion } from "@/components/pipelines/laneQuestion";
 import { LaneAnswerDeliveryLine } from "@/components/pipelines/LaneQuestionForm";
 import { AnswerReport, UnreviewedNote } from "@/components/pipelines/PipelineBlock";
-import { pipelineAnswers, pipelineEnded } from "@/components/pipelines/pipelineBlockModel";
+import { pipelineAnswers } from "@/components/pipelines/pipelineBlockModel";
 import { CardPrototypeButton } from "@/components/prototypeReview/PrototypeReviewButton";
 import { noteShownBesideSummary } from "@/components/tasks/TaskSummaryPanel";
-import { cleanTitle } from "@/components/utils";
 import type { WorkLinkTarget } from "@/components/workLinks/workLinksContext";
-import { useLocale, type TFunction } from "@/lib/i18n";
+import { useLocale } from "@/lib/i18n";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import { taskChipTitle } from "@/lib/selection/selectedContext";
 import type { FileEntry } from "@/lib/types";
 
 import { askOrchestratorAboutTask } from "./askOrchestrator";
 import { CardFacts, CardSummary, cardNews } from "./CardFacts";
-import { laneFace, stopNote, type CardFace, type LaneFace } from "./cardFace";
+import { stopNote, type CardFace, type FaceWords } from "./cardFace";
 import { CardInlineText, type CardEditField } from "./CardInlineText";
 import { ConversationDraftNotice, EditNotices, SeatTickNoticeButton, UnstartedLaunches } from "./CardNotices";
 import { laneState } from "./cardState";
 import { CardTechnical } from "./CardTechnical";
 import { CardDrafts } from "./KanbanDrafts";
-import type { KanbanCard as KanbanCardModel, KanbanMember, KanbanUnstartedLaunch } from "./kanbanModel";
+import type { KanbanCard as KanbanCardModel, KanbanUnstartedLaunch } from "./kanbanModel";
 import type { PastAttempt } from "./pipelineGraph";
 import type { PipelinePorts } from "./pipelinePorts";
 import { stageNames } from "./PipelineSection";
@@ -38,13 +35,14 @@ import { RemoteAgents, type RemoteAgentView } from "./RemoteAgents";
 import { HostChip, RemoteLanes } from "./RemoteLanes";
 import type { RemoteCard } from "./remoteFeed";
 import type { StageDrafts } from "./stageDrafts";
-import { TaskAgents, type LooseTalk } from "./TaskAgents";
 import { taskChronology } from "./taskChronologyModel";
 import { TaskStepsLine } from "./TaskStepsLine";
+import { laneNow, taskWork, type Talk } from "./taskWork";
+import { TaskWorkList } from "./TaskWorkList";
 
 /*
  * An opened card under its title (docs/design/board-rewrite/README.md): the
- * summary, the agents, the news and the pictures, «Ask», and the technical
+ * summary, the work of its agents, the news and the pictures, «Ask», and the technical
  * details folded at the end. The desktop card and the phone's draw this one
  * body; what differs between them comes through the ports and the slots.
  */
@@ -69,8 +67,6 @@ export interface CardEditing {
 /** Where the opened card's rows lead. */
 export interface OpenedCardPorts {
   onOpenMember: (file: FileEntry) => void;
-  /** Every conversation of the task: the desktop's large window, the phone's task screen. */
-  onOpenTalks: (card: KanbanCardModel) => void;
   onOpenStage: (pipeline: Pipeline, stage: PipelineStage, cardId: string) => void;
   onFocusCard: (cardId: string) => void;
   onOpenConversations: () => void;
@@ -93,11 +89,9 @@ export interface OpenedCardProps extends CardEditing, OpenedCardPorts {
   nowMs: number;
   /** The state in words, as the closed card says it. */
   face: CardFace;
-  words: Parameters<typeof laneFace>[0];
+  words: FaceWords;
   /** The card's own state line, where the chain does not tell it. */
   plain: ReactNode;
-  dot: ReactNode;
-  capsule: ReactNode;
   answer: ReactNode;
   /** A stage asks and its form stands here, so no button repeats it. */
   asked: boolean;
@@ -105,7 +99,7 @@ export interface OpenedCardProps extends CardEditing, OpenedCardPorts {
   remoteAgents?: readonly RemoteAgentView[];
   /** «Ask about this task», where a seat can take it. */
   ask: ReactNode;
-  /** The estimate in words, for a board whose dot opens no facts. */
+  /** The estimate in words: no dot of an opened card opens the facts. */
   progress?: string | null;
   /** The project's seat conversations: the news names their answers the orchestrator's. */
   seatConversationIds?: readonly string[];
@@ -114,42 +108,29 @@ export interface OpenedCardProps extends CardEditing, OpenedCardPorts {
   drafts?: StageDrafts;
 }
 
-function talkOf(t: TFunction, card: KanbanCardModel, member: KanbanMember): LooseTalk {
-  const { file } = member;
-  const taken = card.task?.assignments.find((entry) => (entry.conversationId && entry.conversationId === file.conversationId) || entry.path === file.path);
-  const started = Date.parse(taken?.at ?? "");
-  return {
-    key: member.key,
-    title: cleanTitle(file.title ?? "", 80) || t("kanban.untitledConversation"),
-    engine: file.engine,
-    state: member.need && member.needsYou ? needLabel(t, member.need) : rowStateWord(t, { key: member.state, activity: member.activity }),
-    asks: member.needsYou,
-    working: member.working,
-    startedMs: Number.isFinite(started) ? started : null,
-    endedMs: member.working ? null : file.mtime * 1000,
-    file,
-  };
+/** Where a row leads: a stage's newest run the way the stage itself opens, any other conversation by its transcript or its record. */
+export function openTalk(talk: Talk, cardId: string, ports: Pick<OpenedCardPorts, "onOpenStage" | "onOpenMember" | "onOpenAttempt">): void {
+  if (talk.stage?.latest) ports.onOpenStage(talk.stage.pipeline, talk.stage.stage, cardId);
+  else if (talk.file) ports.onOpenMember(talk.file);
+  else if (talk.conversation) ports.onOpenAttempt(talk.conversation);
 }
 
 /** Everything under the title of an opened card, from what a returning person reads first to the technical details. */
-export function OpenedCard({ title, face, words, plain, dot, capsule, answer, asked, remote, ask, progress = null, ...props }: OpenedCardProps) {
+export function OpenedCard({ title, face, words, plain, answer, asked, remote, ask, progress = null, ...props }: OpenedCardProps) {
   const { card, editing, failedEdit, incomingEdit, nowMs } = props;
   const { t } = useLocale();
   const { task } = card;
   const pipelines = card.pipelines.map((summary) => summary.pipeline);
   const lead = face.lane;
-  const ended = (lane: LaneFace) => pipelineEnded(lane.summary.pipeline);
-  /* The answer form under the chain asks the question in full, so the line above it only says whose turn it is. */
-  const asks = (lane: LaneFace): LaneFace => (laneQuestion(lane.summary.pipeline) && laneState(lane.summary.pipeline).owner === "you" ? { ...lane, line: t("cardState.you.plain") } : lane);
-  const lanes = card.pipelines
-    .map((summary) => asks(summary === lead?.summary ? lead : laneFace(words, summary)))
-    .sort((a, b) => Number(ended(a)) - Number(ended(b)));
+  const whole = taskWork(words, card, lead);
+  /* The answer form in the pipeline asks the question in full, so its heading only says whose turn it is. */
+  const work = { ...whole, lanes: whole.lanes.map((lane) => (laneQuestion(lane.pipeline) && laneState(lane.pipeline).owner === "you" ? { ...lane, now: laneNow(words, { ...lane.face, line: t("cardState.you.plain") }) } : lane)) };
   const entries = taskChronology({ taskCreatedAt: task?.createdAt ?? null, pipelines, past: card.past, cleared: card.cleared, seatConversationIds: props.seatConversationIds ?? [] });
   /* A note the state line already says is no news. */
   const said = lead ? stopNote(task, laneState(lead.summary.pipeline)) : null;
   const { news, routine } = cardNews(entries, said ? undefined : noteShownBesideSummary(task?.note, task?.summary));
   const store = props.conversationDrafts;
-  /* What a lane asks of the operator, or offers, under its own stages. */
+  /* What a lane asks of the operator, or offers, under its own heading. */
   const under = (pipeline: Pipeline) => {
     const names = stageNames(t, pipeline);
     const nameOf = (stage: PipelineStage) => names.get(stage.id) ?? stage.id;
@@ -181,17 +162,9 @@ export function OpenedCard({ title, face, words, plain, dot, capsule, answer, as
         task ? <button type="button" className="bc-text" data-describe={card.id} aria-label={t("kanban.editDescription")} onClick={() => props.onStartEdit(card, "description")}>{card.description}</button> : <p className="bc-text">{card.description}</p>
       ) : null}
       {task && isSeatTickNotice(task.text) ? <SeatTickNoticeButton project={card.project} /> : null}
-      <TaskAgents
-        lanes={lanes}
-        open={lanes.filter((lane) => !ended(lane)).length}
-        talks={card.members.filter((member) => member.stage === null).map((member) => talkOf(t, card, member))}
-        conversations={card.conversations}
-        lead={lead && !plain ? { pipelineId: lead.summary.pipeline.id, dot, capsule } : null}
-        under={under}
-        onOpenStage={(pipeline, stage) => props.onOpenStage(pipeline, stage, card.id)}
-        onOpenTalk={props.onOpenMember}
-        onOpenAll={() => props.onOpenTalks(card)}
-      />
+      <TaskWorkList work={work} words={words} layout="card" title={title} lead={lead?.summary.pipeline.id ?? null} under={under}
+        onOpenTalk={(talk) => openTalk(talk, card.id, props)}
+        onOpenStage={(pipeline, stage) => props.onOpenStage(pipeline, stage, card.id)} />
       {remote ? <><RemoteLanes remote={remote} title={title} nowMs={nowMs} /><HostChip remote={remote} /></> : null}
       {props.remoteAgents?.length ? <RemoteAgents rows={props.remoteAgents} nowMs={nowMs} /> : null}
       <CardFacts taskId={task?.id ?? null} title={title} news={news} steps={card.stepSummary ? <TaskStepsLine summary={card.stepSummary} /> : null} pipelines={pipelines} files={card.members.map((member) => member.file)} filesAvailable={!remote && pipelines.length > 0} nowMs={nowMs} />

@@ -17557,7 +17557,7 @@ describe("the stage chain board on the phone", () => {
       }
       for (const holder of new Set(text.map((line) => line.holder))) if (contrast(holder) < 4.5 && !holder.closest("[aria-disabled=true], :disabled")) problems.push(`${name}: «${holder.textContent!.trim().slice(0, 30)}» is pale, ${contrast(holder).toFixed(2)}`);
       for (const element of root.querySelectorAll<HTMLElement>("*:not(.sr-only, .sr-only *)")) if (element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).overflowX !== "visible" && element.innerText?.trim()) problems.push(`${name}: «${element.innerText.slice(0, 40)}» is cut`);
-      const marks: Line[] = [...root.querySelectorAll(".bc-dot, .bc-node, .bc-capsule, .pc-pictures img")].filter(shown).map((mark) => { const { left, right, top, bottom } = mark.getBoundingClientRect(); return { left, right, top, bottom, holder: mark, text: `<${mark.classList[0] ?? mark.tagName}>` }; });
+      const marks: Line[] = [...root.querySelectorAll(".bc-dot, .bc-node, .bc-capsule, .wk-node > *, .wk-who > :first-child, .wk-go, .pc-pictures img")].filter(shown).map((mark) => { const { left, right, top, bottom } = mark.getBoundingClientRect(); return { left, right, top, bottom, holder: mark, text: `<${mark.classList[0] ?? mark.tagName}>` }; });
       const all = [...text, ...marks];
       all.forEach((a, index) => { for (const b of all.slice(index + 1)) if (a.holder !== b.holder && !a.holder.contains(b.holder) && !b.holder.contains(a.holder) && meet(a, b)) problems.push(`${name}: «${a.text}» lies on «${b.text}»`); });
       /* A finger's worth around every control, the neighbours in their places. The card itself answers beside its title. */
@@ -17578,7 +17578,7 @@ describe("the stage chain board on the phone", () => {
     return {
       problems: [...new Set(problems)],
       cards: cards.map((card) => ({
-        id: card.dataset.phoneCard!, doing: card.dataset.doing!, height: Math.round(card.getBoundingClientRect().height), lanes: card.querySelectorAll("[data-phone-card-lane]").length,
+        id: card.dataset.phoneCard!, doing: card.dataset.doing!, height: Math.round(card.getBoundingClientRect().height), lanes: card.querySelectorAll("[data-card-lane]").length,
         live: card.querySelectorAll('[data-stage-live], .bc-dot[data-doing="run"]').length, buttons: [...card.querySelectorAll("button")].filter((button) => !button.matches("[data-phone-card-title], [data-spend], [data-phone-card-pictures]")).map((button) => button.innerText.trim()),
         says: [...card.querySelectorAll<HTMLElement>(".bc-say")].filter(shown).map((line) => line.innerText.replace(/\s+/g, " ").trim()),
       })),
@@ -17685,6 +17685,97 @@ describe("the stage chain board on the phone", () => {
       }
     } finally {
       fs.writeFileSync(path.join(out, `${width}.json`), JSON.stringify({ readings, failures }, null, 2) + "\n");
+      await browser.close();
+      sockets.close();
+      server.stop();
+    }
+    if (failures.length) console.error(`${failures.length} failures\n${failures.join("\n")}`);
+    expect(failures.length).toBe(0);
+  }, 300_000);
+
+  /* The opened card's work on the phone (openedCard.fixture.ts): the same scenes and order as the desktop's, the held
+     menu that names each pipeline, and the task's list over the conversation on the full screen. */
+  browserTest("390×844: the opened card's work, its menu by pipeline and the task's list over a conversation, in both languages and themes", async () => {
+    const { INVOICE_NOW, INVOICE_PROJECT, invoiceRoutes } = await import("@/components/kanban/invoiceBoard.fixture");
+    const { openedCardRecords } = await import("@/components/kanban/openedCard.fixture");
+    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "opened-card");
+    fs.mkdirSync(out, { recursive: true });
+    let lang: "en" | "uk" = "en";
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/opened-card/390"), "src/components/kanban/issue1695Evidence.fixture.tsx", invoiceRoutes(() => lang, (pipelines) => filesReadSummary([], pipelines).pipelines, openedCardRecords));
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"], env: sockets.env, ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
+    const failures: string[] = [];
+    const readings: Record<string, unknown> = {};
+    const only = process.env.LLV_CHAIN_PHONE_ONLY;
+    try {
+      for (const locale of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const surface = `390-${locale}-${theme}`;
+        if (only && !surface.includes(only)) continue;
+        lang = locale;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline&scene=invoices&cards=closed#p=${INVOICE_PROJECT}`, { width: 390, height: 844 }, theme, locale, "reduce", true, 2, new Date(INVOICE_NOW));
+        const card = (id: string) => `[data-phone-card="task:${id}"]`;
+        const read = async (name: string) => {
+          await pause(page, 150);
+          const reading = await readScreen(page);
+          readings[`${surface}/${name}`] = reading;
+          for (const problem of reading.problems) failures.push(`${surface}/${name}: ${problem}`);
+          await page.screenshot({ path: path.join(out, `${surface}-${name}.png`) });
+        };
+        const top = (selector: string) => page.locator(selector).first().evaluate((element) => { (element as HTMLElement).style.scrollMarginTop = "8px"; element.scrollIntoView({ block: "start" }); });
+        const rows = (id: string) => page.locator(`${card(id)} [data-talk]`).evaluateAll((all) => all.filter((row) => row.checkVisibility()).map((row) => (row as HTMLElement).dataset.talk!));
+        try {
+          await page.locator(card("parts")).waitFor({ timeout: 30_000 });
+          await top(card("parts")); await read("closed-parts");
+          await top(card("receipt")); await read("closed-receipt");
+          for (const id of ["parts", "receipt", "long"]) {
+            await page.locator(`${card(id)} [data-phone-card-title]`).tap();
+            await page.locator(`${card(id)} [data-task-agents]`).waitFor();
+            await top(card(id)); await read(`opened-${id}`);
+            await top(`${card(id)} [data-task-agents]`); await read(`opened-${id}-work`);
+            const before = await rows(id);
+            if (id === "long") {
+              if (before.length !== 3) failures.push(`${surface}: a pipeline of twenty runs starts with ${before.length} rows`);
+              await page.locator(`${card(id)} .wk-rest button:visible`).tap();
+              if ((await rows(id)).length !== 20) failures.push(`${surface}: the rest of the runs did not come`);
+              await read("opened-long-all");
+            }
+            if (id !== "parts") await page.locator(`${card(id)} [data-phone-card-title]`).evaluate((element) => (element as HTMLElement).click());
+          }
+          await top(card("parts"));
+          await holdFinger(page, `${card("parts")} [data-phone-card-title]`);
+          await page.locator("[data-phone-card-menu]").waitFor();
+          await pause(page, 400);
+          await read("menu");
+          await page.locator("[data-phone-card-menu] [data-menu-row^='lane:']").nth(1).tap();
+          await read("menu-pipeline");
+          await page.locator("[data-mobile2-close]").first().tap();
+          await page.locator("[data-phone-card-menu]").waitFor({ state: "detached" });
+          await page.locator(`${card("parts")} [data-talk="lane-parts-plan:build:1"]`).tap();
+          await page.locator("[data-task-talks] [data-talk-place]").waitFor();
+          await pause(page, 500);
+          await page.screenshot({ path: path.join(out, `${surface}-chat.png`) });
+          const place = () => page.locator("[data-task-talks] [data-talk-place]").innerText();
+          if (!/^1\D+16/.test(await place())) failures.push(`${surface}: the newest run stands at ${await place()}`);
+          await page.locator('[data-talk-step="next"]').tap();
+          await page.waitForFunction(() => /^2\D/.test(document.querySelector<HTMLElement>("[data-task-talks] [data-talk-place]")?.innerText ?? ""));
+          await page.locator("[data-task-talks] [data-talk-place]").tap();
+          await page.locator(".wk-sheet [data-task-agents]").waitFor();
+          await pause(page, 400);
+          await read("talks");
+          await page.locator('.wk-sheet [data-talk^="lane-parts-plan:plan"]').tap();
+          await page.locator(".wk-sheet").waitFor({ state: "detached" });
+          await page.waitForFunction(() => /^6\D/.test(document.querySelector<HTMLElement>("[data-task-talks] [data-talk-place]")?.innerText ?? ""));
+          await pause(page, 300);
+          await page.screenshot({ path: path.join(out, `${surface}-chat-other.png`) });
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `${surface}-failed.png`) }).catch(() => undefined);
+          failures.push(`${surface}: ${error instanceof Error ? error.message.split("\n").slice(0, 3).join(" ") : String(error)}`);
+        } finally { await context.close(); }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "390.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
       await browser.close();
       sockets.close();
       server.stop();

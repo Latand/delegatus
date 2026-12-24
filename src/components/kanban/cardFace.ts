@@ -336,28 +336,35 @@ export function cardFace(words: FaceWords, card: FaceInput, state: CardState | n
   return { doing, lane, line: speaks ? null : line, facts };
 }
 
-const LANES_DRAWN = 3;
+/** Chains and working conversations a closed card draws; what is left is counted. */
+export const CARD_DRAWN = 3;
 
 export interface CardLanes {
   /** Every pipeline that is not over, in the card's order (the newest work first), at most three; the card's own is always among them. With none, the one the state is about. */
   chains: LaneFace[];
+  /** How many of `chains` are not over: all, or none. */
+  open: number;
   /** Unfinished ones left out. */
   more: number;
-  /** Pipelines that are over, where several chains stand and none of them says so. */
-  finished: number;
+  /** The card's pipelines that are over. */
+  over: number;
 }
 
-/** The chains of a closed card with room for each of them: the phone's. */
+/** The chains of a closed card, the desktop's and the phone's alike. */
 export function cardLanes(words: FaceWords, card: Pick<KanbanCard, "pipelines">, face: Pick<CardFace, "lane">): CardLanes {
   const { lane } = face;
-  if (!lane) return { chains: [], more: 0, finished: 0 };
-  const open = card.pipelines.map((summary) => ({ summary, state: laneState(summary.pipeline) })).filter(({ summary, state }) => summary === lane.summary || (state.owner !== "done" && summary.pipeline.stages.length > 0));
-  if (open.length < 2) return { chains: [lane], more: 0, finished: 0 };
-  const drawn = open.slice(0, LANES_DRAWN);
-  if (!drawn.some(({ summary }) => summary === lane.summary)) drawn[LANES_DRAWN - 1] = open.find(({ summary }) => summary === lane.summary)!;
+  if (!lane) return { chains: [], open: 0, more: 0, over: 0 };
+  const states = card.pipelines.map((summary) => ({ summary, state: laneState(summary.pipeline) }));
+  const over = states.filter(({ state }) => state.owner === "done").length;
+  const open = states.filter(({ summary, state }) => state.owner !== "done" && (summary === lane.summary || summary.pipeline.stages.length > 0));
+  if (!open.length) return { chains: [lane], open: 0, more: 0, over };
+  const drawn = open.slice(0, CARD_DRAWN);
+  const own = open.find(({ summary }) => summary === lane.summary);
+  if (own && !drawn.includes(own)) drawn[CARD_DRAWN - 1] = own;
   return {
     chains: drawn.map(({ summary, state }) => (summary === lane.summary ? lane : laneFace(words, summary, state))),
+    open: drawn.length,
     more: open.length - drawn.length,
-    finished: card.pipelines.length - open.length,
+    over,
   };
 }

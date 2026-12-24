@@ -228,7 +228,7 @@ async function showing(host: HTMLElement, key: string) {
   return readerOf(host, key)!;
 }
 
-test("the window lists exactly the open agents, in the order they were opened, each with its reader's own role, emblem and a name that is never an id", async () => {
+test("the window lists the task's conversations with a × by each open one, and the agents of other tasks under them with their reader's own role, emblem and a name that is never an id", async () => {
   seed([verify2, review, plain]);
   const { host } = mount();
   await tick();
@@ -240,33 +240,25 @@ test("the window lists exactly the open agents, in the order they were opened, e
   await showing(host, "conversation_verify-2");
   const list = agentWindow(host)!.querySelector<HTMLElement>(".aw-list")!;
   expect(segmentKeys(list)).toEqual(["conversation_verify-2", "conversation_review-1", "conversation_plain-1"]);
-  expect(list.querySelector("[data-open-agents-count]")?.textContent).toBe("3 agents open");
+  /* Every conversation of the task, newest first, and where the one on screen stands. */
+  expect([...list.querySelectorAll<HTMLElement>("[data-talk]")].map((row) => row.dataset.talk)).toEqual(["p-search:verify:2", "p-search:review:1", "p-search:verify:1", "p-search:implement:1"]);
+  expect([list.querySelector("[data-window-task]")?.textContent, list.querySelector("[data-talk-place]")?.textContent]).toEqual(["Restore search results after the index rebuild", "1 of 4"]);
   for (const segment of segments(list)) {
-    const reader = readerOf(host, segment.dataset.openAgent!);
-    expect(reader).toBeTruthy();
-    /* One source: the row wears the role the reader's ribbon wears, and the same emblem. */
-    expect(segment.dataset.role).toBe(reader!.dataset.role!);
-    expect(segment.querySelector(".or-emblem svg")?.getAttribute("class")).toBe(reader!.querySelector(".role-mark-emblem svg")?.getAttribute("class") ?? "");
+    expect(readerOf(host, segment.dataset.openAgent!)).toBeTruthy();
     expect(segment.textContent).not.toContain("conversation_");
     expect(segment.textContent).not.toContain("/fixture/");
-    /* Every row closes its agent with a × of its own. */
+    /* Every open agent closes with a × of its own. */
     expect(segment.querySelector("[data-open-agent-close]")).toBeTruthy();
   }
-  expect(segments(list).map((segment) => segment.dataset.role)).toEqual(["verifier", "reviewer", "neutral"]);
-  expect(segments(list).map((segment) => segment.querySelector(".or-name")?.textContent)).toEqual([
-    "Verify · 2",
-    "Review",
-    "Explorer: list every export toggle and the preset each one belongs to",
-  ]);
-  expect(segments(list).map((segment) => segment.querySelector(".or-card")?.textContent ?? null)).toEqual([
-    "Restore search results after the index rebuild",
-    "Restore search results after the index rebuild",
-    "Simplify the export settings",
-  ]);
-  /* The reader header's dot: the running verify is live, the others idle. */
-  expect(segments(list).map((segment) => segment.querySelector("[data-open-agent-dot]")?.getAttribute("data-open-agent-dot"))).toEqual(["live", "idle", "idle"]);
-  expect(jump(list, "conversation_verify-2")?.getAttribute("aria-label")).toBe("Go to Verify · 2 · Restore search results after the index rebuild: Verifier, working");
+  expect(jump(list, "conversation_verify-2")?.getAttribute("aria-label")).toStartWith("Verify, try 2, working, started ");
   expect(jump(list, "conversation_verify-2")?.getAttribute("aria-current")).toBe("true");
+  const others = segments(list.querySelector('[data-window-group="others"]')!);
+  expect(others.map((segment) => segment.dataset.openAgent)).toEqual(["conversation_plain-1"]);
+  /* One source: the row wears the role the reader's ribbon wears, and the same emblem. */
+  const reader = readerOf(host, "conversation_plain-1")!;
+  expect(others[0]!.dataset.role).toBe(reader.dataset.role!);
+  expect(others[0]!.querySelector(".or-emblem svg")?.getAttribute("class")).toBe(reader.querySelector(".role-mark-emblem svg")?.getAttribute("class") ?? "");
+  expect([others[0]!.querySelector(".or-name")?.textContent, others[0]!.querySelector(".or-card")?.textContent]).toEqual(["Explorer: list every export toggle and the preset each one belongs to", "Simplify the export settings"]);
   /* The list is the window's left column; the window is a dialog over the board, never in it. */
   expect(agentWindow(host)?.querySelector("[role='dialog']")?.firstElementChild).toBe(list);
   expect(agentWindow(host)?.closest(".board, .card, .column, .board-frame")).toBeNull();
@@ -289,12 +281,12 @@ test("no pill while nothing is open, its slot stands all the same, and uk string
   expect(pill(host)?.getAttribute("aria-label")).toBe("Показати 3 відкритих агентів");
   click(pill(host));
   await showing(host, "conversation_verify-2");
-  expect(host.querySelector("[data-open-agents-count]")?.textContent).toBe("3 агенти відкриті");
-  expect(host.querySelector(".aw-list")?.getAttribute("aria-label")).toBe("3 відкриті агенти");
+  expect(host.querySelector("[data-talk-place]")?.textContent).toBe("1 з 4");
+  expect(host.querySelector(".aw-list")?.getAttribute("aria-label")).toBe("Розмови задачі");
   expect(host.querySelector("[data-open-rail-close-all]")?.textContent).toBe("Закрити всі");
-  expect(host.querySelector('[data-agent-window-step="next"]')?.getAttribute("aria-label")).toBe("Наступний агент (Alt+J)");
+  expect(host.querySelector('[data-agent-window-step="next"]')?.getAttribute("aria-label")).toStartWith("Наступна: ");
   expect(readerOf(host, "conversation_verify-2")?.querySelector("[data-reader-close]")?.getAttribute("aria-label")).toBe("Закрити вікно (Esc) — агенти лишаються відкритими");
-  expect(jump(host, "conversation_review-1")?.getAttribute("aria-label")).toStartWith("Перейти до ");
+  expect(jump(host, "conversation_plain-1")?.getAttribute("aria-label")).toStartWith("Перейти до ");
 });
 
 test("an agent draft stays in its card and is not an open agent until it launches", async () => {
@@ -344,7 +336,8 @@ test("opening an agent never widens a column or scrolls the board: the cards kee
   expect(host.querySelector<HTMLElement>("[data-board]")?.getAttribute("style")).toBe(tracks);
   expect(exportCard.classList.contains("has-reader")).toBe(false);
   expect(exportCard.querySelector("[data-kanban-reader], .reader-slot, .readers")).toBeNull();
-  expect(scrolledTo).toEqual([]);
+  /* Only the window's own list brings its row into view. Counted, never compared: a failure would print the whole board. */
+  expect(scrolledTo.filter((element) => !element.closest("[data-agent-window]")).length).toBe(0);
   expect(localStorage.getItem("llv:kanban-wide:v1")).toBeNull();
 });
 
@@ -357,7 +350,7 @@ test("opening, closing and finishing update the list live; the corner × closes 
   click(exportCard.querySelector("[data-member]"));
   await showing(host, "conversation_plain-1");
   expect(segmentKeys(host)).toEqual(["conversation_plain-1"]);
-  expect(host.querySelector("[data-open-agents-count]")?.textContent).toBe("1 agent open");
+  expect(host.querySelector("[data-window-task]")?.textContent).toBe("Simplify the export settings");
   /* The window's corner closes the window; the agent stays open behind the pill, which takes the keyboard. */
   click(readerOf(host, "conversation_plain-1")?.querySelector("[data-reader-close]"));
   await tick();
@@ -373,11 +366,14 @@ test("opening, closing and finishing update the list live; the corner × closes 
   await tick();
   click(pill(second.host));
   await showing(second.host, "conversation_verify-2");
-  const dot = () => segments(second.host).find((segment) => segment.dataset.openAgent === "conversation_verify-2")?.querySelector("[data-open-agent-dot]");
+  const dot = () => segments(second.host).find((segment) => segment.dataset.openAgent === "conversation_plain-1")?.querySelector("[data-open-agent-dot]");
+  expect(dot()?.getAttribute("data-open-agent-dot")).toBe("idle");
+  /* The other task's agent takes its work up again and finishes: its dot follows on the next files. */
+  const plainAs = (extra: Partial<FileEntry>) => second.render([implement, review, verify1, verify2, { ...plain, ...extra }]);
+  plainAs(working);
+  await tick();
   expect(dot()?.getAttribute("data-open-agent-dot")).toBe("live");
-  /* The verify agent finishes its turn: its dot goes quiet on the next files. */
-  const finished = conversation("verify-2", "Re-running the rebuild with traffic", { mtime: NOW - 30, lastTurn: { startedAt: (NOW - 400) * 1_000, endedAt: (NOW - 30) * 1_000 } } as Partial<FileEntry>);
-  second.render([implement, review, verify1, finished, plain]);
+  plainAs({ mtime: NOW - 30, lastTurn: { startedAt: (NOW - 400) * 1_000, endedAt: (NOW - 30) * 1_000 } } as Partial<FileEntry>);
   await tick();
   expect(dot()?.getAttribute("data-open-agent-dot")).toBe("idle");
   expect(dot()?.className).not.toContain("live");
@@ -388,7 +384,8 @@ test("opening, closing and finishing update the list live; the corner × closes 
   expect(segmentKeys(second.host)).toEqual(["conversation_verify-2", "conversation_plain-1"]);
   expect(readerOf(second.host, "conversation_review-1")).toBeNull();
   expect(remembered()).toEqual(["conversation_verify-2", "conversation_plain-1"]);
-  expect(document.activeElement?.getAttribute("data-open-agent-jump")).toBe("conversation_plain-1");
+  /* Its row stays in the task's list and keeps the keyboard. */
+  expect((document.activeElement as HTMLElement | null)?.dataset.talk).toBe("p-search:review:1");
   expect(shown(second.host)).toBe("conversation_verify-2");
 
   click(second.host.querySelector("[data-open-rail-close-all]"));

@@ -8,15 +8,20 @@ import { RoleEmblem, frameRoleName } from "@/components/RoleFrameMark";
 
 import { hostedSheetEdge, setHostedColumnLeft, useHostedSheetEdge } from "../shellLayout";
 import { ChevronRight, CloseGlyph, MaximizeGlyph } from "./kanbanGlyphs";
-import type { OpenAgent } from "./openAgents";
+import type { FaceWords } from "./cardFace";
+import { parseStageDraftAgent, type OpenAgent } from "./openAgents";
+import { talkName, talkOrder, talkPlace, type Talk, type TaskWork } from "./taskWork";
+import { TaskWorkList } from "./TaskWorkList";
 
 /**
  * The agent window (docs/design/agent-window.md, Variant 1): a click on an
  * agent anywhere on the board opens its conversation here, in its normal full
- * view, and the card it came from keeps its geometry. The window holds every
- * agent the operator opened, with their list as its left column: a row brings
- * its agent into the same reader, ‹ › and Alt+J / Alt+K step round the list,
- * a row's × closes that one agent and «Close all» closes every one.
+ * view, and the card it came from keeps its geometry. Its left column is the
+ * task's own list, the one its opened card draws (`TaskWorkList`): every
+ * conversation of the task one press away, ‹ › in the list's order, and a ×
+ * by each that is open. The agents open from other tasks stand under it. An
+ * agent of no card has the list of open agents alone. Alt+J / Alt+K step
+ * round the open agents and «Close all» closes every one.
  *
  * With the window closed and agents still open, the list is one pill in the
  * board's header that brings the window back on the agent shown last.
@@ -61,8 +66,18 @@ export function OpenAgentsPill({ count, open, onOpen }: { count: number; open: b
   );
 }
 
-export function AgentWindow({ agents, current, pending, onJump, onStep, onClose, onCloseAll, onLeave, children }: {
+/** The task whose conversation is in the reader, with all its others. */
+export interface WindowTask {
+  title: string;
+  work: TaskWork;
+  words: FaceWords;
+  lead: string | null;
+  onOpenTalk: (talk: Talk) => void;
+}
+
+export function AgentWindow({ agents, task = null, current, pending, onJump, onStep, onClose, onCloseAll, onLeave, children }: {
   agents: readonly OpenAgent[];
+  task?: WindowTask | null;
   current: string | null;
   /** A first open whose agent is not ready yet: the window is laid out and
       not drawn, so it appears with its conversation. */
@@ -143,23 +158,17 @@ export function AgentWindow({ agents, current, pending, onJump, onStep, onClose,
       <div className="aw-field" aria-hidden="true" />
       <div className="aw-scrim" data-agent-window-scrim="" aria-hidden="true" onClick={onLeave} />
       <section ref={frameRef} className="agent-window" role="dialog" aria-modal="true" aria-label={t("kanban.openAgents.aria", { count })} data-agent-window-frame="">
-        <nav className="aw-list" aria-label={t("kanban.openAgents.aria", { count })}>
-          <div className="aw-head" title={t("kanban.openAgents.shortcut")}>
-            <span className="num" data-open-agents-count="">{t("kanban.openAgents.head", { count })}</span>
-            {/* Stepping needs a second agent; with one open the head is its count alone. */}
-            {count > 1 ? (
-              <span className="aw-steps">
-                <button type="button" className="icon-btn sm" data-agent-window-step="previous" aria-label={t("kanban.agentWindow.previous")} title={t("kanban.agentWindow.previous")} onClick={() => onStep(-1)}>
-                  <ChevronRight flip />
-                </button>
-                <button type="button" className="icon-btn sm" data-agent-window-step="next" aria-label={t("kanban.agentWindow.next")} title={t("kanban.agentWindow.next")} onClick={() => onStep(1)}>
-                  <ChevronRight />
-                </button>
-              </span>
-            ) : null}
-          </div>
-          <OpenAgentsList agents={agents} current={current} onJump={onJump} onClose={onClose} onCloseAll={onCloseAll} />
-        </nav>
+        {task ? <TaskTalks task={task} agents={agents} current={current} onJump={onJump} onClose={onClose} onCloseAll={onCloseAll} /> : (
+          <nav className="aw-list" aria-label={t("kanban.openAgents.aria", { count })}>
+            <div className="aw-head" title={t("kanban.openAgents.shortcut")}>
+              <span className="num" data-open-agents-count="">{t("kanban.openAgents.head", { count })}</span>
+              {/* Stepping needs a second agent; with one open the head is its count alone. */}
+              {count > 1 ? <Steps previous={t("kanban.agentWindow.previous")} next={t("kanban.agentWindow.next")} onPrevious={() => onStep(-1)} onNext={() => onStep(1)} /> : null}
+            </div>
+            <OpenAgentsList agents={agents} current={current} onJump={onJump} onClose={onClose} />
+            <CloseAll onCloseAll={onCloseAll} />
+          </nav>
+        )}
         <div
           ref={readerRef}
           className="aw-reader"
@@ -173,13 +182,70 @@ export function AgentWindow({ agents, current, pending, onJump, onStep, onClose,
   );
 }
 
+/** ‹ ›; a side with no handler has nobody further. */
+function Steps({ previous, next, onPrevious, onNext }: { previous: string; next: string; onPrevious?: () => void; onNext?: () => void }) {
+  return (
+    <span className="aw-steps">
+      <button type="button" className="icon-btn sm" data-agent-window-step="previous" aria-label={previous} title={previous} aria-disabled={!onPrevious || undefined} onClick={onPrevious}>
+        <ChevronRight flip />
+      </button>
+      <button type="button" className="icon-btn sm" data-agent-window-step="next" aria-label={next} title={next} aria-disabled={!onNext || undefined} onClick={onNext}>
+        <ChevronRight />
+      </button>
+    </span>
+  );
+}
+
+function CloseAll({ onCloseAll }: { onCloseAll: () => void }) {
+  const { t } = useLocale();
+  return <button type="button" className="or-close-all" data-open-rail-close-all="" onClick={onCloseAll}>{t("kanban.openAgents.closeAll")}</button>;
+}
+
+/** The left column over a task's conversation: the task's list as its opened card draws it, then what is open from other tasks. */
+function TaskTalks({ task, agents, current, onJump, onClose, onCloseAll }: { task: WindowTask; agents: readonly OpenAgent[]; current: string | null; onJump: (key: string) => void; onClose: (key: string) => void; onCloseAll: () => void }) {
+  const { t } = useLocale();
+  const ref = useRef<HTMLDivElement>(null);
+  const { title, work, words, lead, onOpenTalk } = task;
+  const place = talkPlace(work, current);
+  const open = new Set(agents.map((agent) => agent.key));
+  const own = new Set(talkOrder(work).map((talk) => talk.identity));
+  const lanes = new Set(work.lanes.map((lane) => lane.id));
+  const rest = agents.filter((agent) => !own.has(agent.key));
+  /* The first message of a stage that has not run is this task's too: it is no conversation yet, so it stands apart from them. */
+  const ofTask = (agent: OpenAgent) => lanes.has(parseStageDraftAgent(agent.key)?.pipelineId ?? "");
+  const groups = [
+    { id: "drafts", name: t("taskWork.firstMessages"), agents: rest.filter(ofTask) },
+    { id: "others", name: t("taskWork.otherAgents"), agents: rest.filter((agent) => !ofTask(agent)) },
+  ];
+  useLayoutEffect(() => { ref.current?.querySelector<HTMLElement>('[aria-current="true"]')?.scrollIntoView?.({ block: "nearest" }); }, [current]);
+  return (
+    <nav className="aw-list" aria-label={t("taskWork.list")}>
+      <div className="aw-head aw-task">
+        <b data-window-task="">{title}</b>
+        {place && place.count > 1 ? <div>
+          <span className="num" data-talk-place="">{t("taskWork.of", { n: place.n, count: place.count })}</span>
+          <Steps previous={place.previous ? t("taskWork.previous", { name: talkName(place.previous) }) : t("taskWork.noneBefore")} next={place.next ? t("taskWork.following", { name: talkName(place.next) }) : t("taskWork.noneAfter")}
+            onPrevious={place.previous ? () => onOpenTalk(place.previous!) : undefined} onNext={place.next ? () => onOpenTalk(place.next!) : undefined} />
+        </div> : null}
+      </div>
+      <div ref={ref} className="aw-talks">
+        <TaskWorkList work={work} words={words} layout="list" title={title} lead={lead} current={current} open={open} onOpenTalk={onOpenTalk} onClose={onClose} />
+        {groups.map((group) => (group.agents.length ? <section key={group.id} className="aw-others" data-window-group={group.id} aria-label={group.name}>
+          <h4 title={t("kanban.openAgents.shortcut")}>{group.name}</h4>
+          <OpenAgentsList agents={group.agents} current={current} onJump={onJump} onClose={onClose} />
+        </section> : null))}
+      </div>
+      <CloseAll onCloseAll={onCloseAll} />
+    </nav>
+  );
+}
+
 /** The rows, in the order the agents were opened. */
-export function OpenAgentsList({ agents, current, onJump, onClose, onCloseAll }: {
+export function OpenAgentsList({ agents, current, onJump, onClose }: {
   agents: readonly OpenAgent[];
   current: string | null;
   onJump: (key: string) => void;
   onClose: (key: string) => void;
-  onCloseAll: () => void;
 }) {
   const { t } = useLocale();
   const listRef = useRef<HTMLOListElement>(null);
@@ -194,7 +260,6 @@ export function OpenAgentsList({ agents, current, onJump, onClose, onCloseAll }:
     if (jumps?.length) jumps[Math.min(at, jumps.length - 1)]!.focus({ preventScroll: true });
   }, [agents]);
   return (
-    <>
       <ol ref={listRef} className="or-list">
         {agents.map((agent, index) => {
           const role = frameRoleName(t, agent.role);
@@ -237,9 +302,5 @@ export function OpenAgentsList({ agents, current, onJump, onClose, onCloseAll }:
           );
         })}
       </ol>
-      <button type="button" className="or-close-all" data-open-rail-close-all="" onClick={onCloseAll}>
-        {t("kanban.openAgents.closeAll")}
-      </button>
-    </>
   );
 }

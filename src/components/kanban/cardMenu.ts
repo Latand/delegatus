@@ -46,8 +46,6 @@ export interface MenuRow {
 
 export interface MenuGroup {
   id: string;
-  /** Named only where the card holds several open lanes and the group is one's. */
-  title?: string;
   rows: MenuRow[];
 }
 
@@ -76,8 +74,8 @@ export interface CardMenuInput {
   card: KanbanCard;
   /** The lane the card's chain draws. */
   lead: Pipeline | null;
-  /** An action on that lane the server has not answered yet. */
-  busy: PipelineActionKind | null;
+  /** An action on a lane the server has not answered yet. */
+  busy: (pipeline: Pipeline) => PipelineActionKind | null;
   /** Rows the host builds itself, after the lane's: a pipeline drafted from the card's conversation. */
   extra?: readonly MenuRow[];
   ports: CardMenuPorts;
@@ -90,7 +88,8 @@ const ANSWER_ICON: Partial<Record<PipelineActionKind, LucideIcon>> = {
 };
 
 /** The lane's rows: hold it, look at its stages, and answer the stage it stands on. */
-function laneRows({ t, busy, ports }: CardMenuInput, pipeline: Pipeline): MenuRow[] {
+function laneRows({ t, ports, ...input }: CardMenuInput, pipeline: Pipeline): MenuRow[] {
+  const busy = input.busy(pipeline);
   const names = stageNames(t, pipeline);
   const nameOf = (stageId: string | null) => (stageId ? names.get(stageId) ?? stageId : null);
   const options = new Map(pipelineActionOptions(pipeline).map((option) => [option.action, option] as const));
@@ -119,11 +118,20 @@ function laneRows({ t, busy, ports }: CardMenuInput, pipeline: Pipeline): MenuRo
   return pipelineEnded(pipeline) && !answers.length ? [stages] : [...(pipelineEnded(pipeline) ? [] : [hold]), stages, again];
 }
 
+function closeRow({ t, ports, ...input }: CardMenuInput, pipeline: Pipeline): MenuRow {
+  const close = pipelineActionOptions(pipeline).find((option) => option.action === "close")!;
+  return { id: "close", icon: CircleX, tone: "danger", label: t("kanban.pipelineAct.label.close", { title: "", stage: "" }), why: close.refusal ? t(`kanban.pipelineAct.refusal.${close.refusal}`) : t("kanban.pipelineAct.closeWhy"), disabled: input.busy(pipeline) !== null || close.refusal !== null, onSelect: () => ports.act(pipeline, { action: "close", stageId: close.stageId, stageName: null, expectedAttempt: close.attempt }) };
+}
+
 export function cardMenuGroups(input: CardMenuInput): MenuGroup[] {
-  const { t, card, lead, busy, ports } = input;
-  const open = card.pipelines.filter((entry) => !pipelineEnded(entry.pipeline)).length;
-  const lane = lead && lead.stages.length ? laneRows(input, lead) : [];
-  const groups: MenuGroup[] = [{ id: "lane", ...(lead && open > 1 ? { title: pipelineTitle(t, lead) } : {}), rows: [...lane, ...(input.extra ?? [])] }];
+  const { t, card, lead, ports } = input;
+  const open = card.pipelines.map((entry) => entry.pipeline).filter((pipeline) => !pipelineEnded(pipeline) && pipeline.stages.length);
+  /* With several pipelines under way each has a row of its own name, and what can be done with it stands under that. */
+  const several = open.length > 1;
+  const lane = several
+    ? open.map((pipeline): MenuRow => ({ id: `lane:${pipeline.id}`, icon: Workflow, label: pipelineTitle(t, pipeline), inside: [...laneRows(input, pipeline).flatMap((row) => row.inside ?? [row]), closeRow(input, pipeline)] }))
+    : lead && lead.stages.length ? laneRows(input, lead) : [];
+  const groups: MenuGroup[] = [{ id: "lane", rows: [...lane, ...(input.extra ?? [])] }];
   if (card.task) {
     groups.push({ id: "task", rows: [
       /* A task with a conversation has the same thing in the large window's ⋯; without one there is no window to open. */
@@ -145,10 +153,7 @@ export function cardMenuGroups(input: CardMenuInput): MenuGroup[] {
   if (card.reasons.length) last.push({ id: "dismissFlag", icon: BellOff, label: t("cardState.dismissMenu"), why: t("needs.dismissHint"), onSelect: () => ports.flag(false) });
   else if (!card.needsYou && card.cleared.length) last.push({ id: "undoFlag", icon: BellRing, label: t("cardState.undoMenu"), onSelect: () => ports.flag(true) });
   if (card.task) last.push({ id: "hide", icon: EyeOff, label: t("kanban.hideFromBoard"), keepFocus: true, ...(card.holdsSeat ? { disabled: true, why: t("kanban.seatProtected") } : { why: card.working ? t("kanban.hideWhyWorking", { count: card.working }) : null }), onSelect: ports.hide });
-  if (lead && !pipelineEnded(lead)) {
-    const close = pipelineActionOptions(lead).find((option) => option.action === "close")!;
-    last.push({ id: "close", icon: CircleX, tone: "danger", label: t("kanban.pipelineAct.label.close", { title: "", stage: "" }), why: close.refusal ? t(`kanban.pipelineAct.refusal.${close.refusal}`) : t("kanban.pipelineAct.closeWhy"), disabled: busy !== null || close.refusal !== null, onSelect: () => ports.act(lead, { action: "close", stageId: close.stageId, stageName: null, expectedAttempt: close.attempt }) });
-  }
+  if (!several && lead && !pipelineEnded(lead)) last.push(closeRow(input, lead));
   groups.push({ id: "away", rows: last });
   return groups.filter((group) => group.rows.length);
 }

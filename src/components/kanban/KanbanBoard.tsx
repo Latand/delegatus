@@ -76,7 +76,8 @@ import { useWholeLines } from "./wholeLines";
 import { heldAnswer, laneAnswerItems, type LaneAnswerItem } from "./laneAnswerMenu";
 import { isLaunchedConversation, LAUNCH_HOLD_MS, launchClockMs } from "../launchedConversations";
 import { cycleOpenAgent, isStageDraftAgent, openAgents, parseStageDraftAgent, stageDraftAgent, stageDraftAgentKey, stageDraftStateKey } from "./openAgents";
-import { AgentWindow, OPEN_AGENTS_SHORTCUT, OpenAgentsPill } from "./AgentWindow";
+import { AgentWindow, OPEN_AGENTS_SHORTCUT, OpenAgentsPill, type WindowTask } from "./AgentWindow";
+import { taskWork, type Talk } from "./taskWork";
 import { AgentWindowOpener } from "./agentWindowOpener";
 import { readerReady, useAgentWindowGeometry, useReaderReady } from "./agentWindowGeometry";
 import { operationalAttempts } from "./pipelineGraph";
@@ -293,7 +294,6 @@ export interface BarTrailExtra {
 
 const VIEWER_OWNED = "[data-bar-group=\"where\"], [data-bar-group=\"trail\"], [data-bar-island-slot]";
 /** How many of a task's conversations its card opens at once. */
-const TALKS_AT_ONCE = 8;
 const NO_CREATED: ReadonlyArray<{ task: BoardTask; basis: readonly BoardTask[] }> = [];
 
 function browserStorage(): Pick<Storage, "getItem" | "setItem"> | null {
@@ -1591,7 +1591,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       t,
       card,
       lead,
-      busy: lead ? acting.get(lead.id) ?? null : null,
+      busy: (pipeline) => acting.get(pipeline.id) ?? null,
       extra: fromConversationRow(card),
       ports: {
         act: (pipeline, act) => startPipelineAction({ pipelineId: pipeline.id, title, ...act, pipeline }, { hold: heldAnswer(act) }),
@@ -2119,9 +2119,12 @@ export function KanbanBoard(props: KanbanBoardProps) {
   /* Every conversation opens in the agent window and joins its list at the
      end; one already open is shown where it stands in the list. The board
      under the window does not move. */
+  /* Conversations only passed through on the way along the window's task list: each leaves the open agents with the next one. */
+  const passing = useRef(new Set<string>());
   const openReaderFor = useCallback((file: FileEntry, options: { focus?: boolean; handoff?: boolean; landing?: boolean } = {}) => {
     const key = conversationIdentity(file);
     if (!options.handoff) disown(key);
+    passing.current.delete(key);
     openedFrom.current = null;
     memory.update((readers) => openReader(readers, key, file.path));
     /* The seat's conversation is never the context the operator selected for
@@ -2381,17 +2384,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
     else if (subject.kind === "lane" && subject.lane.answer === "question") revealCard(card.id, "[data-lane-question-field]");
     else if (subject.kind === "lane") menu.setOpen({ anchor, value: { kind: "pipeline", cardId: card.id, pipelineId: subject.lane.pipeline.id } });
   });
-  /* A task's conversations, all in the window's list with the newest shown. A long history joins only by its latest. */
-  const cardOpenTalks = useStableCallback((card: KanbanCardModel) => {
-    const recent = [...card.members].sort((a, b) => b.file.mtime - a.file.mtime).slice(0, TALKS_AT_ONCE).map((member) => member.file);
-    if (!recent.length) {
-      const past = card.past.find((attempt) => attempt.conversation.path || attempt.conversation.conversationId);
-      if (past) openRecorded(past.conversation);
-      return;
-    }
-    memory.update((readers) => recent.reduce((open, file) => openReader(open, conversationIdentity(file), file.path), [...readers]));
-    cardOpenMember(recent[0]!);
-  });
   /* The news names the seat's answers the orchestrator's. */
   const seatConversationIds = useMemo(() => [...(seatRefs?.conversationIds ?? []), ...(seatRefs?.previous?.conversationIds ?? [])], [seatRefs]);
   const openWorkLinks = useStableCallback((target: WorkLinkTarget, anchor: HTMLElement) => {
@@ -2629,6 +2621,36 @@ export function KanbanBoard(props: KanbanBoardProps) {
     /* The window and the pill go with the last agent; the board keeps the keyboard. */
     focusAfterWindow(".board-frame");
   }, [readerClosed, memory, disown, setWindow, focusAfterWindow]);
+  /* The task's own list beside its conversation: every conversation of the task, the way its opened card draws them. */
+  const windowCard = useMemo(() => {
+    if (!windowAgent) return null;
+    const draft = shownDrafts.find((entry) => entry.key === windowAgent);
+    const card = draft?.card ?? cardsById.get(owners.get(windowAgent)?.cardId ?? "") ?? null;
+    return card?.task ? card : null;
+  }, [windowAgent, shownDrafts, cardsById, owners]);
+  const openFromList = useStableCallback((talk: Talk) => {
+    if (!windowCard || !talk.conversation) return;
+    const fresh = talk.identity && !openReadersRef.current.some((reader) => reader.key === talk.identity) ? talk.identity : null;
+    if (talk.file) openReaderFor(talk.file);
+    else openRecorded(talk.conversation);
+    if (fresh) passing.current.add(fresh);
+  });
+  useEffect(() => {
+    if (!shown) return;
+    for (const key of passing.current) {
+      if (key === shown || key === windowAgentRef.current) continue;
+      passing.current.delete(key);
+      if (!openReadersRef.current.some((reader) => reader.key === key)) continue;
+      readerClosed(key);
+      memory.update((readers) => closeReader(readers, key));
+    }
+  }, [shown, readerClosed, memory]);
+  const windowTask = useMemo<WindowTask | null>(() => {
+    if (!windowCard) return null;
+    const words = { t, locale, nowMs: modelNow * 1000 };
+    const lead = cardFace(words, windowCard, cardState(windowCard, modelNow)).lane;
+    return { title: windowCard.titlePending ? t("kanban.untitled") : windowCard.title, words, lead: lead?.summary.pipeline.id ?? null, work: taskWork(words, windowCard, lead), onOpenTalk: openFromList };
+  }, [windowCard, t, locale, modelNow, openFromList]);
   const agentStepRef = useRef({ stepAgent, reopenWindow });
   agentStepRef.current = { stepAgent, reopenWindow };
   /* Alt+J and Alt+K walk the open agents, from inside a composer too; with
@@ -2990,7 +3012,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
         onKey: onCardKey,
         onPointerDown: onCardPointerDown,
         onOpenMember: cardOpenMember,
-        onOpenTalks: cardOpenTalks,
         onOpenStage: cardOpenStage,
         onFocusCard: cardFocus,
         onOpenConversations: cardOpenConversations,
@@ -3310,6 +3331,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       {shown || incoming ? (
         <AgentWindow
           agents={windowAgents}
+          task={windowTask}
           current={windowAgent}
           pending={!shown}
           onJump={jumpToAgent}

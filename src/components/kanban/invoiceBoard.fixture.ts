@@ -18,19 +18,19 @@ import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 export const INVOICE_NOW = Date.parse("2026-12-21T16:05:00Z");
 export const INVOICE_PROJECT = "atlas";
 
-type Say = readonly [uk: string, en: string];
-type Lang = "en" | "uk";
+export type Say = readonly [uk: string, en: string];
+export type Lang = "en" | "uk";
 type Attempt = Pipeline["runs"][number]["attempts"][number];
 type Stand = "run" | "ask" | "publish" | "queue" | "fail" | "pause" | "conflict" | "merged" | "draft";
 
-const OPUS = "claude-opus-5-6", SONNET = "claude-sonnet-5-6", ASTRA = "gpt-6.3-astra", TERRA = "gpt-6.1-terra";
+export const OPUS = "claude-opus-5-6", SONNET = "claude-sonnet-5-6", ASTRA = "gpt-6.3-astra", TERRA = "gpt-6.1-terra";
 const ROLE: Record<string, string> = { plan: "architect", design: "designer", critic: "visual-critic", build: "builder", review: "reviewer", fix: "builder", verify: "verifier", merge: "cleaner" };
 const MODEL: Record<string, string> = { plan: OPUS, design: SONNET, critic: ASTRA, build: OPUS, review: ASTRA, fix: SONNET, verify: TERRA, merge: SONNET };
 const SEAT = "conversation_invoice-seat";
 
-const at = (minutes: number) => new Date(INVOICE_NOW - minutes * 60_000).toISOString();
+export const at = (minutes: number) => new Date(INVOICE_NOW - minutes * 60_000).toISOString();
 const engineOf = (model: string) => (model.startsWith("gpt") ? "codex" as const : "claude" as const);
-const roleOf = (stage: string) => ({ roleId: ROLE[stage]! as "builder", engine: engineOf(MODEL[stage]!), model: MODEL[stage]!, effort: "high", access: stage === "review" ? "read-only" as const : "read-write" as const, promptScaffold: null as unknown as string });
+export const roleOf = (stage: string) => ({ roleId: ROLE[stage]! as "builder", engine: engineOf(MODEL[stage]!), model: MODEL[stage]!, effort: "high", access: stage === "review" ? "read-only" as const : "read-write" as const, promptScaffold: null as unknown as string });
 
 interface Lane {
   id?: string;
@@ -167,7 +167,7 @@ const SCENES: Scene[] = [
 
 const laneId = (scene: Scene, lane: Lane) => `lane-${scene.id}${lane.id ? `-${lane.id}` : ""}`;
 
-function file(id: string, title: string, model: string, over: Partial<FileEntry> = {}): FileEntry {
+export function file(id: string, title: string, model: string, over: Partial<FileEntry> = {}): FileEntry {
   const engine = engineOf(model);
   return {
     path: `/fixture/${id}.jsonl`, root: engine === "codex" ? "codex-sessions" : "claude-projects", name: `${id}.jsonl`, project: INVOICE_PROJECT, title, engine, kind: "session", fmt: engine, parent: null,
@@ -175,7 +175,7 @@ function file(id: string, title: string, model: string, over: Partial<FileEntry>
   } as FileEntry;
 }
 
-const busy = (since: number): Partial<FileEntry> => ({
+export const busy = (since: number): Partial<FileEntry> => ({
   mtime: INVOICE_NOW / 1000 - 20, lastAgentWorkAt: INVOICE_NOW - 20_000, activity: "live", proc: "running", pid: 4401,
   lastTurn: { startedAt: INVOICE_NOW - since * 60_000, endedAt: null }, agentActivity: { lastRecordAt: INVOICE_NOW - 1000, checking: false, check: null },
 } as Partial<FileEntry>);
@@ -229,7 +229,7 @@ function laneOf(scene: Scene, spec: Lane, say: (text: Say) => string): { pipelin
   return { pipeline, files };
 }
 
-function spentOf(rows: NonNullable<Scene["spent"]>): TaskSpendSummary {
+export function spentOf(rows: NonNullable<Scene["spent"]>): TaskSpendSummary {
   const providers = (["claude", "codex"] as const).flatMap((engine): TaskSpendProvider[] => {
     const own = rows.filter(([model]) => engineOf(model) === engine);
     if (!own.length) return [];
@@ -280,8 +280,10 @@ export function invoiceRecords(lang: Lang): { tasks: BoardTask[]; pipelines: Pip
   return { tasks, pipelines, files };
 }
 
-/** Every route the scenes answer through the fixture's server; `lang` is read at each request, so one server draws both languages. */
-export function invoiceRoutes(lang: () => Lang, project: (pipelines: Pipeline[]) => unknown[]): Record<string, unknown> {
+export type InvoiceRecords = ReturnType<typeof invoiceRecords>;
+
+/** Every route the scenes answer through the fixture's server; `lang` is read at each request, so one server draws both languages. `read` puts other records over the board's own (openedCard.fixture.ts). */
+export function invoiceRoutes(lang: () => Lang, project: (pipelines: Pipeline[]) => unknown[], read: (lang: Lang) => InvoiceRecords = invoiceRecords): Record<string, unknown> {
   const pictures = new Map(SCENES.flatMap((scene) => (scene.pictures ? [[scene.id, scene.pictures] as const] : [])));
   const page = (id: string) => (pictures.get(id) ?? []).map((name, index) => ({
     id: `${id}-${name}`, src: `/scene/${name}.svg`, name: `${name}.svg`, ts: INVOICE_NOW - (index + 1) * 600_000, via: "read", source: { kind: "conversation", path: null, title: null }, isNew: false,
@@ -289,10 +291,10 @@ export function invoiceRoutes(lang: () => Lang, project: (pipelines: Pipeline[])
   const spent = new Map(SCENES.flatMap((scene) => (scene.spent ? [[scene.id, spentOf(scene.spent)] as const] : [])));
   const asked = (request: Request) => (new URL(request.url).searchParams.get("ids") ?? "").split(",").filter(Boolean);
   return {
-    "/api/tasks": () => Response.json({ tasks: invoiceRecords(lang()).tasks }),
+    "/api/tasks": () => Response.json({ tasks: read(lang()).tasks }),
     "/api/files": (request: Request) => {
       if (request.method === "HEAD") return new Response(null);
-      const { tasks, pipelines, files } = invoiceRecords(lang());
+      const { tasks, pipelines, files } = read(lang());
       return Response.json({
         files, tasks, flows: [], workflows: [], pipelines: project(pipelines),
         projectCatalog: [{ project: INVOICE_PROJECT, displayName: "Atlas", conversations: files.length, smt: INVOICE_NOW / 1000 }], projectCwds: { [INVOICE_PROJECT]: "/fixture/atlas" },

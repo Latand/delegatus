@@ -1,16 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { useLocale } from "@/lib/i18n";
 import { stageHeld } from "@/lib/pipelines/laneStanding";
-import { stageResultLine } from "@/lib/pipelines/answers";
 import { latestAttempt } from "@/lib/pipelines/stageChip";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { TaskProgress } from "@/lib/tasks/types";
-import { attemptStateLabel, stageNames } from "@/components/pipelines/pipelineModel";
+import { stageNames } from "@/components/pipelines/pipelineModel";
 
-import { haltName, spanText, type CardDoing, type LaneFace } from "./cardFace";
+import { haltName, type CardDoing, type LaneFace } from "./cardFace";
 import { identityTitle } from "./identityMarks";
 import type { ChainPlace } from "./laneChain";
 import { modelGlyphKind, type GlyphMotion } from "./modelGlyph";
@@ -84,7 +83,7 @@ export function ProgressCapsule({ progress, title, nowMs }: { progress: TaskProg
 }
 
 /** A place the lane does not stand at: a tick, a cross or a dash behind it, a ring ahead. */
-function PlaceNode({ place }: { place: Pick<ChainPlace, "at" | "end"> }) {
+export function PlaceNode({ place }: { place: Pick<ChainPlace, "at" | "end"> }) {
   const { t } = useLocale();
   if (place.at !== "past" || !place.end) return <span className="bc-node" data-node="ahead" aria-hidden />;
   return (
@@ -176,38 +175,6 @@ export function StageChain({ lane, dot, capsule, answer, onOpenStage }: {
         {answer}
       </li> : null}
       {ahead.length ? <li className="bc-tall" data-at="ahead"><PlaceNode place={{ at: "ahead", end: null }} /><span className="bc-name">{ahead.map(nameOf).join(", ")}</span></li> : null}
-    </ol>
-  );
-}
-
-/** The opened card's chain: every stage on a line of its own with what it left behind and how long it took. */
-export function FullChain({ lane, dot, capsule, onOpenStage }: { lane: LaneFace; dot: ReactNode; capsule?: ReactNode } & ChainPorts) {
-  const { t, locale } = useLocale();
-  const { pipeline } = lane.summary;
-  const names = stageNames(t, pipeline);
-  const took = useCallback((stageId: string) => {
-    const attempt = latestAttempt(pipeline, stageId);
-    const from = Date.parse(attempt?.startedAt ?? "");
-    const to = Date.parse(attempt?.completedAt ?? "");
-    return Number.isFinite(from) && Number.isFinite(to) && to >= from ? spanText({ t, locale }, to - from) : "";
-  }, [pipeline, t, locale]);
-  const ended = !lane.places.some((place) => place.at === "here");
-  return (
-    <ol className="bc-full" aria-label={t("boardCard.chain")} data-full-chain={pipeline.id}>
-      {lane.places.map((place) => {
-        const stageId = place.chip?.stage.id;
-        const attempt = stageId ? latestAttempt(pipeline, stageId) : null;
-        const result = place.at === "past" ? stageResultLine(attempt) ?? (place.end === "passed" ? "" : attempt ? attemptStateLabel(t, attempt.state) : "") : "";
-        return (
-          <li key={place.key} data-at={place.at} data-halt={place.halt ?? undefined}>
-            {place.at === "here" ? dot : <PlaceNode place={place} />}
-            <PlaceName place={place} pipeline={pipeline} name={stageId ? names.get(stageId) ?? stageId : haltName(t, place)} onOpenStage={onOpenStage} />
-            {place.at === "here" ? <span className="bc-say">{capsule}<span>{lane.line}</span></span> : <span className="bc-result">{result}</span>}
-            <span className="bc-took">{place.at === "past" && stageId ? took(stageId) : ""}</span>
-          </li>
-        );
-      })}
-      {ended ? <li data-at="end">{dot}<span className="bc-say bc-end">{lane.line}</span></li> : null}
     </ol>
   );
 }

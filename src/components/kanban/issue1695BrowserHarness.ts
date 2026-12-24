@@ -812,7 +812,7 @@ export async function captureProvisioningStepGeometry(browser: Browser, out: str
         await page.clock.install({ time: new Date(now) });
         await page.goto(`${server.base}?scenario=board-timeline#p=atlas`);
         if (phone) await page.locator('[data-phone-kanban-tab="assigned"]').click();
-        const selector = phone ? `[data-pipeline-reason="${id}"]` : `[data-full-chain="${id}"] .bc-say > span`;
+        const selector = phone ? `[data-pipeline-reason="${id}"]` : `[data-work-fold="${id}"] .wk-now`;
         const reason = page.locator(selector).first();
         const refresh = async () => {
           await page.evaluate(() => {
@@ -5543,7 +5543,7 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
   const url = (theme: "light" | "dark", lang: "en" | "uk", extra = "") => `${base}?device=${phone ? "phone" : "desktop"}&lang=${lang}&theme=${theme}${extra}`;
   const ready = async (page: Page) => {
     await page.locator(".mglyph").first().waitFor({ timeout: 30_000 });
-    if (!phone) await page.locator('[data-kanban-card="task:t-rework"] .bc-full .mglyph').first().waitFor({ timeout: 30_000 });
+    if (!phone) await page.locator('[data-kanban-card="task:t-rework"] .wk .mglyph').first().waitFor({ timeout: 30_000 });
     await page.evaluate(() => document.fonts.ready);
     await page.waitForTimeout(400);
   };

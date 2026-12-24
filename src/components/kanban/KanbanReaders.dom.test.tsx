@@ -289,8 +289,9 @@ test("closing the window keeps every agent open; a row's × closes that one and 
   for (const file of files) click([...view.host.querySelectorAll<HTMLElement>("[data-member]")].find((tile) => tile.dataset.member === file.path));
   await shownIn(view.host, "conversation_fixture_3");
   const rows = () => [...view.host.querySelectorAll("[data-agent-window] [data-open-agent]")].map((row) => row.getAttribute("data-open-agent"));
-  expect(rows()).toEqual(["conversation_fixture_1", "conversation_fixture_2", "conversation_fixture_3"]);
-  expect(view.host.querySelector("[data-open-agents-count]")?.textContent).toBe("3 agents open");
+  /* The task's own list, newest first: where this one stands in it, and a × by each that is open. */
+  expect(rows()).toEqual(["conversation_fixture_3", "conversation_fixture_2", "conversation_fixture_1"]);
+  expect(view.host.querySelector("[data-talk-place]")?.textContent).toBe("1 of 3");
 
   /* The corner × closes the window; the agents stay mounted and behind the pill. */
   click(readerIn(view.host)!.querySelector("[data-reader-close]"));
@@ -310,12 +311,14 @@ test("closing the window keeps every agent open; a row's × closes that one and 
   click(view.host.querySelector('[data-open-agent-close="conversation_fixture_2"]'));
   expect(view.host.querySelector("[data-agent-window-frame]")).toBe(frame);
   expect(readerIn(view.host)?.dataset.kanbanReader).toBe("conversation_fixture_3");
-  expect(rows()).toEqual(["conversation_fixture_1", "conversation_fixture_3"]);
-  /* At the end of the list, the previous one. */
+  expect(rows()).toEqual(["conversation_fixture_3", "conversation_fixture_1"]);
+  /* Its row stays in the task's list, one press away. */
+  expect(view.host.querySelectorAll("[data-agent-window] [data-talk]")).toHaveLength(3);
+  /* At the end of the open agents, the previous one. */
   click(view.host.querySelector('[data-open-agent-close="conversation_fixture_3"]'));
   expect(readerIn(view.host)?.dataset.kanbanReader).toBe("conversation_fixture_1");
-  /* One agent: nothing to step to, so no ‹ ›. */
-  expect(view.host.querySelector("[data-agent-window-step]")).toBeNull();
+  /* The oldest of the task's three: ‹ leads on, › does not. */
+  expect([...view.host.querySelectorAll("[data-agent-window-step]")].map((step) => step.getAttribute("aria-disabled"))).toEqual([null, "true"]);
 
   click(view.host.querySelector("[data-open-rail-close-all]"));
   expect(view.host.querySelector("[data-agent-window]")).toBeNull();
@@ -325,22 +328,34 @@ test("closing the window keeps every agent open; a row's × closes that one and 
   expect(remembered()).toEqual([]);
 });
 
-test("‹ ›, Alt+J and Alt+K step round the open agents in the order they were opened; Escape closes the window and Alt+J brings it back", async () => {
-  const files = [conversation(1), conversation(2), conversation(3)];
-  const view = mount({ tasks: [task("a", "assigned", "Write the release notes", files)], files });
-  for (const file of files) click([...view.host.querySelectorAll<HTMLElement>("[data-member]")].find((tile) => tile.dataset.member === file.path));
-  await shownIn(view.host, "conversation_fixture_3");
-  click(view.host.querySelector('[data-agent-window-step="next"]'));
-  await shownIn(view.host, "conversation_fixture_1");
-  click(view.host.querySelector('[data-agent-window-step="previous"]'));
-  await shownIn(view.host, "conversation_fixture_3");
+test("‹ › walk the task's list and close what they only passed; Alt+J and Alt+K step round the open agents; Escape closes the window and Alt+J brings it back", async () => {
+  const files = [1, 2, 3, 4].map((n) => conversation(n));
+  const other = conversation(5);
+  const view = mount({ tasks: [task("a", "assigned", "Write the release notes", files), task("b", "assigned", "Repair old links", [other])], files: [...files, other] });
+  const press = (path: string) => click([...view.host.querySelectorAll<HTMLElement>(".card [data-member]")].find((tile) => tile.dataset.member === path));
+  press(other.path);
+  await shownIn(view.host, "conversation_fixture_5");
+  press(files[3]!.path);
+  await shownIn(view.host, "conversation_fixture_4");
+  /* The agent of another task stands apart, under the task's own list. */
+  expect(view.host.querySelector('[data-window-group="others"] [data-open-agent]')?.getAttribute("data-open-agent")).toBe("conversation_fixture_5");
+  const step = async (to: "next" | "previous", key: string) => { click(view.host.querySelector(`[data-agent-window-step="${to}"]`)); await shownIn(view.host, key); };
+  await step("next", "conversation_fixture_3");
+  await step("next", "conversation_fixture_2");
+  expect(view.host.querySelector("[data-talk-place]")?.textContent).toBe("3 of 4");
+  /* What was only looked through left the open agents; the one on screen and those opened by hand are in them. */
+  await until(() => remembered().length === 3);
+  expect(remembered().map((entry) => entry.key).sort()).toEqual(["conversation_fixture_2", "conversation_fixture_4", "conversation_fixture_5"]);
+  await step("previous", "conversation_fixture_3");
+
   const chord = (code: string) => flushSync(() => { document.dispatchEvent(new dom.KeyboardEvent("keydown", { code, key: code === "KeyJ" ? "j" : "k", altKey: true, bubbles: true }) as unknown as Event); });
   chord("KeyK");
-  await shownIn(view.host, "conversation_fixture_2");
-  /* Opening one that is already open shows it where it stands. */
-  click([...view.host.querySelectorAll<HTMLElement>("[data-member]")].find((tile) => tile.dataset.member === files[0]!.path));
+  await shownIn(view.host, "conversation_fixture_4");
+  chord("KeyK");
+  await shownIn(view.host, "conversation_fixture_5");
+  /* A row of the task's list opens its conversation in the same window. */
+  press(files[0]!.path);
   await shownIn(view.host, "conversation_fixture_1");
-  expect([...view.host.querySelectorAll("[data-open-agent]")].map((row) => row.getAttribute("data-open-agent"))).toEqual(["conversation_fixture_1", "conversation_fixture_2", "conversation_fixture_3"]);
 
   flushSync(() => { view.host.querySelector<HTMLElement>("[data-open-agent-jump]")!.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as unknown as Event); });
   expect(view.host.querySelector("[data-agent-window]")).toBeNull();
@@ -656,7 +671,7 @@ test("a conversation row's conversation types the address with one history entry
   const before = dom.history.length;
   expect(dom.location.hash).toBe("");
 
-  const rows = [...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>("[data-member]")];
+  const rows = [...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>("[data-member]")].sort((a, b) => a.dataset.member!.localeCompare(b.dataset.member!));
   expect(rows.length).toBe(2);
   click(rows[0]);
   await shownIn(host);

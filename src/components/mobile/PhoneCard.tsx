@@ -4,7 +4,8 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 
 import { progressLine } from "@/components/kanban/progressLine";
 import { useThumbs } from "@/components/kanban/CardFacts";
-import { cardFace, cardLanes, remoteFace } from "@/components/kanban/cardFace";
+import { cardFace, remoteFace } from "@/components/kanban/cardFace";
+import { CardWork } from "@/components/kanban/CardWork";
 import { cardLabel, tokensRoom } from "@/components/kanban/cardLabel";
 import { RemoteLine } from "@/components/kanban/CardNotices";
 import { cardAnswers, cardState, type CardState } from "@/components/kanban/cardState";
@@ -18,6 +19,7 @@ import { ProgressCapsule, StageChain, StillDot } from "@/components/kanban/Stage
 import { TaskHoldEditor } from "@/components/kanban/TaskHoldEditor";
 import { SpendFlap, SpendTokens, useSpendFlap } from "@/components/kanban/TaskSpendFlap";
 import { useTaskSpend } from "@/components/kanban/taskSpendSummaries";
+import { closedWork } from "@/components/kanban/taskWork";
 import { PipelineCreationBlock } from "@/components/pipelines/PipelineBlock";
 import { useTaskAlbumSummary } from "@/components/taskAlbum/albumSummaries";
 import { TaskAlbum } from "@/components/taskAlbum/TaskAlbum";
@@ -99,7 +101,6 @@ export const PhoneCard = memo(function PhoneCard({ card, kind, open, nowMs, wait
   const state = cardState(card, nowMs / 1000);
   const words = { t, locale, nowMs, prOf: (id: string) => links.of({ kind: "pipeline", id })?.links.find((link) => link.kind === "pr")?.number ?? null };
   const face = cardFace(words, card, state);
-  const { chains, more, finished } = cardLanes(words, card, face);
   const dot = <StillDot doing={face.doing} />;
   const capsule = <ProgressCapsule progress={task?.progress} title={title} nowMs={nowMs} />;
   const lane = state?.subject.kind === "lane" ? state.subject.lane : null;
@@ -114,10 +115,9 @@ export const PhoneCard = memo(function PhoneCard({ card, kind, open, nowMs, wait
   const plain = face.line === null || (remote && !answer) ? null : (
     <div className="bc-plain" data-card-line=""><span className="bc-marks">{dot}{capsule}</span><span className="bc-say">{face.line}</span>{answer}</div>
   );
-  const several = chains.length > 1;
-  const room = spend && !several ? tokensRoom(t, face, spend, locale, chains.length === 0) : null;
+  const closed = closedWork(words, card, face, { answers: answer !== null, remote: remote !== null });
+  const room = spend && !closed.several && !closed.told ? tokensRoom(t, face, spend, locale, closed.chains.length === 0) : null;
   const tokens = spend && task ? <SpendTokens taskId={task.id} summary={spend} flap={flap} place={open || room === null || room > ROOMY_PX ? "foot" : room > NARROW_PX ? "roomy" : "chain"} /> : null;
-  const counts = [more ? t("boardCard.moreLanes", { count: more }) : null, finished ? t("boardCard.finishedLanes", { count: finished }) : null].filter(Boolean).join(". ");
   const hex = card.color ? TASK_COLOR_HEX[card.color] : null;
 
   useEffect(() => {
@@ -157,30 +157,15 @@ export const PhoneCard = memo(function PhoneCard({ card, kind, open, nowMs, wait
         </h3>
         {open ? null : <>
           {tokens}
-          <div className="bc-state">
-            {plain}
-            {away ? <StageChain lane={away} dot={<StillDot doing={away.doing} />} capsule={answer ? null : capsule} /> : null}
-            {remote ? <RemoteLine remote={remote} /> : null}
-            {chains.map((one) => {
-              const leads = one === face.lane && !plain;
-              /* One stage the card's own line has already spoken for adds nothing. */
-              if (!several && !one.line && one.places.length < 2) return null;
-              return (
-                <div key={one.summary.pipeline.id} className="pc-lane" data-phone-card-lane={one.summary.pipeline.id}>
-                  {several ? <p className="pc-lane-name">{pipelineTitle(t, one.summary.pipeline)}</p> : null}
-                  <StageChain lane={one} dot={leads ? dot : <StillDot doing={one.doing} />} capsule={leads ? capsule : null} answer={leads ? answer : null} />
-                </div>
-              );
-            })}
-            {counts ? <p className="bc-others" data-more-lanes={more || undefined}>{counts}</p> : null}
-          </div>
+          <CardWork work={closed} face={face} words={words} title={title} dot={dot} capsule={capsule} answer={plain ? null : answer} line={plain}
+            away={remote ? <>{away ? <StageChain lane={away} dot={<StillDot doing={away.doing} />} capsule={answer ? null : capsule} /> : null}<RemoteLine remote={remote} /></> : null} />
           {task ? <CardPictures taskId={task.id} title={title} card={card} filesAvailable={!remote && card.pipelines.length > 0} /> : null}
         </>}
       </div>
       {card.creations?.map((creation) => <PipelineCreationBlock key={creation.id} creation={creation} />)}
       {holdEditing ? <div data-phone-hold-editor={task?.id ?? card.id} data-card-still=""><TaskHoldEditor hold={task?.hold} onSave={(hold) => ports.onSaveHold(card.id, hold)} onCancel={ports.onCancelHold} /></div> : null}
       {open ? <>
-        <OpenedCard {...ports} {...NO_EDIT} card={card} title={title} nowMs={nowMs} face={face} words={words} plain={plain} dot={dot} capsule={capsule} answer={answer} asked={asked}
+        <OpenedCard {...ports} {...NO_EDIT} card={card} title={title} nowMs={nowMs} face={face} words={words} plain={plain} answer={answer} asked={asked}
           remote={remote} remoteAgents={remoteAgents} seatConversationIds={seatConversationIds}
           ask={task && asks ? <AskButton card={card} taskId={task.id} title={title} onAsk={() => ports.onAsk(card)} /> : null}
           progress={task?.progress ? progressLine(t, task.progress, nowMs) : null} />

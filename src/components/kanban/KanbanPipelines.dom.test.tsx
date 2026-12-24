@@ -174,10 +174,11 @@ test("an open card lists its pipeline's stages and draws no graph; the graph sta
   const { host, render } = mount([searchPipeline()]);
   await tick();
   expect(card(host).querySelector(".pnode, .pgraph, [data-graph]")).toBeNull();
-  expect([...card(host).querySelectorAll("[data-full-chain] [data-stage]")].map((chip) => chip.getAttribute("data-stage"))).toEqual(["implement", "review", "verify", "merge"]);
-  /* The state stands on the stage at work, once. */
-  expect([...card(host).querySelectorAll("[data-full-chain] > li")].map((row) => row.getAttribute("data-at"))).toEqual(["past", "past", "here", "ahead"]);
-  expect(card(host).querySelectorAll("[data-state-dot]")).toHaveLength(1);
+  expect([...card(host).querySelectorAll("[data-full-chain] [data-stage]")].map((chip) => chip.getAttribute("data-stage")).filter((stage, index, all) => all.indexOf(stage) === index)).toEqual(["merge", "verify", "review", "implement"]);
+  /* Newest run first, what comes next over it, and the state once: on the run at work. */
+  expect([...card(host).querySelectorAll("[data-full-chain] [data-talk]")].map((row) => `${row.getAttribute("data-stage")}:${row.getAttribute("data-state")}`)).toEqual(["verify:run", "review:done", "implement:done", "verify:back", "implement:done"]);
+  expect(card(host).querySelector("[data-full-chain] > li")?.hasAttribute("data-ahead")).toBe(true);
+  expect(card(host).querySelectorAll("[data-stage-live]")).toHaveLength(1);
   const before = card(host).querySelector("[data-task-agents]")!.innerHTML;
   await openGraph(host);
   await tick();
@@ -333,14 +334,16 @@ test("a review stage with five rounds draws the latest round and a count of the 
   expect(review.getAttribute("aria-label")).toContain("Round 1: changes requested, Round 2: changes requested, Round 3: changes requested, Round 4: changes requested, Round 5: approved");
 });
 
-test("a stage of the open card is a control only when the stage's latest own attempt has a conversation to open: not while that attempt is still spawning", async () => {
+test("a run of the open card is a control only when it has a conversation to open: not while it is still spawning", async () => {
   const record = searchPipeline();
   record.runs[2]!.attempts.push(attempt(3, "spawning", null, 1, { activatedBy: { stageId: "review", attempt: 1, edge: "pass" } }) as never);
   const { host } = mount([record]);
   await tick();
-  const chip = (stage: string) => card(host).querySelector<HTMLElement>(`[data-stage="${stage}"]`)!;
-  expect(chip("verify").tagName).toBe("SPAN");
-  expect(chip("implement").tagName).toBe("BUTTON");
+  const newest = (stage: string) => card(host).querySelector<HTMLElement>(`[data-talk][data-stage="${stage}"]`)!;
+  expect(newest("verify").tagName).toBe("DIV");
+  expect(newest("implement").tagName).toBe("BUTTON");
+  /* Its earlier runs stand under it and still open. */
+  expect([...card(host).querySelectorAll('[data-talk][data-stage="verify"]')].map((row) => row.tagName)).toEqual(["DIV", "BUTTON", "BUTTON"]);
 });
 
 test("the technical details show a pipeline's latest graph edit, signed by the conversation that made it (graph slice 1)", async () => {
@@ -442,31 +445,33 @@ const manyPipelines = (): Pipeline[] => [
 
 const chains = (host: HTMLElement) => [...card(host).querySelectorAll<HTMLElement>("[data-full-chain]")].map((row) => row.dataset.fullChain);
 
-test("a task with several pipelines names each one over its own stages, and folds the finished ones behind their count", async () => {
+const folds = (host: HTMLElement) => [...card(host).querySelectorAll<HTMLElement>("[data-work-fold]")];
+
+test("a task with several pipelines names each one over its own runs, and the finished ones are a line each", async () => {
   const { host } = mount(manyPipelines());
   await tick();
   expect(chains(host)).toEqual(["p-live-1", "p-live-2"]);
-  expect([...card(host).querySelectorAll(".bc-lane-title")].map((node) => node.textContent)).toEqual([
+  expect(folds(host).map((fold) => fold.querySelector(".wk-name > b")?.textContent).slice(0, 2)).toEqual([
     "Rework the stage pills so a row says what it does",
     "Remove the legacy drawers under the columns",
   ]);
-  const fold = card(host).querySelector<HTMLElement>("[data-earlier-lanes]")!;
-  expect([fold.dataset.earlierLanes, fold.getAttribute("aria-expanded")]).toEqual(["3", "false"]);
-  click(fold);
+  const over = folds(host).slice(2);
+  expect(over.map((fold) => fold.dataset.workFold).sort()).toEqual(["p-done-1", "p-done-2", "p-done-3"]);
+  expect(over.map((fold) => fold.querySelector(".wk-head")!.getAttribute("aria-expanded"))).toEqual(["false", "false", "false"]);
+  click(over[0]!.querySelector(".wk-head"));
   await tick();
-  expect(chains(host).slice(0, 2)).toEqual(["p-live-1", "p-live-2"]);
-  expect(chains(host).slice(2).sort()).toEqual(["p-done-1", "p-done-2", "p-done-3"]);
-  expect(fold.getAttribute("aria-expanded")).toBe("true");
+  expect(chains(host)).toEqual(["p-live-1", "p-live-2", over[0]!.dataset.workFold!]);
 });
 
-test("a closed card with several pipelines draws the chain its state is about and counts the other open ones", async () => {
+test("a closed card draws a chain for each unfinished pipeline and counts the finished ones", async () => {
   setKanbanCardsOpenByDefault(false);
   try {
     const { host } = mount(manyPipelines());
     await tick();
     expect(card(host).dataset.collapsed).toBe("1");
-    expect(card(host).querySelectorAll("[data-chain]")).toHaveLength(1);
-    expect(card(host).querySelector<HTMLElement>("[data-more-lanes]")?.dataset.moreLanes).toBe("1");
+    expect([...card(host).querySelectorAll<HTMLElement>("[data-card-lane]")].map((lane) => lane.dataset.cardLane)).toEqual(["p-live-1", "p-live-2"]);
+    expect(card(host).querySelectorAll("[data-chain]")).toHaveLength(2);
+    expect(card(host).querySelector(".bc-others")?.textContent).toBe("Finished: 3 pipelines");
   } finally {
     setKanbanCardsOpenByDefault(true);
   }
@@ -485,9 +490,9 @@ function headPipeline(state: string, stageId: string, attemptState: string | nul
 
 /* The state is said once: by the dot and the line on the stage the work stands on. */
 const HEAD_CASES: Array<{ name: string; pipeline: () => Pipeline; doing: string; en: RegExp; uk: RegExp }> = [
-  { name: "running", pipeline: () => headPipeline("running", "green", "running"), doing: "run", en: /^At work for 20m/, uk: /^Працює 20\sхв/ },
+  { name: "running", pipeline: () => headPipeline("running", "green", "running"), doing: "run", en: /^Working on Green$/, uk: /^Працює на Green$/ },
   { name: "paused", pipeline: () => headPipeline("paused", "green", "running", { pausedState: "running" }), doing: "pause", en: /^Paused.*20m ago/, uk: /^На паузі.*20\sхв тому/ },
-  { name: "draft", pipeline: () => headPipeline("draft", "build", null), doing: "wait", en: /^Not started/, uk: /^Не запущено/ },
+  { name: "draft", pipeline: () => headPipeline("draft", "build", null), doing: "wait", en: /Not started/i, uk: /Не запущено/i },
   { name: "needs_decision", pipeline: () => headPipeline("needs_decision", "banter-trigger-round2", "needs_decision"), doing: "fail", en: /./, uk: /./ },
   { name: "completed", pipeline: () => headPipeline("completed", "build", "passed", { cursor: null, closedAt: iso(300) }), doing: "done", en: /./, uk: /./ },
 ];
@@ -500,8 +505,7 @@ for (const locale of ["en", "uk"] as const) {
         const { host } = mount([entry.pipeline()]);
         await tick();
         expect(card(host).dataset.doing).toBe(entry.doing);
-        expect(card(host).querySelectorAll("[data-state-dot]")).toHaveLength(1);
-        const said = [...card(host).querySelectorAll('[data-full-chain] > :is([data-at="here"], [data-at="end"])')].map((node) => [node.querySelector(".bc-name:not([data-stage])")?.textContent, node.querySelector(".bc-say")?.textContent].filter(Boolean).join(": "));
+        const said = [...card(host).querySelectorAll('[data-work-fold="p-search"] .wk-now')].map((node) => node.textContent!);
         expect(said).toHaveLength(1);
         expect(said[0]).toMatch(entry[locale]);
       } finally {
@@ -515,7 +519,7 @@ test("the open card counts its conversations, and a parked lane its seat owns le
   const running = mount([searchPipeline()]);
   await tick();
   expect(card(running.host).dataset.attention).toBeUndefined();
-  expect(card(running.host).querySelector("[data-open-talks]")?.textContent).toBe("5 conversations");
+  expect(card(running.host).querySelector(".wk-count")?.textContent).toBe("5 conversations");
 
   const parked = mount([{ ...searchPipeline(), state: "needs_decision" } as Pipeline]);
   await tick();
@@ -534,11 +538,23 @@ test("after an engine override a stage that never ran draws its new model, and a
     return record;
   };
   const glyph = (host: HTMLElement, stageId: string) => stageOn(card(host), stageId)!.querySelector(".mglyph")?.getAttribute("data-glyph");
+  /* A run names its model on the opened card; a stage with none is a name there and has its model on the closed card's chain. */
   const { host, render } = mount([lane(astra, opus)]);
   await tick();
-  expect([glyph(host, "merge"), glyph(host, "verify")]).toEqual(["astra", "opus"]);
+  expect([glyph(host, "merge"), glyph(host, "verify")]).toEqual([undefined, "opus"]);
   /* The override reaches the client as a new record; no reload. */
   render([lane(opus, astra)]);
   await tick();
-  expect([glyph(host, "merge"), glyph(host, "verify")]).toEqual(["opus", "opus"]);
+  expect(glyph(host, "verify")).toBe("opus");
+  setKanbanCardsOpenByDefault(false);
+  try {
+    const closed = mount([lane(astra, opus)]);
+    await tick();
+    expect([glyph(closed.host, "merge"), glyph(closed.host, "verify")]).toEqual(["astra", "opus"]);
+    closed.render([lane(opus, astra)]);
+    await tick();
+    expect([glyph(closed.host, "merge"), glyph(closed.host, "verify")]).toEqual(["opus", "opus"]);
+  } finally {
+    setKanbanCardsOpenByDefault(true);
+  }
 });

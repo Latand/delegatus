@@ -5,7 +5,6 @@ import { memo, useRef } from "react";
 import type { TaskChip } from "@/components/orchestrator/taskChips";
 import type { ConversationDrafts } from "@/components/pipelines/conversationDraftClient";
 import { PipelineCreationBlock } from "@/components/pipelines/PipelineBlock";
-import { pipelineEnded } from "@/components/pipelines/pipelineBlockModel";
 import { TaskIcon } from "@/components/tasks/TaskIcon";
 import { TASK_COLOR_HEX } from "@/components/tasks/taskColorHex";
 import { useWorkLinks } from "@/components/workLinks/workLinksContext";
@@ -18,22 +17,25 @@ import { CardInlineText } from "./CardInlineText";
 import { cardLabel, tokensRoom } from "./cardLabel";
 import { RemoteLine } from "./CardNotices";
 import { cardAnswers, cardState, type CardState } from "./cardState";
+import { CardWork } from "./CardWork";
 import { MoreGlyph } from "./kanbanGlyphs";
 import type { KanbanCard as KanbanCardModel } from "./kanbanModel";
 import { AskButton, OpenedCard, type CardEditing, type OpenedCardPorts } from "./OpenedCard";
 import type { RemoteAgentView } from "./RemoteAgents";
 import type { RemoteCard } from "./remoteFeed";
+import { progressLine } from "./progressLine";
 import { ProgressCapsule, StageChain, StateDot, StillDot } from "./StageChain";
 import type { StageDrafts } from "./stageDrafts";
 import { TaskHoldEditor } from "./TaskHoldEditor";
 import { SpendFlap, SpendTokens, useSpendFlap } from "./TaskSpendFlap";
 import { useTaskSpend } from "./taskSpendSummaries";
+import { closedWork } from "./taskWork";
 
 /*
  * One card of the kanban board, the "Stage chain" variant
  * (docs/design/board-rewrite/README.md). Closed, it says two things: the
- * title and the chain of stages, with the card's one dot on the place the
- * lane has reached and the state written there. The only control at rest is
+ * title and a chain of stages for each pipeline that is not over, with a dot
+ * on the place each has reached and the state written there. The only control at rest is
  * «Answer», and only while the operator owes one; the ⋯ rides the card's top
  * edge under the pointer or the focus. A press on the title or the body opens
  * the card in place. Opened, it reads from what a returning person needs
@@ -128,12 +130,12 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
     <div className="bc-plain" data-card-line=""><span className="bc-marks">{dot}{capsule}</span><span className="bc-say">{face.line}</span>{answer}</div>
   );
 
+  const closed = closedWork(words, card, face, { answers: answer !== null, remote: remote !== null });
+
   const aria = cardLabel(t, { card, status, title, folded: collapsed, host: remote?.host ?? null });
   /* A task's card always has its ⋯; one with no task has it while it holds a flag to clear or restore, or a pipeline to act on. */
   const hasMenu = Boolean(task) || card.reasons.length > 0 || card.cleared.length > 0 || card.pipelines.length > 0;
   const projectName = props.projectNames?.[card.project] ?? null;
-  const openLanes = card.pipelines.filter(({ pipeline }) => !pipelineEnded(pipeline)).length;
-  const others = face.lane ? openLanes - (pipelineEnded(face.lane.summary.pipeline) ? 0 : 1) : 0;
   const hex = card.color ? TASK_COLOR_HEX[card.color] : null;
   return (
     <article
@@ -183,23 +185,18 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             <button type="button" className="title-trigger" aria-expanded={!collapsed} title={title.length > 80 ? title : undefined} onClick={toggle}>{title}</button>
           </h3>
         )}
-        {spend && task ? <SpendTokens taskId={task.id} summary={spend} flap={flap} place={collapsed && (tokensRoom(t, face, spend, locale) ?? Infinity) <= NARROW_PX ? "chain" : "foot"} /> : null}
+        {spend && task ? <SpendTokens taskId={task.id} summary={spend} flap={flap} place={collapsed && !closed.several && (tokensRoom(t, face, spend, locale) ?? Infinity) <= NARROW_PX ? "chain" : "foot"} /> : null}
         {collapsed ? (
-          <div className="bc-state">
-            {plain}
-            {away ? <StageChain lane={away} dot={<StillDot doing={away.doing} />} capsule={answer ? null : capsule} /> : null}
-            {remote ? <RemoteLine remote={remote} /> : null}
-            {/* One stage the card's own line has already spoken for adds nothing. */}
-            {face.lane && (face.lane.line || face.lane.places.length > 1) ? <StageChain lane={face.lane} dot={plain ? <StillDot doing={face.lane.doing} /> : dot} capsule={plain ? null : capsule} answer={plain ? null : answer} onOpenStage={(pipeline, stage) => props.onOpenStage(pipeline, stage, card.id)} /> : null}
-            {others > 0 ? <p className="bc-others" data-more-lanes={others}>{t("boardCard.moreLanes", { count: others })}</p> : null}
-          </div>
+          <CardWork work={closed} face={face} words={words} title={title} dot={dot} capsule={capsule} answer={plain ? null : answer} line={plain}
+            away={remote ? <>{away ? <StageChain lane={away} dot={<StillDot doing={away.doing} />} capsule={answer ? null : capsule} /> : null}<RemoteLine remote={remote} /></> : null}
+            onOpenStage={(pipeline, stage) => props.onOpenStage(pipeline, stage, card.id)} />
         ) : null}
       </div>
       {card.titlePending && editing?.field !== "title" ? <p className="bc-hint">{t("kanban.namePending")}</p> : null}
       {card.creations?.map((creation) => <PipelineCreationBlock key={creation.id} creation={creation} />)}
       {props.holdEditing && props.onSaveHold && props.onCancelHold ? <TaskHoldEditor hold={task?.hold} onSave={(hold) => props.onSaveHold?.(card, hold)} onCancel={props.onCancelHold} /> : null}
       {collapsed ? null : (
-        <OpenedCard {...props} title={title} remote={remote} face={face} words={words} plain={plain} dot={dot} capsule={capsule} answer={answer} asked={asked}
+        <OpenedCard {...props} title={title} remote={remote} face={face} words={words} plain={plain} answer={answer} asked={asked} progress={task?.progress ? progressLine(t, task.progress, nowMs) : null}
           /* Not on the Overview: cards of several projects stand there and no seat is on screen to take the chip. */
           ask={task && !props.projectNames ? <AskButton card={card} taskId={task.id} title={title} onAsked={props.onAsked} /> : null} />
       )}

@@ -775,7 +775,17 @@
 .kb .aw-steps .icon-btn { width: 28px; height: 28px; }
 .kb .aw-steps .icon-btn svg { width: 15px; height: 15px; }
 .kb .aw-steps .chev.flip { transform: scaleX(-1); }
-.kb .aw-list .or-list { flex: 1 1 auto; }
+.kb .aw-list > .or-list { flex: 1 1 auto; }
+.kb .aw-steps .icon-btn[aria-disabled="true"] { opacity: 0.35; cursor: default; }
+/* Over a task's conversation: the task by name, where this one stands in its list, and the list (boardCard.css, `.wk`). */
+.kb .aw-task { flex-direction: column; align-items: stretch; gap: 4px; padding: 11px 6px 6px var(--inset-card); font-size: var(--text-ui); font-weight: 400; line-height: 16px; }
+.kb .aw-task > b { padding-right: 6px; font-weight: 600; overflow-wrap: anywhere; text-wrap: pretty; }
+.kb .aw-task > div { display: flex; align-items: center; min-height: 28px; font-size: var(--text-label); color: var(--color-muted); }
+.kb .aw-task > div > .num { flex: 1; font-variant-numeric: tabular-nums; }
+.kb .aw-talks { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.kb .aw-talks .wk { padding: 4px var(--inset-card) 12px; border-top: 0; }
+.kb .aw-others { border-top: 1px solid var(--border-default); }
+.kb .aw-others > h4 { margin: 0; padding: 10px var(--inset-card) 6px; font-size: var(--text-label); font-weight: 400; line-height: 16px; color: var(--color-muted); }
 .kb .aw-reader { position: relative; min-width: 0; min-height: 0; }
 .kb .aw-reader > .reader-slot { position: absolute; inset: 0 var(--aw-sheet-inset, 0px) 0 0; width: auto; display: flex; }
 /* The document preview stands over the right of the column: the conversation
@@ -792,7 +802,7 @@
 /* A reader not on screen waits laid out at the window reader's size, off
    screen and not drawn, so it comes back with the layout it left with. */
 .kb .reader-park {
-  position: fixed; top: 0; left: calc(-1 * var(--aw-width, 100vw) - 64px); width: calc(var(--aw-width, 100vw) - var(--aw-list-w, 248px)); height: var(--aw-height, 100vh);
+  position: fixed; top: 0; left: calc(-1 * var(--aw-width, 100vw) - 64px); width: calc(var(--aw-width, 100vw) - var(--aw-list-w, 272px)); height: var(--aw-height, 100vh);
   display: grid; visibility: hidden; pointer-events: none; contain: strict;
 }
 .kb .reader-park > .reader-host { grid-area: 1 / 1; min-height: 0; }
@@ -827,17 +837,17 @@
 .kb .or-name { font-size: var(--text-label); font-weight: 600; color: var(--color-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .kb .or-card { font-size: var(--text-caption); color: var(--color-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* × in a column of its own, always there: a name ends in its ellipsis before it. */
-.kb .or-seg .or-x {
+.kb :is(.or-seg, .wk-item) .or-x {
   flex-shrink: 0; width: 28px; height: 28px; margin-right: 6px;
   display: inline-flex; align-items: center; justify-content: center; border-radius: var(--radius-control);
   color: var(--color-secondary);
 }
-.kb .or-seg .or-x:hover { color: var(--color-primary); background: var(--surface-card); box-shadow: inset 0 0 0 1px var(--border-default); }
-.kb .or-seg .or-x svg { width: 13px; height: 13px; }
+.kb :is(.or-seg, .wk-item) .or-x:hover { color: var(--color-primary); background: var(--surface-card); box-shadow: inset 0 0 0 1px var(--border-default); }
+.kb :is(.or-seg, .wk-item) .or-x svg { width: 13px; height: 13px; }
 .kb .or-close-all { flex-shrink: 0; width: 100%; padding: 9px 10px 9px var(--inset-card); text-align: left; border-top: 1px solid var(--border-default); font-size: var(--text-label); font-weight: 600; color: var(--color-secondary); }
 .kb .or-close-all:hover { color: var(--color-primary); background: var(--dc-hover, var(--surface-well)); }
 @media (pointer: coarse) {
-  .kb .or-seg .or-x { width: 36px; height: 36px; }
+  .kb :is(.or-seg, .wk-item) .or-x { width: 36px; height: 36px; }
   .kb .or-seg .or-jump, .kb .or-close-all { min-height: 44px; }
 }
 .kb .skip-board {
@@ -1092,7 +1102,7 @@
 .kb .draft-opening { padding-top: 12px; }
 /* A card that exists only to hold the draft is the draft: no title and no reading of its own. On a task's
    card the draft is one more row of that card. */
-.kb .card[data-id^="draft:"]:has([data-draft-pane]) :is(.bc-kicker, .bc-face, .bc-technical, .bc-agents) { display: none; }
+.kb .card[data-id^="draft:"]:has([data-draft-pane]) :is(.bc-kicker, .bc-face, .bc-technical, .wk) { display: none; }
 /* The rows stand at the card's own rhythm: 8 px under the head, 12 px over the description, 8 px over the window. */
 .kb .card[data-id^="draft:"] .draft-card-rows { display: flex; flex-direction: column; gap: 8px; padding-bottom: 2px; }
 .kb .card[data-id^="draft:"] [data-draft-pane="opening"] { padding-bottom: 22px; }

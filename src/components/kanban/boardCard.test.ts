@@ -136,7 +136,7 @@ const ports: CardMenuPorts = {
   colour: (color) => heard.push(`colour:${color}`), icon: () => heard.push("icon"), move: (status) => heard.push(`move:${status}`), hold: () => heard.push("hold"),
   priority: (priority) => heard.push(`priority:${priority}`), flag: (on) => heard.push(`flag:${on}`), hide: () => heard.push("hide"),
 };
-const menu = (of: KanbanCard) => cardMenuGroups({ t: en, card: of, lead: of.pipelines[0]?.pipeline ?? null, busy: null, ports });
+const menu = (of: KanbanCard) => cardMenuGroups({ t: en, card: of, lead: of.pipelines[0]?.pipeline ?? null, busy: () => null, ports });
 const flat = (rows: readonly MenuRow[]): MenuRow[] => rows.flatMap((row) => [row, ...flat(row.inside ?? [])]);
 
 test("the card's menu holds everything that left the card, the pipeline first and what takes the card away last", () => {
@@ -157,7 +157,7 @@ test("the card's menu holds everything that left the card, the pipeline first an
 
 test("a task with no conversation starts its first agent from the card's menu, and any other from the large window", () => {
   const add = { ...ports, addAgent: () => { heard.push("addAgent"); } };
-  const rows = (of: KanbanCard, using: CardMenuPorts) => flat(cardMenuGroups({ t: en, card: of, lead: null, busy: null, ports: using }).flatMap((group) => group.rows));
+  const rows = (of: KanbanCard, using: CardMenuPorts) => flat(cardMenuGroups({ t: en, card: of, lead: null, busy: () => null, ports: using }).flatMap((group) => group.rows));
   const row = rows(card([], { conversations: 0 }), add).find((one) => one.id === "addAgent");
   heard.length = 0;
   row?.onSelect?.();
@@ -170,9 +170,24 @@ test("a paused lane offers Resume, an ended one only its stages, and a card with
   expect(menu(card([lane("paused", "running", "running")]))[0]!.rows[0]!.id).toBe("resume");
   expect(menu(card([lane("closed", "pending", "passed", { closedAt: iso(5) })]))[0]!.rows.map((row) => row.id)).toEqual(["stages"]);
   expect(menu(card([])).map((group) => group.id)).toEqual(["task", "away"]);
-  /* The lane is named only where the card holds several open ones. */
-  expect(menu(card([lane("running", "running", "running")]))[0]!.title).toBeUndefined();
-  expect(menu(card([lane("running", "running", "running"), lane("paused", "running", "running", { id: "second" })]))[0]!.title).toBe("Lane");
+});
+
+test("a card with several pipelines names each in its menu, its own actions under its name", () => {
+  const second = lane("paused", "running", "running", { id: "second", task: "Refund" });
+  const ended = lane("closed", "pending", "passed", { id: "over", closedAt: iso(5) });
+  const of = card([lane("running", "running", "running"), second, ended]);
+  const groups = menu(of);
+  expect(groups[0]!.rows.map((row) => [row.id, row.label])).toEqual([["lane:lane", "Lane"], ["lane:second", "Refund"]]);
+  expect(groups[0]!.rows[0]!.inside!.map((row) => row.id)).toEqual(expect.arrayContaining(["pause", "stages", "close"]));
+  expect(groups[0]!.rows[1]!.inside!.map((row) => row.id)).toEqual(expect.arrayContaining(["resume", "stages", "close"]));
+  /* No action of a pipeline stands outside its name, and each reaches the pipeline it is under. */
+  expect(groups.at(-1)!.rows.map((row) => row.id)).toEqual(["hide"]);
+  const reached: string[] = [];
+  const named = cardMenuGroups({ t: en, card: of, lead: of.pipelines[0]!.pipeline, busy: (pipeline) => (pipeline.id === "lane" ? "pause" : null), ports: { ...ports, act: (pipeline, act) => reached.push(`${pipeline.id}:${act.action}`) } })[0]!.rows;
+  expect(named[0]!.inside!.find((row) => row.id === "pause")!.disabled).toBe(true);
+  named[1]!.inside!.find((row) => row.id === "resume")!.onSelect!();
+  named[1]!.inside!.find((row) => row.id === "close")!.onSelect!();
+  expect(reached).toEqual(["second:resume", "second:close"]);
 });
 
 test("a column's menu carries its width, the pin and the bulk hide, and never opens empty", () => {

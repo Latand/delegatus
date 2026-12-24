@@ -372,7 +372,7 @@ test("a tap opens a card in place and another folds it; a row no task owns opens
   expect(opened.conversations).toEqual([files[4]!.path]);
 });
 
-test("an opened card leads on: its conversation, its whole task and the orchestrator", () => {
+test("an opened card leads on: its conversation and the orchestrator", () => {
   const { files, tasks } = board();
   let told = 0;
   const { host, opened } = mount({ files, tasks, onTellOrchestrator: () => { told += 1; } });
@@ -380,8 +380,6 @@ test("an opened card leads on: its conversation, its whole task and the orchestr
   click(card);
   click(q(card, `[data-member="${files[0]!.path}"]`));
   expect(opened.conversations).toEqual([files[0]!.path]);
-  click(q(card, "[data-open-talks]"));
-  expect(opened.tasks).toEqual(["a1"]);
   click(q(card, "[data-ask-orchestrator]"));
   expect(told).toBe(1);
   expect(readTaskChips("fixture").map((chip) => chip.id)).toEqual(["a1"]);
@@ -569,7 +567,7 @@ test("a card whose pipeline parked draws the chain and asks nothing: the stop is
   /* «Needs you» holds forms only (operator, 2026-12-04): no mark, no Answer, no amber share. */
   expect(card.getAttribute("data-attention")).toBeNull();
   expect(q(card, "[data-phone-card-answer]")).toBeNull();
-  expect(q(card, '[data-phone-card-lane="parked"] [data-at="here"]')).not.toBeNull();
+  expect(q(card, '[data-card-lane="parked"] [data-at="here"]')).not.toBeNull();
   expect(q(host, '[data-phone-kanban-tab=assigned] [data-share="ask"]')).toBeNull();
 });
 
@@ -579,26 +577,26 @@ test("the closed card's chain is words: no stage opens from it, and on the opene
   const card = q(host, '[data-phone-card="task:t1"]')!;
   expect(qa(card, "button, a").map((control) => control.hasAttribute("data-phone-card-title"))).toEqual([true]);
   click(card);
-  const names = qa(card, "[data-task-agents] button.bc-name");
-  expect(names.length).toBeGreaterThanOrEqual(2);
-  click(names[0]!);
-  click(names[1]!);
-  expect(opened.conversations).toEqual([files[0]!.path, files[1]!.path]);
+  /* Newest first: Review stands over Implement. */
+  const rows = qa(card, "[data-task-agents] button[data-talk]");
+  expect(rows.map((row) => row.getAttribute("data-stage"))).toEqual(["review", "implement"]);
+  for (const row of rows) click(row);
+  expect(opened.conversations).toEqual([files[1]!.path, files[0]!.path]);
 });
 
 test("a card with several unfinished pipelines draws a chain for each under its name, and counts the finished ones", () => {
   const over = (id: string) => lane(id, `Earlier ${id}`, { state: "completed", cursor: null, closedAt: stamp(300) }, { state: "passed", completedAt: stamp(400) });
   const { host } = mount({ files: [], tasks: [task("t1", "assigned", [], "Mobile data")], pipelines: [lane("one", "The reader"), lane("two", "The writer", { state: "paused" }), over("three"), over("four")] });
   const card = q(host, '[data-phone-card="task:t1"]')!;
-  const chains = qa(card, "[data-phone-card-lane]");
-  expect(chains.map((chain) => chain.getAttribute("data-phone-card-lane")).sort()).toEqual(["one", "two"]);
-  expect(chains.map((chain) => q(chain, ".pc-lane-name")!.textContent).sort()).toEqual(["The reader", "The writer"]);
-  expect(card.textContent).toContain(en("boardCard.finishedLanes", { count: 2 }));
+  const chains = qa(card, "[data-card-lane]");
+  expect(chains.map((chain) => chain.getAttribute("data-card-lane")).sort()).toEqual(["one", "two"]);
+  expect(chains.map((chain) => q(chain, ".wk-lane-name")!.textContent).sort()).toEqual(["The reader", "The writer"]);
+  expect(q(card, ".bc-others")!.textContent).toBe("Finished: 2 pipelines");
 });
 
 test("Close pipeline is held for its receipt: the lane leaves its card at once, and Restore brings it back", async () => {
   const { host, nav } = mount({ files: [], tasks: [task("t1", "assigned", [], "Mobile data")], pipelines: [lane("running", "Mobile data")] });
-  const drawn = () => q(host, '[data-phone-card="task:t1"] [data-phone-card-lane]');
+  const drawn = () => q(host, '[data-phone-card="task:t1"] [data-card-lane]');
   expect(drawn()).not.toBeNull();
   await longPress(q(host, '[data-phone-card="task:t1"]')!);
   /* What takes the pipeline away is the menu's last row. */
