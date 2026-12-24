@@ -230,6 +230,20 @@ test("a cwd with no repository projects into its directory-derived project", () 
   expect(projectInfoFromCwd(missing)).toEqual(info);
 });
 
+test("Legatus's working folder and everything under it keeps the service project after it is deleted", () => {
+  const install = [8, 4, 4, 4, 12].map(length => "a".repeat(length)).join("-");
+  const work = path.join(SANDBOX, "state", "legatus", install, "work");
+  const live = path.join(work, "notes");
+  fs.mkdirSync(live, { recursive: true });
+  const seen = [work, live].map(cwd => projectForCwd(cwd));
+  fs.rmSync(path.join(SANDBOX, "state", "legatus"), { recursive: true, force: true });
+  expect(seen).toEqual([`legatus:${install}`, `legatus:${install}`]);
+  expect([work, live].map(cwd => projectForCwd(cwd))).toEqual(seen);
+  for (const other of [path.join(SANDBOX, "state", "legatus", install, "workshop"), path.join(SANDBOX, "legatus", "work"), path.join(SANDBOX, "state", "legatus", install)]) {
+    expect(projectForCwd(other)).toMatch(/^dir-/);
+  }
+});
+
 test("search text hydration retries after a transient filesystem failure", () => {
   const transcript = path.join(SANDBOX, "transient-search.jsonl");
   fs.writeFileSync(transcript, JSON.stringify({ type: "user", message: { content: "Recovered search prompt" } }) + "\n");
