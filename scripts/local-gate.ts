@@ -1032,7 +1032,7 @@ function publicationPrivacyFiles(env: NodeJS.ProcessEnv): Record<string, string>
     }));
 }
 
-const independentSteps = ["types", "eslint", "touched tests", "Linux backend", "Linux tests"];
+const independentSteps = ["privacy", "types", "eslint", "touched tests", "Linux backend", "Linux tests"];
 
 function readGatePlanHandoff(serialized: string | undefined): { planId: string; steps: string[]; runner?: string } | undefined {
   // Direct --admitted entry (including Cloud) can plan without a local parent.
@@ -1110,9 +1110,10 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const handoff = admitted || process.env.LLV_GATE_SANDBOX_RECORD
     ? readGatePlanHandoff(process.env.LLV_GATE_PLAN_HANDOFF) : undefined;
   const workerEnv = mode === "pre-push" ? publicationWorkerEnvironment(planningEnv) : planningEnv;
+  const privacyOnly = requestedStep === "privacy";
   const ciDecides = (publicationPrepare || transport) && process.env.LLV_GATE_PUBLICATION_POLICY === "github-ci";
   const runnerCap = testRunnerCap(mode === "pre-push" && !ciDecides ? workerEnv[TEST_RUNNER_CAP_ENV] : undefined);
-  const graph = ciDecides ? ciPublicationPlan(root, publishedTree, workerEnv)
+  const graph = privacyOnly || ciDecides ? ciPublicationPlan(root, publishedTree, workerEnv)
     : gatePlan(root, { profile: mode, publishedTree }, workerEnv, process.execPath, handoff?.planId);
   const { base, changedPaths: files } = graph;
   const steps = graph.checks.map(check => check.step);
@@ -1146,7 +1147,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const canonicalTools = process.env.LLV_GATE_CANONICAL_TOOLS === "1";
   const slotScript = canonicalTools ? path.join(import.meta.dir, "gate-slot.sh") : "scripts/gate-slot.sh";
   const gateScript = canonicalTools ? import.meta.path : "scripts/local-gate.ts";
-  if (requestedStep && !admitted) {
+  if (requestedStep && !privacyOnly && !admitted) {
     await runAdmittedChecks(["bash", "scripts/gate-slot.sh", process.execPath, gateScript, "check-step", requestedStep, "--admitted"],
       root, { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PLAN_HANDOFF: planHandoff }, deadline);
     return;
@@ -1305,7 +1306,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         } } : {}) };
     };
     const parentChecks = mode === "pre-push" && !admitted && !transport;
-    const execution = parentChecks && !ciDecides
+    const execution = parentChecks && !privacyOnly && !ciDecides
       ? process.env.LLV_GATE_EXECUTION ?? (await checkExecutionSettings(root, process.env.LLV_GATE_LANE_ID, process.env.LLV_GATE_STAGE_ID)).effective : "local";
     if (execution !== "cloud" && execution !== "local") throw new Error("invalid check execution setting");
     const config = execution === "cloud" && steps.some(step => step.name !== "privacy")
@@ -1356,7 +1357,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       for (const file of receipt.incompleteTestFiles ?? []) console.error(`touched-tests: warning: ${file} remained incomplete after the longer whole-file retry; any unjudged tests were omitted`);
     }
     const branch = spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout?.trim();
-    const passes = mode === "pre-push" && !transport && !ciDecides ? stepPasses(root, base, steps, console.error, workerEnv) : undefined;
+    const passes = mode === "pre-push" && !transport && !privacyOnly && !ciDecides ? stepPasses(root, base, steps, console.error, workerEnv) : undefined;
     const options = { root, deadline, logDir: sandbox, prepare, passes, runnerCap, routed: (step: Step) => routesHere && remoteStep(step), ...(branch ? { ref: branch } : {}) };
     const checksStarted = performance.now();
     if (selected) {
@@ -1492,7 +1493,10 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
 
 if (import.meta.main) {
   const mode = process.argv[2];
-  if (mode === "check-step") {
+  // The package command also identifies repositories using the publication identity policy.
+  if (mode === "privacy-publication-gate" && process.argv.length === 3) {
+    try { await main("pre-push", false, false, "privacy"); } catch (error) { endHook("pre-push", error); }
+  } else if (mode === "check-step") {
     const step = process.argv[3];
     if (!step || (process.argv.length !== 4 && !(process.argv.length === 5 && process.argv[4] === "--admitted"))) throw new Error("usage: local-gate.ts check-step <step name>");
     try { await main("pre-push", process.argv[4] === "--admitted", false, step); } catch (error) { endHook("pre-push", error); }

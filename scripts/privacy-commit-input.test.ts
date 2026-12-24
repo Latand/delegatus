@@ -427,7 +427,13 @@ test("missing known-value configuration is refused in added-lines mode", async (
   // The CLI has a committed default catalog; this case explicitly models a
   // caller that opts out so the missing-configuration refusal stays covered.
   f.env.LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE = "";
-  refuses(await f.scan(), "configuration_error");
+  delete f.env.CI;
+  // Admission would return 75 if the gate tried to acquire a slot first.
+  f.env.LLV_GATE_LOCK_DIR = join(f.root, "occupied");
+  writeFileSync(f.env.LLV_GATE_LOCK_DIR, "");
+  const result = await f.scan();
+  refuses(result, "configuration_error");
+  expect(result.stderr.toString()).toContain("LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE");
 });
 
 test("commit messages keep their privacy checks", async () => {

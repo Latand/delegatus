@@ -113,11 +113,11 @@ On an unchanged clean head the subsequent push reuses that exact passing step.
 The same command accepts `eslint`, `touched tests`, `Linux backend` and
 `Linux tests` when the plan includes them. Quote names containing spaces.
 
-For a manual privacy check, run
-`bun scripts/privacy-publication-gate.ts --require-known-values --check-commits --base origin/main`.
-The command defaults to the committed `scripts/privacy-known-value-fingerprints.json`
-beside the gate. `LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE` overrides that catalog;
-an empty value disables the default and still requires another known-value source.
+Commit the intended changes, then run `bun run privacy:check` to reproduce
+the pre-push privacy step. It refreshes `origin/main` and uses the hook's base
+selection, committed fingerprint catalog and inherited learned-rule settings.
+The scanner reports missing required known-value configuration before waiting
+for a local privacy slot.
 
 Pre-push schedules at most four Bun test runners per invocation, including
 both sides of whole-file retries and confirmations. The hook prints its cap.
