@@ -19,8 +19,8 @@ function fixture() {
   for (const name of ["home","config","tmp"]) fs.mkdirSync(path.join(root,name));
   return { root,filename };
 }
-async function run(root: string, args: string[], explicit = true, now = RETIREMENT_NOW) {
-  const env = { ...process.env,RETIREMENT_FIXTURE_TIME: String(now),HOME: path.join(root,"home"),XDG_CONFIG_HOME: path.join(root,"config"),
+async function run(root: string, args: string[], explicit = true, now = RETIREMENT_NOW, kill?: string) {
+  const env = { ...process.env,RETIREMENT_FIXTURE_TIME: String(now),RETIREMENT_KILL: kill,HOME: path.join(root,"home"),XDG_CONFIG_HOME: path.join(root,"config"),
     LLV_STATE_DIR: root,TMPDIR: path.join(root,"tmp"),LLV_STATE_OWNER: undefined,LLV_AGENT_REGISTRY_SQLITE: explicit ? "sqlite" : undefined,DELEGATUS_AGENT_REGISTRY_SQLITE: undefined,
     LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:9" };
   const probe = new Database(":memory:");
@@ -161,6 +161,77 @@ test("approval binds the target file and exact catch-up set and excludes later v
   expect(active(filename)).toBeNull();
   expect((await run(root,["--approve",changed.digest])).code).toBe(1);
 });
+
+test("approval succeeds while another process keeps writing to the registry", async () => {
+  const { root,filename } = fixture();
+  const dry = await run(root,["--dry-run"]);
+  expect(dry.code,dry.error).toBe(0);
+  const reviewed = JSON.parse(dry.out);
+  const writer = new Database(filename);
+  try {
+    writer.run("PRAGMA busy_timeout = 5000");
+    let writes = 0;
+    const write = () => {
+      writer.run("UPDATE registry_rows SET value_json=json_set(value_json,'$.error',?) WHERE collection='receipts' AND row_key='retention-launch-0'",["live".repeat(++writes)]);
+    };
+    write();
+    // Held across the command's report and its first staging transaction.
+    writer.run("BEGIN IMMEDIATE");
+    write();
+    const command = run(root,["--approve",reviewed.digest]);
+    let settled = false;
+    const finished = command.finally(() => { settled = true; });
+    for (let wait=0;wait<100 && !settled;wait++) await Bun.sleep(20);
+    expect(settled).toBe(false);
+    writer.run("COMMIT");
+    while (!settled) {
+      writer.transaction(write).immediate();
+      await Bun.sleep(5);
+    }
+    const accepted = await finished;
+    expect(accepted.code,accepted.error).toBe(0);
+    const approved = JSON.parse(accepted.out);
+    expect(approved.collections).not.toEqual(reviewed.collections);
+    expect(approved).toMatchObject({ approved: true,digest: reviewed.digest,catchUpDigest: reviewed.catchUpDigest });
+    expect(active(filename)?.digest).toBe(reviewed.digest);
+    expect(writer.query("SELECT COUNT(*) AS n FROM registry_archive_members").get())
+      .toEqual({ n: reviewed.collections.reduce((sum: number,row: { eligibleRows: number }) => sum+row.eligibleRows,0) });
+  } finally { writer.close(); }
+},30_000);
+
+for (const [point,stands] of [["after-marker",false],["after-commit",true]] as const) {
+  test(`a dry run tells whether an approval killed ${point} is in force, and withdrawal restores no version`, async () => {
+    const { root,filename } = fixture();
+    const dry = async () => JSON.parse((await run(root,["--dry-run"])).out);
+    const reviewed = await dry();
+    expect(reviewed.activeDigest).toBeNull();
+    const killed = await run(root,["--approve",reviewed.digest],true,RETIREMENT_NOW,point);
+    expect(killed.code).not.toBe(0);
+    expect(killed.out).toBe("");
+    const checked = await dry();
+    expect(checked).toMatchObject({ approved:false,activeDigest: stands ? reviewed.digest : null });
+    expect(active(filename)?.digest ?? null).toBe(checked.activeDigest);
+    if (!stands) {
+      const accepted = await run(root,["--approve",checked.digest]);
+      expect(accepted.code,accepted.error).toBe(0);
+      expect(JSON.parse(accepted.out).activeDigest).toBe(checked.digest);
+    }
+
+    const store = new SqliteAgentRegistryStore(filename,{ normalize: normalizeRegistry,initialSnapshot: () => { throw new Error("already imported"); } });
+    const db = new Database(filename);
+    try {
+      const versions = () => db.query<{ n:number },[]>("SELECT COUNT(*) AS n FROM registry_archive").get()!.n;
+      const before = versions();
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),RETIREMENT_NOW)).toBe(0);
+      const retired = store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS);
+      expect(retired).toBeGreaterThan(0);
+      const withdrawn = await run(root,["--revoke"]);
+      expect(JSON.parse(withdrawn.out)).toEqual({ revoked:true,approved:false });
+      expect((await dry()).activeDigest).toBeNull();
+      expect(versions()).toBe(before-retired);
+    } finally { db.close(); store.close(); }
+  },30_000);
+}
 
 test("invalid arguments and missing databases fail without creating an approval", async () => {
   const { root,filename } = fixture();
