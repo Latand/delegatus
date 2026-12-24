@@ -516,6 +516,11 @@ export type PipelineStageAttempt = {
   };
   /** Unknown-reset fallback is spent across automatic stage replacements. Manual retry starts anew. */
   providerFallbackRetries?: number;
+  /** The controller's last reading of this attempt's conversation in the
+      machine's heavy check queue: how many runs wait ahead of its nearest
+      queued run, and since when it was seen there. Cleared when the queue no
+      longer holds a run of that conversation or the attempt stops running. */
+  heavyQueue?: { conversationId: string; ahead: number; since: string };
   providerWait?: {
     condition: import("./providerConditions").ProviderCondition;
     text: string;

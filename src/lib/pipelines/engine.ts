@@ -252,6 +252,7 @@ import type {
   PipelineAttemptState,
 } from "./types";
 import { PIPELINE_FAIL_EDGE_EXHAUSTIONS } from "./types";
+import { heavyQueuePort, type HeavyQueuePort, type HeavyQueueStop } from "@/lib/runtime/heavyQueue";
 import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
 import { fencedBlocks, MAX_OUTPUT_CHARS, normalizeStageCompletion, parseStageVerdict, stageVerdictProse, stageVerdictRejectionReason, verdictRoutesAsFail, type ParsedStageVerdict, type StageCompletionInput } from "./verdict";
 
@@ -328,6 +329,9 @@ export type PipelineSpawnReceipt = PipelineStageSpawn & {
 export type StageInterruption = Pick<InterruptionObligation, "state" | "recordedAt" | "resolvedAt">;
 
 export interface PipelinePorts {
+  /** Runs a stage's conversation left in the machine's heavy check queue:
+      read for the board, stopped when the lane pauses or closes. */
+  heavyQueue?: HeavyQueuePort;
   executeProjectSetup?: import("./setupExecution").SetupExecution;
   /** Random sample in [0, 1] for capacity backoff; defaults to Math.random. */
   providerRecoveryRandom?: () => number;
@@ -2221,6 +2225,7 @@ export function defaultPipelinePorts(
   };
   return {
     exec: realExec,
+    heavyQueue: heavyQueuePort(digest => registry.conversationIdForSpawnCapabilityDigest(digest)),
     providerRecoveryRandom: dependencies.providerRecoveryRandom ?? Math.random,
     cloudClient: hostedCloudStageClient,
     claudeCloudClient: claudeCloudStageClient,
@@ -10601,6 +10606,46 @@ function suspensionStopKey(pipeline: Pipeline, stage: PipelineStage, attempt: Pi
   return `stage-suspend-${pipeline.id}-${stage.id}-${attempt.n}-${Date.parse(attempt.suspension!.requestedAt)}-${attempt.suspension!.stopRevision ?? 0}`;
 }
 
+/** A run a stage left waiting in the machine's heavy check queue holds a
+    queue place for an agent that no longer works once its lane pauses or
+    closes, and it outlives the agent's scope once reparented. Stop it by its
+    recorded process identity. A failure is logged and never holds the pause
+    or close itself. */
+async function stopQueuedHeavyChecks(ports: PipelinePorts, conversationId: string | null): Promise<HeavyQueueStop | null> {
+  if (!conversationId || !ports.heavyQueue) return null;
+  try {
+    const result = await ports.heavyQueue.stop(conversationId);
+    if (result.refused) console.warn(`${result.refused} queued heavy check(s) of ${conversationId} could not be stopped`);
+    return result;
+  } catch (error) {
+    console.warn(`queued heavy checks of ${conversationId} could not be stopped`, error);
+    return { stopped: 0, refused: 1 };
+  }
+}
+
+/** Record whether the running stage waits in the machine's heavy check queue,
+    so the board shows it waiting there rather than working. The reading is
+    taken once per controller pass and only for lanes that ask for it. */
+async function observeHeavyQueue(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  observe: () => Promise<ReadonlyMap<string, number> | null>, now: string): Promise<boolean> {
+  const conversationId = pipeline.state === "running" && stage.kind === "run" && attempt.state === "running"
+    && !attempt.report && !attempt.verdict ? attempt.conversationId : null;
+  const ahead = conversationId ? (await observe())?.get(conversationId) : undefined;
+  const current = attempt.heavyQueue;
+  if (!conversationId || ahead === undefined) {
+    if (!current) return false;
+    delete attempt.heavyQueue;
+    return true;
+  }
+  if (current?.conversationId === conversationId) {
+    if (current.ahead === ahead) return false;
+    attempt.heavyQueue = { ...current, ahead };
+    return true;
+  }
+  attempt.heavyQueue = { conversationId, ahead, since: now };
+  return true;
+}
+
 /** Persist the stop before contacting the runtime. Replays use the same key and
  * retain custody until termination and pending delivery settlement are proven. */
 async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
@@ -10645,6 +10690,7 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
       }
       suspension.stoppedAt = ports.now();
       await persist();
+      await stopQueuedHeavyChecks(ports, attempt.conversationId);
     } catch (error) {
       pipeline.stateDetail = `${suspension.detail}; stop pending: ${redactBounded(String(error), 300)}`;
       await persist(); ports.scheduleTick?.(1_000); return false;
@@ -16126,6 +16172,9 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
       if (settled.length) closedLaunchesChanged = true;
     }
     const ingressHeads = await collectReviewIngressHeads(ports);
+    let heavyQueueReading: Promise<ReadonlyMap<string, number> | null> | undefined;
+    const heavyQueueSnapshot = () => heavyQueueReading ??= (ports.heavyQueue?.observe() ?? Promise.resolve(null))
+      .catch((error) => { console.warn("heavy check queue observation failed", error); return null; });
     const controllerPorts: PipelinePorts = { ...ports, cloudJobContext: { ports, phaseDone }, deferStageGit: true, reviewIngressHead: (pipeline) => {
       const observed = ingressHeads.get(pipeline.id);
       return observed?.fence === reviewIngressFence(pipeline) ? observed.result : null;
@@ -16253,6 +16302,9 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
             changed = true;
           }
           if (outcome !== undefined) return;
+        }
+        if (guardedStage && guardedAttempt && (guardedAttempt.heavyQueue || pipeline.state === "running" && guardedStage.kind === "run")) {
+          pipelineChanged = await observeHeavyQueue(pipeline, guardedStage, guardedAttempt, heavyQueueSnapshot, lanePorts.now()) || pipelineChanged;
         }
         for (const run of controllerRuns(pipeline)) for (const attempt of run.attempts) {
           if (controllerAttemptSelected(pipeline.id, run.stageId, attempt.n)) pipelineChanged = await settleAbandonedLaunch(pipeline, attempt, lanePorts) || pipelineChanged;
@@ -18098,6 +18150,9 @@ async function stopCloseHost(candidate: StageHostCandidate, close: PipelineClose
      and is not signalled again by a close (#1501). */
   const recordedSurvivors = candidate.attempt.unresolvedTermination?.survivors;
   const result = await ports.stopStageAgent(target, recordedSurvivors?.length ? { recordedSurvivors } : undefined);
+  const queued = await stopQueuedHeavyChecks(ports, target.conversationId);
+  if (queued?.stopped) close.notes.push({ ...target, detail: `stopped ${queued.stopped} queued heavy check(s)` });
+  if (queued?.refused) close.notes.push({ ...target, detail: `${queued.refused} queued heavy check(s) could not be stopped` });
   if (result.outcome === "unresolved") {
     /* A signal was sent and the authorized tree did not all go. The
        survivors ride the attempt with their identities: from here no
@@ -19590,6 +19645,11 @@ async function applyPipelinePatch(
           attempt.suspension ??= { reason: "pause", detail: "pipeline paused", requestedAt: pipeline.pausedAt ?? ports.now() };
           await stopSuspendedStage(pipeline, stage, attempt, ports, persist);
         }
+      }
+      // An ended turn can still have a run waiting in the heavy check queue.
+      if (pipeline.state === "paused" && stage?.kind === "run" && attempt) {
+        await stopQueuedHeavyChecks(ports, attempt.conversationId);
+        if (attempt.heavyQueue) delete attempt.heavyQueue;
       }
     } else if (req.action === "resume") {
       if (pipeline.state !== "paused") return { error: "pipeline is not paused", status: 409 };
