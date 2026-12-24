@@ -8897,6 +8897,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "rulesWindow.chip.marked": { one: "{count}\u00a0перевірить куратор", few: "{count}\u00a0перевірить куратор", many: "{count}\u00a0перевірить куратор", other: "{count}\u00a0перевірить куратор" },
   "rulesWindow.chip.new.some": "Нові",
   "rulesWindow.chip.reworded.some": "Переписані",
+  "rulesWindow.chip.removed.some": "Прибрані",
   "rulesWindow.chip.marked.some": "Перевірить куратор",
   "rulesWindow.size": "Заповнено на {percent} %",
   "rulesWindow.level.none": "Правил ще немає",

@@ -11533,7 +11533,8 @@ describe("role memory curation: reversible window", () => {
           expect(await page.locator("[data-curation-skipped]").first().innerText()).toBe(translate(lang, "rulesWindow.run.skipped", { count: 2 }));
           expect(await page.locator(`${shown} [data-curation-pass="${pass.id}"]`).innerText()).not.toMatch(/\br_[0-9a-f]{8,}/);
           await back();
-          for (const id of [candidate, ids[1]]) expect(await page.locator(`[data-learned-rule="${id}"]`).count()).toBe(1);
+          await page.locator(`[data-rules-whole="${role}"]`).click();
+          for (const id of [candidate, ids[1]]) await page.locator(`[data-rules-level="${role}"] [data-learned-rule="${id}"]`).waitFor();
           /* The rule keeps the wording it was returned to, wherever the undo left it, and says which one it took back. */
           const returned = await openRule(ids[0]!);
           expect(await returned.locator("button").first().innerText()).toContain(texts[0]);
@@ -11818,11 +11819,15 @@ describe("role memory: rules window and the rule line", () => {
           await page.locator('[data-rules-reader="visual-critic"] [data-learned-rule]').waitFor();
           expect(await page.locator("[data-rules-window] [data-learned-rule]").count()).toBe(1);
           if (!phone) expect(await edgesOf()).toEqual(edgesBefore);
-          /* The feed holds the repeat, joined to the rule it repeats, and the rule removed and put back. */
+          /* The repeat is no rule of its own: the rule it restates says that two tasks taught it. */
+          await page.locator("[data-rules-whose]").click(); await page.locator('[data-rules-reader-choice="builder"]').click();
+          const restated = page.locator('[data-rules-level="role:atlas:builder"] [data-learned-rule]').filter({ hasText: /keep a fix round/i });
+          await restated.waitFor(); expect(await restated.count()).toBe(1);
+          await restated.locator("button").first().click();
+          expect(await restated.locator("[data-rule-provenance]").innerText()).toContain(translate(lang, "rulesWindow.tasks", { count: 2 }));
+          /* The feed holds the rule that was removed and put back. */
           await page.locator('[data-rules-link="feed"]').click();
-          await page.locator('[data-rule-change="joined"]').first().waitFor();
-          expect(await page.locator('[data-rule-change="joined"]').count()).toBe(1);
-          expect(await page.locator('[data-rule-change="restored"]').count()).toBeGreaterThan(0);
+          await page.locator('[data-rule-change="restored"]').first().waitFor();
           const window = await inside("[data-rules-window]");
           expect(window.right).toBeLessThanOrEqual(width); expect(window.bottom).toBeLessThanOrEqual(height);
           expect(window.overflow).toBeLessThanOrEqual(1);

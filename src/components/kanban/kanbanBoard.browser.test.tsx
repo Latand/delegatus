@@ -5139,6 +5139,8 @@ const measureMemoryWindow = ({ touch, define, ruleView, scope: whole }: { touch:
     if (!control || !scope.contains(control) || control.matches("[data-settings-dot]")) continue;
     for (const x of [left + 1, (left + right) / 2, right - 1]) {
       const hit = document.elementFromPoint(x, (top + bottom) / 2);
+      /* A row that has scrolled under the phone's pinned search is out of sight there. */
+      if (hit?.closest(".rw-pinned") && !control.closest(".rw-pinned")) continue;
       if (!hit || !control.contains(hit)) say("taps", `${name(control)} at ${Math.round(x)} reaches ${hit ? name(hit) : "nothing"}`);
     }
   }
@@ -5293,7 +5295,7 @@ describe("learned rules window", () => {
     { id: "about-stale", told: "stale", act: presses(link("about")), define: ["[data-rules-description]", "[data-profile-summarize]"] },
     { id: "about-running", told: "running", act: presses(link("about")), define: ["[data-rules-description] [role=status]"] },
     { id: "about-failed", told: "failed", act: presses(link("about")), define: ["[data-rules-description] [role=alert]", "[data-profile-summarize]"] },
-    { id: "about-unbroken", told: "unbroken", act: async (page, { press }) => { await press(link("about")); await press('[data-rules-part-of="role:garden:builder"]'); }, define: ["[data-rules-parts]"] },
+    { id: "about-unbroken", told: "unbroken", act: async (page, { press }) => { await press(link("about")); await press('[data-rules-part-of="role:garden:builder"]'); }, define: ['[data-rules-part-of="role:garden:builder"]'] },
     { id: "topic", act: presses(link("about"), link("topic-0")), define: [`${HERE} h3`, `${HERE} ${row("b-new")}`] },
     { id: "many", kind: "many", define: ["[data-rules-size]", '[data-rules-level="project:garden"]'], quick: true },
     { id: "many-menu", kind: "many", act: presses("[data-rules-whose]"), define: ["[data-rules-whose-menu]"] },
@@ -5301,7 +5303,7 @@ describe("learned rules window", () => {
     { id: "failed", reads: () => "fail", define: ["[data-rules-read-failed]", "[data-rules-retry]"] },
     { id: "level-failed", reads: (panel, target) => target === "project:garden" || panel === "rules" && !target ? "fail" : undefined, define: ['[data-rules-level="project:garden"] [data-rules-read-failed]'] },
     { id: "refused", act: presses(row("b-new") + " > button", '[data-learned-rule-delete="b-new"]', "[data-rules-save-failed]"), define: ["[data-rules-save-failed]"] },
-    { id: "paused", kind: "paused", act: presses(row("p-mark") + " > button"), define: ["[data-rules-window-off]", "[data-rules-settings]"], quick: true },
+    { id: "paused", kind: "paused", act: async (page, { press }) => { await press(row("p-mark") + " > button"); await page.locator("[data-rules-window-off]").scrollIntoViewIfNeeded(); }, define: ["[data-rules-window-off]", "[data-rules-settings]"], quick: true },
     { id: "off", kind: "off", define: ["[data-rules-window-off]"] },
   ];
   const byId = new Map(STATES.map(state => [state.id, state]));
@@ -5347,7 +5349,7 @@ describe("learned rules window", () => {
       const phone = width < 640, project = `${state.id}.${width}${tag}.${lang}.${theme}`, held = pageOf(project), { context, page, pageErrors } = await open(browser, server.base, project, state, width, height, lang, theme);
       page.setDefaultTimeout(10_000);
       try {
-        await page.locator(state.define[0]!.startsWith("[data-rules-window-loading]") ? "[data-rules-window-loading]" : "[data-rules-layer], [data-rules-read-failed]").first().waitFor();
+        await page.locator(state.define[0]!.startsWith("[data-rules-window-loading]") ? "[data-rules-window-loading]" : "[data-rules-layer]:not([hidden]), [data-rules-read-failed]").first().waitFor();
         const read = async () => { if (!state.reads) await page.waitForFunction(() => ![...document.querySelectorAll("[data-rules-wait], [data-rules-more]")].some(node => { const box = node.getBoundingClientRect(); return node.checkVisibility() && box.height > 0 && box.top < innerHeight; })); };
         await read();
         await state.act?.(page, { phone, press: async selector => { const target = page.locator(selector).first(); await target.waitFor(); await (phone ? target.tap() : target.click()); } });
@@ -5377,7 +5379,7 @@ describe("learned rules window", () => {
             const reading = await read(), file = path.join(out, `${frame}.png`), say = (key: string, what: string) => { (reading[key] ??= []).push(what); };
             await page.screenshot({ path: file });
             const window = await page.locator("[data-rules-window]").evaluate(node => { const box = node.getBoundingClientRect(), head = node.querySelector("header")!.getBoundingClientRect(); return { top: Math.round(box.top), height: Math.round(box.height), header: Math.round(head.height), left: box.left, right: box.right,
-              nested: [...node.querySelectorAll<HTMLElement>("[data-rules-layer]:not([hidden]) [data-rules-scroller] *")].filter(inner => /auto|scroll/.test(getComputedStyle(inner).overflowY) && inner.scrollHeight > inner.clientHeight + 1).map(inner => inner.className) }; });
+              nested: [...node.querySelectorAll<HTMLElement>("[data-rules-layer]:not([hidden]) [data-rules-scroller] *")].filter(inner => !inner.closest("[role=menu]") && /auto|scroll/.test(getComputedStyle(inner).overflowY) && inner.scrollHeight > inner.clientHeight + 1).map(inner => inner.className) }; });
             if (window.left < 0 || window.right > width) say("window", "leaves the screen");
             if (window.nested.length) say("nested", window.nested.join(" "));
             if (width >= 1000 && Math.abs(window.height - Math.min(820, 0.9 * height)) > 1) say("window", `is ${window.height} px high`);

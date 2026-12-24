@@ -280,6 +280,9 @@ test("public rules are read only", () => withRules({ ...sample("swarm"), scopes:
   await screen.press(line("sw_one") + PRESS);
   expect(screen.text(line("sw_one"))).toContain(en("roleMemory.swarmPublic"));
   expect(screen.$(`${line("sw_one")} [data-learned-rule-delete]`)).toBeNull();
+  /* What is new, reworded or doubtful is asked of the learned rules alone. */
+  await screen.press('[data-rules-state="reworded"]');
+  expect(screen.ids()).toEqual(["b_worded"]);
 }));
 
 test("a level says how full it is only near its limit", () => withRules({ ...sample("size"), scopes: [level(HERE("size"), many("f", 40), [], { chars: 13_050 }), level("project:size", many("g", 40), [], { chars: 9_000 }), level("machine", [rule("m_one")])] }, async screen => {

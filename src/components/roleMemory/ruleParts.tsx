@@ -139,7 +139,7 @@ export function Choice<T extends string>({ id, label, value, options, onChange }
 
 /** Whose rules are shown: every role, and beside each how many rules it has here and in every project. */
 export function WhoseChoice({ readers, value, onChange }: { readers: readonly { reader: Reader; counts: Record<Reach, number> }[]; value: Reader | null; onChange: (value: Reader | null) => void }) {
-  const { words: { t, readerName, reachName, sentence } } = useScreen();
+  const { phone, words: { t, readerName, reachName, sentence } } = useScreen();
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -157,9 +157,10 @@ export function WhoseChoice({ readers, value, onChange }: { readers: readonly { 
     return () => { window.removeEventListener("pointerdown", away); window.removeEventListener("keydown", key, true); };
   }, [open]);
   const pick = (next: Reader | null) => { onChange(next); setOpen(false); root.current?.querySelector("button")?.focus(); };
+  const chosen = value === null ? t("rulesWindow.whose.any") : value === EVERYONE ? readerName(value) : t("rulesWindow.whose.one", { role: readerName(value) });
   return <div ref={root} className="rw-whose">
-    <button type="button" data-rules-whose={value ?? ""} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} className={`rw-select ${FOCUS}`}>
-      {value ? <Face who={value} size={16} /> : null}<span>{value === null ? t("rulesWindow.whose.any") : value === EVERYONE ? readerName(value) : t("rulesWindow.whose.one", { role: readerName(value) })}</span><ChevronDown aria-hidden />
+    <button type="button" data-rules-whose={value ?? ""} aria-label={chosen} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)} className={`rw-select ${FOCUS}`}>
+      {value ? <Face who={value} size={16} /> : null}{/* The phone has room for the name beside its face. */}<span>{phone && value ? readerName(value) : chosen}</span><ChevronDown aria-hidden />
     </button>
     {open ? <div role="menu" data-rules-whose-menu="" className="rw-menu">
       <p aria-hidden><span /><span>{reachName("here")}</span><span>{reachName("everywhere")}</span></p>

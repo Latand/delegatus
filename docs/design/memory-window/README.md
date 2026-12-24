@@ -55,7 +55,7 @@ into view, its other pages when it is opened, everything else when its page is.
 | In the window before | Now |
 | --- | --- |
 | Levels and their counts | The list itself; counts also in "For whom" |
-| Topics, the short description | "Topics and a summary for people" |
+| Topics, the short description | "Topics and summary for people" |
 | Removed rules, restore | The feed, narrowed to removed ones; search; the rule's page |
 | Earlier wordings, return to one | In the opened rule and on its page |
 | Delete with undo | In the opened rule; the undo stands in the rule's place |

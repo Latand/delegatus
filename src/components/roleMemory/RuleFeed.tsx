@@ -92,7 +92,7 @@ function RunEntry({ run, at }: { run: PanelRun; at: string }) {
   return <li className="rw-entry rw-run" data-curation-pass={run.id} data-open={open ? "" : undefined}>
     <Face who="curator" size={24} />
     <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={`rw-tell ${FOCUS}`}>
-      <span className="rw-who"><span><b>{t("rulesWindow.curator")}</b> {t("rulesWindow.run.did", { count })}{run.revertedAt ? t("rulesWindow.run.undone") : ""}<ChevronDown aria-hidden /></span><time dateTime={at}>{words.time(at)}</time></span>
+      <span className="rw-who"><span><b>{t("rulesWindow.curator")}</b> {t("rulesWindow.run.did", { count })}{run.revertedAt ? t("rulesWindow.run.undone") : ""}</span><time dateTime={at}>{words.time(at)}<ChevronDown aria-hidden /></time></span>
       {/* Opened, each number stands on its group and is not said here as well. */}
       {open ? null : <span className="rw-why">{groups.map(([did, group]) => t(`rulesWindow.run.${did}`, { count: group.count })).join(", ")}</span>}
       {run.state === "failed" || run.state === "partial" ? <span className="rw-why"><Status tone="fail">{t("rulesWindow.run.broke", { why: failure(run.failure) ?? t("rulesWindow.run.unfinished") })}</Status></span> : null}

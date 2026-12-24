@@ -176,7 +176,8 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
 
   const news = byNews(since);
   const rowsIn = (scope: PanelScope): PanelLocatedRule[] => {
-    if (scope.kind === "swarm") return rowsOf<PanelLocatedRule["rule"]>(rules.lists, listOf(scope)).items.map(rule => ({ scope: scope.scope, rule }));
+    /* A public rule comes with a release: it is never new here, reworded or doubtful. */
+    if (scope.kind === "swarm") return only ? [] : rowsOf<PanelLocatedRule["rule"]>(rules.lists, listOf(scope)).items.map(rule => ({ scope: scope.scope, rule }));
     const found = new Map([...(only ? all(standing(only)) : all(listOf(scope))).items, ...(!only && all(listOf(scope)).more ? apart.flatMap(key => all(key).items) : [])]
       .filter(entry => entry.scope === scope.scope).map(entry => [entry.rule.id, entry]));
     return withRemoved([...found.values()], removed, entry => entry.scope === scope.scope && inState(entry, only, since)).sort(news.order);
@@ -258,7 +259,7 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
       <WhoseChoice readers={readers.filter(held => held.reader === EVERYONE || holds(held))} value={whose} onChange={value => { forget(); setWhose(value); }} />
       <Choice<Order> id="order" label={t("rulesWindow.order")} value={flat ?? "role"} onChange={value => { forget(); setOrder(value); }} options={orders} />
       {numbers ? <div className="rw-states"><div data-rules-week=""><span>{t("rulesWindow.week")}</span>{chip("new", numbers.added, "new")}{chip("reworded", numbers.reworded, "reworded")}
-        <button type="button" data-rules-week-removed="" onClick={() => go({ at: "feed", kind: "removed" })} className={`rw-state ${FOCUS}`}><span>{t("rulesWindow.chip.removed", { count: numbers.removed })}<ChevronRight aria-hidden /></span></button></div>
+        <button type="button" data-rules-week-removed="" onClick={() => go({ at: "feed", kind: "removed" })} className={`rw-state ${FOCUS}`}><span>{whose ? t("rulesWindow.chip.removed.some") : t("rulesWindow.chip.removed", { count: numbers.removed })}<ChevronRight aria-hidden /></span></button></div>
         {chip("marked", numbers.marked, "marked")}{phone ? about : null}</div> : phone ? <div className="rw-states">{about}</div> : null}
     </div>
     <Scroller name="rules" className="rw-list" start={`${query}|${whose}|${only}|${order}`}>
