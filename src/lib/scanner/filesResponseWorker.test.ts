@@ -677,6 +677,23 @@ test("the production worker persists only a completed operator summary", async (
     const after = await buildFilesResponseInWorker(changed, every, fresh);
     expect(after.etag).not.toBe(fresh.etag);
     expect((await readSummaryBootstrap(stateDir))?.etag).toBe(after.etag);
+    /* Free disk bytes alone move the ETag and leave the saved board alone. */
+    const ballast = path.join(stateDir, "ballast");
+    let same = after;
+    for (let round = 0; same.etag === after.etag && round < 20; round++) {
+      fs.appendFileSync(ballast, Buffer.alloc(4 * 1024 * 1024, 1), { flush: true });
+      same = await buildFilesResponseInWorker(changed, every, same);
+    }
+    expect(same.etag).not.toBe(after.etag);
+    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(after.etag);
+    const moved = await buildFilesResponseInWorker(scoped, every, same);
+    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(moved.etag);
+    /* The same holds without a delta scope, where the body is plain text. */
+    await stopTestWorker();
+    const first = await buildFilesResponseInWorker(summary, every);
+    fs.appendFileSync(ballast, Buffer.alloc(4 * 1024 * 1024, 1), { flush: true });
+    await buildFilesResponseInWorker(summary, every);
+    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(first.etag);
   } finally {
     await stopTestWorker();
     fs.rmSync(stateDir, { recursive: true, force: true });

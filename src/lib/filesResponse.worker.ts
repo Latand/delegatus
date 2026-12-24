@@ -15,6 +15,7 @@ import { BoardEncoder } from "@/lib/boardEncoding";
 import { dropHandover, isHandoverFile, writeHandover, writeHandoverSync } from "@/lib/scanner/filesResponseHandover";
 import type { FilesResponseWorkerRequest, SeatSourceWorkerRequest } from "@/lib/scanner/filesResponseWorker";
 import type { StateWriteHealth } from "@/lib/state/diskFull";
+import type { FilesResponse } from "@/lib/types";
 import { newLivenessWitness } from "@/lib/runtime/livenessWitness";
 import { cacheSizes } from "@/lib/cacheTelemetry";
 
@@ -113,7 +114,19 @@ class DeltaBaseMissingError extends Error {}
    body. It serves a restarted Viewer, so writing it at most this often per scope
    is enough; the first in this worker always writes. */
 const FILES_RESPONSE_PERSIST_INTERVAL_MS = 5 * 60_000;
-const persisted = new Map<string, { at: number; etag: string }>();
+const persisted = new Map<string, { at: number; etag: string; board: string }>();
+
+/** What a restarted Viewer would show of this body. Free disk bytes and the
+    registry's own counters move the ETag of a board nobody changed; a build after
+    the restart replaces them, so they alone never cost a new copy. */
+function bootstrapBoard(body: string, health: FilesResponse["systemHealth"] | undefined): string {
+  const field = health ? `"systemHealth":${JSON.stringify(health)}` : "";
+  const at = field ? body.indexOf(field) : -1;
+  const hash = crypto.createHash("sha1");
+  if (at < 0) return hash.update(body).digest("hex");
+  return hash.update(body.slice(0, at)).update(JSON.stringify([health?.storage?.incidents ?? null]))
+    .update(body.slice(at + field.length)).digest("hex");
+}
 
 function persistIntervalMs(): number {
   const configured = process.env.LLV_FILES_RESPONSE_PERSIST_INTERVAL_MS;
@@ -171,18 +184,21 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
      parsing the serialised body back for them was a second full pass. */
   let plain: ({ body: string; etag: string; stateWrites: unknown } & Partial<ReturnType<typeof encodeFilesBody>>) | undefined;
   const liveness = newLivenessWitness();
+  let health: FilesResponse["systemHealth"] | undefined;
   const response = await buildFilesResponse(new Request(request.url, {
     headers: new Headers(request.headers),
   }), {
     listFilesWithProjectCatalog: async () => snapshot,
     secretRequestNotices: request.secretRequestNotices,
     liveness,
-    encode: request.boardEpoch && request.deltaScope ? (data: import("@/lib/types").FilesResponse) => {
+    encode: request.boardEpoch && request.deltaScope ? (data: FilesResponse) => {
+      health = data.systemHealth;
       encoded = boardEncoder.encode(request.deltaScope!, request.boardEpoch!, data as unknown as Record<string, unknown>, Date.now(),
         certified?.bodyFile !== undefined ? { etag: certified.etag, readBody: () => certifiedBody(resultDirectory, { bodyFile: certified.bodyFile! }) }
           : certified ? { etag: certified.etag, readBody: () => { throw new DeltaBaseMissingError("files response worker no longer holds the named delta base"); } } : undefined);
       return encoded;
-    } : (data: import("@/lib/types").FilesResponse) => {
+    } : (data: FilesResponse) => {
+      health = data.systemHealth;
       const stateWrites = data.systemHealth?.storage?.writes;
       if (request.deltaScope) return plain = { ...encodeFilesBody(data as unknown as Record<string, unknown>, v1Base), stateWrites };
       const body = JSON.stringify(data);
@@ -208,8 +224,11 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
     && stateWrites.state === "ok"
     && persistDue(bootstrapCopy, etag, Date.now())) {
     try {
-      await writeSummaryBootstrap(stateDir(), body, etag, encoded ? { scope: request.deltaScope!, epoch: request.boardEpoch! } : undefined);
-      persisted.set(bootstrapCopy, { at: Date.now(), etag });
+      const board = bootstrapBoard(body, health);
+      if (persisted.get(bootstrapCopy)?.board !== board) {
+        await writeSummaryBootstrap(stateDir(), body, etag, encoded ? { scope: request.deltaScope!, epoch: request.boardEpoch! } : undefined);
+      }
+      persisted.set(bootstrapCopy, { at: Date.now(), etag, board });
     } catch { console.warn("[board bootstrap] cache write failed; live response remains available"); }
   }
   if (plain?.base && request.deltaScope) {
