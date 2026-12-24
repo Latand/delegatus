@@ -277,7 +277,7 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   // The branch that keeps an answer to its own question independently used v82
   // with fingerprint edc278810976a48303cf8938445c4829fda2c13ec45d850a66b63a71ffc8d75d.
   // v83 adds its line to main's mandate.
-  83: "1e6589ec8a5cb402c4324a971e53fa3604d6c393c1143a42663631719eba5d79",
+  83: "98cc7233af1440e753c335f59ac8c2b22048f21fc89724951d442f8c8be16371",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what

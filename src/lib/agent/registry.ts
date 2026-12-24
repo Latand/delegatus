@@ -11800,7 +11800,9 @@ export class AgentRegistry {
       const current = recordedScopeProcess(entry.structuredHost);
       if (expectedCustody !== undefined) {
         if (!expectedCustody || entry.claimEpoch !== expectedCustody.claimEpoch
-          || entry.claimOwner !== expectedCustody.claimOwner
+          /* The ending host may give its own claim up first. The epoch and the
+             process below still name it; a successor's claim moves the epoch. */
+          || (entry.claimOwner !== expectedCustody.claimOwner && entry.claimOwner !== null)
           || (entry.structuredHost?.writerClaimEpoch ?? null) !== expectedCustody.writerClaimEpoch
           || ((current === null) !== (expectedCustody.process === null))
           || (current && expectedCustody.process && !sameRecordedProcessIdentity(current, expectedCustody.process))) return false;
