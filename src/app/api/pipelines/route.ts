@@ -200,15 +200,18 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
     }
     /* #1835: refused by the store before admission, so queued for the serving
        release's controller; 202 says the record is not stored yet. */
+    const records = workspaceRecords(req);
     return NextResponse.json({
       ok: true,
-      pipeline: workspaceRecords(req).lane(result.pipeline),
-      ...(result.repositoryInitialization ? { repositoryInitialization: result.repositoryInitialization } : {}),
-      ...(result.queued ? { queued: result.queued } : {}),
-      ...(result.warnings?.length ? { warnings: result.warnings } : {}),
-      ...briefWarningAnswer(result),
-      ...(result.convertedStages?.length ? { convertedStages: result.convertedStages } : {}),
-      ...(result.legacyReview?.length ? { legacyReview: result.legacyReview } : {}),
+      pipeline: records.lane(result.pipeline),
+      ...records.answer(result.pipeline.project, {
+        ...(result.repositoryInitialization ? { repositoryInitialization: result.repositoryInitialization } : {}),
+        ...(result.queued ? { queued: result.queued } : {}),
+        ...(result.warnings?.length ? { warnings: result.warnings } : {}),
+        ...briefWarningAnswer(result),
+        ...(result.convertedStages?.length ? { convertedStages: result.convertedStages } : {}),
+        ...(result.legacyReview?.length ? { legacyReview: result.legacyReview } : {}),
+      }, { id: result.pipeline.id }),
     }, { status: result.queued ? 202 : 201 });
   } catch (error) {
     if (error instanceof SeatRevocationStoreUnavailableError) {

@@ -17,15 +17,16 @@ import * as incumbent from "@/app/api/orchestrator/seat/status/incumbent";
 import { GET as cloudTasksGET } from "@/app/api/projects/claude-cloud-tasks/route";
 import { GET as cloudEnvironmentsGET } from "@/app/api/projects/cloud-environments/route";
 import { GET as settingsGET } from "@/app/api/projects/settings/route";
-import { GET as pipelineGET, PATCH as pipelinePATCH } from "@/app/api/pipelines/[id]/route";
-import { GET as pipelinesGET } from "@/app/api/pipelines/route";
+import { DELETE as pipelineDELETE, GET as pipelineGET, PATCH as pipelinePATCH } from "@/app/api/pipelines/[id]/route";
+import { GET as pipelinesGET, POST as pipelinesPOST } from "@/app/api/pipelines/route";
 import { GET as seatStatusGET } from "@/app/api/orchestrator/seat/status/route";
 import { GET as seatGET, POST as seatPOST } from "@/app/api/orchestrator/seat/route";
 import { POST as rotatePOST } from "@/app/api/orchestrator/rotate/route";
 import { GET as provenanceGET } from "@/app/api/log/provenance/route";
+import { GET as progressGET } from "@/app/api/runtime/delivery-progress/route";
 import { GET as snapshotGET } from "@/app/api/runtime/snapshot/route";
 import { GET as streamGET } from "@/app/api/runtime/stream/route";
-import { DELETE as assignmentDELETE } from "@/app/api/tasks/[id]/assignment/route";
+import { DELETE as assignmentDELETE, PATCH as assignmentPATCH, POST as assignmentPOST } from "@/app/api/tasks/[id]/assignment/route";
 import { GET as prototypesGET, POST as prototypesPOST } from "@/app/api/tasks/[id]/prototypes/route";
 import { PATCH as taskPATCH } from "@/app/api/tasks/[id]/route";
 import { GET as tasksGET } from "@/app/api/tasks/route";
@@ -45,7 +46,9 @@ import * as seatCommand from "@/lib/orchestrator/seatCommand";
 import { readOrchestratorSeatStore } from "@/lib/orchestrator/seatStore";
 import { writeStoredSeatRecord } from "@/lib/orchestrator/seatStoreFixture";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
-import { archiveSettledPipelines, buildPipeline, savePipelines } from "@/lib/pipelines/store";
+import { pipelineCreationQueueDir } from "@/lib/pipelines/creationQueue";
+import * as engine from "@/lib/pipelines/engine";
+import { archiveSettledPipelines, buildPipeline, createPipelineWithDelivery, savePipelines } from "@/lib/pipelines/store";
 import type { Pipeline } from "@/lib/pipelines/types";
 import * as cloudTasks from "@/lib/projects/claudeCloudTasks";
 import * as cloudEnvironments from "@/lib/projects/codexCloudEnvironments";
@@ -55,13 +58,17 @@ import { readPrototypeReviews, withPrototypeReviewSummaries } from "@/lib/protot
 import { agentMessageOrigin, delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
 import * as runtimeClient from "@/lib/runtime/client";
+import { deliveryProgressStore, setDeliveryProgressStoreForTests } from "@/lib/runtime/deliveryProgress";
 import * as occurrences from "@/lib/runtime/deliveredMessageOccurrences";
 import { runtimeScope, type RuntimeEvent, type RuntimeSnapshot } from "@/lib/runtime/contracts";
 import { catalogEntryToFileEntry, conversationCatalogSnapshot, replaceConversationCatalog } from "@/lib/scanner/conversationCatalog";
 import { setFilesResponseWorkerRuntimeForTests, shutdownFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
+import { projectForCwd } from "@/lib/scanner/describe";
 import { scanRootEntries } from "@/lib/scanner/roots";
 import * as scanCache from "@/lib/scanner/scanCache";
+import { StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { readableAlbumDeps } from "@/lib/taskAlbum/world";
+import * as taskCommands from "@/lib/tasks/commands";
 import type { BoardTask } from "@/lib/tasks/types";
 import { loadTasksForList, saveTasks } from "@/lib/tasks/store";
 import type { FileEntry, FilesResponse } from "@/lib/types";
@@ -74,7 +81,8 @@ import { workspaceEventReader, workspaceFiles, workspaceRuntime } from "./worksp
 import { createWorkspaceFilesResponder } from "./workspaceFilesResponse";
 import { workspaceRecordsFor } from "./workspaceRecords";
 import { workspaceRoute } from "./workspaceRoute";
-import { createWorkspace } from "./workspaces";
+import { MEMBER_REFUSAL_ROUTES } from "./workspaceRoutes";
+import { createWorkspace, placeProject } from "./workspaces";
 
 /*
  * What a member's answer may say beside the rows it is filtered to: a lane or
@@ -1151,4 +1159,159 @@ test("a member's board is read in slices that let other work run, and is refused
     expect(refused.status).toBe(403);
     expect(refused.text).not.toContain("row-1");
   } finally { clock.mockRestore(); views.mockRestore(); }
+});
+
+/*
+ * A refusal is a sentence of the engine or the store, and it names what stands
+ * in the way: a lane or a task of any project. ALPHA_LANE is the member's own.
+ */
+const ALPHA_LANE = "a1d2e3f4", BETA_LANE = "b7e4c1a9";
+const atLane = { params: Promise.resolve({ id: ALPHA_LANE }) };
+const LANE_URL = `/api/pipelines/${ALPHA_LANE}`;
+
+test("publishing a lane whose branch another project's lane owns names no lane out of reach", async () => {
+  const target = { repository: `repo-${"a".repeat(32)}`, remote: "https://github.com/example/alpha.git", branch: "refs/heads/feature-shared" };
+  savePipelines([]);
+  await createPipelineWithDelivery(lane(BETA_LANE, "repo-beta", ["task-beta"], 22), target as never);
+  await createPipelineWithDelivery(lane(ALPHA_LANE, "repo-alpha", ["task-alpha"], 11), target as never);
+  const publish = async (who: Member) => { const response = await call(pipelinePATCH, who, LANE_URL, atLane, { action: "publish" }); return { status: response.status, text: await response.text() }; };
+  const whole = await publish(owner), seen = await publish(member);
+  expect(whole.status).toBe(409);
+  expect(whole.text).toContain(`target owner is ${BETA_LANE} at epoch 1`);
+  expect(seen.status).toBe(409);
+  expect(seen.text).not.toContain(BETA_LANE);
+  expect(JSON.parse(seen.text).error).toContain("this lane must request explicit takeover");
+});
+
+/** What a refusal can say, naming the lane and the task of one side. */
+const refusalOf = (laneId: string, taskId: string) => `lane ${laneId} on branch pipeline/work-${laneId} holds ${taskId} already`;
+
+test("every way a lane or an assignment write refuses goes through the member's reader, and the owner's answer stays", async () => {
+  const key = projectForCwd(root)!, own = spawn("repo-alpha");
+  placeProject(store, owner, key, SHARED);
+  savePipelines([lane(ALPHA_LANE, "repo-alpha", ["task-alpha"], 11), lane(BETA_LANE, "repo-beta", ["task-beta"], 22)]);
+  const held = { ...task("task-alpha", "repo-alpha"), assignments: [{ conversationId: own.conversationId, path: own.path, panePid: null, state: "delivered", error: null, at: STAMP }] } as unknown as BoardTask;
+  for (const file of [undefined, path.join(root, "tasks.json")]) saveTasks([held, task("task-beta", "repo-beta")], file);
+  const patched = spyOn(engine, "patchPipeline"), created = spyOn(engine, "createPipelineFromRequest");
+  const assigned = spyOn(taskCommands, "applyAssignmentPatches"), removed = spyOn(taskCommands, "removeAssignment"), dismissed = spyOn(taskCommands, "dismissUnstartedLaunch");
+  const assignment = "/api/tasks/task-alpha/assignment";
+  type Send = (who: Member) => Promise<Response>;
+  const lanePatch: Send = who => call(pipelinePATCH, who, LANE_URL, atLane, { action: "close" });
+  const laneDelete: Send = who => call(pipelineDELETE, who, LANE_URL, atLane, {}, "DELETE");
+  const create: Send = who => call(pipelinesPOST, who, "/api/pipelines", undefined, { project: key, repoDir: root, task: "work" }, "POST");
+  const answered = (error: string) => ({ error, status: 409 }), refused = (error: string) => ({ ok: false as const, error, status: 409 });
+  const fails = (make: (error: string) => Error) => (error: string) => { throw make(error); };
+  const plain = fails(error => new Error(error)), busy = fails(error => new StoreBusyBeforeAdmissionError(error));
+  const cases: [string, Send, (error: string) => void, number][] = [
+    ["a refused patch", lanePatch, error => patched.mockImplementation(async () => ({ ...answered(error), field: "stageId", laterField: "x",
+      close: { stopped: [], laterBlocker: error }, violations: [{ field: "taskIds", message: error }] }) as never), 409],
+    ["a patch over a busy store", lanePatch, error => patched.mockImplementation(async () => busy(error)), 503],
+    ["a patch that threw", lanePatch, error => patched.mockImplementation(async () => plain(error)), 500],
+    ["a refused delete", laneDelete, error => patched.mockImplementation(async () => answered(error) as never), 409],
+    ["a delete that threw", laneDelete, error => patched.mockImplementation(async () => plain(error)), 500],
+    ["a refused create", create, error => created.mockImplementation(async () => ({ ...answered(error), violations: [{ field: "taskIds", message: error }] }) as never), 409],
+    ["a create over a busy store", create, error => created.mockImplementation(async () => busy(error)), 503],
+    ["a create that threw", create, error => created.mockImplementation(async () => plain(error)), 500],
+    ["a refused handoff", who => call(assignmentPOST, who, assignment, atTask, { path: own.path }, "POST"), error => assigned.mockImplementation(() => refused(error)), 409],
+    ["a refused detach", who => call(assignmentDELETE, who, assignment, atTask, { path: own.path }, "DELETE"), error => removed.mockImplementation(() => refused(error)), 409],
+    ["a refused dismissal", who => call(assignmentPATCH, who, assignment, atTask, { conversationId: own.conversationId, dismiss: "launch-did-not-start" }), error => dismissed.mockImplementation(() => refused(error)), 409],
+  ];
+  try {
+    for (const [name, send, prepare, status] of cases) {
+      const foreign = refusalOf(BETA_LANE, "task-beta"), near = refusalOf(ALPHA_LANE, "task-alpha");
+      prepare(foreign);
+      const seen = await send(member), text = await seen.text();
+      expect(seen.status, `${name}: ${text}`).toBe(status);
+      for (const hidden of [BETA_LANE, "task-beta"]) expect(text, name).not.toContain(hidden);
+      expect(JSON.parse(text).error, name).toBe("lane on branch holds already");
+      const whole = await send(owner);
+      expect(whole.status, name).toBe(status);
+      expect(JSON.parse(await whole.text()).error, name).toBe(foreign);
+      prepare(near);
+      expect(JSON.parse(await (await send(member)).text()).error, name).toBe(near);
+    }
+  } finally { for (const spy of [patched, created, assigned, removed, dismissed]) spy.mockRestore(); }
+});
+
+test("what a create answers beside its lane names nothing out of reach, and the owner reads it as given", async () => {
+  const key = projectForCwd(root)!;
+  placeProject(store, owner, key, SHARED);
+  savePipelines([lane(ALPHA_LANE, "repo-alpha", ["task-alpha"], 11), lane(BETA_LANE, "repo-beta", ["task-beta"], 22)]);
+  const made = { ...lane("c0ffee12", key, [], 33), state: "draft" } as Pipeline, warnings = [refusalOf(ALPHA_LANE, "task-alpha"), refusalOf(BETA_LANE, "task-beta")];
+  const created = spyOn(engine, "createPipelineFromRequest").mockImplementation(async () => ({ pipeline: made, warnings }) as never);
+  const create = async (who: Member) => {
+    const response = await call(pipelinesPOST, who, "/api/pipelines", undefined, { project: key, repoDir: root, task: "work" }, "POST");
+    expect(response.status).toBe(201);
+    return response.text();
+  };
+  try {
+    const seen = JSON.parse(await create(member));
+    expect(seen.pipeline.id).toBe("c0ffee12");
+    expect(seen.warnings).toEqual([warnings[0], "lane on branch holds already"]);
+    expect(await create(owner)).toBe(JSON.stringify({ ok: true, pipeline: workspaceRecordsFor(null).lane(made), warnings }));
+  } finally { created.mockRestore(); }
+});
+
+test("every lane and task route takes what is out of reach out of its refusals, and leaves an answer to its handler", async () => {
+  savePipelines([lane(ALPHA_LANE, "repo-alpha", ["task-alpha"], 11), lane(BETA_LANE, "repo-beta", ["task-beta"], 22)]);
+  const body = { error: refusalOf(BETA_LANE, "task-beta"), laterField: BETA_LANE };
+  expect(MEMBER_REFUSAL_ROUTES.size).toBeGreaterThan(0);
+  for (const route of MEMBER_REFUSAL_ROUTES) {
+    const context = route.startsWith("/api/tasks/") ? atTask : route.endsWith("[id]") ? atLane : undefined;
+    const answer = async (who: Member, status: number) => (await call(workspaceRoute(route, async () => Response.json(body, { status })), who, `${route}?project=repo-alpha`, context)).text();
+    expect(JSON.parse(await answer(member, 409)), route).toEqual({ error: "lane on branch holds already", laterField: null });
+    for (const [who, status] of [[member, 200], [owner, 200], [owner, 409]] as const) expect(await answer(who, status), route).toBe(JSON.stringify(body));
+  }
+});
+
+for (const [state, file, reason] of [["queued", "cafe1234.json", "store_unavailable"], ["refused", "cafe1234.refused.json", "creation_refused"]] as const) test(`a ${state} creation names the tasks a stored lane would`, async () => {
+  const row = lane("cafe1234", "repo-alpha", ["task-alpha", "task-beta", "task-gone", "legacy:task/gone", "task with spaces"], 5);
+  fs.mkdirSync(pipelineCreationQueueDir(), { recursive: true });
+  fs.writeFileSync(path.join(pipelineCreationQueueDir(), file), JSON.stringify({ version: 1, queuedAt: STAMP, refusedAt: STAMP, reason: "busy", pipeline: row, target: {}, comparison: false }));
+  const receipt = async (who: Member) => {
+    const response = await call(pipelineGET, who, "/api/pipelines/cafe1234", { params: Promise.resolve({ id: "cafe1234" }) });
+    expect(response.status).toBe(404);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    return (await response.json()).queuedCreation;
+  };
+  const whole = { id: "cafe1234", project: "repo-alpha", title: "lane cafe1234", taskIds: ["task-alpha", "task-beta", "task-gone", "legacy:task/gone", "task with spaces"], queuedAt: STAMP, state, reason };
+  expect(await receipt(owner)).toEqual(whole);
+  expect(await receipt(member)).toEqual({ ...whole, taskIds: workspaceRecordsFor(workspaceScope(store, member.id)).lane(row).taskIds });
+  expect((await receipt(member)).taskIds).toEqual(["task-alpha"]);
+});
+
+test("the progress of a delivery names no lane out of reach, in its key, its detail or its phases", async () => {
+  savePipelines([lane(ALPHA_LANE, "repo-alpha", ["task-alpha"], 11), lane(BETA_LANE, "repo-beta", ["task-beta"], 22)]);
+  const note = (operationId: string, id: string) => deliveryProgressStore().note(operationId, conversation, { waitReason: "awaiting-turn", originalKey: `stage-verdict-request-${id}-build-1-17`, kind: "send", detail: `lane ${id}` });
+  try {
+    note("op-beta", BETA_LANE);
+    note("op-alpha", ALPHA_LANE);
+    for (const query of [`conversationId=${conversation}`, `conversationId=${conversation}&progressOnly=1`]) {
+      const records = async (who: Member) => {
+        const text = await read(await call(progressGET, who, `/api/runtime/delivery-progress?${query}`));
+        return { text, rows: new Map((JSON.parse(text) as { records: { operationId: string }[] }).records.map(row => [row.operationId, row])) };
+      };
+      const whole = await records(owner), seen = await records(member);
+      expect(whole.rows.get("op-beta")).toMatchObject({ originalKey: `stage-verdict-request-${BETA_LANE}-build-1-17`, detail: `lane ${BETA_LANE}` });
+      expect(seen.text, query).not.toContain(BETA_LANE);
+      expect(seen.rows.get("op-beta")).toMatchObject({ conversationId: conversation, originalKey: null, detail: "lane", kind: "send", waitReason: "awaiting-turn" });
+      expect(seen.rows.get("op-alpha")).toEqual(whole.rows.get("op-alpha")!);
+    }
+  } finally { deliveryProgressStore().close(); setDeliveryProgressStoreForTests(null); }
+});
+
+test("a collection added beside the rows of the runtime snapshot stays out of a member's", async () => {
+  const beta = spawn("repo-beta");
+  const known = { schemaVersion: 1, snapshotSeq: 7, retentionFloorSeq: 2, serverTime: STAMP, runtime: { hostEpoch: 3, health: "ok" }, filesRevision: 4,
+    sessions: [], attentions: [], recentOperations: [], edges: [], flows: [], workflows: [], tasks: [], deployments: [] };
+  const later = { laterCollection: [{ conversationId: beta.conversationId }], laterNote: "words of the installation" };
+  const snapshot = { ...known, ...later, runtime: { ...known.runtime, laterSeat: beta.conversationId } };
+  const host = spyOn(runtimeClient, "runtimeHostClient").mockReturnValue({ snapshot: async () => snapshot } as never);
+  try {
+    const seen = JSON.parse(await read(await call(snapshotGET, member, "/api/runtime/snapshot"))) as Record<string, unknown>;
+    withoutBeta(seen, beta, "snapshot");
+    expect(seen).toMatchObject({ ...known, runtime: known.runtime });
+    expect(Object.keys(seen).sort()).toEqual([...Object.keys(known), "structuredHostsEnabled", "structuredStartup"].sort());
+    expect(JSON.parse(await read(await call(snapshotGET, owner, "/api/runtime/snapshot")))).toMatchObject(snapshot);
+  } finally { host.mockRestore(); }
 });

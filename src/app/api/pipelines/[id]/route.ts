@@ -87,7 +87,7 @@ async function workspaceGET(
         assertWorkspaceReadProject(req, read.receipt.project);
         return NextResponse.json({ error: read.receipt.state === "queued" ? "creation queued" : "creation refused",
           code: read.receipt.state === "queued" ? "pipeline_queued" : "pipeline_creation_refused",
-          queuedCreation: read.receipt }, { status: 404 });
+          queuedCreation: { ...read.receipt, taskIds: workspaceRecords(req).taskIds(read.receipt.taskIds) } }, { status: 404 });
       }
     }
     /* #1695 C7 and graph slice 1: the digests a guarded graph edit names as
@@ -177,7 +177,7 @@ async function workspacePATCH(
       workLinks: pipelineWorkLinks(result.pipeline),
       /* The task cards that aggregate this pipeline redraw from the same answer. */
       taskWorkLinks: carryingTaskWorkLinks(result.pipeline, records.tasks(loadTasks()), records.lanes(loadPipelines())),
-    } : {}) }) });
+    } : {}) }, { id: result.pipeline.id }) });
   } catch (error) {
     if (error instanceof TeamError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     /* #1766: nothing was admitted, so the same action may be repeated. */

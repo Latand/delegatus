@@ -379,7 +379,9 @@ export function conversationReader(reads: (project: string) => boolean, records:
           if (dropped) { /* The name itself is what is out of reach. */ }
           else if (typeof item === "string") {
             if (field.project !== null) shown = projectSeen(row, field.project, item, native) ? item : null;
-            else shown = field.kind && kindOut(row, item, native) ? null : judged(field, item, known, authored, native);
+            // The message beside a `field` says why a request's field was refused: the engine's words, not an author's.
+            else shown = field.kind && kindOut(row, item, native) ? null
+              : judged(name === "message" && typeof row.field === "string" ? unnamed() : field, item, known, authored, native);
           }
           else if (field.whole && namesUnreadable(item)) dropped = true;
           else shown = walk(item, name, known, authored || field.authored, native || field.native);

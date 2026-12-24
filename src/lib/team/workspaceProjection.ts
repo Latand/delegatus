@@ -106,8 +106,15 @@ export async function workspaceRuntime(scope: Scope, snapshot: RuntimeSnapshot, 
   const records = workspaceRecordsFor(scope);
   const seen = <T extends { conversationId: string }>(rows: readonly T[]): T[] => rows.filter(row => admitted.has(row.conversationId))
     .map(row => records.answer(projects.get(row.conversationId), row, { own: [row.conversationId] }));
+  // Named fields, as on the board: what the host adds beside them later stays
+  // out of a member's snapshot until it is given a reading here.
   return inOnePlacementView(() => ({
-    ...snapshot,
+    schemaVersion: snapshot.schemaVersion,
+    snapshotSeq: snapshot.snapshotSeq,
+    retentionFloorSeq: snapshot.retentionFloorSeq,
+    serverTime: snapshot.serverTime,
+    runtime: records.answer(null, snapshot.runtime),
+    filesRevision: snapshot.filesRevision,
     sessions: seen(snapshot.sessions),
     attentions: seen(snapshot.attentions),
     recentOperations: seen(snapshot.recentOperations),

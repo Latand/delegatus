@@ -11,7 +11,7 @@ import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
 import { memberTranscriptProject, workspaceScope } from "./workspaceAccess";
 import type { ImageReach } from "./workspaceExecution";
-import { MEMBER_ANSWER_ROUTES } from "./workspaceRoutes";
+import { MEMBER_ANSWER_ROUTES, MEMBER_REFUSAL_ROUTES } from "./workspaceRoutes";
 import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess } from "./workspacePrincipal";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
@@ -334,18 +334,24 @@ async function targetProjects(route: string, request: Request, ctx?: Context, na
   return projects;
 }
 
+/** Whether the gate reads this response for the member, or the handler has. */
+const answersThroughGate = (route: string, response: Response): boolean =>
+  MEMBER_ANSWER_ROUTES.has(route) || (!response.ok && MEMBER_REFUSAL_ROUTES.has(route));
+
 /** A member's JSON answer without the accounts their project's list does not
  * hold and without what it says of projects they do not read. One place for
- * every route in `MEMBER_ANSWER_ROUTES`, whichever of its branches answered; an
- * answer about several projects keeps the accounts that all of them list. `own`
- * are the conversations the request named, each of them admitted. */
-async function memberAnswer(response: Response, scope: Scope, projects: readonly (string | null)[], own: readonly string[]): Promise<Response> {
+ * every route in `MEMBER_ANSWER_ROUTES`, whichever of its branches answered, and
+ * for every refusal of `MEMBER_REFUSAL_ROUTES`; an answer about several projects
+ * keeps the accounts that all of them list. `own` are the conversations the
+ * request named and `ctx` holds its lane or task, each of them admitted. */
+async function memberAnswer(response: Response, scope: Scope, projects: readonly (string | null)[], own: readonly string[], ctx?: Context): Promise<Response> {
   if (!response.headers.get("content-type")?.includes("application/json")) return response;
   const { workspaceRecordsFor } = await import("./workspaceRecords");
   const records = workspaceRecordsFor(scope);
+  const id = (await ctx?.params)?.id ?? null;
   let body: unknown = await response.json();
   // A read across projects names none; its rows are filtered by the handler.
-  for (const project of new Set(projects.length ? projects : [null])) body = records.answer(project, body, { own });
+  for (const project of new Set(projects.length ? projects : [null])) body = records.answer(project, body, { own, id });
   const headers = new Headers(response.headers);
   headers.delete("content-length");
   return NextResponse.json(body, { status: response.status, headers });
@@ -375,7 +381,10 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
           const current = requestWorkspaceScope(request);
           if (before !== scopeSignature(current) || (current && !current.owner
             && (!projects.length || projects.some(project => current.access(project) === "none")))) return workspaceDenied("route-authority");
-          const response = await invoke(request, ...args);
+          let response = await invoke(request, ...args);
+          if (scope && !scope.owner && answersThroughGate(route, response)) {
+            response = await memberAnswer(response, requestWorkspaceScope(request) ?? scope, projects, [], args[0] as Context | undefined);
+          }
           if (before !== scopeSignature(requestWorkspaceScope(request))) {
             await response.body?.cancel();
             return workspaceDenied("route-response-authority");
@@ -414,7 +423,10 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
       }
       try {
         const before = read ? scopeSignature(scope) : null;
-        const response = MEMBER_ANSWER_ROUTES.has(route) ? await memberAnswer(await invoke(request, ...args), requestWorkspaceScope(request) ?? scope, projects, named) : await invoke(request, ...args);
+        let response = await invoke(request, ...args);
+        if (answersThroughGate(route, response)) {
+          response = await memberAnswer(response, requestWorkspaceScope(request) ?? scope, projects, named, args[0] as Context | undefined);
+        }
         if (read && before !== scopeSignature(requestWorkspaceScope(request))) {
           await response.body?.cancel();
           return workspaceDenied("route-response-authority");

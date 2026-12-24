@@ -291,6 +291,8 @@ describe("workspace authority", () => {
   test("queue readback accepts the non-empty task identifiers the producer stores", async () => {
     const pipeline = queued("legacy-task-ids");
     pipeline.taskIds = ["legacy:task/one", "task with spaces"];
+    const at = new Date(now).toISOString();
+    saveTasks([...structuredClone(loadTasksForList()), ...pipeline.taskIds.map(id => ({ id, project: pipeline.project, text: id, status: "inbox" as const, placement: "unplaced" as const, assignments: [], createdAt: at, updatedAt: at }))]);
     queuePipelineCreation(pipeline, { repository: pipeline.project, remote: "https://example.invalid/project.git", branch: "refs/heads/fixture" }, false, "store busy");
     const response = await pipelineGET(request(`/api/pipelines/${pipeline.id}`, member), { params: Promise.resolve({ id: pipeline.id }) });
     expect(response.status).toBe(404);

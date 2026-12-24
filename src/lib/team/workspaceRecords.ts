@@ -44,6 +44,8 @@ export interface WorkspaceRecords {
   lanes(rows: readonly Pipeline[]): readonly Pipeline[];
   /** Of these lane ids, the ones the caller reads. */
   laneIds(ids: readonly string[]): string[];
+  /** The same for task ids: a stored lane and one still waiting to be created name the same tasks. */
+  taskIds(ids: readonly string[]): string[];
   /** A task as the caller reads it. */
   task<T extends BoardTask>(task: T): T;
   /** A list of them, their conversations placed over one view of the registry. */
@@ -83,6 +85,7 @@ const unrestricted: WorkspaceRecords = {
   tasks: rows => rows,
   lanes: rows => rows,
   laneIds: ids => [...ids],
+  taskIds: ids => [...ids],
   task: task => task,
   taskRows: tasks => [...tasks],
   lane: publicProvisioningPipeline,
@@ -147,6 +150,7 @@ export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecor
     tasks: rows => rows.filter(task => reads(task.project)),
     lanes: rows => rows.filter(lane => reads(lane.project)),
     laneIds: ids => ids.filter(readableLane),
+    taskIds: ids => ids.filter(readableTask),
     task(task) {
       const assignments = task.assignments.every(conversations.assignment) ? task.assignments : task.assignments.filter(conversations.assignment);
       const shown = accounts(task.project).project(assignments);
