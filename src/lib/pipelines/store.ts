@@ -641,6 +641,8 @@ function reviveLoadedPipeline(pipeline: Pipeline, resolveProject: (project: stri
             ...(attempt.suspension ? { suspension: { ...attempt.suspension } } : {}),
             ...(attempt.accountHolds ? { accountHolds: attempt.accountHolds.map((hold) => ({ ...hold })) } : {}),
             ...(attempt.runtimeSwitches ? { runtimeSwitches: copyNested(attempt.runtimeSwitches) } : {}),
+            ...(attempt.stageCheckWaits ? { stageCheckWaits: copyNested(attempt.stageCheckWaits) } : {}),
+            ...(attempt.restoreContinuation ? { restoreContinuation: copyNested(attempt.restoreContinuation) } : {}),
             launchId: attempt.launchId ?? null,
             conversationId: attempt.conversationId ?? null,
             sessionId: attempt.sessionId ?? null,

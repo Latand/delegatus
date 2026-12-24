@@ -153,7 +153,7 @@ export interface StructuredMessageDependencies {
   /** Runtime journal fence for a staged launch's first prompt admission. */
   admissionDeadline?: number;
   /** Controller-only eligibility, checked after runtime reads and before admission. */
-  idleContinuationAllowed?: () => boolean | Promise<boolean>;
+  idleContinuationAllowed?: (reservedDeliveryId?: string) => boolean | Promise<boolean>;
   /** The actuation section a caller already holds for this conversation (the migration drain), handed down
       explicitly; without it the send waits for the section like any other actuator. */
   actuationLease?: ActuationLease;
@@ -2289,7 +2289,7 @@ export async function enqueueStructuredMessage(
        nothing: the reservation stays assigned for the drain. */
     let claimDeferred = false;
     const admitted = await withConversationActuation(conversation.id, async (lease) => {
-      if (dependencies.idleContinuationAllowed && !await dependencies.idleContinuationAllowed()) {
+      if (dependencies.idleContinuationAllowed && !await dependencies.idleContinuationAllowed(assigned.id)) {
         const ended = await registry.recordDeliveryOutcomeOffLoop(assigned.command.operationId, assigned.id, "failed", "automatic continuation cancelled after newer stage activity");
         if (!ended) { claimDeferred = true; return null; }
         return "continuation-cancelled" as const;
