@@ -43996,7 +43996,7 @@ describe("retired review history", () => {
             await page.goto(`${server.base}?scenario=retired-review`);
             const task = page.locator(phone ? '[data-phone-card="task:t-upload"]' : '.card[data-id="task:t-upload"]');
             await task.waitFor();
-            if (phone) await task.locator("[data-phone-card-title]").click();
+            if (phone) await openPhoneTask(page, "t-upload");
             const lane = page.locator(phone ? '[data-phone-task-lane="p-upload"]' : '.card[data-id="task:t-upload"]');
             if (phone) await lane.locator('[data-open-stages="p-upload"]').click();
             else {
@@ -44050,7 +44050,7 @@ describe("retired review history", () => {
             await page.goto(`${server.base}?scenario=retired-review`);
             const task = page.locator(phone ? '[data-phone-card="task:t-upload"]' : '.card[data-id="task:t-upload"]');
             await task.waitFor();
-            if (phone) await task.locator("[data-phone-card-title]").click();
+            if (phone) await openPhoneTask(page, "t-upload");
             const lane = page.locator(phone ? '[data-phone-task-lane="p-upload"]' : '.card[data-id="task:t-upload"]');
             if (phone) await lane.locator('[data-open-stages="p-upload"]').click();
             else {
@@ -44087,7 +44087,7 @@ describe("retired review history", () => {
               if (phone && id === "compact") await page.locator('[data-phone-kanban-tab="done"]').click();
               const card = page.locator(phone ? `[data-phone-card="task:t-${id}"]` : `.card[data-id="task:t-${id}"]`);
               await card.waitFor();
-              if (phone) await card.locator("[data-phone-card-title]").click();
+              if (phone) await openPhoneTask(page, `t-${id}`);
               if (phone && id === "compact") await page.locator("[data-phone-task-ended]").click();
               const target = phone ? `[data-phone-task-lane="p-${id}"]` : `.card[data-id="task:t-${id}"]`;
               await page.locator(target).scrollIntoViewIfNeeded();
@@ -44099,7 +44099,7 @@ describe("retired review history", () => {
             await page.goto(`${server.base}?scenario=graph-loops`);
             const freshCard = page.locator(phone ? '[data-phone-card="task:t-loops-review"]' : '.card[data-id="task:t-loops-review"]');
             await freshCard.waitFor();
-            if (phone) await freshCard.locator("[data-phone-card-title]").click();
+            if (phone) await openPhoneTask(page, "t-loops-review");
             const fresh = phone ? '[data-phone-task-lane="p-loops-review"]' : '.card[data-id="task:t-loops-review"]';
             const activeReview = page.locator(fresh).locator(phone ? '.pb-stage[data-stage="review"] > .pb-stage-row' : '[data-stage="review"]');
             expect(await page.evaluate(() => {
@@ -44127,7 +44127,7 @@ describe("retired review history", () => {
             });
             const answeredCard = page.locator(phone ? '[data-phone-card="task:t-links"]' : '.card[data-id="task:t-links"]');
             await answeredCard.waitFor();
-            if (phone) await answeredCard.locator("[data-phone-card-title]").click();
+            if (phone) await openPhoneTask(page, "t-links");
             const answered = phone ? '[data-phone-task-body]' : '.card[data-id="task:t-links"]';
             if (!phone) await openCard(page, answered);
             const chronology = page.locator(answered).locator(phone ? '[data-chronology-kind="decision-answered"]' : '[data-news="decision-answered"]');
@@ -44140,7 +44140,7 @@ describe("retired review history", () => {
             await page.goto(`${server.base}?scenario=review-stops`);
             const stoppedCard = page.locator(phone ? '[data-phone-card="task:t-stop-fix"]' : '.card[data-id="task:t-stop-fix"]');
             await stoppedCard.waitFor();
-            if (phone) await stoppedCard.locator("[data-phone-card-title]").click();
+            if (phone) await openPhoneTask(page, "t-stop-fix");
             const stopped = phone ? '[data-phone-task-lane="p-stop-fix"]' : '.card[data-id="task:t-stop-fix"]';
             const reason = page.locator(stopped).locator("[data-review-stop]");
             expect(await reason.count()).toBe(1);
@@ -44400,7 +44400,10 @@ describe("conversation open motion", () => {
               await page.waitForTimeout(600);
               for (const open of opens) {
                 const name = `${label}-${open.name}`;
-                const pill = page.locator(`${cardOf(open.task)} [${phone ? "data-stage-open" : "data-stage"}="${open.stage}"]`).first();
+                /* The phone opens a stage from its opened card, which stays open on the way back. */
+                const phoneCard = page.locator(cardOf(open.task));
+                if (phone && await phoneCard.getAttribute("data-open") === null) await phoneCard.locator("[data-phone-card-title]").click();
+                const pill = page.locator(`${cardOf(open.task)} ${phone ? "button" : ""}[data-stage="${open.stage}"]`).first();
                 await pill.scrollIntoViewIfNeeded();
                 await page.waitForTimeout(300);
                 const cdp = await context.newCDPSession(page);
@@ -51036,21 +51039,13 @@ describe("a lane's question is answered from its card (#5088)", () => {
 });
 
 /*
- * The model mark on a card says what a stage runs on next. After an engine
- * override, with no reload: a stage that never ran draws the new engine; a
- * launched stage keeps the glyph of what ran and carries a dashed «→ next»
- * mark with the next model's glyph; and a lane paused a day ago whose attempt
- * has no live host does not say «Working». Every surface that draws a lane's
- * pills is read: the open card at 1440 and 1000, the closed card and the
- * phone card, at DPR 1 and 2, in both languages and both themes.
- *
- * The open card's chain row is read too. A chain that fits its row stands on
- * one line: the age and the way into the stages beside it move under the
- * chain rather than push a stage to a second line. A chain longer than the
- * row (the six-stage lane) wraps, and no line of it starts with an arrow: the
- * arrow before a stage stays on that stage's line, and a stage that starts a
- * line draws none. Frames and full readings go to $LLV_EVIDENCE_DIR/engine-next;
- * the measured summary is committed to evidence/engine-next/readings.json.
+ * What a stage runs on next. After an engine override, with no reload: a stage
+ * that never ran draws the new model; a launched stage keeps the glyph of what
+ * ran and marks the next one, in its row on the phone's task screen and in the
+ * tooltip of its name on the desktop card; and a lane paused a day ago whose
+ * attempt has no live host never looks at work. Frames and full readings go to
+ * $LLV_EVIDENCE_DIR/engine-next; the measured summary is committed to
+ * evidence/engine-next/readings.json.
  */
 describe("the model mark says what a stage runs on next", () => {
   browserTest("override without reload: unlaunched stage redrawn, launched stage marks the next model, a hostless paused lane is not working", async () => {
@@ -51067,34 +51062,18 @@ describe("the model mark says what a stage runs on next", () => {
     const lane = '[data-phone-task-body="t-engine"] [data-phone-task-lane]';
     /* Each width at the density a mark blurs at (1) and the one most screens draw (2). */
     const surfaces = ([1, 2] as const).map((dpr) => ({ name: `phone-390-${dpr}x`, viewport: { width: 390, height: 844 }, touch: true, dpr, query: "" }));
-    /* What a pill draws: its own glyph, and the next mark with its glyph (or the
-       engine mark of a model with none) and its arrow, all inside the pill's box. */
-    const readPill = (page: Page, selector: string) => page.evaluate((target) => {
-      const pill = document.querySelector<HTMLElement>(target);
-      if (!pill) return null;
-      const box = pill.getBoundingClientRect();
-      const next = pill.querySelector<HTMLElement>("[data-next-differs]");
-      const nextBox = next?.getBoundingClientRect() ?? null;
-      const inside = (rect: DOMRect | null) => !!rect && rect.width > 0 && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
-      const size = (element: Element | null | undefined) => {
-        const rect = element?.getBoundingClientRect();
-        return rect ? { width: rect.width, height: rect.height } : null;
-      };
-      const own = pill.querySelector(":scope > .mglyph");
-      const mark = next?.querySelector(".mglyph, [data-engine-mark]") ?? null;
-      const arrow = next?.querySelector(".pnext-arrow") ?? null;
-      const markBox = mark?.getBoundingClientRect() ?? null;
+    /* What a stage's row draws: its own glyph, and the mark of the next model with its words, whole inside the row. */
+    const readRow = (page: Page, selector: string) => page.evaluate((target) => {
+      const row = document.querySelector<HTMLElement>(target);
+      if (!row) return null;
+      const box = row.getBoundingClientRect();
+      const next = row.querySelector<HTMLElement>("[data-next-differs]");
+      const mark = next?.getBoundingClientRect();
       return {
-        glyph: own?.getAttribute("data-glyph") ?? null,
-        glyphSize: size(own),
-        next: next ? {
-          engine: next.dataset.nextEngine ?? null, model: next.dataset.nextModel ?? null,
-          glyph: next.querySelector(".mglyph")?.getAttribute("data-glyph") ?? null,
-          engineMark: next.querySelector("[data-engine-mark]")?.getAttribute("data-engine-mark") ?? null,
-          markSize: size(mark), arrowSize: size(arrow),
-          /* The mark clears the dashed border: at least 1 px of pill above and below it. */
-          markClears: !!markBox && !!nextBox && markBox.top >= nextBox.top + 1.5 && markBox.bottom <= nextBox.bottom - 1.5,
-          inside: inside(nextBox), width: nextBox?.width ?? 0, height: nextBox?.height ?? 0, label: pill.getAttribute("title"),
+        glyph: row.querySelector(".mglyph")?.getAttribute("data-glyph") ?? null,
+        next: next && mark ? {
+          engine: next.dataset.nextEngine ?? null, model: next.dataset.nextModel ?? null, label: next.getAttribute("aria-label") ?? "",
+          inside: mark.width >= 8 && mark.left >= box.left && mark.right <= box.right && mark.top >= box.top && mark.bottom <= box.bottom,
         } : null,
       };
     }, selector);
@@ -51114,39 +51093,28 @@ describe("the model mark says what a stage runs on next", () => {
           const card = page.locator(lane).first();
           await card.waitFor({ timeout: 60_000 });
           await card.scrollIntoViewIfNeeded();
-          const pill = (stageId: string) => `${lane} .pb-pill[data-stage="${stageId}"]`;
-          await page.locator(pill("verify")).waitFor();
-          const before = { build: await readPill(page, pill("build")), verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
-          if (before.build?.next) failures.push(`${tag}: before, Build reads ${JSON.stringify(before.build)}`);
-          if (before.verify?.glyph !== "astra" || before.verify.next) failures.push(`${tag}: before, Verify reads ${JSON.stringify(before.verify)}`);
-          if (before.merge && (before.merge.glyph !== "astra" || before.merge.next)) failures.push(`${tag}: before, Merge reads ${JSON.stringify(before.merge)}`);
+          const row = (stageId: string) => `${lane} [data-stage="${stageId}"]`;
+          await page.locator(row("verify")).waitFor();
+          const read = async () => ({ build: await readRow(page, row("build")), verify: await readRow(page, row("verify")), merge: await readRow(page, row("merge")) });
+          const before = await read();
+          for (const [stage, reading] of Object.entries(before)) if (reading?.glyph !== "astra" || reading.next) failures.push(`${tag}: before, ${stage} reads ${JSON.stringify(reading)}`);
           await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-1-before.png`) });
 
           await page.evaluate(() => (window as unknown as { engineNextFixture: { override(): void } }).engineNextFixture.override());
-          await page.waitForFunction((selector) => !!document.querySelector(`${selector} [data-next-differs]`), pill("verify"), { timeout: 30_000 });
+          await page.waitForFunction((selector) => !!document.querySelector(`${selector} [data-next-differs]`), row("verify"), { timeout: 30_000 });
           await page.waitForTimeout(200);
-          const after = { build: await readPill(page, pill("build")), verify: await readPill(page, pill("verify")), merge: await readPill(page, pill("merge")) };
-          if (after.verify?.glyph !== "astra") failures.push(`${tag}: after, Verify's own glyph is ${after.verify?.glyph}`);
-          /* The next glyph is drawn at the size every model glyph has (Verify's own and Merge's Opus), and its arrow is drawn. */
-          const glyphSize = after.verify?.glyphSize;
-          const sameSize = (box: { width: number; height: number } | null | undefined) => !!box && !!glyphSize && Math.abs(box.width - glyphSize.width) < 0.5 && Math.abs(box.height - glyphSize.height) < 0.5;
-          const nextReads = (next: NonNullable<typeof after.verify>["next"]) => !!next && next.inside && next.markClears && sameSize(next.markSize) && (next.arrowSize?.width ?? 0) >= 8;
-          if (after.verify?.next?.engine !== "claude" || after.verify.next.model !== "opus" || after.verify.next.glyph !== "opus" || !nextReads(after.verify.next)) {
-            failures.push(`${tag}: after, Verify's next mark reads ${JSON.stringify(after.verify?.next)} beside a ${JSON.stringify(glyphSize)} glyph`);
-          }
-          if (after.merge && !sameSize(after.merge.glyphSize)) failures.push(`${tag}: Merge's glyph ${JSON.stringify(after.merge.glyphSize)} differs from Verify's ${JSON.stringify(glyphSize)}`);
-          /* Build moved to a model with no glyph: where Build is drawn, its next mark is the engine's mark at the same size. */
-          if (after.build && (after.build.glyph !== "astra" || after.build.next?.model !== "gpt-5.5" || after.build.next.glyph || after.build.next.engineMark !== "codex" || !nextReads(after.build.next))) {
-            failures.push(`${tag}: after, Build reads ${JSON.stringify(after.build)}`);
-          }
-          /* The phone can fold a later stage into «+1»; where Merge is drawn it draws Opus. */
-          if (after.merge && (after.merge.glyph !== "opus" || after.merge.next)) failures.push(`${tag}: after, Merge reads ${JSON.stringify(after.merge)}`);
+          const after = await read();
+          /* A stage that has launched keeps its model and marks the next one. */
+          if (after.verify?.glyph !== "astra" || after.verify.next?.engine !== "claude" || after.verify.next.model !== "opus" || !after.verify.next.label.includes("Opus") || !after.verify.next.inside) failures.push(`${tag}: after, Verify reads ${JSON.stringify(after.verify)}`);
+          if (after.build?.glyph !== "astra" || after.build.next?.model !== "gpt-5.5" || !after.build.next.inside) failures.push(`${tag}: after, Build reads ${JSON.stringify(after.build)}`);
+          /* One that has not is redrawn with the new model alone. */
+          if (after.merge?.glyph !== "opus" || after.merge.next) failures.push(`${tag}: after, Merge reads ${JSON.stringify(after.merge)}`);
           await card.screenshot({ path: path.join(out, `${surface.name}-${lang}-${scheme}-2-after.png`) });
 
           readings.push({ surface: surface.name, dpr: surface.dpr, lang, scheme, before, after, paused: { key: motion.key, text: motion.text } });
           summary.push({
             surface: surface.name, dpr: surface.dpr, lang, scheme,
-            next: { build: after.build?.next ? after.build.next.engineMark ?? after.build.next.glyph : null, verify: after.verify?.next?.glyph ?? null, merge: after.merge?.glyph ?? null },
+            next: { build: after.build?.next?.model ?? null, verify: after.verify?.next?.model ?? null, merge: after.merge?.glyph ?? null },
             paused: motion.key,
           });
         } catch (error) {

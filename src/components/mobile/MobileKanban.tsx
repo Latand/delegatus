@@ -168,7 +168,7 @@ function EmptyColumn({ project, column, columns, copy, onJump, onNewTask, onTell
         <Icon className="h-[22px] w-[22px]" />
       </span>
       <span className="text-title font-semibold text-primary">{said?.title ?? t(`kanban.empty.${column.status}.title`)}</span>
-      <span className="max-w-[300px] text-body text-secondary">{said?.body ?? t(`kanban.empty.${column.status}.body`)}</span>
+      <span className="max-w-[300px] text-balance text-body text-secondary">{said?.body ?? t(`kanban.empty.${column.status}.body`)}</span>
       {action ? (
         <button
           type="button"
