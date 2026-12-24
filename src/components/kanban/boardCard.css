@@ -396,7 +396,7 @@ button.bc-more {
 /* ── The grouped menu ─────────────────────────────────────────────────────── */
 .gm { position: fixed; display: flex; flex-direction: column; max-height: calc(100dvh - 16px); overflow-y: auto; padding: 6px; border: 1px solid var(--border-strong); border-radius: var(--radius-surface); background: var(--surface-raised); box-shadow: var(--shadow-2); }
 .gm-group + .gm-group { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border-default); }
-button.gm-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 0 10px; border-radius: var(--radius-control); text-align: left; font-size: var(--text-body); line-height: 18px; color: var(--color-primary); }
+button.gm-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 6px 10px; border-radius: var(--radius-control); text-align: left; font-size: var(--text-body); line-height: 18px; color: var(--color-primary); }
 .gm-row > svg { flex: none; width: 15px; height: 15px; color: var(--color-secondary); }
 .gm-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .gm-row > .gm-fold { width: 14px; height: 14px; color: var(--color-muted); }
@@ -408,7 +408,7 @@ button.gm-row { display: flex; align-items: center; gap: 10px; width: 100%; min-
 .gm-row[aria-disabled="true"]:hover { background: none; }
 .gm-row[data-tone="danger"]:not([aria-disabled="true"]), .gm-row[data-tone="danger"]:not([aria-disabled="true"]) > svg { color: var(--color-danger); }
 .gm-inside { margin-left: 17px; padding-left: 8px; border-left: 1px solid var(--border-strong); }
-.gm-inside button.gm-row { min-height: 28px; font-size: var(--text-ui); }
+.gm-inside button.gm-row { min-height: 28px; padding-block: 5px; font-size: var(--text-ui); }
 .gm-swatches { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 10px; }
 button.gm-swatch { width: 18px; height: 18px; border-radius: 50%; background: var(--c); }
 .gm-swatch[data-none] { background: linear-gradient(-45deg, transparent 46%, var(--border-strong) 46% 54%, transparent 54%); box-shadow: inset 0 0 0 1.5px var(--border-strong); }
@@ -528,7 +528,7 @@ button.pc-more { position: absolute; z-index: 3; top: -22px; right: 4px; display
 
 /* The card's menu in its sheet: the same rows at a finger's size. */
 .pc-menu { padding: 0 8px 6px; }
-.pc-menu button.gm-row { min-height: 46px; gap: 14px; padding: 0 12px; font-size: 14px; }
+.pc-menu button.gm-row { min-height: 46px; gap: 14px; padding: 8px 12px; font-size: 14px; }
 .pc-menu .gm-row > svg { width: 18px; height: 18px; }
 .pc-menu .gm-inside { margin-left: 20px; }
 .pc-menu .gm-inside button.gm-row { min-height: 44px; font-size: var(--text-body); }

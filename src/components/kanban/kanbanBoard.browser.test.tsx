@@ -47827,6 +47827,8 @@ describe("the stage chain board", () => {
     for (const label of board.querySelectorAll<HTMLElement>(".gm .gm-label")) {
       const range = document.createRange(); range.selectNodeContents(label);
       const tops = new Set([...range.getClientRects()].map((line) => Math.round(line.top)));
+      const row = label.closest(".gm-row")!.getBoundingClientRect(), words = range.getBoundingClientRect();
+      if (words.top - row.top < 5 || row.bottom - words.bottom < 5) problems.push(`the menu's «${label.textContent}» touches the next row`);
       if (tops.size > 1 && !label.closest("[data-menu-row^='lane:']")) problems.push(`the menu's «${label.textContent}» takes ${tops.size} lines`);
     }
     /* At rest the first shelf and the work column are whole, with their ⋯ and everything a card offers; nothing repeats the headers above them. */
