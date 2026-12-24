@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -734,6 +735,7 @@ test("a document under the default root goes out as multipart sendDocument, is s
 const mp4 = Buffer.from(fs.readFileSync(path.join(import.meta.dir, "../../externalRelay/fixtures/media/valid-video.mp4.b64"), "utf8"), "base64");
 
 test("MP4 uses video rights and streams with the same caption and receipt across chat migration", async () => {
+  service = newService({ video: { run: async () => probed } });
   await allowedTeam();
   const file = documentFile(path.join(HANDOFF, "clip.MP4"), mp4);
   const document = { path: file, filename: "Preview.mp4", caption: "<b>Preview</b>" };
@@ -747,7 +749,7 @@ test("MP4 uses video rights and streams with the same caption and receipt across
   const calls = transport.callsOf("sendVideo");
   expect(calls.map(call => call.params.chat_id)).toEqual([TEAM.id, Number(migrated)]);
   for (const { params } of calls) {
-    expect(params).toMatchObject({ supports_streaming: true, caption: document.caption, parse_mode: "HTML",
+    expect(params).toMatchObject({ supports_streaming: true, width: 1080, height: 1920, duration: 1, caption: document.caption, parse_mode: "HTML",
       message_thread_id: 3, reply_parameters: { message_id: 1 }, disable_notification: true });
     expect(params).not.toHaveProperty("document");
     const video = params.video as File;
@@ -819,6 +821,134 @@ test("a retried legacy media claim that came back as a document stays apart from
   expect(await service.send({ conversationId: "conversation_writer", clientRequestId: "media:legacy", chat: "team-reports", text: "x" }))
     .toMatchObject({ messageIds: [81], alreadySent: false });
   expect(await service.sendMedia(photo)).toMatchObject({ messageIds: [80], alreadySent: true });
+});
+
+const realFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0 && spawnSync("ffprobe", ["-version"]).status === 0;
+/** A generated 2.6 s clip; `rotate` is added on a stream copy, as a phone does. */
+function generatedClip(name: string, size: string, options: { rotate?: number; pixelAspect?: string } = {}): string {
+  const file = documentFile(path.join(HANDOFF, name), "");
+  const ffmpeg = (args: string[]) => {
+    const made = spawnSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args]);
+    expect({ status: made.status, error: made.stderr.toString() }).toEqual({ status: 0, error: "" });
+  };
+  const upright = options.rotate === undefined ? file : path.join(SANDBOX, "upright.mp4");
+  ffmpeg(["-f", "lavfi", "-i", `testsrc=s=${size}:r=10:d=2.6`, "-vf", `setsar=${options.pixelAspect ?? "1"}`, "-c:v", "libx264", "-pix_fmt", "yuv420p", upright]);
+  if (options.rotate !== undefined) ffmpeg(["-display_rotation", String(options.rotate), "-i", upright, "-c", "copy", file]);
+  return file;
+}
+/** Runs with an empty temporary directory and expects it empty again. */
+async function leavesNoTemporaryFiles<T>(run: () => Promise<T>): Promise<T> {
+  const previous = process.env.TMPDIR;
+  const directory = fs.mkdtempSync(path.join(SANDBOX, "tmp-"));
+  process.env.TMPDIR = directory;
+  try {
+    expect(os.tmpdir()).toBe(directory);
+    const result = await run();
+    expect(fs.readdirSync(directory)).toEqual([]);
+    return result;
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+  }
+}
+
+test.skipIf(!realFfmpeg).each([
+  ["a tall clip", "1080x1920", {}, [1080, 1920], [180, 320]],
+  ["a clip stored on its side with a 90 degree rotation", "640x360", { rotate: 90 }, [360, 640], [180, 320]],
+  ["a clip stored on its side with a 270 degree rotation", "640x360", { rotate: 270 }, [360, 640], [180, 320]],
+  ["an upside-down clip", "640x360", { rotate: 180 }, [640, 360], [320, 180]],
+  ["a clip with non-square pixels", "720x576", { pixelAspect: "16/15" }, [768, 576], [320, 240]],
+  ["a rotated clip with non-square pixels", "720x576", { rotate: 90, pixelAspect: "16/15" }, [576, 768], [240, 320]],
+  ["a clip smaller than a thumbnail", "64x48", {}, [64, 48], [64, 48]],
+] as const)("sendVideo describes %s as it is displayed", async (_label, size, options, displayed, thumbnailSize) => {
+  await allowedTeam();
+  const file = generatedClip("generated.mp4", size, options);
+  transport.script("sendVideo", ok({ message_id: 95, date: T0 + 100 }));
+  await leavesNoTemporaryFiles(() => sendDocument({ path: file }));
+  const { params } = transport.callsOf("sendVideo")[0]!;
+  expect(params).toMatchObject({ width: displayed[0], height: displayed[1], duration: 3, supports_streaming: true });
+  const thumbnail = params.thumbnail as Blob;
+  expect(thumbnail.type).toBe("image/jpeg");
+  expect(thumbnail.size).toBeLessThan(200_000);
+  const image = await sharp(Buffer.from(await thumbnail.arrayBuffer())).metadata();
+  expect([image.format, image.width, image.height]).toEqual(["jpeg", ...thumbnailSize]);
+  expect(Buffer.from(await (params.video as File).arrayBuffer())).toEqual(fs.readFileSync(file));
+}, 60_000);
+
+const PROBED = JSON.stringify({ format: { format_name: "mov,mp4", duration: "0.2" }, streams: [{ codec_type: "video", codec_name: "h264", width: 1080, height: 1920 }] });
+const probed = { status: 0, stdout: PROBED, stderr: "" };
+const none = { status: null, stdout: "", stderr: "" };
+type CommandAnswer = import("@/lib/videoInput").VideoCommandResult | Error;
+test.each([
+  ["ffprobe is not installed", [{ ...none, failure: "missing" }], {}],
+  ["ffprobe times out", [{ ...none, failure: "timeout" }], {}],
+  ["ffprobe refuses the file", [{ status: 1, stdout: "", stderr: "Invalid data" }], {}],
+  ["ffprobe cannot be started", [new Error("spawn EAGAIN")], {}],
+  ["ffmpeg is not installed", [probed, { ...none, failure: "missing" }], { width: 1080, height: 1920, duration: 1 }],
+  ["ffmpeg times out", [probed, { ...none, failure: "timeout" }], { width: 1080, height: 1920, duration: 1 }],
+  ["ffmpeg writes no picture", [probed, { status: 0, stdout: "", stderr: "" }], { width: 1080, height: 1920, duration: 1 }],
+] as Array<[string, CommandAnswer[], Record<string, number>]>)("an MP4 still goes out once when %s", async (_label, answers, fields) => {
+  const commands: string[] = [];
+  service = newService({ video: { run: async (command, args) => {
+    /* Both tools read a private copy of the bytes that are sent. */
+    expect(fs.readFileSync(command === "ffprobe" ? args.at(-1)! : args[args.indexOf("-i") + 1]!)).toEqual(mp4);
+    const answer = answers[commands.push(command) - 1]!;
+    if (answer instanceof Error) throw answer;
+    return answer;
+  } } });
+  await allowedTeam();
+  const file = documentFile(path.join(HANDOFF, "clip.mp4"), mp4);
+  transport.script("sendVideo", ok({ message_id: 96, date: T0 + 100 }));
+  const send = () => sendDocument({ path: file });
+  expect(await leavesNoTemporaryFiles(send)).toMatchObject({ messageIds: [96], alreadySent: false });
+  expect(commands).toEqual(["ffprobe", "ffmpeg"].slice(0, answers.length));
+  expect(await send()).toMatchObject({ messageIds: [96], alreadySent: true });
+  expect(commands).toHaveLength(answers.length);
+  const calls = transport.callsOf("sendVideo");
+  expect(calls).toHaveLength(1);
+  const { video, ...rest } = calls[0]!.params;
+  expect(Buffer.from(await (video as File).arrayBuffer())).toEqual(mp4);
+  expect(rest).toEqual({ chat_id: TEAM.id, supports_streaming: true, ...fields });
+});
+
+test("the probe and the thumbnail share one ten-second deadline", async () => {
+  let clock = 0;
+  const budgets: number[] = [];
+  service = newService({ video: { now: () => clock, run: async (_command, _args, timeoutMs) => {
+    budgets.push(timeoutMs);
+    clock += 7_000;
+    return probed;
+  } } });
+  await allowedTeam();
+  transport.script("sendVideo", ok({ message_id: 97, date: T0 + 100 }));
+  await sendDocument({ path: documentFile(path.join(HANDOFF, "clip.mp4"), mp4) });
+  expect(budgets).toEqual([10_000, 3_000]);
+});
+
+test("a thumbnail of 200 kB or more is left out", async () => {
+  let bytes = 0;
+  service = newService({ video: { run: async (command, args) => {
+    if (command === "ffmpeg") fs.writeFileSync(args.at(-1)!, Buffer.alloc(bytes, 1));
+    return probed;
+  } } });
+  await allowedTeam();
+  const file = documentFile(path.join(HANDOFF, "clip.mp4"), mp4);
+  for (const [index, size] of [0, 199_999, 200_000].entries()) {
+    bytes = size;
+    transport.script("sendVideo", ok({ message_id: 98 + index, date: T0 + 100 }));
+    await sendDocument({ path: file }, { clientRequestId: `thumbnail-${size}` });
+  }
+  expect(transport.callsOf("sendVideo").map(call => (call.params.thumbnail as Blob | undefined)?.size)).toEqual([undefined, 199_999, undefined]);
+});
+
+test("posting switched off while the video is probed stops the send", async () => {
+  service = newService({ video: { run: async () => {
+    service.setChat(String(TEAM.id), "team-reports", false);
+    return { ...none, failure: "missing" };
+  } } });
+  await allowedTeam();
+  expect((await refusal(() => sendDocument({ path: documentFile(path.join(HANDOFF, "clip.mp4"), mp4) }))).code).toBe("chat_not_allowed");
+  expect(transport.callsOf("sendVideo")).toHaveLength(0);
 });
 
 test("MP4 requires a signature and matching type, keeps caption guards and skips the text scan up to 20 MiB", async () => {

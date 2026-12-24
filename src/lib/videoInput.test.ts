@@ -8,6 +8,7 @@ import {
   chooseFrameTimes,
   digestVideo,
   formatVideoTimestamp,
+  probeDisplayedVideo,
   probeVideo,
   videoDigestText,
   videoPathsInText,
@@ -82,6 +83,32 @@ describe("probe", () => {
       streams: [{ codec_type: "video", codec_name: "h264", width: 640, height: 360 }, { codec_type: "audio", codec_name: "aac" }] });
     expect(await probeVideo(file, { run: async () => ({ status: 0, stdout: real, stderr: "" }) }))
       .toEqual({ kind: "video", probe: { durationSeconds: 6, width: 640, height: 360, hasAudio: true, container: "mov,mp4", codec: "h264" } });
+  });
+});
+
+describe("displayed size", () => {
+  const scripted = (stream: object) => async () => ({ status: 0, stderr: "", stdout: JSON.stringify({ format: { format_name: "mov,mp4", duration: "6.0" },
+    streams: [{ codec_type: "video", codec_name: "h264", width: 720, height: 576, ...stream }] }) });
+  test.each([
+    ["no side data", {}, [720, 576]],
+    ["90 degrees", { side_data_list: [{}, { rotation: 90 }] }, [576, 720]],
+    ["-90 degrees", { side_data_list: [{ rotation: -90 }] }, [576, 720]],
+    ["270 degrees", { side_data_list: [{ rotation: 270 }] }, [576, 720]],
+    ["180 degrees", { side_data_list: [{ rotation: -180 }] }, [720, 576]],
+    ["the older rotate tag", { tags: { rotate: "90" } }, [576, 720]],
+    ["an unreadable rotate tag", { tags: { rotate: "sideways" } }, [720, 576]],
+    ["wide pixels", { sample_aspect_ratio: "16:15" }, [768, 576]],
+    ["wide pixels turned", { sample_aspect_ratio: "16:15", side_data_list: [{ rotation: 90 }] }, [576, 768]],
+    ["an unknown pixel aspect", { sample_aspect_ratio: "0:1" }, [720, 576]],
+  ] as const)("%s", async (_label, stream, [width, height]) => {
+    const run = scripted(stream);
+    expect(await probeDisplayedVideo("clip.mp4", { run })).toMatchObject({ kind: "video", probe: { width, height, durationSeconds: 6 } });
+    /* Every other caller keeps the stored size. */
+    expect(await probeVideo("clip.mp4", { run })).toMatchObject({ kind: "video", probe: { width: 720, height: 576 } });
+  });
+  test("a missing tool is reported the same way", async () => {
+    expect(await probeDisplayedVideo("clip.mp4", { run: async () => ({ status: null, stdout: "", stderr: "", failure: "missing" }) }))
+      .toEqual({ kind: "unavailable", reason: "ffprobe is not installed" });
   });
 });
 

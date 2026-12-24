@@ -33,6 +33,13 @@ import { telegramBotTokenPath } from "./transport";
 import { TelegramBotError } from "./errors";
 import { cloneTransport, type ClonePostingPort } from "./clone";
 
+/** What a scripted ffprobe and ffmpeg make the service tell the Bot API. */
+const videoHints = { supports_streaming: true, width: 1080, height: 1920, duration: 7, thumbnail: expect.any(Blob) };
+const videoCommands: import("@/lib/videoInput").VideoCommandRunner = async (command, args) => {
+  if (command === "ffmpeg") fs.writeFileSync(args.at(-1)!, "fixture thumbnail");
+  return { status: 0, stderr: "", stdout: JSON.stringify({ format: { format_name: "mov,mp4", duration: "7.2" },
+    streams: [{ codec_type: "video", codec_name: "h264", width: 1920, height: 1080, side_data_list: [{ rotation: -90 }] }] }) };
+};
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "clone-methods-")), prior = process.env.LLV_STATE_DIR;
 const group = { id: -1000000000101, type: "supergroup", title: "Fixture reports", is_forum: true };
 let service: TelegramBotService, bot: FakeBotTransport, server: Awaited<ReturnType<typeof startTestRelay>>;
@@ -75,8 +82,8 @@ beforeEach(async () => {
     const keys = await outboundState(store.filename, false, db => db.query<{ clone_keys: string }, []>("SELECT clone_keys FROM sends WHERE state='pending'").all());
     expect(keys.some(row => Object.values(JSON.parse(row.clone_keys)).includes(decoded.input.client_key))).toBe(true);
     sends.push({ ...decoded, raw: Buffer.isBuffer(body) ? body : null });
-    // Relay's SendVideo schema has additionalProperties false without supports_streaming.
-    if (decoded.input.method === "sendVideo" && Object.hasOwn(decoded.input, "supports_streaming"))
+    // Relay's SendVideo schema has additionalProperties false without the Bot API's hints.
+    if (decoded.input.method === "sendVideo" && Object.keys(videoHints).some(key => Object.hasOwn(decoded.input, key)))
       return { status: 400, body: { error: { code: "malformed", key_state: "unused" } } };
     const attachments: string[] = [];
     const visit = (value: unknown): void => {
@@ -106,7 +113,7 @@ beforeEach(async () => {
   bot.handlers.getChatMember = () => ok({ status: "administrator" });
   for (const [index, method] of ["sendMessage", "sendDocument", "sendPhoto", "sendRichMessage"].entries()) bot.handlers[method] = () => ok({ message_id: 200 + index, date: Math.floor(now / 1000) });
   bot.handlers.sendMediaGroup = () => ok([101, 102].map(message_id => ({ message_id, date: Math.floor(now / 1000) })));
-  service = new TelegramBotService({ ...productionTelegramBotDependencies(), clones: port, now: () => new Date(now),
+  service = new TelegramBotService({ ...productionTelegramBotDependencies(), clones: port, now: () => new Date(now), video: { run: videoCommands },
     transportFor: () => bot, documentEnvironment: () => ({ home, stateDir: state }) });
   await service.connect(fakeBotToken("4242424"));
   store = productionTelegramBotDependencies().openStore();
@@ -236,7 +243,7 @@ test.each([
   expect(sends[0]!.input).toMatchObject({ method: "sendVideo", chat_id: 700000111 });
   const direct = bot.callsOf("sendVideo");
   expect(direct).toHaveLength(1);
-  expect(direct[0]!.params).toMatchObject({ chat_id: 700000111, supports_streaming: true });
+  expect(direct[0]!.params).toMatchObject({ chat_id: 700000111, ...videoHints });
   expect(Buffer.from(await (direct[0]!.params.video as File).arrayBuffer())).toEqual(mp4);
   expect(bot.callsOf("sendDocument")).toHaveLength(0);
   expect(store.sendRow("document:fixture-writer", "video-fallback")).toMatchObject({ state: "sent", messageIds: [301] });
@@ -1004,8 +1011,9 @@ test.each(["document", "video", "media", "album"] as const)("SDK MCP %s reaches 
       const { input, files } = sends[0]!;
       expect(input).toMatchObject({ method: "sendVideo", video: "attach://video",
         caption: "<b>Preview</b>", parse_mode: "HTML", silent: true, message_thread_id: 12, reply_to_message_id: 17 });
-      // Relay's SendVideo schema has no supports_streaming and refuses unknown fields.
-      expect(input).not.toHaveProperty("supports_streaming");
+      // Relay's SendVideo schema has none of these and refuses unknown fields.
+      for (const hint of Object.keys(videoHints)) expect(input).not.toHaveProperty(hint);
+      expect([...files.keys()]).toEqual(["video"]);
       expect(input).not.toHaveProperty("document");
       const video = files.get("video")!;
       expect(video.name).toBe("preview.mp4");
@@ -1234,9 +1242,9 @@ test("a front end's 413 on a large private MP4 proves the clone key unused and t
   expect(sends).toHaveLength(1);
   expect(sends[0]!.files.get("video")!.size).toBe(7_690_000);
   expect(sends[0]!.input).toMatchObject({ method: "sendVideo", video: "attach://video" });
-  expect(sends[0]!.input).not.toHaveProperty("supports_streaming");
+  for (const hint of Object.keys(videoHints)) expect(sends[0]!.input).not.toHaveProperty(hint);
   expect(bot.callsOf("sendVideo")).toHaveLength(1);
-  expect(bot.callsOf("sendVideo")[0]!.params).toMatchObject({ supports_streaming: true });
+  expect(bot.callsOf("sendVideo")[0]!.params).toMatchObject(videoHints);
   expect(store.sendRow("document:fixture-writer", "large-video")).toMatchObject({ state: "sent", messageIds: [301] });
   // The same key replays the settled send without a second post on either route.
   expect(await send()).toMatchObject({ messageIds: [301], alreadySent: true });

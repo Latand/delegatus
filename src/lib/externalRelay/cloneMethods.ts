@@ -36,7 +36,7 @@ const fields: Record<string, string[]> = {
 /** Bot API hints the relay's wire schema does not carry. Relay refuses an
  * unknown field with 400 malformed, so they are accepted and left off the
  * wire; the direct Bot API route still sends them. */
-const botApiOnly: Record<string, string[]> = { sendVideo: ["supports_streaming"] };
+const botApiOnly: Record<string, string[]> = { sendVideo: ["supports_streaming", "width", "height", "duration", "thumbnail"] };
 const singleFiles: Record<string, string> = { sendPhoto: "photo", sendDocument: "document", sendVideo: "video",
   sendAnimation: "animation", sendAudio: "audio", sendVoice: "voice", sendVideoNote: "video_note", sendSticker: "sticker" };
 const permission: Record<string, keyof CloneSendRights> = { photo: "can_send_photos", document: "can_send_documents",
