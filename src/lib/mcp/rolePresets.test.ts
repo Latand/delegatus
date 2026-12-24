@@ -359,3 +359,58 @@ test("role_presets validates catalog-backed Codex tiers and persists a reviewer 
   expect(saved.schemaVersion).toBeLessThan(5);
   expect(JSON.stringify(saved)).not.toContain("serviceTier");
 });
+
+/* One project's rows: the operator's order for one project, with the planned stages it does not reach. */
+const planned = (id: string, project: string, config: Record<string, string>, over: Record<string, unknown> = {}) => ({
+  id, project, state: "running", runs: [], stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Do it", next: null, ...config,
+    effectiveRole: { roleId: "builder", ...config, access: "read-write", promptScaffold: "" } }], ...over,
+});
+function projectTools(attribution: Attribution = SEAT, pipelines: unknown[] = []) {
+  return viewerMcpBindings(undefined, undefined, {
+    callerAttribution: () => attribution, callerProject: () => "one", listPipelineRecords: () => pipelines,
+    authorizedSeats: () => [{ project: "one", conversationId: "seat-1" }, { project: "two", conversationId: "seat-2" }],
+  } as never);
+}
+type ProjectRows = Record<string, { until: string | null } & Record<string, unknown>>;
+const builderOf = (answer: unknown) => (answer as Registry).roles.find((role) => role.id === "builder")!.config;
+
+test("a project write holds for that project, ends when asked, and clears back to the machine's row", async () => {
+  const machine = builderOf(await read());
+  const until = new Date(Date.now() + 86_400_000).toISOString();
+  const written = await projectTools().role_presets({ clientRequestId: "order", project: "one", until, overrides: { builder: { config: SOL } } });
+  expect(written).toMatchObject({ changed: true, project: "one", projectRows: { builder: { until } }, rows: [{ row: "builder", before: machine, after: SOL }], plannedStages: [], plannedStagesTotal: 0 });
+  expect(hasRoleOverrides()).toBe(false);
+  const own = await projectTools(WORKER).role_presets({ clientRequestId: "own", project: "one" });
+  expect(builderOf(own)).toEqual(SOL);
+  expect((own as { projectRows: ProjectRows }).projectRows.builder!.until).toBe(until);
+  expect(builderOf(await projectTools(WORKER).role_presets({ clientRequestId: "other", project: "two" }))).toEqual(machine);
+  /* A read that names no project answers the machine's roles and says which rows the caller's project holds itself. */
+  const plain = await projectTools(WORKER).role_presets({ clientRequestId: "plain" });
+  expect(builderOf(plain)).toEqual(machine);
+  expect((plain as unknown as { projectRows: { project: string; rows: ProjectRows } }).projectRows).toMatchObject({ project: "one", rows: { builder: { ...SOL, until } } });
+  expect(auditLines()).toMatchObject([{ project: "one", clientRequestId: "order", actor: { kind: "manager", conversationId: "seat-1" } }]);
+
+  expect(await projectTools().role_presets({ clientRequestId: "clear", project: "one", overrides: { builder: { config: null } } })).toMatchObject({ changed: true, projectRows: {} });
+  expect(builderOf(await projectTools().role_presets({ clientRequestId: "after", project: "one" }))).toEqual(machine);
+});
+
+test("a write answers the planned stages whose creator named another runtime, in the projects it reaches", async () => {
+  const pipelines = [planned("p-one", "one", SONNET), planned("p-two", "two", SONNET), planned("p-same", "one", SOL), planned("p-closed", "one", SONNET, { state: "closed" })];
+  const stages = async (args: Record<string, unknown>) => ((await projectTools(SEAT, pipelines).role_presets(args as never)) as unknown as { plannedStages: { pipelineId: string; named: string[] }[] }).plannedStages;
+  expect(await stages({ clientRequestId: "one", project: "one", overrides: { builder: { config: SOL } } })).toMatchObject([{ pipelineId: "p-one", stageId: "build", row: "builder", ...SONNET, named: ["engine", "model"] }]);
+  /* A repeat of the order still answers what is left to change. */
+  expect((await stages({ clientRequestId: "again", project: "one", overrides: { builder: { config: SOL } } })).map((stage) => stage.pipelineId)).toEqual(["p-one"]);
+  /* The machine's row does not reach a project that holds its own. */
+  expect((await stages({ clientRequestId: "machine", overrides: { builder: { config: SOL } } })).map((stage) => stage.pipelineId)).toEqual(["p-two"]);
+});
+
+test("a project write needs the same authority, a known project and an end in the future", async () => {
+  const order = { overrides: { builder: { config: SOL } } };
+  expect((await refusal(projectTools(WORKER).role_presets({ clientRequestId: "worker", project: "one", ...order }))).details.code).toBe("role_presets_write_refused");
+  await refusal(projectTools().role_presets({ clientRequestId: "unknown", project: "no-such-project", ...order }));
+  expect((await refusal(projectTools().role_presets({ clientRequestId: "past", project: "one", until: "2020-01-01T00:00:00.000Z", ...order }))).details.code).toBe("role_presets_invalid");
+  await expect(projectTools().role_presets({ clientRequestId: "loose", until: "2099-01-01T00:00:00.000Z", ...order })).rejects.toThrow();
+  await expect(projectTools().role_presets({ clientRequestId: "read-until", project: "one", until: "2099-01-01T00:00:00.000Z" })).rejects.toThrow();
+  expect(fs.existsSync(stateFile("role-project-rows.json"))).toBe(false);
+  expect(auditLines()).toEqual([]);
+});

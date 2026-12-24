@@ -77,7 +77,11 @@ and others. The role registry decides which engine, model, effort and access
 each one uses, and a stage may override any of them. Read and change the table
 under **Agent mapping** in **Settings** (sidebar's ⋯ menu). The
 orchestrator seat and your own session read the same table, and can change
-it from a session.
+it from a session. With a project open, **Applies to** switches the table to
+**This project**: a row changed there holds for that project alone, until a last
+day if you set one, and **Clear** gives the row for all projects back. A change
+reaches every stage that starts after it, unless the stage names its own engine,
+model or effort.
 
 A stage whose role names an engine that is not connected is refused before
 any stage starts; [Getting started](getting-started.md#if-only-one-engine-is-connected)

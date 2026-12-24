@@ -39,7 +39,7 @@ function attemptRow(n: number, state: PipelineAttemptState, conversationId: stri
 
 /** A Codex stage conversation whose recorded host is dead, in a worktree that
     carries the native stage guard, as a stage attempt in `state`. */
-function stageConversation(options: { state?: PipelineAttemptState; stage?: boolean; successor?: boolean; hostEntry?: boolean } = {}) {
+function stageConversation(options: { state?: PipelineAttemptState; stage?: boolean; successor?: boolean; hostEntry?: boolean; answered?: boolean } = {}) {
   const n = fixtureNumber += 1;
   const directory = path.join(sandbox, `fixture-${n}`);
   const pipelineId = `settled-stage-${n}`;
@@ -74,6 +74,14 @@ function stageConversation(options: { state?: PipelineAttemptState; stage?: bool
     // A settled build has handed the lane on; a running one still holds the cursor.
     pipeline.cursor = { ...pipeline.cursor!, stageId: (options.state ?? "passed") === "running" ? "build" : "review", state: "running" };
     pipeline.runs[0]!.attempts = [attemptRow(1, options.state ?? "passed", conversation.id, generation.id, artifactPath)];
+    if (options.state === "failed" || options.state === "needs_decision") {
+      // The lane is parked on this attempt, with the verdict it settled on or without one.
+      pipeline.state = "needs_decision";
+      pipeline.cursor = { ...pipeline.cursor!, stageId: "build", state: "running" };
+      const attempt = pipeline.runs[0]!.attempts[0]!;
+      attempt.error = pipeline.stateDetail = "the stage was parked";
+      if (options.answered !== false) attempt.verdict = { status: options.state === "failed" ? "fail" : "needs_decision" };
+    }
     if (options.successor) {
       pipeline.runs[0]!.attempts.push(attemptRow(2, "running", "conversation_live-successor", "successor-session",
         path.join(directory, "sessions", "successor.jsonl")));
@@ -120,7 +128,9 @@ for (const state of ["passed", "failed", "needs_decision", "skipped"] as const) 
       expect(result).toMatchObject({ ok: false, outcome: "failed", status: 409, code: "stage_attempt_settled" });
       const error = (result as { error: string }).error;
       expect(error).toContain(`(${state})`);
-      expect(error).toContain(state === "needs_decision" ? "resolve-decision or retry-stage" : "pipeline_action retry-stage");
+      // Each hint names what the lane accepts from here: it went on to its review, or waits on this attempt.
+      expect(error).toContain(state === "needs_decision" ? "resolve-decision or retry-stage"
+        : state === "failed" ? "Use pipeline_action retry-stage" : "is now at stage review");
       expect(error).toContain(`pipeline ${f.pipelineId} stage build`);
       expect(error).not.toContain("upgrade-era");
       // Nothing was started, stopped or dispatched, and no drain owns it.
@@ -149,9 +159,10 @@ test("a send to a settled stage names the stage's live successor", async () => {
   } finally { f.journal.close(); f.registry.close(); }
 });
 
-for (const shape of ["running stage", "plain conversation"] as const) {
+for (const shape of ["running stage", "plain conversation", "stage parked before it answered", "stage parked over a lost host"] as const) {
   test(`a send to a ${shape} with a dead host still goes to recovery`, async () => {
-    const f = stageConversation(shape === "running stage" ? { state: "running" } : { stage: false });
+    const f = stageConversation(shape === "running stage" ? { state: "running" } : shape === "plain conversation" ? { stage: false }
+      : { state: shape === "stage parked over a lost host" ? "failed" : "needs_decision", answered: false });
     try {
       const result = await enqueueStructuredMessage({ path: f.artifactPath, conversationId: f.conversation.id,
         clientMessageId: `unaffected-${shape}`, text: "continue" }, f.dependencies);
@@ -182,7 +193,7 @@ test("a held send whose stage settled meanwhile is rejected by its drain, never 
     expect(f.spawns()).toBe(0);
     expect(f.commands()).toBe(0);
     expect(f.registry.snapshot().heldDeliveries[held.id]).toMatchObject({
-      state: "failed", error: expect.stringContaining("pipeline_action retry-stage") });
+      state: "failed", error: expect.stringContaining("is now at stage review") });
   } finally { f.journal.close(); f.registry.close(); }
 });
 
@@ -255,7 +266,7 @@ test("the delivery queue fails a journaled send to a settled stage once, as safe
     const failed = journal.operationResult(held.command.operationId)!;
     expect(failed.receipt.status, failed.receipt.reason ?? "").toBe("failed");
     expect(failed.receipt.reason).toContain("stage attempt already settled (passed)");
-    expect(failed.receipt.reason).toContain("pipeline_action retry-stage");
+    expect(failed.receipt.reason).toContain("is now at stage review");
     expect(commands).toBe(0);
     expect(f.spawns()).toBe(0);
     expect(sendReceiptFor(f.registry.snapshot(), held.command.operationId)).toMatchObject({

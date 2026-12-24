@@ -73,7 +73,7 @@ function routeThroughHandlers() {
     }
     if (url.includes("/api/accounts/copilot")) return jsonResponse({ accounts: [], active: "", cli: { present: false } });
     if (url.includes("/api/accounts")) return jsonResponse(accountsAnswer);
-    if (url.includes("/api/roles")) return (async () => jsonResponse(await (await GET_ROLES()).json()))();
+    if (url.includes("/api/roles")) return (async () => jsonResponse(await (await GET_ROLES(new NextRequest("http://127.0.0.1/api/roles"))).json()))();
     return jsonResponse({});
   });
 }
