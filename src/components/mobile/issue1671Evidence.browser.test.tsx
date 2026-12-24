@@ -6933,7 +6933,8 @@ browserTest("telegram per orchestrator: the seat's Reports section, a chat added
         check("added by id", added);
         await page.screenshot({ path: path.join(out, `${key}-3-add-by-id.png`) });
 
-        await page.locator(`${body} [data-seat-reports-save]`).click();
+        /* Adding the chat stores it at once; the section has no Save button. */
+        if (await page.locator(`${body} [data-seat-reports-save]`).count()) failures.push(`${key}: the section still has a Save button`);
         await page.waitForSelector(`${body} [data-seat-reports-saved]`, { timeout: 5_000 });
         await page.locator(`${body} [data-seat-reports-line]`).scrollIntoViewIfNeeded();
         await pause(page, 400);
