@@ -334,6 +334,7 @@ function isAttempt(value: unknown, index: number): boolean {
     )) &&
     isProviderWait(attempt.providerWait) &&
     isRestoreContinuation(attempt.restoreContinuation) &&
+    isRefusedStageReport(attempt.refusedReport) &&
     isProviderRecoveries(attempt.providerRecoveries) &&
     isNullableString(attempt.flowId) &&
     (attempt.expectedReviewHeadSha === undefined || isNullableString(attempt.expectedReviewHeadSha)) &&
@@ -418,6 +419,8 @@ function isRestoreContinuation(value: unknown): boolean {
     && ["conversationId", "transcriptPath"].every(key => typeof record[key] === "string" && record[key].length > 0)
     && (record.acceptedAt === undefined || timestamp(record.acceptedAt))
     && (record.promptBoundary === null || Number.isSafeInteger(record.promptBoundary) && Number(record.promptBoundary) >= 0)
+    && (record.lostTasks === undefined || typeof record.lostTasks === "string")
+    && (record.decisionAnswerId === undefined || typeof record.decisionAnswerId === "string" && record.decisionAnswerId.length > 0)
     && Number.isSafeInteger(record.count) && Number(record.count) >= 1 && Number(record.count) <= 3
     && typeof record.clientMessageId === "string" && record.clientMessageId.length > 0 && record.clientMessageId.length <= 300;
 }
@@ -559,6 +562,18 @@ function isStageReport(value: unknown): boolean {
     && isStageProvenance(report.provenance)
     && (report.provenanceFence === undefined || (typeof report.provenanceFence === "string" && /^[0-9a-f]{64}$/.test(report.provenanceFence)))
     && Number.isSafeInteger(report.calls) && (report.calls as number) >= 1;
+}
+
+function isRefusedStageReport(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const report = value as Record<string, unknown>;
+  return typeof report.at === "string" && Number.isFinite(Date.parse(report.at))
+    && isActor(report.actor)
+    && stageVerdictFrom(report.verdict, { allowLegacySeverityOnly: true }) !== null
+    && isNullableString(report.summary)
+    && (report.result === undefined || typeof report.result === "string")
+    && (report.taskSummary === undefined || isTaskSummaryContent(report.taskSummary));
 }
 
 function isStageReportEntry(value: unknown): boolean {
@@ -954,6 +969,7 @@ function isDecisionAnswer(value: unknown): boolean {
     && Number.isSafeInteger(answer.nextAttempt) && (answer.nextAttempt as number) > (answer.attempt as number)
     && typeof answer.question === "string"
     && typeof answer.answer === "string" && answer.answer.trim().length > 0 && answer.answer.length <= MAX_DECISION_ANSWER_CHARS
+    && (answer.sameConversation === undefined || answer.sameConversation === true)
     && isActor(answer.actor) && typeof answer.at === "string";
 }
 

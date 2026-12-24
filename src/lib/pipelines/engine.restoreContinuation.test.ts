@@ -21,6 +21,14 @@ async function saveFromPeerProcess(lane: ReturnType<typeof loadPipelines>[number
   expect(stdout).toBe("");
 }
 
+/** The three delivery windows of one continuation, each ending in a tick. */
+async function exhaustRestoreWindows(r: { advance: (ms: number) => void; ports: PipelinePorts }) {
+  for (let window = 1; window <= 3; window++) {
+    r.advance(WAIT);
+    await tickPipelines([], r.ports);
+  }
+}
+
 async function restoredStage(toolResultOffset?: number) {
   const h = harness();
   return restoreStageTranscript(h, await idleStageHostFixture(h), toolResultOffset);
@@ -431,8 +439,7 @@ test("a pending delivery holds the restore continuation and cannot spend a secon
     await tickPipelines([], r.ports);
     expect(r.sends).toHaveLength(1);
     r.setCompleted(false);
-    r.advance(WAIT);
-    await tickPipelines([], r.ports);
+    await exhaustRestoreWindows(r);
     expect(r.sends).toHaveLength(1);
     expect(loadPipelines()[0]!.state).toBe("needs_decision");
   } finally { await r.f.end(); }
@@ -444,8 +451,7 @@ async function parkAtRestoreDeliveryDeadline(r: Awaited<ReturnType<typeof restor
   savePipelines([lane]);
   await tickPipelines([], r.ports);
   r.setCompleted(false);
-  r.advance(WAIT);
-  await tickPipelines([], r.ports);
+  await exhaustRestoreWindows(r);
   const parked = loadPipelines()[0]!;
   expect(parked.state).toBe("needs_decision");
   expect(parked.stateDetail).toContain("continuation delivery did not complete before its deadline");
@@ -459,7 +465,7 @@ async function parkAtRestoreDeliveryDeadline(r: Awaited<ReturnType<typeof restor
 
 test.each(["original", "replacement", "paused replacement", "pre-upgrade resume", "unknown host identity",
   "unknown host identity on dead row", "cleared live host", "cleared unverifiable host"] as const)
-("the resumed conversation reports its saved output after retry and decision refuse (%s)", async scenario => {
+("the resumed conversation reports its saved output after retry refuses (%s)", async scenario => {
   const output = "design.md";
   const fixture = await realWorktreeLane("restore-design-output", [
     { id: "design", kind: "run", role: { roleId: "architect" }, engine: "claude", access: "read-only",
@@ -553,11 +559,6 @@ test.each(["original", "replacement", "paused replacement", "pre-upgrade resume"
     expect(afterRetry.stateDetail).toBe(lane.stateDetail);
     expect(afterRetry.cursor).toEqual(beforeRetry.cursor);
     expect(afterRetry.runs).toEqual(beforeRetry.runs);
-    const answer = await patchPipeline(lane.id, { action: "resolve-decision", ...guard,
-      answer: "Continue", clientRequestId: "answer-restore-timeout", expectedRevision: pipelineRevision(loadPipelines()[0]!) },
-      r.ports, { kind: "operator" });
-    expect(answer).toMatchObject({ status: 409, error: expect.stringContaining("needs_decision verdict") });
-
     if (scenario === "original") resume();
     expect(await fixture.git(fixture.worktree, "status", "--porcelain", "--", output)).toBe("?? design.md");
     r.advance(1_000);
@@ -629,8 +630,8 @@ test.each(["gone", "gone on dead row", "cleared host exits", "unknown at reset",
   } finally { await r.f.end(); }
 });
 
-test.each(["legacy timeout", "successor", "other park", "generation changed during report"] as const)(
-  "a resumed report checks the persisted restore timeout and current owner (%s)", async scenario => {
+test.each(["legacy timeout", "another park", "successor", "generation changed during report"] as const)(
+  "a resumed report settles its parked attempt while that attempt is current (%s)", async scenario => {
     const r = await restoredStage();
     try {
       const lane = await parkAtRestoreDeliveryDeadline(r);
@@ -643,7 +644,7 @@ test.each(["legacy timeout", "successor", "other park", "generation changed duri
         const successor = { ...attempt, n: 2, conversationId: "conversation_replacement", state: "running" as const };
         delete successor.accounting;
         run.attempts.push(successor);
-      } else if (scenario === "other park") {
+      } else if (scenario === "another park") {
         attempt.error = lane.stateDetail = "An operator decision is required.";
       } else {
         r.ports.durableTurnEvidence = async () => { r.ports.conversationGeneration = () => null; return null; };
@@ -652,7 +653,8 @@ test.each(["legacy timeout", "successor", "other park", "generation changed duri
       const before = loadPipelines();
       const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Design complete." },
         { kind: "agent", role: "builder", conversationId: attempt.conversationId! }, r.ports);
-      if (scenario === "legacy timeout") {
+      // While the attempt is current, its own conversation may end any park without an answer.
+      if (scenario === "legacy timeout" || scenario === "another park") {
         expect(report.report?.verdict.status).toBe("pass");
       } else {
         expect(report).toMatchObject({ status: 409, code: "STAGE_REPORT_SETTLED" });
@@ -668,11 +670,10 @@ test.each(["missing", "failed"] as const)("%s delivery proof cannot admit a seco
     await tickPipelines([], r.ports);
     if (proof === "missing") delete r.ports.conversationDeliveryCompleted;
     else r.ports.conversationDeliveryCompleted = () => { throw new Error("receipt read refused"); };
-    r.advance(WAIT);
-    await tickPipelines([], r.ports);
+    await exhaustRestoreWindows(r);
     expect(r.sends).toHaveLength(1);
     expect(loadPipelines()[0]!.state).toBe("needs_decision");
-    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.count).toBe(1);
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.count).toBe(3);
   } finally { await r.f.end(); }
 });
 
@@ -691,9 +692,9 @@ test.each(["refused", "lost ACK", "exception"] as const)("a %s continuation reus
     expect(keys).toHaveLength(2);
     expect(new Set(keys).size).toBe(1);
     expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.count).toBe(1);
-    r.advance(WAIT);
-    await tickPipelines([], r.ports);
-    expect(keys).toHaveLength(2);
+    await exhaustRestoreWindows(r);
+    // Offered again in each window, always as the same one delivery.
+    expect(new Set(keys).size).toBe(1);
     expect(loadPipelines()[0]!.state).toBe("needs_decision");
   } finally { await r.f.end(); }
 });
@@ -988,8 +989,7 @@ test.each(["unreadable", "partial history"] as const)("%s evidence refuses deliv
     r.ports.durableTurnEvidence = async () => cause === "unreadable" ? null
       : { turn: "busy", message: null, lastAgentEventAt: Date.parse(r.cutAt) - 1000, promptHistoryComplete: false };
     await tickPipelines([], r.ports);
-    r.advance(WAIT);
-    await tickPipelines([], r.ports);
+    await exhaustRestoreWindows(r);
     expect(r.sends).toHaveLength(0);
     expect(loadPipelines()[0]!.state).toBe("needs_decision");
     expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);

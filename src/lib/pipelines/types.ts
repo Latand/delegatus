@@ -388,6 +388,9 @@ export type PipelineDecisionAnswer = {
   answer: string;
   actor: import("@/lib/pauseResumeActor").PauseResumeActor;
   at: string;
+  /** The parked attempt's own conversation was asked first; `nextAttempt`
+      starts only when it cannot take the answer. */
+  sameConversation?: true;
 };
 
 export type PipelineRuntimeSeat = {
@@ -665,6 +668,12 @@ export type PipelineStageAttempt = {
     requestedAt: string;
     deadline: string;
     acceptedAt?: string;
+    /** Background work that ended with the host that ran it, for the message
+        that tells the resumed agent no notification is coming. */
+    lostTasks?: string;
+    /** The decision this continuation carries to a parked attempt's own
+        conversation. Cleared once the conversation has it. */
+    decisionAnswerId?: string;
   };
   /** One durable automatic replacement attempt per interrupted attempt and boot. */
   restartRecovery?: {
@@ -864,6 +873,10 @@ export type PipelineStageAttempt = {
       until its turn completes and settlement reads it. Absent on an attempt
       that never called, which settles from its fenced JSON verdict. */
   report?: PipelineStageReport | null;
+  /** The newest completion refused because the agent's background work was
+      still running. It becomes the report when that work ends with its host,
+      since no turn will follow to file it again; an accepted report clears it. */
+  refusedReport?: Pick<PipelineStageReport, "at" | "actor" | "verdict" | "summary" | "result" | "taskSummary">;
   /** Exclusions revalidated at final settlement, including fenced fallback
       verdicts that have no explicit stage report. */
   excludedRecordedChecks?: import("@/lib/recordedChecks/reportGate").RecordedCheckExclusion[];

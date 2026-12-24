@@ -5092,7 +5092,7 @@ test.each(["runtime", "session", "session-error", "journal", "journal-error", "s
 });
 
 
-test.each(["unhosted", "dead", "missing", "republish"] as const)("a restart-cut continuation recovers idle ownership before admission: %s", async stateAtRestart => {
+test.each(["unhosted", "dead", "missing", "republish", "claim cleared"] as const)("a restart-cut continuation recovers idle ownership before admission: %s", async stateAtRestart => {
   const { registry, conversation, journal, session, state, client } = idleContinuationFixture();
   let recoveries = 0;
   let republications = 0;
@@ -5105,6 +5105,13 @@ test.each(["unhosted", "dead", "missing", "republish"] as const)("a restart-cut 
   expect(first).toMatchObject({ ok: true });
   Object.assign(session, { host: stateAtRestart === "dead" ? "dead" : "unhosted", writerClaim: null, turn: "idle", activeTurnId: null });
   publish();
+  const owned = registry.readOnlySnapshot().entries[`codex:${conversation.generations.at(-1)!.id}`]!;
+  if (stateAtRestart === "claim cleared") {
+    // Startup found the agent process gone: the row keeps its exit and no host claim.
+    registry.upsert({ ...owned, status: "dead", structuredHost: null,
+      hostExitProcess: { pid: 2_147_483_647, startIdentity: "exited-start", bootEpoch: "exited-boot" } });
+    expect(registry.readOnlySnapshot().entries[`codex:${owned.key.sessionId}`]).toMatchObject({ status: "dead", structuredHost: null });
+  }
   let missing = stateAtRestart === "missing";
   const restartedClient = { ...client, readSession: async () => missing ? null : journal.readSession({ conversationId: conversation.id }) } as RuntimeHostClient;
   const request = { path: artifactPath, conversationId: conversation.id,
@@ -5122,6 +5129,7 @@ test.each(["unhosted", "dead", "missing", "republish"] as const)("a restart-cut 
       expect(input.authorityGuard).toBe(request.recoveryAuthorityGuard);
       input.authorityGuard?.();
       recoveries++; missing = false;
+      if (stateAtRestart === "claim cleared") registry.upsert(owned);
       Object.assign(session, { host: "hosted", writerClaim: "fixture:2" }); publish();
       return { target: null, path: artifactPath, conversationId: conversation.id, spawned: true } as const;
     },
@@ -5139,6 +5147,28 @@ test.each(["unhosted", "dead", "missing", "republish"] as const)("a restart-cut 
     expect(state.deliveries).toBe(2);
     expect(state.commands).toBe(2);
   } finally { journal.close(); registry.close(); }
+});
+
+test("a continuation refuses an unhosted row that never recorded its agent's exit", async () => {
+  const { registry, conversation } = registryWithConversation();
+  const generation = conversation.generations.at(-1)!;
+  registry.upsert({ key: { engine: conversation.engine, sessionId: generation.id }, artifactPath: generation.path,
+    cwd: generation.launchProfile.cwd, accountId: generation.accountId, launchProfile: generation.launchProfile,
+    status: "unhosted", host: null, structuredHost: null, claimEpoch: 4, claimOwner: null, pendingAction: null });
+  let recoveries = 0;
+  let commands = 0;
+  const session = { ...snapshot(conversation.id).sessions[0]!, host: "unhosted" as const, writerClaim: null };
+  const client = { readSession: async () => session, operationStatus: async () => null,
+    command: async () => { commands++; throw new Error("nothing may be sent"); } } as unknown as RuntimeHostClient;
+  try {
+    expect(await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id, clientMessageId: "stage-no-exit",
+      text: "Continue", origin: { kind: "agent", role: "pipeline" } }, {
+      enabled: () => true, registry: () => registry, client: () => client, kick: () => {}, idleContinuationAllowed: () => true,
+      republish: async () => false,
+      recover: async () => { recoveries++; throw new Error("nothing proves the old agent exited"); },
+    })).toMatchObject({ ok: false });
+    expect({ recoveries, commands }).toEqual({ recoveries: 0, commands: 0 });
+  } finally { registry.close(); }
 });
 
 test.each([

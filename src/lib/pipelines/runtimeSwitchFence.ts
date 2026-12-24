@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import { findPipelineRecord, loadPipelines } from "./store";
 import type { AgentRegistry } from "@/lib/agent/registry";
-import type { PipelineRuntimeSwitch } from "./types";
+import type { PipelineRuntimeSwitch, PipelineStageAttempt } from "./types";
 
 /*
  * A stage's runtime switch is admitted under the pipeline lease and carried
@@ -15,6 +15,9 @@ import type { PipelineRuntimeSwitch } from "./types";
  */
 
 const SWITCH_OPERATION = /^pswitch-[0-9a-f]{40}-/;
+
+const OPEN = new Set(["requested", "cutting", "switching", "continuing"]);
+export const openRuntimeSwitch = (attempt: PipelineStageAttempt) => attempt.runtimeSwitches?.find(item => OPEN.has(item.phase));
 
 export const switchOperationKey = (record: Pick<PipelineRuntimeSwitch, "id">, action: string) =>
   `pswitch-${crypto.createHash("sha256").update(record.id).digest("hex").slice(0, 40)}-${action}`;

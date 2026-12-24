@@ -599,6 +599,7 @@ type PersistedMessageOwner = {
 async function persistedCurrentOwner(
   request: Pick<StructuredMessageRequest, "conversationId" | "path">,
   registry: AgentRegistry,
+  options: { exitedHost?: boolean } = {},
 ): Promise<PersistedMessageOwner | null> {
   const conversation = request.conversationId?.startsWith("conversation_")
     ? registry.conversation(request.conversationId as ViewerConversationId)
@@ -609,6 +610,12 @@ async function persistedCurrentOwner(
   const entry = snapshot.entries[`${conversation.engine}:${generation.id}`];
   if (!entry || entry.artifactPath !== generation.path) return null;
   if (entry.structuredHost !== null && entry.structuredHost !== undefined) {
+    return { kind: "structured", conversation };
+  }
+  /* Startup clears a dead host's claim and keeps the exit of its process on
+     the row. That row still names the conversation's owner, and recovery
+     itself refuses one whose old agent process may still run. */
+  if (options.exitedHost && (entry.status === "dead" || entry.status === "unhosted") && entry.hostExitProcess) {
     return { kind: "structured", conversation };
   }
   return null;
@@ -1627,7 +1634,7 @@ export async function enqueueStructuredMessage(
        forever on an unhosted session. Recover only the durable current owner,
        without reserving a send that the drain could deliver past this guard. */
     if (!session || session.host === "dead" || session.host === "unhosted") {
-      const owner = await persistedCurrentOwner(request, registry);
+      const owner = await persistedCurrentOwner(request, registry, { exitedHost: true });
       if (owner?.kind !== "structured") return continuationRefused("no durable structured owner is available for recovery");
       const retired = supersededRejection(registry, owner.conversation);
       if (retired) return retired;
