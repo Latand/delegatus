@@ -14,7 +14,7 @@ const { createPipelineFromRequest, reportStageCompletion, tickPipelines, patchPi
 const { registerPipelineTick } = await import("./controllerSignal");
 const { loadPipelines, savePipelines } = await import("./store");
 const { pipelineRoleLookup } = await import("./roles");
-const { namedStageRuntime, plannedStagesNamingAnotherRuntime, stageRowKey, takeTableRuntime } = await import("./tableRuntime");
+const { namedStageRuntime, plannedStagesNamingAnotherRuntime, stageRowKey, tableForBoundWork, takeTableRuntime } = await import("./tableRuntime");
 const { changeProjectRoleMapping, changeRoleMapping, loadRoleDefinitions, roleMappingRow } = await import("@/lib/roles/store");
 const { orchestratorRoleTable } = await import("@/lib/orchestrator/prompt");
 type PipelinePorts = import("./engine").PipelinePorts;
@@ -341,6 +341,15 @@ test("a stage takes engine, model and effort from the table, and keeps its acces
   expect(stage.effectiveRole).toMatchObject({ ...NEW, access: "read-write", promptScaffold: "as planned" });
   expect(stage).not.toHaveProperty("engine");
   expect(takeTableRuntime(stage, table(NEW), "atlas")).toBe(false);
+});
+
+test("an edit of unfinished work reads that work's runtime, with the row's tier only while the row names the same model", () => {
+  const work = { ...stored().effectiveRole, serviceTier: "fast-a", serviceTierSource: "role-default" as const };
+  const read = (row: object, engine?: string) => tableForBoundWork((() => ({ promptScaffold: "row", ...row })) as never, work, engine)!("builder");
+  expect(read({ ...NAMED })).toMatchObject({ ...OLD, serviceTier: "fast-a", promptScaffold: "row" });
+  expect(read({ ...OLD, effort: "high", serviceTier: "fast-b" })).toMatchObject({ ...OLD, serviceTier: "fast-b" });
+  /* An engine named by the edit or the stage reads the table. */
+  expect(read({ ...NAMED }, "claude")).toMatchObject(NAMED);
 });
 
 test("each named field stays, and what belongs to its engine stays with it", () => {

@@ -96,7 +96,7 @@ export function takeTableRuntime(stage: PipelineStage, lookup: PipelineRoleLooku
 /**
  * The role table as an edit of a stage with unfinished work reads it: that
  * work's own runtime stands in the row's place, prompt text and access stay the
- * row's. An engine the edit or the stage names itself, other than the work's,
+ * row's, and so does its service tier while it names the work's engine and model. An engine the edit or the stage names itself, other than the work's,
  * reads the table.
  */
 export function tableForBoundWork(lookup: PipelineRoleLookup | null | undefined, work: EffectivePipelineRole, namedEngine: string | undefined): PipelineRoleLookup | null | undefined {
@@ -104,7 +104,8 @@ export function tableForBoundWork(lookup: PipelineRoleLookup | null | undefined,
   return (...args) => {
     const row = lookup(...args);
     return row && { ...row, engine: work.engine, model: work.model, effort: work.effort,
-      serviceTier: work.serviceTierSource === "role-default" ? work.serviceTier : undefined };
+      serviceTier: row.engine === work.engine && row.model === work.model ? row.serviceTier
+        : work.serviceTierSource === "role-default" ? work.serviceTier : undefined };
   };
 }
 
