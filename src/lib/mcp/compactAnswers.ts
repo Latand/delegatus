@@ -17,6 +17,7 @@ import { isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota"
 import type { AccountProjectBinding } from "@/lib/accounts/projectBindings";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import type { AgentLivenessRecord, AgentLivenessSnapshot } from "@/lib/lifecycle/liveness";
+import { publicationChallenge } from "@/lib/pipelines/publicationGrant";
 import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
 import { boundedStageExecution, clampChars, clampLine, cloudAttemptRead } from "@/lib/pipelines/listProjection";
 import { graphDigest, stageDigests } from "@/lib/pipelines/stageDigest";
@@ -34,12 +35,13 @@ const SUMMARY_CHARS = 2_000;
 export function pipelineCheckFields(pipeline: Pipeline) {
   const result = pipeline.delivery?.operation?.result;
   return {
+    ...(pipeline.publicationRetryGate ? { requirePublicationRetryGrant: true, publicationRetryChallenge: publicationChallenge(pipeline) } : {}),
     ...(pipeline.remoteAction ? { remoteCheck: { id: pipeline.remoteAction.id, action: pipeline.remoteAction.action,
       state: pipeline.remoteAction.state, ...(pipeline.remoteAction.acceptedSha ? { acceptedSha: pipeline.remoteAction.acceptedSha } : {}),
       ...(pipeline.remoteAction.error ? { error: clampChars(pipeline.remoteAction.error, ERROR_CHARS) } : {}) } } : {}),
     ...(pipeline.publicationAdmission ? { publicationAdmission: { id: pipeline.publicationAdmission.id, state: pipeline.publicationAdmission.state,
       ...(pipeline.publicationAdmission.error ? { error: clampChars(pipeline.publicationAdmission.error, ERROR_CHARS) } : {}) } } : {}),
-    ...(pipeline.delivery?.operation ? { publicationCheck: { id: pipeline.delivery.operation.id,
+    ...(pipeline.delivery?.operation ? { publicationCheck: { id: pipeline.delivery.operation.id, origin: pipeline.delivery.operation.origin,
       state: pipeline.delivery.operation.state, sha: pipeline.delivery.operation.sha,
       ...(result ? { result: result.ok ? { ok: true, remote: result.remote, sha: result.sha,
         ...(result.detail ? { detail: clampChars(result.detail, ERROR_CHARS) } : {}),

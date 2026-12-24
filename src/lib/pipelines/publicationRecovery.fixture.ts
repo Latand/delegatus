@@ -26,7 +26,7 @@ export const stages = [
 ];
 export const current = () => loadPipelines()[0]!;
 
-export async function fixture(prelaunchPrefix?: "unrecorded" | "hooks-off" | "foreign", stageList = stages) {
+export async function fixture(prelaunchPrefix?: "unrecorded" | "hooks-off" | "foreign", stageList = stages, requirePublicationRetryGrant?: boolean) {
   savePipelines([]);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "publication-recovery-"));
   const repo = path.join(root, "repo"), remote = path.join(root, "remote.git"), hooks = path.join(root, "hooks");
@@ -92,7 +92,7 @@ export async function fixture(prelaunchPrefix?: "unrecorded" | "hooks-off" | "fo
     return { ...result, launchId, paneId: null };
   };
   const created = await createPipelineFromRequest({ task: "Recover stage publication", repoDir: repo, baseRef: await git(repo, "rev-parse", "HEAD"),
-    publication: "remote-branch", stages: stageList as never }, h.ports);
+    publication: "remote-branch", requirePublicationRetryGrant, stages: stageList as never }, h.ports);
   expect(created.error).toBeUndefined();
   await tickPipelines([], h.ports); await tickPipelines([], h.ports);
   expect(current().cursor, current().stateDetail ?? "").toMatchObject({ stageId: "build", state: "running" });

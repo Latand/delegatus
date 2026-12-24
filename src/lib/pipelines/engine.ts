@@ -220,7 +220,10 @@ import { forgeCacheView, nudgeForgeSweep } from "@/lib/forge/cache";
 import { cachedKindOf, canonicalRepository, pipelineRepository, recordedLanePullRequest } from "@/lib/forge/resolve";
 import { boundedRepository, editStoredWorkLinks, githubRepositoryOfRemote, normalizeWorkLinkInput, resolvePipelineLinks, workLinkInputs, type NormalizedWorkLink } from "@/lib/forge/workLinks";
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
-import { canonicalOrchestratorProject, orchestratorSeatIn, readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
+import { mayAnswerPipelineDecision } from "./pipelineDecisionAuthority";
+import { automaticPublication, publicationChallenge, retryRequired, validRetry } from "./publicationGrant";
+import type { PublicationOrigin } from "./types";
+import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import type {
   CreatePipelineRequest,
   EffectivePipelineRole,
@@ -5871,7 +5874,7 @@ async function keepPassedStageUnpublished(
     committing cursor becomes a publication retry seam, so later ticks never
     rerun or reset stage work. An internal pipeline has nothing to wait for:
     a pass an older build left waiting here closes on its own record. */
-function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: { acceptedSha: string; publishedSha?: string | null; unchangedHead?: boolean; app403Deadline?: string }, recheckSettled = false): import("./git").PipelinePublishResult {
+function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: { acceptedSha: string; publishedSha?: string | null; unchangedHead?: boolean; app403Deadline?: string; origin?: PublicationOrigin }, recheckSettled = false): import("./git").PipelinePublishResult {
   if (!pipeline.delivery) {
     return { ok: true, sha: request.acceptedSha, remote: "unreachable", detail: "awaiting durable delivery admission" };
   }
@@ -5898,7 +5901,11 @@ function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: 
     if (operation.state === "pending" && (operation.fence || !recheckSettled)) return { ok: true, sha: request.acceptedSha, remote: "unreachable", detail: "Viewer publication reserved for execution outside the mutation lease" };
     if (!recheckSettled && operation.state === "settled" && operation.result) return operation.result as import("./git").PipelinePublishResult;
   }
-  delivery.operation = { id: crypto.randomUUID(), epoch: delivery.epoch, sha: request.acceptedSha, requestKey, state: "pending",
+  const origin = request.origin ?? automaticPublication;
+  if (!validRetry(pipeline, request.acceptedSha, origin)) return { ok: false, error: retryRequired };
+  const id = origin.decisionId ?? crypto.randomUUID();
+  if (pipeline.publicationRetryGate?.after) pipeline.publicationRetryGate.after = id;
+  delivery.operation = { id, origin, epoch: delivery.epoch, sha: request.acceptedSha, requestKey, state: "pending",
     ...(request.app403Deadline ? { app403Deadline: request.app403Deadline } : {}) };
   if (request.publishedSha !== undefined && awaitingPassedPublication(pipeline) && pipeline.state === "running") delivery.operation.passedStage = true;
   delivery.operation.fence = pipelinePublicationFence(pipeline);
@@ -6107,6 +6114,12 @@ async function retryRefusedPublication(
   published: RefusedPublication,
   ports: PipelinePorts,
 ): Promise<boolean> {
+  if (pipeline.publicationRetryGate?.after) {
+    recordSettledPublicationFailure(pipeline, attempt, ports);
+    attempt.error = `publishing the passed stage: ${retryRequired}\n${published.error}`;
+    await park(pipeline, attempt.error);
+    return true;
+  }
   const operation = pipeline.delivery?.operation;
   const failure = published.failure;
   const notLanded = publicationNotLanded(published);
@@ -14954,7 +14967,7 @@ async function admitExistingPipelineDelivery(pipeline: Pipeline, ports: Pipeline
       && current.state !== "closed" && current.state !== "completed") {
       assignPipelineDelivery(current, target, false, tx.pipelineLookup);
       if (admission) {
-        const result = queuePipelinePublication(current, ports.exec, { acceptedSha: admission.sha });
+        const result = queuePipelinePublication(current, ports.exec, { acceptedSha: admission.sha, origin: admission.origin });
         current.publicationAdmission = { ...admission, state: "settled", ...(!result.ok ? { error: result.error } : {}) };
         current.stateDetail = result.ok ? "publication accepted; remote verification pending" : result.error;
         if (current.delivery) deliveryJournal(current, "recovery", current.stateDetail);
@@ -15007,6 +15020,7 @@ async function applySkippedStage(pipeline: Pipeline, stage: PipelineStage, attem
     setCursorState(pipeline, stage.id, "committing");
     const published = queuePipelinePublication(pipeline, ports.exec, {
       acceptedSha: sha, publishedSha: pipeline.publishedCommit ?? null,
+      ...(action.actor ? { origin: { source: "owner-action", actor: action.actor, decisionId: action.id } as const } : {}),
     }, true);
     if (!published.ok) {
       await park(pipeline, `publishing the skipped stage: ${published.error}`, attempt);
@@ -15187,7 +15201,8 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
           setCursorState(pipeline, stage.id, "pending");
           recordHandLaunch(pipeline, action.actor, ports.now());
           if (publishesRemoteBranch(pipeline)) {
-            const reserved = queuePipelinePublication(pipeline, ports.exec, { acceptedSha: result.sha, publishedSha: pipeline.publishedCommit ?? null });
+            const reserved = queuePipelinePublication(pipeline, ports.exec, { acceptedSha: result.sha, publishedSha: pipeline.publishedCommit ?? null,
+              ...(action.actor ? { origin: { source: "owner-action", actor: action.actor, decisionId: action.id } as const } : {}) });
             if (!reserved.ok) { pipeline.stateDetail = reserved.error; await persist(); return; }
             pipeline.publishedCommit = reserved.remote === "published" ? reserved.sha : null;
           }
@@ -17230,6 +17245,7 @@ async function admitPipelineFromRequest(
   if (req.spec !== undefined && typeof req.spec !== "string") violations.push({ field: "spec", message: "spec must be a string", expected: `string up to ${MAX_SPEC_LENGTH} characters` });
   if (spec && spec.length > MAX_SPEC_LENGTH) violations.push({ field: "spec", message: `spec exceeds ${MAX_SPEC_LENGTH} characters`, expected: `string up to ${MAX_SPEC_LENGTH} characters` });
   if (req.autoStart !== undefined && typeof req.autoStart !== "boolean") violations.push({ field: "autoStart", message: "autoStart must be a boolean", expected: "boolean (false creates a draft the operator starts)" });
+  if (req.requirePublicationRetryGrant !== undefined && typeof req.requirePublicationRetryGrant !== "boolean") return { error: "invalid publication retry policy", status: 400 };
   if (req.publication !== undefined && req.publication !== "internal" && req.publication !== "remote-branch") {
     violations.push({ field: "publication", message: "publication must be internal or remote-branch", expected: PIPELINE_PUBLICATION_SHAPE });
   }
@@ -17422,6 +17438,7 @@ async function admitPipelineFromRequest(
     state: req.autoStart === false ? "draft" : "provisioning",
     ...(req.publication === "internal" || req.publication === "remote-branch" ? { publication: req.publication } : {}),
   });
+  if (req.requirePublicationRetryGrant) pipeline.publicationRetryGate = {};
   const workspace = resolveWorkspace();
   if (workspace && !workspacePrincipalAllows(workspace, project)) return { error: "workspace access denied", code: "workspace_forbidden", status: 403 };
   if (workspace) pipeline.workspace = workspace;
@@ -18254,42 +18271,6 @@ function editPipelineWorkLinks(pipeline: Pipeline, req: PatchPipelineRequest, ac
   return { changed: true, repositories: [...new Set(links.map((link) => link.repository))] };
 }
 
-/** Decision authority follows a project's designated seat across rotations.
-    Read one server-side seat snapshot for both lineage and current authority;
-    caller-supplied roles confer no authority. Revocation is project-scoped. */
-/**
- * Who answers what a parked lane waits on: the operator, the conversation
- * that created it, and its project's current designated seat. The seat answers
- * every lane of its project, because «Waiting for you» routes a worker's or an
- * operator's lane to it first (docs/design/attention-auto-resolve.md), except
- * the one wait the operator kept for themselves: accepting the unreviewed head
- * of a lane they created by hand (`review`). Moving a running stage
- * (`control`) is no wait anyone is routed, and stays with a seat-created lane.
- */
-function mayAnswerPipelineDecision(pipeline: Pipeline, actor: PauseResumeActor | null, kind: "decision" | "review" | "control"): actor is PauseResumeActor {
-  if (!actor) return false;
-  if (actor.kind === "operator") return true;
-  if (!actor.conversationId) return false;
-  const file = readOrchestratorSeatFileOrNull();
-  if (!file) return false;
-  const project = canonicalOrchestratorProject(pipeline.project);
-  const creator = pipeline.srcConversationId;
-  const creatorIsSeat = Boolean(creator && (
-    (file.seatLineage ?? []).some((seat) => seat.project === project && seat.conversationId === creator)
-    || file.revocations.some((entry) => entry.project === project && entry.conversationId === creator)
-  ));
-  const seatEpochs = (file.seatLineage ?? []).filter((seat) => seat.project === project && seat.conversationId === actor.conversationId).map((seat) => seat.seatEpoch);
-  const activeSeat = orchestratorSeatIn(file, project).active;
-  if (activeSeat?.conversationId === actor.conversationId) seatEpochs.push(activeSeat.seatEpoch);
-  const actorEpoch = Math.max(0, ...seatEpochs);
-  const revokedInProject = file.revocations.some((entry) =>
-    entry.project === project && entry.conversationId === actor.conversationId && entry.seatEpoch >= actorEpoch);
-  if (actor.conversationId === creator) return !creatorIsSeat || !revokedInProject;
-  if (revokedInProject || activeSeat?.conversationId !== actor.conversationId) return false;
-  if (creatorIsSeat) return true;
-  return kind === "decision" || (kind === "review" && Boolean(creator));
-}
-
 /** Also checked before MCP receipt access; authorization refusals must never spend an answer's key. */
 export function decisionAnswerActorRefusal(
   pipeline: Pipeline, actor: PauseResumeActor | null, clientRequestId: unknown,
@@ -18742,11 +18723,14 @@ export async function patchPipeline(
   actor: PauseResumeActor | null = OPERATOR_PAUSE_RESUME_ACTOR,
   assertAuthority?: () => void,
   workspaceMemberId?: string,
+  /** False when a request was admitted without a capability or direct operator
+      proof. Only a lane held by its publication retry gate reads it. */
+  callerProven = true,
 ): Promise<PipelinePatchResult> {
   let before: BriefTextSnapshot | undefined;
   try {
     const result = await applyPipelinePatch(id, req, ports, actor, assertAuthority, workspaceMemberId,
-      pipeline => { before = briefTextSnapshot(pipeline); });
+      pipeline => { before = briefTextSnapshot(pipeline); }, callerProven);
     return result.pipeline ? withBriefWarnings(result, before ?? briefTextSnapshot(result.pipeline)) : result;
   } catch (error) {
     if (req.action !== "retry-stage" || !(error instanceof InterruptionJournalBusyError)) throw error;
@@ -18762,6 +18746,7 @@ async function applyPipelinePatch(
   assertAuthority?: () => void,
   workspaceMemberId?: string,
   observeText?: (pipeline: Pipeline) => void,
+  callerProven = true,
 ): Promise<PipelinePatchResult> {
   if (req.repeatReason !== undefined && (!repeatReasonSchema.safeParse(req.repeatReason).success || !["retry-stage", "resolve-decision"].includes(req.action)))
     return { error: "invalid repeatReason for this action", status: 400 };
@@ -18915,6 +18900,11 @@ async function applyPipelinePatch(
     if (pipeline.delivery && !pipeline.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
     const deliveryError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
     if (deliveryError) return { error: deliveryError, status: 409 };
+    if (pipeline.publicationRetryGate?.after) {
+      if (!callerProven || !mayAnswerPipelineDecision(pipeline, actor, "decision")) return { error: "publication retry requires a lane owner", status: 403 };
+      if (!req.publicationRetryChallenge || req.publicationRetryChallenge !== publicationChallenge(pipeline)
+        || req.acceptedSha !== pipeline.lastPassedCommit) return { error: retryRequired, status: 409 };
+    }
     let accepted = pipeline.lastPassedCommit;
     if (req.acceptedSha !== undefined && req.acceptedSha.toLowerCase() !== pipeline.lastPassedCommit.toLowerCase()) {
       if (!/^[0-9a-f]{7,40}$/i.test(req.acceptedSha)) return { error: "publication requires an accepted SHA from get_pipeline or git", status: 400 };
@@ -18985,6 +18975,15 @@ async function applyPipelinePatch(
       if (moved && current.delivery?.operation?.state === "running") return { error: "publisher is still in flight; reconcile before accepting a moved head", status: 409 };
       const ownerError = current.delivery && deliveryOwnerError(current, pipelineDeliveryLookup({ ...current.delivery.target, active: true }));
       if (ownerError) return { error: ownerError, status: 409 };
+      const after = current.publicationRetryGate?.after;
+      const challenge = req.publicationRetryChallenge;
+      if (after && (!callerProven || !mayAnswerPipelineDecision(current, actor, "decision"))) return { error: "publication retry requires a lane owner", status: 403 };
+      if (challenge !== publicationChallenge(current) || after && (!challenge || req.acceptedSha !== current.lastPassedCommit)) {
+        return { error: retryRequired, status: 409 };
+      }
+      const origin: PublicationOrigin = { source: "owner-action", actor: actor ?? { kind: "agent", role: null, conversationId: null }, decisionId: crypto.randomUUID(),
+        ...(workspaceMemberId ? { memberId: workspaceMemberId } : {}),
+        ...(after && challenge ? { retry: { after, challenge } } : {}) };
       if (movedHead) {
         const passed = refusedPassedPublicationAttempt(current);
         if (!passed || remoteActionFence(current) !== publicationFence) {
@@ -19054,7 +19053,7 @@ async function applyPipelinePatch(
           attempt.state = "passed"; attempt.error = null;
         }
         current.publicationAdmission = { id: current.publicationAdmission?.state === "pending" ? current.publicationAdmission.id : crypto.randomUUID(),
-          sha: acceptedSha, fence: remoteActionFence(current), state: "pending" };
+          sha: acceptedSha, origin, fence: remoteActionFence(current), state: "pending" };
         current.stateDetail = "publication accepted; repository and remote verification pending";
         await persist(); requestPipelineTick();
         return { pipeline: current };
@@ -19069,7 +19068,7 @@ async function applyPipelinePatch(
         retirePendingStageReservation(current);
       }
       recordSettledPublicationFailure(current, current.cursor ? currentAttempt(current, current.cursor.stageId) : null, ports);
-      const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha,
+      const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha, origin,
         ...(resumesPass ? { publishedSha: current.publishedCommit ?? null } : {}) }, true);
       if (!reserved.ok) return { error: reserved.error, status: 409 };
       if (current.stateDetail === null && reserved.remote !== "published") current.stateDetail = "publication accepted; remote verification pending";

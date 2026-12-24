@@ -1072,6 +1072,11 @@ export type PipelineTerminalReap = {
   settledAt: string | null;
 };
 
+export type PublicationOrigin =
+  | { source: "automatic-recovery"; decisionId: null }
+  | { source: "owner-action"; actor: import("@/lib/pauseResumeActor").PauseResumeActor; memberId?: string;
+      decisionId: string; retry?: { after: string; challenge: string } };
+
 export type PipelineDeliveryTarget = {
   repository: string;
   remote: string;
@@ -1100,7 +1105,7 @@ export type PipelinePublicationRecovery = {
   app403Since?: string;
   /** Newest 64 refusal and supersession records. totalAttempts also counts
       failed attempts omitted from this bounded history. */
-  history: Array<{ operationId: string; epoch: number; at: string;
+  history: Array<{ operationId: string; origin?: PublicationOrigin; epoch: number; at: string;
     cause: "cpu-admission" | "infrastructure-deadline" | "interrupted" | "check-failure" | "app-git-403" | "environment" | "remote-refusal" | "superseded";
     detail: string; retryAt: string | null }>;
 };
@@ -1165,6 +1170,7 @@ export type PipelineDelivery = {
   pendingFirstPullRequest?: { epoch: number; sha: string; stageId: string; attempt: number };
   operation?: {
     id: string;
+    origin?: PublicationOrigin;
     /** Pending reservation consumed by this execution. Keeps logical recovery
         identity through native admission without reusing an execution id. */
     reservationId?: string;
@@ -1312,7 +1318,9 @@ export type Pipeline = {
   delivery?: PipelineDelivery;
   remoteAction?: PipelineRemoteAction;
   /** Legacy lanes observe their repository identity before claiming delivery. */
-  publicationAdmission?: { id: string; sha: string; fence: string; state: "pending" | "settled"; error?: string };
+  publicationAdmission?: { id: string; origin?: PublicationOrigin; sha: string; fence: string; state: "pending" | "settled"; error?: string };
+  /** Opt-in. After a failure only a fresh owner decision can reserve a retry. */
+  publicationRetryGate?: { after?: string };
   /** Per-head publication recovery survives a takeover and a new stage attempt. */
   publicationRecovery?: Record<string, PipelinePublicationRecovery>;
   creationRequest?: { key: string; digest: string };
@@ -1598,6 +1606,7 @@ export type CreatePipelineRequest = {
   src?: string;
   autoStart?: boolean;
   /** Omitted follows the delivery remote; internal never pushes; remote-branch requires a remote. */
+  requirePublicationRetryGrant?: boolean;
   publication?: PipelinePublication;
 };
 
@@ -1658,6 +1667,7 @@ export type PatchPipelineRequest = {
   implementerStageId?: string;
   expectedOwner?: string;
   expectedEpoch?: number;
+  publicationRetryChallenge?: string;
   acceptedSha?: string;
   /** set-delivery-remote: configured Git remote name, default origin; fills an empty target only. */
   remote?: string;
