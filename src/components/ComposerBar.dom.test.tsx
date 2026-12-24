@@ -1,17 +1,17 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import type { LucideIcon } from "lucide-react";
-import { act, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 
 import { useComposer } from "@/hooks/useComposer";
 import { setLocale, translate } from "@/lib/i18n";
-import { createFakeTimers } from "@/lib/audio/fakeTimers.fixture";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
 
 import { ComposerBar, RECEIPTS_FIRST_ROW_CLOSING, RECEIPTS_FIRST_ROW_CLOSING_PHONE } from "./ComposerBar";
-import { ImagePreviewStrip, type PendingImage } from "./imageAttachments";
+import { AgentMoreMenu } from "./AgentControlStrip";
+import type { PendingImage } from "./imageAttachments";
 
 /* A settle-on-demand FileReader: an intake's read is resolved inside the test's
    own flush, so a staged slot can be observed in its settled state. */
@@ -67,7 +67,6 @@ function Harness({ onRecover }: { onRecover?: () => void } = {}) {
     leftSlot={null}
     sendLabelIdle="Send"
     sendLabelRecording="Stop"
-    sendIdleClassName="bg-accent"
     imageDisabled
     imageDisabledReason="Capability unavailable"
     sendDisabledReason={onRecover ? "Resolving conversation host…" : undefined}
@@ -98,7 +97,6 @@ function AdditiveVoiceHarness() {
       leftSlot={null}
       sendLabelIdle="Send"
       sendLabelRecording="Stop"
-      sendIdleClassName="bg-accent"
       voiceControl={<button type="button" data-testid="voice-call-button">Voice call</button>}
     />
   );
@@ -126,13 +124,12 @@ function MobileAttachmentHarness() {
         leftSlot={null}
         sendLabelIdle="Send"
         sendLabelRecording="Stop"
-        sendIdleClassName="bg-accent"
       />
     </form>
   );
 }
 
-test("390px staged images occupy the first compact row inside the composer (#440)", async () => {
+test("on the phone waiting pictures stand in the field, over its text", async () => {
   mobileViewport = true;
   const host = document.createElement("div");
   document.body.append(host);
@@ -140,24 +137,12 @@ test("390px staged images occupy the first compact row inside the composer (#440
   flushSync(() => root.render(<MobileAttachmentHarness />));
   await new Promise((resolve) => setTimeout(resolve, 0));
 
-  const form = host.querySelector("form")!;
-  const tray = form.querySelector('[data-testid="attachment-tray"]') as HTMLElement | null;
-  const inputSurface = form.querySelector("textarea")!.parentElement!;
-  expect(tray).not.toBeNull();
-  expect(tray!.className).toContain("overflow-x-auto");
-  expect(tray!.className).toContain("max-h-16");
-  /* Still the first bounded row above the input, now as a surface of the
-     composer's accessory region — one budget and one scrollport for everything
-     above the field (#1629), rather than a sibling of the form with a bound of
-     its own. */
-  const region = form.querySelector('[data-testid="composer-accessories"]') as HTMLElement;
-  const unit = form.querySelector('[data-testid="composer-input-unit"]') as HTMLElement;
-  expect(region.contains(tray!)).toBe(true);
-  expect(unit.contains(inputSurface)).toBe(true);
-  const rows = [...form.children];
-  expect(rows.indexOf(region)).toBeLessThan(rows.indexOf(unit));
-  expect(tray!.querySelectorAll('[data-testid="attachment-tile"]')).toHaveLength(3);
-  expect(tray!.querySelectorAll('button[aria-label^="Remove image"]')).toHaveLength(3);
+  const unit = host.querySelector('[data-testid="composer-input-unit"]') as HTMLElement;
+  const tray = unit.querySelector('[data-testid="attachment-tray"]') as HTMLElement;
+  expect(tray.querySelectorAll('[data-testid="attachment-tile"]')).toHaveLength(3);
+  expect(tray.textContent).toContain(translate("en", "composer.waiting.pictures", { count: 3 }));
+  expect(tray.compareDocumentPosition(unit.querySelector("textarea")!) & 4 /* DOCUMENT_POSITION_FOLLOWING */).toBeTruthy();
+  expect(host.querySelector('[data-testid="composer-accessories"]')).toBeNull();
 
   flushSync(() => root.unmount());
 });
@@ -248,7 +233,6 @@ test("an enabled image dragover is claimed so the drop delivers the files exactl
         leftSlot={null}
         sendLabelIdle="Send"
         sendLabelRecording="Stop"
-        sendIdleClassName="bg-accent"
         onAttachFiles={(files) => { delivered.push(files); }}
       />;
     }
@@ -361,7 +345,6 @@ function LimitHarness({
       leftSlot={null}
       sendLabelIdle="Send"
       sendLabelRecording="Stop"
-      sendIdleClassName="bg-accent"
     />
   </form>;
 }
@@ -481,32 +464,6 @@ test("structured limit feedback is available in English and Ukrainian", () => {
   expect(translate("uk", "img.structuredAggregateTooLarge", { max: 24 })).toContain("24 МБ");
 });
 
-test("attachment preview copy remains accurate for structured and tmux delivery in both locales", () => {
-  const attachment = {
-    id: "att-copy",
-    status: "ready" as const,
-    name: "shot.png",
-    mime: "image/png",
-    preview: "data:image/png;base64,AA==",
-    base64: "AA==",
-    file: new dom.File([new Uint8Array([0])], "shot.png", { type: "image/png" }) as unknown as File,
-    ownsPreview: false,
-    kind: "image" as const,
-  };
-  for (const [locale, expected] of [["en", "attached to the message"], ["uk", "додано до повідомлення"]] as const) {
-    setLocale(locale);
-    const host = document.createElement("div");
-    document.body.append(host);
-    const root = createRoot(host);
-    flushSync(() => root.render(<ImagePreviewStrip attachments={[attachment]} onRemove={() => {}} onRetry={() => {}} onClearAll={() => {}} />));
-    expect(host.textContent).toContain(expected);
-    expect(host.textContent).not.toContain("file paths");
-    expect(host.textContent).not.toContain("шляхами до файлів");
-    flushSync(() => root.unmount());
-    host.remove();
-  }
-});
-
 test("desktop blocked-send recovery keeps its compact control and invokes recovery once", () => {
   let recovered = 0;
   const host = document.createElement("div");
@@ -539,7 +496,6 @@ function ReceiptsHarness({ minHeight, hidden = false, refuse = false }: { minHei
     leftSlot={null}
     sendLabelIdle="Send"
     sendLabelRecording="Stop"
-    sendIdleClassName="bg-accent"
     receipts={<span>receipt rows</span>}
     receiptsHidden={hidden}
     receiptsMinHeight={minHeight}
@@ -566,16 +522,15 @@ test("the open receipts list keeps the height its first row asked for; closed or
   flushSync(() => root.unmount());
 });
 
-test("on the phone the open list's room is paid for by the queue panel down to a floor that goes with the room; the staged strip never yields below its tiles", () => {
+test("on the phone the open list's room is paid for by the queue panel down to a floor that goes with the room", () => {
   mobileViewport = true;
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
   const region = () => host.querySelector('[data-testid="composer-accessories"]')!.className;
   flushSync(() => root.render(<ReceiptsHarness minHeight={142} />));
-  /* The queue panel keeps its header line, the strip its row of tiles. */
+  /* The queue panel keeps its header line. */
   expect(region()).toContain("[&>[data-testid=native-queue-panel]]:min-h-[1.625rem]");
-  expect(region()).toContain("[&>[data-testid=attachment-tray]]:min-h-16");
   /* The list's own floor keeps the first row's controls whole and 4 px of the
      card's closing under them (the desktop keeps the full 11), so the three
      floors in a 390 x 844 region leave its closing frame inside it. */
@@ -583,9 +538,6 @@ test("on the phone the open list's room is paid for by the queue panel down to a
   expect(wrapper().style.minHeight).toBe(`${142 - RECEIPTS_FIRST_ROW_CLOSING + RECEIPTS_FIRST_ROW_CLOSING_PHONE}px`);
   flushSync(() => root.render(<ReceiptsHarness minHeight={null} />));
   expect(region()).not.toContain("native-queue-panel");
-  /* A strip squeezed below its row of tiles shows a sliver of each picture
-     and no remove control, so its floor does not depend on the list. */
-  expect(region()).toContain("[&>[data-testid=attachment-tray]]:min-h-16");
   expect(wrapper().style.minHeight).toBe("");
   flushSync(() => root.render(<ReceiptsHarness minHeight={142} hidden />));
   expect(region()).not.toContain("native-queue-panel");
@@ -623,20 +575,21 @@ test("a refusal and a blocked-send reason never shrink out of the bounded form",
   flushSync(() => root.unmount());
 });
 
-test("Send options has a visible keyboard and pointer opener without submitting", () => {
+const openMore = (container: HTMLElement) => container.querySelector<HTMLButtonElement>("[data-composer-more-actions]");
+
+test("the other ways to send have a visible keyboard and pointer opener that submits nothing", () => {
   let selected = 0;
   function MenuHarness() {
     const composer = useComposer({ initialText: () => "context", persistText: () => {}, submit: () => { throw new Error("unexpected send"); } });
     return <ComposerBar composer={composer} placeholder="Prompt" textareaAriaLabel="Prompt"
       imageAriaLabel="Attach" leftSlot={null} sendLabelIdle="Send" sendLabelRecording="Stop"
-      sendIdleClassName="bg-accent" sendMenuLabel="Send options"
-      sendMenuActions={[{ id: "inject", label: "Add to context", onSelect: () => { selected++; } }]} />;
+      rowControls={<AgentMoreMenu actions={null} delivery={[{ id: "inject", label: "Add to context", onSelect: () => { selected++; } }]} />} />;
   }
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
   flushSync(() => root.render(<MenuHarness />));
-  const opener = container.querySelector<HTMLButtonElement>('button[aria-label="Send options"]');
+  const opener = openMore(container);
   expect(opener).not.toBeNull();
   expect(opener!.type).toBe("button");
   expect(opener!.getAttribute("aria-haspopup")).toBe("menu");
@@ -650,84 +603,43 @@ test("Send options has a visible keyboard and pointer opener without submitting"
   flushSync(() => root.unmount());
 });
 
-test("Send with nothing to send swallows its click, and its hint still closes on it", async () => {
+test("Send with nothing to send cannot be pressed, and its click reaches nothing", () => {
   let reachedAbove = false;
-  function MenuHarness() {
+  function EmptyHarness() {
     const composer = useComposer({ initialText: () => "", persistText: () => {}, submit: () => { throw new Error("unexpected send"); } });
     return <div onClick={() => { reachedAbove = true; }}>
       <ComposerBar composer={composer} placeholder="Prompt" textareaAriaLabel="Prompt"
-        imageAriaLabel="Attach" leftSlot={null} sendLabelIdle="Send" sendLabelRecording="Stop"
-        sendIdleClassName="bg-accent" sendMenuLabel="Send options"
-        sendMenuActions={[{ id: "inject", label: "Add to context", onSelect: () => {} }]} />
+        imageAriaLabel="Attach" leftSlot={null} sendLabelIdle="Send" sendLabelRecording="Stop" />
     </div>;
   }
-  const hints = () => [...document.querySelectorAll('[role="tooltip"]')].map((node) => node.textContent);
-  const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
-  const previousActEnvironment = actEnvironment.IS_REACT_ACT_ENVIRONMENT;
-  actEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
-  const timers = createFakeTimers(0);
-  const timeout = spyOn(dom, "setTimeout").mockImplementation((callback, delay = 0, ...args) =>
-    timers.schedule(() => callback(...args), delay) as ReturnType<typeof dom.setTimeout>);
-  const clearTimeout = spyOn(dom, "clearTimeout").mockImplementation((id) => timers.cancel(id));
-  const settle = () => act(async () => { timers.advance(200); });
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  try {
-    await act(async () => { root.render(<MenuHarness />); });
-    const sendButton = container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!;
-    /* The send menu keeps the control enabled; it only says it cannot send. */
-    expect(sendButton.disabled).toBe(false);
-    expect(sendButton.getAttribute("aria-disabled")).toBe("true");
-
-    await act(async () => {
-      for (const type of ["pointerover", "pointermove"]) sendButton.dispatchEvent(new dom.Event(type, { bubbles: true }) as unknown as Event);
-    });
-    await settle();
-    expect(hints()).toEqual(["Send"]);
-
-    /* The control stops the click's propagation; the pointer stays on it. */
-    await act(async () => { sendButton.click(); });
-    await settle();
-    expect(reachedAbove).toBe(false);
-    expect(hints()).toEqual([]);
-
-    /* Leaving and arriving anew shows it again. */
-    await act(async () => {
-      sendButton.dispatchEvent(new dom.Event("pointerout", { bubbles: true }) as unknown as Event);
-      for (const type of ["pointerover", "pointermove"]) sendButton.dispatchEvent(new dom.Event(type, { bubbles: true }) as unknown as Event);
-    });
-    await settle();
-    expect(hints()).toEqual(["Send"]);
-  } finally {
-    try { await act(async () => { root.unmount(); }); }
-    finally {
-      timeout.mockRestore();
-      clearTimeout.mockRestore();
-      if (previousActEnvironment === undefined) delete actEnvironment.IS_REACT_ACT_ENVIRONMENT;
-      else actEnvironment.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
-    }
-  }
+  flushSync(() => root.render(<EmptyHarness />));
+  const sendButton = container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!;
+  expect(sendButton.disabled).toBe(true);
+  flushSync(() => sendButton.click());
+  expect(reachedAbove).toBe(false);
+  flushSync(() => root.unmount());
 });
 
-test("a checked send-menu action is a checkbox that leaves the menu open, and a plain one still closes it", () => {
+test("a checked way to send is a checkbox that leaves the menu open, and a plain one still closes it", () => {
   let auto = true;
   let plain = 0;
   function MenuHarness() {
     const composer = useComposer({ initialText: () => "context", persistText: () => {}, submit: () => {} });
     return <ComposerBar composer={composer} placeholder="Prompt" textareaAriaLabel="Prompt"
       imageAriaLabel="Attach" leftSlot={null} sendLabelIdle="Send" sendLabelRecording="Stop"
-      sendIdleClassName="bg-accent" sendMenuLabel="Send options"
-      sendMenuActions={[
+      rowControls={<AgentMoreMenu actions={null} delivery={[
         { id: "auto", label: "Switch with the agent's turn", checked: auto, onSelect: () => { auto = !auto; } },
         { id: "plain", label: "Add to context", onSelect: () => { plain++; } },
-      ]} />;
+      ]} />} />;
   }
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
   flushSync(() => root.render(<MenuHarness />));
-  flushSync(() => container.querySelector<HTMLButtonElement>('button[aria-label="Send options"]')!.click());
+  flushSync(() => openMore(container)!.click());
 
   const box = document.querySelector<HTMLButtonElement>('[role="menuitemcheckbox"]')!;
   expect(box).not.toBeNull();
@@ -750,7 +662,7 @@ test("the send control takes its glyph from sendIcon, and the input box carries 
     const composer = useComposer({ initialText: () => "", persistText: () => {}, submit: () => {} });
     return <ComposerBar composer={composer} placeholder="Prompt" textareaAriaLabel="Prompt"
       imageAriaLabel="Attach" leftSlot={null} sendLabelIdle="Send" sendLabelRecording="Stop"
-      sendIdleClassName="bg-accent" sendMenuLabel="Send options" mode={mode}
+      mode={mode}
       sendIcon={mode === "context" ? CustomGlyph : undefined} />;
   }
   for (const mobile of [false, true]) {
@@ -761,12 +673,10 @@ test("the send control takes its glyph from sendIcon, and the input box carries 
     flushSync(() => root.render(<ModeHarness />));
     expect(container.querySelector("[data-composer-mode]")).toBeNull();
     expect(container.querySelector('[data-glyph="custom"]')).toBeNull();
-    expect(container.querySelector("[data-composer-send]")!.hasAttribute("data-composer-send-tone")).toBe(false);
     flushSync(() => root.render(<ModeHarness mode="context" />));
-    expect(container.querySelector("[data-composer-send]")!.getAttribute("data-composer-send-tone")).toBe("info");
+    expect(container.querySelector('[data-testid="composer-input-unit"]')!.getAttribute("data-mode")).toBe("context");
     const box = container.querySelector("[data-composer-mode]")!;
     expect(box.getAttribute("data-composer-mode")).toBe("context");
-    expect(box.className).toContain("border-dashed");
     expect(container.querySelector('[data-glyph="custom"]')).not.toBeNull();
     flushSync(() => root.unmount());
     container.remove();

@@ -163,7 +163,7 @@ async function mount(text: string): Promise<{ button: HTMLButtonElement; root: R
 /** The Speak control inside the feed markup that carries the rendered answer. */
 async function mountInFeed(text: string): Promise<{ button: HTMLButtonElement; root: Root; host: HTMLDivElement; body: HTMLElement }> {
   const host = document.createElement("div");
-  host.setAttribute("data-feed-kind", "prose");
+  host.setAttribute("data-feed-kind", "answer");
   document.body.append(host);
   const controls = document.createElement("div");
   controls.setAttribute("data-tts-message", "");

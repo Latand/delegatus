@@ -346,7 +346,7 @@ test("the desktop pill's face carries the waiting pick, and drops it once the pi
   expect(host.querySelector("[data-runtime-pill-next-account]")).toBeNull();
   act(() => { setPickedAccount("conversation_intent", "acct-b"); });
   expect(host.querySelector("[data-runtime-pill-next-account]")!.textContent).toBe("→ Account B");
-  expect(host.querySelector("[data-runtime-pill-next-account]")!.className).toContain("text-accent");
+  expect(host.querySelector("[data-runtime-pill-next-account]")!.className).toContain("fld-next");
   expect(pill().getAttribute("aria-label")).toContain("runs on Account A · next on Account B");
   act(() => { setPickedAccount("conversation_intent", null); });
   expect(host.querySelector("[data-runtime-pill-next-account]")).toBeNull();
