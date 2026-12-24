@@ -1128,9 +1128,11 @@ test("seat agenda worker returns operator forms beside routed asks with source f
 test("task form currency survives the real board summary and notice builders", async () => {
   const { prototypeTask } = await import("@/lib/voiceCompanion/prototypeRead.fixture");
   const { withPrototypeReviewSummaries, prototypeReviewNotices } = await import("@/lib/prototypeReview/read");
-  const { filesReadSummary } = await import("@/lib/filesReadSummary");
+  const { boardSummaryLanes } = await import("@/lib/boardSummary");
   const { seatTickFormPage } = await import("@/lib/monitor/seatTickForms");
   const { emptySeatTickState } = await import("@/lib/monitor/types");
+  const { DEFAULT_SEAT_TICK_POLICY, SEAT_TICK_WAKE_INTERVAL_MS } = await import("@/lib/monitor/seatTick");
+  const { defaultSeatTickSettings, effectiveSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
   const { seatAgendaInWorker } = await import("./filesResponseWorker");
   const state = scratchState();
   const task = prototypeTask("task-summary-form", "project-a");
@@ -1142,13 +1144,14 @@ test("task form currency survives the real board summary and notice builders", a
     stages: [{ id: "design", kind: "run", next: null }], runs: [{ stageId: "design", attempts: [attempt] }],
     taskIds: [task.id], createdAt: attempt.startedAt, closedAt: attempt.completedAt };
   const now = Date.parse("2026-10-10T12:05:01.000Z");
-  const body = { files: [], ...filesReadSummary([], [lane as import("@/lib/pipelines/types").Pipeline]),
+  const body = { files: [], ...boardSummaryLanes([], [lane as import("@/lib/pipelines/types").Pipeline]),
     tasks: withPrototypeReviewSummaries([task], new Map(), now), prototypeReviewNotices: prototypeReviewNotices([task], now) };
   expect(body.tasks[0]).not.toHaveProperty("prototypeReviews");
   const wakeLine = (decisionForms: Awaited<ReturnType<typeof seatAgendaInWorker>>["forms"]) => seatTickFormPage({
     project: task.project, now, decisionForms, state: emptySeatTickState(), seat: null, pipelines: [], tasks: [],
     events: [], pullRequests: [], pullRequestsUnavailable: null, signals: [], ownLanes: [], children: [], childrenUnavailable: null,
-    changeFingerprint: "fixture",
+    changeFingerprint: "fixture", policy: DEFAULT_SEAT_TICK_POLICY,
+    settings: effectiveSeatTickSettings(defaultSeatTickSettings(task.project), now, SEAT_TICK_WAKE_INTERVAL_MS),
   })?.rows[0]?.line;
   try {
     const result = await seatAgendaInWorker(JSON.stringify(body), "project-a", now / 1000, runtimeFor(state));
@@ -1157,13 +1160,13 @@ test("task form currency survives the real board summary and notice builders", a
 
     const later = { ...attempt, n: 2, startedAt: "2026-10-10T12:01:00.000Z", completedAt: "2026-10-10T12:02:00.000Z" };
     lane.runs[0]!.attempts.push({ ...later, historical: true });
-    const retained = { ...body, ...filesReadSummary([], [lane as import("@/lib/pipelines/types").Pipeline]) };
+    const retained = { ...body, ...boardSummaryLanes([], [lane as import("@/lib/pipelines/types").Pipeline]) };
     const history = await seatAgendaInWorker(JSON.stringify(retained), "project-a", now / 1000, runtimeFor(state));
     expect(wakeLine(history.forms)).toContain("| current |");
 
     lane.runs[0]!.attempts.push({ ...later, n: 3, startedAt: "2026-10-10T12:03:00.000Z", completedAt: "2026-10-10T12:04:00.000Z" });
     lane.closedAt = lane.runs[0]!.attempts[2]!.completedAt;
-    const retried = { ...body, ...filesReadSummary([], [lane as import("@/lib/pipelines/types").Pipeline]) };
+    const retried = { ...body, ...boardSummaryLanes([], [lane as import("@/lib/pipelines/types").Pipeline]) };
     const moved = await seatAgendaInWorker(JSON.stringify(retried), "project-a", now / 1000, runtimeFor(state));
     expect(moved.forms.rows[0]).toMatchObject({ stale: true, subject: { reviewId: round.id },
       evidence: [{ code: "lane-moved-past", stale: true }] });
@@ -1172,7 +1175,7 @@ test("task form currency survives the real board summary and notice builders", a
     round.source.attempt = 1;
     lane.runs[0]!.attempts[2] = { ...later, n: 3, startedAt: round.createdAt };
     const readRound = (publishing = lane) => seatAgendaInWorker(JSON.stringify({
-      ...body, ...filesReadSummary([], [publishing as import("@/lib/pipelines/types").Pipeline]),
+      ...body, ...boardSummaryLanes([], [publishing as import("@/lib/pipelines/types").Pipeline]),
       tasks: withPrototypeReviewSummaries([task], new Map(), now), prototypeReviewNotices: prototypeReviewNotices([task], now),
     }), task.project, now / 1000, runtimeFor(state));
     const tied = await readRound();
@@ -1196,8 +1199,9 @@ test("task form currency survives the real board summary and notice builders", a
       comment: "Use the compact layout", at: decisionAt, decidedBy: { kind: "operator" }, delivery,
     };
     const expectDeliveryPending = async () => {
+      // The operator owes nothing here, so the count is zero while the row and its warning stay.
       const failed = await readRound();
-      expect(failed.forms).toMatchObject({ count: 1, rows: [{
+      expect(failed.forms).toMatchObject({ count: 0, rows: [{
         id: `prototype-delivery:${round.id}`, stale: false, subject: { reviewId: round.id },
         evidence: [{ code: "undelivered", stale: false }],
       }] });

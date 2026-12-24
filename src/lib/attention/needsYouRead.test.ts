@@ -380,7 +380,7 @@ test.each([
   const run = publishing.runs.find(run => run.stageId === testCase.stageId)!;
   run.attempts.push({
     ...stageAttempt(2, 300),
-    activatedBy: "activation" in testCase ? { stageId: testCase.activation, attempt: 1, edge: "fail" } : null,
+    activatedBy: testCase.activation ? { stageId: testCase.activation, attempt: 1, edge: "fail" } : null,
     ...("historical" in testCase ? { historical: true } : {}),
     ...("reserved" in testCase ? { state: "pending" as const, startedAt: null, completedAt: null, verdict: null } : {}),
   });
@@ -411,14 +411,15 @@ test("the scoped read and board report keep delivery attention through a retry a
     const panel = () => readNeedsYou(task.project, { kinds: ["prototype"] }, "panel", input.readers);
     const report = () => readNeedsYou(task.project, {}, "stale-first", input.readers);
     const expectDeliveryAttention = async () => {
+      // A saved answer waits on nobody, so its row counts in rowCount alone.
       const scoped = await panel();
       const boardReport = await report();
-      expect(scoped).toMatchObject({ count: 1, staleCount: 0, rows: [{
+      expect(scoped).toMatchObject({ count: 0, rowCount: 1, staleCount: 0, rows: [{
         id: "prototype-delivery:round-a", since: decisionAt, stale: false, subject: { reviewId: round.id },
         target: { kind: "prototype", taskId: task.id, reviewId: round.id },
         evidence: [expect.stringMatching(/^undelivered:/)],
       }] });
-      expect(boardReport).toMatchObject({ count: 1, staleCount: 0, rows: scoped.rows });
+      expect(boardReport).toMatchObject({ count: 0, rowCount: 1, staleCount: 0, rows: scoped.rows });
     };
     await expectDeliveryAttention();
     task.prototypeReviews!.push({
