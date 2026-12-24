@@ -336,7 +336,7 @@ async function mergerLane() {
 /** The batch squashes the reviewed head onto main and closes the original
  * with its landing receipt; `batch` is the batch PR the forge reports. */
 async function landThroughBatch(f: Awaited<ReturnType<typeof mergerLane>>, batch: Record<string, unknown> = {},
-  receipt = true) {
+  receipt = true, author = "example") {
   await f.git(f.repo, "merge", "--squash", f.head);
   await f.git(f.repo, "commit", "-m", "Batch landing");
   await f.git(f.repo, "push", "origin", "main");
@@ -347,7 +347,7 @@ async function landThroughBatch(f: Awaited<ReturnType<typeof mergerLane>>, batch
     if (args[0] === "api" && args[1]?.startsWith("repos/example/widgets/issues/17/comments")) {
       reads.push("comments");
       return ok(receipt ? `${JSON.stringify({ body: `Landed on main as ${landing} through #${BATCH}. https://github.com/example/widgets/pull/${BATCH}`,
-        author_association: "MEMBER" })}\n` : "");
+        author })}\n` : "");
     }
     if (args[0] === "pr" && args[1] === "view" && args[2] === String(BATCH)) {
       reads.push("batch");
@@ -390,6 +390,7 @@ test("a terminal stage completes its lane after a merge batch landed and closed 
 
 test.each([
   ["a closed PR without a landing receipt", { receipt: false }, "state (expected OPEN, received CLOSED)"],
+  ["a closed PR whose receipt is not the repository owner's", { author: "someone-else" }, "state (expected OPEN, received CLOSED)"],
   ["a closed PR whose batch never merged", { batch: { state: "OPEN", mergeCommit: null } }, "state (expected OPEN, received CLOSED)"],
   ["a closed PR whose batch targets another base", { batch: { baseRefName: "release" } }, "state (expected OPEN, received CLOSED)"],
   ["a closed PR whose landing cannot be read", { unreadable: true }, "received CLOSED); its merge-batch landing could not be verified"],
@@ -399,7 +400,7 @@ test.each([
   try {
     if ("mergedAt" in shape) f.setRowPatch({ state: "MERGED", headRefOid: f.base });
     else {
-      await landThroughBatch(f, "batch" in shape ? shape.batch : {}, !("receipt" in shape));
+      await landThroughBatch(f, "batch" in shape ? shape.batch : {}, !("receipt" in shape), "author" in shape ? shape.author : undefined);
       if ("unreadable" in shape) f.setForge(async () => undefined);
     }
     const p = await f.finish("Merged the delivery pull request.", 2);
