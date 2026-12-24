@@ -30,7 +30,7 @@ const LATE: Record<string, readonly string[]> = {
   conversation: [
     "src/components/LogFeed.tsx",
     "src/components/feed/parse.ts",
-    "src/components/feed/FeedItem.tsx",
+    "src/components/feed/timeline/Timeline.tsx",
     "src/components/ConversationComposer.tsx",
     "src/components/RuntimePill.tsx",
     "src/components/conversation/OutboxBubbles.tsx",

@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 
 import { useLocale, type MessageKey } from "@/lib/i18n";
 
+import { TimelineBox } from "./feed/timeline/surface";
 import { kanbanColumnTracks, kanbanLayoutModeBeside, type KanbanLayoutMode } from "./kanban/kanbanLayout";
 import { useKanbanSeat } from "./kanban/kanbanSeatStore";
 
@@ -280,29 +281,36 @@ export function KanbanSkeleton({ project = null, overview = false }: { project?:
 }
 
 /**
- * A conversation feed with nothing cached yet, bottom-anchored like the feed:
- * from the bottom up, an assistant block of three lines, the operator's bubble
- * on the right, and one more assistant block. The bar and the composer around
- * it are the real ones.
+ * A conversation feed with nothing cached yet, bottom-anchored like the feed
+ * and drawn on its line (timeline.css): from the bottom up, an answer of three
+ * lines beside its picture, the operator's own message as the full-width block,
+ * and one more answer. The bar and the composer around it are the real ones.
  */
 export function FeedSkeleton({ className = "", latestOnly = false }: { className?: string; latestOnly?: boolean }) {
   const { t } = useLocale();
-  const block = (key: string, widths: string[]) => (
-    <div key={key} aria-hidden className="flex flex-col gap-2">
-      {widths.map((width, index) => <Bar key={index} width={width} height={11} />)}
+  const answer = (key: string, widths: string[]) => (
+    <div key={key} aria-hidden data-skeleton-answer="" className="tl-point">
+      <span className="tl-node"><span className={`h-5 w-5 !rounded-full ${SKELETON_BAR}`} /></span>
+      <div className="tl-body flex flex-col gap-2 pb-3 pt-2.5">
+        {widths.map((width, index) => <Bar key={index} width={width} height={11} />)}
+      </div>
     </div>
   );
   return (
-    <Status testId="feed" label={t("common.loadingCap")} className={`flex min-h-0 flex-1 flex-col justify-end gap-5 overflow-hidden px-4 pb-4 pt-6 ${className}`}>
-      {/* A conversation that is only now starting has no earlier history: just where the first answer will be. */}
-      {latestOnly ? null : block("earlier", ["92%", "84%", "48%"])}
-      {latestOnly ? null : (
-        <div aria-hidden data-skeleton-bubble="" className="ml-auto flex w-[55%] flex-col gap-2 rounded-[12px] bg-card p-3 shadow-1">
-          <Bar width="90%" height={11} />
-          <Bar width="60%" height={11} />
-        </div>
-      )}
-      {block("latest", ["100%", "100%", "60%"])}
+    <Status testId="feed" label={t("common.loadingCap")} className={`flex min-h-0 flex-1 flex-col justify-end overflow-hidden pb-4 pt-6 ${className}`}>
+      <TimelineBox>
+        {/* A conversation that is only now starting has no earlier history: just where the first answer will be. */}
+        {latestOnly ? null : answer("earlier", ["92%", "84%", "48%"])}
+        {latestOnly ? null : (
+          <div aria-hidden className="tl-own-root">
+            <div data-skeleton-bubble="" className="tl-own flex flex-col gap-2 !py-3 !pr-3">
+              <Bar width="90%" height={11} />
+              <Bar width="60%" height={11} />
+            </div>
+          </div>
+        )}
+        {answer("latest", ["100%", "100%", "60%"])}
+      </TimelineBox>
     </Status>
   );
 }

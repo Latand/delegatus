@@ -23,13 +23,15 @@ function DueChip({ draft }: { draft: UseTaskDraftReturn }) {
   return (
     <span data-task-due={dueAt ? "picked" : "default"} className="inline-flex items-center gap-1">
       <label
-        className={`relative inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full font-semibold ${
-          isMobile ? "min-h-11 px-3 text-[12px]" : "px-1.5 py-1 text-[9.5px]"
-        } ${dueAt ? (overdue ? "bg-danger-soft text-danger" : "bg-sunken text-secondary") : "border border-muted bg-sunken text-secondary hover:text-accent"}`}
+        /* On the phone it is one of the field's 44 px tools, which draw no box of their own. */
+        className={`relative inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-semibold ${overdue ? "text-danger" : "text-secondary"} ${
+          isMobile ? "min-h-11 px-1 text-[12px]"
+            : `rounded-full px-1.5 py-1 text-[9.5px] ${overdue ? "bg-danger-soft" : "bg-sunken"} ${dueAt ? "" : "border border-muted hover:text-accent"}`
+        }`}
         title={t(dueAt ? "tasks.dueTitle" : "tasks.defaultDueTitle", { zone: shownZone })}
       >
         <CalendarClock className={isMobile ? "h-4 w-4" : "h-3 w-3"} aria-hidden />
-        {dueAt ? null : <span data-task-due-default>{t("tasks.defaultDueWord")} ·</span>}
+        {dueAt ? null : <span data-task-due-default className="max-[359px]:sr-only">{t("tasks.defaultDueWord")} ·</span>}
         <span>{formatDue(shownAt, shownZone, getLocale())}</span>
         <input
           type="datetime-local"
@@ -177,7 +179,6 @@ export function TaskComposer({
         imageAriaLabel={t("composer.addImages")}
         sendLabelIdle={createLabel}
         sendLabelRecording={t("composer.stopAndSend")}
-        sendIdleClassName="border-accent bg-accent hover:opacity-90"
         onAttachFiles={(files) => void draft.addFiles(files)}
         leftSlot={
           <span className="flex min-w-0 items-center gap-1">

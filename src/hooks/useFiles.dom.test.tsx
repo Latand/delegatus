@@ -4,8 +4,8 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 
 import { FLOWS_CHANGED_EVENT } from "@/components/flows/flowModel";
-import { Sparkle } from "@/components/icons";
-import { TurnStatusBar } from "@/components/TurnStatusBar";
+import { LivePoint } from "@/components/feed/timeline/LivePoint";
+import { turnIsRunning } from "@/components/turnDuration";
 import { chatState } from "@/components/mobile/mobileChatState";
 import type { FileEntry } from "@/lib/types";
 import { turnStateFromRecords } from "@/lib/scanner/activity";
@@ -83,7 +83,7 @@ function TurnStatusProbe({ now, pinnedPath }: { now: number; pinnedPath?: string
       <span data-phone-state>{chatState(file)}</span>
       <span data-card-status>{[...board.working, ...board.waiting, ...board.recent, ...board.older]
         .find((item) => item.file.path === file.path)?.statusLine}</span>
-      <TurnStatusBar file={file} workingLabel="working…" workingIcon={Sparkle} />
+      <LivePoint file={file} running={turnIsRunning(file)} step={{ call: null, doing: "working", since: null }} ended={null} />
     </section>)}
   </>;
 }

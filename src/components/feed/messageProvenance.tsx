@@ -25,7 +25,7 @@ import { useStructuredUserProvenance } from "./structuredUserProvenance";
  * Codex structured rows carry marker provenance; a receipt still takes
  * precedence when the delivered text itself begins with a marker.
  *
- * The lookup travels by context so every FeedItem — focused pane, compact
+ * The lookup travels by context so every feed row — focused pane, compact
  * canvas pane — reads the same resolution without threading a prop through
  * the row tree. A surface that mounts no provider (demo renderer, tests) gets
  * the empty lookup and keeps today's rendering.

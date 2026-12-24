@@ -13,6 +13,7 @@ import {
 } from "@/components/draft/AgentLaunchControls";
 import { DraftRuntimePill, FeedMessageRow } from "@/components/onDemand/conversation";
 import { offeredEngines, useIsMember, useMemberLaunchCatalog, useProjectAccounts } from "@/components/team/projectAccountsClient";
+import { TimelineBox } from "@/components/feed/timeline/surface";
 import { FeedSkeleton, SKELETON_BAR } from "@/components/skeletons";
 import { Select } from "@/components/ui/Select";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -393,10 +394,10 @@ function OpeningFeed({ text, images, at, status, phone }: { text: string; images
           <span className={`h-2.5 w-1/4 ${SKELETON_BAR}`} />
         </div>
       )}
-      <div data-draft-opening="" className={`draft-opening flex min-h-0 flex-1 flex-col gap-3 overflow-hidden ${phone ? "pt-1" : ""}`}>
-        <FeedMessageRow entry={images ? { id: "draft-opening", text, images, at, state: "delivering" } : null} canonical={{ text }} />
-        <FeedSkeleton latestOnly className="!flex-none !justify-start !px-0 !pb-1 !pt-0" />
-        {status}
+      <div data-draft-opening="" className={`draft-opening -mx-3 flex min-h-0 flex-1 flex-col gap-3 overflow-hidden ${phone ? "pt-1" : ""}`}>
+        <TimelineBox className="shrink-0"><FeedMessageRow entry={images ? { id: "draft-opening", text, images, at, state: "delivering" } : null} canonical={{ text, at }} /></TimelineBox>
+        <FeedSkeleton latestOnly className="!flex-none !justify-start !pb-1 !pt-0" />
+        {status ? <div className="px-3">{status}</div> : null}
       </div>
     </>
   );
@@ -957,7 +958,6 @@ export function DraftAgentPane({
           imageAriaLabel={t("draft.addImages")}
           sendLabelIdle={t("composer.launchAgent")}
           sendLabelRecording={t("draft.stopAndLaunch")}
-          sendIdleClassName="border-accent bg-accent hover:opacity-90"
           imageDisabled={spawnImagesDisabled}
           imageDisabledReason={spawnImagesReason}
           sendDisabledReason={blockedReason}

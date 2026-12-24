@@ -1,5 +1,10 @@
 # Codex MCP calls in the conversation feed: build brief
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 Base: `main` at 03730853 (2026-10-31 13:29 +02:00). Every `file:line` below is at that revision.
 
 ## Originating requirement

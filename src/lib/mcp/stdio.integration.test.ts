@@ -21,7 +21,7 @@ import { defaultRegistrySqliteFilename } from "@/lib/agent/registryBackendIdenti
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { createFeedSession } from "@/components/feed/parse";
-import { FeedItem } from "@/components/feed/FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, provenanceLookupFor } from "@/components/feed/messageProvenance";
 import { heldDeliveryOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import { ownExternalFixtureChild, ownFixtureChild, reapFixtureChildren } from "./ownedFixtureChildren";
@@ -896,17 +896,17 @@ test("send: acceptance, lost response, original-key recovery — one recipient d
       payload: { type: "message", role: "user", content: [{ type: "input_text", text: recipientEffect.text }] } });
     fs.appendFileSync(fixture.recipient.transcriptPath, `${operatorLine}\n${deliveredLine}\n`);
     const feed = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" })
-      .feed(fs.readFileSync(fixture.recipient.transcriptPath, "utf8").split("\n").filter(Boolean), 0, false).items;
+      .feed(fs.readFileSync(fixture.recipient.transcriptPath, "utf8").split("\n").filter(Boolean), 0).items;
     const lookup = provenanceLookupFor({ occurrences: occurrence }, feed.map((entry) => entry.item));
     const html = renderToStaticMarkup(React.createElement(MessageProvenanceProvider, { value: lookup },
-      React.createElement(FeedItem, { item: feed.at(-1)!.item })));
+      React.createElement(TimelineItem, { item: feed.at(-1)!.item })));
     expect(html).toContain("data-agent-author");
     expect(html).toContain(`#c=${fixture.caller.conversationId}`);
     expect(html).not.toContain("data-user-bubble");
     const operatorItem = feed.find((entry) => entry.item.kind === "user" && entry.item.text === "Please check the last review result.")?.item;
     expect(operatorItem).toBeDefined();
     const operatorHtml = renderToStaticMarkup(React.createElement(MessageProvenanceProvider, { value: lookup },
-      React.createElement(FeedItem, { item: operatorItem! })));
+      React.createElement(TimelineItem, { item: operatorItem! })));
     expect(operatorHtml).toContain("data-user-bubble");
     expect(operatorHtml).not.toContain("data-agent-author");
 

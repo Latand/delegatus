@@ -525,7 +525,7 @@ describe("the full-screen viewer", () => {
   const place = () => lightbox()?.querySelector("[data-lightbox-position]")?.textContent ?? null;
   const caption = () => lightbox()?.querySelector("[data-lightbox-caption]")?.textContent ?? null;
   const visible = () => [...lightbox()!.querySelectorAll<HTMLImageElement>("img")].filter((image) => !image.hidden);
-  const scale = () => lightbox()!.querySelector(`button[aria-label="Reset zoom"]`)!.textContent;
+  const scale = () => /scale\(([\d.]+)\)/.exec(visible()[0]!.style.transform)![1];
   const press = (selector: string) => act(async () => { document.querySelector<HTMLElement>(selector)!.click(); });
   const key = (name: string) => act(async () => { dom.document.body.dispatchEvent(new dom.KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true })); });
 
@@ -589,15 +589,15 @@ describe("the full-screen viewer", () => {
     await act(async () => { side("after").click(); });
     expect(visible().map((image) => image.getAttribute("src"))).toEqual(["/media/c.png"]);
     expect(caption()).toContain("Board · Changed");
-    await act(async () => { lightbox()!.querySelector<HTMLElement>(`button[aria-label="Zoom in"]`)!.click(); });
-    expect(scale()).toBe("140%");
+    await key("+");
+    expect(scale()).toBe("1.4");
     await act(async () => { side("before").click(); });
     expect(visible().map((image) => image.getAttribute("src"))).toEqual(["/media/o.png"]);
-    expect(scale()).toBe("140%");
+    expect(scale()).toBe("1.4");
     expect(lightbox()).not.toBeNull();
     await key("ArrowRight");
     expect(place()).toBe("2 / 3");
-    expect(scale()).toBe("100%");
+    expect(scale()).toBe("1");
     expect(lightbox()!.querySelector("[data-lightbox-compare]")).toBeNull();
 
   });

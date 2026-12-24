@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-import { cardComposerBudget, KEYBOARD_TRANSCRIPT_FLOOR_SHARE, keyboardInset, seatComposerBudget, TRANSCRIPT_FLOOR_SHARE } from "@/lib/composerScroll";
+import { cardComposerBudget, seatComposerBudget } from "@/lib/composerScroll";
 
 /** The box a composer's budget is a share of: the conversation it is laid out
     in. The card composer's own `max-height` is written as a percentage, so the
@@ -42,30 +42,28 @@ function readableFeed(transcript: HTMLElement): HTMLElement | null {
     scrollport. A row the feed holds under it (the turn's status line) never
     yields either, so it comes out of the composer's share with the others.
 
-    While the on-screen keyboard is up the transcript keeps a smaller floor
-    (`KEYBOARD_TRANSCRIPT_FLOOR_SHARE`), because the box is then only the strip
-    above the keyboard and the field is what the operator is writing in.
+    The phone's composer has its own rule while the operator writes
+    (`phoneField`), so the column and its rows are returned beside the budget.
 
     Null where the box holds no transcript to keep a floor for: the card's
     share of the whole box applies there, from its height alone. */
-function composerBudget(box: HTMLElement, form: HTMLElement, transcript: HTMLElement | null): number | null {
-  if (!transcript) return null;
+interface Measured { budget: number | null; column: number; rows: number }
+function composerBudget(box: HTMLElement, form: HTMLElement, transcript: HTMLElement | null): Measured {
+  if (!transcript) return { budget: null, column: 0, rows: 0 };
   const top = box.getBoundingClientRect().top;
   const feed = transcript.getBoundingClientRect();
   const body = box.clientHeight - Math.max(0, feed.top - top);
   const readable = readableFeed(transcript)?.getBoundingClientRect().height ?? feed.height;
   const rows = body - readable - form.getBoundingClientRect().height;
   const surface = box.closest<HTMLElement>("[data-composer-grows]");
-  if (!surface) {
-    const keyboardUp = keyboardInset(window.innerHeight, window.visualViewport) > 0;
-    return Math.floor(cardComposerBudget(body, rows, keyboardUp ? KEYBOARD_TRANSCRIPT_FLOOR_SHARE : TRANSCRIPT_FLOOR_SHARE));
-  }
+  const measured = { column: Math.floor(body), rows: Math.max(0, Math.round(rows)) };
+  if (!surface) return { ...measured, budget: Math.floor(cardComposerBudget(body, rows)) };
   const limit = parseFloat(getComputedStyle(surface).maxHeight);
-  return Math.floor(seatComposerBudget({
+  return { ...measured, budget: Math.floor(seatComposerBudget({
     boxHeight: body,
     room: Number.isFinite(limit) ? limit - surface.getBoundingClientRect().height : 0,
     rows,
-  }));
+  })) };
 }
 
 /** Measure the conversation box a composer form sits in, live.
@@ -77,14 +75,15 @@ function composerBudget(box: HTMLElement, form: HTMLElement, transcript: HTMLEle
     reshuffles, a dock hand-over, a dormant view coming back — re-measures the
     box it landed in.
 
-    `budget` is what the form may take so the transcript keeps its floor:
+    `column` is the transcript and the composer together with the `rows` between
+    them. `budget` is what the form may take so the transcript keeps its floor:
     measured from the box's own rows, and null where the box holds no
     transcript, whose budget is then a share of `height`. The window is read
     again on resize, because the room a seat of a fixed height may grow into
     is a share of the window. */
-export function useComposerBox(active: boolean): { ref: (node: HTMLFormElement | null) => void; height: number; budget: number | null } {
+export function useComposerBox(active: boolean): { ref: (node: HTMLFormElement | null) => void; height: number } & Measured {
   const [form, setForm] = useState<HTMLElement | null>(null);
-  const [measured, setMeasured] = useState<{ height: number; budget: number | null }>({ height: 0, budget: null });
+  const [measured, setMeasured] = useState<{ height: number } & Measured>({ height: 0, budget: null, column: 0, rows: 0 });
   const ref = useCallback((node: HTMLFormElement | null) => { setForm(node); }, []);
   useEffect(() => {
     if (!active || !form || typeof ResizeObserver === "undefined") return;
@@ -99,15 +98,16 @@ export function useComposerBox(active: boolean): { ref: (node: HTMLFormElement |
     const read = () => {
       const transcript = box.querySelector<HTMLElement>("[data-composer-yields]");
       const feed = transcript ? readableFeed(transcript) : null;
-      const next = [transcript, feed].filter((element): element is HTMLElement => element !== null);
-      if (next.length !== watched.length || next.some((element, index) => element !== watched[index])) {
+      const parts = [transcript, feed].filter((element): element is HTMLElement => element !== null);
+      if (parts.length !== watched.length || parts.some((element, index) => element !== watched[index])) {
         for (const element of watched) observer.unobserve(element);
-        for (const element of next) observer.observe(element);
-        watched = next;
+        for (const element of parts) observer.observe(element);
+        watched = parts;
       }
       const height = box.clientHeight;
-      const budget = composerBudget(box, form, transcript);
-      setMeasured((previous) => (previous.height === height && previous.budget === budget ? previous : { height, budget }));
+      const next = { height, ...composerBudget(box, form, transcript) };
+      setMeasured((previous) => (previous.height === next.height && previous.budget === next.budget
+        && previous.column === next.column && previous.rows === next.rows ? previous : next));
     };
     observer.observe(box);
     read();
@@ -122,5 +122,5 @@ export function useComposerBox(active: boolean): { ref: (node: HTMLFormElement |
       visual?.removeEventListener("resize", read);
     };
   }, [active, form]);
-  return { ref, height: measured.height, budget: measured.budget };
+  return { ref, ...measured };
 }

@@ -69,6 +69,7 @@ test.each([
       version: "1.0.0",
       gitHead: originalRevision,
       private: true,
+      scripts: { "build:diagram-frame": "exit 0" },
     }, null, 2) + "\n";
     writeFileSync(manifest, original);
 
@@ -85,7 +86,7 @@ test.each([
 function expectBuildHeap(nodeOptions: string | undefined, retainedOptions: string | undefined, heap: number) {
   const root = mkdtempSync(join(tmpdir(), "llv-prepack-"));
   try {
-    writeFileSync(join(root, "package.json"), "{}\n");
+    writeFileSync(join(root, "package.json"), '{ "scripts": { "build:diagram-frame": "exit 0" } }\n');
     runPrepackWithFailingNext(root, { nodeOptions });
 
     const buildOptions = readFileSync(join(root, "build-node-options"), "utf8");
