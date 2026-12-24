@@ -32,10 +32,11 @@ function validReset(window: LimitWindow): boolean {
   return window.resetsAt === null || (Number.isSafeInteger(window.resetsAt) && window.resetsAt >= 0 && window.resetsAt <= 8.64e12);
 }
 
-/** A successor needs verified headroom in both general windows and any
- * reported model-specific window. */
+/** A successor needs a verified weekly window. The provider leaves the session
+ * window out while no session runs, so an absent one is no gap; every window it
+ * did report, the model-specific one included, must be live, fresh and valid. */
 export function seatQuotaUsedPercent(sample: DurableQuotaObservation | undefined, now: number, model?: string | null): number | null {
-  if (!sample?.limits?.session || !sample.limits.weekly || !liveFreshObservation(sample, now)) return null;
+  if (!sample?.limits?.weekly || !liveFreshObservation(sample, now)) return null;
   const observedAt = Date.parse(sample.observedAt);
   const windows = gatingWindows(sample.engine, sample.limits, model).flatMap(({ value }) => value ? [value] : []);
   if (!windows.length || windows.some(window => {

@@ -872,7 +872,9 @@ After the browser warm-up the production Viewer serves for at least 75 seconds.
 The done sweep, attention reconcile and runtime host's minute maintenance run
 on their production timers. One cold curator read and one HTTP rules-window
 view run during this window. The curator read uses a dedicated source process
-over the same state; the rules view uses the production HTTP route. The report
+over the same state; the rules view uses the production HTTP route and reads
+what the window can open: the levels, every level's rules and the next-pass
+time (`docs/design/role-memory-panel-reads.md`). The report
 keeps their durations and main-loop gaps separately: a long cooperative read can finish without a blocking gap.
 The rules probe includes the first timer tick after the response, capped by
 the serving window, so a fully synchronous request cannot appear to have zero

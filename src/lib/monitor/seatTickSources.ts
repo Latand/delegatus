@@ -574,7 +574,8 @@ export interface SeatTickSources extends SeatOrderPorts {
   recoverQuota?: (project: string, rotate: Parameters<typeof recoverSeatQuotaFromTick>[1],
     reportRotationWait: NonNullable<Parameters<typeof recoverSeatQuotaFromTick>[2]>,
     ports?: Parameters<typeof recoverSeatQuotaFromTick>[3],
-    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4]) => Promise<boolean>;
+    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4],
+    reportWakes?: Parameters<typeof recoverSeatQuotaFromTick>[5]) => Promise<boolean>;
   /** Start a fresh host for a designated seat whose host is gone, without a
       model turn. Absent: the check records the loss and revives nothing. */
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;

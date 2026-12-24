@@ -39,6 +39,7 @@ import { ORPHANED_HOST_REAP } from "@/lib/runtime/hostExit";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { recoverSeatAuthentication, type SeatAuthRecoveryPorts } from "./seatAuthRecovery";
 import { openSeatAuthIncident } from "./seatAuthIncident";
+import { reconcileSeatWakeStop, seatAuthRefusal, seatWakesAnswered, seatWakeStopDue } from "./seatWakeStop";
 import { curationForSweep, productionCurationController, type CurationController } from "@/lib/memory/curation/run";
 import { machinePass } from "@/lib/memory/curation/store";
 import { productionBoardMaintenanceController, type BoardMaintenanceController } from "@/lib/boardMaintenance/run";
@@ -110,6 +111,8 @@ import {
 } from "./seatTickRefusal";
 import { SEAT_TICK_RETIRED_WAKE_LIMIT, type SeatTickRefusalRun } from "./types";
 import type {
+  SeatProviderRefusal,
+  SeatWakeEvidence,
   SeatQuotaWaitReason,
   SeatTickCard,
   SeatTickCheckInput,
@@ -2694,9 +2697,12 @@ async function check(
   let quotaHeld = false;
   let quotaDiagnostic: string | null = null;
   let quotaReason: SeatQuotaWaitReason = "capacity";
+  let quotaRefusal: SeatProviderRefusal | null = null;
+  let quotaTurn: Extract<SeatWakeEvidence, { kind: "turn" }> | null = null;
   const quotaIncumbent = sources.recoverQuota ? sources.seatFor(canonical).active : null;
   try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical, quotaSeatRotation,
-    (detail, reason) => { quotaDiagnostic = detail; quotaReason = reason; }, undefined, reconcileQuotaPendingRotation); }
+    (detail, reason) => { quotaDiagnostic = detail; quotaReason = reason; }, undefined, reconcileQuotaPendingRotation,
+    evidence => { if (evidence.kind === "refused") quotaRefusal = evidence.refusal; else quotaTurn = evidence; }); }
   catch { quotaHeld = true; quotaReason = "evidence"; quotaDiagnostic = "control or capacity evidence unavailable; sends remain fenced"; }
   if (!quotaHeld) await responseRecovery?.();
 
@@ -2886,6 +2892,26 @@ async function check(
     writeState(canonical, { ...readState(canonical), quotaAlarmPending: false });
     return true;
   };
+  /* Legatus and the operator learn once that a refusal stopped the wakes, and
+     once that the account answered or changed. A seat replaced in this check
+     has not stopped. */
+  const tellWakeStop = async () => {
+    const active = sources.seatFor(canonical).active;
+    if (!active?.conversationId || activeDrain()) return;
+    try {
+      const { wakeStop: stop } = readState(canonical);
+      const now = sources.now();
+      const refusal = quotaHeld && active.seatEpoch === quotaIncumbent?.seatEpoch ? quotaRefusal : null;
+      await reconcileSeatWakeStop({ project: canonical, now, stop,
+        refusal: refusal && seatWakeStopDue(refusal, quotaReason, now) ? refusal : null,
+        resumed: !quotaHeld && !!stop && !!quotaTurn && seatWakesAnswered(stop, quotaTurn),
+        save: stop => seatTickMutation("seat wake stop", () => writeState(canonical, { ...readState(canonical), wakeStop: stop })),
+        telegram: dependencies.seatAuth?.telegram });
+    } catch (error) {
+      assertSeatTickWork();
+      console.error("[seat wakes] notice deferred", error instanceof Error ? error.name : "unknown");
+    }
+  };
   if (quotaHeld) {
     const quota = readSeatQuotaObligation(canonical);
     const active = sources.seatFor(canonical).active;
@@ -2908,8 +2934,13 @@ async function check(
     const record: SeatTickRunRecord = { schemaVersion: 1, at, project: canonical,
       seatEpoch: active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
       deferred: 0, eventsThrough: settled.eventsThrough ?? 0, delivery: null, detail };
+    await tellWakeStop();
     await askRetired();
     appendRecord(record); return record;
+  }
+  if (settled.wakeStop) {
+    await tellWakeStop();
+    settled = { ...settled, wakeStop: readState(canonical).wakeStop };
   }
   if (sources.recoverQuota && !legatus && readState(canonical).quotaAlarmPending !== false) {
     await seatTickMutation("quota card", () => quotaCard(false, "", new Date(sources.now()).toISOString()));
@@ -2974,6 +3005,23 @@ async function check(
   // Outcomes are visible even when the seat needs no wake or operator answer.
   if (!legatus && !priorityInput) await sources.recordRuleReports?.(input.project, new Date(input.now).toISOString());
   const authDetail = await recoverSeatAuthentication(input, sources, readState, writeState, ensureCard, dependencies.seatAuth ?? {});
+  /* The operator has the sign-in notice; Legatus learns here that the incident
+     stopped the wakes, and that it ended. */
+  const authRefusal = seatAuthRefusal(input.state.authIncident);
+  if ((authRefusal || input.state.authWakeStop) && !activeDrain()) {
+    try {
+      await reconcileSeatWakeStop({ project: canonical, now: sources.now(), stop: input.state.authWakeStop, refusal: authRefusal, resumed: !authRefusal,
+        save: async stop => {
+          input = { ...input, state: { ...input.state, authWakeStop: stop } };
+          await seatTickMutation("seat sign-in stop", () => writeState(canonical, input.state));
+          // The write advanced the row's revision; later writes start from it.
+          input = { ...input, state: { ...input.state, accounting: readState(canonical).accounting } };
+        } });
+    } catch (error) {
+      assertSeatTickWork();
+      console.error("[seat wakes] sign-in notice deferred", error instanceof Error ? error.name : "unknown");
+    }
+  }
   const autoRotateDetail = priorityInput ? null : await runSeatAutoRotation(input, sources, readState, writeState, ensureCard, deliver, dependencies.seatAutoRotation ?? {});
   input = withAgenda(input);
   const agendaDecision = seatTickDecision(input);
