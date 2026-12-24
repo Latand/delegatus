@@ -118,7 +118,7 @@ export function rankMemory<T extends MemoryDocument>(query: MemoryQuery, documen
     const held = units.filter((_, i) => levels[i]);
     const complete = held.length === units.length;
     const exact = named || (complete && phrase !== null && [text, body].some(part => ` ${words(part).join(" ")} `.includes(phrase)));
-    const share = levels.reduce((sum, level, i) => sum + (level ? weights[i]! : 0), 0) / whole;
+    const share = levels.reduce((sum: number, level, i) => sum + (level ? weights[i]! : 0), 0) / whole;
     if (!exact && !complete && (small || units.length > 2 && share < (held.length > 1 ? RELATED_SHARE : ONE_WORD_SHARE))) return [];
     const match = exact ? "exact" as const : !small && (complete || (held.length > 1 && share >= STRONG_SHARE)) ? "strong" as const : "weak" as const;
     return [{ document, score: levels.reduce((sum: number, level, i) => sum + level * weights[i]!, 0),

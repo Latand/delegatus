@@ -877,7 +877,7 @@ type ScopeReadMetadata = { revision: number; curatedAt: string | null; hasPass: 
  * which passes wrote to it and when each last did. */
 type ScopeHistoryDigest = { revision: number; curatedAt: string | null; stored: boolean;
   /** The row's own kind and active membership, as stored. */
-  kind: unknown; active: unknown[];
+  kind: unknown; active: string[];
   /** Latest entry time of every pass, as Math.max over Date.parse leaves it. */
   passAt: Map<string, number>;
   /** Latest curator entry per pass; `unnamed` holds curator entries without one. */
@@ -936,7 +936,7 @@ function scopeHistoryDigest(scope: string, slot: ReaderSlot = "__llvRoleViewRead
       if (entry.header !== null) {
         const [revision, curatedAt, kind, active, historyRows] = JSON.parse(entry.header) as [number | null, string | null, unknown, unknown, HistoryRows | null];
         digest.stored = true; digest.revision = revision ?? 0; digest.curatedAt = curatedAt; digest.kind = kind; rows = historyRows;
-        if (Array.isArray(active)) { digest.active = active; bytes += JSON.stringify(active).length * 2; }
+        if (Array.isArray(active)) { digest.active = active.filter((id): id is string => typeof id === "string"); bytes += JSON.stringify(digest.active).length * 2; }
       }
       if (entry.entry !== null) note(entry);
     }
