@@ -2,9 +2,8 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
-import path from "node:path";
 import { Database } from "bun:sqlite";
-import { ACTIVE_GATE_PREFIX, CPU_QUEUE_SPACING_MS, cpuAdmissionFile } from "../../src/lib/runtime/cpuAdmission";
+import { ACTIVE_GATE_PREFIX, CPU_QUEUE_SPACING_MS, configuredGateLockDirectory, DEFAULT_GATE_LOCK_DIRECTORY, cpuAdmissionFile } from "../../src/lib/runtime/cpuAdmission";
 import { cpuPressurePolicy, parseCpuPressure } from "../../src/lib/runtime/cpuPressure";
 import type { Env } from "./client";
 
@@ -48,6 +47,7 @@ export function queueReady(file: string, now: number): boolean {
 
 export function localAdmission(env: Env): LocalAdmission | null {
   try {
+    const dir = configuredGateLockDirectory(env.LLV_GATE_LOCK_DIR) ?? DEFAULT_GATE_LOCK_DIRECTORY;
     const policy = cpuPressurePolicy(env);
     const pressure = policy ? parseCpuPressure(fs.readFileSync(env.LLV_GATE_PSI_FILE ?? "/proc/pressure/cpu", "utf8")) : null;
     // Match the wrapper's shell defaults and integer validation.
@@ -55,16 +55,15 @@ export function localAdmission(env: Env): LocalAdmission | null {
     if (!/^[1-9]\d*$/.test(slotSetting) || slotSetting.trim() !== slotSetting) return null;
     const slots = Number(slotSetting);
     if (!Number.isSafeInteger(slots) || slots < 1) return null;
-    const dir = env.LLV_GATE_LOCK_DIR || "/var/tmp";
     // Missing flock or inaccessible locks are unknown, never proof of room.
     let slotReady = false;
     for (let i = 1; i <= slots; i++) {
-      if (spawnSync("flock", ["-n", path.join(dir, `llv-heavy-gate.slot${i}.lock`), "true"], { stdio: "ignore", timeout: 1000 }).status === 0) { slotReady = true; break; }
+      if (spawnSync("flock", ["-n", `${dir}/llv-heavy-gate.slot${i}.lock`, "true"], { stdio: "ignore", timeout: 1000 }).status === 0) { slotReady = true; break; }
     }
     return {
       load: os.loadavg()[0]!, cpus: os.cpus().length,
       pressureReady: !policy || (pressure !== null && pressure < policy.releaseBelow),
-      queueReady: queueReady(cpuAdmissionFile(), Date.now()), slotReady,
+      queueReady: queueReady(cpuAdmissionFile(undefined, env), Date.now()), slotReady,
     };
   } catch { return null; }
 }

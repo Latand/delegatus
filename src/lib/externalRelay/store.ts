@@ -194,7 +194,21 @@ export function runHoldsCapacity(run: RunRecord): boolean {
 }
 type RelayRequestClaim = { requestId: string; leaseId: string; ownerPid: number; ownerIdentity: string; claimedAt: number; terminalAt?: number; completion?: ExternalRelayCompletion };
 export type RelayActionVerification = { deadlineAt: number; reads: number; sent?: true };
-type RelayRequestLedger = { v: 1; claims: RelayRequestClaim[]; actionVerifications?: Record<string, Record<string, RelayActionVerification>> };
+export type LegatusHandoffBinding = {
+  relayId: string;
+  pairedAt: string;
+  ownerId: string;
+  targetId: string;
+  requestId: string;
+  grantId: string;
+  grantProject: string | null;
+  seatProject: string;
+  conversationId: string;
+  seatEpoch: number;
+  deadlineAt: number;
+};
+type RelayRequestLedger = { v: 1; claims: RelayRequestClaim[]; actionVerifications?: Record<string, Record<string, RelayActionVerification>>;
+  legatusHandoffs?: Record<string, LegatusHandoffBinding> };
 const RELAY_REQUEST_CLAIM_RETENTION_MS = 24 * 60 * 60_000;
 export const externalRelayFile = (name: "relays" | "runs" | "requests") =>
   statePath(`external-relay/${name}.json`);
@@ -682,6 +696,27 @@ function readRelayRequestLedger(): RelayRequestLedger {
   const ledger = read(externalRelayFile("requests"), () => ({ v: 1 as const, claims: [] }));
   if (ledger.v !== 1 || !Array.isArray(ledger.claims)) throw new Error("invalid relay request claim ledger");
   return ledger;
+}
+
+export function readLegatusHandoff(operationId: string): LegatusHandoffBinding | undefined {
+  return readRelayRequestLedger().legatusHandoffs?.[operationId];
+}
+
+/** Recovery keeps the first claim's recipient, grant and dispatch deadline. */
+export async function bindLegatusHandoff(operationId: string, leaseId: string, binding: LegatusHandoffBinding): Promise<boolean> {
+  const file = externalRelayFile("requests");
+  let bound = false;
+  await withFileLockAsync(file, () => {
+    const ledger = readRelayRequestLedger();
+    const claim = ledger.claims.find(claim => claim.requestId === binding.requestId && claim.leaseId === leaseId);
+    const now = Date.now();
+    if (!claim || claim.ownerPid !== process.pid || claim.terminalAt !== undefined || now >= binding.deadlineAt) return;
+    const retained = Object.fromEntries(Object.entries(ledger.legatusHandoffs ?? {})
+      .filter(([, handoff]) => now - handoff.deadlineAt < RELAY_REQUEST_CLAIM_RETENTION_MS));
+    if (!retained[operationId]) writeRelayFile(file, { ...ledger, legatusHandoffs: { ...retained, [operationId]: binding } });
+    bound = true;
+  }, binding.deadlineAt);
+  return bound;
 }
 /** Atomically claim request identity independently of the execution-slot ledger. */
 export async function claimRelayRequestAsync(requestId: string, leaseId: string, until: number): Promise<

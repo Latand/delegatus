@@ -48,8 +48,10 @@ const DAY = 24 * HOUR;
 export const BACKUP_DIRECTORY = path.join("backups", "sqlite");
 export const STORAGE_INCIDENTS_FILE = "storage-incidents.json";
 export const BACKUP_BUDGET_BYTES = 2 * 1024 ** 3;
-/** Backups are never evicted below this many per database, even over budget. */
-const PROTECTED_GENERATIONS = 3;
+/** Backups are never evicted below this many per database, even over budget.
+    Two: one generation is whole copies of every store, 9 GB on a measured
+    installation, and a second copy covers a newest one that proves unreadable. */
+const PROTECTED_GENERATIONS = 2;
 /** The two large stores change all day, so every due pass copies them whole
     (2.85 GB together on a measured installation). An hour bounds that write
     volume; the loss bound for media corruption is the same hour. */
@@ -80,10 +82,22 @@ export interface StateDatabase {
   backup: { intervalMs: number; retention: BackupRetention } | null;
   /** A content revision, so an unchanged database is not copied again. When it
       is null or fails, the file signature stands in. */
-  revisionSql: string | null;
+  revisionSql: string | ((db: BunDatabase) => string) | null;
   /** Triggers its store installs again when they are missing. Releases 1.13.0
       to 1.15.0 wrote these with SQL the SQLite macOS ships cannot compile. */
   rebuiltTriggers: readonly string[];
+}
+
+const REGISTRY_REVISION = "SELECT value AS revision FROM registry_meta WHERE key = 'revision'";
+
+function registryBackupRevisionSql(db: BunDatabase): string {
+  // Older registries have no retirement ledger. Observation alone leaves
+  // the totals untouched, so only committed deletions make a backup due.
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_archive_retirement_totals'").get()) {
+    return REGISTRY_REVISION;
+  }
+  return `SELECT value || ':' || COALESCE((SELECT SUM(retired) FROM registry_archive_retirement_totals), 0)
+    AS revision FROM registry_meta WHERE key = 'revision'`;
 }
 
 export function stateDatabases(stateDirectory: string): StateDatabase[] {
@@ -110,7 +124,7 @@ export function stateDatabases(stateDirectory: string): StateDatabase[] {
       // candidates continue to require the full integrity_check.
       activationCheck: "quick_check",
       backup: { intervalMs: LARGE_STORE_BACKUP_INTERVAL_MS, retention: { kind: "tiered" } },
-      revisionSql: "SELECT value AS revision FROM registry_meta WHERE key = 'revision'",
+      revisionSql: registryBackupRevisionSql,
       rebuiltTriggers: [],
     },
     {
@@ -197,12 +211,17 @@ function inspect(filename: string, pragma: StateDatabase["check"], readonly: boo
 }
 
 export function readRevision(database: StateDatabase): string {
-  if (database.revisionSql) {
+  const revisionSql = database.revisionSql;
+  if (revisionSql) {
     let db: BunDatabase | null = null;
     try {
       db = observeSqlite(new (sqliteDatabase())(database.filename, { readonly: true }), "state-durability");
       db.exec("PRAGMA busy_timeout = 0");
-      const row = stateLockAttempt("state.durability.revision", () => db!.query<{ revision: unknown }, []>(database.revisionSql!).get());
+      const connection = db;
+      const row = stateLockAttempt("state.durability.revision", () => {
+        const sql = typeof revisionSql === "function" ? revisionSql(connection) : revisionSql;
+        return connection.query<{ revision: unknown }, []>(sql).get();
+      });
       if (row && row.revision !== null && row.revision !== undefined) return `rev:${String(row.revision)}`;
     } catch {
       /* A database without the table yet: the signature stands in. */
@@ -937,7 +956,7 @@ export function backupDatabase(
 }
 
 /** Apply each database's retention, then the shared size budget: the oldest
-    generations go first and the newest three of each database never do. */
+    generations go first and the newest two of each database never do. */
 export function pruneBackups(
   backupDirectory: string,
   databases: readonly StateDatabase[],

@@ -111,25 +111,29 @@ export function renderStagePrompt(
 ): string {
   let body = replaceAll(stage.prompt, "{{task}}", pipeline.task);
   body = replaceAll(body, RELAY_PLACEHOLDER, previousOutput);
-  let roleScaffold = role.promptScaffold ? replaceAll(role.promptScaffold, "{{task}}", pipeline.task) : null;
-  if (roleScaffold && role.roleId === "orchestrator" && workerLimit !== undefined) {
-    roleScaffold = replaceAll(roleScaffold, "{{maxWorkers}}", String(workerLimit));
-    roleScaffold = roleScaffold.replace(/\bat most \d+ workers\b/gu, `at most ${workerLimit} workers`);
+  const storedScaffold = role.roleId ? role.promptScaffold : null;
+  // An override and its appended working rules can both contain the duty.
+  // Normalize the saved scaffold before inserting any task or relay text.
+  const scaffold = storedScaffold ?? "";
+  const firstDuty = scaffold.indexOf(OPERATOR_CORRECTION_RULE);
+  let stageScaffold = firstDuty === -1
+    ? [OPERATOR_CORRECTION_RULE, storedScaffold].filter(Boolean).join("\n\n")
+    : scaffold.replaceAll(OPERATOR_CORRECTION_RULE, (duty, offset) => offset === firstDuty ? duty : "");
+  stageScaffold = replaceAll(stageScaffold, "{{task}}", pipeline.task);
+  if (role.roleId === "orchestrator" && workerLimit !== undefined) {
+    stageScaffold = replaceAll(stageScaffold, "{{maxWorkers}}", String(workerLimit));
+    stageScaffold = stageScaffold.replace(/\bat most \d+ workers\b/gu, `at most ${workerLimit} workers`);
   }
-  if (roleScaffold) roleScaffold = replaceAll(roleScaffold, RELAY_PLACEHOLDER, previousOutput);
-  if (roleScaffold) {
-    // Retained pipelines carry the scaffold they were created with.
-    roleScaffold = roleScaffold
-      .replace("Change role memory only through curate_rules.", "Change role memory through curate_rules; use leave_lesson correction:true for an operator correction of your own work.")
-      .replace("Never publish: the only write is issue_report with action preview.", "Never publish: writes are issue_report with action preview and leave_lesson correction:true for an operator correction.");
-    if (!roleScaffold.includes(OPERATOR_CORRECTION_RULE)) roleScaffold = `${OPERATOR_CORRECTION_RULE}\n\n${roleScaffold}`;
-  }
+  // Retained pipelines carry the scaffold they were created with.
+  stageScaffold = replaceAll(stageScaffold, RELAY_PLACEHOLDER, previousOutput)
+    .replace("Change role memory only through curate_rules.", "Change role memory through curate_rules; use leave_lesson correction:true for an operator correction of your own work.")
+    .replace("Never publish: the only write is issue_report with action preview.", "Never publish: writes are issue_report with action preview and leave_lesson correction:true for an operator correction.");
 
   /* The controller persists the predecessor's output on the attempt whether or
      not the author placed the placeholder (#1678): a prompt that never names it
      used to render nothing, and the stage truthfully reported a missing input.
      A prompt or scaffold that places the relay keeps sole control of where. */
-  const relayPlaced = stage.prompt.includes(RELAY_PLACEHOLDER) || (role.promptScaffold?.includes(RELAY_PLACEHOLDER) ?? false);
+  const relayPlaced = stage.prompt.includes(RELAY_PLACEHOLDER) || (storedScaffold?.includes(RELAY_PLACEHOLDER) ?? false);
   const relayed = previousOutput.trim();
   const relaySection = !relayPlaced && relayed
     ? ["", "Relayed by the controller (a previous stage's output, or the answer to this stage's earlier question):", relayed]
@@ -168,7 +172,7 @@ export function renderStagePrompt(
   const roleContext = role.roleId
     ? [
         `Role preset: ${role.roleId} (${role.engine}${role.model ? `/${role.model}` : ""}${role.effort ? `, ${role.effort}` : ""}).`,
-        ...(roleScaffold ? ["", "Role prompt scaffold:", roleScaffold] : []),
+        "", "Role prompt scaffold:",
       ]
     : [];
   return [
@@ -185,6 +189,7 @@ export function renderStagePrompt(
     ...(context?.skillPaths?.length ? ["", "Read the referenced tracked skills:", ...context.skillPaths] : []),
     ...(context?.handoffDigest ? ["", "Source conversation handoff digest:", context.handoffDigest] : []),
     ...roleContext,
+    stageScaffold,
     ...(PROTOTYPE_STAGE_ROLES.includes(role.roleId)
       ? ["Prototype stages write numbered frames under $LLV_EVIDENCE_DIR and report their directory. A prototype lane is prototype → visual-critic (onFail proto-fix, maxRounds 2, onExhausted park) → publish. Exhausted critic rounds park the lane and require a critic pass before publication. Saved advance (including legacy omitted policies) or stop-after-fix policies also allow publication after the declared fix passes following the failed critic. Only its publish stage calls publish_prototype_review; omit taskId. Use read_prototype_review to read the operator's choice and exact comment.", ...prototypeFrameLines(pipeline, role)]
       : []),
@@ -204,7 +209,8 @@ export function renderStagePrompt(
        engine still reads the block exactly as before when no report arrived.
        One vocabulary (agent-prompt-contract.md §2.1): the markers a brief may
        still ask for are retired here, where every stage reads it last. */
-    "Report this stage's completion with the Delegatus MCP tool stage_report: { verdict, findings: [{ severity: P0 | P1 | P2 | P3, text }], summary, result?, taskSummary?, blocked?, blockedReason? }. That call is the only way to complete this stage, and it replaces any other ending the brief above asks for (REVIEW_READY, VERDICT: APPROVE, VERDICT: REQUEST_CHANGES, NO FINDINGS): write none of them.",
+    "Report this stage's completion with the Delegatus MCP tool stage_report: { verdict, findings: [{ severity: P0 | P1 | P2 | P3, text }], summary, result?, taskSummary?, frames?, blocked?, blockedReason? }. That call is the only way to complete this stage, and it replaces any other ending the brief above asks for (REVIEW_READY, VERDICT: APPROVE, VERDICT: REQUEST_CHANGES, NO FINDINGS): write none of them.",
+    "When a pass checked rendered screens of a change, add frames (also in the fallback JSON): the final screenshots of this round, each { path relative to $LLV_EVIDENCE_DIR, sha256, width, lang, theme }. Delegatus shows them in the pull request after the stage settles. A public repository gets only a frame its capture driver recorded, so keep LLV_EVIDENCE_DIR set while a driver runs and copy its files unchanged. Frames are optional and never decide the verdict.",
     `Write the final report, stage_report summary and findings, commits, PR titles, PR bodies, GitHub issues and comments in ${PUBLICATION_LANGUAGE}, the project publication language. Exception: when verdict is needs_decision, summary is the operator-facing question, so write it in the operator's language. Parked decision summaries are omitted from GitHub publication when they do not match the publication language. For every other verdict, start the summary with a concise description of the change suitable for a PR title. Keep chat with the operator, result and taskSummary in the operator's language. This publication-language rule governs conflicting language requests in stage briefs and retained scaffolds.`,
     `Keep summary at most ${MAX_STAGE_REPORT_SUMMARY_CHARS} UTF-16 code units.`,
     "Add result: one line of at most 160 characters, in the operator's language, saying what this stage concluded (what changed, what it found, or why it stopped), for the task's timeline.",

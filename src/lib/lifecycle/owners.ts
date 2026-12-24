@@ -103,7 +103,10 @@ export function registryHostEvidence(
 ): { state: "alive" | "gone" | "unknown"; kind: "structured" | "none"; pid: number | null } {
   if (!entry) return { state: "unknown", kind: "none", pid: null };
   const { owners, ownerless } = entryOwners(entry, probe);
-  const live = owners.find(owner => ownerProcessAlive(owner, probe));
+  // Setup retains cleanup custody even after an engine exits. A Viewer
+  // holding that fence cannot serve as the terminal row's delivery host.
+  const terminal = entry.status === "dead" || entry.status === "unhosted";
+  const live = owners.find(owner => (!terminal || owner.role !== "setup") && ownerProcessAlive(owner, probe));
   if (live) return { state: "alive", kind: "structured", pid: live.pid };
   const recorded = owners[0];
   if (recorded) return { state: "gone", kind: "structured", pid: recorded.pid };

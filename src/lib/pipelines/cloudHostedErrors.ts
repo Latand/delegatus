@@ -8,6 +8,11 @@ export class HostedCloudError extends Error {
   constructor(message: string, readonly category: HostedCloudFailure, readonly diagnostic = false) { super(message); }
 }
 
+/** A mismatched checkout cannot supply a snapshot of this turn. */
+export class HostedHeadChanged extends HostedCloudError {
+  constructor() { super("Codex Cloud reviewed head changed during export", "invalid", true); }
+}
+
 /** A local session deadline is decisive even when a receipt RPC is pending. */
 export class HostedSessionTimeout extends HostedCloudError {
   constructor() { super("Codex Cloud session deadline expired", "invalid"); }

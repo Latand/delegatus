@@ -45,13 +45,14 @@ import { AttentionToast } from "./attention/AttentionToast";
 import { SoundCaptions } from "./SoundCaptions";
 import type { CaptionTarget } from "@/lib/audio/captions";
 import { openCaptionTarget as openCaptionTargetIn } from "@/lib/audio/captionNavigation";
-import { attentionEntryProject, buildNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attention/attentionQueue";
+import { attentionEntryProject, prepareNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attention/attentionQueue";
 import { LegatusNeedsSheet, MobileNoticesSheet, type MobileNoticeRow } from "./legatus/LegatusNeedsSheet";
 import { LegatusScreen } from "./legatus/LegatusScreen";
 import { orchestratorCardState } from "./legatus/OrchestratorGrid";
 import { requestNewAgent } from "./legatus/newAgentRequest";
 import type { RailSystemRows } from "./legatus/railSystem";
 import { SeatRecoveryAlarm } from "./orchestrator/SeatRecoveryAlarm";
+import { seatRecoveryLost } from "./orchestrator/seatState";
 import { requestSeatReplace } from "./orchestrator/seatReplaceRequest";
 import { parseSeatRecoveryAlarmView, type SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 import { LEGATUS_IDLE_POLL_MS, LEGATUS_POLL_MS, useLegatusScreen } from "./legatus/useLegatusScreen";
@@ -61,6 +62,7 @@ import { useSeatTickSettings } from "./orchestrator/useSeatTickSettings";
 import { roleNameById } from "./builderCopy";
 import { purgeLegacyOperatorCredential } from "./operatorCredential";
 import { ArtifactPreviewHost } from "./preview/ArtifactPreviewHost";
+import { ConversationTaskContext, useConversationTaskIndex } from "./feed/fileGrant";
 import { OnboardingHost } from "./onboarding/OnboardingDialog";
 import { OnboardingWalk } from "./onboarding/OnboardingWalk";
 import { publishBlockerNames, useWantedBlockerNames } from "./selfUpdate/blockerNames";
@@ -285,6 +287,8 @@ function ViewerApp() {
      (docs/design/needs-attention.md §5). */
   const { files: allFiles, pipelines } = useDismissalOverlay(polledFiles, polledPipelines);
   const tasks = usePrototypeDismissalOverlay(polledTasks);
+  /* Which task holds each conversation: a feed reads its files for it. */
+  const conversationTasks = useConversationTaskIndex(tasks, pipelines);
   /* Whether the server answers (#2071 D7): one reading for every surface, from
      the files streak above and the runtime stream; no request of its own. */
   const reach = useDerivedServerReach({ catalogFailures, failingSince, lastSuccessAt });
@@ -1127,9 +1131,10 @@ function ViewerApp() {
   }, [updateBlockers, updateDecision, wantedNames, allFiles, tasks, projectDisplayNames]);
   /* Everything the board's cards mark as waiting on the operator: the N key
      and the «show only who waits» filter walk it. */
+  const readBoardWaits = useMemo(() => prepareNeedsYouQueue(tasks, pipelines), [tasks, pipelines]);
   const boardWaits = useMemo(
-    () => buildNeedsYouQueue(files, pipelines, clock, closingPipelines, updateDecision, tasks, seatDecisions, secretRequestNotices),
-    [files, pipelines, clock, closingPipelines, updateDecision, tasks, seatDecisions, secretRequestNotices],
+    () => readBoardWaits(files, clock, closingPipelines, updateDecision, seatDecisions, secretRequestNotices),
+    [readBoardWaits, files, clock, closingPipelines, updateDecision, seatDecisions, secretRequestNotices],
   );
   /* «Needs you» (operator, 2026-12-04): only the forms that wait for the
      operator's answer (`needsYouHolds`). A stopped lane or agent wakes its
@@ -1184,27 +1189,23 @@ function ViewerApp() {
   /* Legatus's own recovery alarm, on every project board (desktop and phone):
      its silence must be seen from wherever the operator works, not only from
      its screen. Replace takes the operator to Legatus's seat with its draft
-     open; Review lists the unconfirmed messages here. The read is the owner's
-     alone, as is the seat. */
+     open. The read is the owner's alone, as is the seat. A seat that responds
+     raises none here. */
   const legatusAlarm = legatus.read?.owner ? parseSeatRecoveryAlarmView(legatus.read.recoveryAlarm) : undefined;
   const legatusKey = legatus.read?.project ?? null;
-  const legatusAlarmSeat = legatusAlarm && legatusKey && legatusAlarm.conversationId === legatus.read?.seat?.conversationId ? legatusAlarm : null;
+  const legatusAlarmSeat = legatusAlarm && seatRecoveryLost(legatusAlarm) && legatusKey && legatusAlarm.conversationId === legatus.read?.seat?.conversationId ? legatusAlarm : null;
   const legatusAlarmIdentity = legatusAlarmSeat ? JSON.stringify(legatusAlarmSeat) : null;
-  const refreshLegatus = legatus.refresh;
   const boardLegatusAlarm = useMemo(() => {
     if (!legatusAlarmIdentity || !legatusKey) return null;
     const alarm = JSON.parse(legatusAlarmIdentity) as SeatRecoveryAlarmView;
     return (
       <SeatRecoveryAlarm
         alarm={alarm}
-        project={legatusKey}
         touch={isMobile}
-        onAcknowledged={refreshLegatus}
         onReplace={() => { requestSeatReplace(legatusKey, alarm.conversationId); openLegatus(); }}
-        onOpenConversation={() => openLegatus()}
       />
     );
-  }, [legatusAlarmIdentity, legatusKey, isMobile, openLegatus, refreshLegatus]);
+  }, [legatusAlarmIdentity, legatusKey, isMobile, openLegatus]);
   const railSystem = useMemo<RailSystemRows>(() => ({
     legatusSelected: legatusShown,
     needs: waitingCount,
@@ -1954,7 +1955,7 @@ function ViewerApp() {
       {/* #688: polls the attention record for this device and renders the
           root agent's focus handoff when there is one to answer. Renders
           nothing at all the rest of the time. */}
-      <AttentionHost mobile={isMobile} projectAliases={projectAliases} />
+      <AttentionHost mobile={isMobile} />
       <ReviewHistoryHost files={allFiles} />
       {/* A short toast for each event sound that plays, beside the needs-you
           chip. Fixed at the toast layer so an opened task does not cover it;
@@ -2061,7 +2062,9 @@ function ViewerApp() {
     <KeepAwakeProvider>
       <WorkLinksProvider value={workLinks}>
         <ServerReachProvider value={reach}>
-          <ViewerSheetContext.Provider value={isMobile ? renderSheet : null}>{shell}</ViewerSheetContext.Provider>
+          <ConversationTaskContext.Provider value={conversationTasks}>
+            <ViewerSheetContext.Provider value={isMobile ? renderSheet : null}>{shell}</ViewerSheetContext.Provider>
+          </ConversationTaskContext.Provider>
         </ServerReachProvider>
       </WorkLinksProvider>
     </KeepAwakeProvider>

@@ -29,9 +29,11 @@ import { operatorLocale } from "@/lib/operator/settings";
 import { accountsCollectionRevision } from "@/lib/accounts/accountsStore";
 import { UnknownAccountError } from "@/lib/accounts/codex";
 import { UnknownClaudeAccountError } from "@/lib/accounts/claude";
+import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
 import { accountProbeIdentity, accountProbeSnapshot, AccountAdmissionChangedError, AccountMutationBusyError, isAccountAdmissionRetryable, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { accountManager, ProjectAccountRefusedError, resolveHealthySpawnAccount, type HealthySpawnAccountResolution } from "@/lib/accounts/manager";
 import { emptyLaunchProfile, validExplicitProject } from "@/lib/accounts/migration/contracts";
+import { requestClaudeAccountDecision } from "@/lib/accounts/claudeAccountDecisions";
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
 import { antigravityBinaryGap, copilotBinaryGap, freshSpecFor, type AgentEngine } from "@/lib/agent/cli";
 import { NoAntigravityAccountError, UnknownAntigravityAccountError } from "@/lib/accounts/antigravity";
@@ -140,11 +142,12 @@ function prefersUkrainian(req: Pick<NextRequest, "headers">): boolean {
     of capacity carries none. */
 function projectAccountRefusedResponse(error: ProjectAccountRefusedError | MemberAccountRefusedError, project: string | null, hidden = false): NextResponse<ApiError> {
   const reason = error instanceof MemberAccountRefusedError ? error.reason
-    : error.resolution.kind === "not_allowed" ? "outside_account_list" : undefined;
+    : error.resolution.kind === "not_allowed" ? "outside_account_list"
+      : error.resolution.kind === "inactive" ? "account_inactive" : undefined;
   /* A member's automatic pick on a project with no account list chose among
      accounts they are not shown: a refusal of capacity or availability names
      none of them and no limit window, whichever seam raised it. */
-  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed";
+  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed" && error.resolution.kind !== "inactive";
   const message = concealed ? hiddenAccountsSelectionRefusal(error.engine, project ?? "") : error.message;
   const body: ApiError & { code: string; reason?: string } = { error: message, code: "project_account_refused", ...(reason ? { reason } : {}) };
   return NextResponse.json(body, { status: 409 });
@@ -171,6 +174,10 @@ function pinFallbackTitle(req: Pick<NextRequest, "headers">): string {
     ? PIN_FALLBACK_TITLE_UK
     : PIN_FALLBACK_TITLE_EN;
 }
+
+/** Guards every admission pass of one launch. A `guardOnly` pass runs outside
+    the account lease: it may refuse, and must leave every store unwritten. */
+export type AccountAdmissionCommit = (pass?: { guardOnly: boolean }) => void;
 
 export interface SpawnCommandDependencies {
   /** Trusted in-process service authority; never read from the request body.
@@ -243,7 +250,7 @@ export interface SpawnCommandDependencies {
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
-  prepareAccountAdmission?(accountId: string): (() => void) | Promise<() => void>;
+  prepareAccountAdmission?(accountId: string): AccountAdmissionCommit | Promise<AccountAdmissionCommit>;
 }
 
 class CuratorSpawnAdmissionError extends Error {
@@ -1079,6 +1086,18 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     };
     let account: HealthySpawnAccountResolution;
     const ranking = dependencies.seatRecovery ? "seat-recovery" : undefined;
+    /* Operator decision, 2026-12-19: a launch that names a Claude account which
+       cannot start is refused, never started on another Claude account, and
+       the operator is asked in a decision form (one per project and account
+       while it is open). The answer goes back to the agent that asked. */
+    const refuseClaudePin = async (reason: string, problem: "limit" | "login" | null) => {
+      if (spawnProject && problem) requestClaudeAccountDecision({ work: { kind: "launch", project: spawnProject,
+        requesterConversationId: authenticatedCaller?.kind === "agent" ? authenticatedCaller.conversationId : null,
+        title: String(requestProfileTitle ?? "").slice(0, 200) }, accountId: requestedAccountId!, problem });
+      /* The receipt keeps 240 characters, so the cause is cut short first. */
+      return await terminalizePinnedAccountFailure(new Error(`Claude account ${requestedAccountId} cannot start this launch (${reason.slice(0, 40)}). `
+        + `Delegatus never starts it on another Claude account; sign in again or pass another accountId.${problem ? " Operator asked in a form." : ""}`));
+    };
     try {
       assertRequestedAccountBinding();
       account = existingAttempt && existingAttempt.accountId !== null && !(existingAttempt.accountPin && requestedAccountId)
@@ -1123,7 +1142,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           if (admission.kind === "retry-at" || admission.kind === "admissible") {
             account = { ...pinned, admission, requestedAdmission: admission };
           } else {
-            return await terminalizePinnedAccountFailure(error);
+            return await refuseClaudePin(error instanceof Error ? error.message : String(error),
+              admission.reason === "hard-limit" ? "limit" : admission.reason === "auth-failed" ? "login" : null);
           }
         } catch (fallbackError) {
           if (isAccountAdmissionRetryable(fallbackError)) throw fallbackError;
@@ -1149,6 +1169,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       return await terminalizePinnedAccountFailure(new Error("the requested account is unavailable for this launch"));
     }
     const pinFallback = Boolean(requestedAccountId && !queuedUntil && account.accountId !== requestedAccountId);
+    if (pinFallback && engine === "claude") {
+      const refused = account.requestedAdmission;
+      return await refuseClaudePin(refused?.kind === "unavailable" ? refused.reason : "the account is not available",
+        refused?.kind !== "unavailable" ? null : refused.reason === "hard-limit" ? "limit" : refused.reason === "auth-failed" ? "login" : null);
+    }
     /* Idempotency binds the caller's requested account even when policy
        degrades that pin to a fallback account. A replay can therefore recover
        the admitted fallback while a changed pin still conflicts. */
@@ -1287,7 +1312,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
         }
         dependencies.assertAccountAdmission?.(account.accountId);
-        commitAccountAdmission?.();
+        commitAccountAdmission?.({ guardOnly: !accountMutationHeld() });
       }
     });
     if (begun.kind === "conflict") return NextResponse.json({ error: "spawn attempt conflicts with its original request" }, { status: 409 });
@@ -1726,6 +1751,16 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     if (error instanceof SpawnChildLimitError) return NextResponse.json({ error: error.message }, { status: 429 });
     if (error instanceof RuntimeImageStorageError) return NextResponse.json({ error: error.message }, { status: 503 });
     if (error instanceof UnknownAccountError || error instanceof UnknownClaudeAccountError) return NextResponse.json({ error: error.message }, { status: 400 });
+    /* An MCP dispatch refused for a changed or busy account before it reserved
+       anything leaves no receipt, and the MCP service never re-dispatches its
+       key, so without a fence recovery reads "execution remains possible" for
+       ever. The fence shares the reservation's lock and receipt check: a launch
+       that already holds the key keeps it, and a later reservation under the
+       key is refused. Other callers replay the same key, so they get none. */
+    if (isAccountAdmissionRetryable(error) && mcpDispatchId && clientAttemptId && !existingAttempt && !launchId) {
+      await fenceSpawnAdmissionRejection(body as Record<string, unknown>, 409,
+        `${error.message} No launch was reserved under this attempt, so a new request is safe.`, dependencies);
+    }
     const accountError = spawnAccountErrorResponse(error);
     if (accountError) return accountError;
     if (receipt?.pane) {

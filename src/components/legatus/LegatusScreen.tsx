@@ -6,10 +6,12 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { AnsweredForYou } from "@/components/decisions/AnsweredForYou";
+import { NearestDeadline, noticeTimers } from "@/components/decisions/AnswerTimer";
 import { DecisionList, DecisionTabs, SavedAnswers, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { DecisionOriginProvider, type DecisionOrigin } from "@/components/decisions/decisionOrigin";
 import { openOperatorDecisions, takeLegatusNeedsRequest, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
 import { ALL_DECISIONS } from "@/components/decisions/useOperatorDecisions";
+import { useAllPrototypeNotices } from "@/components/prototypeReview/prototypeReviewStore";
 import { KanbanSeat } from "@/components/kanban/KanbanSeat";
 import { MobileBarTitle, MobileShell, type MobileShellHost } from "@/components/mobile/MobileShell";
 import { MobileSeatCard } from "@/components/mobile/MobileSeatCard";
@@ -28,7 +30,7 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { FileEntry, ResourcesSystem } from "@/lib/types";
 
 import { LegatusIncident } from "./LegatusIncident";
-import { LegatusSeatLines } from "./LegatusSeatLines";
+import { LegatusAutonomy, LegatusSeatLines } from "./LegatusSeatLines";
 import { OrchestratorGrid } from "./OrchestratorGrid";
 import { startLegatus, useLegatusScreen, type LegatusScreenState } from "./useLegatusScreen";
 
@@ -102,13 +104,15 @@ function ReportsNone({ touch }: { touch: boolean }) {
   return <p data-legatus-reports-none="" className={`m-0 text-body text-muted ${touch ? "px-4 py-3" : "p-4"}`}>{t("legatus.reportsNone")}</p>;
 }
 
-/** The not-started face: what Legatus is, «Start Legatus», and why a start failed. */
+/** The not-started face: what Legatus is, what its switch says, «Start Legatus», and why a start failed. */
 function NotStarted({ starting, onStart, error }: { starting: boolean; onStart: () => void; error: string | null }) {
   const { t } = useLocale();
   return (
     <div data-legatus-not-started="" className="flex min-w-0 flex-col gap-2 px-3 py-3">
       <p className="m-0 text-body font-semibold text-primary">{t("legatus.notStarted.title")}</p>
-      <p className="m-0 max-w-[640px] text-ui text-secondary">{t("legatus.notStarted.body")}</p>
+      <p className="m-0 max-w-[640px] text-ui text-secondary">{t("legatus.notStarted.lead")}</p>
+      {/* The switch's mode beside the missing seat: both facts, then the start. */}
+      <div className="max-w-[640px]"><LegatusAutonomy seat={false} /></div>
       <button
         type="button"
         data-legatus-start=""
@@ -153,9 +157,12 @@ function LegatusFacts({ project, now, engine, workers }: { project: string; now:
   );
 }
 
-/** «Needs you N», the Legatus card's action, on the card's left edge; muted with no number at zero, as the header's button is. */
+/** «Needs you N», the Legatus card's action, on the card's left edge; muted with no number at zero, as the header's button is.
+    The nearest deadline follows as its ring and time alone, so the label, the count and the
+    deadline keep one line on a 390 px phone in both languages. */
 function NeedsYouAction({ count, onOpen }: { count: number; onOpen: () => void }) {
   const { t } = useLocale();
+  const notices = useAllPrototypeNotices();
   return (
     <button
       type="button"
@@ -165,8 +172,9 @@ function NeedsYouAction({ count, onOpen }: { count: number; onOpen: () => void }
       className={`inline-flex min-h-11 items-center gap-2 self-start rounded-control px-3 text-ui font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${count ? "bg-accent-soft text-accent" : "bg-sunken text-muted"}`}
     >
       <MessageCircleQuestionMark className="h-4 w-4 shrink-0" aria-hidden />
-      {t("decisions.tab")}
+      <span data-legatus-needs-label="" className="whitespace-nowrap">{t("decisions.tab")}</span>
       {count ? <span className="rounded-full bg-accent px-1.5 text-caption font-bold leading-4 tabular-nums text-white">{count}</span> : null}
+      {count ? <NearestDeadline timers={noticeTimers(notices)} short /> : null}
       <ChevronRight className="h-4 w-4 shrink-0" aria-hidden />
     </button>
   );

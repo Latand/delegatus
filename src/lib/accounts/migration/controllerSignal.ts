@@ -34,8 +34,17 @@ export function registerAccountMigrationTick(tick: MigrationTick): () => void {
   };
 }
 
-export function requestAccountMigrationTick(): void {
-  if (signal.scheduled || signal.tick === null) return;
+/** The wait a lost wake records when nothing in its process claims sends left
+    assigned: the send cannot arrive by waiting, and its settlement deadline
+    fences it so it may be sent again. */
+export const HELD_DELIVERY_DRAIN_ABSENT =
+  "no delivery pass reached it when due, and no held-delivery drain runs in this process; it is fenced at its settlement deadline and may then be sent again";
+
+/** Asks for a held-delivery pass. Answers whether this process has one to
+    ask: a lost wake with nothing registered is never delivered by waiting. */
+export function requestAccountMigrationTick(): boolean {
+  if (signal.tick === null) return false;
+  if (signal.scheduled) return true;
   signal.scheduled = true;
   queueMicrotask(() => {
     signal.scheduled = false;
@@ -45,4 +54,5 @@ export function requestAccountMigrationTick(): void {
       console.error("[account migration controller] requested reconciliation failed", error);
     });
   });
+  return true;
 }

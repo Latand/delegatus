@@ -2,8 +2,8 @@ import { cancelSendFailureNotice, recordSendFailureNotice } from "./sendFailureN
 import { yieldToRuntime } from "@/lib/cooperative";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { ownsItsSettlement, type AgentRegistry, type DeliveryOperationOwner, type RegistryFile } from "@/lib/agent/registry";
-import { archivedOwnersEndedSince, hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
+import type { AgentRegistry, DeliveryOperationOwner, RegistryFile } from "@/lib/agent/registry";
+import { archivedOwnersEndedSince, unindexedEndingOwnerKeys } from "@/lib/agent/sqliteRegistryStore";
 import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS } from "@/lib/accounts/migration/controllerSignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { migrationLaneRunning } from "@/lib/accounts/migration/lanes";
@@ -11,7 +11,7 @@ import { actingOperation } from "@/lib/deliveryActuation";
 
 import type { DeliveryProgressRecord, DeliveryProgressSink } from "./deliveryProgress";
 import { ACTIVE_DELIVERY_PHASES, type DeliveryWaitReason } from "./deliveryWaitReason";
-import { sendReceiptFor, settlementDeadlineForRow } from "./sendSettlement";
+import { openReservations, openSettlementOwners, sendReceiptFor, settlementDeadlineForRow } from "./sendSettlement";
 
 /**
  * The one writer of an accepted send's progress record before the runtime
@@ -296,8 +296,7 @@ function* restorationSteps(registry: AgentRegistry, progress: RestorableProgress
     return presence === "absent";
   };
   /* Open work is never archived: only hot rows can be open (#2761). */
-  for (const [, delivery] of hotRegistryRows(file, "heldDeliveries")) {
-    if (delivery.state !== "held" && delivery.state !== "assigned" && delivery.state !== "delivery-uncertain") continue;
+  for (const delivery of openReservations(file)) {
     yield;
     const operationId = delivery.command.operationId;
     if (!operationId || !missing(operationId)) continue;
@@ -307,8 +306,8 @@ function* restorationSteps(registry: AgentRegistry, progress: RestorableProgress
       sinceMs: Date.parse(delivery.createdAt),
     });
   }
-  for (const [operationId, owner] of hotRegistryRows(file, "deliveryOperationOwners")) {
-    if (!ownsItsSettlement(owner) || owner.terminalState !== null || !missing(operationId)) continue;
+  for (const [operationId, owner] of openSettlementOwners(file)) {
+    if (!missing(operationId)) continue;
     yield;
     recordDirectWait(progress, registry, owner, { reason: "checking", detail: RESTORED_DETAIL, sinceMs: Date.parse(owner.createdAt) });
   }
@@ -319,8 +318,8 @@ function* restorationSteps(registry: AgentRegistry, progress: RestorableProgress
     const since = new Date(Math.max(0, mark - ARCHIVED_ENDING_MARGIN_MS)).toISOString();
     let after: string | undefined;
     let keys = archivedOwnersEndedSince(file, since, { limit: 64 });
-    if (!keys) { yield* Object.entries(file.deliveryOperationOwners); return; }
-    yield* hotRegistryRows(file, "deliveryOperationOwners");
+    for (const key of unindexedEndingOwnerKeys(file)) yield [key, file.deliveryOperationOwners[key]!];
+    if (!keys) return;
     while (keys.length) {
       for (const key of keys) {
         const owner = file.deliveryOperationOwners[key];
@@ -361,9 +360,10 @@ function* restorationSteps(registry: AgentRegistry, progress: RestorableProgress
 }
 
 
-const restorations = new WeakMap<RestorableProgress, {
+type Restoration = {
   registry: AgentRegistry; steps: Generator<void, boolean>; now: number; file: RegistryFile;
-}>();
+};
+const restorations = new WeakMap<RestorableProgress, Restoration>();
 
 function restoreSlice(registry: AgentRegistry, progress: RestorableProgress, now: number,
   prepared?: RegistryFile, validate = true): boolean {
@@ -402,8 +402,16 @@ export function restoreMissingRecords(registry: AgentRegistry, progress: Restora
   return restoreSlice(registry, progress, now);
 }
 
+// A timed-out sweep cannot keep an obsolete registry generation alive.
+const resumes = new WeakMap<RestorableProgress, WeakMap<RegistryFile, Restoration>>();
+
 export async function restoreMissingRecordsAsync(registry: AgentRegistry, progress: RestorableProgress, now: number,
   assertActive: () => void = () => {}, deadline = performance.now() + 30_000): Promise<boolean> {
+  return await restoreMissingRecordsThrough(registry, progress, now, assertActive, deadline) === now;
+}
+
+export async function restoreMissingRecordsThrough(registry: AgentRegistry, progress: RestorableProgress, now: number,
+  assertActive: () => void = () => {}, deadline = performance.now() + 30_000): Promise<number | null> {
   const prepare = async () => {
     assertActive();
     const remaining = deadline - performance.now();
@@ -426,7 +434,7 @@ export async function restoreMissingRecordsAsync(registry: AgentRegistry, progre
   try {
     await yieldToRuntime();
     const file = await prepare();
-    if (!file) { abandon(); return false; }
+    if (!file) { abandon(); return null; }
     // The store's first read decodes every retained record; take it in
     // slices here instead of inside the first presence check.
     const expired = new Error("delivery progress restoration deadline exceeded");
@@ -434,18 +442,32 @@ export async function restoreMissingRecordsAsync(registry: AgentRegistry, progre
       await progress.loadCooperatively?.(() => { assertActive(); if (performance.now() >= deadline) throw expired; });
     } catch (error) {
       if (error !== expired) throw error;
-      abandon(); return false;
+      abandon(); return null;
     }
+    // A previous slice can be resumed only on the exact immutable generation.
+    // Preserve its upper time bound so no later ending can be skipped.
+    const suspended = resumes.get(progress);
+    resumes.delete(progress);
+    const previous = suspended?.get(file);
+    if (previous?.registry === registry && previous.now <= now) restorations.set(progress, previous);
+    const through = restorations.get(progress)?.now ?? now;
     let complete: boolean;
     do {
       await yieldToRuntime();
       assertActive();
-      if (performance.now() >= deadline) { abandon(); return false; }
-      complete = restoreSlice(registry, progress, now, file, false);
+      if (performance.now() >= deadline) {
+        const pending = restorations.get(progress);
+        if (pending) {
+          resumes.set(progress, new WeakMap([[file, pending]]));
+          restorations.delete(progress);
+        }
+        return null;
+      }
+      complete = restoreSlice(registry, progress, through, file, false);
     } while (restorations.has(progress));
     // Refresh cooperatively as well: a foreign writer may have invalidated
     // the initial view while the bounded restoration slices were running.
-    return complete && await prepare() === file;
+    return complete && await prepare() === file ? through : null;
   } catch (error) {
     abandon();
     throw error;
