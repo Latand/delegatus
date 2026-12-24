@@ -2031,7 +2031,11 @@ async function cleanupWorktrees() {
 async function sweepFilesResponseResultFiles(mode: "on" | "dry-run", now?: () => number): Promise<void> {
   try {
     const results = await import("@/lib/scanner/filesResponseResults");
-    const report = results.sweepFilesResponseResults({ mode, ...(now ? { now } : {}) });
+    const handover = await import("@/lib/scanner/filesResponseHandover");
+    const memory = handover.handoverDirectory(statePath(results.FILES_RESPONSE_RESULTS_DIRECTORY));
+    let report = results.sweepFilesResponseResults({ mode, ...(now ? { now } : {}) });
+    if (memory) report = results.mergeFilesResponseSweeps(report,
+      results.sweepFilesResponseResults({ mode, directory: memory, minAgeMs: handover.HANDOVER_LEFTOVER_AGE_MS, ...(now ? { now } : {}) }));
     results.recordFilesResponseSweep(report);
     console.log(results.filesResponseSweepSummary(report));
   } catch (error) {

@@ -70,6 +70,8 @@ interface FilesRouteDependencies {
   secretRequestNotices?: FilesResponse["secretRequestNotices"];
   /** Transport encoding runs on the owned projected values, before JSON. */
   encode?: (data: FilesResponse) => { body: string; etag: string };
+  /** Filled with the transcripts and processes the rows' activity was read from. */
+  liveness?: import("@/lib/runtime/livenessWitness").LivenessWitness;
   listFilesWithProjectCatalog: (
     selectedProject: string | undefined,
     pinnedPath: string | undefined,
@@ -687,7 +689,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
       };
     }
   }
-  await projectStructuredFileLiveness(files, registry, registrySnapshot);
+  await projectStructuredFileLiveness(files, registry, registrySnapshot, undefined, dependencies.liveness);
   traceStep("file-turn-liveness");
   traceStep("file-registry-overlay");
   markTiming("files-registry");
