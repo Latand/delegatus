@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { configuredGateLockDirectory, machineHome } from "../../src/lib/runtime/cpuAdmission";
 import { installedPrivacyAdmission, PRIVACY_SLOT_UNAVAILABLE } from "../../src/lib/git/publicationCheckReceipt";
+import { inheritedOwnerEnvironment, publicationOwner, publicationOwnerEnvironment } from "../privacy-publication-owner";
 import { bounds, callers, describe, expired, type Bound } from "./callers";
 import { envClass } from "./env-classes";
 import { LOAD_PROBE, localAdmission, parseLoad, saturationReason } from "./load";
@@ -420,15 +421,23 @@ function writePrivacyCache(env: Env, cache: Record<string, CacheEntry>): void {
 }
 
 /** Everything outside the tree that the gate's verdict depends on: the known
- * values by content and every other privacy setting by value. The committed
- * catalog is part of the tree. */
+ * values by content, every other privacy setting by value and the resolved
+ * owner pair `scanEnvironment` left. The committed catalog is part of the tree. */
 function privacySettingsDigest(env: Env): string {
   const knownValues = env.LLV_PRIVACY_KNOWN_VALUES_FILE;
   let digest = "none";
   try { if (knownValues) digest = createHash("sha256").update(fs.readFileSync(knownValues)).digest("hex"); } catch { digest = "unreadable"; }
   // The scan sets the fingerprint catalog to the captured tree's own.
   const others = Object.keys(env).filter(name => name.startsWith("LLV_PRIVACY_") && !["LLV_PRIVACY_KNOWN_VALUES_FILE", "LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE"].includes(name)).sort();
-  return privacyKey([digest, ...others.map(name => `${name}=${env[name] ?? ""}`)]);
+  return privacyKey([digest, `owner=${env.LLV_REPOSITORY_PUBLICATION_IDENTITY ?? ""}`, ...others.map(name => `${name}=${env[name] ?? ""}`)]);
+}
+
+/** The scan's environment: the caller's, with its owner evidence resolved to
+ * the one name and mailbox the gate may accept in a commit identity. The scan
+ * runs in a scratch checkout, whose Git configuration names nobody. An export
+ * has no commits, so it carries no owner. */
+function scanEnvironment(tree: Tree, env: Env): Env {
+  return { ...env, ...publicationOwnerEnvironment(tree.kind === "git" ? publicationOwner(tree.root, env) : undefined) };
 }
 
 /** Where the lane's changes start: the merge base with main, or an export's parent. */
@@ -556,10 +565,12 @@ export function noteClientStop(signal: NodeJS.Signals): void { clientStop ??= si
  * pre-push gate reads them (`--added-lines --check-commits`), which covers
  * every version a commit brought, and files changed on top of the head are
  * read whole. Every other blob the bundle carries and every path name it
- * carries are scanned as well. The cache key names only object ids, so an
- * edit made after capture can neither change the subject nor seed an entry. */
+ * carries are scanned as well. The cache key names only object ids and the
+ * privacy settings, the owner pair included, so an edit made after capture can
+ * neither change the subject nor seed an entry. */
 export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?: AbortSignal, progress: ScanProgress = {}): Promise<{ ok: true } | { ok: false; line: string; unfinished?: true }> {
-  let key = shipmentPrivacyKey(tree, shipment, env);
+  let scanEnv = scanEnvironment(tree, env);
+  let key = shipmentPrivacyKey(tree, shipment, scanEnv);
   const hit = readPrivacyCache(env)[key];
   if (hit && hit.line !== PRIVACY_SLOT_UNAVAILABLE) return hit.ok ? { ok: true } : { ok: false, line: hit.line ?? "refused" };
   const chain = callers();
@@ -581,10 +592,14 @@ export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?:
     }
     let verdict: ScanVerdict;
     try {
-      // Catalog files may have refreshed while waiting for machine admission.
-      if (slot) key = shipmentPrivacyKey(tree, shipment, env);
+      // Catalog files or the owner's configuration may have changed while
+      // waiting for machine admission.
+      if (slot) {
+        scanEnv = scanEnvironment(tree, env);
+        key = shipmentPrivacyKey(tree, shipment, scanEnv);
+      }
       progress.startedAt = Date.now();
-      verdict = await scanShipment(tree, shipment, env, { until: progress.startedAt + left, budget, startedAt: progress.startedAt, slotFd: slot?.fd, signal });
+      verdict = await scanShipment(tree, shipment, scanEnv, { until: progress.startedAt + left, budget, startedAt: progress.startedAt, slotFd: slot?.fd, signal });
     } finally { slot?.release(); }
     // A configuration error, an unreadable capture or a scan that ran out of
     // time says nothing about the tree.
@@ -729,8 +744,8 @@ async function scanShipment(tree: Tree, shipment: Shipment, env: Env, options: S
     const unfinished = (): ScanVerdict => ({ ok: false, line: `it did not finish within ${Math.round(budget.ms / 1000)} s (${budget.source})`, cacheable: false, unfinished: true });
     const gate = async (args: string[]): Promise<ScanVerdict> => {
       if (until - Date.now() <= 0) return unfinished();
-      const ended = await runGate([process.execPath, path.join(scan, "scripts", "privacy-publication-gate.ts"), ...args], scan,
-        { ...gitEnvironment(env), ...(slotFd === undefined ? {} : { LLV_GATE_LOCK_DIR: path.resolve(scratch) }),
+      const ended = await runGate([process.execPath, "--no-env-file", path.join(scan, "scripts", "privacy-publication-gate.ts"), ...args], scan,
+        { ...gitEnvironment(env), BUN_OPTIONS: undefined, ...(slotFd === undefined ? {} : { LLV_GATE_LOCK_DIR: path.resolve(scratch) }),
           LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: path.join(scan, "scripts", "privacy-known-value-fingerprints.json"), LLV_GATE_RUNNER: "off" }, until, slotFd, signal);
       if (ended.kind === "cancelled") return { ok: false, line: "the scan was cancelled", cacheable: false, unfinished: true };
       if (ended.kind === "budget") return unfinished();
@@ -1112,7 +1127,7 @@ function sshSync(env: Env, alias: string, command: string, timeout: number, inpu
 }
 
 async function main(argv: string[]): Promise<number> {
-  const env = process.env;
+  const env = inheritedOwnerEnvironment();
   try { configuredGateLockDirectory(env.LLV_GATE_LOCK_DIR); }
   catch (error) { say(`gate-runner: ${(error as Error).message}`); return 2; }
   const cwd = process.cwd();

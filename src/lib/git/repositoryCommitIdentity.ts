@@ -2,10 +2,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { realExec, type ExecPort } from "@/lib/workflows/provision";
 import { readOperatorSettings } from "@/lib/operator/settings";
-import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
-import { mailboxPattern } from "@/lib/privacy/mailbox";
+import { validRepositoryAuthorName } from "@/lib/privacy/ownerIdentity";
 import { COMMIT_ACCOUNT_REFUSAL, ownerNoreplyAddress, resolveForgeCommitAccount } from "./forgeCommitAccount";
 import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
+
+export { validRepositoryAuthorName };
 
 export const DELEGATUS_COAUTHOR = "Co-Authored-By: Delegatus <" + ["noreply", "delegatus.invalid"].join("@") + ">";
 export const REPOSITORY_IDENTITY = "LLV_REPOSITORY_PUBLICATION_IDENTITY";
@@ -32,12 +33,6 @@ export type RepositoryCommitIdentity = {
 };
 
 const machineIdentity = (): RepositoryCommitIdentity => ({ policy: "machine", env: controllerCommitIdentityEnv() });
-
-export function validRepositoryAuthorName(name: string): boolean {
-  if (!name.trim() || name.length > 1024 || /[\x00-\x1f\x7f<>]/.test(name)) return false;
-  const decoded = canonicalSensitiveText(name, true);
-  return !decoded.error && !mailboxPattern(true).test(decoded.text.normalize("NFKC"));
-}
 
 /** Verify the literal author and committer mailboxes of every commit a direct
  * workflow push would introduce. Git's mailmap and display names are ignored. */

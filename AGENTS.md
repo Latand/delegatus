@@ -107,14 +107,14 @@ this procedure for repeated builds and focused checks; leave retained evidence
 in `LLV_EVIDENCE_DIR` and avoid accumulating a new full checkout per retry.
 
 When the stage brief calls for standalone full types, run
-`bun scripts/local-gate.ts check-step types` from the candidate checkout.
+`bun --no-env-file scripts/local-gate.ts check-step types` from the candidate checkout.
 It uses the publication plan, CPU admission and isolated check environment.
 On an unchanged clean head the subsequent push reuses that exact passing step.
 The same command accepts `eslint`, `touched tests`, `Linux backend` and
 `Linux tests` when the plan includes them. Quote names containing spaces.
 
 For a manual privacy check, run
-`bun scripts/privacy-publication-gate.ts --require-known-values --check-commits --base origin/main`.
+`bun --no-env-file scripts/privacy-publication-gate.ts --require-known-values --check-commits --base origin/main`.
 The command defaults to the committed `scripts/privacy-known-value-fingerprints.json`
 beside the gate. `LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE` overrides that catalog;
 an empty value disables the default and still requires another known-value source.
@@ -298,6 +298,19 @@ branch, and there an address on the `users.noreply` host of the forge passes:
 the forge issues it so an account's own address is not what its commits carry.
 That reading is the merge boundary only — it changes nothing about what you may
 write into a message, a doc or a fixture, where the paragraph above still holds.
+
+Local commit inspection allows a known-value match in the recorded author or
+committer name when the same identity matches the lane owner's configured
+display name and forge-issued no-reply mailbox. The gate uses the launcher's
+bound identity or the publisher's authenticated account cache and Git name,
+with Bun's checkout dotenv loading disabled. Use `bun --no-env-file` for manual
+checks. A step routed to the test machine and a recorded run routed to the
+gate runner scan the lane's commits with the same evidence before they upload,
+and their cached verdicts are keyed by the resolved owner pair. A match from
+the name into the mailbox's numeric prefix is allowed within that same recorded
+identity. When the login supplies the display name, the same label in the bound
+mailbox counts as that name match. Independently protected mailbox values and
+occurrences on other surfaces remain findings.
 
 `privacy-publication` on CI uses the committed
 `scripts/privacy-known-value-fingerprints.json` from its trusted checkout.

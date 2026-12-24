@@ -26,7 +26,7 @@ test("shared literal prefixes bound substring probes per source position", () =>
   const searches = spyOn(String.prototype, "includes");
   let operations: number;
   try {
-    expect(sources.some(matches)).toBe(false);
+    expect(sources.some(text => matches(text))).toBe(false);
     operations = slices.mock.calls.length + searches.mock.calls.length;
   } finally {
     slices.mockRestore();
@@ -34,4 +34,20 @@ test("shared literal prefixes bound substring probes per source position", () =>
   }
   expect(operations).toBeLessThan(32 * sources.reduce((sum, text) => sum + text.length, 0));
   expect(matches("prefix " + values.at(-1))).toBe(true);
+});
+
+test("an exempted range hides only the occurrences that lie inside it, whatever the size of the policy", () => {
+  // The filler takes the policy past the native searches into the buckets.
+  const filler = Array.from({ length: 16 }, (_, index) => "filler-" + index);
+  const text = "owner name 4242 and tail";
+  const exempt = (start: number, end: number) => start >= 0 && end <= "owner name".length;
+  for (const extra of [[], filler]) {
+    expect(compilePrivacyLiterals(["owner name", ...extra])(text, exempt)).toBe(false);
+    expect(compilePrivacyLiterals(["owner name", ...extra])(text)).toBe(true);
+    // The longer literal shares its beginning with an exempted one.
+    expect(compilePrivacyLiterals(["owner name", "owner name 4242", ...extra])(text, exempt)).toBe(true);
+    // A later occurrence of the same literal is outside the range.
+    expect(compilePrivacyLiterals(["owner name", ...extra])(text + " owner name", exempt)).toBe(true);
+    expect(compilePrivacyLiterals(["tail", ...extra])(text, exempt)).toBe(true);
+  }
 });

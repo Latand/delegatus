@@ -23,6 +23,14 @@ if [[ ${1:-} == --record-isolated ]]; then
     { echo "isolated record refused" >&2; exit 69; }
   exec /usr/bin/python3 -I -S "$PWD/scripts/isolated-exec.py" record "$@"
 fi
+# The recorder, the owned runner and admission are Bun processes started in
+# the checkout. Bun loads its dotenv but never replaces a variable that is
+# set, even to nothing. Set the owner evidence of a commit identity
+# (scripts/privacy-publication-owner.ts) before the first of them starts.
+# Empty means absent to every reader.
+if [[ ${1:-} != --isolated-wrapper ]]; then
+  export LLV_GATE_STATE_DIR="${LLV_GATE_STATE_DIR-}" LLV_REPOSITORY_PUBLICATION_IDENTITY="${LLV_REPOSITORY_PUBLICATION_IDENTITY-}"
+fi
 gate_bun=${LLV_GATE_BUN:-bun}
 if [[ -z ${LLV_GATE_BUN:-} && -f /.dockerenv && -x /usr/local/bin/bun-container && $(command -v bun) == /usr/local/bin/bun ]]; then
   gate_bun=/usr/local/bin/bun-container
@@ -208,7 +216,7 @@ if [[ ${LLV_GATE_RUNNER:-} != off && ( ${NODE_ENV:-} != test || -n ${LLV_GATE_WA
   runner_decision=$(mktemp "${TMPDIR:-/tmp}/gate-runner-decision.XXXXXXXX")
   # The client runs as a job so a TERM or INT sent to this shell reaches it:
   # it stops the remote run and confirms the stop before it exits.
-  LLV_GATE_RUNNER_DECISION=$runner_decision "$gate_bun" "$runner_client" "$@" <&0 &
+  LLV_GATE_RUNNER_DECISION=$runner_decision BUN_OPTIONS="${BUN_OPTIONS:+$BUN_OPTIONS }--no-env-file" "$gate_bun" "$runner_client" "$@" <&0 &
   runner_pid=$!
   trap 'kill -TERM "$runner_pid" 2>/dev/null || true' TERM
   trap 'kill -INT "$runner_pid" 2>/dev/null || true' INT

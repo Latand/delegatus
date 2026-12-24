@@ -1,11 +1,13 @@
 // ship() and privacy(): the scan reads what was captured, never the live
 // checkout or export (T27). No runner is contacted.
 import { afterEach, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { reviewExport } from "../review-export";
 import { privacy, ship, type Tree } from "./client";
-import { makeHarness, privateValue, type Harness } from "./harness.fixture";
+import { git, makeHarness, privateValue, type Harness } from "./harness.fixture";
+import { publicationOwnerEnvironment } from "../privacy-publication-owner";
 
 const linux = process.platform === "linux";
 /** Each scan runs the tree's own privacy gate several times; slow under load. */
@@ -13,6 +15,55 @@ const TIMEOUT = 240_000;
 const harnesses: Harness[] = [];
 afterEach(() => { for (const h of harnesses.splice(0)) h.cleanup(); });
 function harness(): Harness { const h = makeHarness(); harnesses.push(h); return h; }
+
+test.if(linux)("the same shipment is rescanned when the trusted owner changes", async () => {
+  const h = harness();
+  const name = `Fixture ${Bun.hash("shipment owner").toString(16)}`;
+  const address = ["4242+fixture-shipment", "users.noreply.github.com"].join("@");
+  git(h.fixture, "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--author", `${name} <${address}>`, "-m", "fixture ownership");
+  const checkout: Tree = { kind: "git", root: h.fixture };
+  const scratch = path.join(h.root, "shipment");
+  fs.mkdirSync(scratch);
+  const captured = ship(checkout, scratch, h.base);
+  const env = h.env({ LLV_PRIVACY_KNOWN_VALUES: name, LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain" });
+  const scan = (ownerName: string) => privacy(checkout, captured, { ...env, ...publicationOwnerEnvironment({ name: ownerName, address }) });
+  expect(await scan(name)).toEqual({ ok: true });
+  expect(await scan("Fixture Replacement Owner")).toEqual({
+    ok: false, line: `merge_boundary: ${captured.head!.slice(0, 12)} author identity contains known_value (value withheld)`,
+  });
+  expect(await scan(name)).toEqual({ ok: true });
+}, TIMEOUT);
+
+// docs/design/remote-gate-runner.md §8.15: a routed publication step scans the
+// lane's commits before it sends anything.
+test.if(linux)("a routed step takes owner evidence from its launcher and never from the checkout's dotenv", () => {
+  const h = harness();
+  const name = `Fixture ${Bun.hash("routed owner").toString(16)}`;
+  const address = ["4242+fixture-routed", "users.noreply.github.com"].join("@");
+  git(h.fixture, "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--author", `${name} <${address}>`, "-m", "fixture ownership");
+  const binding = publicationOwnerEnvironment({ name, address }).LLV_REPOSITORY_PUBLICATION_IDENTITY!;
+  fs.writeFileSync(path.join(h.fixture, ".env"), `LLV_REPOSITORY_PUBLICATION_IDENTITY='${binding}'\n`);
+  const sent = path.join(h.root, "dg-run.log"), dgRun = path.join(h.root, "dg-run"), report = path.join(h.root, "report.json");
+  fs.writeFileSync(sent, "");
+  fs.writeFileSync(dgRun, `#!/bin/bash\necho "$*" >> ${JSON.stringify(sent)}\nexit 125\n`, { mode: 0o755 });
+  const step = (options: string[], owner?: string) => {
+    const result = spawnSync(process.execPath, [...options, path.join(h.fixture, "scripts", "dg-run-step.ts"),
+      "--dg-run", dgRun, "--project", "fixture", "--pauses", "0", "--report", report, "--", "true"], {
+      cwd: h.fixture, encoding: "utf8", env: h.env({ BUN_OPTIONS: undefined, LLV_GATE_STATE_DIR: undefined, LLV_REPOSITORY_PUBLICATION_IDENTITY: owner,
+        LLV_PRIVACY_KNOWN_VALUES: name, LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain" }),
+    });
+    return { code: result.status, output: result.stdout + result.stderr, receipt: JSON.parse(fs.readFileSync(report, "utf8")) as { privacy?: string } };
+  };
+  for (const refused of [step([]), step([], binding), step(["--no-env-file"])]) {
+    expect(refused.code, refused.output).toBe(1);
+    expect(refused.receipt.privacy).toContain("author identity contains known_value");
+  }
+  expect(fs.readFileSync(sent, "utf8")).toBe("");
+  // The refusals above are cached for no owner; the launcher's pair is scanned anew.
+  const launched = step(["--no-env-file"], binding);
+  expect(launched.receipt.privacy, launched.output).toBeUndefined();
+  expect(fs.readFileSync(sent, "utf8")).toContain("--tracked-only --list");
+}, TIMEOUT);
 
 // T27
 test.if(linux)("an edit after capture neither hides a private value from the scan nor seeds a cached pass, in a checkout and in an export", async () => {
@@ -125,7 +176,7 @@ test.if(linux)("the packaged runner scans without a slot helper and stops on a h
   };
   const clean = capture("clean");
   const known = path.join(h.root, "known-values.txt");
-  const value = ["packaged", "runner", "fixture"].join("-");
+  const value = `fixture-${Bun.hash("packaged runner").toString(16)}`;
   fs.writeFileSync(known, value + "\n");
   fs.writeFileSync(path.join(h.fixture, "sample.txt"), value + "\n");
   const privateShipment = capture("private-shipment");

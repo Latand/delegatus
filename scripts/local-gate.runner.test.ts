@@ -179,7 +179,7 @@ async function judge(route: Route, steps: Step[], check: { output: string; code:
         { runner: "", setting: { prefix: "gate" }, branch: "pipeline/task-x", dgRun: route === "missing" ? undefined : dgRun, report: path.join(dir, `report-${++reports}.json`), base, deadline: until },
         wrapper);
       // Retries keep their order and count; only their pauses shrink.
-      routed?.command.splice(2, 0, "--pauses", "0,0");
+      routed?.command.splice(3, 0, "--pauses", "0,0");
       return routed ? { command: routed.command, env: routed.env, remote: routed.remote } : { command, env };
     } }).then(() => null, (caught: unknown) => caught);
   const placed = readFileSync(places, "utf8").split("\n").filter(Boolean);
@@ -243,11 +243,11 @@ test("a pass is the same verdict here and on the test machine, which rebuilds th
   expect(dgRunRoute("types", ["x"], stepEnv, callerEnv, { ...route, setting: undefined }, "/w.ts", "/bun")).toBeUndefined();
   const forwarded = ["env", "NODE_OPTIONS=--max-old-space-size=11264", "LLV_GATE_TEST_RUNNERS=2"];
   const types = dgRunRoute("types", ["bunx", "tsc", "--noEmit"], stepEnv, callerEnv, route, "/w.ts", "/bun")!;
-  expect(types.command).toEqual(["/bun", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-types", "--report", "/sandbox/report.json", "--", ...forwarded, "bunx", "tsc", "--noEmit"]);
+  expect(types.command).toEqual(["/bun", "--no-env-file", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-types", "--report", "/sandbox/report.json", "--", ...forwarded, "bunx", "tsc", "--noEmit"]);
   expect(types.env as Record<string, string | undefined>).toEqual({ HOME: "/caller/home", SSH_AUTH_SOCK: "/caller/agent", LLV_GATE_RUNNER: "off", TMPDIR: "/sandbox/tmp", LLV_CPU_WAIT_ROOTS: '["/sandbox/wait"]' });
   const lint = ["bun", "scripts/eslint-changes.ts", "--base", base, "src/a.ts"];
   expect(dgRunRoute("eslint", lint, stepEnv, callerEnv, route, "/w.ts", "/bun")!.command)
-    .toEqual(["/bun", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-eslint", "--light", "--base", base, "--report", "/sandbox/report.json", "--", ...forwarded, ...lint]);
+    .toEqual(["/bun", "--no-env-file", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-eslint", "--light", "--base", base, "--report", "/sandbox/report.json", "--", ...forwarded, ...lint]);
   const tests = (count: number) => ["bun", "scripts/local-gate-tests.ts", "--base", base, ...Array.from({ length: count }, (_, at) => `src/t${at}.test.ts`)];
   expect(dgRunRoute("touched tests", tests(3), stepEnv, callerEnv, route, "/w.ts", "/bun")!.command).toContain("--light");
   expect(dgRunRoute("touched tests", tests(4), stepEnv, callerEnv, route, "/w.ts", "/bun")!.command).not.toContain("--light");
@@ -256,11 +256,11 @@ test("a pass is the same verdict here and on the test machine, which rebuilds th
   // Platform tests run the same comparator against the same base; the backend
   // probe and the audit tests name no base and get none.
   const linux = dgRunRoute("Linux tests", tests(18), stepEnv, callerEnv, route, "/w.ts", "/bun")!.command;
-  expect(linux.slice(0, linux.indexOf("--"))).toEqual(["/bun", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-Linux-tests", "--base", base, "--report", "/sandbox/report.json"]);
+  expect(linux.slice(0, linux.indexOf("--"))).toEqual(["/bun", "--no-env-file", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-Linux-tests", "--base", base, "--report", "/sandbox/report.json"]);
   const backend = dgRunRoute("Linux backend", ["bun", "scripts/verify-platform-backend.ts", "--expect", "linux"], stepEnv, callerEnv, route, "/w.ts", "/bun")!.command;
-  expect(backend.slice(0, backend.indexOf("--"))).toEqual(["/bun", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-Linux-backend", "--light", "--report", "/sandbox/report.json"]);
+  expect(backend.slice(0, backend.indexOf("--"))).toEqual(["/bun", "--no-env-file", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-Linux-backend", "--light", "--report", "/sandbox/report.json"]);
   const audit = dgRunRoute("audit retry tests", ["bun", "test", "./scripts/audit-with-retry.test.ts", "./scripts/supply-chain-check.test.ts"], stepEnv, callerEnv, route, "/w.ts", "/bun")!.command;
-  expect(audit.slice(0, audit.indexOf("--"))).toEqual(["/bun", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-audit-retry-tests", "--light", "--report", "/sandbox/report.json"]);
+  expect(audit.slice(0, audit.indexOf("--"))).toEqual(["/bun", "--no-env-file", "/w.ts", "--dg-run", "/bin/dg-run", "--project", "gate-lane-audit-retry-tests", "--light", "--report", "/sandbox/report.json"]);
   // A finite push deadline reaches the wrapper with the step's execution reserve.
   const bounded = dgRunRoute("types", ["bunx", "tsc", "--noEmit"], stepEnv, callerEnv, { ...route, deadline: 1_234_567.8 }, "/w.ts", "/bun")!.command;
   expect(bounded.slice(bounded.indexOf("--deadline"), bounded.indexOf("--deadline") + 4)).toEqual(["--deadline", "1234567", "--reserve", String(8 * 60_000)]);
@@ -583,7 +583,7 @@ test("runtime and native steps take their tools, slots, projects and build hand-
   const callerEnv: Record<string, string> = { HOME: "/caller/home" };
   const base = "b".repeat(40);
   const route = { runner: "", setting: { prefix: "gate" }, branch: "lane", dgRun: "/bin/dg-run", report: "/sandbox/report.json", base };
-  const flags = (routed: { command: string[] } | undefined) => routed!.command.slice(2, routed!.command.indexOf("--report"));
+  const flags = (routed: { command: string[] } | undefined) => routed!.command.slice(3, routed!.command.indexOf("--report"));
   const tail = (routed: { command: string[] } | undefined) => routed!.command.slice(routed!.command.indexOf("--") + 1);
   const token = "0123456789abcdef";
   // The build gets its production settings and names its own copy for the
@@ -637,7 +637,7 @@ function remoteStep(dir: string, repo: string, step: string, command: string[], 
   const routed = dgRunRoute(step, command, { TMPDIR: dir }, { ...process.env, STUB_DG_CALLS: calls, STUB_DG_MODE: "remote", STUB_REMOTE_BIN: path.join(dir, "remote-bin"),
     STUB_PRIVACY: "pass", DG_RUN_GATE_STORE: store, LLV_VIEWER_CONTROL_URL: undefined },
   { runner: "", setting: { prefix: "gate" }, branch: "lane", dgRun: path.join(dir, "dg-run"), report, root: repo }, path.join(dir, "entry.ts"), process.execPath, needs)!;
-  const result = spawnSync(routed.command[0]!, [...routed.command.slice(1, 2), "--pauses", "0,0", ...routed.command.slice(2)], { cwd: repo, env: routed.env, encoding: "utf8", timeout: 60_000 });
+  const result = spawnSync(routed.command[0]!, [...routed.command.slice(1, 3), "--pauses", "0,0", ...routed.command.slice(3)], { cwd: repo, env: routed.env, encoding: "utf8", timeout: 60_000 });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr, receipt: JSON.parse(readFileSync(report, "utf8")) as { exit?: number; kind?: string; cause?: string } };
 }
 const STUB_NPM = `#!/bin/sh

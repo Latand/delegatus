@@ -11,6 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { knownValueFingerprint } from "../generate-privacy-known-value-fingerprints";
+import { publicationOwnerEnvironment } from "../privacy-publication-owner";
 import { privacy, ship, type Tree } from "./client";
 import { cleanGitEnv, git, instrumentGate, makeHarness, privateValue, type Harness } from "./harness.fixture";
 
@@ -285,4 +286,26 @@ test.if(linux)("concurrent phases of one push scan the same tree once and share 
   expect(await Promise.all(captures.map(capture => privacy(checkout, capture, env)))).toEqual([{ ok: true }, { ok: true }, { ok: true }]);
   expect(gate.calls().filter(call => call.args.includes("--check-commits"))).toHaveLength(1);
   expect(fs.readdirSync(path.join(h.cache, "privacy-scans"))).toEqual([]);
+}, TIMEOUT);
+
+test.if(linux)("a file's earlier pass is reused only under the same resolved owner", async () => {
+  const h = harness();
+  const gate = instrumentGate(h);
+  git(h.fixture, "add", "-A");
+  git(h.fixture, "commit", "--quiet", "--no-verify", "-m", "recording gate");
+  const checkout: Tree = { kind: "git", root: h.fixture };
+  // Edits on top of the head: `kept.ts` never changes, so its pass is reusable.
+  fs.writeFileSync(path.join(h.fixture, "kept.ts"), "export const kept = 1;\n");
+  let scans = 0;
+  const readWhole = async (login: string) => {
+    fs.writeFileSync(path.join(h.fixture, "moving.ts"), `export const scan = ${++scans};\n`);
+    const dir = path.join(h.root, `ship-${scans}`), before = gate.calls().length;
+    fs.mkdirSync(dir);
+    const address = [`4242+${login}`, "users.noreply.github.com"].join("@");
+    expect(await privacy(checkout, ship(checkout, dir, h.base), h.env({ LLV_GATE_STATE_DIR: undefined, ...publicationOwnerEnvironment({ name: "Fixture Owner", address }) }))).toEqual({ ok: true });
+    return gate.calls().slice(before).flatMap(call => pathsOf(call.args) ?? []).map(file => path.basename(file)).filter(file => file !== "names.txt").sort();
+  };
+  expect(await readWhole("fixture-first")).toEqual(["kept.ts", "moving.ts"]);
+  expect(await readWhole("fixture-first")).toEqual(["moving.ts"]);
+  expect(await readWhole("fixture-second")).toEqual(["kept.ts", "moving.ts"]);
 }, TIMEOUT);

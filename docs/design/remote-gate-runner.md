@@ -1819,6 +1819,12 @@ unchanged, and so does the privacy-publication gate.
    the capture, with its cache and single flight shared by the three steps
    (PR 5137). A refusal fails the step with exit 1 and the gate's line, and
    nothing is listed or sent. An unfinished scan ends without a verdict.
+   The scan accepts the owner's name beside the owner's mailbox in a commit
+   identity only on evidence the launcher set. The hooks, their admitted half
+   and the wrapper therefore run with Bun's `--no-env-file`, and
+   `gate-slot.sh` sets the two evidence variables, empty when absent, before
+   it starts any Bun in the checkout. The cached verdict and the per-file
+   passes are keyed by the resolved owner pair.
 2. **An isolated copy.** It compares `dg-run --tracked-only --list` with `git
    ls-files` and refuses to send any untracked path. The copy is a
    repository whose objects are the capture's and whose index is the scanned

@@ -8,7 +8,7 @@ import { domainToASCII } from "node:url";
 import { inflateSync } from "node:zlib";
 import { readSafeRegularFile } from "./privacy-safe-path";
 
-import { compilePrivacyLiterals } from "./privacy-literal-matcher";
+import { compilePrivacyLiterals, type ExemptOccurrence } from "./privacy-literal-matcher";
 import { preparedPrivacyText } from "./privacy-text-preparation";
 import { privacyMarkupSpans, stripPrivacyHtml } from "./privacy-markup";
 import { fingerprintNegativeCache } from "./privacy-fingerprint-cache";
@@ -16,6 +16,7 @@ import { canonicalSensitiveText, decodeSensitiveText } from "../src/lib/privacy/
 import { mailboxPattern } from "../src/lib/privacy/mailbox";
 import { privacyGeneratorRuntime } from "./privacy-generator-runtime";
 import { staticSensitiveClasses } from "../src/lib/privacy/staticDetectors";
+import { ownerEnvironmentIsInherited, publicationOwner } from "./privacy-publication-owner";
 
 export { canonicalSensitiveText };
 
@@ -1632,9 +1633,19 @@ function compileFingerprintPlan(known: ReturnType<typeof loadKnownValues>, exact
   };
 }
 
-function matchesKnownFingerprint(text: string, plan: ReturnType<typeof compileFingerprintPlan>): boolean {
-  if (plan.raw(text)) return true;
+function matchesKnownFingerprint(text: string, plan: ReturnType<typeof compileFingerprintPlan>, exempt?: ExemptOccurrence): boolean {
+  if (plan.raw(text, exempt)) return true;
   if (plan.hashed.size === 0) return false;
+  // Recorded owner attributions are short. Scan their unexempted windows
+  // directly, without sharing negatives with scans that exempt other spans.
+  if (exempt) {
+    for (const [length, hashes] of plan.hashed) {
+      for (let start = 0; start + length <= text.length; start += 1) {
+        if (!exempt(start, start + length) && scanFingerprintWindows(text.slice(start, start + length), length, hashes)) return true;
+      }
+    }
+    return false;
+  }
   const cacheKey = negativeFingerprintCache?.key(text, plan.policy);
   if (cacheKey && negativeFingerprintCache?.has(cacheKey)) return false;
   for (const [length, hashes] of plan.hashed) {
@@ -2007,12 +2018,14 @@ function matchesStandaloneIdentity(sourceViews: string): boolean {
   return false;
 }
 
-function matchesContextualIdentity(text: string, sourceViews: string): boolean {
+function matchesContextualIdentity(text: string, sourceViews: string, exempt?: ExemptOccurrence): boolean {
   if (matchesStandaloneIdentity(sourceViews)) return true;
   for (const pattern of contextualIdentityPatterns) {
     for (const match of text.matchAll(pattern)) {
       const value = compactSensitiveText(match[1]);
-      if (value.length === 10 && createHash("sha256").update(value).digest("hex") === contextualIdentityDigest) return true;
+      const end = match.index + match[0].length;
+      if (value.length === 10 && !exempt?.(end - match[1].length, end)
+        && createHash("sha256").update(value).digest("hex") === contextualIdentityDigest) return true;
     }
   }
   return false;
@@ -3011,7 +3024,8 @@ function isForgeComposerAddress(address: string, identity: CommitIdentity, signe
 /** Each distinct identity git recorded on the commits the merge will squash. */
 function branchIdentities(repository: string, base: string): CommitIdentity[] | undefined {
   const result = Bun.spawnSync({
-    cmd: ["git", "-C", repository, "log", "--format=%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce", `${base}..HEAD`],
+    cmd: ["git", "--no-replace-objects", "-C", repository, "log", "--no-use-mailmap", "--no-show-signature",
+      "--format=%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce", `${base}..HEAD`],
     env: withoutUnsupportedApiCredentials(process.env),
     stderr: "pipe",
     stdout: "pipe",
@@ -3042,8 +3056,60 @@ function branchIdentities(repository: string, base: string): CommitIdentity[] | 
 /* Read recorded identity fields in an attribution trailer. Field boundaries
    stay whitespace: synthetic angle brackets would hide a Markdown-obfuscated
    address as an HTML tag in the rendered-text inspection. */
+const attributionPrefix = `squash merge\n\n${COMPOSED_ATTRIBUTION_TRAILER}: `;
+
 function composedAttributionMessage(identity: CommitIdentity): string {
-  return `squash merge\n\n${COMPOSED_ATTRIBUTION_TRAILER}: ${identity.name} ${identity.address}\n`;
+  return `${attributionPrefix}${identity.name} ${identity.address}\n`;
+}
+
+function knownValueOutsideOwnerIdentity(identity: CommitIdentity, attribution: string): boolean {
+  const full = sensitiveTextViews(maskApprovedPublicValues(attribution));
+  const name = sensitiveTextViews(maskApprovedPublicValues(identity.name));
+  const suffix = ` ${identity.address}\n`;
+  const [accountId, login] = identity.address.split(/[+@]/);
+  const lower = (text: string) => text.toLocaleLowerCase("en-US");
+  const exact = (text: string) => lower(text.normalize("NFKC"));
+
+  function project(views: string[], nameViews: string[], transform: (text: string) => string, separator: string) {
+    const prefix = transform(attributionPrefix);
+    const ending = transform(suffix);
+    const numberEnd = transform(` ${accountId}`).length;
+    const labels = new Set(nameViews.map(transform));
+    const ranges: Array<[start: number, startLimit: number, end: number]> = [];
+    let offset = 0;
+    const projected = views.map((view) => {
+      const text = transform(view);
+      const end = text.length - ending.length;
+      // A projection may change markup across field boundaries. Only exempt
+      // ranges whose boundaries and standalone name both survive intact.
+      if (text.startsWith(prefix) && text.endsWith(ending) && labels.has(text.slice(prefix.length, end))) {
+        // A match starting in the name can include the mailbox's numeric
+        // prefix. A separate match inside the mailbox keeps its own verdict.
+        ranges.push([offset + prefix.length, offset + end, offset + end + numberEnd]);
+        if (login === identity.name) {
+          const start = offset + end + transform(` ${accountId}+`).length;
+          const loginEnd = start + transform(login).length;
+          ranges.push([start, loginEnd, loginEnd]);
+        }
+      }
+      offset += text.length + separator.length;
+      return text;
+    });
+    return {
+      text: projected.join(separator),
+      exempt: (start: number, end: number) => ranges.some(([from, startLimit, to]) =>
+        start >= from && start < startLimit && end <= to),
+    };
+  }
+
+  const plain = project(full.views, name.views, lower, "\n");
+  const compact = project(full.views, name.views, compactSensitiveText, "\0");
+  const literal = project(full.sourceViews, name.sourceViews, exact, "\0");
+  if (knownValues.primary(plain.text, plain.exempt) || knownValues.exact(literal.text, literal.exempt)
+    || matchesKnownFingerprint(compact.text, knownValues.compactFingerprints, compact.exempt)
+    || matchesKnownFingerprint(literal.text, knownValues.exactFingerprints, literal.exempt)) return true;
+  const contextual = project(full.views, name.views, text => text, "\n");
+  return matchesContextualIdentity(contextual.text, literal.text, contextual.exempt);
 }
 
 /**
@@ -3081,12 +3147,17 @@ export function mergeBoundaryReview(repository: string, base: string, signedLand
     notices.push("merge_boundary: range unreadable");
     return { findings, notices };
   }
+  // Without this runtime option the launcher environment and candidate
+  // dotenv have already been merged, so no owner exemption is available.
+  const owner = identities.length && ownerEnvironmentIsInherited()
+    ? publicationOwner(repository, process.env) : undefined;
+  let ownerHasOtherMatch: boolean | undefined;
   for (const identity of identities) {
     const attribution = composedAttributionMessage(identity);
-    // Names are publication text too. A safe mailbox cannot exempt a private
-    // value in the recorded name when the forge composes its trailer.
     for (const finding of sensitiveClasses(attribution)) {
       if (finding === "email_address" || !commitMessageFindingClasses.has(finding)) continue;
+      if (finding === "known_value" && owner?.name === identity.name && owner.address === identity.address
+        && !(ownerHasOtherMatch ??= knownValueOutsideOwnerIdentity(identity, attribution))) continue;
       addFinding(findings, finding);
       notices.push(`merge_boundary: ${identity.commit.slice(0, 12)} ${identity.field} identity contains ${finding} (value withheld)`);
     }

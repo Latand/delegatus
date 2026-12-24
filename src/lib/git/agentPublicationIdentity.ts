@@ -16,7 +16,7 @@ import { PACKAGE_CACHE_KEYS } from "@/lib/packageCacheEnv";
     identity. Invalid settings refuse the launch without logging their values. */
 export function agentPublicationIdentityEnv(source: AgentEnvironment): Record<string, string | undefined> {
   let repository: RepositoryCommitIdentity | undefined;
-  if (source[REPOSITORY_IDENTITY] !== undefined) {
+  if (source[REPOSITORY_IDENTITY]) {
     try { repository = JSON.parse(source[REPOSITORY_IDENTITY]!); }
     catch { throw new Error("Invalid repository Git identity (values withheld)"); }
     const name = repository?.env?.GIT_AUTHOR_NAME, email = repository?.env?.GIT_AUTHOR_EMAIL;

@@ -17,6 +17,7 @@ import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicati
 import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
 import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
+import { inheritedOwnerEnvironment } from "./privacy-publication-owner";
 import { ciPublicationPlan, gatePlan, isTest, NATIVE_GROUP, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
 import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
@@ -548,7 +549,9 @@ const TOOL_ROOT = path.resolve(import.meta.dir, "..");
 
 /** The dg-run invocation for one step, or undefined when it stays here. The
  * wrapper runs in the caller's environment, which holds dg-run's SSH settings;
- * only its scratch and the CPU wait ledger come from the step. */
+ * only its scratch and the CPU wait ledger come from the step. It starts
+ * without the checkout's dotenv, because its privacy scan reads the owner
+ * evidence this process inherited. */
 export function dgRunRoute(step: string, command: readonly string[], stepEnv: Record<string, string | undefined>, callerEnv: Record<string, string | undefined>,
   route: { runner: string | undefined; setting: { prefix: string } | undefined; branch: string; dgRun: string | undefined; report: string; base?: string; deadline?: number; root?: string },
   wrapper: string, execPath = process.execPath, needs: RemoteNeeds = {}): { command: string[]; env: NodeJS.ProcessEnv; remote: { report: string } } | undefined {
@@ -567,7 +570,7 @@ export function dgRunRoute(step: string, command: readonly string[], stepEnv: Re
   // test selections take a regular one.
   const light = step === "eslint" || step === "Linux backend" || !REGULAR_STEPS.has(step) && command.filter(isTest).length <= 3;
   const native = step.startsWith(`${NATIVE_GROUP} `) && !STEP_PLACES[step];
-  return { command: [execPath, wrapper, "--dg-run", route.dgRun ?? "", "--project", dgRunProject(route.setting!.prefix, route.branch, isBuildStep(step) ? "runtime build" : step),
+  return { command: [execPath, "--no-env-file", wrapper, "--dg-run", route.dgRun ?? "", "--project", dgRunProject(route.setting!.prefix, route.branch, isBuildStep(step) ? "runtime build" : step),
     ...(light ? ["--light"] : []),
     // Only a command that names the base gets it rebuilt there.
     ...(route.base && final.some(arg => arg.includes(route.base!)) ? ["--base", route.base] : []),
@@ -1057,7 +1060,46 @@ function publicationWorkerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   return worker;
 }
 
+/** Older publishers start preparation directly, before passing Bun's
+ * dotenv option was part of the launch. Recover the exec environment before
+ * planning and carry the option through the normal owned-runner re-entry.
+ * Keep this process alive so it still holds the publisher's inherited locks. */
+function restoreLegacyPreparationEnvironment(): boolean {
+  if (process.platform !== "linux" || process.execArgv.length !== 0) return false;
+  let initial: string;
+  try { initial = readFileSync("/proc/self/environ", "utf8"); }
+  catch { return false; }
+  const inherited = new Map<string, string>();
+  for (const entry of initial.split("\0")) {
+    const separator = entry.indexOf("=");
+    if (separator > 0) inherited.set(entry.slice(0, separator), entry.slice(separator + 1));
+  }
+  if (!inherited.get("LLV_GATE_PUBLICATION_RECEIPT")) return false;
+  for (const name of Object.keys(process.env)) if (!inherited.has(name)) delete process.env[name];
+  for (const [name, value] of inherited) process.env[name] = value;
+  return true;
+}
+
 async function main(mode: Mode, admitted = false, publicationPrepare = false, requestedStep?: string): Promise<void> {
+  const restored = publicationPrepare && restoreLegacyPreparationEnvironment();
+  const noDotenv = restored || process.execArgv.includes("--no-env-file");
+  if (!restored) {
+    // A manually started gate can have loaded candidate dotenv already. Both
+    // hooks scan identities before a routed step sends anything.
+    const trusted = inheritedOwnerEnvironment();
+    for (const key of Object.keys(process.env)) if (trusted[key] === undefined) delete process.env[key];
+  }
+  if (noDotenv && process.env.BUN_OPTIONS !== undefined) {
+    // The launcher adds the option for the hook and privacy scanner. Keep
+    // independent check inputs and their receipts on the caller's options.
+    const callerOptions = process.env.BUN_OPTIONS.replace(/(?:^| )--no-env-file$/, "");
+    if (callerOptions) process.env.BUN_OPTIONS = callerOptions;
+    else delete process.env.BUN_OPTIONS;
+  }
+  // The admitted half and the owned re-entry are new Bun processes in the
+  // checkout. They keep this process's freedom from its dotenv, so the owner
+  // evidence a routed step scans with is still the launcher's.
+  const reentryOptions = noDotenv ? { BUN_OPTIONS: [process.env.BUN_OPTIONS, "--no-env-file"].filter(Boolean).join(" ") } : {};
   if (requestedStep && (!independentSteps.includes(requestedStep) || publicationPrepare || process.env.LLV_GATE_PUBLICATION_RECEIPT || process.env.LLV_SKIP_HOOKS === "1"))
     throw new Error("check-step requires an independent publication step and cannot authorize transport");
   if (process.env.LLV_SKIP_HOOKS === "1") return;
@@ -1148,7 +1190,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const gateScript = canonicalTools ? import.meta.path : "scripts/local-gate.ts";
   if (requestedStep && !admitted) {
     await runAdmittedChecks(["bash", "scripts/gate-slot.sh", process.execPath, gateScript, "check-step", requestedStep, "--admitted"],
-      root, { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PLAN_HANDOFF: planHandoff }, deadline);
+      root, { ...workerEnv, ...reentryOptions, LLV_GATE_RUNNER: "off", LLV_GATE_PLAN_HANDOFF: planHandoff }, deadline);
     return;
   }
   if (mode === "pre-push" && !files.length) console.error(`pre-push: nothing changed since ${base.slice(0, 12)}; checking the pushed commits for privacy only`);
@@ -1181,8 +1223,12 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       env.LLV_OWNED_RUN_TIMEOUT_MS = String(Number.isFinite(inherited) && inherited > 0 ? Math.min(inherited, allowance) : allowance);
       env.LLV_GATE_PUSH_DEADLINE = String(deadline.at);
     }
+    // The environment carries the runtime option because native admission
+    // recognizes this command by its shape.
+    Object.assign(env, reentryOptions);
     const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "owned-runner.ts"),
-      ...(process.platform === "linux" ? [] : ["--portable"]), process.execPath, ...process.execArgv, entry, ...process.argv.slice(2)],
+      ...(process.platform === "linux" ? [] : ["--portable"]), process.execPath,
+      ...process.execArgv.filter(arg => arg !== "--no-env-file"), entry, ...process.argv.slice(2)],
       { cwd: root, env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
     const code = await child.exited;
     if (code !== 0) throw new AdmittedGateFailed(code);
@@ -1202,6 +1248,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     const isolated = isolatedEnvironment(sandbox, mode === "pre-push" ? checkEnvironment(workerEnv) : process.env);
     const privacyEnv: NodeJS.ProcessEnv = {
       ...process.env,
+      BUN_OPTIONS: "--no-env-file",
       LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: path.join(root, "scripts/privacy-known-value-fingerprints.json"),
     };
     const prepare = async (step: Step, until: number, cancel?: AbortSignal, waitEnv = process.env) => {
@@ -1393,7 +1440,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         ? String(publicationMemoryBytes(process.env.NODE_OPTIONS)) : undefined;
       const localChecks = (cancel: AbortSignal) => runAdmittedChecks(
           ["bash", slotScript, process.execPath, gateScript, "pre-push", "--admitted"], root,
-          { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PUBLICATION_MEMORY_BYTES: memoryBytes, LLV_GATE_PLAN_HANDOFF: planHandoff,
+          { ...workerEnv, ...reentryOptions, LLV_GATE_RUNNER: "off", LLV_GATE_PUBLICATION_MEMORY_BYTES: memoryBytes, LLV_GATE_PLAN_HANDOFF: planHandoff,
             LLV_GATE_PUBLICATION_ADMIT_BY: publicationPrepare && deadline ? String(deadline.at + (deadline.cpuWaitMs ?? 0)) : undefined },
           deadline, cancel, publicationPrepare ? path.join(sandbox, "admitted-checks.log") : undefined);
       const privacyHead = git(root, ["rev-parse", "HEAD"]);

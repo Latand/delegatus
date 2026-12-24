@@ -9,7 +9,9 @@
  * Before anything leaves this machine, the working tree is captured and the
  * capture goes through the tree's own privacy gate (the scan of
  * scripts/gate-runner/client.ts, with its cache and single flight). A refusal
- * fails the step with the gate's reason and nothing is sent.
+ * fails the step with the gate's reason and nothing is sent. The scan accepts
+ * the owner's name beside the owner's mailbox only on the launcher's evidence:
+ * started without Bun's `--no-env-file`, this step has none.
  *
  * What is sent is an isolated copy of exactly the scanned tree, limited to the
  * files `dg-run --tracked-only` would send from the checkout, and for the
@@ -88,6 +90,7 @@ import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileS
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { findTree, privacy, ship, type Shipment, type Tree } from "./gate-runner/client";
+import { inheritedOwnerEnvironment } from "./privacy-publication-owner";
 import { cpuBudgetTimer } from "../src/lib/runtime/cpuAdmissionBudget";
 import { cpuWaitRoots, reportCpuWait } from "../src/lib/runtime/cpuWaitReporter";
 import { cpuOwnerIdentity, cpuOwnerStatus } from "../src/lib/runtime/signalSandboxContext";
@@ -578,7 +581,7 @@ function readStatus(options: Options, env: NodeJS.ProcessEnv, timeout: number): 
 }
 const runnerStatus = (options: Options, env: NodeJS.ProcessEnv) => readStatus(options, env, 60_000).line;
 
-export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, cwd = process.cwd(),
+export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = inheritedOwnerEnvironment(), cwd = process.cwd(),
   dependencies: Dependencies = { privacy: (tree, shipment, scanEnv) => privacy(tree, shipment, scanEnv) }): Promise<number> {
   const out = (text: string) => process.stdout.write(text), err = (text: string) => process.stderr.write(text);
   const options = parseArguments(argv);

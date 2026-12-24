@@ -69,3 +69,45 @@ test("pre-commit eslint takes the test machine route when dg-run is configured a
   expect(local.stdout + local.stderr).not.toContain("test machine");
   expect(linted()).toBe(1);
 }, 120_000);
+
+// A routed step scans the lane's commits itself. Its launcher's owner evidence
+// has to survive the hook's own processes, and the checkout's must not enter.
+for (const mode of ["pre-commit", "pre-push"] as const) test(`a step ${mode} routes scans with the launcher's owner evidence and never with the checkout's dotenv`, () => {
+  const f = hookFixture();
+  const scans = path.join(f.tempRoot, "scans.jsonl"), config = path.join(f.tempRoot, "gate-runner.json");
+  // The captured tree's own gate: it records the owner it was given and refuses,
+  // so nothing is sent and no attempt is retried.
+  writeFileSync(f.writablePath("scripts/privacy-publication-gate.ts"), `import { appendFileSync } from "node:fs";
+if (process.env.FIXTURE_SCANS) appendFileSync(process.env.FIXTURE_SCANS, JSON.stringify(JSON.parse(process.env.LLV_REPOSITORY_PUBLICATION_IDENTITY || "null")?.env.GIT_AUTHOR_NAME ?? null) + "\\n");
+process.exit(1);
+`);
+  writeFileSync(f.writablePath("shims/dg-run"), "#!/bin/sh\nexit 125\n", { mode: 0o755 });
+  // Only a checkout that carries the gate runner is captured.
+  mkdirSync(f.writablePath("scripts/gate-runner"), { recursive: true });
+  writeFileSync(f.writablePath("scripts/gate-runner/README"), "runner\n");
+  writeFileSync(f.writablePath("example.ts"), "export const value = 2;\n");
+  f.git("add", "scripts/gate-runner/README", "scripts/privacy-publication-gate.ts", "shims/dg-run", "example.ts");
+  if (mode === "pre-push") f.git("-c", "core.hooksPath=/dev/null", "commit", "-m", "lane work");
+  writeFileSync(config, JSON.stringify({ ssh: "runner-alias", dgRun: { project: "fixture-gate" } }));
+  const binding = (name: string) => {
+    const address = ["4242+fixture-routed", "users.noreply.github.com"].join("@");
+    return JSON.stringify({ policy: "repository", env: { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: address, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: address } });
+  };
+  mkdirSync(f.writablePath(".git/info"), { recursive: true });
+  writeFileSync(f.writablePath(".git/info/exclude"), "/.env\n");
+  writeFileSync(f.writablePath(".env"), `LLV_REPOSITORY_PUBLICATION_IDENTITY='${binding("Fixture Candidate")}'\n`);
+  let runs = 0;
+  const owners = (owner?: string) => {
+    writeFileSync(scans, "");
+    const env: Record<string, string | undefined> = { ...f.env, LLV_GATE_RUNNER_CONFIG: config, LLV_GATE_RUNNER_CACHE: path.join(f.tempRoot, `runner-cache-${++runs}`),
+      TMPDIR: f.tempRoot, FIXTURE_SCANS: scans, BUN_OPTIONS: undefined, LLV_GATE_STATE_DIR: undefined, LLV_REPOSITORY_PUBLICATION_IDENTITY: owner };
+    delete env.NODE_ENV;
+    delete env.LLV_GATE_RUNNER;
+    const result = spawnSync("bash", [`.githooks/${mode}`], { cwd: f.dir, env: env as NodeJS.ProcessEnv, encoding: "utf8", timeout: 100_000 });
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout + result.stderr).toContain("the privacy gate refused the shipment; nothing was sent");
+    return [...new Set(readFileSync(scans, "utf8").trim().split("\n").map(line => JSON.parse(line)))];
+  };
+  expect(owners()).toEqual([null]);
+  expect(owners(binding("Fixture Launcher"))).toEqual(["Fixture Launcher"]);
+}, 220_000);

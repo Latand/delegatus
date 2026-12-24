@@ -30,8 +30,8 @@ const nextConfig: NextConfig = {
   outputFileTracingIncludes: {
     "/api/memory-profile/publication": [
       "scripts/privacy-publication-gate.ts", "scripts/privacy-known-value-fingerprints.json",
-      "scripts/generate-privacy-known-value-fingerprints.ts", "scripts/privacy-{safe-path,text-preparation,markup,fingerprint-cache,generator-runtime}.ts",
-      "src/lib/environmentIsolation.ts", "src/lib/privacy/{canonicalText,mailbox,staticDetectors}.ts", "node_modules/entities/**/*",
+      "scripts/generate-privacy-known-value-fingerprints.ts", "scripts/privacy-{safe-path,text-preparation,markup,fingerprint-cache,generator-runtime,literal-matcher,publication-owner}.ts",
+      "src/lib/environmentIsolation.ts", "src/lib/privacy/{canonicalText,mailbox,ownerIdentity,staticDetectors}.ts", "node_modules/entities/**/*",
     ],
     "/*": [
       "src/lib/accounts/protocol/*/stable.json",

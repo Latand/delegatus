@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { makeHarness, testFile, type Harness, type StubSettings } from "./harness.fixture";
+import { publicationOwnerEnvironment } from "../privacy-publication-owner";
+import { git, makeHarness, testFile, type Harness, type StubSettings } from "./harness.fixture";
 
 const linux = process.platform === "linux";
 const E2E_TIMEOUT = 240_000;
@@ -89,4 +90,28 @@ test.if(linux)("losing a started recording's connection persists exit 75 without
   expect(output).not.toContain("running here:");
   expect(output).not.toContain(`ran in ${h.fixture}`);
   expect(h.calls().filter(call => call.command.includes("serve.ts run"))).toHaveLength(1);
+}, E2E_TIMEOUT);
+
+test.if(linux)("a recorded run's upload scan takes owner evidence from the launcher and never from the checkout's dotenv", () => {
+  const { h, record } = fixture();
+  const name = `Fixture ${Bun.hash("recorded owner").toString(16)}`;
+  const address = ["4242+fixture-recorded", "users.noreply.github.com"].join("@");
+  git(h.fixture, "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--author", `${name} <${address}>`, "-m", "fixture ownership");
+  const binding = publicationOwnerEnvironment({ name, address }).LLV_REPOSITORY_PUBLICATION_IDENTITY!;
+  const state = path.join(h.root, "candidate-state");
+  fs.mkdirSync(state);
+  fs.writeFileSync(path.join(state, "forge-commit-account.json"), JSON.stringify({
+    schemaVersion: 1, host: "github.com", id: 4242, login: "fixture-recorded", resolvedAt: 1, checkedAt: 1,
+  }));
+  git(h.fixture, "config", "user.name", name);
+  const known = { LLV_GATE_STATE_DIR: undefined, LLV_PRIVACY_KNOWN_VALUES: name, LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain" };
+  // Either kind of evidence, supplied by the checkout alone.
+  for (const [index, line] of [`LLV_REPOSITORY_PUBLICATION_IDENTITY='${binding}'`, `LLV_GATE_STATE_DIR=${state}`].entries()) {
+    fs.writeFileSync(path.join(h.fixture, ".env"), `${line}\n`);
+    const { output } = record(`candidate-${index}.log`, 0, { ...known, LLV_REPOSITORY_PUBLICATION_IDENTITY: undefined });
+    expect(output).toContain("the privacy scan refused the tree");
+    expect(output).toContain(`ran in ${h.fixture}`);
+  }
+  const { output } = record("launcher.log", 17, { ...known, LLV_REPOSITORY_PUBLICATION_IDENTITY: binding });
+  expect(output).toContain("gate-runner: running on the gate runner");
 }, E2E_TIMEOUT);

@@ -5,57 +5,19 @@ import { cachedJsonFile } from "@/lib/state/cachedJsonFile";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { withFileTransactionAttempt } from "@/lib/state/fileTransaction";
 import { guardedContext, stateOwner } from "@/lib/stateOwnership";
+import { accountFields, decodeAccount, HOST, type Account } from "@/lib/privacy/ownerIdentity";
 
-const HOST = "github.com";
-const NOREPLY_HOST = "users.noreply." + HOST;
+export { isOwnerNoreplyAddress, ownerNoreplyAddress } from "@/lib/privacy/ownerIdentity";
+
 const REFRESH_MS = 24 * 60 * 60 * 1_000;
 const RETRY_MS = 60_000;
-const LOGIN = /^[a-z0-9][a-z0-9-]{0,38}$/i;
 
 export const COMMIT_ACCOUNT_REFUSAL = "GitHub commit identity is unavailable. Sign in with gh auth login --hostname github.com and retry.";
-
-interface Account {
-  schemaVersion: 1;
-  host: typeof HOST;
-  id: number;
-  login: string;
-  resolvedAt: number;
-  checkedAt: number;
-}
-
-function accountFields(value: unknown): { id: number; login: string } | null {
-  if (value === null || typeof value !== "object") return null;
-  const { id, login } = value as Partial<Account>;
-  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0 || typeof login !== "string" || !LOGIN.test(login)) return null;
-  return { id, login };
-}
-
-function decodeAccount(raw: string | null): Account | null {
-  try {
-    const record = JSON.parse(raw ?? "null") as Partial<Account> | null;
-    const account = accountFields(record);
-    if (!account || record?.schemaVersion !== 1 || record.host !== HOST
-      || typeof record.resolvedAt !== "number" || !Number.isSafeInteger(record.resolvedAt) || record.resolvedAt < 0
-      || typeof record.checkedAt !== "number" || !Number.isSafeInteger(record.checkedAt) || record.checkedAt < record.resolvedAt) return null;
-    return { schemaVersion: 1, host: HOST, ...account, resolvedAt: record.resolvedAt, checkedAt: record.checkedAt };
-  } catch { return null; }
-}
 
 const cache = cachedJsonFile(decodeAccount, "git/forgeCommitAccount");
 const accountFile = () => statePath("forge-commit-account.json");
 let pending: { file: string; result: Promise<Account | null> } | null = null;
 let retry: { file: string; after: number } | null = null;
-
-export function ownerNoreplyAddress(account: Pick<Account, "login" | "id">): string {
-  return `${account.id}+${account.login}@${NOREPLY_HOST}`;
-}
-
-export function isOwnerNoreplyAddress(email: string): boolean {
-  const [local, host, extra] = email.split("@");
-  const [id, login, suffix] = local.split("+");
-  return extra === undefined && suffix === undefined && host === NOREPLY_HOST
-    && /^[1-9][0-9]*$/.test(id) && accountFields({ id: Number(id), login }) !== null;
-}
 
 async function refresh(file: string, held: Account | null, checkedAt: number,
   run: typeof runGithubCliRead, now: () => number): Promise<Account | null> {
