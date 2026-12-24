@@ -305,9 +305,9 @@ for (const cut of ["restart", "host-death", "limit"] as const) {
 }
 
 /** The stage's host is gone past the grace with no word from it: each pass is one lost host and its rerun. */
-async function loseHost(h: Awaited<ReturnType<typeof runningLane>>, n: number): Promise<void> {
+async function loseHost(h: Awaited<ReturnType<typeof runningLane>>, n: number, passes = 3): Promise<void> {
   h.ports.conversationHostUnavailableSince = async (id) => id === `conversation_stage_${n}` ? new Date(Date.parse(h.ports.now()) - 10 * 60_000).toISOString() : null;
-  for (let pass = 0; pass < 3; pass += 1) await tickPipelines([], h.ports);
+  for (let pass = 0; pass < passes; pass += 1) await tickPipelines([], h.ports);
 }
 
 for (const [row, order] of Object.entries(ORDERS)) {
@@ -325,13 +325,21 @@ for (const [row, order] of Object.entries(ORDERS)) {
   });
 }
 
-test("a rerun after a lost host takes the override accepted for the next attempt, and the rest from the work it repeats", async () => {
-  const h = await runningLane();
-  ORDERS.project(NAMED);
-  expect((await patchPipeline(h.id, { action: "override-stage", stageId: "build", effort: "low" }, h.ports)).error).toBeUndefined();
-  await loseHost(h, 1);
-  expect(h.launches).toEqual([OLD, { ...OLD, effort: "low" }]);
-});
+for (const accepted of ["while it ran", "between the loss and the rerun"]) {
+  test(`a rerun after a lost host takes the override accepted ${accepted}, and the rest from the work it repeats`, async () => {
+    const h = await runningLane();
+    ORDERS.project(NAMED);
+    const override = async () => expect((await patchPipeline(h.id, { action: "override-stage", stageId: "build", effort: "low" }, h.ports)).error).toBeUndefined();
+    if (accepted === "while it ran") await override();
+    else {
+      await loseHost(h, 1, 1);
+      expect(attemptsOf("build").map((attempt) => attempt.state)).toEqual(["failed"]);
+      await override();
+    }
+    await loseHost(h, 1);
+    expect(h.launches).toEqual([OLD, { ...OLD, effort: "low" }]);
+  });
+}
 
 test("a rerun of a Claude stage after a lost host keeps its account", async () => {
   changeRoleMapping({ builder: { config: NAMED } }, {});
