@@ -18,7 +18,6 @@ import { appendComposerDraft, ConversationComposer } from "./ConversationCompose
 import { resetRetainedQueueAdmissionsForTests } from "./retainedQueueAdmissions";
 import { readOutbox, resetOutboxForTests } from "./conversation/outbox";
 import { setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
-import { accessoryReserve, mobileComposerCeiling, mobileComposerUnitMax } from "@/lib/composerScroll";
 
 /**
  * What the operator sees when an injection does not simply work (#1560).
@@ -290,19 +289,9 @@ function press(textarea: HTMLTextAreaElement, key: string, modifiers: { altKey?:
 const menuAction = (host: HTMLElement, label: string) =>
   [...host.ownerDocument.querySelectorAll("button")].find((button) => button.textContent?.includes(label));
 
-/** The send menu opens on the send control's context menu, which is how the
-    composer has always exposed its secondary submissions. */
+/** The other ways to send stand in «⋯» of the field's row of tools. */
 async function openSendMenu(host: HTMLElement): Promise<void> {
-  for (const node of host.querySelectorAll("span")) {
-    const propsKey = Object.keys(node).find((candidate) => candidate.startsWith("__reactProps$"));
-    const props = propsKey
-      ? (node as unknown as Record<string, { onContextMenu?: (event: unknown) => void }>)[propsKey]
-      : null;
-    if (typeof props?.onContextMenu !== "function") continue;
-    await settle(() => props.onContextMenu!({ preventDefault() {}, stopPropagation() {} }));
-    return;
-  }
-  throw new Error("the send control exposed no context menu");
+  await settle(() => host.querySelector<HTMLButtonElement>("[data-composer-more-actions]")!.click());
 }
 
 

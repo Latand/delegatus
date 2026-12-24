@@ -207,7 +207,7 @@ for (const edit of ["model", "effort", "account", "speed"] as const) {
         await act(async () => { (document.querySelector('[data-runtime-sheet-account="acct-b"]') as HTMLButtonElement).click(); });
         await settle();
       } else {
-        await choose(edit === "model" ? "GPT-6.1-Sol" : edit === "effort" ? "xhigh" : "Standard");
+        await choose(edit === "model" ? "GPT-6.1-Sol" : edit === "effort" ? "Extra High" : "Standard");
       }
       expect(writes()).toHaveLength(1);
       expect(writes()[0]!.body).toMatchObject({ applyNow: true, serviceTier: edit === "speed" ? "standard" : "ultrafast" });
@@ -454,7 +454,7 @@ for (const launchModel of [null, "gpt-6-luna"] as const) {
     answerPatch = () => json({ ok: true, pipeline: lane });
     const { root } = await openSheet(codexFile);
     try {
-      await choose("xhigh");
+      await choose("Extra High");
       expect(writes()).toHaveLength(1);
       const body = writes()[0]!.body!;
       expect(body).toMatchObject({ action: "override-stage", stageId: "build", applyNow: true, engine: "codex", effort: "xhigh" });

@@ -1153,7 +1153,6 @@
 .kb .seat:not(.side):not(.folded) { min-height: calc(var(--seat-set-h) + var(--seat-grow)); max-height: var(--seat-grow-to, max(var(--seat-set-h), var(--seat-default-h))); }
 .kb .seat:not(.side) [data-orchestrator-conversation] > [data-composer-yields] { min-height: 72px; }
 .kb .seat:not(.side) [data-orchestrator-conversation] > form { max-height: none; flex-shrink: 1; min-height: 0; }
-.kb .seat [data-orchestrator-conversation] :is([data-turn-status], [data-live-tail-pill]) { display: none; }
 /* Each panel keeps its scroll to itself: at its top or end the wheel, a
    trackpad or a key stops there and the page stays between the seat and the
    board. The vertical axis only, since the sideways chain carries the board's
@@ -1161,12 +1160,10 @@
    from the heads (docs/design/independent-panel-scroll.md). */
 .kb .seat [data-orchestrator-conversation] [data-log-feed-scroller] { padding-top: 4px; padding-bottom: 0; overscroll-behavior-y: contain; }
 .kb .seat [data-orchestrator-conversation] [data-feed-state] { padding-bottom: 4px; }
-.kb .seat [data-orchestrator-conversation] [data-agent-control-strip] { padding-top: 2px; padding-bottom: 2px; }
-.kb .seat [data-orchestrator-conversation] > form { padding-top: 4px; padding-bottom: 4px; }
-/* The transcript, the control strip and the composer with its model row
-   start on the seat's inset, where the head's avatar does (#2185). */
-.kb .seat [data-orchestrator-conversation] :is([data-feed-state], [data-agent-control-strip]),
-.kb .seat [data-orchestrator-conversation] > form { padding-left: var(--inset-seat); padding-right: var(--inset-seat); }
+/* A seat with no composer keeps the control strip, on the seat's inset, where
+   the head's avatar starts (#2185). The feed's rows and the message field keep
+   the edges of the conversation's own line (timeline.css, field.css). */
+.kb .seat [data-orchestrator-conversation] [data-agent-control-strip]:not(form *) { padding: 2px var(--inset-seat); }
 .kb .seat-head [data-orchestrator-incumbent] { min-width: 0; }
 .kb .seat.folded [data-orchestrator-panel] > :not(.seat-head):not(.seat-rail):not([data-seat-recovery-alarm]) { display: none; }
 /* Two rows when the seat is open: the title, Previous seats and the seat's own
@@ -1386,17 +1383,14 @@
 .kb .reader.conv.folded { gap: 2px; padding-bottom: 6px; border-color: var(--border-default); max-height: none; }
 .kb .reader.conv.folded > :not(.conv-head):not(.rlatest) { display: none; }
 .kb .reader [data-feed-state] > .text-center { margin-top: 12px; margin-bottom: 8px; }
-/* One left edge inside an open conversation (#2185): the head, the avatars,
-   the «working…» row, the live-tail marker, the control strip, the composer
-   and its model row all start on the reader's inset. The transcript reaches
-   out to the reader's edges so its scrollbar sits there and its rows keep the
-   inset as their own padding; the rows below it are already inside it. A
-   conversation in the Stages sheet has no frame of its own and keeps its pane's. */
+/* One left edge around an open conversation (#2185): the head, the control
+   strip start on the reader's inset. The transcript and the message field
+   reach out to the reader's edges, so the scrollbar sits there and both keep
+   the edges of the conversation's own line (timeline.css, field.css). A conversation in
+   the Stages sheet has no frame of its own and keeps its pane's. */
 .kb .reader.conv:not(.in-sheet) [data-log-feed-scroller] { margin-left: calc(-1 * var(--inset-conversation)); margin-right: calc(-1 * var(--inset-conversation)); }
-.kb .reader.conv:not(.in-sheet) [data-feed-state] { padding-left: var(--inset-conversation); padding-right: var(--inset-conversation); }
-.kb .reader.conv:not(.in-sheet) :is([data-turn-status], [data-agent-control-strip], form) { padding-left: 0; padding-right: 0; }
-.kb .reader.conv:not(.in-sheet) [data-turn-status] { justify-content: flex-start; }
-.kb .reader.conv:not(.in-sheet) [data-live-tail-pill] { left: 0; translate: none; }
+.kb .reader.conv:not(.in-sheet) [data-agent-control-strip]:not(form *) { padding-left: 0; padding-right: 0; }
+.kb .reader.conv:not(.in-sheet) .fld-form { width: auto; margin: 0 calc(-1 * var(--inset-conversation)) -10px; }
 .kb .reader .conv-head { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex-shrink: 0; }
 .kb .reader .ch-row { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 28px; }
 .kb .reader .ch-row .spacer { flex: 1; }
