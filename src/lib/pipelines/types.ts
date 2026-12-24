@@ -1101,6 +1101,8 @@ export type PipelineRepairDelivery = {
 
 export type PipelinePublicationRecovery = {
   sha: string;
+  /** This exact commit was refused by the per-commit privacy content scan. */
+  privacyCommitContentRefused?: true;
   /** Recoverable failures across attempts, manual retries and ownership epochs. */
   failures: number;
   /** Failed publication attempts; superseded admissions are excluded. */
@@ -1110,6 +1112,10 @@ export type PipelinePublicationRecovery = {
   /** Newest 64 refusal and supersession records. totalAttempts also counts
       failed attempts omitted from this bounded history. */
   history: Array<{ operationId: string; epoch: number; at: string;
+    /** The scanner can name the parent of a corrective follow-up. */
+    privacyRefusedSha?: string;
+    /** Decision that retired this refusal and launched its continuation. */
+    decisionAnswerId?: string;
     cause: "cpu-admission" | "infrastructure-deadline" | "interrupted" | "check-failure" | "app-git-403" | "environment" | "remote-refusal" | "superseded";
     detail: string; retryAt: string | null }>;
 };
@@ -1139,6 +1145,10 @@ export type PipelinePublicationFailure = {
   /** The scanner reported only a configuration fault, and this head changes
       none of its script inputs. Computed on complete output before redaction. */
   privacyConfigurationFault?: true;
+  /** The per-commit privacy scan refused content of this operation's SHA. */
+  privacyCommitContentRefused?: true;
+  /** The scanner instead identified the accepted head's single parent. */
+  privacyRefusedParent?: string;
   /** Git refused HTTP access after its App credential helper verified a fresh mint. */
   retryableApp403?: boolean;
   /** Observation clock captured with the refusal, before recovery can restart. */
