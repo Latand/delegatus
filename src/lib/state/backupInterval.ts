@@ -58,6 +58,8 @@ function unprovenOffsiteCopy(marker: string, now: number): string | null {
       : `the marker of the outside copy could not be read (${code ?? "unknown error"})`;
   }
   if (!stats.isFile()) return "the marker of the outside copy is not a regular file";
+  /* A file system can hold a time no Date can: formatting it would throw. */
+  if (Number.isNaN(stats.mtime.getTime())) return "the marker of the outside copy has no usable date";
   const age = now - stats.mtimeMs;
   if (age < -OFFSITE_COPY_CLOCK_SKEW_MS) return "the marker of the outside copy is dated in the future";
   if (age <= OFFSITE_COPY_MAX_AGE_MS) return null;

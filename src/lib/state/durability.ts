@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { assertStateStartupMutation, assertDeploymentStateCopy } from "@/lib/stateOwnership";
 
-import { BACKUP_SETTINGS_FILE, readLargeStoreBackupInterval } from "./backupInterval";
+import { BACKUP_SETTINGS_FILE, OFFSITE_COPY_CLOCK_SKEW_MS, readLargeStoreBackupInterval } from "./backupInterval";
 import { databaseFileIdentity, databaseSwapMarker } from "./currentDatabase";
 import { legacyRollbackMirrorBudget, type RollbackMirrorStep } from "./checkpointRollbackMirrors";
 import { fsyncPath, writeJsonDurably } from "./durableJson";
@@ -316,6 +316,32 @@ export function listBackups(backupDirectory: string, database: string): BackupFi
     found.push({ name, file, at, bytes });
   }
   return found.sort((left, right) => right.at - left.at);
+}
+
+/** How old the newest of `backups` is, or null when nothing proves an age:
+    there is none, or it is stamped ahead of the clock. The clock was moved back
+    then, so the stamps of the older ones prove no age either. */
+function newestBackupAge(backups: readonly BackupFile[], now: Date, skewMs: number): number | null {
+  const age = backups[0] ? now.getTime() - backups[0].at : -Infinity;
+  return age < -skewMs ? null : Math.max(0, age);
+}
+
+/** After a copy taken at `now`: every copy stamped later was made before it, by
+    a clock that has since been moved back. Restamp those just under it, in
+    their order, so the retention and a restore see the new copy as the newest. */
+function restampBackupsAhead(backupDirectory: string, database: string, now: Date): void {
+  let at = now.getTime();
+  for (const backup of listBackups(backupDirectory, database)) {
+    if (backup.at <= now.getTime()) break;
+    let target: string;
+    do target = path.join(backupDirectory, `${backupPrefix(database)}${stamp(new Date(--at))}.sqlite`); while (exists(target));
+    try {
+      fs.renameSync(backup.file, target);
+      console.error(`[state durability] ${backup.name} is dated ahead of the clock; kept as ${path.basename(target)}`);
+    } catch (error) {
+      console.error(`[state durability] could not restamp ${backup.name}: ${errorText(error)}`);
+    }
+  }
 }
 
 /* ---- incidents ------------------------------------------------------------ */
@@ -908,8 +934,10 @@ export function backupDatabase(
   if (!database.backup) return { state: "disabled" };
   if (!exists(database.filename)) return { state: "absent" };
   const now = options.now ?? new Date();
-  const newest = listBackups(options.backupDirectory, database.name)[0];
-  if (newest && now.getTime() - newest.at < database.backup.intervalMs) return { state: "not-due" };
+  const backups = listBackups(options.backupDirectory, database.name);
+  const newest = backups[0];
+  const age = newestBackupAge(backups, now, OFFSITE_COPY_CLOCK_SKEW_MS);
+  if (age !== null && age < database.backup.intervalMs) return { state: "not-due" };
   const revision = readRevision(database);
   if (options.lastRevision && options.lastRevision === revision) return { state: "unchanged", revision };
 
@@ -962,6 +990,7 @@ export function backupDatabase(
     fs.chmodSync(partial, 0o600);
     fsyncPath(partial);
     fs.renameSync(partial, target);
+    restampBackupsAhead(options.backupDirectory, database.name, now);
     fsyncPath(options.backupDirectory);
   } catch (error) {
     removeTrio(partial);
@@ -1180,8 +1209,8 @@ export function backupsDue(stateDirectory: string, lastRevisions: ReadonlyMap<st
   const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
   return stateDatabases(stateDirectory, now).filter((database) => {
     if (!database.backup || !exists(database.filename)) return false;
-    const newest = listBackups(backupDirectory, database.name)[0];
-    if (newest && now.getTime() - newest.at < database.backup.intervalMs) return false;
+    const age = newestBackupAge(listBackups(backupDirectory, database.name), now, OFFSITE_COPY_CLOCK_SKEW_MS);
+    if (age !== null && age < database.backup.intervalMs) return false;
     const last = lastRevisions.get(database.name);
     return !last || last !== readRevision(database);
   }).map((database) => database.name);
@@ -1195,17 +1224,19 @@ export function databasesWithoutFreshCopy(stateDirectory: string, names: readonl
   const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
   return stateDatabases(stateDirectory, now).filter((database) => {
     if (!names.includes(database.name) || !exists(database.filename)) return false;
-    // A copy stamped ahead of this clock proves nothing about its age.
-    return !listBackups(backupDirectory, database.name).some((copy) =>
-      copy.bytes > 0 && copy.at <= now.getTime() && now.getTime() - copy.at <= FRESH_COPY_MAX_AGE_MS);
+    const age = newestBackupAge(listBackups(backupDirectory, database.name).filter((copy) => copy.bytes > 0), now, 0);
+    return age === null || age > FRESH_COPY_MAX_AGE_MS;
   });
 }
+
+const COPY_NOT_KEPT = "no copy from the last hour was left when the pass ended";
 
 /** Copy each of `names` that has no fresh copy, whatever the interval says.
     Retention runs before each copy, so what the last one superseded makes room
     for the next, and again when the pass ends, also after a failure. The first
     copy that cannot be made ends the pass: its outcome is the last one in the
-    answer, and the caller stops. */
+    answer, and the caller stops. Success is answered for what is on disk after
+    the last retention, never for a copy that was only taken. */
 export function ensureFreshCopies(
   stateDirectory: string,
   names: readonly string[] = LARGE_STORES,
@@ -1222,7 +1253,7 @@ export function ensureFreshCopies(
     retain();
     let outcome: BackupOutcome;
     try {
-      outcome = backupDatabase({ ...database, backup: { ...database.backup!, intervalMs: -Infinity } }, {
+      outcome = backupDatabase({ ...database, backup: { ...database.backup!, intervalMs: 0 } }, {
         backupDirectory, now, ...(options.freeBytes ? { freeBytes: options.freeBytes } : {}),
       });
     } catch (error) {
@@ -1233,6 +1264,13 @@ export function ensureFreshCopies(
     if (outcome.state !== "taken") break;
   }
   retain();
+  if (freshCopyFailure(outcomes) === null) {
+    const ended = options.now ?? new Date();
+    for (const { name } of databasesWithoutFreshCopy(stateDirectory, names, ended)) {
+      outcomes.set(name, { state: "failed", detail: COPY_NOT_KEPT });
+      recordBackupFailure(stateDirectory, backupDirectory, name, COPY_NOT_KEPT, ended);
+    }
+  }
   return outcomes;
 }
 
@@ -1265,6 +1303,8 @@ export async function ensureDeploymentCopiesInWorker(
   let failure: string | null;
   try {
     failure = freshCopyFailure(await ensureFreshCopiesInWorker(stateDirectory, LARGE_STORES, options));
+    const missing = databasesWithoutFreshCopy(stateDirectory)[0];
+    if (failure === null && missing) failure = `the copy of ${missing.name} failed: ${COPY_NOT_KEPT}`;
   } catch (error) {
     failure = errorText(error);
   }

@@ -769,6 +769,159 @@ test("a deployment gets its copies from the worker, and a refusal when they cann
   await expect(ensureDeploymentCopiesInWorker(directory, { launch: { ...launch, workerPath: path.join(directory, "absent.ts") } })).rejects.toThrow(DeploymentCopyRefusal);
 }, 30_000);
 
+/* The clock moved back past existing copies: stamps from before the step prove
+   no age, and a new copy sorts below them until they are restamped. */
+
+test.each(["configured", "hourly-fallback"] as const)("copies dated ahead of the clock never push out the copy before a deployment (%s mode)", (mode) => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const backups = backupDirectory(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  const marker = path.join(directory, "last-success");
+  writeSettings(directory, { offsiteCopyMarker: marker });
+  touchMarker(marker, new Date(now.getTime() + (mode === "configured" ? 0 : 3 * HOUR)));
+  expect(readLargeStoreBackupInterval(directory, now).fallback).toBe(mode === "hourly-fallback");
+  /* The copy dated five minutes ago is older than those ahead of it, so it is no fresh one. */
+  for (const name of LARGE_STORES) for (const [hours, bytes] of [[2, 22], [1, 11], [-1 / 12, 5]] as const) {
+    fakeBackup(backups, name, new Date(now.getTime() + hours * HOUR), bytes);
+  }
+  expect(databasesWithoutFreshCopy(directory, LARGE_STORES, now).map((database) => database.name)).toEqual([...LARGE_STORES]);
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  let outcomes;
+  try { outcomes = ensureFreshCopies(directory, LARGE_STORES, { now, budgetBytes: 1 }); } finally { errors.mockRestore(); }
+  expect(freshCopyFailure(outcomes)).toBeNull();
+  expect(databasesWithoutFreshCopy(directory, LARGE_STORES, now)).toEqual([]);
+  for (const name of LARGE_STORES) {
+    const outcome = outcomes.get(name);
+    if (outcome?.state !== "taken") throw new Error(`${name}: ${outcome?.state}`);
+    /* The new copy first, then the last one made before the step. */
+    expect(listBackups(backups, name).map(({ file, at, bytes }) => [file, now.getTime() - at, bytes]))
+      .toEqual([[outcome.file, 0, outcome.bytes], [expect.any(String), 1, 22]]);
+  }
+});
+
+test("copies dated ahead keep their order, their contents and the names already taken", () => {
+  const directory = sandbox();
+  seedTasks(directory, ["a"]);
+  const backups = backupDirectory(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  for (const [offset, bytes] of [[3 * HOUR, 33], [2 * HOUR, 22], [HOUR, 11], [-1, 5], [-HOUR, 6]] as const) {
+    fakeBackup(backups, "state.sqlite", new Date(now.getTime() + offset), bytes);
+  }
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try { expect(backupDatabase(stateDatabase(directory), { backupDirectory: backups, now }).state).toBe("taken"); } finally { errors.mockRestore(); }
+  expect(listBackups(backups, "state.sqlite").slice(1).map(({ at, bytes }) => [now.getTime() - at, bytes]))
+    .toEqual([[1, 5], [2, 33], [3, 22], [4, 11], [HOUR, 6]]);
+});
+
+test("a copy that is gone when the pass ends refuses the switch", async () => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  let asked = 0;
+  /* The room is asked for before each copy: the first one is gone by the second. */
+  const outcomes = ensureFreshCopies(directory, LARGE_STORES, { now, freeBytes: (backups) => {
+    if (asked++ === 1) for (const copy of listBackups(backups, "state.sqlite")) fs.rmSync(copy.file);
+    return 1e12;
+  } });
+  expect(asked).toBe(2);
+  expect(LARGE_STORES.map((name) => outcomes.get(name)?.state)).toEqual(["failed", "taken"]);
+  expect(freshCopyFailure(outcomes)).toContain("the copy of state.sqlite failed");
+  expect(readStorageIncidents(directory, { now }).map((incident) => [incident.kind, incident.database])).toEqual([["backup-failed", "state.sqlite"]]);
+
+  /* A worker that names no failure proves nothing: the caller looks for itself. */
+  const workerPath = path.join(directory, "silent.ts");
+  fs.writeFileSync(workerPath, 'process.stdout.write(JSON.stringify({ outcomes: [] }) + "\\n");');
+  const refused = await ensureDeploymentCopiesInWorker(directory, { launch: { executable: process.execPath, workerPath } })
+    .then(() => null, (error: unknown) => error);
+  expect(refused).toBeInstanceOf(DeploymentCopyRefusal);
+  expect((refused as Error).message).toContain("no copy from the last hour");
+}, 30_000);
+
+test.each([
+  /* While the marker is ahead the interval is an hour. Once this clock reaches
+     it, it proves a copy for two hours, then it is stale. In ticks of five minutes. */
+  ["left in the future", 3, false, [0, 12, 24, 61, 73, 85]], ["left in the future", 8, false, [0, 12, 24, 36, 48, 60, 72, 84, 121, 133, 145]],
+  ["kept fresh", 3, true, [0, 72, 144]], ["kept fresh", 8, true, [0, 72, 144]],
+] as const)("after a step back, with the marker %s (%i h), the running clock copies at once and then at the interval in use", async (_label, step, fresh, expected) => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const marker = path.join(directory, "last-success");
+  writeSettings(directory, { offsiteCopyMarker: marker });
+  const before = Date.parse("2026-09-18T12:00:00Z");
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const revisions = new Map<string, string>();
+  for (const hours of [-2, -1, 0]) {
+    runBackupPass(directory, revisions, { now: new Date(before + hours * HOUR), budgetBytes: 1 });
+    touchLargeStores(directory);
+  }
+  touchMarker(marker, new Date(before));
+
+  const start = before - step * HOUR;
+  const last = expected.at(-1)! + 5;
+  const at = (tick: number) => new Date(start + tick * 5 * 60_000);
+  let ticks = 0, tick = 0;
+  const taken: number[] = [];
+  const done = Promise.withResolvers<void>();
+  const running = startStateDurability({
+    stateDirectory: directory, incidents: [], tickMs: 1,
+    now: () => {
+      tick = ticks++;
+      if (fresh) touchMarker(marker, at(tick));
+      return at(tick);
+    },
+    ownsTraffic: () => { if (ticks <= last) return true; done.resolve(); return false; },
+    runPass: async (state, seen) => {
+      const now = at(tick);
+      const outcomes = runBackupPass(state, seen, { now, budgetBytes: 1 });
+      expect(LARGE_STORES.map((name) => outcomes.get(name)?.state)).toEqual(["taken", "taken"]);
+      for (const name of LARGE_STORES) expect(copies(directory, name).at(-1)).toBe(now.toISOString());
+      taken.push(tick);
+      touchLargeStores(directory);
+    },
+  });
+  try { await done.promise; } finally { running.stop(); errors.mockRestore(); }
+  expect(taken).toEqual([...expected]);
+  for (const name of LARGE_STORES) expect(copies(directory, name)).toHaveLength(2);
+}, 30_000);
+
+test("a clock one minute apart from the last copy is no step back", () => {
+  const directory = sandbox();
+  writeSettings(directory, { offsiteCopyMarker: null });
+  touchLargeStores(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  const newest = (ahead: number) => {
+    fs.rmSync(backupDirectory(directory), { recursive: true, force: true });
+    for (const name of LARGE_STORES) fakeBackup(backupDirectory(directory), name, new Date(now.getTime() + ahead), 10);
+    return backupsDue(directory, new Map(), now);
+  };
+  expect(newest(OFFSITE_COPY_CLOCK_SKEW_MS)).toEqual([]);
+  expect(newest(OFFSITE_COPY_CLOCK_SKEW_MS + 1)).toEqual([...LARGE_STORES]);
+});
+
+test("a marker with a time no date can hold means hourly copies and stops neither the schedule nor a deployment", () => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  const marker = path.join(directory, "last-success");
+  touchMarker(marker, now);
+  writeSettings(directory, { offsiteCopyMarker: marker });
+  const statSync = fs.statSync;
+  for (const mtimeMs of [-8.64e15 - 1000, 8.64e15 + 1000]) {
+    /* Few file systems store such a time, so the answer about the marker is made here. */
+    const stat = spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, ...rest: []) => {
+      const stats = statSync(file, ...rest);
+      if (file !== marker) return stats;
+      return Object.defineProperties(stats, { mtimeMs: { value: mtimeMs }, mtime: { value: new Date(mtimeMs) } });
+    }) as typeof fs.statSync);
+    try {
+      expect(readLargeStoreBackupInterval(directory, now)).toMatchObject({ intervalMs: HOUR, fallback: true, reason: expect.stringContaining("no usable date") });
+      expect(backupsDue(directory, new Map(), now)).toEqual([...LARGE_STORES]);
+      expect(databasesWithoutFreshCopy(directory, LARGE_STORES, now)).toHaveLength(2);
+    } finally { stat.mockRestore(); }
+  }
+});
+
 test("a backup is skipped with an incident when free space is below twice the database", () => {
   const directory = sandbox();
   const database = stateDatabase(directory);
