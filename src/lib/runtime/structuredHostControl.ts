@@ -2,7 +2,7 @@ import { invalidateAgentState } from "@/lib/agentState/invalidation";
 import { projectAgentStateDisplay } from "@/lib/agentState/model";
 import { cachedAgentObservation } from "@/lib/agentState/projectionCache";
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
-import { agentScopeProcesses, type BackgroundCommandSpare } from "./backgroundCommandSpare";
+import type { BackgroundCommandSpare } from "./backgroundCommandSpare";
 import { agentScopeCommand, differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, stopAgentScope, type AgentScopeIdentity } from "./agentScope";
 import { recordHostStop, withHostStopOrigin, type HostStopOrigin } from "./hostExit";
 import fs from "node:fs";
@@ -353,8 +353,8 @@ export type StructuredHostTerminationOutcome =
     };
 
 /** A `verified` termination found processes outside the captured tree still
-    in the recorded scope. Nothing was signalled there; the row keeps its scope
-    and refuses a successor until systemd collects it. */
+    in the recorded scope and could not release it. Nothing was signalled there;
+    the row keeps its scope and refuses a successor. */
 export const VERIFIED_SCOPE_STILL_LOADED = "the agent scope still holds processes outside the recorded host tree; they were left running and the scope is retired once systemd collects it";
 
 export interface StructuredHostTerminationDependencies {
@@ -397,21 +397,22 @@ export interface StructuredHostTerminationDependencies {
       identities captured from the recorded root's tree and retained
       survivors: whatever else the scope still holds was started there but
       can no longer be proven part of this host (a detached test run outlives
-      its exited engine for hours), so the scope is left to finish and the
-      row is retired only once systemd has collected it. Automatic recovery
-      uses `verified`. */
+      its exited engine for hours), so the scope is left to finish, and the
+      row is retired once systemd has collected it or `releaseScope` has put
+      it on record. Automatic recovery uses `verified`. */
   scopeMembers?: "all" | "verified";
   /** systemd LoadState of the recorded scope, read by `verified`. */
   scopeLoadState?(scope: AgentScopeIdentity): Promise<string>;
+  /** `verified` only: asked when the recorded engine and its captured tree are
+      gone and the scope is still loaded. True once the scope was put on record
+      as released: the row then lets go of it, its processes run on, and a
+      successor starts in its own scope. A throw refuses the termination. */
+  releaseScope?(scope: AgentScopeIdentity): Promise<boolean>;
   /** `verified` only: the agent's own running background commands, which this
-      termination leaves running. They are never captured or signalled, and
-      a scope that still holds nothing but them is released to them: the row
-      retires and a successor starts in its own scope. A function is asked
-      once, only when the live engine has descendants or the scope is still
-      loaded, so a stop with nothing to spare reads no transcript. */
+      termination leaves running. They are never captured or signalled. A
+      function is asked once, only when the live engine has descendants, so a
+      stop with nothing to spare reads no transcript. */
   spareBackgroundCommands?: BackgroundCommandSpare | null | (() => Promise<BackgroundCommandSpare | null>);
-  /** Every pid the recorded scope holds, read when spared commands remain. */
-  scopeProcesses?(scope: AgentScopeIdentity): Promise<number[]>;
   /** Previously captured descendants whose root may have exited between retries. */
   retainedSurvivors?: readonly ProcessIdentity[];
   protectedPids?(): Set<number>;
@@ -612,16 +613,6 @@ async function terminateStructuredHostTreeFenced(
     return { ok: false, status: 409, error: "structured scope belongs to a different host", remaining: [], survivors: [], stale: true };
   }
   const spareSource = dependencies.scopeMembers === "verified" ? dependencies.spareBackgroundCommands ?? null : null;
-  let spareRead: Promise<BackgroundCommandSpare | null> | null = null;
-  const readSpare = () => spareRead ??= typeof spareSource === "function" ? spareSource() : Promise.resolve(spareSource);
-  /* The scope stays loaded while spared commands run in it. It is released
-     to them only when every process it still holds is one of them. */
-  const onlySparedRemain = async (target: AgentScopeIdentity): Promise<boolean> => {
-    const spare = await readSpare();
-    if (!spare) return false;
-    const members = await (dependencies.scopeProcesses ?? agentScopeProcesses)(target);
-    return spare.covers(members, ppids());
-  };
   let scopeEnded = false;
   const endScope = async (): Promise<Extract<StructuredHostTerminationOutcome, { ok: false }> | null> => {
     if (!scope || scopeEnded) return null;
@@ -641,7 +632,7 @@ async function terminateStructuredHostTreeFenced(
           if (scope.bootEpoch !== current) throw new Error("agent scope boot identity changed");
           const state = await (dependencies.scopeLoadState
             ?? ((target: AgentScopeIdentity) => agentScopeCommand(["show", "--value", "-p", "LoadState", target.unit])))(scope);
-          if (state !== "not-found" && !await onlySparedRemain(scope)) throw new Error(VERIFIED_SCOPE_STILL_LOADED);
+          if (state !== "not-found" && !await dependencies.releaseScope?.(scope)) throw new Error(VERIFIED_SCOPE_STILL_LOADED);
         }
         const deniedAfter = await dependencies.authorizeAsync?.() ?? dependencies.authorize?.();
         if (deniedAfter) throw new Error(deniedAfter.error);
@@ -747,7 +738,8 @@ async function terminateStructuredHostTreeFenced(
   /* The agent's own running background commands leave the capture: they
      are never signalled, and the group signal is given up when one of them
      shares the engine's process group. */
-  const spare = spareSource && tree.some(candidate => candidate !== pid) ? await readSpare() : null;
+  const spare = spareSource && tree.some(candidate => candidate !== pid)
+    ? await (typeof spareSource === "function" ? spareSource() : spareSource) : null;
   const spared = spare ? spare.spared(tree, processParents) : new Set<number>();
   spared.delete(pid);
   let groupSignalAllowed = true;

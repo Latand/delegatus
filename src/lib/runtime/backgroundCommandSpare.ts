@@ -29,10 +29,6 @@ export interface BackgroundCommandSpare {
   /** The pids among `candidates` that run one of those commands, together
       with every descendant `parents` shows for them. */
   spared(candidates: Iterable<number>, parents: ReadonlyMap<number, number>): Set<number>;
-  /** True when every pid in `members` is such a command or descends from one
-      along `parents`. A member whose chain leaves the set (a daemon that
-      reparented itself) is not proven to be this host's work. */
-  covers(members: readonly number[], parents: ReadonlyMap<number, number>): boolean;
 }
 
 /** Reads the target of one standard descriptor, or null. */
@@ -83,26 +79,6 @@ export function backgroundCommandSpare(
         pending.push(...children.get(pid) ?? []);
       }
       return spared;
-    },
-    covers(members, parents) {
-      if (members.length === 0) return false;
-      const memberSet = new Set(members);
-      const proven = new Map<number, boolean>();
-      const provenFor = (pid: number): boolean => {
-        const chain: number[] = [];
-        let current: number | undefined = pid;
-        let result = false;
-        while (current !== undefined && memberSet.has(current) && chain.length <= memberSet.size) {
-          const known = proven.get(current);
-          if (known !== undefined) { result = known; break; }
-          chain.push(current);
-          if (commandOf(current)) { result = true; break; }
-          current = parents.get(current);
-        }
-        for (const link of chain) proven.set(link, result);
-        return result;
-      };
-      return members.every(provenFor);
     },
   };
 }

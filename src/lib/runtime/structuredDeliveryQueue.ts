@@ -23,7 +23,7 @@ import { parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
 import { SEAT_QUOTA_RECOVERY_ROLE } from "./recoveryNotices";
 import { CHECKOUT_MERGER_OPERATION_PREFIX } from "./checkoutMergerRecovery";
 import type { RuntimeKillTarget, RuntimeRetirementClaim, RuntimeTransitionOptions, RuntimeInjectionBinding, RuntimeSendSettings, RuntimeTransitionDetails } from "./contracts";
-import { MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
+import { DELIVERY_REASON_LIMIT, MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
 import { captureProcessIdentity, processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { evidenceAgrees, readEvidence, readEvidenceSync, readEvidenceWithin, readOptionalEvidence, type Evidence } from "./evidence";
 import type { CompactCapableHost, DeliveryAcceptanceObservation, DeliveryReceipt, DeliveryTimingMark, DeliveryTimingObserver, EngineHost, FirstDispatchEvidence, QueueEntry, RuntimeInjectOutcome, RuntimeSteerOutcome } from "./engineHost";
@@ -895,7 +895,7 @@ function progressTerminalState(status: string): "delivered" | "failed" | "uncert
 
 function failureReason(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  return (message.trim() || "structured host delivery failed").slice(0, 240);
+  return (message.trim() || "structured host delivery failed").slice(0, DELIVERY_REASON_LIMIT);
 }
 
 function isThreadReadTimeout(error: unknown): boolean {
@@ -4272,7 +4272,7 @@ export class StructuredDeliveryQueue {
         reason = `structured host recovery failed after ${attempts} contended attempts: ${failureReason(error)}`;
       }
       this.contendedRecoveries.delete(effect.operationId);
-      await this.transitionUnlessSettled(effect.operationId, "failed", { reason: reason.slice(0, 240) });
+      await this.transitionUnlessSettled(effect.operationId, "failed", { reason: reason.slice(0, DELIVERY_REASON_LIMIT) });
     }
   }
 

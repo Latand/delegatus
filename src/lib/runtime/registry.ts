@@ -1,8 +1,9 @@
-import { recordedAgentScope, sameAgentScope } from "./agentScope";
+import { recordedAgentScope, sameAgentScope, type AgentScopeIdentity } from "./agentScope";
+import { agentEngineAmong, describeAgentScope, describeProcesses, recordReleasedAgentScope } from "./agentScopeLeftovers";
 import fs from "node:fs";
 import { orchestratorSeatStoreSignature } from "@/lib/orchestrator/seatStore";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
-import { backgroundCommandSpareFor, type BackgroundCommandSpare } from "./backgroundCommandSpare";
+import { agentScopeProcesses, backgroundCommandSpareFor, type BackgroundCommandSpare } from "./backgroundCommandSpare";
 import { ORPHANED_HOST_REAP, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
@@ -1159,6 +1160,7 @@ async function endRecordedStructuredTree(
     return spared;
   };
   let capture: StructuredTerminationCapture | null = null;
+  let releasedMembers: readonly number[] | null = null;
   const authorize = (): { status: 409; error: string } | null => {
     const current = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
     const recorded = current?.structuredHost?.process ?? null;
@@ -1201,9 +1203,22 @@ async function endRecordedStructuredTree(
        identities captured from the recorded root's tree. A process the agent
        detached into its scope (a long test run) can outlive the engine by
        hours; killing the whole cgroup once the root was dead ended such a run
-       during a startup retry. The row keeps the scope until systemd collects
-       it, which refuses a successor beside those processes meanwhile. */
+       during a startup retry, and keeping the row on that scope refused every
+       resume until the run ended. So the scope is put on record and released:
+       its processes run on, and the successor starts in a scope of its own. */
     scopeMembers: "verified",
+    releaseScope: async scope => {
+      if (engine !== "claude" && engine !== "codex" || !processIdentityProvenDead(root)) return false;
+      // A setup still adopting this row owns its cleanup, its scope included.
+      const { unfinishedStructuredAdoption } = await import("@/lib/agent/registry");
+      if (registry.agentStateRead(file => unfinishedStructuredAdoption(file, key))) return false;
+      const members = await (dependencies.scopeProcesses ?? agentScopeProcesses)(scope);
+      const engineMember = agentEngineAmong(members, key.sessionId);
+      if (engineMember !== null) throw new Error(`the agent scope still holds an engine process (pid ${engineMember})`);
+      await recordReleasedAgentScope(registry.filename, { key: sessionKeyId(key), scope, root, releasedAt: new Date().toISOString() });
+      releasedMembers = members;
+      return true;
+    },
     spareBackgroundCommands,
   });
   if (outcome.ok) {
@@ -1211,6 +1226,8 @@ async function endRecordedStructuredTree(
     if (left) console.error("[structured hosts] recovery left the agent's running background commands in place", {
       key: sessionKeyId(key), pid: root.pid, source, tasks: left.taskIds,
     });
+    const members = releasedMembers as readonly number[] | null;
+    if (members) console.error(`[structured hosts] released ${targetScope!.unit} of exited host ${sessionKeyId(key)}; still running there: ${describeProcesses(members)}`);
     return true;
   }
   if (outcome.terminationStarted && outcome.survivors.length > 0) {
@@ -1222,7 +1239,10 @@ async function endRecordedStructuredTree(
 /** Test seams for the termination ladder an orphan stop runs. */
 export type StructuredOrphanStopDependencies = Pick<StructuredHostTerminationDependencies,
   "signal" | "sleep" | "graceMs" | "deadlineMs" | "protectedPids" | "stopScope" | "scopeLoadState"
-  | "spareBackgroundCommands" | "scopeProcesses">;
+  | "spareBackgroundCommands"> & {
+    /** Every pid the recorded scope holds. */
+    scopeProcesses?(scope: AgentScopeIdentity): Promise<number[]>;
+  };
 
 /** Stops the engine process a terminal row still records, and everything it
     started, once no live writer claim owns that row, so a claim refused over
@@ -1244,6 +1264,26 @@ export async function stopTerminalStructuredOrphan(
     && !processIdentityProvenDead(orphan))) return false;
   return terminateVerifiedStructuredOrphan(registry, key, orphan, entry.claimOwner ?? null, dependencies, undefined,
     { caller: "terminal-recovery", claimRefusal: claimDecision?.refusal ?? null });
+}
+
+/** Why a resume could not claim its row: the refusal code, whether the
+    recorded engine still runs, and the processes its scope or an unfinished
+    stop still holds. */
+export async function structuredClaimRefusalDetail(
+  registry: AgentRegistry,
+  key: SessionKey,
+  refusal: StructuredHostClaimDecision["refusal"],
+  dependencies: StructuredOrphanStopDependencies = {},
+): Promise<string> {
+  const entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
+  const engine = entry?.structuredHost?.process;
+  const parts: string[] = [refusal ?? "unknown"];
+  if (engine) parts.push(`recorded engine pid ${engine.pid} is ${processIdentityStatus(engine)}`);
+  const survivors = (entry?.structuredTerminationSurvivors ?? []).filter(identity => processIdentityStatus(identity) !== "dead");
+  if (survivors.length) parts.push(`an unfinished stop holds ${describeProcesses(survivors.map(identity => identity.pid))}`);
+  const scope = recordedAgentScope(entry?.structuredHost);
+  if (scope) parts.push(await describeAgentScope(scope, dependencies.scopeProcesses ?? agentScopeProcesses));
+  return parts.join("; ");
 }
 
 export type OrphanedStructuredHostStop =
