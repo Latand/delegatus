@@ -2,8 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject } from "@/lib/projects/aliases";
-import { initializeStateCollections, readStateCollectionRevisions, SqliteStateCollection, stateCollectionsInitialized, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
-import { issueReportDecisionApproves, issueReportFormLanguage, issueReportOptionDigest, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import { initializeStateCollections, readStateCollectionRevisions, sharedStateReadonlyDatabase, SqliteStateCollection, stateCollectionsInitialized, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
+import { issueReportDecisionApproves, issueReportFormLanguage, issueReportOptionDigest, issueReportOptions, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
 import { readIssueReportText } from "@/lib/issueReports/store";
 import { PrototypeError, PROTOTYPE_LIMITS } from "./input";
 import type { PrototypeReviewRound } from "./types";
@@ -225,6 +225,9 @@ export function findSeatRound(reviewId: string): PrototypeReviewRound | undefine
 
 interface ReportConsent { digest: string; approved: boolean; operatorProof?: true }
 
+/** A report round's human answer approves publication on either option that names the report. */
+const reportApproved = (round: PrototypeReviewRound) => issueReportDecisionApproves(round.decision, ISSUE_REPORT_QUESTION_ID, issueReportOptions(round));
+
 function reportDigest(round: PrototypeReviewRound | undefined): string | undefined {
   const question = round?.questions?.[0];
   if (!round || question?.id !== ISSUE_REPORT_QUESTION_ID) return;
@@ -247,10 +250,10 @@ const consentSeed: StateCollectionSeed<unknown> = {
     const rows = new Map<string, ReportConsent>();
     const human = loadSeatRounds().filter(humanDecision).sort((a, b) =>
       a.decision!.at.localeCompare(b.decision!.at)
-        || Number(issueReportDecisionApproves(b.decision)) - Number(issueReportDecisionApproves(a.decision)));
+        || Number(reportApproved(b)) - Number(reportApproved(a)));
     for (const round of human) {
       const digest = reportDigest(round);
-      if (digest) rows.set(digest, { digest, approved: issueReportDecisionApproves(round.decision), operatorProof: round.decision?.reportOperatorProof });
+      if (digest) rows.set(digest, { digest, approved: reportApproved(round), operatorProof: round.decision?.reportOperatorProof });
     }
     return [...rows.values()];
   },
@@ -277,6 +280,15 @@ function consentStore() {
   return store;
 }
 
+/** New previews track consent from creation. Before the ledger migration,
+ * legacy previews still require the decision path to establish operator proof. */
+export function existingDelegatedReportConsent(digest: string): boolean {
+  const filename = statePath("state.sqlite");
+  if (stateCollectionsInitialized(filename, [consentSeed])) return issueReportConsent(digest)(true);
+  const marker = sharedStateReadonlyDatabase(filename).query("SELECT 1 FROM state_collections WHERE collection = ?").get(consentSeed.collection);
+  return !marker && readIssueReportText(digest)?.consentTracked === true;
+}
+
 /** Open before decision admission so the migration never nests a write. */
 export function issueReportConsent(digest: string, directory?: string): (delegated: boolean) => boolean {
   const store = consentStore();
@@ -301,7 +313,7 @@ export function mutateSeatRound<T>(reviewId: string, change: (round: PrototypeRe
     const previousRevision = round.decision?.revision;
     const result = change(round);
     if (digest && humanDecision(round) && round.decision?.revision !== previousRevision) {
-      records.push({ digest, approved: issueReportDecisionApproves(round.decision), operatorProof: round.decision?.reportOperatorProof });
+      records.push({ digest, approved: reportApproved(round), operatorProof: round.decision?.reportOperatorProof });
     }
     if (JSON.stringify(round) !== before) tx.put(round);
     return result;

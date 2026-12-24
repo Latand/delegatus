@@ -158,6 +158,8 @@ export type StageFindingSeverity = typeof STAGE_FINDING_SEVERITIES[number];
 export type StageFinding = { severity: StageFindingSeverity | null; text: string };
 
 export type StageVerdict = {
+  /** The final screenshots a passing visual check looked at. */
+  frames?: import("./verdict").RenderedFrame[];
   status: StageVerdictStatus;
   /** Explicit inability to proceed. Prose never classifies this state. */
   blocked?: boolean;
@@ -200,9 +202,9 @@ export type PipelineEdgeActivation = {
   /** On a fail activation: the source's budget was spent, so this is the
       one handoff past it (#1868). It spends no reviewed round, and the
       target's pass follows the source's pass edge. A terminal source
-      re-checks the final fix once before completion. */
+      completes on the final fix. */
   budgetSpent?: true;
-  /** The single terminal check after a spent budget's final fix. */
+  /** A terminal re-check retained from an older controller or review grant. */
   budgetRecheck?: true;
 };
 
@@ -459,6 +461,10 @@ export type PipelineStageAttempt = {
   runtimeEvidenceSince?: string;
   /** Explicit account policy for the live attempt after an apply-now edit. */
   runtimeAccountPin?: string | null;
+  /** The Claude account an automatic relaunch of this attempt starts on: the
+      account its predecessor was cut or lost on. Claude work never moves to
+      another account by itself (operator decision, 2026-12-19). */
+  claudeAccountKept?: string;
   /** Answer that created this continuation; forces lease-free activation. */
   decisionAnswerId?: string;
   /** Lineage-adopted evidence. Historical attempts never drive the execution cursor. */
@@ -530,6 +536,8 @@ export type PipelineStageAttempt = {
     failedAccounts?: string[];
     capacityProbes?: number;
     retryCancelled?: boolean;
+    /** Current custody obstacle for the parked refusal's exact host. */
+    hostRetirementBlockedBy?: string;
     /** A parked quota cut owes a fresh retry-stage after resumeAt. An operator
         control change or a different park cancels this obligation. */
     stageRetry?: { controlGeneration: string | null; detail: string; fallback?: boolean };
@@ -782,6 +790,8 @@ export type PipelineStageAttempt = {
     commitCustody?: { branch: string; tree: string; paths: string[] };
     committedSha?: string;
     republishQueued?: true;
+    /** An environmental refusal grants a retry of the accepted tree only. */
+    preserveTree?: true;
     reviewRequired?: boolean;
     /** The park the refusal would have caused (its cause and action on the
         first line). Every park after the repair starts with that line. */
@@ -794,6 +804,9 @@ export type PipelineStageAttempt = {
   /** Fresh producer repair identity and durable lane-wide round. The original
       passed attempt remains history; controller restarts retain this budget. */
   publicationRepairFrom?: { stageId: string; attempt: number; round: number };
+  /** One privacy-only metadata rewrite may replace the unpublished tip while
+      retaining its verified published ancestor and a fresh commit receipt. */
+  publicationMetadataRewrite?: { stageId: string; attempt: number; round: number; publishedSha: string };
   /** Spawn calls this attempt has made across its activations, immediate
       handshake retries included (#1678). Each consumed one client attempt id,
       so the next retry index starts here. Persisted before the call is made:
@@ -841,6 +854,8 @@ export type PipelineStageAttempt = {
       the engine made it on its own. */
   launchedBy?: PipelineHandLaunch;
   output: string | null;
+  /** Exact commit verified when an operator or agent skipped this attempt with acceptedSha. */
+  acceptedSkipSha?: string;
   verdict: StageVerdict | null;
   /** A committed fixer self-fail accepted for independent review. Keeps the
       original verdict while publication recovery retries the accepted head. */
@@ -1024,6 +1039,8 @@ export type PipelineUnconfirmedHost = {
   conversationId: string | null;
   agentPath: string | null;
   paneId: string | null;
+  launchId?: string | null;
+  parkedRefusal?: true;
   operationId: string | null;
   detail: string;
   at: string;
@@ -1140,9 +1157,9 @@ export type PipelineDelivery = {
   /** A forge identity/ancestry refusal remains authoritative across retries
       and process restarts until the same PR is read back at the accepted head. */
   pullRequestRefusal?: { epoch: number; sha: string; number: number | null; head: string | null; reason: string };
-  /** A final-fix body refresh deferred while Git proved publication. The body
-      is reconstructed from this summary and the PR's later verified body. */
-  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; nextAttemptAt?: string };
+  /** Body refresh deferred while Git proved publication. A review pass can
+      replace only an existing marked result for an older head. */
+  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; kind?: "review-pass"; nextAttemptAt?: string };
   /** A Git-verified pass handed off to review while the forge could not list
       its first PR. The controller retries discovery/creation from this pass. */
   pendingFirstPullRequest?: { epoch: number; sha: string; stageId: string; attempt: number };
@@ -1242,9 +1259,12 @@ export type PipelineCloseTeardown = {
     every host confirmed gone, no close waits on a spawn, and no delivery is in
     flight. A completed or closed pipeline that fails this still owns its
     checkout. */
-export function pipelineActivitySettled(
-  pipeline: Pick<Pipeline, "closeTeardown" | "closeReport" | "activationCloseRequested" | "delivery">,
-): boolean {
+export function pipelineActivitySettled(pipeline: {
+  closeTeardown?: Pick<PipelineCloseTeardown, "phase"> | null;
+  closeReport?: Pick<PipelineCloseReport, "stillRunning" | "unconfirmed"> | null;
+  activationCloseRequested?: boolean | null;
+  delivery?: { active?: boolean | null; operation?: { state?: string | null } | null } | null;
+}): boolean {
   if (pipeline.closeTeardown && (pipeline.closeTeardown.phase !== "settled" || pipeline.closeReport?.stillRunning.length || pipeline.closeReport?.unconfirmed.length)) return false;
   if (pipeline.activationCloseRequested) return false;
   if (pipeline.delivery?.active || pipeline.delivery?.operation?.state === "running") return false;
@@ -1260,6 +1280,8 @@ export type PipelineRemoteAction = {
   settledAt?: string;
   error?: string;
   actor: import("@/lib/pauseResumeActor").PauseResumeActor | null;
+  /** Full commit requested by an exact skip, retained before Git runs. */
+  acceptedSha?: string;
   /** Older intents can misattribute agent skips to the operator; actor alone is no waiver. */
   operatorCriticSkip?: true;
   retryReceipt?: { launchId: string; state: import("./engine").PipelineSpawnReceipt["state"]; claimId?: string };
@@ -1432,6 +1454,15 @@ export type Pipeline = {
   taskFinishWaits?: PipelineTaskFinishWait[];
   /** The conflict and base movement this successor was created to refresh. */
   refreshOf?: PipelineRefreshOf;
+  /** Board summary only: the stored lane's revision, the value
+      `GET /api/pipelines/:id` answers as `revision`. Never stored. */
+  boardRevision?: string;
+  /** Board summary only, on a lane that names no task: the tasks its own
+      conversations link to it that the summary did not carry, by the task's
+      project. The lane's menu reads them by id. Never stored. */
+  boardLinkedTaskIds?: Record<string, string[]>;
+  /** Board summary only: long texts and attempt bodies were left out. */
+  omitted?: { texts: true };
 };
 
 export type PipelineTaskFinish = {
@@ -1486,6 +1517,8 @@ export type PipelineMerge = {
   /** A proactive write began without a terminal forge receipt. Only receipt
       reconciliation, never a repeated write, may advance it automatically. */
   effectUncertain?: boolean;
+  /** A definitive author refusal leaves one retry without the override. */
+  authorRetry?: { repository: string; prNumber: number; head: string; attempt: number };
   /** Enrolled when this release automatically lands the PR. */
   postMergeWatch?: boolean;
   /** Required main checks passed on this exact merge commit. */
@@ -1648,7 +1681,7 @@ export type PatchPipelineRequest = {
   link?: string | number | Array<string | number>;
   /** for attach-link: overrides whether the number is a PR or an issue. */
   kind?: import("@/lib/forge/workLinks").WorkLinkKind;
-  /** attach-link only: true marks partial delivery, false clears it. */
+  /** attach-link only: true marks partial delivery, false marks full delivery. */
   part?: boolean;
   /** Creator transcript used by set-src. */
   srcPath?: string;

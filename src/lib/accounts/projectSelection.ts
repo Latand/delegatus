@@ -1,7 +1,8 @@
-import { selectHeadlessAccount } from "./headlessSelection";
+import { selectHeadlessAccount, type AccountCapacityRanking } from "./headlessSelection";
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import type { DurableQuotaObservation } from "./migration/contracts";
+import { readInactiveAccountIds } from "./accountsStore";
 import {
   allowedAccountIdsForProject,
   fallbackAccountIdsForProject,
@@ -37,7 +38,9 @@ import {
  *    automatic origin. → `admitAutomaticAccountTarget`, per conversation.
  * 6. **The lazy active-account migration** on the delivery path —
  *    `requestConversationMigrationToActiveAccount`. → same, for one conversation,
- *    and it moves nothing while `placedAccountHolds` keeps the pool's placement.
+ *    and it moves nothing while `placedAccountHolds` keeps the conversation on
+ *    its own account, unless the operator switched the whole engine while the
+ *    conversation was inactive (`EngineRoute.switchOnMessage`).
  * 7. **The one-click reseat** — `chooseProjectReseatTarget`. Drawn from the pool;
  *    it keeps its own STRICTER capacity bar (real headroom, not merely "not
  *    exhausted"), because a successor seat picked on a nearly spent account is
@@ -115,7 +118,21 @@ export type ProjectAccountSelection =
   | { kind: "available"; accountId: string | null }
   | { kind: "not_allowed"; accountId: string; allowedAccountIds: string[] }
   | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[] }
-  | { kind: "unavailable"; allowedAccountIds: string[] };
+  | { kind: "unavailable"; allowedAccountIds: string[] }
+  /** The account the work names is hidden by the operator («Сховати»). Never
+      substituted: the work waits until somebody names another account or
+      shows this one again. */
+  | { kind: "inactive"; accountId: string; allowedAccountIds: string[] };
+
+/**
+ * The accounts the operator hid, for one selection. A caller that already read
+ * them passes `inactiveIds`; every other caller gets the durable record, so a
+ * seam that builds its own candidate list cannot forget the rule.
+ */
+export function selectionInactiveIds(engine: ProjectAccountSelectionInput["engine"], inactiveIds?: Iterable<string>): Set<string> {
+  if (inactiveIds) return new Set(inactiveIds);
+  return engine === "claude" || engine === "codex" ? readInactiveAccountIds(engine) : new Set();
+}
 
 export interface ProjectAccountSelectionInput {
   project: string | null;
@@ -156,8 +173,10 @@ export interface ProjectAccountSelectionInput {
   excludedIds?: readonly string[];
   /** Accounts this launch has terminal evidence are temporarily unavailable. */
   unavailableIds?: readonly string[];
-  /** Exhausted-seat replacement requires measured weekly headroom or approved credits. */
-  ranking?: "weekly";
+  /** Accounts the operator hid from work. Omitted reads the durable record. */
+  inactiveIds?: readonly string[];
+  /** Automatic seat replacement uses subscription capacity. Quota rotation also requires fresh usage below its threshold. */
+  ranking?: AccountCapacityRanking;
   /**
    * Historical caller hint, retained for compatibility. Every unpinned launch
    * now ranks its permitted accounts by capacity and binding reset (#2018),
@@ -190,6 +209,10 @@ export interface ProjectAccountSelectionInput {
 export function selectProjectAccount(input: ProjectAccountSelectionInput): ProjectAccountSelection {
   const allowed = input.engine === "copilot" || input.engine === "antigravity" ? null : allowedAccountIdsForProject(input.project, input.engine, input.bindings);
   const requestedId = input.requestedId?.trim() || null;
+  /* A hidden account takes no new work, whoever names it and however: the
+     operator hid it so that nothing would ask it to sign in or run. */
+  const inactive = selectionInactiveIds(input.engine, input.inactiveIds);
+  if (requestedId && inactive.has(requestedId)) return { kind: "inactive", accountId: requestedId, allowedAccountIds: allowed ?? [] };
   /* Turbo's paid-credit approval names accounts for this project only. */
   const guarded = (id: string) => {
     const block = accountCreditGuardBlock(input.engine, id, input.observations.find(item => item.accountId === id)?.limits);
@@ -208,20 +231,21 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
     return { kind: "not_allowed", accountId: requestedId, allowedAccountIds: allowed };
   }
   if (requestedId && !input.requireCapacity) return { kind: "available", accountId: requestedId };
-  const unavailable = new Set(input.unavailableIds ?? []);
+  const unavailable = new Set([...input.unavailableIds ?? [], ...inactive]);
   const permitted = allowed === null
     ? [...input.accounts]
     : input.accounts.filter((account) => allowed.includes(account.id));
   const candidates = permitted.filter((account) => !unavailable.has(account.id) && (!requestedId || account.id === requestedId));
   /* A preference outside the allowed set only orders candidates, so dropping it
      changes the order and never the set — the set is the fence. */
-  const preferred = allowed === null || (input.preferredId && allowed.includes(input.preferredId))
-    ? input.preferredId ?? null
-    : null;
+  const preferred = input.preferredId && inactive.has(input.preferredId) ? null
+    : allowed === null || (input.preferredId && allowed.includes(input.preferredId))
+      ? input.preferredId ?? null
+      : null;
   const fallbackIds = new Set(input.engine === "copilot" || input.engine === "antigravity" ? []
     : fallbackAccountIdsForProject(input.project, input.engine, input.bindings));
-  const choose = (pool: typeof candidates) => selectHeadlessAccount(
-    pool,
+  const selected = selectHeadlessAccount(
+    candidates,
     [...input.observations],
     preferred,
     [...(input.excludedIds ?? [])],
@@ -229,12 +253,10 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
     input.model,
     id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
     input.ranking,
+    requestedId ? undefined : fallbackIds,
   );
-  const primary = requestedId ? candidates : candidates.filter(account => !fallbackIds.has(account.id));
-  const primarySelection = choose(primary);
-  const selected = primarySelection.kind === "available" ? primarySelection : choose(candidates);
   if (selected.kind === "available") return selected;
-  const consulted = requestedId ? [requestedId] : allowed ?? permitted.map((account) => account.id);
+  const consulted = requestedId ? [requestedId] : (allowed ?? permitted.map((account) => account.id)).filter((id) => !inactive.has(id));
   return selected.kind === "exhausted"
     ? { kind: "exhausted", resetsAt: selected.resetsAt, allowedAccountIds: consulted }
     : { kind: "unavailable", allowedAccountIds: consulted };
@@ -269,11 +291,14 @@ export interface AutomaticAccountTargetInput {
       engine's launch default, exactly as it always did. */
   model?: string | null;
   now?: number;
+  /** Accounts the operator hid from work. Omitted reads the durable record. */
+  inactiveIds?: readonly string[];
 }
 
 export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput): ProjectAccountSelection {
   const allowed = allowedAccountIdsForProject(input.project, input.engine, input.bindings);
   const targetId = input.targetId.trim();
+  if (selectionInactiveIds(input.engine, input.inactiveIds).has(targetId)) return { kind: "inactive", accountId: targetId, allowedAccountIds: allowed ?? [] };
   const blocked = accountCreditGuardBlock(input.engine, targetId, input.observations.find(item => item.accountId === targetId)?.limits);
   const guarded = blocked && !turboCreditExemptFor(input.project, targetId, input.now) ? blocked : null;
   if (guarded) return { kind: "exhausted", ...guarded, allowedAccountIds: allowed ?? [targetId] };
@@ -312,20 +337,28 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
 }
 
 /**
- * Whether work a bound project's pool already placed stays where it is when
- * the engine's routing points elsewhere. The launch picked this account from
- * the pool by room, and routing only broke a tie there, so a later send that
- * moves it onto the routed account undoes the placement for no reason and
- * pays for a migration. An account the pool still allows and that still has
- * room keeps the work; one the pool dropped, or with no room left, lets the
- * lazy move go ahead as before.
+ * Whether work stays on the account it runs on when the engine's routing
+ * points elsewhere. The launch picked this account by room, and routing only
+ * broke a tie there, so a later send that moves it onto the routed account
+ * undoes the placement for no reason and pays for a migration.
  *
- * An unbound project has no placement of its own: its launches take the
- * engine's default, so the routed account is its placement and the lazy move
- * stays exactly as it was.
+ * Launches of an unbound project are placed by the same ranking over every
+ * listed account, so the answer is the same with a binding and without one.
+ * An account the pool dropped or the operator hid never holds the work.
+ *
+ * Codex work stays while its account has room; one that is signed out or
+ * confirmed full lets the move go ahead.
+ *
+ * Claude work stays even when its account runs out of room or its login fails:
+ * the operator decides where it goes (decision of 2026-12-19). Their own
+ * engine-wide switch is read by the caller and still moves it.
  */
 export function placedAccountHolds(input: Omit<AutomaticAccountTargetInput, "targetId"> & { accountId: string }): boolean {
-  if (allowedAccountIdsForProject(input.project, input.engine, input.bindings) === null) return false;
+  if (input.engine === "claude") {
+    const allowed = allowedAccountIdsForProject(input.project, input.engine, input.bindings);
+    return (allowed === null || allowed.includes(input.accountId))
+      && !selectionInactiveIds(input.engine, input.inactiveIds).has(input.accountId);
+  }
   return selectProjectAccount({ ...input, accounts: [{ id: input.accountId, authPresent: true }],
     requestedId: input.accountId, requireCapacity: true }).kind === "available";
 }

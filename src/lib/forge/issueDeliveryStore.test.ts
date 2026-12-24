@@ -8,31 +8,50 @@ afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 // Each pass is a real process: the boundary, failure count and finality must
 // come from durable records, with no surviving module cache or global slot.
 const child = `
-const { buildPipeline, assignPipelineDelivery, loadPipelines, savePipelines, withPipelineMutation, archiveSettledPipelines } = await import("./src/lib/pipelines/store");
+const { buildPipeline, assignPipelineDelivery, loadPipelines, savePipelines, withPipelineMutation, archiveSettledPipelines,
+  hasLaterArchivedDeliveryOwner } = await import("./src/lib/pipelines/store");
 const { creationIssueLinks, issueDeliverySince, sweepIssueDelivery } = await import("./src/lib/forge/issueDelivery");
 const { emptyRepositoryEntry, forgeViewOf } = await import("./src/lib/forge/cache");
 const { ForgeAppWriteRefused } = await import("./src/lib/forge/appWrite");
 const scenario = process.env.DELIVERY_CASE;
 const at = "2026-11-01T12:00:00.000Z";
-const now = Date.parse(at) + Number(process.env.DELIVERY_PASS) * 600000;
+const pass = Number(process.env.DELIVERY_PASS);
+const now = Date.parse(at) + pass * 600000 + (scenario.startsWith("archived-owner") && pass > 0 ? 4 * 86400_000 : 0);
 const repo = "acme/widgets";
 const data = { schemaVersion: 1, repositories: { [repo]: emptyRepositoryEntry() } };
 data.repositories[repo].prs["9"] = { url: "https://github.com/acme/widgets/pull/9", headRefName: "pipeline/source", createdAt: at, state: scenario === "closed-batch-wait" ? "closed" : "merged", mergedAt: at, checkedAt: at, closes: [] };
-const prOf = () => ({ repository: repo, number: 9 });
+const prOf = lane => ({ repository: repo, number: lane.delivery.target.pr });
 if (!loadPipelines().length && process.env.DELIVERY_PASS === "0") {
   const lane = buildPipeline({ id: "source", task: "Issue #7: Deliver widgets", taskIds: [], project: "fixture", repoDir: "fixture", stages: [{ id: "build", kind: "run", prompt: "Build", next: null, onFail: null, effectiveRole: { roleId: null, engine: "claude", model: null, effort: null, access: "read-write", promptScaffold: null } }], srcPath: null, srcConversationId: null, now: at });
   lane.state = "completed"; lane.closedAt = at; lane.cursor = null;
   assignPipelineDelivery(lane, { repository: "fixture", remote: "https://github.com/acme/widgets.git", branch: "refs/heads/pipeline/source", pr: 9 });
-  lane.workLinks = creationIssueLinks(lane, { repository: repo, cache: forgeViewOf(data), lanes: [], pullRequestOf: prOf });
+  lane.workLinks = creationIssueLinks(lane, { repository: repo, cache: forgeViewOf(data), lanes: [] });
   if (["noted", "reopened"].includes(scenario)) lane.workLinks[0].part = true;
   if (scenario === "legacy-other-base") lane.issueDelivery = [{ repository: repo, number: 7, pr: 9, mode: "close", state: "skipped", reason: "other-base", at }];
-  savePipelines([lane]);
+  if (scenario.startsWith("archived-owner")) {
+    lane.closedAt = "2026-11-03T12:00:00.000Z";
+    const settledOwner = (id, epoch, pr) => {
+      const owner = buildPipeline({ id, task: lane.task, taskIds: [], project: lane.project, repoDir: lane.repoDir,
+        stages: lane.stages, srcPath: null, srcConversationId: null, now: at });
+      owner.state = "completed"; owner.closedAt = at; owner.cursor = null;
+      owner.delivery = { ...lane.delivery, ownerId: id, epoch, active: false, target: { ...lane.delivery.target, pr },
+        journal: [{ at, kind: "claim", ownerId: id, epoch, conversationId: null, reason: "target claimed" }] };
+      return owner;
+    };
+    const successor = settledOwner("successor", 2, 9);
+    successor.workLinks = [{ ...lane.workLinks[0], part: true }];
+    if (process.env.ARCHIVE_BEFORE) successor.issueDelivery = [{ repository: repo, number: 7, pr: 9, mode: "part", state: "noted", at }];
+    savePipelines([lane, successor, settledOwner("later", 3, 10)]);
+  } else savePipelines([lane]);
 }
 const boundary = issueDeliverySince(Date.parse(at) - 1000);
+const archivedBefore = process.env.ARCHIVE_BEFORE ? await archiveSettledPipelines(Number(process.env.ARCHIVE_BEFORE)) : null;
 let state = ["already-closed", "reopened"].includes(scenario) ? "closed" : "open";
 let calls = 0;
-await sweepIssueDelivery({
+const writes = [];
+if (!process.env.ISSUE_DELIVERY_OFFLINE) await sweepIssueDelivery({
   now: () => now, since: () => issueDeliverySince(now), loadPipelines, loadTasks: () => [],
+  hasArchivedOwner: hasLaterArchivedDeliveryOwner,
   repositoryOf: () => repo, pullRequestOf: prOf, cache: () => ({ data, view: forgeViewOf(data) }), inspectTitle: async () => true,
   mutate: async (id, change) => withPipelineMutation(async (rows, persist) => {
     const lane = rows.find(p => p.id === id); if (!lane || !change(lane)) return false;
@@ -56,18 +75,22 @@ await sweepIssueDelivery({
     if (args[1].includes("/comments?")) return "[]";
     return JSON.stringify({ state, state_reason: "completed", ...(scenario === "not-an-issue" ? { pull_request: {} } : {}) });
   },
-  write: async args => {
+  write: async (args, _repo, before) => {
+    before?.();
     calls++;
+    writes.push(args);
     if (scenario === "app-permission") throw new ForgeAppWriteRefused("grant unavailable");
     if (args.includes("state=closed")) state = "closed";
     if (args.includes("state=open")) state = "open";
     return "{}";
   },
 });
-const stored = loadPipelines()[0];
+const active = loadPipelines();
+const stored = active.find(lane => lane.id === "source");
 const before = stored?.issueDelivery;
 const archived = process.env.ARCHIVE_NOW ? await archiveSettledPipelines(Number(process.env.ARCHIVE_NOW)) : null;
-console.log(JSON.stringify({ receipt: before?.[0], links: stored?.workLinks, boundary, calls, archived }));
+console.log(JSON.stringify({ receipt: before?.[0], links: stored?.workLinks, boundary, calls, archived, archivedBefore,
+  activeIds: active.map(lane => lane.id), state, writes }));
 `;
 async function run(scenario: string, pass = 0, extra: Record<string, string> = {}) {
   const state = path.join(root, scenario);
@@ -108,6 +131,35 @@ test("unresolved own issue holds real archival, then expires after thirty days",
   expect(held.archived).toBe(0);
   const expired = await run("pending", 1, { ARCHIVE_NOW: String(at + 31 * day) });
   expect(expired.archived).toBe(1);
+});
+
+test("an already archived successor fences the stale owner after restarting the sweep process", async () => {
+  const archiveAt = String(Date.parse("2026-11-05T12:00:00.000Z"));
+  const first = await run("archived-owner", 0, { ARCHIVE_BEFORE: archiveAt, ISSUE_DELIVERY_OFFLINE: "1" });
+  expect(first.archivedBefore).toBe(2);
+  expect(first.activeIds).toEqual(["source"]);
+  expect(first.writes).toEqual([]);
+  const next = await run("archived-owner", 1);
+  expect(next.receipt).toMatchObject({ mode: "close", state: "skipped" });
+  expect(next.state).toBe("open");
+  expect(next.writes).toEqual([]);
+  const repeat = await run("archived-owner", 2);
+  expect(repeat.receipt).toEqual(next.receipt);
+  expect(repeat.calls).toBe(0);
+});
+
+test("the earlier owner's skip survives real archival after the successor posts its partial note", async () => {
+  const archiveAt = String(Date.parse("2026-11-05T12:00:00.000Z"));
+  const first = await run("archived-owner-after-note", 0, { ARCHIVE_NOW: archiveAt });
+  expect(first.writes).toEqual([["api", "repos/acme/widgets/issues/7/comments", "--method", "POST", "-f",
+    "body=Part of this issue landed in #9: Widget controls"]]);
+  expect(first.receipt).toMatchObject({ mode: "close", state: "skipped" });
+  expect(first.archived).toBe(2);
+  const next = await run("archived-owner-after-note", 1);
+  expect(next.activeIds).toEqual(["source"]);
+  expect(next.receipt).toEqual(first.receipt);
+  expect(next.calls).toBe(0);
+  expect(next.state).toBe("open");
 });
 
 test("a batch-branch wait survives real restarts without spending failure retries", async () => {

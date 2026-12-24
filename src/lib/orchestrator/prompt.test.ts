@@ -18,6 +18,7 @@ import {
   ORCHESTRATOR_BOARD_REPORT_HEADING,
   ORCHESTRATOR_INITIAL_STATUS_DIRECTIVE,
   ORCHESTRATOR_PROMPT_VERSION,
+  ORCHESTRATOR_SECRET_DIRECTIVE,
   ORCHESTRATOR_PROTOTYPE_DIRECTIVE,
   ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE,
   ORCHESTRATOR_REPORTS_AND_PROJECTS_HEADING,
@@ -46,7 +47,7 @@ test("the manager draft defaults to the Claude Opus alias on low effort through 
 /* Seats record the mandate version they were spawned on; `get_orchestrator` reports
    this constant as defaultPromptVersion, so an older seat reads as stale without a diff. */
 test("the default mandate advances and marks the previous seat stale", () => {
-  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(75);
+  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(81);
   /* #1720, and again #1760 — a seat already running keeps the mandate it was
      delivered, so the version bump is the only thing that surfaces a changed
      section until its next spawn, adoption or rotation. #1749 is the change
@@ -140,7 +141,20 @@ test("the default mandate advances and marks the previous seat stale", () => {
   expect(orchestratorMandateStale(72)).toBe(true);
   expect(orchestratorMandateStale(73)).toBe(true);
   expect(orchestratorMandateStale(74)).toBe(true);
-  expect(orchestratorMandateStale(75)).toBe(false);
+  expect(orchestratorMandateStale(75)).toBe(true);
+  expect(orchestratorMandateStale(76)).toBe(true);
+  expect(orchestratorMandateStale(77)).toBe(true);
+  expect(orchestratorMandateStale(78)).toBe(true);
+  expect(orchestratorMandateStale(79)).toBe(true);
+  expect(orchestratorMandateStale(80)).toBe(true);
+  expect(orchestratorMandateStale(81)).toBe(false);
+});
+
+test("Legatus mandates distinguish a passed final fix from a failed fixer", () => {
+  const scaffold = ROLE_DEFAULTS.find(role => role.id === "legatus")?.promptScaffold ?? "";
+  expect(scaffold).toContain("A passed final fix completes a terminal lane without another review");
+  expect(scaffold).toContain("a failed fixer follows its failure path without another review");
+  expect(scaffold).toContain("Merge completed lanes after the project's required hosted checks are green when its merge setting is on");
 });
 
 /**
@@ -247,6 +261,13 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   73: "9a1b4982cd285e6775eebee02508596c2f4cdd00fd48ad01940410c9dbb938b1",
   74: "55908c77a019fa1c8083229bf8e0e945fb4fd172365a84ed4a341010ed644d94",
   75: "726f94f0d08ebdfed8cc5127e910f5b974898408b094be73c70ff36b05c99762",
+  76: "ae16cddf4fda06ba1b120e7087c15bdd6ca1a4887af7c820a2df90cfc36b0d0c",
+  77: "499148065d989f19a95c1306e15962e5dfacf1a4aa4563d556eb2c4f0dcf6adb",
+  78: "9512d2db79ca4b9e268400ca77a599010ffbcac98f66b9d40c98273a89ffb024",
+  79: "2abb471dbb7233967d5711224c76a185102b2aa5fbfd9c29c64cf3fb6bb1ec9e",
+  80: "e2463c80242e05c14424f95ffc6f972341426e37137223cc307a61f1b7dd2a72",
+  // v81 drops the duty to point the operator's view with request_attention.
+  81: "0bb151564faf5a5cbc9afa48aea7bfc3795a0ef24999d2ffafc0cb4e470a991f",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what
@@ -782,6 +803,30 @@ test("the decision-form mandate upgrades every shipped pointer once and preserve
    text is composed and delivered; no model reads it here. */
 const v64Mandate = () => fs.readFileSync(path.join(import.meta.dir, "fixtures/mandate-v64.txt"), "utf8");
 
+test("the stored batch policy migrates to the default exactly once", () => {
+  const prior = v64Mandate();
+  const upgraded = orchestratorMandateUpgraded(prior);
+  expect(orchestratorMandateUpgraded(upgraded)).toBe(upgraded);
+  expect(withoutBoardReport(orchestratorMandateForDelivery(upgraded))).toBe(withoutBoardReport(orchestratorMandateForDelivery(ORCHESTRATOR_SYSTEM_PROMPT)));
+});
+
+test("fresh and upgraded mandates deliver the spent review policy", () => {
+  const v75Mandate = ORCHESTRATOR_SYSTEM_PROMPT.replace(
+    "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes within budget; a final-fix pass completes the terminal lane; fixer failure follows its path without another review.",
+    "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer. A fix self-fail with a new head and without blocked:true proceeds to review as notes; no new head parks.",
+  );
+  for (const source of [ORCHESTRATOR_SYSTEM_PROMPT, v64Mandate(), v75Mandate]) {
+    const delivered = orchestratorMandateForDelivery(source);
+    expect(delivered).toContain("one final fix when the budget is spent");
+    expect(delivered).toContain("merge completed lanes after required hosted checks settle green");
+    expect(delivered).toContain("file residual findings as board tasks");
+    expect(delivered).toContain("No further review rounds in forms, questions or successor lanes");
+    expect(delivered).toContain("a final-fix pass completes the terminal lane");
+    expect(delivered).toContain("fixer failure follows its path without another review");
+    expect(delivered).not.toContain("re-check last fix once");
+  }
+});
+
 test("the v64 fixture is the text v64 shipped, and v65 changes only three lines", () => {
   const v64 = v64Mandate();
   expect(createHash("sha256").update(v64).digest("hex")).toBe(PROMPT_FINGERPRINTS[64]);
@@ -795,6 +840,15 @@ test("the v64 fixture is the text v64 shipped, and v65 changes only three lines"
      limit and gate, byte for byte v64. The bound is a count of changed lines. */
   expect(removed).toHaveLength(3);
   expect(added).toHaveLength(3);
+});
+
+test("delivery preserves a custom evidence rule and replay keeps the original rule", () => {
+  const saved = v64Mandate();
+  const custom = saved.replace(/^12\. .+$/m, line => `${line} Keep the archive offline.`);
+  expect(custom).not.toBe(saved);
+  const rule = (text: string) => text.split("\n").find(line => line.startsWith("12. "));
+  expect(rule(orchestratorMandateWithRoleTable(saved, null))).toBe(rule(saved));
+  expect(rule(orchestratorMandateForDelivery(custom))).toBe(rule(custom));
 });
 
 test("delivery brings stored v64 and v65 defaults to the current policy once and never twice", () => {
@@ -851,8 +905,8 @@ test("delivery replaces every rewritten v54 directive by exact match", () => {
   }
   for (const retired of ["suggest_replies", "Reply drafts"]) expect(v54).toContain(retired);
   for (const retired of ["suggest_replies", "Reply drafts", "reply draft"]) expect(delivered).not.toContain(retired);
-  /* Removing the section leaves one blank line between its neighbours. */
-  expect(delivered).toContain("Targets are typed by kind (conversation, stage, pipeline, task, draft, region, point) and the tool schema gives each shape and intent.\n\n## Delegatus's clock");
+  /* Removing a section leaves one blank line between its neighbours. */
+  expect(delivered).toMatch(/[^\n]\n\n## Delegatus's clock/);
   expect(delivered).not.toContain("\n\n\n");
   expect(orchestratorMandateForDelivery(delivered)).toBe(delivered);
   expect(orchestratorMandateWithRoleTable(v54, null)).toBe(orchestratorMandateWithRoleTable(orchestratorMandateWithRoleTable(v54, null), null));
@@ -900,6 +954,28 @@ test("delivery sends a v56 mandate's proposals to a decision form by exact match
   expect(orchestratorMandateForDelivery(delivered)).toBe(delivered);
   /* A bespoke mandate's own wording about proposals survives. */
   expect(orchestratorMandateForDelivery("Coordinate. Proposals are offered in chat.")).toContain("Proposals are offered in chat.");
+});
+
+/* A stored mandate keeps its text until a seat request composes a new intent.
+   The secret line used to be placed by the attention paragraph; that paragraph
+   is gone, so every shipped shape must still receive the line, once, and lose
+   the duty to move the operator's view. The v80 fixture is that default byte
+   for byte. */
+for (const version of [54, 55, 56, 57, 64, 65, 80]) test(`an upgraded v${version} mandate holds the secret line once and no duty to move the view`, () => {
+  const shipped = fs.readFileSync(path.join(import.meta.dir, `fixtures/mandate-v${version}.txt`), "utf8");
+  expect(createHash("sha256").update(shipped).digest("hex")).toBe(PROMPT_FINGERPRINTS[version]!);
+  const lines = (text: string) => text.split("\n");
+  const upgraded = orchestratorMandateUpgraded(shipped);
+  expect(lines(upgraded).filter((line) => line === ORCHESTRATOR_SECRET_DIRECTIVE)).toHaveLength(1);
+  expect(upgraded).not.toContain("request_attention");
+  /* The line stands right after the paragraph on the gateway's directives, which stays whole. */
+  const directives = lines(shipped).find((line) => line.includes("[bridge ref=<seq>]"))!;
+  expect(lines(upgraded)[lines(upgraded).indexOf(directives) + 1]).toBe(ORCHESTRATOR_SECRET_DIRECTIVE);
+  /* Every heading but the attention section's own survives, and a second upgrade changes nothing. */
+  const headings = (text: string) => lines(text).filter((line) => line.startsWith("## ") && !line.includes("(request_attention)"));
+  for (const heading of headings(shipped)) expect(headings(upgraded)).toContain(heading);
+  expect(orchestratorMandateUpgraded(upgraded)).toBe(upgraded);
+  if (version === 80) expect(upgraded).toBe(ORCHESTRATOR_SYSTEM_PROMPT);
 });
 
 /* docs/design/gpt-6-role-prompts.md §3.3, the operator's answer of

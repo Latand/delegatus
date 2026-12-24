@@ -131,7 +131,7 @@ function Receipt() {
   return receipt ? <div data-test-receipt="">{receipt.text}{receipt.inverse ? <button type="button" data-test-undo="" onClick={() => receipts.undo()}>undo</button> : null}</div> : null;
 }
 
-function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: BoardTask = theTask, extra: { files?: FileEntry[]; onOpen?: (file: FileEntry) => void; pipelines?: Pipeline[]; onOpenPipeline?: (pipeline: Pipeline) => void; conversationDrafts?: ConversationDraftsType } = {}) {
+function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: BoardTask = theTask, extra: { absent?: boolean; files?: FileEntry[]; onOpen?: (file: FileEntry) => void; pipelines?: Pipeline[]; onOpenPipeline?: (pipeline: Pipeline) => void; conversationDrafts?: ConversationDraftsType } = {}) {
   const host = dom.document.createElement("div");
   dom.document.body.appendChild(host);
   const root = createRoot(host as unknown as Element);
@@ -139,7 +139,7 @@ function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: 
   const nav = createMobileNav(fakeHistory("http://localhost/").host);
   nav.push({ kind: "task", id: subject.id });
   const files = [file(1), ...(extra.files ?? [])];
-  flushSync(() => root.render(
+  const render = (subject: BoardTask) => flushSync(() => root.render(
     <MobileNavContext.Provider value={nav}>
       <MobileTaskScreen
         taskId={subject.id}
@@ -152,7 +152,7 @@ function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: 
         flows={[]}
         pipelines={extra.pipelines ?? pipelines}
         tasks={[]}
-        allTasks={[subject]}
+        allTasks={extra.absent ? [] : [subject]}
         drafts={[]}
         now={NOW}
         seatRefs={null}
@@ -166,7 +166,8 @@ function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: 
       <Receipt />
     </MobileNavContext.Provider>,
   ));
-  return { host: host as unknown as HTMLElement, nav };
+  render(subject);
+  return { host: host as unknown as HTMLElement, nav, render };
 }
 
 const q = (host: HTMLElement, selector: string) => host.querySelector(selector) as unknown as HTMLElement | null;
@@ -200,7 +201,8 @@ test("seven pipelines: the parked one first, then running, provisioning and paus
   const { host } = mount(taskPorts([]), noPipelinePorts);
   const lanes = () => qa(host, "[data-phone-task-lane]").map((element) => element.getAttribute("data-phone-task-lane"));
   expect(lanes()).toEqual(["parked", "running-a", "provisioning-a", "paused-a"]);
-  expect(q(host, '[data-phone-task-lane="parked"]')!.getAttribute("data-needs")).toBe("1");
+  /* The parked lane leads, without the amber edge: its stop is its seat's. */
+  expect(q(host, '[data-phone-task-lane="parked"]')!.getAttribute("data-needs")).toBeNull();
   const fold = q(host, "[data-phone-task-ended]")!;
   expect(fold.getAttribute("data-phone-task-ended")).toBe("3");
   expect(fold.textContent).toContain(en("mobile2.pipelines.completed", { count: 3 }));
@@ -756,4 +758,82 @@ test("an accepted creation joins its task without replacing the existing lanes o
     roots = [];
     resetFilesClientCacheForTests(); setTeamViewForTests(null); globalThis.fetch = realFetch;
   }
+});
+
+test("a restored task waits without a guessed column, retries a failed read and shows gone only for an empty answer", async () => {
+  const realFetch = globalThis.fetch;
+  const answers: Array<(response: Response) => void> = [];
+  globalThis.fetch = ((input: string) => String(input).startsWith("/api/tasks?id=")
+    ? new Promise<Response>(resolve => answers.push(resolve))
+    : Promise.resolve(Response.json({}))) as typeof fetch;
+  try {
+    const { host } = mount(taskPorts([]), noPipelinePorts, theTask, { absent: true, pipelines: [] });
+    expect(q(host, "[data-phone-task-context]")).toBeNull();
+    expect(q(host, "[data-task-read=loading][aria-busy=true]")?.textContent).toBe(en("common.loadingCap"));
+    expect(q(host, "[data-phone-task-gone]")).toBeNull();
+    answers.shift()!(new Response(null, { status: 500 }));
+    await sleep(20);
+    expect(q(host, "[data-task-read=failed]")?.textContent).toContain(en("kanban.taskReadFailed"));
+    expect(q(host, "[data-phone-task-gone]")).toBeNull();
+    click(q(host, "[data-task-read=failed] button"));
+    expect(q(host, "[data-task-read=loading]")).not.toBeNull();
+    answers.shift()!(Response.json({ tasks: [] }));
+    await sleep(20);
+    expect(q(host, "[data-phone-task-gone]")?.textContent).toBe(en("mobile2.task.gone"));
+    expect(q(host, "[data-task-read]")).toBeNull();
+  } finally { globalThis.fetch = realFetch; }
+});
+
+for (const recorded of [0, 30]) {
+  test(`omitted details with ${recorded} recorded conversations offer one retry per failed read`, async () => {
+    const realFetch = globalThis.fetch;
+    let reads = 0;
+    globalThis.fetch = ((input: string) => {
+      if (String(input).startsWith("/api/tasks?id=")) reads++;
+      return Promise.resolve(new Response(null, { status: 500 }));
+    }) as typeof fetch;
+    try {
+      const { host } = mount(taskPorts([]), noPipelinePorts, {
+        ...theTask, id: `partial-${recorded}`, omitted: { details: true, recorded },
+      }, { pipelines: [] });
+      click(q(host, "[data-phone-task-details-toggle]"));
+      await sleep(20);
+      expect(host.querySelectorAll('[role="alert"]')).toHaveLength(1);
+      click(q(host, "[data-phone-task-details] [data-task-read=failed] button"));
+      expect(q(host, "[data-task-read=loading]")).not.toBeNull();
+      await sleep(20);
+      expect(reads).toBe(2);
+      expect(host.querySelectorAll("[data-task-read=failed] button")).toHaveLength(1);
+    } finally { globalThis.fetch = realFetch; }
+  });
+}
+
+test.each(["", "Local draft"])("a phone details edit preserves %j through partial reads and a conflict", async draft => {
+  const fetcher = globalThis.fetch;
+  globalThis.fetch = Object.assign(async () => new Response(null, { status: 503 }), { preconnect: () => {} });
+  try {
+    const patches: Array<{ id: string; body: PatchBody }> = [];
+    const { host, render } = mount(taskPorts(patches), noPipelinePorts, { ...theTask, details: "Original" });
+    click(q(host, "[data-phone-task-details-toggle]"));
+    click(q(host, "[data-phone-task-details-text]"));
+    const field = q(host, '[data-phone-task-editor="details"] textarea') as HTMLTextAreaElement;
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(dom.HTMLTextAreaElement.prototype, "value")!.set!.call(field, draft);
+      field.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
+    });
+    const next = { ...theTask, revision: "r2" };
+    render({ ...next, details: undefined, omitted: { details: true } });
+    flushSync(() => field.blur());
+    click(q(host, "[data-phone-task-edit-save]"));
+    await sleep(0);
+    expect(patches).toEqual([]);
+    expect(field.value).toBe(draft);
+    render({ ...next, details: "Incoming" });
+    click(q(host, "[data-phone-task-edit-save]"));
+    expect(q(host, "[data-phone-task-edit-note]")?.textContent).toContain("Incoming");
+    expect(patches).toEqual([]);
+    click(q(host, "[data-phone-task-edit-save]"));
+    await sleep(0);
+    expect(patches.map(patch => patch.body)).toEqual([{ details: draft, expectedProject: "fixture", expectedRevision: "r2" }]);
+  } finally { globalThis.fetch = fetcher; }
 });

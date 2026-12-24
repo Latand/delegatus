@@ -1,3 +1,4 @@
+import type { OperatorMessageState } from "@/lib/runtime/operatorMessageState";
 import type { TFunction } from "@/lib/i18n/core";
 
 /**
@@ -33,6 +34,7 @@ export interface SeatRecoveryAlarmView {
 
 /** One message behind the alarm's count, as it was admitted to the seat. */
 export interface SeatUnconfirmedMessage {
+  delivery?: OperatorMessageState;
   /** The delivery's own operation: its identity, never offered for a resend. */
   operationId: string;
   admittedAt: string;
@@ -44,8 +46,9 @@ export interface SeatUnconfirmedMessage {
   settled: boolean;
 }
 
-/** The review the alarm's «Review messages» opens: the seat's unconfirmed messages, oldest first. */
+/** What `GET /api/orchestrator/seat/unconfirmed` answers: the seat's unconfirmed messages, oldest first. */
 export interface SeatUnconfirmedMessagesView {
+  unconfirmedListed?: number;
   conversationId: string;
   seatEpoch: number;
   /** The count the alarm states; null when unreadable. */
@@ -55,28 +58,6 @@ export interface SeatUnconfirmedMessagesView {
   notListed: number;
   /** Counted messages whose records are no longer retained, so nothing can show them. */
   notKept: number;
-}
-
-/** Crash-safe read of the review as the route carries it; null for anything malformed. */
-export function parseSeatUnconfirmedMessages(value: unknown): SeatUnconfirmedMessagesView | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const body = value as Record<string, unknown>;
-  if (typeof body.conversationId !== "string" || !Number.isSafeInteger(body.seatEpoch) || !Array.isArray(body.rows)) return null;
-  const rows = body.rows.flatMap((raw): SeatUnconfirmedMessage[] => {
-    if (!raw || typeof raw !== "object") return [];
-    const row = raw as Record<string, unknown>;
-    const sender = row.sender as Record<string, unknown> | undefined;
-    if (typeof row.operationId !== "string" || !iso(row.admittedAt) || typeof row.text !== "string" || !sender) return [];
-    return [{
-      operationId: row.operationId, admittedAt: row.admittedAt, text: row.text,
-      sender: sender.kind === "agent"
-        ? { kind: "agent", role: typeof sender.role === "string" ? sender.role : null, project: typeof sender.project === "string" ? sender.project : null }
-        : { kind: "operator" },
-      images: count(row.images) ? row.images : 0, settled: row.settled === true,
-    }];
-  });
-  return { conversationId: body.conversationId, seatEpoch: body.seatEpoch as number, total: count(body.total) ? body.total : null,
-    rows, notListed: count(body.notListed) ? body.notListed : 0, notKept: count(body.notKept) ? body.notKept : 0 };
 }
 
 const KINDS: readonly SeatRecoveryAlarmKind[] = ["unfinished-session", "replacement-failed", "unconfirmed-messages"];
@@ -117,8 +98,8 @@ export interface SeatRecoveryAlarmCopy {
   timeLine: string | null;
   /** What happened, what it means for the messages, and the retry only when one is recorded. */
   lines: string[];
-  /** The one action that helps, with its words. */
-  action: { kind: "replace" | "review"; label: string; hint: string };
+  /** The one action that helps, with its words. None for a seat that responds: its messages carry their own state in the conversation. */
+  action: { kind: "replace"; label: string; hint: string } | null;
 }
 
 export function seatRecoveryAlarmCopy(
@@ -146,7 +127,7 @@ export function seatRecoveryAlarmCopy(
     title, timeLine, lines,
     action: loss
       ? { kind: "replace", label: t(view.role === "legatus" ? "seatAlarm.replace.legatus" : "seatAlarm.replace.orchestrator"), hint: t("seatAlarm.replaceTitle") }
-      : { kind: "review", label: t("seatAlarm.review"), hint: t("seatAlarm.reviewTitle") },
+      : null,
   };
 }
 
@@ -158,6 +139,6 @@ export function seatRecoveryAlarmCardText(
   const loss = view.kind !== "unconfirmed-messages";
   const body = loss
     ? [t(view.kind === "unfinished-session" ? "seatAlarm.what.unfinished" : "seatAlarm.what.failed"), t("seatAlarm.card.action")]
-    : [copy.timeLine ?? "", t("seatAlarm.card.review")];
+    : [copy.timeLine ?? "", t("seatAlarm.card.messages")];
   return [copy.title, body.filter(Boolean).join(" ")].join("\n");
 }

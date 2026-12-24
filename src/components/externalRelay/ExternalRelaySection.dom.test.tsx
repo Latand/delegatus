@@ -286,7 +286,7 @@ test("a target saved on a retired model keeps it selected under its label beside
   expect(await modelOf("bot-1", "Support bot")).toEqual({ value: "gpt-5.6-sol", chosen: "GPT-5.6-Sol", options: [...listedModels("codex").map((option) => option.id), "gpt-5.6-sol"] });
   expect(await modelOf("bot-2", "Sales bot")).toEqual({ value: "claude-haiku-4-5", chosen: "Haiku 4.5", options: [...listedModels("claude").map((option) => option.id), "claude-haiku-4-5"] });
   // The existing Cloud selection stays selected beside the GPT-6.2 additions.
-  expect(await modelOf("bot-3", "Cloud bot")).toEqual({ value: "gpt-6.1-sol", chosen: "GPT-6.1-Sol", options: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"] });
+  expect(await modelOf("bot-3", "Cloud bot")).toEqual({ value: "gpt-6.1-sol", chosen: "GPT-6.1-Sol", options: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"] });
   // Reading a saved choice writes nothing back.
   expect(harness.calls.slice(earlier).filter((call) => call.method === "PATCH")).toEqual([]);
 });
@@ -827,10 +827,10 @@ test("Pause reads as paused at once and the menu offers Resume; a refusal shows 
   expect(card.querySelector("[role=alert]")).not.toBeNull();
 });
 
-const CLOUD_HEADERS: Record<string, string> = { "gpt-6.1-sol": "Codex Cloud · GPT-6.1-Sol", "gpt-6.2-sol": "Codex Cloud · GPT-6.2-Sol", "gpt-6.2-astra": "Codex Cloud · GPT-6.2-Astra" };
+const CLOUD_HEADERS: Record<string, string> = { "gpt-6.1-sol": "Codex Cloud · GPT-6.1-Sol", "gpt-6.2-sol": "Codex Cloud · GPT-6.2-Sol", "gpt-6.2-astra": "Codex Cloud · GPT-6.2-Astra", "gpt-6.3-astra": "Codex Cloud · GPT-6.3-Astra" };
 const runningLine = (row: Element) => row.querySelector("[data-external-relay-running]")?.textContent ?? "";
 
-test.each(["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"])("a Cloud target offers and selects %s without a local account", async model => {
+test.each(["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"])("a Cloud target offers and selects %s without a local account", async model => {
   accounts({});
   answers.relay = { relays: [relay({ targets: [target({ engine: "codex-cloud", model, answered_by: "install" })] })], pending: [], status: [] };
   route();
@@ -844,7 +844,7 @@ test.each(["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"])("a Cloud target offer
   expect(runningLine(row)).toContain(CLOUD_HEADERS[model]!);
   expect(row.querySelector('[aria-pressed="true"]')?.textContent).toBe("Codex Cloud");
   const picker = row.querySelector<HTMLSelectElement>('select[aria-label="Model · Support bot"]')!;
-  expect([...picker.options].map(option => option.value)).toEqual(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"]);
+  expect([...picker.options].map(option => option.value)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"]);
   expect(picker.value).toBe(model);
   expect(picker.selectedOptions[0]?.textContent).toBe(CLOUD_HEADERS[model]!.replace("Codex Cloud · ", ""));
   const next = model === "gpt-6.2-sol" ? "gpt-6.2-astra" : "gpt-6.2-sol";
@@ -1255,4 +1255,28 @@ test("trusted requesters are read again once the new project is saved, never on 
   await act(async () => { saved = "repo-atlas"; answers.relay = { relays: [stored()], pending: [], status: [], projects }; pendingWrites.shift()!(jsonResponse({ relay: stored() })); await settle(); });
   expect(reads).toEqual([null, "repo-atlas"]);
   expect(row.querySelector("[data-trusted-requesters] form")).not.toBeNull();
+});
+
+test("each select's title carries the value it shows, and a trusted requester names its project, never the stored key", async () => {
+  accounts({ codex: [signedIn("work")] });
+  const [model] = listedModels("codex", null);
+  const projects = [{ project: "repo-atlas", label: "Atlas" }];
+  answers.relay = { relays: [relay({ targets: [target({ engine: "codex", model: model!.id, effort: "high", answered_by: "install", project: "repo-atlas", grantStatus: "active" })] })], pending: [], status: [], projects };
+  const entry = (id: string, project: string) => ({ id, label: id, kind: "paired-owner", tier: "owner", project, addedAt: "2026-11-30T09:00:00.000Z", active: true });
+  route((url) => url.startsWith("/api/external-relay/trusted-requesters")
+    ? jsonResponse({ relay: "relay-1", target: "bot-1", targetName: "Support bot", project: "repo-atlas", revision: 1, canStart: true,
+      entries: [entry("First", "repo-atlas"), entry("Second", "repo-retired")], pending: null, otherSession: null, history: [] })
+    : undefined);
+  const host = await mount(<ExternalRelaySection />);
+  const row = await unfold(host.querySelector("[data-external-relay-target=bot-1]")!);
+  const title = (label: string) => row.querySelector(`select[aria-label="${label} · Support bot"]`)!.getAttribute("title");
+  expect([title("Project"), title("Model"), title("Effort")]).toEqual(["Atlas", model!.label, "high"]);
+
+  const lines = () => Array.from(row.querySelectorAll("[data-trusted-requesters] li p:nth-child(2)")).map(line => line.textContent);
+  expect(lines()).toEqual(["Pairing owner · Owner tier · Active · Atlas", "Pairing owner · Owner tier · Active · Unavailable project"]);
+  // The removal confirmation names the entry's project the same way.
+  await click(row.querySelector("[data-trusted-requesters] li button"));
+  const confirm = row.querySelector("[data-requester-confirm=remove]")!;
+  expect(confirm.textContent).toContain("Support bot · Atlas");
+  expect(confirm.textContent).not.toContain("repo-");
 });

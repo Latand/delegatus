@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import type { DurableQuotaObservation } from "./migration/contracts";
-import { accountQuotaVerdict, selectHeadlessAccount } from "./headlessSelection";
+import { accountQuotaVerdict, seatQuotaTriggerUsedPercent, seatQuotaUsedPercent, selectHeadlessAccount } from "./headlessSelection";
 
 const NOW = Date.parse("2026-07-12T10:00:00.000Z");
 
@@ -29,6 +29,40 @@ const accounts = [
 ];
 
 const RESET = Math.floor(NOW / 1_000) + 86_400;
+
+test.each(["session", "weekly"] as const)("a fresh %s crossing triggers despite its stale companion window", freshWindow => {
+  const sample = observation("incumbent", 10, RESET);
+  sample.limits!.weekly = { usedPercent: 20, resetsAt: RESET + 86_400, observedAt: Math.floor((NOW - 6 * 60_000) / 1_000), source: "live" };
+  sample.limits!.session!.observedAt = Math.floor((NOW - 6 * 60_000) / 1_000);
+  if (freshWindow === "session") {
+    sample.limits!.session!.usedPercent = 95;
+    sample.limits!.session!.observedAt = Math.floor((NOW - 1_000) / 1_000);
+  } else {
+    sample.limits!.weekly.usedPercent = 95;
+    sample.limits!.weekly.observedAt = Math.floor((NOW - 1_000) / 1_000);
+  }
+  expect(seatQuotaUsedPercent(sample, NOW)).toBeNull();
+  expect(seatQuotaTriggerUsedPercent(sample, NOW)).toBe(95);
+});
+
+test.each(["claude", "codex"] as const)("%s seat usage reads an account without a session window from its weekly one", engine => {
+  const aged = Math.floor((NOW - 6 * 60_000) / 1_000);
+  const used = (session: object | null, weekly: object | null) => {
+    const sample = { ...observation("spare", 10, RESET), engine };
+    sample.limits = { ...sample.limits!, session: session as never, weekly: weekly as never };
+    return seatQuotaUsedPercent(sample, NOW);
+  };
+  const weekly = { usedPercent: 58, resetsAt: RESET };
+  expect(used(null, weekly)).toBe(58);
+  expect(used({ usedPercent: 70, resetsAt: RESET }, weekly)).toBe(70);
+  for (const broken of [{ usedPercent: 58, resetsAt: RESET, observedAt: aged }, { usedPercent: 101, resetsAt: RESET },
+    { usedPercent: 58, resetsAt: -1 }, { usedPercent: 58, resetsAt: RESET, source: "cache" }]) {
+    expect(used(null, broken)).toBeNull();
+    expect(used(broken, weekly)).toBeNull();
+  }
+  expect(used({ usedPercent: 10, resetsAt: RESET }, null)).toBeNull();
+  expect(used(null, null)).toBeNull();
+});
 
 test.each(["claude", "codex"] as const)("%s spends the soonest binding window before a larger balance", (engine) => {
   const samples = [observation("default", 10, RESET + 86_400), observation("spare", 50, RESET)].map(sample => ({ ...sample, engine }));

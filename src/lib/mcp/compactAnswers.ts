@@ -35,7 +35,8 @@ export function pipelineCheckFields(pipeline: Pipeline) {
   const result = pipeline.delivery?.operation?.result;
   return {
     ...(pipeline.remoteAction ? { remoteCheck: { id: pipeline.remoteAction.id, action: pipeline.remoteAction.action,
-      state: pipeline.remoteAction.state, ...(pipeline.remoteAction.error ? { error: clampChars(pipeline.remoteAction.error, ERROR_CHARS) } : {}) } } : {}),
+      state: pipeline.remoteAction.state, ...(pipeline.remoteAction.acceptedSha ? { acceptedSha: pipeline.remoteAction.acceptedSha } : {}),
+      ...(pipeline.remoteAction.error ? { error: clampChars(pipeline.remoteAction.error, ERROR_CHARS) } : {}) } } : {}),
     ...(pipeline.publicationAdmission ? { publicationAdmission: { id: pipeline.publicationAdmission.id, state: pipeline.publicationAdmission.state,
       ...(pipeline.publicationAdmission.error ? { error: clampChars(pipeline.publicationAdmission.error, ERROR_CHARS) } : {}) } } : {}),
     ...(pipeline.delivery?.operation ? { publicationCheck: { id: pipeline.delivery.operation.id,
@@ -259,6 +260,10 @@ export function pipelineStageRead(pipeline: Pipeline, stageId: string, attempt?:
       findings: verdict?.findings ?? [],
       summary: cloud ? cloud.summary : clampChars(selected.report?.summary ?? null, SUMMARY_CHARS),
       result: cloud ? cloud.result : result !== null && result.length > 160 ? clampChars(result, 159) : result,
+      ...(cloud?.resultUnsettled ? { resultUnsettled: true } : {}),
+      ...(cloud?.diffSaved ? { diffSaved: true } : {}),
+      ...(cloud?.remoteTurn ? { remoteTurn: cloud.remoteTurn } : {}),
+      ...(cloud?.custodyReleased ? { custodyReleased: cloud.custodyReleased } : {}),
       decisionRequested: selected.decisionRequested === true,
       /* Findings handed to the fix stage after the budget was spent and never
          re-reviewed (#1868). */
@@ -274,6 +279,9 @@ export function pipelineStageRead(pipeline: Pipeline, stageId: string, attempt?:
         tries: selected.providerWait.tries,
         resumeAt: selected.providerWait.resumeAt,
         lastError: clampChars(selected.providerWait.text, ERROR_CHARS),
+        ...(selected.providerWait.hostRetirementBlockedBy ? {
+          hostRetirementBlockedBy: clampChars(selected.providerWait.hostRetirementBlockedBy, ERROR_CHARS),
+        } : {}),
       } : undefined,
       providerRecoveries: selected.providerRecoveries?.map(({ at, action, condition, summary }) => ({
         at, action, condition: condition.label, summary: clampChars(summary, ERROR_CHARS + 100),
@@ -329,7 +337,9 @@ function compactLivenessRow(row: AgentLivenessRecord) {
         }
       : row.reason === "question" && row.question
         ? { reason: row.reason, question: row.question }
-      : {}),
+        : row.reason === "claude_api_request_stalled"
+          ? { reason: row.reason, apiRequestAt: row.apiRequestAt }
+          : {}),
     verified: row.verified ?? row.evidenceSource === "transcript",
     ...(row.activity ? { activity: row.activity } : {}),
     ...(row.verified === false || row.evidenceSource !== "transcript" ? {} : { silentForMs: row.silentForMs, stalledForMs: row.stalledForMs }),
@@ -420,7 +430,7 @@ export function accountLimitRows(input: AccountLimitsInput) {
           ...(engine === "codex" ? { spendCredits: account.spendCredits === true, credits: limits?.credits ?? null } : {}),
           active: (input.active[engine] ?? null) === account.accountId,
           ...(nextChosenId ? { nextChosen: nextChosenId === account.accountId } : {}),
-          /* Whether the observation is recent enough for the automatic switch to
+          /* Whether the observation is recent enough for launch selection to
              act on — the same test the accounts panel draws "stale" from. */
           fresh: liveFreshObservation(observation, input.now),
           plan: limits?.plan ?? null,

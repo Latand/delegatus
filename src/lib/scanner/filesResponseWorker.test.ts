@@ -485,6 +485,129 @@ test("a discarded worker build cannot replace the parent's certified delta base"
   } finally { await stopTestWorker(); fs.rmSync(stateDir, { recursive: true, force: true }); }
 });
 
+/* The parent used to write its 84 MB copy of the previous body to a file for
+   every build, for the worker to read back the body it had just built. */
+test.each(["v1", "v2"] as const)("a %s build from the base this worker built names it by ETag and writes no base file", async protocol => {
+  const stateDir = scratchState();
+  const writes = spyOn(fs.promises, "writeFile");
+  const scoped = { ...request, url: "http://127.0.0.1/api/files?view=summary", deltaScope: "9".repeat(40),
+    ...(protocol === "v2" ? { boardEpoch: "named-base" } : {}) };
+  const apply = async (base: string, delta: string) => protocol === "v2"
+    ? (await import("@/lib/boardDelta")).applyBoardDelta(JSON.parse(base), JSON.parse(delta))
+    : applyFilesDelta(JSON.parse(base), JSON.parse(delta));
+  const baseFiles = () => writes.mock.calls.filter(([file]) => String(file).endsWith(".base.json")).length;
+  try {
+    const first = await buildFilesResponseInWorker(scoped, runtimeFor(stateDir));
+    const spawns = filesResponseWorkerPoolDiagnostics().spawns;
+    let previous = first;
+    for (let round = 1; round <= 3; round++) {
+      const changed = structuredClone(scoped);
+      changed.snapshot.projectCatalog = [{ project: `round-${round}`, conversations: 0, smt: round }] as never;
+      const next = await buildFilesResponseInWorker(changed, runtimeFor(stateDir), previous);
+      expect(next.delta?.base).toBe(previous.etag);
+      expect(await apply(previous.body, next.delta!.body)).toEqual(JSON.parse(next.body));
+      previous = next;
+    }
+    expect(baseFiles()).toBe(0);
+    expect(filesResponseWorkerPoolDiagnostics().spawns).toBe(spawns);
+    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
+  } finally {
+    writes.mockRestore();
+    await stopTestWorker();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("a restarted worker finds a named v1 base on disk, and a torn one costs a body file, never a wrong delta", async () => {
+  const stateDir = scratchState(), results = path.join(stateDir, "files-response-results");
+  const writes = spyOn(fs.promises, "writeFile");
+  const baseFiles = () => writes.mock.calls.filter(([file]) => String(file).endsWith(".base.json")).length;
+  const build = (smt: number, previous?: { body: string; etag: string }) => buildFilesResponseInWorker({ ...request, url: "http://127.0.0.1/api/files?view=summary",
+    deltaScope: "7".repeat(40), snapshot: { files: [], projectCatalog: [{ project: "fixture", conversations: 0, smt }] } as never }, runtimeFor(stateDir), previous);
+  const expectDelta = (previous: { body: string; etag: string }, next: Awaited<ReturnType<typeof build>>) => {
+    expect(next.delta?.base).toBe(previous.etag);
+    expect(applyFilesDelta(JSON.parse(previous.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
+  };
+  try {
+    // The whole-body form an earlier version left behind.
+    fs.mkdirSync(results, { recursive: true });
+    fs.writeFileSync(path.join(results, `delta-base-${"7".repeat(40)}.json`), `"${"0".repeat(40)}"\n{}`);
+    const first = await build(1);
+    expect(first.delta).toBeUndefined();
+    const stored = path.join(results, `delta-base-${"7".repeat(40)}.digests.json`);
+    expect(fs.readdirSync(results)).toEqual([path.basename(stored)]);
+    await stopTestWorker();
+    const second = await build(2, first);
+    expectDelta(first, second);
+    expect(baseFiles()).toBe(0);
+    await stopTestWorker();
+    fs.writeFileSync(stored, fs.readFileSync(stored, "utf8").slice(0, -20));
+    const third = await build(3, second);
+    expectDelta(second, third);
+    expect(baseFiles()).toBe(1);
+  } finally {
+    writes.mockRestore();
+    await stopTestWorker();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("a second route bundle recovers an evicted board base in the shared worker", async () => {
+  const stateDir = scratchState();
+  const modulePath = path.resolve(import.meta.dir, "filesResponseWorker.ts");
+  const route = await import(`${modulePath}?board-route`) as typeof import("./filesResponseWorker");
+  const { applyBoardDelta } = await import("@/lib/boardDelta");
+  const scoped = { ...request, url: "http://127.0.0.1/api/files?view=summary", deltaScope: "a".repeat(40), boardEpoch: "shared" };
+  const runtime = runtimeFor(stateDir);
+  try {
+    expect(route.buildFilesResponseInWorker).not.toBe(buildFilesResponseInWorker);
+    const first = await buildFilesResponseInWorker(scoped, runtime);
+    const started = filesResponseWorkerPoolDiagnostics().spawns;
+    for (let i = 0; i < 5; i++) {
+      await buildFilesResponseInWorker({ ...scoped, deltaScope: String(i).repeat(40) }, runtime);
+    }
+    const builds = filesResponseWorkerPoolDiagnostics().builds;
+    const next = await route.buildFilesResponseInWorker({
+      ...scoped, snapshot: { ...request.snapshot, projectCatalog: [{ project: "updated", conversations: 0, smt: 1 }] },
+    }, runtime, first);
+    expect(next.delta?.base).toBe(first.etag);
+    expect(applyBoardDelta(JSON.parse(first.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
+    expect(filesResponseWorkerPoolDiagnostics()).toMatchObject({ spawns: started, builds: builds + 1 });
+    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => name.endsWith(".base.json"))).toEqual([]);
+  } finally {
+    await stopTestWorker();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("a worker that no longer holds the named base refuses before building and the parent resends it in a file", async () => {
+  const stateDir = scratchState();
+  const writes = spyOn(fs.promises, "writeFile");
+  const deltaScope = "8".repeat(40);
+  const scoped = { ...request, url: "http://127.0.0.1/api/files?view=summary", deltaScope };
+  try {
+    const first = await buildFilesResponseInWorker(scoped, runtimeFor(stateDir));
+    /* Five other scopes push this one out of the worker's four kept bases,
+       while the parent still records that this worker built it. */
+    for (let other = 0; other < 5; other++) {
+      await buildFilesResponseInWorker({ ...scoped, deltaScope: String(other).repeat(40) }, runtimeFor(stateDir));
+    }
+    const builds = filesResponseWorkerPoolDiagnostics().builds;
+    const changed = structuredClone(scoped);
+    changed.snapshot.projectCatalog = [{ project: "after-eviction", conversations: 0, smt: 1 }] as never;
+    const next = await buildFilesResponseInWorker(changed, runtimeFor(stateDir), first);
+    expect(next.delta?.base).toBe(first.etag);
+    expect(applyFilesDelta(JSON.parse(first.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
+    expect(filesResponseWorkerPoolDiagnostics().builds - builds).toBe(1);
+    expect(writes.mock.calls.filter(([file]) => String(file).endsWith(".base.json")).length).toBe(1);
+    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
+  } finally {
+    writes.mockRestore();
+    await stopTestWorker();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 /* #2072: the worker reads the persisted scan snapshot when its turn comes, and
    a later scan may have replaced the file by then. It reports the generation
    the file it read names, so the projection is dated by the rows it holds. */
@@ -537,7 +660,15 @@ test("the production worker persists only a completed operator summary", async (
     expect(next.delta?.base).toBe(encoded.etag);
     const { applyBoardDelta } = await import("@/lib/boardDelta");
     expect(applyBoardDelta(JSON.parse(encoded.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
-    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(next.etag);
+    /* The startup copy is rewritten at most once per interval per scope. */
+    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(encoded.etag);
+    await stopTestWorker();
+    const every = runtimeFor(stateDir, { LLV_FILES_RESPONSE_PERSIST_INTERVAL_MS: "0" });
+    const fresh = await buildFilesResponseInWorker(scoped, every);
+    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(fresh.etag);
+    const after = await buildFilesResponseInWorker(changed, every, fresh);
+    expect(after.etag).not.toBe(fresh.etag);
+    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(after.etag);
   } finally {
     await stopTestWorker();
     fs.rmSync(stateDir, { recursive: true, force: true });
@@ -565,7 +696,42 @@ test("seat agenda worker preserves asks and ordering from the exact board repres
 });
 
 
-test.each(["deadline", "closed-check", "source-share", "timing"] as const)("seat source queue preserves peer ownership and records wait versus service: %s", async mode => {
+test("a seat agenda that names the board the worker built needs no body, and any other board comes from its body", async () => {
+  const { seatAgendaInWorker } = await import("./filesResponseWorker");
+  const { saveTasks } = await import("@/lib/tasks/store");
+  const state = scratchState(), runtime = runtimeFor(state), at = "2026-10-18T12:00:00Z", now = Date.parse(at) / 1000 + 600;
+  saveTasks(["task_first", "task_second"].map(id => ({ id, project: "fixture", text: `Check ${id}`, status: "blocked", placement: "unplaced", assignments: [],
+    createdAt: at, updatedAt: at, hold: { kind: "resource", by: "agent", note: "Wait for memory", since: at } })), path.join(state, "tasks.json"));
+  const scope = "f".repeat(40);
+  const build = (conversations: number, previous?: { body: string; etag: string }) => buildFilesResponseInWorker({ ...request,
+    url: "http://127.0.0.1/api/files?view=summary", deltaScope: scope, holdBoard: true,
+    snapshot: { files: [], projectCatalog: [{ project: "fixture", conversations, smt: 1 }] } as never }, runtime, previous);
+  const agenda = (body: string, board?: { scope: string; etag: string }) => seatAgendaInWorker(body, "fixture", now, runtime, "conversation_fixture", undefined, board);
+  try {
+    const first = await build(1);
+    const expected = await agenda(first.body);
+    expect(expected.asks.map(row => row.id).sort()).toEqual(["task_first", "task_second"]);
+    // The body is unreadable here, so only the held board can have answered.
+    expect(await agenda("{unread", { scope, etag: first.etag })).toEqual(expected);
+    expect(await agenda("{unread", { scope, etag: first.etag })).toEqual(expected);
+    // A board this worker did not build last is read from the body given.
+    await expect(agenda("{unread", { scope, etag: `"${"0".repeat(40)}"` })).rejects.toThrow();
+    await expect(agenda("{unread", { scope: "e".repeat(40), etag: first.etag })).rejects.toThrow();
+
+    const second = await build(2, first);
+    expect(second.delta?.base).toBe(first.etag);
+    expect(await agenda("{unread", { scope, etag: second.etag })).toEqual(expected);
+    // The replacement of a retired worker holds nothing: the body answers.
+    await drainFilesResponseWorker("restart held board");
+    expect(await agenda(second.body, { scope, etag: second.etag })).toEqual(expected);
+    // It holds the base but, without the request to, no board.
+    const third = await buildFilesResponseInWorker({ ...request, url: "http://127.0.0.1/api/files?view=summary", deltaScope: scope }, runtime, second);
+    expect(await agenda(third.body, { scope, etag: third.etag })).toEqual(expected);
+  } finally { await stopTestWorker(); fs.rmSync(state, { recursive: true, force: true }); }
+}, 30_000);
+
+
+test.each(["deadline", "closed-check", "source-share", "timing", "owed-deferral"] as const)("seat source queue preserves peer ownership and records wait versus service: %s", async mode => {
   const { runSeatSourceInWorker } = await import("./filesResponseWorker");
   const { SeatTickWork } = await import("@/lib/monitor/seatTickWork");
   let work: InstanceType<typeof SeatTickWork> | undefined;
@@ -611,11 +777,39 @@ createInterface({ input: process.stdin }).on("line", async line => {
       now += delta;
       for (const [id, timer] of timers) if (timer.at <= now) { timers.delete(id); timer.run(); }
     };
-    work = new SeatTickWork("fixture", 400, () => now, {
-      setTimeout: (run, delay) => { const id = ++next; timers.set(id, { at: now + delay, run }); return id; },
-      clearTimeout: id => { timers.delete(id as number); },
-    });
-    if (mode === "timing") {
+    const scheduler = {
+      setTimeout: (run: () => void, delay: number) => { const id = ++next; timers.set(id, { at: now + delay, run }); return id; },
+      clearTimeout: (id: unknown) => { timers.delete(id as number); },
+    };
+    work = new SeatTickWork("fixture", 400, () => now, scheduler);
+    if (mode === "owed-deferral") {
+      /* An answer the worker still owes nobody defers a plain seat read to the
+         next check. The next check owes that read, and an owed read waits its
+         turn in the queue instead of being deferred again. */
+      const live = (globalThis as { __llvFilesResponseWorker?: { abandoned: Map<string, ReturnType<typeof setTimeout>> } }).__llvFilesResponseWorker!;
+      const marker = setTimeout(() => {}, 60_000);
+      live.abandoned.set("fixture-abandoned", marker);
+      try {
+        expect(await work.run(() => work!.source("workerAsks", async () => {
+          await runSeatSourceInWorker({ type: "seat-reports", project: "fixture" }, runtime);
+          return true;
+        }, false))).toBe(false);
+        expect(work.skippedSources.has("workerAsks")).toBe(true);
+        // A check long enough that the five-second cap binds a plain read.
+        const owedCheck = new SeatTickWork("fixture", 40_000, () => now, scheduler);
+        owedCheck.owedSources = new Set(work.skippedSources);
+        try {
+          const owed = owedCheck.run(() => owedCheck.source("workerAsks", async () =>
+            (await runSeatSourceInWorker({ type: "seat-reports", project: "fixture" }, runtime)).body, null));
+          advance(5_001); // Past a plain read's five seconds, inside the owed quarter.
+          expect(owedCheck.signal.aborted).toBe(false);
+          fs.writeFileSync(path.join(state, "release"), "release");
+          expect(await owed).toBe("[]");
+          expect(owedCheck.skippedSources.size).toBe(0);
+          expect(owedCheck.completedSources.has("workerAsks")).toBe(true);
+        } finally { owedCheck.close(); }
+      } finally { clearTimeout(marker); live.abandoned.delete("fixture-abandoned"); }
+    } else if (mode === "timing") {
       const ready = new Promise<void>(resolve => {
         const watcher = fs.watch(state, (_, name) => { if (name === "source-ready") { watcher.close(); resolve(); } });
       });
@@ -654,7 +848,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     fs.writeFileSync(path.join(state, "release"), "release");
     expect((await peer).body).toBe("[]");
     expect((await runSeatSourceInWorker({ type: "seat-reports", project: "fixture" }, runtime)).body).toBe("[]");
-    expect(fs.readFileSync(path.join(state, "dispatches"), "utf8")).toBe(mode === "timing" ? "one\none\n" : "one\n");
+    expect(fs.readFileSync(path.join(state, "dispatches"), "utf8")).toBe(mode === "timing" || mode === "owed-deferral" ? "one\none\n" : "one\n");
     if (mode === "closed-check" || mode === "source-share") {
       expect(work.timings.snapshot().phases.some(row => row.phase === "files.seat-reports.queue")).toBe(true);
       expect(work.timings.snapshot().phases.some(row => row.phase === "files.seat-reports.service")).toBe(false);
@@ -744,7 +938,7 @@ test("seat agenda worker is byte-identical to the unscoped projection across ali
       }, { kinds: ["prototype", "lane-decision", "lane-review"], full: true }, "stale-first", { rows: Number.MAX_SAFE_INTEGER, bytes: Infinity });
       const expected = { asks: seatAgendaAsks(body, SEAT_READ_NOW, project), forms: { rows: forms.rows, count: forms.count, routedToSeat: forms.routedToSeat } };
       expect(expected.asks.length).toBeGreaterThan(0);
-      expect(expected.forms.count).toBeGreaterThan(0);
+      expect(expected.forms.rows.length).toBeGreaterThan(0);
       const actual = await runSeatSourceInWorker({ type: "seat-agenda", bodyFile, project, now: SEAT_READ_NOW, seatConversationId: "conversation_seat" }, runtime);
       expect(actual.body).toBe(JSON.stringify(expected));
     }

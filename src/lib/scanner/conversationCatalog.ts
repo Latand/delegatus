@@ -1,11 +1,11 @@
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { stat } from "node:fs/promises";
 
-import type { FileEntry, Fmt, RootKey, TranscriptEngine } from "../types";
+import type { ConversationRoot, FileEntry, Fmt, TranscriptEngine } from "../types";
 
 export interface ConversationCatalogEntry {
   path: string;
-  root: RootKey;
+  root: ConversationRoot;
   name: string;
   project: string;
   projectName?: string;
@@ -13,7 +13,7 @@ export interface ConversationCatalogEntry {
   worktree?: string;
   title: string;
   firstPrompt: string;
-  engine: TranscriptEngine;
+  engine: TranscriptEngine | "opencode";
   kind: string;
   fmt: Fmt;
   /** Unix seconds. */
@@ -21,16 +21,20 @@ export interface ConversationCatalogEntry {
   size: number;
 }
 
-export interface ConversationCatalogPage {
-  items: ConversationCatalogEntry[];
+interface PageState {
   nextCursor: string | null;
   total: number;
+  /** The search stopped at its time budget. `total` counts the matches found so
+   * far, and `nextCursor` searches the rest, even after a page with no rows. */
+  partial?: true;
 }
 
-export interface ConversationListPage {
+export interface ConversationCatalogPage extends PageState {
+  items: ConversationCatalogEntry[];
+}
+
+export interface ConversationListPage extends PageState {
   items: FileEntry[];
-  nextCursor: string | null;
-  total: number;
 }
 
 export type ConversationStat = (pathname: string) => Promise<{ size: number; mtimeMs: number }>;
@@ -43,6 +47,13 @@ export interface ConversationCatalogQuery {
   limit?: number;
   /** A server-derived member and permission signature; never a query parameter. */
   authorityScope?: string;
+  /** What a search that ran out of time left unread, in result order. */
+  unsearched?: UnsearchedConversations;
+}
+
+export interface UnsearchedConversations {
+  query: string;
+  paths: readonly string[];
 }
 
 interface Cursor {
@@ -54,6 +65,7 @@ interface CatalogPaginationSnapshot {
   authorityScope: string;
   items: ConversationCatalogEntry[];
   total: number;
+  unsearched?: UnsearchedConversations;
 }
 
 const DEFAULT_PAGE_SIZE = 40;
@@ -68,6 +80,8 @@ const catalogStore = globalThis as typeof globalThis & {
 };
 const MAX_PAGINATION_SNAPSHOTS = 16;
 const MAX_PAGINATION_ROWS = 20_000;
+/* Paths only, and only for searches still in progress. */
+const MAX_UNSEARCHED_PATHS = 200_000;
 
 export class ExpiredConversationCatalogCursorError extends Error {
   constructor() {
@@ -117,25 +131,66 @@ function decodeCursor(value: string | null | undefined): Cursor | null {
   if (!value) return null;
   try {
     const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as Partial<Cursor>;
-    if (!Number.isSafeInteger(parsed.snapshot) || !Number.isSafeInteger(parsed.offset) || parsed.offset! < 1) return null;
+    if (!Number.isSafeInteger(parsed.snapshot) || !Number.isSafeInteger(parsed.offset) || parsed.offset! < 0) return null;
     return { snapshot: parsed.snapshot!, offset: parsed.offset! };
   } catch {
     return null;
   }
 }
 
-function rememberPagination(items: ConversationCatalogEntry[], authorityScope = ""): number {
+function rememberPagination(items: ConversationCatalogEntry[], authorityScope = "", unsearched?: UnsearchedConversations): number {
+  const id = (catalogStore.__llvConversationPaginationSequence ?? 0) + 1;
+  catalogStore.__llvConversationPaginationSequence = id;
+  retainPagination(id, { items: [...items], total: items.length, authorityScope, unsearched });
+  return id;
+}
+
+/** Stores a snapshot as the newest one and evicts the oldest over the bounds. */
+function retainPagination(id: number, snapshot: CatalogPaginationSnapshot): void {
   const snapshots = paginationSnapshots();
-  const snapshot = (catalogStore.__llvConversationPaginationSequence ?? 0) + 1;
-  catalogStore.__llvConversationPaginationSequence = snapshot;
-  snapshots.set(snapshot, { items: [...items], total: items.length, authorityScope });
-  let retainedRows = [...snapshots.values()].reduce((total, page) => total + page.items.length, 0);
-  while ((snapshots.size > MAX_PAGINATION_SNAPSHOTS || retainedRows > MAX_PAGINATION_ROWS) && snapshots.size > 1) {
+  snapshots.delete(id);
+  snapshots.set(id, snapshot);
+  let rows = 0;
+  let paths = 0;
+  for (const page of snapshots.values()) { rows += page.items.length; paths += page.unsearched?.paths.length ?? 0; }
+  while ((snapshots.size > MAX_PAGINATION_SNAPSHOTS || rows > MAX_PAGINATION_ROWS || paths > MAX_UNSEARCHED_PATHS) && snapshots.size > 1) {
     const oldest = snapshots.keys().next().value!;
-    retainedRows -= snapshots.get(oldest)!.items.length;
+    const evicted = snapshots.get(oldest)!;
+    rows -= evicted.items.length;
+    paths -= evicted.unsearched?.paths.length ?? 0;
     snapshots.delete(oldest);
   }
-  return snapshot;
+}
+
+function pageSize(limit: number | undefined): number {
+  return Math.min(MAX_PAGE_SIZE, Math.max(1, Math.floor(limit ?? DEFAULT_PAGE_SIZE)));
+}
+
+/** Catalog order: newest first, then by path. */
+export function compareConversationCatalogEntries(left: ConversationCatalogEntry, right: ConversationCatalogEntry): number {
+  return right.mtime - left.mtime || left.path.localeCompare(right.path);
+}
+
+/** Extends the results behind a cursor of an interrupted search until its page
+ * can be served. Rows already found keep their positions, so the cursor stays
+ * repeatable. `search` returns what it left unread, undefined at the end. */
+export async function continueConversationSearch(
+  options: Pick<ConversationCatalogQuery, "cursor" | "limit" | "authorityScope">,
+  search: (unsearched: UnsearchedConversations) => Promise<{ matches: ConversationCatalogEntry[]; unsearched?: UnsearchedConversations }>,
+): Promise<void> {
+  const cursor = decodeCursor(options.cursor);
+  const snapshot = cursor ? paginationSnapshots().get(cursor.snapshot) : undefined;
+  if (!cursor || !snapshot?.unsearched || snapshot.authorityScope !== (options.authorityScope ?? "")) return;
+  if (cursor.offset + pageSize(options.limit) <= snapshot.items.length) return;
+  const from = snapshot.unsearched;
+  const found = await search(from);
+  // A concurrent read of the same cursor already recorded this stretch, or the
+  // snapshot was evicted while the search ran.
+  if (paginationSnapshots().get(cursor.snapshot) !== snapshot || snapshot.unsearched !== from) return;
+  snapshot.items = snapshot.items.concat(found.matches);
+  snapshot.total = snapshot.items.length;
+  snapshot.unsearched = found.unsearched;
+  retainPagination(cursor.snapshot, snapshot);
 }
 
 function matchesQuery(entry: ConversationCatalogEntry, query: string): boolean {
@@ -155,7 +210,7 @@ export function paginateConversationCatalog(
   catalog: readonly ConversationCatalogEntry[],
   options: ConversationCatalogQuery = {},
 ): ConversationCatalogPage {
-  const limit = Math.min(MAX_PAGE_SIZE, Math.max(1, Math.floor(options.limit ?? DEFAULT_PAGE_SIZE)));
+  const limit = pageSize(options.limit);
   const cursor = decodeCursor(options.cursor);
   if (options.cursor && !cursor) throw new ExpiredConversationCatalogCursorError();
   let snapshotId: number;
@@ -174,20 +229,22 @@ export function paginateConversationCatalog(
     const matching = catalog
       .filter((entry) => !options.project || entry.project === options.project)
       .filter((entry) => matchesQuery(entry, options.query ?? ""))
-      .sort((left, right) => right.mtime - left.mtime || left.path.localeCompare(right.path))
+      .sort(compareConversationCatalogEntries)
       .map((entry) => entry.firstPrompt ? { ...entry, firstPrompt: "" } : entry);
-    snapshotId = rememberPagination(matching, options.authorityScope);
+    snapshotId = rememberPagination(matching, options.authorityScope, options.unsearched);
     offset = 0;
     snapshot = paginationSnapshots().get(snapshotId)!;
   }
   const items = snapshot.items.slice(offset, offset + limit);
   const nextOffset = offset + items.length;
-  const hasMore = nextOffset < snapshot.total;
+  const partial = snapshot.unsearched !== undefined;
+  const hasMore = nextOffset < snapshot.total || partial;
   if (!hasMore) paginationSnapshots().delete(snapshotId);
   return {
     items,
     nextCursor: hasMore ? encodeCursor({ snapshot: snapshotId, offset: nextOffset }) : null,
     total: snapshot.total,
+    ...(partial ? { partial } : {}),
   };
 }
 
@@ -231,6 +288,7 @@ export async function loadConversationCatalogPage(
   const page = paginateConversationCatalog(catalog, options);
   const items = await Promise.all(page.items.map(async (entry) => {
     const hydrated = hydrateMetadata ? await hydrateMetadata(entry) : entry;
+    if (hydrated.engine === "opencode") return catalogEntryToFileEntry(hydrated);
     try {
       const current = await statFile(hydrated.path);
       return catalogEntryToFileEntry({
@@ -247,6 +305,7 @@ export async function loadConversationCatalogPage(
     items: items.filter((item): item is FileEntry => item !== null),
     nextCursor: page.nextCursor,
     total: page.total,
+    ...(page.partial ? { partial: page.partial } : {}),
   };
 }
 

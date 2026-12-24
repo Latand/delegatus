@@ -605,6 +605,60 @@ test("a failed prototype Telegram post is an actionable item in the project's se
   expect(JSON.stringify(decision)).not.toContain(foreign.id);
 });
 
+test("a Telegram failure a landed wake carried is not raised again, also not to the seat's successor after rotation", async () => {
+  const { telegramRound } = await import("@/lib/prototypeReview/telegram.fixture");
+  const { clearSeatRoundsForTests, insertSeatRound, findSeatRound } = await import("@/lib/prototypeReview/seatRounds");
+  const { mutatePrototypeRound } = await import("@/lib/prototypeReview/store");
+  const { seatTickStateForEpoch } = await import("./seatTickState");
+  const failed = (key: string, failureId: string) => {
+    const round = { ...telegramRound(key), taskId: null, project: PROJECT };
+    return { ...round, telegramPost: { key: round.id, state: "failed" as const, reason: "unavailable",
+      failureId, reasonDetail: "UnknownError[unavailable]: Telegram post failed unexpectedly", at: new Date(NOW).toISOString() } };
+  };
+  const raised = (input: Awaited<ReturnType<typeof gather>>) => input.signals.filter(s => s.id.startsWith("prototype-telegram:")).map(s => s.id).sort();
+  const id = (round: ReturnType<typeof failed>) => `prototype-telegram:failure:${round.id}:${round.telegramPost.failureId}`;
+  const carried = failed("carried-form", "first"), later = failed("later-form", "second"), answered = failed("answered-form", "answered");
+  answered.decision = { chosen: [1], comment: "", at: new Date(NOW).toISOString(),
+    delivery: { state: "acknowledged", clientMessageId: "answer", conversationId: CONVERSATION, text: "Answer" } };
+  clearSeatRoundsForTests();
+  try {
+    insertSeatRound(carried); insertSeatRound(answered);
+    const first = await gather({ seatConversationId: CONVERSATION, seatEpoch: 7 });
+    expect(raised(first)).toEqual([id(carried)]);
+    const decision = seatTickDecision(first);
+    expect(decision.verdict.kind).toBe("wake");
+    expect(JSON.stringify(decision.verdict)).toContain("UnknownError[unavailable]: Telegram post failed unexpectedly");
+    // The wake lands on the seat: its shown items are committed as production does.
+    const landed = seatTickWakeCommit({ ...decision.state, outstandingWake: { clientMessageId: "wake-7", conversationId: CONVERSATION, seatEpoch: 7,
+      operationId: null, commit: { proposal: false, reasons: [], fingerprint: "f", eventsThrough: 0, children: [] } } },
+    seatTickWakeCommitPlan(decision.verdict, { fingerprint: first.changeFingerprint, eventsThrough: 0 })!, NOW);
+    insertSeatRound(later);
+    expect(findSeatRound(carried.id)!.telegramPost!.seatNotified).toBeUndefined();
+
+    // Rotation before any later check of seat A: the successor starts from the
+    // epoch-reset row, whose shown item versions were bound to seat A.
+    const successor = ["conversation", "5a1c0e55e2c0ffee"].join("_");
+    const rotated = await gather({ seatConversationId: successor, seatEpoch: 8 }, seatTickStateForEpoch(landed, 8));
+    expect(raised(rotated)).toEqual([id(later)]);
+    // The round records the seat the landed wake reached, not the successor.
+    expect(findSeatRound(carried.id)!.telegramPost!.seatNotified).toMatchObject({ conversationId: CONVERSATION, seatEpoch: 7 });
+
+    // The same seat's next check does not raise it again either.
+    const second = await gather({ seatConversationId: CONVERSATION, seatEpoch: 7 }, landed);
+    expect(raised(second)).toEqual([id(later)]);
+
+    // A resend that fails again writes a new receipt, which is a new failure.
+    mutatePrototypeRound(null, carried.id, held => {
+      held.telegramPost = { key: `${carried.id}:resend:again`, state: "failed", reason: "unavailable",
+        failureId: "resend", at: new Date(NOW).toISOString() };
+    });
+    const resent = await gather({ seatConversationId: successor, seatEpoch: 8 }, seatTickStateForEpoch(landed, 8));
+    expect(raised(resent)).toEqual([`prototype-telegram:failure:${carried.id}:resend`, id(later)].sort());
+  } finally {
+    clearSeatRoundsForTests();
+  }
+});
+
 test("a note edited during evidence gathering renders the refreshed length", async () => {
   const { seatTickNoteRevision, seatTickWakeMessage } = await import("./report");
   const oldNote = "a".repeat(7_155);
@@ -847,6 +901,28 @@ test("events are read past the tick's own cursor, and reading acknowledges nothi
   expect(again.events.map((entry) => entry.seq)).toEqual([11, 12]);
 });
 
+/* A seat's cursor stood still for two days while the journal head moved by
+   hundreds: every one of those events belonged to other projects. A cursor is
+   only frozen when its own project's events pass it unread, so the case holds
+   both halves: other projects' events leave it standing, and the project's own
+   lane verdict after it is offered on the very next check, with the look
+   moving the cursor past it. */
+test("a project's cursor stands while only other projects emit, and its own lane verdict is offered at once", async () => {
+  const others = Array.from({ length: 30 }, (_, index) => event(41 + index, { project: "repo-another", pipelineId: "pipeline_other" }));
+  const idle = await gather({ events: others }, withCursor(40, OVERDUE));
+  expect(idle.events).toEqual([]);
+  expect(idle.state.eventsThrough).toBe(40);
+  const verdict = event(71, { type: "stage_failed", state: "failed", summary: "review attempt 1: changes requested" });
+  const next = await gather({ events: [...others, verdict] }, idle.state);
+  expect(next.events.map(entry => [entry.seq, entry.type])).toEqual([[71, "stage_failed"]]);
+  /* The verdict is owed: it wakes the seat, and the wake that lands carries
+     the cursor past it, as the controller commits a delivered wake. */
+  const decision = seatTickDecision(next);
+  expect(decision.verdict.kind).toBe("wake");
+  const plan = seatTickWakeCommitPlan(decision.verdict, { fingerprint: next.changeFingerprint, eventsThrough: next.events.at(-1)!.seq })!;
+  expect(seatTickWakeCommit(decision.state, plan, NOW).eventsThrough).toBe(71);
+});
+
 /* ------------------------------------------------------------------------- *
  * #1262: where the cursor starts.
  *
@@ -986,6 +1062,66 @@ test("moving a stale card changes the fingerprint and unknown history keeps its 
 function deployment(over: { phase: string; terminal?: boolean }): ReturnType<SeatTickSources["latestDeployment"]> {
   return { state: "ok", value: { phase: over.phase, terminal: over.terminal ?? true } } as never;
 }
+
+test("the tick journals a checkout outcome and a held delivery before reading events without MCP", async () => {
+  const { defaultSeatTickSources } = await import("./seatTickSources");
+  const { lifecycleEventId, readLifecycleJournal } = await import("@/lib/lifecycle/journal");
+  const { saveCheckoutDeployment } = await import("@/lib/selfUpdate/deployments");
+  const dir = fs.mkdtempSync(path.join(SANDBOX, "tick-journal-"));
+  const registry = new AgentRegistry(path.join(dir, "registry.json"), () => false, undefined,
+    { sqliteMode: "sqlite", sqliteFilename: path.join(dir, "registry.sqlite") });
+  const at = new Date(NOW).toISOString();
+  const deploymentId = "checkout-tick";
+  const production = defaultSeatTickSources();
+  const ports = sources({ pipelines: [] });
+  const env = { ...process.env, LLV_STATE_DIR: dir, LLV_RUNTIME_JOURNAL: path.join(dir, "absent.sqlite") };
+  let reads = 0;
+  ports.latestDeployment = (_, recent) => {
+    reads++;
+    return production.latestDeployment(env, recent);
+  };
+  ports.refreshLifecycle = production.refreshLifecycle;
+  try {
+    await registry.prepareRecoveryIndexes();
+    const conversation = registry.ensureConversation("codex", path.join(dir, "recipient.jsonl"), null);
+    registry.setConversationMigration(conversation.id, {
+      intentId: "tick-migration", phase: "requested", targetId: "default", revision: 1, error: null, updatedAt: at,
+    });
+    const held = registry.holdDelivery(conversation.id, "pending", "tick-held");
+    expect(held.state).toBe("held");
+    setAgentRegistryForTests(registry);
+    const snapshot = spyOn(registry, "readOnlySnapshot").mockImplementation(() => { throw Error("whole registry read"); });
+    const directory = path.join(dir, "self-update");
+    fs.mkdirSync(directory);
+    for (const id of [deploymentId, "checkout-next"]) {
+      saveCheckoutDeployment(directory, {
+        deploymentId: id, idempotencyKey: id, requestedRevision: "main", revision: "a".repeat(40),
+        phase: id === deploymentId ? "succeeded" : "admitted", terminal: id === deploymentId,
+        candidate: null, previous: null, mcpRuntime: { candidate: null, previous: null, publications: [], health: [] },
+        health: [], error: null, owner: { pid: 1, startIdentity: null }, createdAt: at, updatedAt: at, revisionNumber: 1,
+      });
+    }
+    const deploy = lifecycleEventId(`deployment:${deploymentId}:succeeded`);
+    const delivery = lifecycleEventId(`delivery:${held.id}:held`);
+    const observed: string[] = [];
+    ports.lifecycleJournal = () => {
+      const file = readLifecycleJournal();
+      observed.push(...file.events.map(event => event.id));
+      return file;
+    };
+    await gatherSeatTickInput(PROJECT, emptySeatTickState(), DEFAULT_SEAT_TICK_POLICY, ports);
+    expect(reads).toBe(1);
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(observed).toContain(deploy);
+    expect(observed).toContain(delivery);
+    const events = readLifecycleJournal().events;
+    expect(events.find(event => event.id === deploy)).toMatchObject({ type: "deploy_succeeded", at });
+    expect(events.find(event => event.id === delivery)).toMatchObject({ type: "delivery_held", conversationId: conversation.id });
+  } finally {
+    setAgentRegistryForTests(null);
+    registry.close();
+  }
+});
 
 test("the deployment signal reports the latest deployment, and stays silent when it succeeded", async () => {
   const healthy = await gather({ latestDeployment: deployment({ phase: "succeeded" }) });
@@ -2708,14 +2844,20 @@ test("a readable page limit keeps catch-up debt when another child ledger has a 
   const backlog = new Date(f.now - 2 * 60 * MINUTE_MS).toISOString();
   let gathered = await childGather(f, {}, { ...emptySeatTickState(), unreachableSince: backlog, unreachableBacklogSince: backlog });
   expect(gathered.childrenCatchUpPending).toBe(true);
-  expect(gathered.children).toEqual(expect.arrayContaining([expect.objectContaining({ conversationId: f.workers[1]!.id })]));
   const outcomesByWorker = new Map(f.workers.map(worker => [worker.id, new Set<string>()]));
   const record = (children: typeof gathered.children) => {
     for (const child of children) if (child.outcomeId) outcomesByWorker.get(child.conversationId)?.add(child.outcomeId);
   };
   record(gathered.children);
   for (let pass = 0; gathered.childrenCatchUpPending && pass < 20; pass++) {
-    gathered = await childGather(f, {}, gathered.state);
+    // Each page leaves the ready queue only once a landed wake has shown it.
+    const accounting = new SeatTickAccounting(gathered.state.accounting!.filename, f.project);
+    const commit = { proposal: false, reasons: [], fingerprint: "page", eventsThrough: 0,
+      children: gathered.children.flatMap(child => child.outcomeId ? [child.outcomeId] : []) };
+    const wake = { clientMessageId: `page-${pass}`, conversationId: f.seatId, seatEpoch: 7, operationId: null, commit };
+    expect(accounting.prepare(accounting.readState(), wake)).toBe(true);
+    expect(accounting.settle(wake.clientMessageId, { ...accounting.readState(), outstandingWake: null, lastWakeAt: new Date(f.now).toISOString() }, "landed")).toBe(true);
+    gathered = await childGather(f, {}, accounting.readState());
     record(gathered.children);
   }
   expect(gathered.childrenCatchUpPending).toBe(false);
@@ -3217,6 +3359,104 @@ test("a lane that parked before it ran a stage carries why it never started (#17
      the settlement it always had. */
   const afterAStage = lane({ srcConversationId: CONVERSATION, state: "needs_decision", stateDetail: "the reviewer asked" });
   expect((await gather({ pipelines: [afterAStage] })).ownLanes).toMatchObject([{ settled: "needs_decision" }]);
+});
+
+function decisionLane(attempt: number, pending = false, unchangedMovement = false) {
+  return lane({
+    srcConversationId: CONVERSATION,
+    state: pending ? "running" : "needs_decision",
+    cursor: { stageId: "build", state: pending ? "pending" : "running", input: null, activatedBy: null },
+    runs: [{ stageId: "build", attempts: Array.from({ length: attempt }, (_, index) => {
+      const startedAt = new Date(NOW + index * 10 * MINUTE_MS).toISOString();
+      return pending && index + 1 === attempt
+        ? { n: attempt, state: "pending", startedAt: null, completedAt: null }
+        : unchangedMovement && index + 1 === attempt
+          ? { n: attempt, state: "needs_decision", startedAt: null, completedAt: null }
+        : { n: index + 1, state: "needs_decision", startedAt, completedAt: new Date(Date.parse(startedAt) + MINUTE_MS).toISOString() };
+    }) }],
+  });
+}
+
+async function decisionParkWake(input: Awaited<ReturnType<typeof gather>>) {
+  const { seatTickWakeMessage } = await import("./report");
+  const decision = seatTickDecision(input);
+  expect(reasonsOf(decision)).toEqual(["own-lane-settled"]);
+  if (decision.verdict.kind !== "wake") throw new Error("Missing decision park wake");
+  const text = seatTickWakeMessage({ project: PROJECT, ...decision.verdict, signals: input.signals, now: input.now });
+  const commit = seatTickWakeCommitPlan(decision.verdict, {
+    fingerprint: input.changeFingerprint, eventsThrough: decision.state.eventsThrough ?? 0, frozenText: text, bridgeReports: true,
+  })!;
+  return { decision, commit, land: (deliveredText = text) => seatTickWakeCommit({
+    ...decision.state, outstandingWake: { ...WAKE, commit, text: deliveredText },
+  }, commit, input.now) };
+}
+
+test("each new decision attempt wakes the seat and an unlanded park stays eligible", async () => {
+  const { deepFreeze } = await import("@/lib/deepFreeze");
+  let state = withCursor(0, { seatEpoch: 7, lastWakeAt: new Date(NOW - MINUTE_MS).toISOString() });
+  const versions = new Set<string>();
+  for (const attempt of [1, 2, 3]) {
+    const now = NOW + ((attempt - 1) * 10 + 2) * MINUTE_MS;
+    if (attempt > 1) {
+      const resumed = await gather({ pipelines: [decisionLane(attempt, true)], now: now - 2 * MINUTE_MS }, state);
+      expect(resumed.ownLanes).toEqual([]);
+    }
+    /* resolve-decision can create an attempt that parks before it moves. Keep
+       the prior attempt's movement timestamp while changing the decision key. */
+    const pipelines = [deepFreeze(decisionLane(attempt, false, attempt > 1))];
+    const input = await gather({ pipelines, now }, state);
+    const key = `pipeline_a1:needs_decision:build:${attempt}`;
+    const wake = await decisionParkWake(input);
+    expect(wake.commit.announcedLanes).toEqual([key]);
+    expect(wake.commit.reportsOwed).toMatchObject([{ key: "lane:pipeline_a1:parked" }]);
+    expect(wake.commit.acknowledgmentLines?.map(proof => proof.key)).toContain(`lane:${key}`);
+    const versionsShown = wake.commit.itemsShown ?? [];
+    /* A park whose attempt has not moved is also a persisted stall. The stall
+       keeps its own version on that line, and the decision attempt earns a
+       separate credit beside it, shown on the same line. */
+    const decisionCredits = versionsShown.filter(version => version.startsWith("decision:"));
+    const lineVersions = versionsShown.filter(version => !version.startsWith("decision:"));
+    expect(lineVersions).toHaveLength(1);
+    expect(decisionCredits).toEqual(attempt > 1 ? [`decision:${key}`] : []);
+    for (const credit of decisionCredits) {
+      expect(wake.commit.itemLines?.find(line => line.version === credit)?.line).toContain("parked on a decision");
+    }
+    versions.add(lineVersions[0]!);
+
+    if (attempt === 2) {
+      expect(wake.decision.state.announcedLanes).toEqual(["pipeline_a1:needs_decision:build:1"]);
+      expect(wake.land("The park bullet was cut.").announcedLanes).toEqual(wake.decision.state.announcedLanes);
+      const retry = await decisionParkWake(await gather({ pipelines, now: now + MINUTE_MS }, wake.decision.state));
+      expect(retry.commit.announcedLanes).toEqual([key]);
+      expect(retry.commit.itemsShown).toEqual(versionsShown);
+      state = retry.land();
+    } else {
+      state = wake.land();
+    }
+    expect(state.announcedLanes).toEqual([key]);
+    const unchanged = await gather({ pipelines, now: now + 2 * MINUTE_MS }, state);
+    expect(unchanged.ownLanes).toEqual([]);
+    expect(reasonsOf(seatTickDecision(unchanged))).toEqual([]);
+  }
+  expect(versions.size).toBe(3);
+});
+
+test("a legacy decision credit allows one announcement for the current park", async () => {
+  const pipelines = [decisionLane(1)];
+  const now = NOW + 63 * MINUTE_MS;
+  const legacy = withCursor(0, {
+    seatEpoch: 7,
+    lastWakeAt: new Date(NOW + 2 * MINUTE_MS).toISOString(),
+    announcedLanes: ["pipeline_a1:needs_decision"],
+  });
+  const resolved = await gather({ pipelines: [decisionLane(2, true)], now }, legacy);
+  expect(resolved.ownLanes).toEqual([]);
+  const wake = await decisionParkWake(await gather({ pipelines, now }, legacy));
+  const landed = wake.land();
+  expect(landed.announcedLanes).toEqual(["pipeline_a1:needs_decision:build:1"]);
+  const unchanged = await gather({ pipelines, now: now + MINUTE_MS }, landed);
+  expect(unchanged.ownLanes).toEqual([]);
+  expect(reasonsOf(seatTickDecision(unchanged))).toEqual([]);
 });
 
 /* #1938: a spent review budget whose last fix wrote a new head is its own

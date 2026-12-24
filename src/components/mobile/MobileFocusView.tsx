@@ -693,7 +693,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           onOpenPinned={() => nav.openSheet("pinned")}
           onOpenBackground={() => nav.openSheet("background")}
           attentionCount={host?.attentionCount ?? 0}
-          onAttention={(host?.attentionCount ?? 0) > 0 || host?.noticeDot ? () => nav.openSheet("attention") : undefined}
+          onAttention={(host?.attentionCount ?? 0) > 0 ? () => nav.openSheet("attention") : undefined}
           onReports={holdsSeat ? () => nav.push({ kind: "reports" }) : undefined}
           stage={stage}
           crowned={Boolean(favoritesApi?.has(conversationIdentity(activeFile)))}
@@ -741,7 +741,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
        decisions wait (variant 3 of docs/design/operator-decision-forms.md):
        it opens the sheet with «Рішення» and «Звіти». */
     <div key={activeNode.file.path} data-testid="mobile-focused-pane" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      {holdsSeat ? <DecisionStripLine count={openDecisions} onOpen={() => openOperatorDecisions({ project })} touch /> : null}
+      {holdsSeat ? <DecisionStripLine count={openDecisions} onOpen={() => openOperatorDecisions({ project })} touch project={project} /> : null}
       <ConversationRoleScope value={frameRole}>
         <BranchPane
           file={activeNode.file}
@@ -1032,7 +1032,7 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
         <span data-mobile2-title-text className="min-w-0 truncate text-title font-semibold leading-tight text-primary">
           {seat ? t(seatTitleKey(file.project)) : cleanTitle(renamed ?? file.title, 90)}
         </span>
-        {seat ? null : <ChatAccountTag file={file} />}
+        {seat || file.engine === "opencode" ? null : <ChatAccountTag file={file} />}
       </span>
       {reach.kind === "reconnecting" ? <ReachLine reach={reach} /> : taskChange ? (
         <span data-mobile2-chat-task-change="" className="min-w-0 truncate text-label font-medium leading-tight text-secondary">
@@ -1098,7 +1098,7 @@ export function EntryBarTitle({ entry, offline, bump }: { entry: SwitchEntry; of
         <span data-mobile2-title-text className="min-w-0 truncate text-title font-semibold leading-tight text-primary">
           {entry.label}
         </span>
-        {entry.file ? <ChatAccountTag file={entry.file} /> : null}
+        {entry.file && entry.file.engine !== "opencode" ? <ChatAccountTag file={entry.file} /> : null}
       </span>
       <span className={BAR_META_ROW}>
         <span className={BAR_META_LINE}>

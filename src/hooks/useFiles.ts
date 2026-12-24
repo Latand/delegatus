@@ -7,31 +7,36 @@ import { FLOWS_CHANGED_EVENT } from "@/components/flows/flowModel";
 import { PIPELINES_CHANGED_EVENT, PIPELINES_PATCHED_EVENT } from "@/components/pipelines/pipelineEvents";
 import { SESSION_TITLES_CHANGED_EVENT } from "@/components/session/sessionTitleApi";
 import { TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
+import { canonicalClientProject } from "@/lib/projects/clientAliases";
 import { readTeamAuthority, subscribeTeamAuthority } from "@/components/team/teamClient";
 import { readConfirmedWorkspaces, subscribeConfirmedWorkspaces } from "@/components/team/workspacesClient";
 import { FILES_BUILT_HEADER, filesBuiltBefore, filesBuiltSuperseded, parseFilesBuilt, type FilesBuilt } from "@/lib/filesBuilt";
 import { applyBoardDelta, BOARD_PROTOCOL_HEADER, BOARD_SCOPE_HEADER, type BoardDelta } from "@/lib/boardDelta";
 import { applyFilesDelta, FILES_DELTA_ACCEPT_HEADER, FILES_DELTA_BASE_HEADER, type FilesDelta } from "@/lib/filesDelta";
+import { FILES_AUTHORITY_HEADER, filesAuthorityStamp, memberAuthoritySignature, SOLO_AUTHORITY } from "@/lib/filesAuthority";
 import { documentHidden, hiddenTrafficSuspended } from "@/lib/client/hiddenTraffic";
 import { createRuntimeFilesStatusProjection } from "@/lib/client/runtimeFilesStatus";
-import { FILES_CHANGED_EVENT } from "@/lib/filesEvents";
-import { CREATION_RECEIPT_LIMIT, usableCreationLocators, FILES_SNAPSHOT_MAX_BYTES, FILES_SNAPSHOT_VERSION, indexedDbFilesSnapshotStore, type CreationLocator, type CreationLocators, type FilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
+import { FILES_CHANGED_EVENT, requestFilesRefresh } from "@/lib/filesEvents";
+import { CREATION_RECEIPT_LIMIT, usableSnapshot, usableCreationLocators, FILES_SNAPSHOT_MAX_BYTES, FILES_SNAPSHOT_VERSION, indexedDbFilesSnapshotStore, type CreationLocator, type CreationLocators, type FilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
 import type { PipelineCreationReceipt } from "@/lib/pipelines/creationQueue";
 import type { Flow } from "@/lib/flows/types";
-import { EMPTY_FILES_WORK_LINKS, type FilesWorkLinks } from "@/lib/forge/workLinks";
+import { EMPTY_FILES_WORK_LINKS, type FilesWorkLinks, type ResolvedWorkLinks } from "@/lib/forge/workLinks";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
 import type { SecretRequestNotice } from "@/lib/secretRequests/view";
 import type { StateWriteHealth } from "@/lib/state/diskFull";
-import type { FileEntry, FilesResponse, ProjectCatalogEntry } from "@/lib/types";
+import type { BoardWindow, FileEntry, FilesResponse, ProjectCatalogEntry } from "@/lib/types";
 import type { Workflow } from "@/lib/workflows/types";
 
+import { boundedRead, TASK_READ_TIMEOUT_MS } from "./boundedRead";
 import { createBoundedPublisher, type BoundedPublisher } from "./boundedTransition";
 import { getRuntimeBus, isRuntimeUiEnabled, type RuntimeFrame } from "./runtimeBus";
 
 /** The universal fallback cadence — also the only source for legacy sessions. */
 const POLL_MS = 10_000;
+/** How many full task records, and separately lanes, an opened card keeps. */
+export const HYDRATED_LIMIT = 32;
 
 export type CreationCard = { id: string; receipt?: PipelineCreationReceipt;
   status: "accepted" | "lagging" | "refused" | "unavailable" | "restoring" | "revoked" | "linkPending";
@@ -42,16 +47,21 @@ export type CreationReservation = { signal: AbortSignal; current(): boolean; rel
 const EMPTY_CREATIONS: readonly CreationCard[] = [];
 const EMPTY_CREATION_IDS: readonly string[] = [];
 
-function browserCreationAuthority(): CreationAuthority | null {
+/** Whether the server served this catalog under `authority`. An answer that
+    names no scope, or another one, is never stored as this member's: the
+    session cookie can move to another member while the tab still shows the
+    previous one's views. */
+const servedTo = (catalog: { served?: string }, authority: CreationAuthority | null): boolean =>
+  Boolean(authority && catalog.served === filesAuthorityStamp(authority.owner, authority.signature));
+
+export function browserCreationAuthority(): CreationAuthority | null {
   const { view, signInRequired } = readTeamAuthority();
   if (signInRequired || !view) return null;
-  if (view.mode === "solo") return { owner: "solo", signature: "solo" };
+  if (view.mode === "solo") return { owner: SOLO_AUTHORITY, signature: SOLO_AUTHORITY };
   const workspaces = readConfirmedWorkspaces();
   if (!view.me || workspaces?.mode !== "team") return null;
-  return { owner: view.me.id, signature: JSON.stringify([view.me.id, view.me.role, workspaces.canManage,
-    [...workspaces.managedWorkspaceIds ?? []].sort(),
-    workspaces.workspaces.map(workspace => [workspace.id, [...workspace.projects].sort()]).sort((left, right) => String(left[0]).localeCompare(String(right[0]))),
-  ]) };
+  return { owner: view.me.id, signature: memberAuthoritySignature({ memberId: view.me.id, role: view.me.role,
+    canManage: workspaces.canManage, managedWorkspaceIds: workspaces.managedWorkspaceIds ?? [], workspaces: workspaces.workspaces, reach: workspaces.reach ?? "" }) };
 }
 /** Debounce after a `files.revision` event before the pure GET fires. */
 const FILES_DEBOUNCE_MS = 400;
@@ -97,6 +107,10 @@ export interface FilesData {
   launchRoutes: Record<string, string>;
   /** Resolved PR and issue links (#2059). */
   workLinks: FilesWorkLinks;
+  /** The board summary's retention window and its per-project count of
+      omitted older finished tasks (docs/design/board-cold-load-summary.md).
+      Absent on a full catalog, which omits nothing. */
+  boardWindow?: BoardWindow;
   loaded: boolean;
   /** The rows above were fetched for exactly `requestScope`. False while a
       newly requested scope — a deep-link pin — is still loading and the
@@ -125,6 +139,14 @@ export interface FilesData {
       them (#2072). Every paint records it; nothing older than what is on
       screen is painted, so a board that went back in time shows here. */
   builtGeneration?: number;
+  /** The server serves the last completed scan because the newest one reached
+      a memory or time limit. Absent once a scan completes. */
+  scanWarning?: "memory-cap" | "time-cap";
+}
+
+function scanWarningOf(response: Response): FilesData["scanWarning"] {
+  const value = response.headers.get("x-llv-files-warning");
+  return value === "memory-cap" || value === "time-cap" ? value : undefined;
 }
 
 const HEALTHY_SYSTEM = {};
@@ -156,6 +178,10 @@ type Representation = {
   /** What the server built `data` from (#2072). A 304 re-dates it: the same
       body confirmed later is the same state as of later. */
   built?: FilesBuilt;
+  /** The stamp of the authority the server last served or confirmed these
+      bytes under (`filesAuthority.ts`). Only bytes stamped for the member this
+      browser confirmed are kept for the next document. */
+  served?: string;
   /** This scope's rows while `data` is older than the screen, kept for as
       long as neither side moves. */
   forward?: { base: FilesData; data: FilesData };
@@ -173,7 +199,19 @@ type CompletionRetry = {
   controller?: AbortController;
 };
 
+/** How one record read ended. `"missing"`: the server answered that the id is
+    no task this reader can be told about. `"withheld"`: it answered a task,
+    in a project this reader's catalog does not show, so the record cannot be
+    drawn here and the id is still a task. `"overtaken"`: the server answered
+    a full record at another revision than the catalog row's, so the record
+    and the catalog disagree only until the catalog moves; the reader keeps
+    waiting for that row. `false`: the read failed or went unanswered, and
+    says nothing either way. */
+type RecordResult = boolean | "missing" | "withheld" | "overtaken";
+
 export interface FilesClientCache {
+  /** The server window minus older tasks carried locally after a direct read. */
+  readBoardWindow(): BoardWindow | undefined;
   creationCards(): readonly CreationCard[];
   materializedCreationIds(): readonly string[];
   reserveCreation(): CreationReservation | null;
@@ -192,6 +230,13 @@ export interface FilesClientCache {
     listener: (data: FilesData, priority?: "background" | "urgent") => void,
     pinnedPath?: string | null,
   ): () => void;
+  /** Hear every publish of the newest state, in any scope, without keeping a
+      scope subscribed. */
+  watch(listener: () => void): () => void;
+  /** One string for the older tasks the catalog left out (of `projects`, or
+      of every project): it moves when one leaves, joins or changes, and stays
+      through every other update. */
+  omittedMarks(projects?: readonly string[]): string;
   /** Layer one pipeline record over the server snapshot without a refetch — an
       optimistic local mutation (`confirmed: false`, held until reverted or
       confirmed) or a PATCH/POST echo (`confirmed: true`, held only until a scan
@@ -206,8 +251,21 @@ export interface FilesClientCache {
       unconfirmed (an optimistic local write), until it is confirmed or
       reverted. */
   applyTask(task: BoardTask, confirmed?: boolean): void;
+  /** A write the server confirmed: bring an opened older task up to the row
+      it answered. Only such a row needs it; the next scan carries the rest. */
+  acceptTaskEcho(task: BoardTask): void;
   /** Drop a task overlay (a failed optimistic write). */
   revertTask(id: string): void;
+  /** Read one task's full record (`/api/tasks?id=`) into the bounded hydrated
+      map. The board summary row is shown as that record while both carry the
+      same revision (docs/design/board-cold-load-summary.md, "Card open").
+      Resolves "missing" for an absent task, "withheld" for a task this
+      reader's catalog cannot place, "overtaken" for a record answered at
+      another revision than the row's, and false for a failed read. */
+  catalogEpoch(): number;
+  readTaskRecord(id: string, retry?: boolean): Promise<RecordResult>;
+  /** The same for one lane (`GET /api/pipelines/:id`), matched on `boardRevision`. */
+  readPipelineRecord(id: string, retry?: boolean): Promise<boolean | "overtaken">;
   /** Layer a freshly admitted launch conversation (the client-built
       `spawn:<launchId>` card, issue #919) over the server snapshot without a
       refetch, so the board renders the live window the moment the spawn receipt
@@ -221,8 +279,9 @@ export interface FilesClientCache {
       document is conditional. Ignored once anything has loaded. */
   hydrate(record: { etag: string; text: string }): boolean;
   /** The global scope's representation, when the network certified it in
-      this document: what the snapshot store keeps. */
-  certifiedGlobal(): { etag: string; raw: Record<string, unknown> } | null;
+      this document: what the snapshot store keeps, and only while `served`
+      names the authority it is stored for. */
+  certifiedGlobal(): { etag: string; raw: Record<string, unknown>; served?: string } | null;
   /** The tab hid: abort completion retries in flight and park every retry
       chain until {@link resumeCompletionRetries}. Idempotent. */
   pauseCompletionRetries(): void;
@@ -236,6 +295,29 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
+/** `work`, or the abort of `signal` the moment it happens, whatever the
+    transport does with the signal it was given. An answer that arrives after
+    the abort goes to `late`, so nothing it holds stays open. */
+function settledOrAborted<T>(work: Promise<T>, signal: AbortSignal, late?: (value: T) => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let aborted = false;
+    const abort = () => {
+      aborted = true;
+      reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    work.then((value) => {
+      signal.removeEventListener("abort", abort);
+      if (aborted) late?.(value);
+      else resolve(value);
+    }, (error) => {
+      signal.removeEventListener("abort", abort);
+      if (!aborted) reject(error);
+    });
+  });
+}
+
 /** A completion retry that reached the network while the tab was hidden. Not
     a server failure, so it never counts against the catalog. */
 class ParkedRetry extends Error {
@@ -243,7 +325,9 @@ class ParkedRetry extends Error {
 }
 
 function equalValue(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  // The board protocol preserves untouched subtrees. Even a one-row patch
+  // otherwise serializes the entire launch map twice on the input thread.
+  return left === right || JSON.stringify(left) === JSON.stringify(right);
 }
 
 function patchRows<T>(previous: readonly T[], incoming: readonly T[], keyOf: (value: T) => string): T[] {
@@ -285,10 +369,26 @@ function parsedFilesData(parsed: FilesResponse | FileEntry[], requestScope: stri
     conversationAliases: parsed.conversationAliases ?? {},
     launchRoutes: parsed.launchRoutes ?? {},
     workLinks: parsed.workLinks ?? EMPTY_FILES_WORK_LINKS,
+    ...(boardWindowOf(parsed.boardWindow) ? { boardWindow: boardWindowOf(parsed.boardWindow) } : {}),
     loaded: true,
     scopeCertified: true,
     catalogFailures: 0,
   };
+}
+
+/** A well-formed board window, or nothing: a malformed one omits nothing. */
+function boardWindowOf(value: unknown): BoardWindow | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const row = value as Partial<BoardWindow>;
+  if (typeof row.retainedAt !== "string" || !Number.isFinite(Date.parse(row.retainedAt)) || typeof row.textClip !== "number") return undefined;
+  const omitted: BoardWindow["omitted"] = {};
+  if (row.omitted && typeof row.omitted === "object" && !Array.isArray(row.omitted)) {
+    for (const [project, entry] of Object.entries(row.omitted)) {
+      const { tasks, set } = (entry ?? {}) as { tasks?: unknown; set?: unknown };
+      if (typeof tasks === "number" && Number.isSafeInteger(tasks) && tasks > 0) omitted[project] = { tasks, ...(typeof set === "string" ? { set } : {}) };
+    }
+  }
+  return { retainedAt: row.retainedAt, textClip: row.textClip, omitted };
 }
 
 function patchFilesData(previous: FilesData, incoming: FilesData): FilesData {
@@ -323,6 +423,7 @@ function patchFilesData(previous: FilesData, incoming: FilesData): FilesData {
       ? previous.launchRoutes
       : incoming.launchRoutes,
     workLinks: equalValue(previous.workLinks, incoming.workLinks) ? previous.workLinks : incoming.workLinks,
+    ...(incoming.boardWindow ? { boardWindow: equalValue(previous.boardWindow, incoming.boardWindow) ? previous.boardWindow : incoming.boardWindow } : {}),
   };
 }
 
@@ -380,6 +481,9 @@ export function createFilesClientCache(
     (data: FilesData, priority?: "background" | "urgent") => void,
     string
   >();
+  /* Readers of the newest state whatever scope it arrived in. A scoped
+     listener hears only its own URL's answers. */
+  const watchers = new Set<() => void>();
   const completionRetries = new Map<string, CompletionRetry>();
   let requestedGeneration = 0;
   let appliedGeneration = 0;
@@ -388,8 +492,14 @@ export function createFilesClientCache(
      forward. Unknown means nothing to compare against. */
   let shownBuilt: FilesBuilt | undefined;
   let requestQueue: Promise<void> = Promise.resolve();
+  /* The catalog reads on the wire. One runs at a time and every other waits in
+     `requestQueue` behind it, so a read whose reader was replaced is cancelled
+     where the replacement happens: an answer nobody may paint, held in its
+     headers or its body, must not keep the new reader's board empty. */
+  const catalogReads = new Set<AbortController>();
   let authority = hooks.authority?.() ?? null;
   let authorityGeneration = 0;
+  let catalogEpoch = 0;
   let reserved = 0;
   let cards: readonly CreationCard[] = EMPTY_CREATIONS;
   let materializedIds: readonly string[] = EMPTY_CREATION_IDS;
@@ -433,6 +543,7 @@ export function createFilesClientCache(
     const old = authority;
     authority = next;
     authorityGeneration++;
+    for (const controller of catalogReads) controller.abort();
     for (const controller of reservationControllers) controller.abort();
     reserved = 0;
     for (const controller of creationControllers) controller.abort();
@@ -446,12 +557,15 @@ export function createFilesClientCache(
     } else {
       for (const entry of creations.values()) { entry.stored = undefined; entry.card = { id: entry.locator.id, status: "restoring" }; }
     }
-    if (old) {
+    if (old && old.owner === next?.owner) void hooks.creationStore?.()?.clear(old.owner, old.signature).catch(() => {});
+    if (old || next) {
       pipelineOverlays.clear();
       taskOverlays.clear();
+      clearHydrated();
       spawnedOverlays.clear();
       serverPipelines = [];
       serverTasks = [];
+      serverWorkLinks = EMPTY.workLinks;
       snapshot = { ...EMPTY };
       representations.clear();
       shownBuilt = undefined;
@@ -644,6 +758,8 @@ export function createFilesClientCache(
      requested after the apply is authoritative and retires the row. */
   const taskOverlays = new Map<string, { task: BoardTask; minGeneration: number }>();
   let serverTasks: readonly BoardTask[] = EMPTY.tasks;
+  /* The catalog's own resolved links, before an opened older task adds its. */
+  let serverWorkLinks: FilesWorkLinks = EMPTY.workLinks;
   /* Freshly admitted launch conversations (issue #919), keyed by their
      `spawn:<launchId>` path. Composed under the server rows: any row the server
      carries for the same path or the same conversation wins, so the transcript
@@ -673,7 +789,136 @@ export function createFilesClientCache(
       : { ...data, catalogFailures, failingSince, lastSuccessAt };
   };
 
+  /* Full records an opened card read (docs/design/board-cold-load-summary.md,
+     "Card open"): at most HYDRATED_LIMIT of each kind, least recently read
+     first out. A summary row is shown as its full record exactly while both
+     carry the same revision; a newer summary row displaces it. Cleared with
+     the rest of the cache on a principal change. */
+  type HydratedTask = { task: BoardTask; insert: boolean; workLinks?: ResolvedWorkLinks;
+    /** For a row the catalog does not carry: its project's omitted set when
+        the server last answered it ({@link omittedMark}). */
+    mark?: string };
+  const hydratedTasks = new Map<string, HydratedTask>();
+  // A mounted detail reader may outlive the LRU entry it requested.
+  // Re-arm only on explicit retry or a replacement projection.
+  const evicted = new WeakSet<Pipeline | BoardTask>();
+  const hydratedPipelines = new Map<string, { pipeline: Pipeline; revision: string }>();
+  const mergedTasks = new WeakMap<BoardTask, { full: BoardTask; merged: BoardTask }>();
+  const mergedPipelines = new WeakMap<Pipeline, { full: Pipeline; merged: Pipeline }>();
+  const taskReads = new Map<string, Promise<RecordResult>>();
+  const pipelineReads = new Map<string, Promise<boolean | "overtaken">>();
+  /* Bumped on every change to either map: a composition with no other
+     overlay is reused while its source rows and this version stand, so an
+     opened card does not make every publish re-derive the board. */
+  let hydratedVersion = 0;
+  let hydratedTaskMemo: { source: readonly BoardTask[]; version: number; fence: string; rows: BoardTask[] } | null = null;
+  let hydratedPipelineMemo: { source: readonly Pipeline[]; version: number; rows: Pipeline[] } | null = null;
+  const clearHydrated = () => {
+    catalogEpoch++;
+    hydratedTasks.clear();
+    hydratedPipelines.clear();
+    hydratedVersion += 1;
+  };
+  const remember = <V>(map: Map<string, V>, id: string, value: V, rows: readonly (BoardTask | Pipeline)[]) => {
+    map.delete(id);
+    map.set(id, value);
+    if (map.size > HYDRATED_LIMIT) {
+      const oldest = map.keys().next().value!;
+      map.delete(oldest);
+      const source = rows.find(row => row.id === oldest);
+      if (source) evicted.add(source);
+    }
+    hydratedVersion += 1;
+  };
+  const revisionOf = (row: unknown): string | undefined => (row as { revision?: unknown } | null)?.revision as string | undefined;
+
+  const hydratedTaskRow = (task: BoardTask): BoardTask => {
+    const entry = hydratedTasks.get(task.id);
+    if (!entry || !task.omitted || revisionOf(entry.task) === undefined || revisionOf(entry.task) !== revisionOf(task)) return task;
+    const cached = mergedTasks.get(task);
+    if (cached?.full === entry.task) return cached.merged;
+    /* The summary's own derivations stay: the project its catalog remapped,
+       the status finished work projected, the review summary it read. */
+    const full = entry.task;
+    const merged: BoardTask = { ...full, ...task, details: full.details, note: full.note, summary: full.summary };
+    if (task.omitted.assignments) {
+      const positions = task.omitted.positions;
+      if (!positions || positions.length !== task.assignments.length) return task;
+      merged.assignments = [...full.assignments];
+      task.assignments.forEach((row, index) => { merged.assignments[positions[index]!] = row; });
+      merged.doneAdmissions = full.doneAdmissions;
+    }
+    if (task.prototypeReview) merged.prototypeReview = task.prototypeReview;
+    else delete merged.prototypeReview;
+    delete merged.omitted;
+    mergedTasks.set(task, { full: entry.task, merged });
+    return merged;
+  };
+
+  const hydratedPipelineRow = (pipeline: Pipeline): Pipeline => {
+    const entry = hydratedPipelines.get(pipeline.id);
+    if (!entry || !pipeline.omitted || !pipeline.boardRevision || entry.revision !== pipeline.boardRevision) return pipeline;
+    const cached = mergedPipelines.get(pipeline);
+    if (cached?.full === entry.pipeline) return cached.merged;
+    const full = entry.pipeline;
+    const runs = new Map(full.runs.map(run => [run.stageId, run]));
+    const merged: Pipeline = {
+      ...full, ...pipeline,
+      stages: full.stages, spec: full.spec, cursor: full.cursor, delivery: full.delivery,
+      graphEdits: full.graphEdits, decisionAnswers: full.decisionAnswers, stageReports: full.stageReports,
+      runs: pipeline.runs.map(run => {
+        const attempts = new Map(runs.get(run.stageId)?.attempts.map(attempt => [attempt.n, attempt]));
+        return { ...run, attempts: run.attempts.map(projected => {
+          const stored = attempts.get(projected.n);
+          return stored ? { ...stored, agentPath: projected.agentPath } : projected;
+        }) };
+      }),
+    };
+    delete merged.omitted;
+    delete merged.boardRevision;
+    mergedPipelines.set(pipeline, { full: entry.pipeline, merged });
+    return merged;
+  };
+
+  const withHydratedTasks = (tasks: readonly BoardTask[]): readonly BoardTask[] => {
+    if (!hydratedTasks.size) return tasks;
+    const present = new Set<string>();
+    const rows = tasks.map((task) => { present.add(task.id); return hydratedTaskRow(task); });
+    /* A task the summary left out that a link or a restored screen asked
+       for: this document treats it as carried, while its answer stands. */
+    for (const [id, entry] of hydratedTasks) if (entry.insert && !present.has(id) && insertedStands(entry)) rows.push(entry.task);
+    return rows;
+  };
+
+  // tasksWithOverlays preserves the server rows in order, then appends
+  // each extra id once, even when both a link and Show supplied the task.
+  let windowMemo: { source: BoardWindow; tasks: readonly BoardTask[]; value: BoardWindow } | undefined;
+  const readBoardWindow = () => {
+    const { boardWindow: source, tasks } = snapshot;
+    if (!source || tasks.length === serverTasks.length) return source;
+    if (windowMemo?.source === source && windowMemo.tasks === tasks) return windowMemo.value;
+    let value = source;
+    const before = Date.parse(source.retainedAt);
+    for (let index = serverTasks.length; index < tasks.length; index++) {
+      const task = tasks[index];
+      if (task.status !== "done" || !(Date.parse(task.doneAt ?? task.updatedAt) < before)) continue;
+      const count = value.omitted[task.project]?.tasks;
+      if (!count) continue;
+      if (value === source) value = { ...source, omitted: { ...source.omitted } };
+      value.omitted[task.project] = { ...value.omitted[task.project], tasks: count - 1 };
+    }
+    windowMemo = { source, tasks, value };
+    return value;
+  };
+
   const pipelinesWithOverlays = (pipelines: readonly Pipeline[]): Pipeline[] => {
+    if (hydratedPipelines.size && !pipelineOverlays.size && !creations.size) {
+      if (hydratedPipelineMemo?.source === pipelines && hydratedPipelineMemo.version === hydratedVersion) return hydratedPipelineMemo.rows;
+      const rows = pipelines.map(hydratedPipelineRow);
+      hydratedPipelineMemo = { source: pipelines, version: hydratedVersion, rows };
+      return rows;
+    }
+    if (hydratedPipelines.size) pipelines = pipelines.map(hydratedPipelineRow);
     const extra = [...creations.values()].flatMap(entry => entry.stored && !pipelines.some(pipeline => pipeline.id === entry.stored!.id) ? [entry.stored] : []);
     if (extra.length) pipelines = [...pipelines, ...extra];
     if (!pipelineOverlays.size) return [...pipelines];
@@ -682,7 +927,15 @@ export function createFilesClientCache(
       const entry = pipelineOverlays.get(pipeline.id);
       if (!entry) return [pipeline];
       seen.add(pipeline.id);
-      return entry.pipeline ? [entry.pipeline] : [];
+      if (!entry.pipeline) return [];
+      /* Only the board's projection says who answers a lane. A PATCH echo of a
+         lane that still stands on the same wait keeps that answer, so it does
+         not ask the operator until the next scan; the stamp names its exact
+         wait, and `laneRouteNow` ignores it once the lane moved on. */
+      if (pipeline.attentionRoute && !entry.pipeline.attentionRoute) entry.pipeline = { ...entry.pipeline, attentionRoute: pipeline.attentionRoute };
+      /* The same holds for the left-out tasks the lane's conversations link. */
+      if (pipeline.boardLinkedTaskIds && entry.pipeline.boardLinkedTaskIds !== pipeline.boardLinkedTaskIds) entry.pipeline = { ...entry.pipeline, boardLinkedTaskIds: pipeline.boardLinkedTaskIds };
+      return [entry.pipeline];
     });
     for (const [id, entry] of pipelineOverlays) {
       if (!seen.has(id) && entry.pipeline) composed.push(entry.pipeline);
@@ -691,6 +944,14 @@ export function createFilesClientCache(
   };
 
   const tasksWithOverlays = (tasks: readonly BoardTask[]): BoardTask[] => {
+    if (hydratedTasks.size && !taskOverlays.size) {
+      const fence = insertedFence();
+      if (hydratedTaskMemo?.source === tasks && hydratedTaskMemo.version === hydratedVersion && hydratedTaskMemo.fence === fence) return hydratedTaskMemo.rows;
+      const rows = [...withHydratedTasks(tasks)];
+      hydratedTaskMemo = { source: tasks, version: hydratedVersion, fence, rows };
+      return rows;
+    }
+    tasks = withHydratedTasks(tasks);
     if (!taskOverlays.size) return [...tasks];
     const seen = new Set<string>();
     const composed = tasks.map((task) => {
@@ -705,15 +966,61 @@ export function createFilesClientCache(
     return composed;
   };
 
+  /* Which older tasks the catalog left out of one project, as one string: the
+     server's fingerprint of the set, so it moves exactly when a task leaves,
+     joins or changes, and an unrelated update leaves it standing. A catalog
+     that sends no fingerprint gives no such proof, so there every accepted
+     body counts as a change. */
+  type Omission = { window: BoardWindow | undefined; epoch: number };
+  const omission = (): Omission => ({ window: snapshot.boardWindow, epoch: catalogEpoch });
+  const omittedMark = (project: string, { window, epoch }: Omission = omission()): string => {
+    const entry = window?.omitted[project];
+    if (entry?.set) return entry.set;
+    return window && !entry ? "" : `${entry?.tasks ?? "?"}@${epoch}`;
+  };
+  const omittedMarks = (projects?: readonly string[]): string => {
+    const at = omission();
+    const ids = projects ?? Object.keys(at.window?.omitted ?? {}).sort();
+    return JSON.stringify(at.window ? ids.map(project => [project, omittedMark(project, at)]) : at.epoch);
+  };
+  /* An opened older task and its links are drawn only while its project's
+     omitted set is the one its last answer was read under. Once an accepted
+     catalog replaces that set, the record proves nothing about who may read
+     the task now: it stays out of every scope until a current read confirms
+     it, however long that read takes and however it ends. */
+  const insertedStands = (entry: HydratedTask): boolean => entry.mark === omittedMark(entry.task.project);
+  /** Which opened older tasks stand, in the map's order: a composition is
+      reused only while this and the map's version are what it was built from. */
+  const insertedFence = (): string => {
+    let fence = "";
+    for (const entry of hydratedTasks.values()) if (entry.insert) fence += insertedStands(entry) ? "1" : "0";
+    return fence;
+  };
+
+  /* An older task opened by id has no row in the catalog's link map: the
+     links its read answered stand in until the catalog carries the task. Every
+     scope composes them, so the publish that shows the task shows its links. */
+  const workLinksMemo = new WeakMap<FilesWorkLinks, { version: number; fence: string; value: FilesWorkLinks }>();
+  const withHydratedWorkLinks = (links: FilesWorkLinks): FilesWorkLinks => {
+    const held = workLinksMemo.get(links);
+    const fence = insertedFence();
+    if (held?.version === hydratedVersion && held.fence === fence) return held.value;
+    const extra = [...hydratedTasks].flatMap(([id, entry]) => entry.insert && entry.workLinks && !links.tasks[id] && insertedStands(entry) ? [[id, entry.workLinks] as const] : []);
+    const value = extra.length ? { ...links, tasks: { ...links.tasks, ...Object.fromEntries(extra) } } : links;
+    workLinksMemo.set(links, { version: hydratedVersion, fence, value });
+    return value;
+  };
+
   const withPipelineOverlays = (data: FilesData): FilesData => {
     /* No overlay of either kind: the representation itself is the answer,
        identity intact, so a consumer reading an unchanged scope sees an
        unchanged object. */
-    if (!pipelineOverlays.size && !taskOverlays.size && !creations.size) return data;
+    if (!pipelineOverlays.size && !taskOverlays.size && !creations.size && !hydratedTasks.size && !hydratedPipelines.size) return data;
     return {
       ...data,
-      ...(pipelineOverlays.size || creations.size ? { pipelines: pipelinesWithOverlays(data.pipelines) } : {}),
-      ...(taskOverlays.size ? { tasks: tasksWithOverlays(data.tasks) } : {}),
+      ...(pipelineOverlays.size || creations.size || hydratedPipelines.size ? { pipelines: pipelinesWithOverlays(data.pipelines) } : {}),
+      ...(taskOverlays.size || hydratedTasks.size ? { tasks: tasksWithOverlays(data.tasks) } : {}),
+      ...(hydratedTasks.size ? { workLinks: withHydratedWorkLinks(data.workLinks) } : {}),
     };
   };
 
@@ -818,6 +1125,7 @@ export function createFilesClientCache(
       }
       listener(exactScopeRepresentation(scope), priority);
     }
+    for (const watcher of watchers) watcher();
   };
 
   /* Every settled `/api/files` attempt lands here. The count is the only thing
@@ -855,7 +1163,8 @@ export function createFilesClientCache(
   };
 
   const composeTasks = () => {
-    snapshot = { ...snapshot, tasks: tasksWithOverlays(serverTasks) };
+    const workLinks = withHydratedWorkLinks(serverWorkLinks);
+    snapshot = { ...snapshot, tasks: tasksWithOverlays(serverTasks), ...(workLinks === snapshot.workLinks ? {} : { workLinks }) };
   };
 
   /** A completed server snapshot from `generation` reflects every overlay whose
@@ -863,6 +1172,7 @@ export function createFilesClientCache(
   const settleServerPipelines = (generation: number, complete: boolean) => {
     serverPipelines = snapshot.pipelines;
     serverTasks = snapshot.tasks;
+    serverWorkLinks = snapshot.workLinks;
     if (complete) {
       const materialized = [...creations.keys()].filter(id => !creations.get(id)?.locator.link && serverPipelines.some(pipeline => pipeline.id === id));
       if (materialized.length) {
@@ -870,7 +1180,7 @@ export function createFilesClientCache(
         cards = [...creations.values()].filter(entry => !entry.stored || entry.locator.link).map(entry => entry.card);
         // The locator is retired only after its certified raw catalog is saved.
         const global = certifiedGlobal();
-        if (!creationWritePending && global && materialized.every(id => (global.raw.pipelines as Pipeline[] | undefined)?.some(pipeline => pipeline.id === id))) {
+        if (!creationWritePending && global && servedTo(global, authority) && materialized.every(id => (global.raw.pipelines as Pipeline[] | undefined)?.some(pipeline => pipeline.id === id))) {
           const store = hooks.creationStore?.();
           const generation = authorityGeneration;
           creationWritePending = true;
@@ -878,7 +1188,7 @@ export function createFilesClientCache(
             if (!ownsCreation(generation) || !store?.updateCreations) return;
             if (global.raw.secretRequestNotices) return;
             await store.updateCreations(authority!.owner, [], materialized, () => ownsCreation(generation),
-              { version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: global.etag, text: catalogText(global.raw) }, authority!.signature);
+              { authority: authority!, version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: global.etag, text: catalogText(global.raw) }, authority!.signature);
             if (!ownsCreation(generation)) return;
             for (const id of materialized) creations.delete(id);
             publishCreations();
@@ -892,8 +1202,8 @@ export function createFilesClientCache(
         if (entry.minGeneration <= generation) taskOverlays.delete(id);
       }
     }
-    if (pipelineOverlays.size || creations.size) composePipelines();
-    if (taskOverlays.size) composeTasks();
+    if (pipelineOverlays.size || creations.size || hydratedPipelines.size) composePipelines();
+    if (taskOverlays.size || hydratedTasks.size) composeTasks();
   };
 
   const trimRepresentations = () => {
@@ -904,9 +1214,9 @@ export function createFilesClientCache(
     }
   };
 
-  const rememberRepresentation = (url: string, data: FilesData, etag?: string, raw?: RawFilesResponse, built?: FilesBuilt) => {
+  const rememberRepresentation = (url: string, data: FilesData, etag?: string, raw?: RawFilesResponse, built?: FilesBuilt, served?: string) => {
     representations.delete(url);
-    representations.set(url, { data, etag, raw, built });
+    representations.set(url, { data, etag, raw, built, served });
     trimRepresentations();
   };
 
@@ -914,11 +1224,11 @@ export function createFilesClientCache(
      The scope keeps it as the server's representation — its ETag is what the
      next conditional request names — and shows the newest rows with its own
      pin rows; its listeners hear only if that changed what they see. */
-  const refuseOlder = (url: string, data: FilesData, etag: string | undefined, raw: RawFilesResponse | undefined, built: FilesBuilt | undefined, healthRequest?: number): FilesData => {
+  const refuseOlder = (url: string, data: FilesData, etag: string | undefined, raw: RawFilesResponse | undefined, built: FilesBuilt | undefined, served: string | undefined, healthRequest?: number): FilesData => {
     const before = exactScopeRepresentation(url);
     if (healthRequest !== undefined) acceptWriteHealth(data.systemHealth?.storage?.writes, healthRequest);
     const previous = representations.get(url);
-    rememberRepresentation(url, data, etag, raw, built);
+    rememberRepresentation(url, data, etag, raw, built, served);
     /* A 304 confirming the same old rows keeps the view it already had. */
     if (previous?.data === data && previous.forward) representations.get(url)!.forward = previous.forward;
     const after = exactScopeRepresentation(url);
@@ -940,6 +1250,7 @@ export function createFilesClientCache(
     ...(Array.isArray(parsed.pipelines) ? { pipelines: data.pipelines } : {}),
     ...(Array.isArray(parsed.workflows) ? { workflows: data.workflows } : {}),
     ...(Array.isArray(parsed.tasks) ? { tasks: data.tasks } : {}),
+    ...(parsed.launchRoutes ? { launchRoutes: data.launchRoutes } : {}),
   });
 
   const legacyScopes = new Set<string>();
@@ -978,6 +1289,8 @@ export function createFilesClientCache(
     }
   };
 
+  /** One catalog read under its own controller: the caller's signal reaches it,
+      and so does a change of reader (`catalogReads`). */
   const runRevalidate = async (
     pinnedPath?: string | null,
     revision?: number,
@@ -986,6 +1299,28 @@ export function createFilesClientCache(
     completionRetryAttempt = 0,
     completionRetry?: CompletionRetry,
     externalSignal?: AbortSignal,
+  ): Promise<FilesData> => {
+    const read = new AbortController();
+    const forward = () => read.abort(externalSignal?.reason);
+    if (externalSignal?.aborted) forward();
+    else externalSignal?.addEventListener("abort", forward, { once: true });
+    catalogReads.add(read);
+    try {
+      return await readCatalog(read, pinnedPath, revision, requiredGeneration, logicalGeneration, completionRetryAttempt, completionRetry);
+    } finally {
+      catalogReads.delete(read);
+      externalSignal?.removeEventListener("abort", forward);
+    }
+  };
+
+  const readCatalog = async (
+    read: AbortController,
+    pinnedPath: string | null | undefined,
+    revision: number | undefined,
+    requiredGeneration: number | undefined,
+    logicalGeneration: number | undefined,
+    completionRetryAttempt: number,
+    completionRetry: CompletionRetry | undefined,
   ): Promise<FilesData> => {
     if (disposed) return snapshot;
     const accessGeneration = authorityGeneration;
@@ -1007,18 +1342,29 @@ export function createFilesClientCache(
       [BOARD_PROTOCOL_HEADER]: "2",
       ...(typeof representation?.raw?.boardScope === "string" ? { [BOARD_SCOPE_HEADER]: representation.raw.boardScope } : {}),
     } : {}) };
-    const signal = completionRetry?.controller?.signal ?? externalSignal;
-    const init = { headers: requestHeaders, ...(signal ? { signal } : {}) };
+    /* A retry's own controller (its cancellation) ends this read as well; it
+       lives no longer than the read, so its listener needs no removal. */
+    const retrySignal = completionRetry?.controller?.signal;
+    retrySignal?.addEventListener("abort", () => read.abort(retrySignal.reason), { once: true });
+    const init = { headers: requestHeaders, signal: read.signal };
+    const release = (late: Response) => { void late.body?.cancel().catch(() => {}); };
+    /* A read cancelled because its reader was replaced answers what the cache
+       holds now, as an answer that arrived for the earlier reader does. Any
+       other cancellation is the caller's and reaches it as the abort it is. */
+    const superseded = () => disposed || accessGeneration !== authorityGeneration;
     let response: Response;
     try {
-      response = await fetcher(url, init);
+      response = await settledOrAborted(fetcher(url, init), read.signal, release);
+    } catch (error) {
+      if (superseded()) return snapshot;
+      throw error;
     } finally {
       if (completionRetry) completionRetry.controller = undefined;
     }
-    if (disposed || accessGeneration !== authorityGeneration) {
+    if (superseded()) {
       // Release an unread body when authority changes while headers arrive.
       // Cancellation must not hold the catalog queue if the transport stalls.
-      void response.body?.cancel().catch(() => {});
+      release(response);
       return snapshot;
     }
     if (completionRetry && !ownsCompletionRetry(url, completionRetry)) return snapshot;
@@ -1035,6 +1381,7 @@ export function createFilesClientCache(
     );
     const protocol = response.headers.get(BOARD_PROTOCOL_HEADER);
     if (protocol !== null && protocol !== "2") throw new FilesDeltaMismatch("unsupported board protocol");
+    const served = response.headers.get(FILES_AUTHORITY_HEADER) ?? undefined;
     if (response.status === 304) {
       if (!representation) throw new Error("files request returned 304 without a cached representation");
       if (generation < appliedGeneration) return snapshot;
@@ -1043,7 +1390,7 @@ export function createFilesClientCache(
       const header = parseFilesBuilt(response.headers.get(FILES_BUILT_HEADER));
       const built = confirmedBuilt(header, representation.built);
       if (header ? filesBuiltBefore(built, shownBuilt) : filesBuiltSuperseded(built, shownBuilt)) {
-        const refused = refuseOlder(url, representation.data, representation.etag, representation.raw, built);
+        const refused = refuseOlder(url, representation.data, representation.etag, representation.raw, built, served);
         scheduleOrCancelCompletionRetry(generationIncomplete, completionTargetGeneration, url, pinnedPath, revision, logicalGeneration ?? generation, completionRetryAttempt, completionRetry);
         return refused;
       }
@@ -1061,10 +1408,18 @@ export function createFilesClientCache(
       if (built && snapshot.builtGeneration !== built.generation) {
         snapshot = { ...snapshot, builtGeneration: built.generation };
       }
+      if (snapshot.scanWarning !== scanWarningOf(response)) {
+        const { scanWarning: _previous, ...rest } = snapshot;
+        const warning = scanWarningOf(response);
+        snapshot = warning ? { ...rest, scanWarning: warning } : rest;
+      }
       appliedGeneration = generation;
       shownBuilt = built;
-      rememberRepresentation(url, snapshot, representation.etag, representation.raw, built);
+      rememberRepresentation(url, snapshot, representation.etag, representation.raw, built, served);
       settleServerPipelines(logicalGeneration ?? generation, !generationIncomplete);
+      /* A confirmed body of another scope can name another omitted set: an
+         opened older task it fences is asked about again. */
+      for (const [id, entry] of hydratedTasks) if (entry.insert && !insertedStands(entry)) void revalidateInserted(id);
       // Generation-completion probes commonly return the same bodyless 304
       // for minutes while a large catalog scan is active. Keep React asleep
       // until the certified representation or a local pipeline overlay changes.
@@ -1086,9 +1441,11 @@ export function createFilesClientCache(
       hooks.accessDenied?.(authority?.owner);
       pipelineOverlays.clear();
       taskOverlays.clear();
+      clearHydrated();
       spawnedOverlays.clear();
       serverPipelines = [];
       serverTasks = [];
+      serverWorkLinks = EMPTY.workLinks;
       snapshot = { ...EMPTY };
       shownBuilt = undefined;
       representations.clear();
@@ -1096,8 +1453,17 @@ export function createFilesClientCache(
     }
     if (!response.ok) throw new Error(`files request failed: ${response.status}`);
     const etag = response.headers.get("ETag");
-    const text = await response.text();
-    if (disposed || accessGeneration !== authorityGeneration) return snapshot;
+    let text: string;
+    try {
+      /* The body phase is cancelled like the headers: the queue moves on at
+         once, and the transport is told to stop sending. */
+      text = await settledOrAborted(response.text(), read.signal);
+    } catch (error) {
+      if (read.signal.aborted) release(response);
+      if (superseded()) return snapshot;
+      throw error;
+    }
+    if (superseded()) return snapshot;
     const deltaBase = response.headers.get(FILES_DELTA_BASE_HEADER);
     let parsed: FilesResponse | FileEntry[];
     if (deltaBase !== null) {
@@ -1117,11 +1483,12 @@ export function createFilesClientCache(
     const incoming = {
       ...parsedData,
       ...(built ? { builtGeneration: built.generation } : {}),
+      ...(scanWarningOf(response) ? { scanWarning: scanWarningOf(response) } : {}),
       ...(provisional ? { loaded: false, cached: true, scopeCertified: false } : {}),
     };
     if (filesBuiltBefore(built, shownBuilt)) {
       const raw = Array.isArray(parsed) ? undefined : rawSharingRows(parsed as unknown as RawFilesResponse, incoming);
-      const refused = refuseOlder(url, incoming, etag ?? undefined, etag ? raw : undefined, built, healthRequest);
+      const refused = refuseOlder(url, incoming, etag ?? undefined, etag ? raw : undefined, built, served, healthRequest);
       scheduleOrCancelCompletionRetry(generationIncomplete, completionTargetGeneration, url, pinnedPath, revision, logicalGeneration ?? generation, completionRetryAttempt, completionRetry);
       return refused;
     }
@@ -1144,6 +1511,11 @@ export function createFilesClientCache(
           pinOverlayPaths: [...incoming.pinOverlayPaths, ...keptPinRows.map((file) => file.path)],
         }
       : incoming;
+    /* ID-only rows have no revision in this catalog. A changed body asks the
+       server once more about each. A record whose project's omitted set
+       stands stays open while it waits; one whose set this body replaced is
+       out of the publish below until its answer arrives (`insertedStands`). */
+    catalogEpoch++;
     snapshot = patchFilesData(snapshot, scopedIncoming);
     appliedGeneration = generation;
     shownBuilt = built;
@@ -1152,9 +1524,10 @@ export function createFilesClientCache(
     if (url === filesApiUrl() && etag && raw && deltaBase === null && text.length <= FILES_SNAPSHOT_MAX_BYTES) {
       fullCatalogText.set(raw, text);
     }
-    rememberRepresentation(url, snapshot, etag ?? undefined, etag ? raw : undefined, built);
+    rememberRepresentation(url, snapshot, etag ?? undefined, etag ? raw : undefined, built, served);
     settleServerPipelines(logicalGeneration ?? generation, !generationIncomplete);
     publish(url);
+    for (const [id, entry] of hydratedTasks) if (entry.insert) void revalidateInserted(id);
     scheduleOrCancelCompletionRetry(generationIncomplete, completionTargetGeneration, url, pinnedPath, revision, logicalGeneration ?? generation, completionRetryAttempt, completionRetry);
     return snapshot;
   };
@@ -1338,8 +1711,28 @@ export function createFilesClientCache(
     publish(undefined, "urgent");
   };
 
+  /* No later catalog carries an opened older task, so the record itself takes
+     the server's row and keeps its links. An echo older than the record, or a
+     projected row that lost fields, changes nothing. */
+  const updateInserted = (task: BoardTask): boolean => {
+    const entry = hydratedTasks.get(task.id);
+    if (!entry?.insert || task.omitted || Date.parse(task.updatedAt) < Date.parse(entry.task.updatedAt)) return false;
+    const project = canonicalClientProject(task.project, snapshot.projectAliases);
+    hydratedTasks.set(task.id, { ...entry, task: project === task.project ? task : { ...task, project } });
+    hydratedVersion += 1;
+    // The write moved it to a project whose set its answer was not read under.
+    if (project !== entry.task.project) void revalidateInserted(task.id);
+    return true;
+  };
+  const acceptTaskEcho = (task: BoardTask) => {
+    if (disposed || !updateInserted(task)) return;
+    composeTasks();
+    publish(undefined, "urgent");
+  };
+
   const applyTask = (task: BoardTask, confirmed = true) => {
     if (disposed) return;
+    if (confirmed) updateInserted(task);
     taskOverlays.set(task.id, { task, minGeneration: confirmed ? requestedGeneration + 1 : Number.POSITIVE_INFINITY });
     composeTasks();
     publish(undefined, "urgent");
@@ -1350,6 +1743,216 @@ export function createFilesClientCache(
     if (!taskOverlays.delete(id)) return;
     composeTasks();
     publish(undefined, "urgent");
+  };
+
+  /* Coalesce requests only while both the reader and the record match.
+     A late reply must leave a newer revision's read and result intact. */
+  const fullRead = <T extends RecordResult>(
+    fullReads: Map<string, Promise<T | false>>, record: string, revision: string | undefined,
+    url: string, accept: (body: unknown) => T,
+  ): Promise<T | false> => {
+    const generation = authorityGeneration;
+    const key = JSON.stringify([generation, record, revision]);
+    const pending = fullReads.get(key);
+    if (pending) return pending;
+    const read = (async (): Promise<T | false> => {
+      try {
+        /* Headers and body under the shared deadline: a request the server
+           never answers ends as a failed read, which frees this key, so the
+           surface's Retry sends a new request. */
+        const answer = await boundedRead(async (signal): Promise<{ body: unknown } | null> => {
+          const response = await fetcher(url, { cache: "no-store", signal });
+          if (!response.ok) { await response.body?.cancel(); return null; }
+          return { body: await response.json() as unknown };
+        });
+        if (!answer || disposed || generation !== authorityGeneration) return false;
+        return accept(answer.body);
+      } catch {
+        return false;
+      }
+    })().finally(() => fullReads.delete(key));
+    fullReads.set(key, read);
+    return read;
+  };
+
+  const taskUrl = (id: string) => `/api/tasks?id=${encodeURIComponent(id)}`;
+  /** Whether a read answer leaves a task row the catalog does not carry shown:
+      its project is still one this caller's catalog has. */
+  const projectStands = (project: string) => !snapshot.loaded || Boolean(snapshot.boardWindow?.omitted[project]?.tasks)
+    || snapshot.projectCatalog.some(row => row.project === project) || serverTasks.some(row => row.project === project);
+
+  type TasksAnswer = { tasks?: BoardTask[]; workLinks?: Record<string, ResolvedWorkLinks> } | null;
+  /** One task read under the shared deadline; null is the server's own
+      refusal of the record, any other failure throws. */
+  const taskAnswer = (id: string): Promise<TasksAnswer> => boundedRead(async (signal) => {
+    const response = await fetcher(taskUrl(id), { cache: "no-store", signal });
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (response.status === 401 || response.status === 403 || response.status === 404) return null;
+      throw new Error(`task read ${response.status}`);
+    }
+    return await response.json() as TasksAnswer;
+  });
+  const omittedRecord = (task: BoardTask, project: string, answer: TasksAnswer): HydratedTask => {
+    const workLinks = answer?.workLinks?.[task.id];
+    return { task: project === task.project ? task : { ...task, project }, insert: true, mark: omittedMark(project), ...(workLinks ? { workLinks } : {}) };
+  };
+
+  /* One check at a time per open older task, however many catalog updates
+     arrive meanwhile: an update during a check asks for one more after it. */
+  const revalidating = new Map<string, { again: boolean; done: Promise<void> }>();
+  const evictInserted = (id: string) => {
+    if (!hydratedTasks.delete(id)) return;
+    hydratedVersion++;
+    composeTasks();
+    publish(undefined, "urgent");
+  };
+  /** Resolves true when the answer settles nothing and one more is owed. */
+  const checkInserted = async (id: string): Promise<boolean> => {
+    const generation = authorityGeneration;
+    const asked = hydratedTasks.get(id);
+    if (!asked?.insert) return false;
+    const before = omission();
+    let answer: TasksAnswer;
+    try {
+      answer = await taskAnswer(id);
+      if (answer && !Array.isArray(answer.tasks)) throw new Error("task read answered no list");
+    } catch {
+      if (disposed || generation !== authorityGeneration) return false;
+      /* A failed check proves nothing about an update elsewhere, so the open
+         record stays. Once the set it was read from has changed, only an
+         answer can keep it: its surface reads again and offers Retry. */
+      const entry = hydratedTasks.get(id);
+      if (entry?.insert && entry.mark !== omittedMark(entry.task.project)) evictInserted(id);
+      return false;
+    }
+    if (disposed || generation !== authorityGeneration) return false;
+    const entry = hydratedTasks.get(id);
+    if (!entry?.insert) return false;
+    // A confirmed write replaced the record while this read was out.
+    if (entry !== asked) return true;
+    const task = answer?.tasks?.find(row => row?.id === id);
+    const project = task ? canonicalClientProject(task.project, snapshot.projectAliases) : "";
+    // Refused, deleted, moved out of reach or carried by the catalog now: the catalog decides.
+    if (!task || task.omitted || typeof revisionOf(task) !== "string" || serverTasks.some(row => row.id === id) || !projectStands(project)) { evictInserted(id); return false; }
+    // The set moved again while this answer was out: it confirms nothing.
+    if (omittedMark(project, before) !== omittedMark(project)) return true;
+    const next = omittedRecord(task, project, answer);
+    if (revisionOf(entry.task) === revisionOf(task) && entry.task.project === project
+      && JSON.stringify(entry.workLinks ?? null) === JSON.stringify(next.workLinks ?? null)) {
+      const fenced = !insertedStands(entry);
+      entry.mark = next.mark;
+      // The current answer confirms a record the catalog had fenced: it is drawn again.
+      if (fenced) { composeTasks(); publish(undefined, "urgent"); }
+      return false;
+    }
+    remember(hydratedTasks, id, next, serverTasks);
+    composeTasks();
+    publish(undefined, "urgent");
+    return false;
+  };
+  const revalidateInserted = (id: string): Promise<void> => {
+    const running = revalidating.get(id);
+    if (running) { running.again = true; return running.done; }
+    const state: { again: boolean; done: Promise<void> } = { again: false, done: Promise.resolve() };
+    revalidating.set(id, state);
+    state.done = (async () => {
+      try {
+        do {
+          state.again = false;
+          if (await checkInserted(id)) state.again = true;
+        } while (state.again && !disposed);
+      } finally { revalidating.delete(id); }
+    })();
+    return state.done;
+  };
+
+  /** A row the catalog lacks has no revision to key on: one read serves every
+      caller until it settles, across catalog updates. An answer is shown only
+      if its project's omitted set still stands as it did when the read left;
+      otherwise the server is asked again first, so a task that moved away
+      meanwhile is never drawn from the answer that preceded the move. */
+  const OMITTED_READS = 3;
+  const readOmittedTask = (id: string): Promise<RecordResult> => {
+    const generation = authorityGeneration;
+    const key = JSON.stringify([generation, `task:${id}`, "id-only"]);
+    const pending = taskReads.get(key);
+    if (pending) return pending;
+    const read = (async (): Promise<RecordResult> => {
+      try {
+        for (let turn = 0; turn < OMITTED_READS; turn++) {
+          const before = omission();
+          const answer = await taskAnswer(id);
+          if (disposed || generation !== authorityGeneration || taskOverlays.has(id)) return false;
+          const tasks = answer?.tasks;
+          if (!Array.isArray(tasks)) return false;
+          const current = serverTasks.find(row => row.id === id);
+          if (!tasks.length && !current) return "missing";
+          const task = tasks.find(row => row?.id === id);
+          if (!task || task.omitted || typeof revisionOf(task) !== "string") return false;
+          // The catalog carries it now, so the ordinary fenced record applies.
+          if (current) return acceptCarried(current, task);
+          const project = canonicalClientProject(task.project, snapshot.projectAliases);
+          if (!projectStands(project)) return "withheld";
+          if (omittedMark(project, before) !== omittedMark(project)) continue;
+          remember(hydratedTasks, id, omittedRecord(task, project, answer), serverTasks);
+          composeTasks();
+          publish(undefined, "urgent");
+          // An unrelated update landed meanwhile: ask once more, with the record shown.
+          if (before.epoch !== catalogEpoch) void revalidateInserted(id);
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    })().finally(() => taskReads.delete(key));
+    taskReads.set(key, read);
+    return read;
+  };
+
+  /* A full answer at another revision than the row's is a read that
+     succeeded: the task changed between the catalog and this answer, or the
+     catalog moved while the answer was out. It is never drawn over the row
+     and never reported as a failure. */
+  const acceptCarried = (current: BoardTask, task: BoardTask): boolean | "overtaken" => {
+    if (revisionOf(task) !== revisionOf(current)) return "overtaken";
+    if (current.omitted?.assignments && current.omitted.positions?.length !== current.assignments.length) return false;
+    evicted.delete(current);
+    const project = canonicalClientProject(task.project, snapshot.projectAliases);
+    remember(hydratedTasks, task.id, { task: project === task.project ? task : { ...task, project }, insert: false }, serverTasks);
+    composeTasks();
+    publish(undefined, "urgent");
+    return true;
+  };
+
+  const readTaskRecord = (id: string, retry = false): Promise<RecordResult> => {
+    const original = serverTasks.find(row => row.id === id);
+    if (!original) return readOmittedTask(id);
+    if (!retry && evicted.has(original)) return Promise.resolve(false);
+    return fullRead<RecordResult>(taskReads, `task:${id}`, revisionOf(original), taskUrl(id), (body) => {
+      const task = (body as TasksAnswer)?.tasks?.find?.(row => row?.id === id);
+      const current = serverTasks.find(row => row.id === id);
+      return task && !task.omitted && typeof revisionOf(task) === "string" && current ? acceptCarried(current, task) : false;
+    });
+  };
+
+  const readPipelineRecord = (id: string, retry = false): Promise<boolean | "overtaken"> => {
+    const source = serverPipelines.find(row => row.id === id);
+    if (!source?.boardRevision || (!retry && evicted.has(source))) return Promise.resolve(false);
+    const revision = source.boardRevision;
+    return fullRead<boolean | "overtaken">(pipelineReads, `pipeline:${id}`, revision, `/api/pipelines/${encodeURIComponent(id)}`, (body) => {
+      const answer = body as { pipeline?: Pipeline; revision?: unknown } | null;
+      if (!answer?.pipeline || answer.pipeline.id !== id || answer.pipeline.omitted || typeof answer.revision !== "string") return false;
+      const current = serverPipelines.find(row => row.id === id);
+      if (!current) return false;
+      if (current.boardRevision !== answer.revision) return "overtaken";
+      evicted.delete(current);
+      remember(hydratedPipelines, id, { pipeline: answer.pipeline, revision: answer.revision }, serverPipelines);
+      composePipelines();
+      publish(undefined, "urgent");
+      return true;
+    });
   };
 
   const applySpawnedConversation = (file: FileEntry) => {
@@ -1379,6 +1982,7 @@ export function createFilesClientCache(
     snapshot = data;
     serverPipelines = data.pipelines;
     serverTasks = data.tasks;
+    serverWorkLinks = data.workLinks;
     const raw = rawSharingRows(parsed as RawFilesResponse, data);
     fullCatalogText.set(raw, record.text);
     rememberRepresentation(url, data, record.etag, raw);
@@ -1391,7 +1995,7 @@ export function createFilesClientCache(
     if (!representation?.data.loaded || representation.data.cached || !representation.etag || !representation.raw) return null;
     /* The next document starts from what this one last showed, never older. */
     if (filesBuiltSuperseded(representation.built, shownBuilt)) return null;
-    return { etag: representation.etag, raw: representation.raw };
+    return { etag: representation.etag, raw: representation.raw, ...(representation.served ? { served: representation.served } : {}) };
   };
 
   const subscribe = (
@@ -1408,6 +2012,12 @@ export function createFilesClientCache(
       if (!hasSubscriber(requestScope)) cancelCompletionRetry(requestScope);
       trimRepresentations();
     };
+  };
+
+  const watch = (listener: () => void) => {
+    if (disposed) return () => {};
+    watchers.add(listener);
+    return () => { watchers.delete(listener); };
   };
 
   const revalidateWriteHealth = async (signal?: AbortSignal): Promise<void> => {
@@ -1452,12 +2062,14 @@ export function createFilesClientCache(
     for (const controller of reservationControllers) controller.abort();
     for (const controller of creationControllers) controller.abort();
     for (const controller of healthControllers) controller.abort();
+    for (const controller of catalogReads) controller.abort();
     for (const requestScope of [...completionRetries.keys()]) cancelCompletionRetry(requestScope);
     listeners.clear();
+    watchers.clear();
   };
 
-  return { creationCards: () => cards, materializedCreationIds: () => materializedIds, reserveCreation, restoreCreations, reconcileCreations, dismissCreation, attachCreationLink, refreshCreationAuthority,
-    read: () => withStateWrites(withCatalogFailures(withSpawnedOverlays(snapshot))), readScope: exactScopeSnapshot, revalidate, revalidateWriteHealth, subscribe, applyPipeline, revertPipeline, applyTask, revertTask, applySpawnedConversation, hydrate, certifiedGlobal, pauseCompletionRetries, resumeCompletionRetries, dispose };
+  return { catalogEpoch: () => catalogEpoch, creationCards: () => cards, materializedCreationIds: () => materializedIds, reserveCreation, restoreCreations, reconcileCreations, dismissCreation, attachCreationLink, refreshCreationAuthority,
+    read: () => withStateWrites(withCatalogFailures(withSpawnedOverlays(snapshot))), readScope: exactScopeSnapshot, revalidate, revalidateWriteHealth, subscribe, watch, omittedMarks, applyPipeline, revertPipeline, applyTask, acceptTaskEcho, revertTask, applySpawnedConversation, hydrate, certifiedGlobal, pauseCompletionRetries, resumeCompletionRetries, readBoardWindow, readTaskRecord, readPipelineRecord, dispose };
 }
 
 const defaultFilesFetcher: FilesFetcher = (input, init) => fetch(input, init);
@@ -1468,6 +2080,9 @@ const defaultFilesFetcher: FilesFetcher = (input, init) => fetch(input, init);
 const RESTORE_WAIT_MS = 1_500;
 let snapshotStore: FilesSnapshotStore | null = typeof window === "undefined" ? null : indexedDbFilesSnapshotStore();
 let persistedEtag: string | null = null;
+let snapshotEpoch = 0;
+let snapshotSignature = browserCreationAuthority()?.signature;
+let snapshotOwner = browserCreationAuthority()?.owner;
 let persistScheduled = false;
 let firstPersistDone = false;
 
@@ -1476,6 +2091,7 @@ function newFilesClientCache(): FilesClientCache {
     authority: browserCreationAuthority,
     creationStore: () => snapshotStore,
     accessDenied: (owner) => {
+      snapshotEpoch++;
       persistedEtag = null;
       void snapshotStore?.clear(owner);
     },
@@ -1485,11 +2101,13 @@ function newFilesClientCache(): FilesClientCache {
 function restoreFilesSnapshot(cache: FilesClientCache, store: FilesSnapshotStore | null): Promise<void> {
   if (!store) return Promise.resolve();
   const before = browserCreationAuthority();
+  const epoch = snapshotEpoch;
   const read = store.read().then((record) => {
-    if (!record) return;
+    if (!record || epoch !== snapshotEpoch) return;
     if (record.creations) cache.restoreCreations(record.creations);
     const current = browserCreationAuthority();
-    if (record.creations && (!current || record.creations.owner !== current.owner || record.creations.scope !== current.signature || before?.signature !== current.signature)) return;
+    if (!current || before?.signature !== current.signature || record.authority?.owner !== current.owner
+      || record.authority.signature !== current.signature || !usableSnapshot(record, Date.now())) return;
     if (cache.hydrate(record)) persistedEtag = record.etag;
   }, () => undefined);
   const bound = new Promise<void>((resolve) => setTimeout(resolve, RESTORE_WAIT_MS));
@@ -1497,10 +2115,34 @@ function restoreFilesSnapshot(cache: FilesClientCache, store: FilesSnapshotStore
 }
 
 let filesClientCache = newFilesClientCache();
-let snapshotRestore = restoreFilesSnapshot(filesClientCache, snapshotStore);
+let snapshotRestore: Promise<void> = Promise.resolve();
+let restoring = false;
+function startSnapshotRestore(): void {
+  const pending = restoreFilesSnapshot(filesClientCache, snapshotStore);
+  snapshotRestore = pending;
+  restoring = true;
+  void pending.then(() => { if (snapshotRestore === pending) restoring = false; });
+}
+startSnapshotRestore();
 
 const creationAuthorityChanged = () => {
+  const next = browserCreationAuthority();
+  const signature = next?.signature;
+  const changed = signature !== snapshotSignature;
+  /* The same reader with another reach has nothing saved under it, and the
+     board stands empty until the fresh catalog answers: that read must not
+     wait for storage. A new reader may have a saved board, and a restore the
+     change interrupted still owes its receipts. */
+  const restore = changed && next !== null && (next.owner !== snapshotOwner || restoring);
+  if (changed) {
+    snapshotEpoch++;
+    snapshotSignature = signature;
+    snapshotOwner = next?.owner;
+    persistedEtag = null;
+    firstPersistDone = false;
+  }
   filesClientCache.refreshCreationAuthority();
+  if (restore) startSnapshotRestore();
   void filesClientCache.reconcileCreations(true);
 };
 subscribeTeamAuthority(creationAuthorityChanged);
@@ -1559,33 +2201,45 @@ export function useMaterializedCreationIds(): readonly string[] {
   return useSyncExternalStore(subscribeCreationCards, readMaterializedCreationIds, () => EMPTY_CREATION_IDS);
 }
 
-/** Write what this document certified, when it differs from what is stored. */
-function persistFilesSnapshot(): void {
+/** Write what this document certified, when it differs from what is stored.
+    Answers whether the document's first write is settled: the certified
+    catalog reached the store, already stands there, or can never be stored
+    as it is. `false` is a catalog this reader has not certified yet. */
+function persistFilesSnapshot(): boolean {
   const store = snapshotStore;
+  if (!store) return true;
   const current = filesClientCache.certifiedGlobal();
-  if (!store || !current || current.etag === persistedEtag || current.raw.secretRequestNotices) return;
+  if (!current) return false;
+  if (current.etag === persistedEtag || current.raw.secretRequestNotices) return true;
+  const authority = browserCreationAuthority();
+  if (!authority || !servedTo(current, authority)) return false;
   let text: string;
   try {
     text = catalogText(current.raw);
   } catch {
-    return;
+    return true;
   }
-  if (text.length > FILES_SNAPSHOT_MAX_BYTES) return;
+  if (text.length > FILES_SNAPSHOT_MAX_BYTES) return true;
+  const epoch = snapshotEpoch;
   persistedEtag = current.etag;
-  const owner = browserCreationAuthority()?.signature;
-  void store.write({ version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: current.etag, text },
-    () => owner === browserCreationAuthority()?.signature).catch(() => { persistedEtag = null; });
+  void store.write({ authority, version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: current.etag, text },
+    () => epoch === snapshotEpoch && authority.signature === browserCreationAuthority()?.signature)
+    .catch(() => { if (epoch === snapshotEpoch) persistedEtag = null; });
+  return true;
 }
 
 /** After the first certified load of a document, on idle time: once. Later
-    answers are written when the tab hides (below), not on every revision. */
+    answers are written when the tab hides (below), not on every revision.
+    A load can return before its reader's catalog is certified: a change of
+    reader ends the read in flight with what the cache held, and the idle
+    turn can come before the replacement answers. That turn settles nothing,
+    so the next load asks again; the check it repeats reads no catalog text. */
 function persistAfterFirstLoad(): void {
   if (firstPersistDone || persistScheduled || !snapshotStore) return;
   persistScheduled = true;
   const run = () => {
     persistScheduled = false;
-    firstPersistDone = true;
-    persistFilesSnapshot();
+    if (persistFilesSnapshot()) firstPersistDone = true;
   };
   if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 5_000 });
   else setTimeout(run, 1_000);
@@ -1599,12 +2253,15 @@ if (typeof document !== "undefined") {
 
 export function resetFilesClientCacheForTests(store: FilesSnapshotStore | null = null): void {
   filesClientCache.dispose();
+  snapshotEpoch++;
+  snapshotSignature = browserCreationAuthority()?.signature;
+  snapshotOwner = browserCreationAuthority()?.owner;
   snapshotStore = store;
   persistedEtag = null;
   persistScheduled = false;
   firstPersistDone = false;
   filesClientCache = newFilesClientCache();
-  snapshotRestore = restoreFilesSnapshot(filesClientCache, store);
+  startSnapshotRestore();
 }
 
 /** Test seam: write the certified answer now instead of on idle or hide. */
@@ -1639,6 +2296,12 @@ export function applyTaskSnapshot(task: BoardTask, confirmed = true): void {
   if (typeof window !== "undefined") window.dispatchEvent(new Event(PIPELINES_PATCHED_EVENT));
 }
 
+/** Bring an opened older task up to the row a confirmed write answered: no
+    later catalog carries it. Other rows wait for their scan. */
+export function acceptTaskEchoSnapshot(task: BoardTask): void {
+  filesClientCache.acceptTaskEcho(task);
+}
+
 /** Roll back a failed optimistic task write to the server snapshot. */
 export function revertTaskSnapshot(id: string): void {
   flushSync(() => filesClientCache.revertTask(id));
@@ -1654,6 +2317,131 @@ export function usePipelineRecord(id: string | null | undefined): Pipeline | nul
   const subscribe = useCallback((notify: () => void) => filesClientCache.subscribe(() => notify()), []);
   const read = useCallback(() => (id ? filesClientCache.read().pipelines.find((pipeline) => pipeline.id === id) ?? null : null), [id]);
   return useSyncExternalStore(subscribe, read, () => null);
+}
+
+/** The board summary's window as the client cache holds it
+    (docs/design/board-cold-load-summary.md). Stable while it is unchanged. */
+export function readBoardTasks() { return filesClientCache.read().tasks; }
+export function readBoardAliases() { return filesClientCache.read().projectAliases; }
+export function readBoardAuthority() { return snapshotEpoch; }
+
+export function readFilesBoardWindow(): BoardWindow | undefined {
+  return filesClientCache.readBoardWindow();
+}
+
+/** Subscribe to the cache for {@link readFilesBoardWindow}. */
+export function subscribeFilesBoardWindow(notify: () => void): () => void {
+  return filesClientCache.watch(notify);
+}
+
+/** What a list of older tasks was authorized against: who reads, and which
+    older tasks the catalog leaves out (of `projects`, or of every project).
+    Equal strings mean the same reader and the same set; see
+    {@link FilesClientCache.omittedMarks}. */
+export function readOmittedMembership(projects?: readonly string[]): string {
+  return `${snapshotEpoch}:${filesClientCache.omittedMarks(projects)}`;
+}
+
+/** Read one older finished task the catalog left out, for a surface that
+    opens it on request: true once this document carries its full record,
+    "missing" when the server no longer answers it, false when the read failed. */
+export function openOlderTaskRecord(id: string): Promise<boolean | "missing"> {
+  return filesClientCache.readTaskRecord(id, true).then((read) => (read === "withheld" ? "missing" : read === "overtaken" ? false : read));
+}
+
+/** Whether an opened surface holds the full record it shows. */
+export type FullRecordRead = "ready" | "loading" | "failed" | "missing";
+
+/* Reads whose answer already asked the catalog to move: every surface on one
+   record shares the read, and so its one question. */
+const catalogAsked = new WeakSet<Promise<RecordResult>>();
+
+/**
+ * Keep one row's full record read while `wanted` (docs/design/board-cold-load-summary.md,
+ * "Card open"). A summary row that omitted nothing is ready as it is. A row
+ * that omitted something is read once per revision it carries, so a newer
+ * summary row reads again while the card stays open. The cache keeps the
+ * answer whatever happens to this component.
+ *
+ * A read the server answered at another revision than the row's succeeded:
+ * the record changed after the catalog was built. The surface keeps loading,
+ * the catalog is asked once per such answer, and the row it brings reads
+ * again under its own revision. Only a catalog that has not moved within the
+ * read deadline ends as a failed read with Retry.
+ */
+function useFullRecord<T extends { id: string }>(
+  id: string | null | undefined,
+  wanted: boolean,
+  pick: (data: FilesData, id: string) => T | null,
+  partial: (row: T | null) => boolean,
+  revision: (row: T | null) => string,
+  read: (id: string, retry: boolean) => Promise<RecordResult>,
+): { record: T | null; read: FullRecordRead; retry: () => void; absent: boolean } {
+  /* A closed card subscribes to nothing: a board of many cards must not scan
+     the task list once per card on every update. */
+  const subscribe = useCallback((notify: () => void) => (wanted ? filesClientCache.watch(notify) : () => {}), [wanted]);
+  const get = useCallback(() => (id && wanted ? pick(filesClientCache.read(), id) : null), [id, wanted, pick]);
+  const record = useSyncExternalStore(subscribe, get, () => null);
+  const incomplete = partial(record);
+  const epoch = useSyncExternalStore(subscribe, () => !record && wanted ? filesClientCache.catalogEpoch() : 0, () => 0);
+  const key = id ? `${id}@${revision(record)}:${epoch}` : "";
+  const [attempt, setAttempt] = useState(0);
+  const [outcome, setOutcome] = useState<{ key: string; ok: RecordResult } | null>(null);
+  const explicitRetry = useRef(false);
+  const retry = () => { explicitRetry.current = true; setOutcome(null); setAttempt(value => value + 1); };
+  const settled = outcome?.key === key ? outcome : null;
+  useEffect(() => {
+    if (!id || !wanted || !incomplete) return;
+    let live = true;
+    const manual = explicitRetry.current;
+    explicitRetry.current = false;
+    const pending = read(id, manual);
+    void pending.then((ok) => {
+      // A reader the catalog already moved past is reading again under the new row.
+      if (!live) return;
+      setOutcome({ key, ok });
+      if (ok !== "overtaken" || catalogAsked.has(pending)) return;
+      catalogAsked.add(pending);
+      requestFilesRefresh();
+    });
+    return () => { live = false; };
+  }, [id, wanted, incomplete, key, read, attempt]);
+  const waiting = settled?.ok === "overtaken" ? settled : null;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => setOutcome((current) => (current === waiting ? { key: waiting.key, ok: false } : current)), TASK_READ_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [waiting]);
+  /* A record that cannot be drawn here reads as missing on every surface.
+     `absent` is narrower: the server's own answer that the id is no task. */
+  const unavailable = settled?.ok === "missing" || settled?.ok === "withheld";
+  const state = !incomplete ? "ready" : unavailable ? "missing" : settled?.ok === false ? "failed" : "loading";
+  return { record, read: state, retry, absent: incomplete && settled?.ok === "missing" };
+}
+
+const pickTask = (data: FilesData, id: string) => data.tasks.find((task) => task.id === id) ?? null;
+const pickPipeline = (data: FilesData, id: string) => data.pipelines.find((pipeline) => pipeline.id === id) ?? null;
+const taskPartial = (task: BoardTask | null) => !task || Boolean(task.omitted);
+const pipelinePartial = (pipeline: Pipeline | null) => !pipeline || Boolean(pipeline.omitted);
+const taskRevision = (task: BoardTask | null) => String((task as { revision?: unknown } | null)?.revision ?? "");
+const pipelineRevision = (pipeline: Pipeline | null) => pipeline?.boardRevision ?? "";
+const readTask = (id: string, retry: boolean) => filesClientCache.readTaskRecord(id, retry);
+const readPipeline = (id: string, retry: boolean) => filesClientCache.readPipelineRecord(id, retry);
+
+/** One task's full record for an opened card, editor or link. While not
+    `wanted` it reads and subscribes to nothing and answers no record.
+    `absent` is true only once the server answered that the id is no task: a
+    refused, unanswered or overtaken read, and a task answered in a project
+    this reader's catalog does not show, leave it false. */
+export function useTaskRecord(id: string | null | undefined, wanted: boolean): { task: BoardTask | null; read: FullRecordRead; retry: () => void; absent: boolean } {
+  const { record, read, retry, absent } = useFullRecord(id, wanted, pickTask, taskPartial, taskRevision, readTask);
+  return { task: record, read, retry, absent };
+}
+
+/** One lane's full record while the card holding it, its stage popover or its prompt editor is open. */
+export function usePipelineFullRecord(id: string | null | undefined, wanted: boolean): { pipeline: Pipeline | null; read: FullRecordRead; retry: () => void } {
+  const { record, read, retry } = useFullRecord(id, wanted, pickPipeline, pipelinePartial, pipelineRevision, readPipeline);
+  return { pipeline: record, read, retry };
 }
 
 /** Roll back a failed optimistic pipeline mutation to the server snapshot. */

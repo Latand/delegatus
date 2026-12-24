@@ -13,7 +13,6 @@ import { claimInstall, createInvite, redeemJoin } from "@/lib/team/members";
 import { MEMBER_COOKIE } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 
-import { PUT as asksYouKey } from "../asks-you/key/route";
 import { POST as telegramBot } from "../telegram/bot/route";
 import { PUT as transcribeKey } from "../transcribe/key/route";
 import { PUT as voiceCompanionKey } from "../voice-companion/key/route";
@@ -81,7 +80,6 @@ function put(url: string, body: unknown, headers: Record<string, string>): NextR
 /* Each older writer, with the request it has always taken. */
 const WRITERS: [string, (headers: Record<string, string>) => Promise<Response>][] = [
   ["PUT /api/transcribe/key", (headers) => transcribeKey(put("/api/transcribe/key", { provider: "soniox", key: FIXTURE_VALUE }, headers))],
-  ["PUT /api/asks-you/key", (headers) => asksYouKey(put("/api/asks-you/key", { key: FIXTURE_VALUE }, headers))],
   ["PUT /api/voice-companion/key", (headers) => voiceCompanionKey(put("/api/voice-companion/key", { key: FIXTURE_VALUE }, headers))],
   ["POST /api/telegram/bot connect", (headers) => telegramBot(new NextRequest(`${ORIGIN}/api/telegram/bot`, {
     method: "POST",

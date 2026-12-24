@@ -143,8 +143,8 @@ const TASKS: BoardTask[] = [
   task("t-off", ATLAS, "inbox", "An empty atlas task nobody started", null, { board: "hidden" } as Partial<BoardTask>),
 ];
 
-/* The ledger task's lane, parked on the operator: its card pins in Assigned,
-   and the bar's ⚠ counts it beside the mesh question. */
+/* The ledger task's lane, parked on a decision: its stop is its seat's, so
+   its card in Assigned draws no ⚠ and the bar's ⚠ does not count it. */
 const LANE = "lane-ledger-decide";
 const role = (roleId: string) => ({ roleId, access: roleId === "reviewer" ? "read-only" : "read-write", promptScaffold: null });
 const PIPELINES: Pipeline[] = [{
@@ -164,12 +164,17 @@ const boards = new Map<string, BoardProjectStateV1>();
 const taskPatches: Array<{ url: string; body: Record<string, unknown> }> = [];
 const originalFetch = globalThis.fetch;
 
-function stubFetch(): void {
+function stubFetch(lookup?: (id: string) => Promise<Response>): void {
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = (init?.method ?? "GET").toUpperCase();
+    if (lookup && method === "GET" && url.startsWith("/api/tasks?")) {
+      const id = new URL(url, "http://localhost").searchParams.get("id");
+      if (id) return lookup(id);
+    }
     if (url.startsWith("/api/files")) {
       return Response.json({
+        ...(lookup ? { boardWindow: { retainedAt: iso(259_200), textClip: 600, omitted: { [LEDGER]: { tasks: 1 } } } } : {}),
         files: FILES,
         projectCatalog: [LEDGER, ATLAS, MESH, NAMELESS].map((project) => ({ project, conversations: 2, smt: NOW - 30 })),
         projectDisplayNames: NAMES,
@@ -390,25 +395,6 @@ test("a conversation opens full screen, never inside a card: a row no task owns,
   expect(inlineConversation(host)).toBeFalsy();
 });
 
-test("the Needs-you sheet over the Overview opens its conversation full screen over the Overview", async () => {
-  const host = await mountOverview();
-  await until(() => host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count") === "2");
-
-  await tap(host.querySelector('[data-mobile2-open="attention"]'));
-  /* Overview groups by project, so select the intended conversation explicitly. */
-  const row = dom.document.querySelector('[data-legatus-wait-id="tool-mesh"]') as unknown as HTMLElement | null;
-  expect(row).not.toBeNull();
-  await tap(row);
-  await until(() => Boolean(conversationScreen(host, MESH_PLANNER)));
-  expect(conversationScreen(host, MESH_PLANNER)?.getAttribute("data-mobile2-conversation")).toBe(conversationId(MESH_PLANNER));
-  expect(inlineConversation(host)).toBeFalsy();
-
-  /* ‹ lands on the Overview, not on the conversation's project board. */
-  await back(host);
-  await until(() => Boolean(host.querySelector("[data-phone-kanban]")));
-  expect(host.querySelector('[data-testid="overview-search"]')).not.toBeNull();
-});
-
 test("⋯ lists the hidden tasks of every project, and Show brings one back", async () => {
   const host = await mountOverview();
   await tap(host.querySelector('[data-mobile2-open="menu"]'));
@@ -463,6 +449,194 @@ test("⋯ → Activity leads to the activity page, loaded only after the sheet's
   }
 });
 
+test("an older Overview task waits for its record and opens after retry", async () => {
+  const requests: string[] = [];
+  let answer!: (response: Response) => void;
+  stubFetch(async id => {
+    requests.push(id);
+    if (requests.length === 1) return new Promise<Response>(resolve => { answer = resolve; });
+    return Response.json({ tasks: [task("older", LEDGER, "done", "Older export", null, { doneAt: iso(500_000) })] });
+  });
+  const host = await mountOverview();
+  await act(async () => { getMobileNav().push({ kind: "task", id: "older" }); });
+  await until(() => requests.length > 0 && !!host.querySelector('[data-task-read="loading"]'));
+  expect(host.querySelector("[data-phone-task-gone]")).toBeNull();
+  await act(async () => { answer(new Response(null, { status: 503 })); });
+  await until(() => !!host.querySelector('[data-task-read="failed"] button'));
+  await tap(host.querySelector('[data-task-read="failed"] button'));
+  await until(() => !!host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="older"]'));
+  expect(requests).toEqual(["older", "older"]);
+  expect(host.querySelector("[data-task-read]")).toBeNull();
+});
+
+test("Close on an older task's failed link notice returns to the Overview and reads nothing more", async () => {
+  const requests: string[] = [];
+  stubFetch(async id => {
+    requests.push(id);
+    return new Response(null, { status: 503 });
+  });
+  const host = await mountOverview();
+  await act(async () => { getMobileNav().push({ kind: "task", id: "older" }); });
+  await until(() => !!host.querySelector('[data-task-link-notice] [data-task-read="failed"] button'));
+  /* The failure, its Retry and the way out are one notice. */
+  const notice = host.querySelector("[data-task-link-notice]")!;
+  expect(notice.querySelectorAll("button")).toHaveLength(2);
+  await tap(notice.querySelector("[data-task-link-close]"));
+  await until(() => !host.querySelector("[data-task-link-notice]"));
+  expect(getMobileNav().getState().stack.some(screen => screen.kind === "task")).toBe(false);
+  expect(host.querySelector('[data-mobile2-screen="task"]')).toBeNull();
+  expect(requests).toEqual(["older"]);
+});
+
+/* A task link inside a conversation (an MCP call card, a report, a seat tick)
+   names a task by id. The board summary leaves older finished tasks out, so
+   the link reads the record first and then opens the task as it always did. */
+test("a conversation's link to an older task reads its record and opens the task over the conversation: a refused read offers Retry, ‹ comes back, a gone task says so where the operator stands, and an answer for a replaced reader opens nothing", async () => {
+  const { readBoardAuthority } = await import("@/hooks/useFiles");
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  const requests: string[] = [];
+  const answers: Array<(response: Response) => void> = [];
+  stubFetch(async id => {
+    requests.push(id);
+    return new Promise<Response>(resolve => { answers.push(resolve); });
+  });
+  const older = (id: string) => task(id, LEDGER, "done", `Older export ${id}`, null, { doneAt: iso(500_000) });
+  const host = await mountOverview();
+  const link = (id: string) => act(async () => {
+    window.dispatchEvent(new dom.CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id } }) as unknown as Event);
+  });
+  const stack = () => getMobileNav().getState().stack;
+  const notice = () => host.querySelector("[data-task-link-notice]");
+  try {
+    await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
+    await tap(cardTitled(host, "Sweep the stale mesh caches"));
+    await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+    const reading = [{ kind: "board" }, { kind: "chat", id: MESH_LOOSE }] as const;
+    expect(stack()).toEqual(reading);
+
+    /* The id travels exactly as the link carries it, and the conversation stays while it is read. */
+    await link(" older ");
+    await until(() => requests.length === 1 && !!notice()?.querySelector('[data-task-read="loading"]'));
+    expect(requests).toEqual([" older "]);
+    expect(stack()).toEqual(reading);
+
+    await act(async () => { answers[0]!(new Response(null, { status: 503 })); });
+    await until(() => !!notice()?.querySelector('[data-task-read="failed"] button'));
+    expect(stack()).toEqual(reading);
+    await tap(notice()!.querySelector('[data-task-read="failed"] button'));
+    await until(() => requests.length === 2);
+    await act(async () => { answers[1]!(Response.json({ tasks: [older(" older ")] })); });
+    await until(() => !!host.querySelector('[data-mobile2-screen="task"]'));
+    /* The task's own screen, in its own project, over the conversation. */
+    expect(stack()).toEqual([...reading, { kind: "task", id: " older " }]);
+    expect(host.textContent).toContain("Older export  older");
+    expect(notice()).toBeNull();
+    expect(requests).toEqual([" older ", " older "]);
+    await back(host);
+    await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+    expect(stack()).toEqual(reading);
+
+    /* A task the server no longer answers: the notice says so, and Close leaves the operator in the conversation. */
+    await link("gone");
+    await until(() => requests.length === 3);
+    await act(async () => { answers[2]!(Response.json({ tasks: [] })); });
+    await until(() => !!notice()?.querySelector("[data-phone-task-gone]"));
+    expect(notice()!.querySelectorAll("button")).toHaveLength(1);
+    await tap(notice()!.querySelector("[data-task-link-close]"));
+    await until(() => !notice());
+    expect(stack()).toEqual(reading);
+    expect(conversationScreen(host, MESH_LOOSE)).not.toBeNull();
+
+    /* The reader is replaced while a read is out: its answer opens nothing, and nothing is read again for it. */
+    await link("late");
+    await until(() => requests.length === 4 && !!notice());
+    const reader = readBoardAuthority();
+    await act(async () => {
+      setTeamViewForTests({ mode: "team", me: { id: "member-a", name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null },
+        members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
+      setWorkspacesForTests({ mode: "team", canManage: false, workspaces: [{ id: "workspace-a", name: "Workspace", color: "sky", createdAt: iso(7_200), projects: [LEDGER, MESH] }] });
+    });
+    expect(readBoardAuthority()).not.toBe(reader);
+    await until(() => !notice());
+    await act(async () => { answers[3]!(Response.json({ tasks: [older("late")] })); await Bun.sleep(60); });
+    expect(stack().some(screen => screen.kind === "task")).toBe(false);
+    expect(host.querySelector('[data-mobile2-screen="task"]')).toBeNull();
+    expect(notice()).toBeNull();
+    expect(requests).toEqual([" older ", " older ", "gone", "late"]);
+  } finally {
+    await act(async () => { setTeamViewForTests(null); setWorkspacesForTests(null); });
+  }
+});
+
+/* Ids are compared exactly as the store holds them, so an id with a space on
+   each side and its trimmed form are two tasks. A link names one of them: the
+   summary may have left that one out while it carries the other. */
+test("on the phone a padded link opens the exact task its id names while the trimmed sibling is carried, and tries the trimmed id only after the server answers the exact id is no task", async () => {
+  const requests: string[] = [];
+  const answers: Array<(response: Response) => void> = [];
+  stubFetch(async id => {
+    requests.push(id);
+    return new Promise<Response>(resolve => { answers.push(resolve); });
+  });
+  const older = (id: string, text: string) => task(id, LEDGER, "done", text, null, { doneAt: iso(500_000) });
+  const host = await mountOverview();
+  const link = (id: string) => act(async () => {
+    window.dispatchEvent(new dom.CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id } }) as unknown as Event);
+  });
+  const stack = () => getMobileNav().getState().stack;
+  const notice = () => host.querySelector("[data-task-link-notice]");
+  const taskScreen = () => host.querySelector('[data-mobile2-screen="task"]')?.getAttribute("data-mobile2-task") ?? null;
+  await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
+  await tap(cardTitled(host, "Sweep the stale mesh caches"));
+  await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+  const reading = [{ kind: "board" }, { kind: "chat", id: MESH_LOOSE }] as const;
+
+  /* `t-ledger` is carried and the padded task is not: the link asks for the padded one and opens nothing meanwhile. */
+  await link(" t-ledger ");
+  await until(() => requests.length === 1 && !!notice()?.querySelector('[data-task-read="loading"]'));
+  expect({ requests, stack: stack(), screen: taskScreen() }).toEqual({ requests: [" t-ledger "], stack: [...reading], screen: null });
+  /* A refused read says nothing about the task: Retry stays, and the carried sibling is not opened in its place. */
+  await act(async () => { answers[0]!(new Response(null, { status: 503 })); });
+  await until(() => !!notice()?.querySelector('[data-task-read="failed"] button'));
+  expect({ requests, stack: stack(), screen: taskScreen() }).toEqual({ requests: [" t-ledger "], stack: [...reading], screen: null });
+  await tap(notice()!.querySelector('[data-task-read="failed"] button'));
+  await until(() => requests.length === 2);
+  await act(async () => { answers[1]!(Response.json({ tasks: [older(" t-ledger ", "The padded ledger export")] })); });
+  await until(() => taskScreen() !== null);
+  expect({ requests, stack: stack(), screen: taskScreen(), notice: notice() })
+    .toEqual({ requests: [" t-ledger ", " t-ledger "], stack: [...reading, { kind: "task", id: " t-ledger " }], screen: " t-ledger ", notice: null });
+  expect(host.textContent).toContain("The padded ledger export");
+  await back(host);
+  await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+
+  /* The server answers that the padded id is no task, and the trimmed one is carried: it opens, as such a link always did, with no second read. */
+  await link(" t-mesh ");
+  await until(() => requests.length === 3);
+  expect(stack()).toEqual([...reading]);
+  await act(async () => { answers[2]!(Response.json({ tasks: [] })); });
+  await until(() => taskScreen() !== null);
+  expect({ requests: requests.slice(2), stack: stack(), screen: taskScreen(), notice: notice() })
+    .toEqual({ requests: [" t-mesh "], stack: [...reading, { kind: "task", id: "t-mesh" }], screen: "t-mesh", notice: null });
+  expect(host.textContent).toContain("Unblock the mesh migration");
+  await back(host);
+  await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+
+  /* Neither is carried: the trimmed id is read next, the notice never says gone meanwhile, and its task opens. */
+  await link(" t-plain ");
+  await until(() => requests.length === 4);
+  await act(async () => { answers[3]!(Response.json({ tasks: [] })); });
+  await until(() => requests.length === 5);
+  expect(requests.slice(3)).toEqual([" t-plain ", "t-plain"]);
+  expect(notice()?.querySelector("[data-phone-task-gone]") ?? null).toBeNull();
+  expect(notice()?.querySelector('[data-task-read="loading"]')).not.toBeNull();
+  await act(async () => { answers[4]!(Response.json({ tasks: [older("t-plain", "The plain older export")] })); });
+  await until(() => taskScreen() !== null);
+  expect({ requests: requests.slice(3), stack: stack(), screen: taskScreen(), notice: notice() })
+    .toEqual({ requests: [" t-plain ", "t-plain"], stack: [...reading, { kind: "task", id: "t-plain" }], screen: "t-plain", notice: null });
+  expect(host.textContent).toContain("The plain older export");
+});
+
 test("a screen the Overview cannot place sends the stack home, and the next card still opens its task", async () => {
   const host = await mountOverview();
   /* A task that is gone, reached again through the history. */
@@ -474,84 +648,48 @@ test("a screen the Overview cannot place sends the stack home, and the next card
   await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-ledger"]')));
 });
 
-/* The ⚠ badge, the Needs-you sheet and the tabs' ⚠ marks are one list on the
-   Overview as they are in a project: every project's parked lanes included,
-   and a lane's row opens its pipeline screen over the Overview, from the board
-   or from another project's screen already open over it. */
-test("the Overview's ⚠ counts what its tabs mark, and a lane in its sheet opens the pipeline screen", async () => {
+/* The tabs' ⚠ marks count every project's waits on the Overview, and a
+   parked lane is no wait: its stop is its seat's. The bar's ⚠ counts forms
+   (operator, 2026-12-04), so the worker's question draws none there. */
+test("the Overview's tabs mark a worker's question and no parked lane, and the bar draws no ⚠ for them", async () => {
   const host = await mountOverview();
-  const marks = () => [...host.querySelectorAll("[data-phone-tab-needs]")].reduce((sum, mark) => sum + Number(mark.textContent), 0);
-  const badge = () => Number(host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count") ?? "0");
-  await until(() => badge() === 2);
-  expect(host.querySelector('[data-phone-kanban-tab="assigned"] [data-phone-tab-needs]')?.textContent).toBe("1");
+  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 1);
+  expect(host.querySelector('[data-phone-kanban-tab="assigned"] [data-phone-tab-needs]')).toBeNull();
   expect(host.querySelector('[data-phone-kanban-tab="blocked"] [data-phone-tab-needs]')?.textContent).toBe("1");
-  expect(badge()).toBe(marks());
-
-  const laneRow = () => dom.document.querySelector(`[data-legatus-wait-id="${LANE}"]`) as unknown as HTMLElement | null;
-  const pipelineScreen = () => host.querySelector(`[data-mobile2-screen="pipeline"][data-mobile2-pipeline="${LANE}"]`);
-
-  /* From the Overview's board. */
-  await tap(host.querySelector('[data-mobile2-open="attention"]'));
-  expect(laneRow()).not.toBeNull();
-  await tap(laneRow());
-  await until(() => Boolean(pipelineScreen()));
-  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "pipeline", id: LANE }]);
-  await back(host);
-  await until(() => Boolean(host.querySelector("[data-phone-kanban]")));
-
-  /* From the mesh task's screen, another project's dashboard: the lane goes
-     on top, drawn by its own project's, and ‹ pops back to the mesh task. */
-  await tap(host.querySelector('[data-phone-kanban-tab="blocked"]'));
-  await tap(cardTitled(host, "Unblock the mesh migration"));
-  await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-mesh"]')));
-  await tap(host.querySelector('[data-mobile2-open="attention"]'));
-  await tap(laneRow());
-  await until(() => Boolean(pipelineScreen()));
-  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "task", id: "t-mesh" }, { kind: "pipeline", id: LANE }]);
-  expect(host.querySelector("[data-mobile2-task]")).toBeNull();
-  await back(host);
-  await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-mesh"]')));
-  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "task", id: "t-mesh" }]);
-  await back(host);
-  await until(() => Boolean(host.querySelector("[data-phone-kanban]")));
-  expect(host.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active")).toBe("blocked");
+  expect(host.querySelector("[data-mobile2-attention-count]")).toBeNull();
+  expect(host.querySelector('[data-mobile2-open="attention"]')).toBeNull();
 });
 
 /* A screen drawn over the Overview opens conversations of its own: the task
    screen's agent rows. The Overview stays the Viewer's project through it:
-   the ⚠ still counts every project, nothing stores the conversation's project
-   as the one to reopen, and a lane of another project still opens over it.
-   ‹ walks back through each screen to the Overview. */
+   nothing stores the conversation's project as the one to reopen, and no ⚠
+   comes up for waits that are not forms. ‹ walks back through each screen to
+   the Overview. */
 test("a conversation opened from a task screen over the Overview keeps the Overview's scope, and ‹ walks back through the stack", async () => {
   const host = await mountOverview();
   const badge = () => host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count");
-  await until(() => badge() === "2");
+  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 1);
   await tap(host.querySelector('[data-phone-kanban-tab="blocked"]'));
   await tap(cardTitled(host, "Unblock the mesh migration"));
   await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-mesh"]')));
-  expect(badge()).toBe("2");
+  expect(badge()).toBeUndefined();
 
   await tap(host.querySelector(`[data-phone-task-agent="${MESH_PLANNER}"] button`));
   await until(() => Boolean(conversationScreen(host, MESH_PLANNER)));
   /* Past the hash the entry now carries, and its replay. */
   await act(async () => { await Bun.sleep(120); });
   expect(conversationScreen(host, MESH_PLANNER)).not.toBeNull();
-  expect(badge()).toBe("2");
+  expect(badge()).toBeUndefined();
   expect(dom.localStorage.getItem("llvProject")).not.toBe(MESH);
   expect(inlineConversation(host)).toBeFalsy();
 
-  await tap(host.querySelector('[data-mobile2-open="attention"]'));
-  await tap(dom.document.querySelector(`[data-legatus-wait-id="${LANE}"]`) as unknown as HTMLElement);
-  await until(() => Boolean(host.querySelector(`[data-mobile2-screen="pipeline"][data-mobile2-pipeline="${LANE}"]`)));
-  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "task", id: "t-mesh" }, { kind: "chat", id: MESH_PLANNER }, { kind: "pipeline", id: LANE }]);
+  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "task", id: "t-mesh" }, { kind: "chat", id: MESH_PLANNER }]);
 
-  await back(host);
-  await until(() => Boolean(conversationScreen(host, MESH_PLANNER)));
   await back(host);
   await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-mesh"]')));
   await back(host);
   await until(() => Boolean(host.querySelector("[data-phone-kanban]")));
-  expect(badge()).toBe("2");
+  expect(badge()).toBeUndefined();
   expect(dom.localStorage.getItem("llvProject")).not.toBe(MESH);
 });
 
@@ -577,7 +715,7 @@ test("Forward and a reload bring a conversation back over the Overview", async (
   await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
   await act(async () => { await Bun.sleep(120); });
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: MESH_LOOSE }]);
-  expect(badge()).toBe("2");
+  expect(badge()).toBeUndefined();
   expect(dom.localStorage.getItem("llvProject")).not.toBe(MESH);
 
   /* A reload on it: a fresh Viewer and a fresh stack over the same entry. */
@@ -612,14 +750,14 @@ test("Forward and a reload bring a conversation back over the Overview", async (
 test("a search result on the Overview opens its conversation over it, and ‹ comes back to the Overview", async () => {
   const host = await mountOverview();
   const badge = () => host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count");
-  await until(() => badge() === "2");
+  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 1);
   await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
 
   await act(async () => { dom.location.hash = transcriptFocusHash(MESH_LOOSE); });
   await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
   await act(async () => { await Bun.sleep(120); });
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: MESH_LOOSE }]);
-  expect(badge()).toBe("2");
+  expect(badge()).toBeUndefined();
   expect(dom.localStorage.getItem("llvProject")).not.toBe(MESH);
   expect(inlineConversation(host)).toBeFalsy();
 

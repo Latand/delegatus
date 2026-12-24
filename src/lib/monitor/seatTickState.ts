@@ -15,9 +15,11 @@ import { maintenanceAnnouncements } from "./seatMaintenanceDelivery";
 
 import {
   emptySeatTickState,
+  SEAT_QUOTA_WAIT_REASONS,
   SEAT_TICK_ANNOUNCED_DEPLOYS_LIMIT,
   SEAT_TICK_CHILDREN_SHOWN_LIMIT,
   SEAT_TICK_RETIRED_WAKE_LIMIT,
+  SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT,
   SEAT_TICK_WAKE_REASON_KINDS,
   type SeatTickOutstandingWake,
   type SeatTickProjectState,
@@ -25,6 +27,8 @@ import {
   type SeatTickRetiredWake,
   type SeatTickRetirementReason,
   type SeatTickSourceGap,
+  type SeatTickTelegramFailureShown,
+  type SeatWakeStop,
   type SeatTickWakeCommit,
   type SeatTickWakeReasonKind,
 } from "./types";
@@ -52,8 +56,29 @@ export function seatTickStatePath(): string {
   return process.env.LLV_SEAT_TICK_STATE_FILE?.trim() || statePath("seat-tick.json");
 }
 
+/** Accepts every episode `seatWakeStop.ts` stores; anything else is dropped. */
+function normalizeSeatWakeStop(value: unknown): SeatWakeStop | undefined {
+  const row = value as SeatWakeStop | null;
+  return row && typeof row === "object" && typeof row.episode === "string" && row.episode
+    && (row.cause === "limit" || row.cause === "sign-in") && typeof row.conversationId === "string"
+    && (row.engine === "claude" || row.engine === "codex") && typeof row.accountId === "string"
+    && Number.isFinite(row.refusedAt) && (row.resetsAt === null || Number.isFinite(row.resetsAt))
+    && (row.phase === "stopped" || row.phase === "resumed") && Number.isFinite(Date.parse(row.phaseAt))
+    && typeof row.operatorTold === "boolean" && typeof row.legatusTold === "boolean" ? row : undefined;
+}
+
 function isoOrNull(value: unknown): string | null {
   return typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+function normalizeTelegramFailuresShown(value: unknown[]): SeatTickTelegramFailureShown[] {
+  return value.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const raw = entry as Record<string, unknown>;
+    if (typeof raw.id !== "string" || !raw.id) return [];
+    return [{ id: raw.id, conversationId: typeof raw.conversationId === "string" ? raw.conversationId : null,
+      seatEpoch: typeof raw.seatEpoch === "number" && Number.isInteger(raw.seatEpoch) ? raw.seatEpoch : null }];
+  }).slice(-SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT);
 }
 
 /** Decode the frozen landing plan. Migration retains a gap when an
@@ -67,7 +92,9 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
     ...(raw.urgentLegatus && typeof raw.urgentLegatus === "object"
       && "project" in raw.urgentLegatus && typeof raw.urgentLegatus.project === "string"
       && "conversationId" in raw.urgentLegatus && typeof raw.urgentLegatus.conversationId === "string"
-      ? { urgentLegatus: { project: raw.urgentLegatus.project, conversationId: raw.urgentLegatus.conversationId } } : {}),
+      ? { urgentLegatus: { project: raw.urgentLegatus.project, conversationId: raw.urgentLegatus.conversationId,
+        ...("senderEpoch" in raw.urgentLegatus && typeof raw.urgentLegatus.senderEpoch === "number"
+          && Number.isSafeInteger(raw.urgentLegatus.senderEpoch) ? { senderEpoch: raw.urgentLegatus.senderEpoch } : {}) } } : {}),
     ...(raw.diskPressure && typeof raw.diskPressure === "object" && "episode" in raw.diskPressure && "version" in raw.diskPressure && typeof raw.diskPressure.episode === "string" && typeof raw.diskPressure.version === "string" ? { diskPressure: { episode: raw.diskPressure.episode, version: raw.diskPressure.version } } : {}),
     ...(isoOrNull(raw.deployResumeThrough) ? { deployResumeThrough: isoOrNull(raw.deployResumeThrough)! } : {}),
     ...(raw.catchUp && typeof raw.catchUp === "object" && typeof (raw.catchUp as Record<string, unknown>).key === "string"
@@ -92,6 +119,10 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
         && typeof entry.version === "string" && typeof entry.line === "string",
     ) } : {}),
     ...(Array.isArray(raw.itemsShown) ? { itemsShown: conversationIds(raw.itemsShown) } : {}),
+    ...(Array.isArray(raw.telegramFailuresShown) ? { telegramFailuresShown: raw.telegramFailuresShown.filter(
+      (entry): entry is { id: string; version: string } => !!entry && typeof entry === "object"
+        && typeof entry.id === "string" && typeof entry.version === "string",
+    ) } : {}),
     /* A plan written before the harvest existed names no child, and a landing
        credited from it harvests nothing — the safe direction. */
     children: conversationIds(raw.children),
@@ -303,6 +334,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
     }) } : {}),
     ...(typeof raw.authRecoveredThrough === "number" && Number.isFinite(raw.authRecoveredThrough) ? { authRecoveredThrough: raw.authRecoveredThrough } : {}),
     ...(typeof raw.diskPressureShown === "string" ? { diskPressureShown: raw.diskPressureShown } : {}),
+    ...(Array.isArray(raw.telegramFailuresShown) ? { telegramFailuresShown: normalizeTelegramFailuresShown(raw.telegramFailuresShown) } : {}),
     ...(raw.memoryProblemCreditOwed && typeof raw.memoryProblemCreditOwed === "object"
       && Array.isArray((raw.memoryProblemCreditOwed as Record<string, unknown>).shown)
       ? { memoryProblemCreditOwed: {
@@ -322,6 +354,13 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
     localFinishedLaneCursor: typeof raw.localFinishedLaneCursor === "string" && raw.localFinishedLaneCursor.length <= 200
       ? raw.localFinishedLaneCursor : null,
     ...(isoOrNull(raw.wakeDecidedSince) ? { wakeDecidedSince: isoOrNull(raw.wakeDecidedSince) } : {}),
+    ...(typeof raw.quotaAlarmPending === "boolean" ? { quotaAlarmPending: raw.quotaAlarmPending } : {}),
+    ...(raw.quotaAlarm && typeof raw.quotaAlarm === "object" && "seatEpoch" in raw.quotaAlarm && "reason" in raw.quotaAlarm
+      && typeof raw.quotaAlarm.seatEpoch === "number" && Number.isSafeInteger(raw.quotaAlarm.seatEpoch)
+      && SEAT_QUOTA_WAIT_REASONS.some(reason => reason === (raw.quotaAlarm as { reason: unknown }).reason)
+      ? { quotaAlarm: raw.quotaAlarm as SeatTickProjectState["quotaAlarm"] } : {}),
+    ...(normalizeSeatWakeStop(raw.wakeStop) ? { wakeStop: normalizeSeatWakeStop(raw.wakeStop) } : {}),
+    ...(normalizeSeatWakeStop(raw.authWakeStop) ? { authWakeStop: normalizeSeatWakeStop(raw.authWakeStop) } : {}),
     ...(typeof raw.checkErrorAlarmPending === "boolean" ? { checkErrorAlarmPending: raw.checkErrorAlarmPending } : {}),
     ...(typeof raw.checkErrorAlarmEpisodeActive === "boolean" ? { checkErrorAlarmEpisodeActive: raw.checkErrorAlarmEpisodeActive } : {}),
     ...(Number.isSafeInteger(raw.checkErrorAlarmVersion) && Number(raw.checkErrorAlarmVersion) >= 0 ? { checkErrorAlarmVersion: Number(raw.checkErrorAlarmVersion) } : {}),
@@ -450,6 +489,9 @@ export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: numb
   return {
     ...emptySeatTickState(),
     seatEpoch,
+    ...(row.quotaAlarmPending !== undefined ? { quotaAlarmPending: row.quotaAlarmPending } : {}),
+    ...(row.wakeStop ? { wakeStop: row.wakeStop } : {}),
+    ...(row.authWakeStop ? { authWakeStop: row.authWakeStop } : {}),
     ...(row.checkErrorAlarmPending !== undefined ? { checkErrorAlarmPending: row.checkErrorAlarmPending } : {}),
     ...(row.checkErrorAlarmEpisodeActive !== undefined ? { checkErrorAlarmEpisodeActive: row.checkErrorAlarmEpisodeActive } : {}),
     ...(row.checkErrorAlarmVersion !== undefined ? { checkErrorAlarmVersion: row.checkErrorAlarmVersion } : {}),
@@ -464,6 +506,7 @@ export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: numb
     authCardsOwed: row.authCardsOwed,
     authCredentialObserved: row.authCredentialObserved,
     diskPressureShown: row.diskPressureShown,
+    ...(row.telegramFailuresShown?.length ? { telegramFailuresShown: row.telegramFailuresShown } : {}),
     ...(row.memoryProblemCreditOwed ? { memoryProblemCreditOwed: row.memoryProblemCreditOwed } : {}),
     eventsThrough: row.eventsThrough,
     localFinishedLaneCursor: row.localFinishedLaneCursor ?? null,

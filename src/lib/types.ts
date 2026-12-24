@@ -14,14 +14,13 @@ export type RootKey =
   | "copilot-sessions"
   | "antigravity-sessions";
 
-export type Engine = "codex" | "claude" | "shell" | "openclaw" | "copilot" | "antigravity";
-export type Activity = "live" | "recent" | "stalled" | "idle";
-export type Fmt = "codex" | "claude" | "plain" | "openclaw" | "copilot" | "antigravity";
+export type ConversationRoot = RootKey | "opencode-sessions";
 
-/** The engines that write a structured transcript the Viewer parses — every
-    `Engine` except `"shell"`, whose background tasks are plain output logs.
-    Named once so the readers that must switch on the dialect (title and search
-    text, turn state, model, effort, the feed) all agree on the same set. */
+export type Engine = "codex" | "claude" | "shell" | "openclaw" | "copilot" | "antigravity" | "opencode";
+export type Activity = "live" | "recent" | "stalled" | "idle";
+export type Fmt = "codex" | "claude" | "plain" | "openclaw" | "copilot" | "antigravity" | "opencode";
+
+/** The engines handled by the file-based transcript and turn parsers. */
 export type TranscriptEngine = Extract<Engine, "codex" | "claude" | "openclaw" | "copilot" | "antigravity">;
 
 declare const epochSecondsBrand: unique symbol;
@@ -154,7 +153,7 @@ export interface FileEntry {
       controls resolve and fence ownership again when the operator acts. */
   controlHost?: { conversationId: string; transport: "structured" };
   path: string;
-  root: RootKey;
+  root: ConversationRoot;
   /** Path relative to its root. */
   name: string;
   project: string;
@@ -456,6 +455,18 @@ export interface ProjectCatalogEntry {
   recent?: boolean;
 }
 
+/** What the board summary left out (docs/design/board-cold-load-summary.md). */
+export interface BoardWindow {
+  /** ISO; done tasks finished before this and not carried are omitted. */
+  retainedAt: string;
+  /** Long free text on carried rows is clipped at this many characters. */
+  textClip: number;
+  /** Per project, the tasks not carried: how many, and a fingerprint of which
+      records at which revision, so a holder of one sees the set change even
+      when the count does not. */
+  omitted: Record<string, { tasks: number; set?: string }>;
+}
+
 export interface FilesResponse {
   /** One waiting prototype review per task, for the orchestrator notice and needs-you count. */
   prototypeReviewNotices?: import("@/lib/prototypeReview/types").PrototypeReviewNotice[];
@@ -464,6 +475,8 @@ export interface FilesResponse {
   seatDecisions?: import("@/lib/prototypeReview/types").PrototypeReviewNotice[];
   /** Board-only read: execution bodies remain on targeted full endpoints. */
   readProjection?: "board-summary";
+  /** Present on the board summary: the retention window and what it left out. */
+  boardWindow?: BoardWindow;
   files: FileEntry[];
   /** Rows added only to resolve the current deep-link pin, including closure. */
   pinOverlayPaths?: string[];
@@ -633,6 +646,9 @@ export interface LogChunk {
   /** Current file size in bytes. */
   size: number;
   data: string;
+  /** Non-append-only feed snapshot owning these byte offsets. */
+  revision?: string;
+  reset?: true;
 }
 
 /** One action on the activity timeline, extracted from a transcript tail. */

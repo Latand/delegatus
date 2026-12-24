@@ -32,6 +32,7 @@ Object.assign(globalThis, {
 });
 
 const { SoundCaptions, captionText } = await import("./SoundCaptions");
+const { CONTROL_WEIGHT, readObstacles } = await import("./soundCaptionPlacement");
 const { configureSoundCaptionsForTests, pushSoundCaption, resetSoundCaptionsForTests, soundCaptionsSnapshot } = await import("@/lib/audio/captions");
 const { createFakeTimers } = await import("@/lib/audio/fakeTimers.fixture");
 const { setLocale, translate } = await import("@/lib/i18n");
@@ -349,6 +350,40 @@ describe("the stack", () => {
     await push([{ what: "question", subject: "Other", target: { kind: "conversation", path: "/b.jsonl" } }], "your-move");
     expect(view.toasts()).toHaveLength(1);
     expect(text(view.toasts()[0]!)).toContain("Other");
+  });
+
+  test("a wide answer in the column of forms is kept off whole, a wide control elsewhere by what it shows", () => {
+    const proto = Object.getPrototypeOf(document) as object;
+    const had = Object.getOwnPropertyDescriptor(proto, "elementsFromPoint");
+    const width = document.documentElement.clientWidth;
+    const clientWidth = Object.getOwnPropertyDescriptor(document.documentElement, "clientWidth");
+    if (!width) Object.defineProperty(document.documentElement, "clientWidth", { configurable: true, get: () => 1024 });
+    const box = new dom.DOMRect(700, 300, 300, 36) as unknown as DOMRect;
+    const wide = (parent: Element) => {
+      const button = document.createElement("button");
+      button.getBoundingClientRect = () => box;
+      parent.append(button);
+      document.elementsFromPoint = () => [button];
+      const read = readObstacles(null, 16);
+      button.remove();
+      return read;
+    };
+    /* This DOM leaves `overflow` unset, which reads as a clip of no size. */
+    const computed = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = ((element: Element) => new Proxy(computed(element), { get: (style, key) => (key === "overflowX" || key === "overflowY" ? "visible" : Reflect.get(style, key)) })) as typeof getComputedStyle;
+    const forms = document.createElement("div");
+    forms.setAttribute("data-decision-column", "decisions");
+    document.body.append(forms);
+    try {
+      expect(wide(forms)).toEqual([{ x: 700, y: 300, width: 300, height: 36, weight: CONTROL_WEIGHT }]);
+      expect(wide(document.body)).toEqual([]);
+    } finally {
+      globalThis.getComputedStyle = computed;
+      forms.remove();
+      Reflect.deleteProperty(document, "elementsFromPoint");
+      if (had) Object.defineProperty(proto, "elementsFromPoint", had);
+      if (!width) { if (clientWidth) Object.defineProperty(document.documentElement, "clientWidth", clientWidth); else Reflect.deleteProperty(document.documentElement, "clientWidth"); }
+    }
   });
 
   test("a phone-class window mounts nothing at all", async () => {

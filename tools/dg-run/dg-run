@@ -1,0 +1,332 @@
+#!/usr/bin/python3 -IB
+"""Stream a source snapshot, run a command in an ephemeral container and verify its receipt."""
+import argparse
+import contextlib
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+LIB = Path(__file__).resolve().parent
+sys.path.insert(0, str(LIB))
+from snapshot import snapshot
+from wire import VERSION, CHUNK, ProtocolError, Upload, frame, receive, pack, unpack, tree_id
+
+
+RUNNER_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+def runners():
+    """Every runner of this installation by name, from runner.json beside `origin`.
+
+    The file holds one runner, {"ssh", "host", "hop"}, which is named "default",
+    or several: {"default": NAME, "runners": {NAME: {"ssh", "host", "hop"}, ...}}.
+    Answers the runners by name, in file order, and the default name; the table
+    is empty and the default None when the file is missing or invalid.
+    """
+    try:
+        cfg = json.loads((LIB / "runner.json").read_text())
+    except (OSError, ValueError):
+        return {}, None
+    if not isinstance(cfg, dict):
+        return {}, None
+    if "runners" not in cfg:
+        return {"default": cfg}, "default"
+    table = cfg["runners"]
+    if not isinstance(table, dict):
+        return {}, None
+    named = {k: v for k, v in table.items() if isinstance(k, str) and RUNNER_NAME.fullmatch(k)}
+    default = cfg.get("default")
+    return named, default if isinstance(default, str) and default in named else None
+
+
+def project_prefix():
+    """This client's project prefix from runner.json (`project_prefix`), or "" when it has none.
+
+    Several client hosts share a runner; the prefix keeps their caches apart
+    when two of them use the same project name. A malformed prefix stops the
+    client before it connects."""
+    try:
+        cfg = json.loads((LIB / "runner.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    value = cfg.get("project_prefix", "") if isinstance(cfg, dict) else ""
+    if value == "":
+        return ""
+    if not isinstance(value, str) or not RUNNER_NAME.fullmatch(value):
+        raise ValueError("dg-run installation has an invalid project_prefix in runner.json")
+    return value
+
+
+def runner(key, name=None):
+    """One host setting of the named runner, or of the default runner when no name is given."""
+    table, default = runners()
+    chosen = name or default
+    if name is not None and name not in table:
+        raise ValueError(f"dg-run installation has no runner {name!r} in runner.json")
+    try:
+        value = table[chosen][key]
+    except (LookupError, TypeError):
+        value = None
+    if not isinstance(value, str) or not value or value.startswith("-") or not value.isprintable():
+        raise ValueError(f"dg-run installation has no valid runner {key!r} in runner.json")
+    return value
+
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        prog="dg-run", description="Run a command on the private test machine via SSH.",
+        epilog="Examples: dg-run -- bun test   |   dg-run --net -- sh -c 'npm ci && npm test'   |   dg-run status   |   dg-run clean   |   dg-run -r NAME status   |   dg-run runners")
+    p.add_argument("-C", "--dir", type=Path, default=Path.cwd(), help="source directory (default: current directory)")
+    p.add_argument("-p", "--project", metavar="NAME", help="stable cache identity shared by the PC and work for this project")
+    p.add_argument("-r", "--runner", metavar="NAME", default=os.environ.get("DG_RUN_RUNNER") or None,
+                   help="runner host from runner.json (default: its default runner, or $DG_RUN_RUNNER); `dg-run runners` lists them")
+    runtime = p.add_mutually_exclusive_group()
+    runtime.add_argument("--image", default="localhost/dg-run:20261216", help="optional fully qualified container image, e.g. docker.io/library/rust:1")
+    runtime.add_argument("--docker", action="store_true", help="run inside a disposable KVM guest with its own Docker daemon")
+    p.add_argument("--light", action="store_true", help="use a slot for smaller tests (2 CPUs and 4 GiB unless the runner sets its own caps, no Docker VM)")
+    p.add_argument("--net", action="store_true", help="allow outbound networking for installs or tests")
+    p.add_argument("--cache", action="append", default=[], metavar="DIRECTORY", help="persist a build or dependency directory within this project")
+    p.add_argument("--no-cache", action="store_true", help="use an isolated one-use source and dependency cache")
+    p.add_argument("--clean-after", action="store_true", help="remove this project's cache when the job exits")
+    p.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="exclude files in addition to .dgignore")
+    p.add_argument("--only", action="append", default=[], metavar="PATH", help="send only this file or folder relative to the project (repeatable, keeps privacy filters)")
+    p.add_argument("--tracked-only", action="store_true", help="Git tracked files only, including current edits")
+    p.add_argument("--timeout", type=int, default=None,
+                   help="execution timeout in seconds, up to 86400 (default $DG_RUN_TIMEOUT, else 3600); long suites set it per project")
+    p.add_argument("--queue-timeout", type=int, metavar="SECONDS",
+                   help="slot and cache wait budget, separate from execution (default 10800, --light 3600)")
+    p.add_argument("--list", action="store_true", help="print the file list locally without sending it")
+    p.add_argument("--json", action="store_true", help="use JSON for receipt lines on stderr")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    opts = p.parse_args()
+    if opts.light and (opts.docker or opts.image == "vm:docker"):
+        p.error("--docker needs a regular slot and cannot use --light")
+    opts.action = "run"
+    if opts.command and opts.command[0] == "--":
+        opts.command.pop(0)
+    elif len(opts.command) == 1 and opts.command[0] in ("status", "clean", "prune", "runners"):
+        opts.action = opts.command.pop()
+    elif opts.command and opts.command[0] == "run":
+        opts.command.pop(0)
+        if opts.command and opts.command[0] == "--":
+            opts.command.pop(0)
+    if opts.action == "run" and not opts.command and not opts.list:
+        p.error("supply a command after --")
+    if opts.action != "run" and (opts.list or opts.no_cache or opts.clean_after or opts.cache or opts.only or opts.light or opts.queue_timeout is not None):
+        p.error("run options cannot be combined with maintenance commands")
+    if opts.no_cache and opts.clean_after:
+        p.error('choose --no-cache or --clean-after, not both')
+    if opts.runner is not None and not RUNNER_NAME.fullmatch(opts.runner):
+        p.error("use lowercase letters, digits and dashes for the runner name")
+    if opts.project is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", opts.project):
+        p.error("use letters, digits, dashes, dots and underscores for the project name")
+    if opts.timeout is None:
+        configured = os.environ.get("DG_RUN_TIMEOUT") or "3600"
+        if not re.fullmatch(r"[0-9]{1,6}", configured):
+            p.error("DG_RUN_TIMEOUT must be a whole number of seconds")
+        opts.timeout = int(configured)
+    if not 1 <= opts.timeout <= 86400:
+        p.error("timeout must be between 1 and 86400 seconds")
+    if opts.queue_timeout is None:
+        opts.queue_timeout = 3600 if opts.light else 10800
+    if not 1 <= opts.queue_timeout <= 86400:
+        p.error("queue timeout must be between 1 and 86400 seconds")
+    return opts
+
+
+def project_id(root, name, mode, prefix=""):
+    if name:
+        key = "shared:" + name
+    else:
+        # Linked worktrees use the same Git directory. Subprojects retain
+        # separate caches. A remote URL is neither an identity nor a secret we need.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+        key = mode + ":dir:" + str(root)
+        try:
+            p = subprocess.run(["git", "--no-pager", "-c", "core.fsmonitor=false", "rev-parse",
+                                "--path-format=absolute", "--git-common-dir", "--show-prefix"],
+                               cwd=root, capture_output=True, stdin=subprocess.DEVNULL,
+                               text=True, env=env, timeout=8)
+            parts = p.stdout.splitlines()
+            if p.returncode == 0 and len(parts) == 2 and Path(parts[0]).is_absolute():
+                key = mode + ":git:" + str(Path(parts[0]).resolve()) + "\0" + parts[1]
+        except FileNotFoundError:
+            pass
+    if prefix:
+        key = "client:" + prefix + "\0" + key
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
+def transport(mode, name=None):
+    opts = ["/usr/bin/ssh", "-T", "-S", "none", "-a", "-x", "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes",
+            "-o", "UpdateHostKeys=no", "-o", "ClearAllForwardings=yes",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+    target = opts + [runner("ssh", name), "exec /usr/bin/python3 -IB /usr/local/lib/dg-run/serve.py"]
+    if mode == "work":
+        return target
+    if mode == "pc":
+        hop = "exec " + shlex.join(target)
+        return opts + [runner("hop", name), "exec bash -lc " + shlex.quote(hop)]
+    raise ValueError("dg-run installation has no target")
+
+
+@contextlib.contextmanager
+def verified(rootfd, row):
+    """Do not transmit a different file if the tree changed during connection setup."""
+    with contextlib.ExitStack() as guard:
+        parent = rootfd
+        *dirs, base = row["p"].split("/")
+        for directory in dirs:
+            parent = os.open(directory, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+            guard.callback(os.close, parent)
+        fd = os.open(base, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        guard.callback(os.close, fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size != row["n"]:
+            raise ValueError("source changed during upload, retry the command")
+        buf = guard.enter_context(tempfile.SpooledTemporaryFile(max_size=CHUNK, mode="w+b"))
+        digest = hashlib.sha256()
+        length = 0
+        while block := os.read(fd, CHUNK):
+            length += len(block)
+            if length > row["n"]:
+                raise ValueError("a source file grew during upload, retry the command")
+            digest.update(block)
+            buf.write(block)
+        if length != row["n"] or digest.hexdigest() != row["h"]:
+            raise ValueError("source changed after hashing, retry the command")
+        buf.seek(0)
+        yield buf
+
+
+def upload(stream, root, rows, wanted):
+    known = {r["h"]: r for r in rows if "h" in r}
+    if not isinstance(wanted, list) or len(wanted) != len(set(wanted)) or not set(wanted) <= known.keys():
+        raise ProtocolError("unexpected file request")
+    if wanted:
+        fd = os.open(root, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+        try:
+            with gzip.GzipFile(mode="wb", compresslevel=1, fileobj=Upload(stream), mtime=0) as gz:
+                with tarfile.open(mode="w|", fileobj=gz, format=tarfile.USTAR_FORMAT, bufsize=CHUNK) as ar:
+                    for key in wanted:
+                        r = known[key]
+                        member = tarfile.TarInfo(key)
+                        member.size = r["n"]
+                        member.mode = 0o600
+                        with verified(fd, r) as body:
+                            ar.addfile(member, body)
+        finally:
+            os.close(fd)
+    frame(stream, b"Z")
+
+
+def main():
+    cfg = parse_args()
+    with contextlib.suppress(OSError):
+        os.nice(6)
+    start = time.monotonic()
+    if cfg.action == "runners":
+        table, default = runners()
+        for name in table:
+            try:
+                row = f"{name}\t{runner('ssh', name)}\t{runner('host', name)}"
+            except ValueError as exc:
+                row = f"{name}\tinvalid: {exc}"
+            print(row + ("\tdefault" if name == default else ""))
+        return 0 if table else 125
+    mode = (LIB / "origin").read_text().strip()
+    root = cfg.dir.resolve(strict=True)
+    if cfg.action == "run" and (root == Path("/") or root in (Path.home(), Path(pwd.getpwuid(os.getuid()).pw_dir))):
+        raise ValueError("choose a project directory instead of the entire home or filesystem")
+    if not root.is_dir():
+        raise ValueError("source must be a directory")
+    proj = project_id(root, cfg.project, mode, project_prefix())
+    rows, skipped = (snapshot(root, cfg.exclude, cfg.tracked_only, cfg.only) if cfg.action == "run" else ([], {}))
+    if skipped.get("private_material") and not cfg.json:
+        print("dg-run: files with possible embedded credentials were omitted", file=sys.stderr)
+    if cfg.list:
+        for row in rows:
+            print(row["p"])
+        print("dg-run: %s files, excluded %s" % (len(rows), skipped), file=sys.stderr)
+        return 0
+    tree = tree_id(rows)
+    req = dict(v=VERSION, action=cfg.action, project=proj, tree=tree, files=rows, argv=cfg.command,
+               image="vm:docker" if cfg.docker else cfg.image, net=cfg.net, mounts=cfg.cache, transient=cfg.no_cache,
+               clean_after=cfg.clean_after, timeout=cfg.timeout, light=cfg.light)
+    if cfg.action == "run":
+        req["queue_timeout"] = cfg.queue_timeout
+    if cfg.action == "run" and not cfg.json:
+        print(f"dg-run: {len(rows)} files, skipped {skipped}, tree {tree[:12]}", file=sys.stderr, flush=True)
+    # Every runner setting is read before connecting, so a broken runner.json starts no job.
+    host = runner("host", cfg.runner)
+    # No command, filename, key material or project content is sent as SSH arguments.
+    child = subprocess.Popen(transport(mode, cfg.runner), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             start_new_session=True)
+    sent = False
+    try:
+        frame(child.stdin, b"M", pack(req))
+        while True:
+            kind, payload = receive(child.stdout)
+            if kind in (b"O", b"E"):
+                out = sys.stdout.buffer if kind == b"O" else sys.stderr.buffer
+                out.write(payload)
+                out.flush()
+                continue
+            if kind == b"N" and not sent:
+                upload(child.stdin, root, rows, unpack(payload))
+                sent = True
+                continue
+            data = json.loads(payload)
+            if kind == b"X":
+                raise ProtocolError(data.get("error", "runner refused the request"))
+            if kind not in (b"I", b"R") or data.get("tree") != tree or data.get("project") != proj or data.get("host") != host:
+                raise ProtocolError("invalid response identity")
+            if cfg.json:
+                data["elapsed"] = round(time.monotonic() - start, 3)
+                print(json.dumps(data, ensure_ascii=False, sort_keys=True), file=sys.stderr, flush=True)
+            else:
+                message = data["message"]
+                if kind == b"R" and cfg.action == "run":
+                    message += f", total {time.monotonic() - start:.2f}s"
+                print("dg-run: " + message, file=sys.stderr, flush=True)
+            if kind == b"R":
+                if cfg.action == "run" and not sent:
+                    raise ProtocolError("remote result without a verified upload")
+                return int(data["exit"])
+    finally:
+        with contextlib.suppress(OSError):
+            child.stdin.close()
+        child.stdout.close()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.terminate()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("dg-run: cancelled", file=sys.stderr)
+        sys.exit(130)
+    except (OSError, EOFError, ValueError, RuntimeError, tarfile.TarError, subprocess.SubprocessError) as exc:
+        print("dg-run: " + str(exc), file=sys.stderr)
+        sys.exit(125)

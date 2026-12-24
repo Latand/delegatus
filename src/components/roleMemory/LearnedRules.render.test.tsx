@@ -10,7 +10,9 @@ import { profileView } from "@/lib/memory/profile";
 import type { MemoryProfileView } from "@/lib/memory/profileTypes";
 import { ROLE_MEMORY_BOUND, type RoleMemoryProjectView, type RuleView, type ScopeView } from "@/lib/memory/roleTypes";
 
-import { predictedRules, RuleSection, RulesWindow } from "./LearnedRules";
+import { RuleSection, RulesWindow } from "./LearnedRules";
+import { predictedRules } from "./projectRules";
+import { earlierTexts, levelReading, panelRuleOf, pressedView, rolePanelAnswer, rulesReading } from "./rolePanel.fixture";
 
 /* The operator asked for little text in the rules window, so a scope's size
    against its bound is shown only once the scope nears it. */
@@ -19,6 +21,7 @@ const scope = (chars: number): ScopeView => ({ scope: "project:atlas", kind: "pr
 const rule = (id: string, text = `Rule ${id} keeps its own words.`, roleId: string | null = "builder"): RuleView => ({ id, rule: text, why: `Why ${id} was left.`, state: "active", hints: [], roleId, fixRound: false, stageId: "build", fresh: false, createdAt: "2026-10-08T00:00:00.000Z", changedAt: "2026-10-08T00:00:00.000Z" });
 const levelScope = (name: string, kind: ScopeView["kind"], roleId: string | null, active: RuleView[], left: RuleView[] = []): ScopeView => ({ ...scope(100), scope: name, kind, roleId, active, left });
 
+let servers = 0;
 type Mounted = { dom: Window; act: typeof act; posts: unknown[]; closed: number[]; key: (key: string, options?: { shiftKey?: boolean }) => Promise<void>; text: (selector: string) => string };
 
 /** Mounts the real window over `view` in its own DOM, as a desktop or as a phone, and answers its fetches. */
@@ -32,20 +35,23 @@ async function withWindow(options: { view: RoleMemoryProjectView; project?: stri
   installActEnv();
   const oldFetch = globalThis.fetch;
   const posts: unknown[] = [];
-  let served = options.view;
+  /* A server that starts again counts its revisions on, as one store does. */
+  servers++;
+  let served: RoleMemoryProjectView = { ...options.view, scopes: options.view.scopes.map(entry => ({ ...entry, revision: servers * 1000 + entry.revision })) };
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    if (String(input).startsWith("/api/memory-profile")) return Response.json({ state: "none", profile: null, pausedBy: null });
     if (init?.method === "POST") {
-      const body = JSON.parse(String(init.body)) as { action: Parameters<typeof predictedRules>[1]; ruleId: string };
+      const body = JSON.parse(String(init.body)) as { action: string; ruleId: string };
       posts.push(body);
       /* A server that keeps what it was told: the next reading carries the removal or the restore. */
-      if (options.applyPosts) served = predictedRules(served, body.action, body.ruleId, "2026-10-16T12:00:00.000Z");
-      return Response.json(served);
+      if (options.applyPosts) served = pressedView(served, body.action, body.ruleId);
+      return Response.json({ rule: { id: body.ruleId } });
     }
     if (String(input).startsWith("/api/role-memory/profile")) {
       const base = profileView(options.view, "en", "sample", null);
       return Response.json(options.profile ? options.profile(base) : base);
     }
-    return Response.json(served);
+    return rolePanelAnswer(served, String(input));
   }) as unknown as typeof fetch;
   const host = dom.document.createElement("div"); dom.document.body.append(host);
   const root = createRoot(host as unknown as HTMLElement);
@@ -67,6 +73,13 @@ async function withWindow(options: { view: RoleMemoryProjectView; project?: stri
   }
 }
 const press = (dom: Window, selector: string) => (dom.document.querySelector(selector) as unknown as HTMLElement).click();
+/** Opens a rule's earlier texts, which are read only then. */
+const openTexts = (mounted: Pick<Mounted, "dom" | "act">, rule: string) => mounted.act(async () => {
+  const list = mounted.dom.document.querySelector(`[data-rule-versions="${rule}"]`) as unknown as HTMLDetailsElement;
+  list.open = true;
+  list.dispatchEvent(new mounted.dom.Event("toggle") as unknown as Event);
+  await new Promise(resolve => setTimeout(resolve, 20));
+});
 const paneIds = (dom: Window) => [...dom.document.querySelectorAll("[data-level-pane] [data-learned-rule]")].map(row => row.getAttribute("data-learned-rule"));
 
 /* Two roles, a swarm level, the project and an empty machine; the reviewer holds only a departed rule. */
@@ -80,7 +93,7 @@ const levelsView = (): RoleMemoryProjectView => ({ project: "atlas", enabled: tr
 ] });
 
 const section = (chars: number) => renderToStaticMarkup(
-  <RuleSection kind="project" title="Project" subtitle="Every role in this project" scope={scope(chars)} onDelete={() => {}} onRestore={() => {}} />,
+  <RuleSection kind="project" title="Project" subtitle="Every role in this project" scope={levelReading(scope(chars))} onDelete={() => {}} onRestore={() => {}} />,
 );
 
 test("a scope far from its bound shows no size", () => {
@@ -101,7 +114,7 @@ test("an empty kind says it is empty once; a kind with rules shows its count onc
   expect(bare).not.toContain("data-rules-count");
   expect(bare.split("No rules yet.").length - 1).toBe(1);
   const filled = renderToStaticMarkup(
-    <RuleSection kind="project" title="Project" subtitle="Every role in this project" scope={{ ...scope(31), active: [rule] }} onDelete={() => {}} onRestore={() => {}} />,
+    <RuleSection kind="project" title="Project" subtitle="Every role in this project" scope={levelReading({ ...scope(31), active: [rule] })} onDelete={() => {}} onRestore={() => {}} />,
   );
   expect(filled.match(/data-rules-count=""[^>]*>1</g)?.length).toBe(1);
   expect(filled).not.toContain("No rules yet.");
@@ -111,16 +124,16 @@ test("an empty kind says it is empty once; a kind with rules shows its count onc
 test("a role level's rules and earlier text render with a return control", () => {
   setLocale("en");
   const rule: RuleView = { id: "one", rule: "Validate persisted ownership before replaying operations.", why: "An owner had changed before a replay.", state: "active", hints: [], roleId: "builder", fixRound: false, stageId: "build", fresh: false, createdAt: "today", changedAt: "today", versions: [{ id: "earlier", rule: "Check the owner before replay.", why: "A replay used an old owner.", hints: [], createdAt: "yesterday" }] };
-  const markup = renderToStaticMarkup(<RuleSection kind="role" title="Role" subtitle="Chosen role" scope={{ ...scope(100), kind: "role", roleId: "builder", active: [rule, { ...rule, id: "second" }] }} focusRule="one" onDelete={() => {}} onRestore={() => {}} onRevert={() => {}} />);
+  const markup = renderToStaticMarkup(<RuleSection kind="role" title="Role" subtitle="Chosen role" scope={levelReading({ ...scope(100), kind: "role", roleId: "builder", active: [rule, { ...rule, id: "second" }] })} earlier={earlierTexts([rule])} focusRule="one" onDelete={() => {}} onRestore={() => {}} onRevert={() => {}} />);
   for (const text of ["Earlier text · 1", "Check the owner before replay.", 'data-rule-revert="earlier"', "awaiting curator"]) expect(markup).toContain(text);
   expect(markup).toMatch(/data-rules-count=""[^>]*>2</);
   const rewritten = { ...rule, curatedAt: "2026-10-11T00:00:00.000Z", revisedBy: { by: "agent" as const, at: "2026-10-11T00:01:00.000Z", roleId: "builder" } };
-  const revised = renderToStaticMarkup(<RuleSection kind="role" title="Role" subtitle="Chosen role" scope={{ ...scope(100), kind: "role", roleId: "builder", active: [rewritten] }} focusRule="one" onDelete={() => {}} onRestore={() => {}} />);
+  const revised = renderToStaticMarkup(<RuleSection kind="role" title="Role" subtitle="Chosen role" scope={levelReading({ ...scope(100), kind: "role", roleId: "builder", active: [rewritten] })} focusRule="one" onDelete={() => {}} onRestore={() => {}} />);
   expect(revised).toContain("awaiting curator");
   const sameClock = { ...rewritten, revisedBy: { ...rewritten.revisedBy, at: rewritten.curatedAt }, awaitingCuration: true };
-  const pending = renderToStaticMarkup(<RuleSection kind="role" title="Role" subtitle="Chosen role" scope={{ ...scope(100), kind: "role", roleId: "builder", active: [sameClock] }} focusRule="one" onDelete={() => {}} onRestore={() => {}} />);
+  const pending = renderToStaticMarkup(<RuleSection kind="role" title="Role" subtitle="Chosen role" scope={levelReading({ ...scope(100), kind: "role", roleId: "builder", active: [sameClock] })} focusRule="one" onDelete={() => {}} onRestore={() => {}} />);
   expect(pending).toContain("awaiting curator");
-  const reviewed = renderToStaticMarkup(<RuleSection kind="role" title="Role" subtitle="Chosen role" scope={{ ...scope(100), kind: "role", roleId: "builder", active: [{ ...rewritten, awaitingCuration: false }] }} focusRule="one" onDelete={() => {}} onRestore={() => {}} />);
+  const reviewed = renderToStaticMarkup(<RuleSection kind="role" title="Role" subtitle="Chosen role" scope={levelReading({ ...scope(100), kind: "role", roleId: "builder", active: [{ ...rewritten, awaitingCuration: false }] })} focusRule="one" onDelete={() => {}} onRestore={() => {}} />);
   expect(reviewed).not.toContain("awaiting curator");
 });
 
@@ -128,7 +141,7 @@ test("a curator rewrite and an agent rewrite each show their own role icon on th
   setLocale("en");
   const earlier = (by: "agent" | "curator", roleId?: string) => ({ id: `earlier-${by}`, rule: "Check the owner before replay.", why: "A replay used an old owner.", hints: [], createdAt: "yesterday", revisedBy: { by, at: "2026-10-11T00:01:00.000Z", ...(roleId ? { roleId } : {}) } });
   const rule = (id: string, by: "agent" | "curator", roleId?: string): RuleView => ({ id, rule: "Validate persisted ownership before replaying operations.", why: "An owner had changed before a replay.", state: "active", hints: [], roleId: "builder", fixRound: false, stageId: "build", fresh: false, createdAt: "today", changedAt: "today", revisedBy: { by, at: "2026-10-11T00:01:00.000Z", ...(roleId ? { roleId } : {}) }, versions: [earlier(by, roleId)] });
-  const html = (active: RuleView[]) => renderToStaticMarkup(<RuleSection kind="role" title="Role" subtitle="Chosen role" scope={{ ...scope(100), kind: "role", roleId: "builder", active }} focusRule={active[0]!.id} onDelete={() => {}} onRestore={() => {}} onRevert={() => {}} />);
+  const html = (active: RuleView[]) => renderToStaticMarkup(<RuleSection kind="role" title="Role" subtitle="Chosen role" scope={levelReading({ ...scope(100), kind: "role", roleId: "builder", active })} earlier={earlierTexts(active)} focusRule={active[0]!.id} onDelete={() => {}} onRestore={() => {}} onRevert={() => {}} />);
   const marks = (markup: string, line: "provenance" | "versions") => {
     const [head, tail] = markup.split("data-rule-versions");
     const part = line === "versions" ? tail! : head!.slice(head!.indexOf("data-rule-provenance"));
@@ -158,7 +171,7 @@ test("the provenance line shows recurring tasks in both shipped languages", asyn
     for (const locale of ["en", "uk"] as const) {
       await act(() => setLocale(locale));
       for (const tasks of [undefined, 1, 2, 3]) {
-        await act(() => root.render(<RuleSection kind="role" title="Role" subtitle="Chosen role" scope={{ ...scope(100), kind: "role", roleId: "builder", active: [{ ...base, tasks }] }} focusRule="one" onDelete={() => {}} onRestore={() => {}} />));
+        await act(() => root.render(<RuleSection kind="role" title="Role" subtitle="Chosen role" scope={levelReading({ ...scope(100), kind: "role", roleId: "builder", active: [{ ...base, tasks }] })} focusRule="one" onDelete={() => {}} onRestore={() => {}} />));
         const markup = host.textContent ?? "";
         const phrase = locale === "en" ? `from ${tasks} tasks` : `з ${tasks} задач`;
         if (tasks && tasks >= 2) expect(markup).toContain(phrase);
@@ -195,7 +208,7 @@ test("a swarm level says it is read only and offers no local mutation controls",
   const rule: RuleView = { id: "r_public", rule: "Read the project instruction files before changing code.", why: "", state: "active", hints: [], roleId: "builder", fixRound: false, stageId: "", fresh: false, createdAt: "2026-10-23", changedAt: "2026-10-23" };
   const swarm: ScopeView = { ...scope(80), scope: "swarm:builder", kind: "swarm", roleId: "builder", bound: 4000, active: [rule] };
   setLocale("en");
-  const markup = renderToStaticMarkup(<RuleSection kind="swarm" title="Swarm rules · Builder on every install" scope={swarm} focusRule={rule.id} onDelete={() => { throw Error("public rule mutation"); }} onRestore={() => {}} />);
+  const markup = renderToStaticMarkup(<RuleSection kind="swarm" title="Swarm rules · Builder on every install" scope={levelReading(swarm)} focusRule={rule.id} onDelete={() => { throw Error("public rule mutation"); }} onRestore={() => {}} />);
   expect(markup).toContain("Swarm rules · Builder on every install");
   expect(markup.split("Public rules shipped with Delegatus.").length - 1).toBe(1);
   expect(markup).toContain("Read only");
@@ -208,7 +221,7 @@ test("an opened swarm rule's detail line starts with its first provenance word, 
   const rule: RuleView = { id: "r_public", rule: "Name the file a change reaches.", why: "A change outside it surprises the reviewer.", state: "active", hints: [], roleId: "builder", fixRound: false, stageId: "", fresh: false, createdAt: "2026-10-23", changedAt: "2026-10-23", awaitingCuration: true };
   setLocale("en");
   const provenance = (kind: "swarm" | "role") => {
-    const markup = renderToStaticMarkup(<RuleSection kind={kind} title="Rules" scope={{ ...scope(80), scope: kind === "swarm" ? "swarm:builder" : "role:atlas:builder", kind, roleId: "builder", bound: 4000, active: [rule] }} focusRule={rule.id} onDelete={() => {}} onRestore={() => {}} />);
+    const markup = renderToStaticMarkup(<RuleSection kind={kind} title="Rules" scope={levelReading({ ...scope(80), scope: kind === "swarm" ? "swarm:builder" : "role:atlas:builder", kind, roleId: "builder", bound: 4000, active: [rule] })} focusRule={rule.id} onDelete={() => {}} onRestore={() => {}} />);
     return markup.match(/data-rule-provenance=""[^>]*>([\s\S]*?)<\/span><\/span>/)?.[1]?.replace(/<[^>]+>/g, "") ?? "";
   };
   expect(provenance("swarm")).toBe(translate("en", "roleMemory.unreviewed"));
@@ -226,11 +239,11 @@ test("a delete leaves the list at once while the write is held, and a refusal br
   installActEnv();
   const oldFetch = globalThis.fetch;
   const rule = { id: "r_held", rule: "Check the export before the report.", why: "A report cited an old export.", state: "active", hints: [], roleId: null, fixRound: false, stageId: "seat", fresh: false, createdAt: "today", changedAt: "today" };
-  const view = { project: "seat-window", enabled: true, scopes: [{ ...scope(100), scope: "project:seat-window", active: [rule] }] };
+  const view = { project: "held-window", enabled: true, scopes: [{ ...scope(100), scope: "project:held-window", active: [rule] }] };
   const posts: unknown[] = [];
   let refuse: () => void = () => {};
-  globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
-    if (init?.method !== "POST") return Response.json(view);
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    if (init?.method !== "POST") return rolePanelAnswer(view as RoleMemoryProjectView, String(input));
     posts.push(JSON.parse(String(init.body)));
     await new Promise<void>((resolve) => { refuse = resolve; });
     return Response.json({ error: "busy" }, { status: 503 });
@@ -238,11 +251,12 @@ test("a delete leaves the list at once while the write is held, and a refusal br
   const host = dom.document.createElement("div"); dom.document.body.append(host);
   const root = createRoot(host as unknown as HTMLElement);
   try {
-    await act(async () => { root.render(<RulesWindow project="seat-window" focusRule="r_held" onClose={() => {}} />); await new Promise(resolve => setTimeout(resolve, 0)); });
+    await act(async () => { root.render(<RulesWindow project="held-window" focusRule="r_held" onClose={() => {}} />); await new Promise(resolve => setTimeout(resolve, 0)); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
     expect(dom.document.querySelector('[data-learned-rule="r_held"]')).not.toBeNull();
     await act(async () => { (dom.document.querySelector('[data-learned-rule-delete="r_held"]') as unknown as HTMLElement).click(); });
     expect(dom.document.querySelector('[data-learned-rule="r_held"]')).toBeNull();
-    expect(posts).toEqual([{ project: "seat-window", action: "delete", ruleId: "r_held" }]);
+    expect(posts).toEqual([{ project: "held-window", action: "delete", ruleId: "r_held" }]);
     await act(async () => { refuse(); await new Promise(resolve => setTimeout(resolve, 0)); });
     expect(dom.document.querySelector('[data-learned-rule="r_held"]')).not.toBeNull();
     expect(dom.document.querySelector('[role="alert"]')?.textContent).toBe("The change was not saved. Try again.");
@@ -256,13 +270,18 @@ test("a delete leaves the list at once while the write is held, and a refusal br
 
 test("the predicted reading restores a left rule and reverts a rule's text to the chosen version", async () => {
   const left = { id: "r_left", rule: "Old wording.", why: "w", state: "archived", reason: "deleted", hints: [], roleId: null, fixRound: false, stageId: "seat", fresh: false, createdAt: "today", changedAt: "today", versions: [{ id: "v_one", rule: "First wording.", why: "first why", hints: [] }] } as unknown as RuleView;
-  const view = { project: "p", enabled: true, scopes: [{ ...scope(100), left: [left] }] };
-  const restored = predictedRules(view, "restore", "r_left", "2026-10-16T12:00:00.000Z");
-  expect(restored.scopes[0]!.left).toEqual([]);
-  expect(restored.scopes[0]!.active.map((rule) => [rule.id, rule.state, rule.changedAt, "reason" in rule])).toEqual([["r_left", "active", "2026-10-16T12:00:00.000Z", false]]);
-  const reverted = predictedRules(view, "revert", "v_one");
-  expect(reverted.scopes[0]!.left[0]!.rule).toBe("First wording.");
-  expect(predictedRules(view, "revert-pass", "r_left")).toBe(view);
+  const view = rulesReading({ project: "p", enabled: true, scopes: [{ ...scope(100), left: [left] }] });
+  const held = panelRuleOf(left), at = "2026-10-16T12:00:00.000Z";
+  const restored = predictedRules(view, { action: "restore", id: "r_left", at });
+  expect(restored.scopes[0]!.left.items).toEqual([]);
+  expect(restored.scopes[0]).toMatchObject({ activeCount: 1, leftCount: 0 });
+  expect(restored.scopes[0]!.active.items.map((rule) => [rule.id, rule.state, rule.changedAt, "reason" in rule])).toEqual([["r_left", "active", at, false]]);
+  const reverted = predictedRules(view, { action: "revert", id: "v_one", at, rule: held, version: left.versions![0]! });
+  expect(reverted.scopes[0]!.left.items[0]!.rule).toBe("First wording.");
+  expect(predictedRules(view, { action: "revert-pass", id: "r_left", at })).toBe(view);
+  /* A rule pressed in a list that was not read moves by the level it was pressed in. */
+  const unread = { ...view, scopes: [{ ...view.scopes[0]!, left: { items: [], more: false, read: false, pages: 0 } }] };
+  expect(predictedRules(unread, { action: "restore", id: "r_left", at, scope: "project:atlas", rule: held }).scopes[0]).toMatchObject({ activeCount: 1, leftCount: 0 });
 });
 
 /* Two deletes out at once, answered in each order: a refusal brings back its
@@ -279,10 +298,12 @@ for (const order of ["refusal first", "acceptance first"] as const) {
     const rule = (id: string, text: string) => ({ id, rule: text, why: "A report cited an old export.", state: "active", hints: [], roleId: null, fixRound: false, stageId: "seat", fresh: false, createdAt: "today", changedAt: "today" });
     const first = rule("r_first", "Check the export before the report.");
     const second = rule("r_second", "Name the stage in every receipt.");
-    const viewWith = (active: unknown[]) => ({ project: "seat-window", enabled: true, scopes: [{ ...scope(100), scope: "project:seat-window", active }] });
+    const project = `overlap-${order[0]}`;
+    let active = [first, second] as unknown as RuleView[], revision = 1;
+    const accept = (id: string) => { active = active.filter(rule => rule.id !== id); revision++; return Response.json({ rule: { id } }); };
     const held = new Map<string, (response: Response) => void>();
-    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
-      if (init?.method !== "POST") return Response.json(viewWith([first, second]));
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (init?.method !== "POST") return rolePanelAnswer({ project, enabled: true, scopes: [{ ...scope(100), scope: `project:${project}`, revision, active }] }, String(input));
       const body = JSON.parse(String(init.body)) as { ruleId: string };
       return new Promise<Response>((resolve) => { held.set(body.ruleId, resolve); });
     }) as unknown as typeof fetch;
@@ -291,7 +312,8 @@ for (const order of ["refusal first", "acceptance first"] as const) {
     const shown = () => ["r_first", "r_second"].filter((id) => dom.document.querySelector(`[data-learned-rule="${id}"]`));
     const answer = (id: string, response: Response) => act(async () => { held.get(id)!(response); await new Promise(resolve => setTimeout(resolve, 0)); });
     try {
-      await act(async () => { root.render(<RulesWindow project="seat-window" focusRule="r_first" onClose={() => {}} />); await new Promise(resolve => setTimeout(resolve, 0)); });
+      await act(async () => { root.render(<RulesWindow project={project} focusRule="r_first" onClose={() => {}} />); await new Promise(resolve => setTimeout(resolve, 0)); });
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
       expect(shown()).toEqual(["r_first", "r_second"]);
       await act(async () => { (dom.document.querySelector('[data-learned-rule-delete="r_first"]') as unknown as HTMLElement).click(); });
       await act(async () => { (dom.document.querySelector('[data-learned-rule-delete="r_second"]') as unknown as HTMLElement).click(); });
@@ -299,9 +321,9 @@ for (const order of ["refusal first", "acceptance first"] as const) {
       if (order === "refusal first") {
         await answer("r_first", Response.json({ error: "busy" }, { status: 503 }));
         expect(shown()).toEqual(["r_first"]);
-        await answer("r_second", Response.json(viewWith([first])));
+        await answer("r_second", accept("r_second"));
       } else {
-        await answer("r_second", Response.json(viewWith([first])));
+        await answer("r_second", accept("r_second"));
         expect(shown()).toEqual([]);
         await answer("r_first", Response.json({ error: "busy" }, { status: 503 }));
       }
@@ -326,13 +348,13 @@ for (const cause of ["memorySource", "override"] as const) test(`rules stopped b
   const oldFetch = globalThis.fetch;
   const view = { project: "paused-window", enabled: false, ...(cause === "memorySource" ? { pausedBy: "memorySource" } : {}), scopes: [{ ...scope(100), scope: "project:paused-window" }],
     curation: { lastAt: null, nextAt: null, newLessons: 0, passes: [] } };
-  globalThis.fetch = (async () => Response.json(view)) as unknown as typeof fetch;
+  globalThis.fetch = (async (input: unknown) => rolePanelAnswer(view as RoleMemoryProjectView, String(input))) as unknown as typeof fetch;
   const host = dom.document.createElement("div"); dom.document.body.append(host);
   const root = createRoot(host as unknown as HTMLElement);
   try {
     for (const lang of ["en", "uk"] as const) {
       setLocale(lang);
-      await act(async () => { root.render(<RulesWindow key={lang} project="paused-window" onClose={() => {}} />); await new Promise(resolve => setTimeout(resolve, 0)); });
+      await act(async () => { root.render(<RulesWindow key={lang} project="paused-window" onClose={() => {}} />); await new Promise(resolve => setTimeout(resolve, 20)); });
       const banner = dom.document.querySelector("[data-rules-window-off]")!;
       expect(banner.getAttribute("data-rules-window-off")).toBe(cause);
       expect(banner.textContent).toBe(translate(lang, cause === "memorySource" ? "roleMemory.pausedBySource" : "roleMemory.off"));
@@ -528,7 +550,7 @@ test("the window is a modal: Tab wraps within it and Escape closes it once", asy
   await withWindow({ view: levelsView() }, async ({ dom, act, key, closed }) => {
     const frame = dom.document.querySelector("[data-rules-window]")!;
     const controls = ([...frame.querySelectorAll("button")] as unknown as HTMLButtonElement[]).filter(control => !control.disabled);
-    expect(controls[0]!.hasAttribute("data-rules-window-close")).toBe(true);
+    expect(controls[0]!.closest("header")).not.toBeNull();
     await act(async () => controls.at(-1)!.focus());
     await key("Tab");
     expect((dom.document.activeElement as unknown) === controls[0]).toBe(true);
@@ -543,7 +565,7 @@ test("the existing rule row shows the source of a remembered decision", () => {
   const remembered: RuleView = { ...rule("r_remembered"), roleId: null, stageId: "decision", decisionAuthor: "voice" };
   const seatLesson = rule("r_seat", "Keep the related form decisions together.", "legatus");
   const opened = (focusRule: string) => renderToStaticMarkup(<RuleSection kind="project" title="Project"
-    scope={{ ...scope(100), active: [remembered, seatLesson] }} focusRule={focusRule} onDelete={() => {}} onRestore={() => {}} />);
+    scope={levelReading({ ...scope(100), active: [remembered, seatLesson] })} focusRule={focusRule} onDelete={() => {}} onRestore={() => {}} />);
   expect(opened(remembered.id)).toContain(translate("en", "roleMemory.decision.voice"));
   expect(opened(seatLesson.id)).toContain(translate("en", "roleMemory.legatus"));
 });
@@ -554,7 +576,8 @@ test.each(["typed", "voice", "clicked"] as const)("archived decision rows and pr
     versions: [{ id: `v_${author}`, rule: "The prior decision wording.", why: "The source remains traceable.", hints: [], createdAt: "2026-10-08T00:00:00.000Z", decisionAuthor: author }] };
   const label = translate("en", `roleMemory.decision.${author}`);
   const view: RoleMemoryProjectView = { project: "atlas", enabled: true, scopes: [levelScope("project:atlas", "project", null, [], [left])] };
-  await withWindow({ view, focusRule: left.id }, async ({ dom }) => {
+  await withWindow({ view, focusRule: left.id }, async ({ dom, act }) => {
+    await openTexts({ dom, act }, left.id);
     const row = dom.document.querySelector(`[data-left-rule="${left.id}"]`)!;
     expect(row.textContent).toContain(label);
     expect(row.textContent!.split(label).length - 1).toBe(2);
@@ -566,7 +589,7 @@ test("an agent rewrite version shows its current wording author without the orig
     revisedBy: { by: "agent", at: "2026-10-08T00:00:00.000Z", roleId: "legatus" },
     versions: [{ id: "v_legatus_rewrite", rule: "The revised wording.", why: "It follows the latest answer.", hints: [],
       createdAt: "2026-10-08T00:00:00.000Z", revisedBy: { by: "agent", at: "2026-10-08T00:00:00.000Z", roleId: "legatus" } }] };
-  const html = renderToStaticMarkup(<RuleSection kind="project" title="Project" scope={{ ...scope(100), active: [revised] }}
+  const html = renderToStaticMarkup(<RuleSection kind="project" title="Project" scope={levelReading({ ...scope(100), active: [revised] })} earlier={earlierTexts([revised])}
     focusRule={revised.id} onDelete={() => {}} onRestore={() => {}} />);
   expect(html).toContain("rewritten by Legatus");
   expect(html).not.toContain(translate("en", "roleMemory.decision.typed"));
@@ -579,7 +602,8 @@ test("the archived row shows the Legatus rewrite author alongside the prior type
     versions: [{ id: "v_before_archive", rule: "Remember the original choice.", why: "The operator wrote this.", hints: [],
       createdAt: "2026-10-08T00:00:00.000Z", decisionAuthor: "typed" }] };
   const view: RoleMemoryProjectView = { project: "atlas", enabled: true, scopes: [levelScope("project:atlas", "project", null, [], [left])] };
-  await withWindow({ view, focusRule: left.id }, async ({ dom }) => {
+  await withWindow({ view, focusRule: left.id }, async ({ dom, act }) => {
+    await openTexts({ dom, act }, left.id);
     const row = dom.document.querySelector(`[data-left-rule="${left.id}"]`)!;
     const history = row.querySelector("details")!;
     expect(row.textContent).toContain(translate("en", "roleMemory.left.stale"));

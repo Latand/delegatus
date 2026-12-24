@@ -155,10 +155,6 @@ export const MEMBER_REQUIRED_CODE = "member_required";
 export const OWNER_TELEGRAM_GAPS = ["team", "owner", "pairing", "telegram_link", "telegram_account", "telegram_session"] as const;
 export type OwnerTelegramGap = (typeof OWNER_TELEGRAM_GAPS)[number];
 
-export function isOwnerTelegramGap(value: unknown): value is OwnerTelegramGap {
-  return typeof value === "string" && (OWNER_TELEGRAM_GAPS as readonly string[]).includes(value);
-}
-
 type RequestHeaders = { headers: Headers; cookies: { get(name: string): { value: string } | undefined } };
 
 export interface SubjectAuthorshipView {
@@ -185,8 +181,6 @@ export interface TeamModule {
   teamActor(req: RequestHeaders): TeamActor;
   /** A live Telegram sign-in matching the independently paired owner. */
   authenticatedOwner(req: RequestHeaders, telegramUserId: string | undefined): boolean;
-  /** Why `authenticatedOwner` refuses: the first missing step, or null when it admits. */
-  ownerTelegramGap(req: RequestHeaders, telegramUserId: string | undefined): OwnerTelegramGap | "unverified" | null;
   /** Whether the access key must be kept from this caller: on a team install, anyone but the owner, agents and Viewer services. */
   accessKeyWithheld(req: RequestHeaders): boolean;
   /** The 401 a human write gets in team mode without a session, or null. */
@@ -223,7 +217,6 @@ export const nullTeam: TeamModule = {
   teamMode: () => "solo",
   teamActor: () => ({ kind: "operator" }),
   authenticatedOwner: () => false,
-  ownerTelegramGap: () => "team",
   accessKeyWithheld: () => false,
   refuseAnonymous: () => null,
   recordTeamEvent: () => {},
@@ -352,6 +345,10 @@ export type WorkspacesView =
     managedWorkspaceIds?: string[];
     /** Sorted by name in the installation's locale. */
     workspaces: Workspace[];
+    /** A mark of every project this person reads, known unassigned ones a
+        manager reaches included. The browser keeps a saved board only while
+        this and the lists above are what they were when it was saved. */
+    reach?: string;
     /** Only with `?catalog=1`: every project the installation knows. */
     catalog?: { ready: boolean; projects: WorkspaceCatalogProject[] };
   };

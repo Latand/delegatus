@@ -1,6 +1,6 @@
 "use client";
 
-import { Monitor, Smartphone, Tablet } from "lucide-react";
+import { Monitor, Plug, Smartphone, Tablet } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { useLocale, type MessageKey } from "@/lib/i18n";
@@ -31,6 +31,17 @@ interface SessionRow {
   current: boolean;
 }
 
+/** One connected application (`/api/team/oauth-grants`). */
+interface ApplicationRow {
+  id: string;
+  memberId: string;
+  clientName: string;
+  clientKind: "dcr" | "cimd";
+  clientHost: string | null;
+  createdAt: string;
+  lastUsedAt: string;
+}
+
 function SurfaceIcon({ surface }: { surface: string }) {
   const Icon = surface === "phone" ? Smartphone : surface === "tablet" ? Tablet : Monitor;
   return <Icon className="h-4 w-4 shrink-0 text-muted" aria-hidden />;
@@ -39,9 +50,17 @@ function SurfaceIcon({ surface }: { surface: string }) {
 export function SessionsTab({ view }: { view: TeamView }) {
   const { t, locale } = useLocale();
   const [sessions, setSessions] = useState<SessionRow[] | null>(null);
+  /* Connected applications: OAuth clients reading the observer endpoint on a
+     member's behalf, loaded with the sessions. Shown only when there is one;
+     disconnecting ends the grant and every token it holds. */
+  const [applications, setApplications] = useState<ApplicationRow[]>([]);
   const load = useCallback(async () => {
-    const answer = await teamRequest<{ sessions: SessionRow[] }>("/api/team/sessions");
+    const [answer, apps] = await Promise.all([
+      teamRequest<{ sessions: SessionRow[] }>("/api/team/sessions"),
+      teamRequest<{ applications: ApplicationRow[] }>("/api/team/oauth-grants"),
+    ]);
     if (answer.ok) setSessions(answer.body.sessions);
+    if (apps.ok) setApplications(apps.body.applications);
   }, []);
   useEffect(() => { void load(); }, [load]);
 
@@ -75,6 +94,10 @@ export function SessionsTab({ view }: { view: TeamView }) {
       return rows && member ? [{ member, rows }] : [];
     });
   }, [sessions, view]);
+
+  const disconnect = (application: ApplicationRow) => end(`app:${application.id}`,
+    () => teamRequest("/api/team/oauth-grants", { method: "DELETE", body: { id: application.id } }), () => {});
+  const memberName = (id: string) => view.members.find((member) => member.id === id)?.name ?? "";
 
   const others = (sessions ?? []).filter((session) => session.memberId === view.me?.id && !session.current).length;
   return (
@@ -115,6 +138,33 @@ export function SessionsTab({ view }: { view: TeamView }) {
           </ul>
         </section>
       ))}
+      {applications.length ? (
+        <section aria-label={t("team.apps.title")} data-team-applications={applications.length}>
+          <h2 className="mb-1 px-1 text-label font-semibold text-secondary">{t("team.apps.title")}</h2>
+          <p className="mb-1.5 px-1 text-label text-muted">{t("team.apps.hint")}</p>
+          <ul className="overflow-hidden rounded-surface border border-border bg-card">
+            {applications.map((application) => (
+              <li key={application.id} data-team-application="" className="flex items-center gap-3 border-b border-border px-4 py-2.5 last:border-b-0 max-sm:px-3">
+                <Plug className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-ui font-semibold text-primary">
+                    {application.clientName}
+                    {application.memberId !== view.me?.id && memberName(application.memberId) ? <span className="font-normal text-muted"> · {memberName(application.memberId)}</span> : null}
+                  </p>
+                  <p className="truncate text-label text-muted">
+                    {application.clientHost ? t("team.apps.published", { host: application.clientHost }) : t("team.apps.registered")}
+                    {" · "}
+                    {t("team.apps.lastUsed", { age: relativeTime(application.lastUsedAt, locale) })}
+                  </p>
+                </div>
+                <button type="button" disabled={ending !== null} className={BUTTON.text} onClick={() => void disconnect(application)} data-team-application-revoke="">
+                  {t(ending === `app:${application.id}` ? "team.apps.revoking" : "team.apps.revoke")}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
     </div>
   );
 }

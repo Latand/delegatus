@@ -93,6 +93,37 @@ conversation, so a stage keeps its class across restarts.
 
 ## Independent of the memory mode, explicit when missing
 
+## Runaway bounds on every agent scope
+
+On 2026-12-19 a finished lane's agent scope held 2,515 `cat /dev/zero`
+children, each spinning a core, for an hour: load average 2,525 on 20 CPUs,
+78% system time. The installation ran with `DELEGATUS_AGENT_CPU=off`, so every
+agent scope read `cpu.max max` and `pids.max 76702`, the user manager's default.
+The only ceiling was `delegatus-agents.slice` at the whole machine.
+
+Every agent scope of a structured host or a headless run
+(`delegatus-agent-*.scope`, built by `wrapAgentResourceCommand` in
+`src/lib/runtime/agentMemory.ts`) now carries two bounds from
+`agentScopeLimits` whatever its placement, including with
+`DELEGATUS_AGENT_CPU=off`:
+
+- `TasksMax=1024`. Agents held 15–230 tasks that day and a full pre-push peaks
+  near 190, so a fork loop stops near a thousand processes and the agent's own
+  shell sees the failed fork.
+- `CPUQuota=` the work slice's aggregate (75% of the online CPUs) when
+  placement gives the scope no quota: operator scopes, and every scope with
+  placement off. A work scope keeps its stricter 300%. One agent can then never
+  take the whole machine from the serving unit and the other agents.
+
+The scope ends with the agent: when the engine has exited and its scope is
+still loaded, the host retirement sweep stops that exact scope once the
+retirement verdict passes for the row that records it
+(`stopLeftoverScope` in `src/lib/runtime/structuredHostRetirement.ts`). The
+same sweep reads `pids.current` of every agent scope and reports to the seat a
+scope whose agent exited, one no row has recorded for two sweeps, and one
+holding 512 tasks or more (`src/lib/runtime/agentScopeLeftovers.ts`, signal
+`agent-scope-leftovers`).
+
 `planAgentCpu` (`src/lib/runtime/cpuPlacement.ts`) decides placement apart from
 `DELEGATUS_AGENT_MEMORY`. A host in memory mode `watchdog` or `off` still gets a
 CPU scope; with memory off the scope carries no memory properties.
@@ -134,6 +165,8 @@ stays a warning (`src/lib/runtime/platformLimit.ts`).
 | `DELEGATUS_AGENT_CPU` | `auto` | `off` skips agent CPU scopes and work quotas. Gates started through the user manager still run on the agents branch. |
 | `DELEGATUS_WORK_SCOPE_CPU_QUOTA` | `300` | percent of one CPU per work scope |
 | `DELEGATUS_WORK_CPU_QUOTA` | 75% of the machine's online CPUs, in whole CPUs | percent for the whole work slice |
+| `DELEGATUS_AGENT_SCOPE_CPU_QUOTA` | the work slice's aggregate (75% of the online CPUs) | CPU ceiling for an agent scope that placement leaves without a quota; `off` removes it |
+| `DELEGATUS_AGENT_TASKS_MAX` | `1024` | `TasksMax` of every agent scope (at least 64); `off` leaves the user manager's default |
 
 The Viewer sets the work slice's aggregate quota at runtime
 (`systemctl --user set-property --runtime`) the first time it places work, and
@@ -762,15 +795,16 @@ The same final claim transaction rejects a drain observation if another caller
 admitted work during the check.
 
 Managed Linux stages supply the installed gate helper through a host-local Bun
-launcher in `LLV_GATE_BUN`. The launcher retains an explicit interpreter;
-without one it runs `bun` from the caller's `PATH`, as gate-slot does, so a
-host agent bridged from the image never receives the container-only
-interpreter. Ordinary hook commands resolve Bun through their own `PATH`.
-Check keys and Cloud check inputs read the interpreter the launcher recorded,
-never its per-release path, so routing neither refuses Cloud publication nor
-changes a check's reuse key across releases. Wrappers send
+launcher in `LLV_GATE_BUN`. Generation pins the absolute path of the explicit
+interpreter or the installation's Bun. For host agents it resolves host Bun
+before leaving the image, skipping the namespace shim and other launchers.
+The launcher refuses a target on its own inode or a second entry in the same
+process. Ordinary hook commands resolve Bun through their own `PATH`.
+The `interpreter` file records only the caller's explicit choice, so a local
+default stays out of Cloud inputs and check keys across releases. Wrappers send
 both readiness and final claim through the installed helper, including from
-older checkouts. Each new engine launch receives this routing automatically.
+older checkouts. Other modes, including `--reuse-slot`, keep the checkout's
+helper and broker protocol. Each new engine launch receives this routing automatically.
 An already-running waiter keeps its launch environment and completes under the
 helper it started with. Slotless wrappers retain their original claim format.
 Wrappers from #3353 up to #4174 pass their queue start after

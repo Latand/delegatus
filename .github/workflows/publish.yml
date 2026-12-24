@@ -93,6 +93,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -144,9 +145,51 @@ jobs:
               --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
 
+      - name: Locate the exact-SHA prepare run
+        id: inventory-run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_REVISION: ${{ needs.verify-tag.outputs.revision }}
+        run: |
+          set -euo pipefail
+          title="Prepare npm inventory $RELEASE_REVISION"
+          run_id="$(gh run list --workflow prepare-npm-inventory.yml --event workflow_dispatch \
+            --json databaseId,displayTitle,status,conclusion --limit 100 |
+            jq -r --arg title "$title" '[.[] | select(.displayTitle == $title and .status == "completed" and .conclusion == "success")][0].databaseId // empty')"
+          if [ -z "$run_id" ]; then
+            echo "No successful exact-SHA prepare run found for $RELEASE_REVISION; prepare it before pushing the tag" >&2
+            exit 1
+          fi
+          printf 'run_id=%s\n' "$run_id" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-prepare-${{ needs.verify-tag.outputs.revision }}
+          path: ${{ runner.temp }}/npm-prepare
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.inventory-run.outputs.run_id }}
+
+      - name: Attach the integrated commit inventory
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_REVISION: ${{ needs.verify-tag.outputs.revision }}
+        run: |
+          set -euo pipefail
+          inventory="$RUNNER_TEMP/npm-prepare/npm-prepare-${RELEASE_REVISION}.txt"
+          test -s "$inventory"
+          gh release upload "$RELEASE_TAG" "$inventory" --clobber
+
   publish:
     needs: verify-tag
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: release-source
     permissions:
       contents: read
       id-token: write # OIDC for npm trusted publishing
@@ -157,9 +200,11 @@ jobs:
         with:
           ref: ${{ needs.verify-tag.outputs.revision }}
           fetch-depth: 0
+          path: release-source
 
       # Registry reads use the script shipped with this workflow revision.
       # The release checkout can be an older immutable tag during recovery.
+      # Keep the workflow checkout beside the package source for Next tracing.
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha }}
@@ -167,6 +212,8 @@ jobs:
           persist-credentials: false
 
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: release-source/package.json
 
       - uses: actions/setup-node@v4
         with:
@@ -190,7 +237,7 @@ jobs:
           error_file="$(mktemp "${RUNNER_TEMP}/npm-view.XXXXXX")"
 
           set +e
-          published_json="$(bun workflow-source/scripts/release-verify.ts --registry-view "${package_name}@${package_version}" version --json 2>"$error_file")"
+          published_json="$(bun ../workflow-source/scripts/release-verify.ts --registry-view "${package_name}@${package_version}" version --json 2>"$error_file")"
           view_status=$?
           set -e
 
@@ -220,7 +267,7 @@ jobs:
 
       - name: Install dependencies
         if: steps.registry.outputs.exists == 'false'
-        run: bun install --frozen-lockfile
+        run: node ../workflow-source/scripts/ci-install.mjs
 
       - name: Audit dependencies before publish
         if: steps.registry.outputs.exists == 'false'
@@ -284,9 +331,31 @@ jobs:
         if: steps.registry.outputs.exists == 'false'
         run: npm audit signatures
 
+      - name: Download prepare archive inventory
+        if: steps.registry.outputs.exists == 'false'
+        timeout-minutes: 6
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REVISION: ${{ needs.verify-tag.outputs.revision }}
+        run: |
+          set -euo pipefail
+
+          asset="npm-prepare-${RELEASE_REVISION}.txt"
+          for attempt in {1..20}; do
+            if gh release download "$RELEASE_TAG" --pattern "$asset" --output - > "$RUNNER_TEMP/npm-prepare-inventory.txt"; then
+              exit 0
+            fi
+            if (( attempt < 20 )); then sleep 15; fi
+          done
+          echo "Could not download prepare archive inventory $asset from $RELEASE_TAG. See docs/RELEASING.md." >&2
+          exit 1
+
       - name: Build and inspect npm package
         id: package
         if: steps.registry.outputs.exists == 'false'
+        env:
+          NODE_OPTIONS: --max-old-space-size=11264
         shell: bash
         run: |
           set -euo pipefail
@@ -302,6 +371,7 @@ jobs:
           tarball="${tarballs[0]}"
           inventory="$package_dir/inventory.txt"
           tar -tzf "$tarball" > "$inventory"
+          bun ../workflow-source/scripts/verify-pack-inventory.ts "$RUNNER_TEMP/npm-prepare-inventory.txt" "$inventory"
           for required_entry in \
             package/package.json \
             package/bin/cli.mjs \
@@ -416,7 +486,7 @@ jobs:
             local registry_output
 
             set +e
-            registry_output="$(bun workflow-source/scripts/release-verify.ts --registry-view "$@" --json 2>"$error_file")"
+            registry_output="$(bun ../workflow-source/scripts/release-verify.ts --registry-view "$@" --json 2>"$error_file")"
             registry_status=$?
             set -e
             printf -v "$output_variable" '%s' "$registry_output"

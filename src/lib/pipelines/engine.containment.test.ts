@@ -135,8 +135,8 @@ test("stored default-advance needs_review resumes after its already passed final
   savePipelines([parked]);
   await tickPipelines([], h.ports);
   const current = loadPipelines()[0]!;
-  expect(current.state).toBe("running");
-  expect(current.cursor?.activatedBy?.budgetRecheck).toBe(true);
+  expect(current.state).toBe("completed");
+  expect(current.cursor).toBeNull();
   expect(current.reviewPending).toBeUndefined();
   expect(current.runs.find(run => run.stageId === "build")!.attempts).toHaveLength(2);
 }, TERMINAL_BUDGET_TEST_TIMEOUT_MS);
@@ -533,7 +533,9 @@ test.each([false, true])("pre-publication replacement persists one new activatio
 });
 
 
-test.each(parkedAccountCases)("recovery admission: target quota changes after selection for $engine $kind", async ({ engine, kind }) => {
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+test.each(parkedAccountCases.filter(item => item.engine === "codex"))("recovery admission: target quota changes after selection for $engine $kind", async ({ engine, kind }) => {
   const f = await parkedAccountHarness(engine, kind);
   await tickPipelines([], f.h.ports);
   expect(loadPipelines()[0]!.state).toBe("needs_decision");
@@ -566,7 +568,9 @@ test.each(parkedAccountCases)("recovery admission: target quota changes after se
 });
 
 
-test.each((["claude", "codex"] as const).flatMap(engine => (["headroom", "reset"] as const).map(event => ({ engine, event }))))
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+test.each((["codex"] as const).flatMap(engine => (["headroom", "reset"] as const).map(event => ({ engine, event }))))
 ("recovery admission: $engine exhausted target stays fenced across later signout until $event", async ({ engine, event }) => {
   const f = await parkedAccountHarness(engine, "usage_limit");
   await tickPipelines([], f.h.ports);

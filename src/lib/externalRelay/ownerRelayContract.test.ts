@@ -40,7 +40,9 @@ test("a rich group reply after a project handoff keeps the complete outcome", ()
   expect(answer).toMatchObject({ action: "reply", format: "rich_markdown", text, reply_to: owner.messageId });
 });
 
-async function completeGroupHandoff(requestId: string, finalText: string | null) {
+type OwnerChat = { key: string; type?: "private" | "group" | "supergroup" };
+async function completeGroupHandoff(requestId: string, finalText: string | null,
+  { handoff = true, chat = { key: "fixture-group" }, finalTextTurnBound }: { handoff?: boolean; chat?: OwnerChat; finalTextTurnBound?: true } = {}) {
   const completions: unknown[] = [];
   const service = await startTestRelay((req, body) => {
     if (req.url?.endsWith("/complete")) completions.push(body);
@@ -62,16 +64,16 @@ async function completeGroupHandoff(requestId: string, finalText: string | null)
   try {
     updateRelayStore(store => ({ ...store, relays: [relay] }));
     await runClaimedRequest(relay, {
-      ...contextRequest, request_id: requestId, chat: { key: "fixture-group" },
+      ...contextRequest, request_id: requestId, chat,
       answer: { max_chars: 4000, progress: "none" },
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } },
     }, undefined, { leaseWorker: false, ownerPorts: {
       launch: async () => ({ status: 202, body: { conversationId } }),
       observe: async () => {
-        expect(await recordOwnerRelayHandoffOutcome(conversationId, {
+        if (handoff) expect(await recordOwnerRelayHandoffOutcome(conversationId, {
           status: "accepted", project: "fixture-project", code: null,
         })).toBe(true);
-        return { state: "ended", finalText };
+        return { state: "ended", finalText, ...(finalTextTurnBound ? { finalTextTurnBound } : {}) };
       },
       stop: async () => { throw new Error("a settled reply needs no cancellation"); },
     } });
@@ -97,16 +99,52 @@ test("the group completion after an owner handoff preserves the full multiline r
 
 for (const [kind, finalText] of [["silent", null], ["narration", "I will decide how to report the handoff."]] as const) {
   test(`a group handoff with ${kind} output sends a short acknowledgement`, async () => {
-    expect(await completeGroupHandoff(`group_handoff_${kind}`, finalText)).toMatchObject({
+    // A recorded handoff owns the reply, even over the turn's own final message.
+    expect(await completeGroupHandoff(`group_handoff_${kind}`, finalText, { finalTextTurnBound: true })).toMatchObject({
       outcome: "answered", answer: { action: "reply", text: "Handed off to the project seat.", reply_to: contextRequest.input.respond_to },
     });
   });
 }
 
+const missingOutcomeNotice = "The agent ended without reporting completion or a successful handoff. Open the project's orchestrator seat and resend your request there.";
+for (const chat of [undefined, { key: "fixture_group_chat_key", type: "group" }, { key: "fixture_supergroup_key", type: "supergroup" }] as const) {
+  test(`a turn without final text posts no service notice in a ${chat?.type ?? "untyped"} chat and journals it`, async () => {
+    const requestId = `group_missing_outcome_${chat?.type ?? "untyped"}`;
+    const info = spyOn(console, "info");
+    try {
+      const completion = await completeGroupHandoff(requestId, null, { handoff: false, ...(chat ? { chat } : {}) });
+      expect(completion).toMatchObject({ outcome: "answered", answer: { action: "ignore", text: "" } });
+      expect(JSON.stringify(completion)).not.toContain(missingOutcomeNotice);
+      const journal = info.mock.calls.flatMap(call => typeof call[1] === "string" && call[1].includes("relay_owner_notice_withheld") ? [JSON.parse(call[1])] : []);
+      expect(journal).toEqual([{ event: "relay_owner_notice_withheld", requestId, code: "missing_outcome", chatType: chat?.type ?? null, guest: false }]);
+    } finally { info.mockRestore(); }
+  });
+}
+
+test("a private owner chat keeps the missing-outcome notice", async () => {
+  expect(await completeGroupHandoff("private_missing_outcome", null, { handoff: false, chat: privateChat })).toMatchObject({
+    outcome: "answered", answer: { action: "reply", text: missingOutcomeNotice, reply_to: contextRequest.input.respond_to },
+  });
+});
+
+test("a group turn that ends with an unframed final message answers with that message", async () => {
+  const text = "FreeCAD 1.0 opens STEP assemblies directly.\nSources: the FreeCAD 1.0 release notes.";
+  // Each request uses its own chat, so none continues an earlier test's owner conversation.
+  const chat = { key: "fixture_group_final_key", type: "group" } as const;
+  expect(await completeGroupHandoff("group_unframed_final", text, { handoff: false, chat, finalTextTurnBound: true })).toMatchObject({
+    outcome: "answered", answer: { action: "reply", text, reply_to: contextRequest.input.respond_to },
+  });
+  // Without turn-bound provenance the same text may be narration, and the group stays silent.
+  expect(await completeGroupHandoff("group_unbound_final", text, { handoff: false, chat: { key: "fixture_group_unbound_key", type: "group" } })).toMatchObject({
+    outcome: "answered", answer: { action: "ignore", text: "" },
+  });
+});
+
 const request = requestSchema.parse({ ...contextRequest, answer: { ...contextRequest.answer, max_chars: 4000 },
   input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } },
 });
 const owner = ownerTierFor({ ownerTier: true }, request)!;
+const privateChat = { key: "fixture_private_owner_chat", type: "private" } as const;
 
 test("ordinary plain owner replies keep multiple lines before a handoff", () => {
   const text = "The first result.\nThe second result.";
@@ -128,21 +166,23 @@ test("owner run delivers the refusal outcome and queued board destination to the
   expect(result).toMatchObject({ status: "done", answer: { action: "reply", text: reply, reply_to: owner.messageId } });
 });
 
-for (const [text, finalText] of [
-  ["Proceed with the change", null],
-  ["Виконай зміну", "Спочатку перевірю стан запиту."],
-  ["Proceed with the change", "<relay_reply>\nAn unfinished reply."],
-  ["Proceed with the change", relayReply("First draft.") + "\n" + relayReply("Second draft.")],
-  ["Proceed with the change", "Status update.\n[handoff]"],
-  ["Proceed with the change", relayReply("[ignore]")],
+// The notice is posted in the owner's private chat only. Narration is not
+// turn-bound; the other final messages are, and stay unusable as replies.
+for (const [text, finalText, finalTextTurnBound] of [
+  ["Proceed with the change", null, undefined],
+  ["Виконай зміну", "Спочатку перевірю стан запиту.", undefined],
+  ["Proceed with the change", "<relay_reply>\nAn unfinished reply.", true],
+  ["Proceed with the change", relayReply("First draft.") + "\n" + relayReply("Second draft."), true],
+  ["Proceed with the change", "Status update.\n[handoff]", true],
+  ["Proceed with the change", relayReply("[ignore]"), true],
 ] as const)
 test(`an absent or unusable answer falls back within a small reply budget (${finalText ?? "empty transcript"})`, async () => {
-  const boundedRequest = requestSchema.parse({ ...request, answer: { ...request.answer, max_chars: 20 } });
+  const boundedRequest = requestSchema.parse({ ...request, chat: privateChat, answer: { ...request.answer, max_chars: 20 } });
   const result = await runOwnerAgent({ request: boundedRequest, owner: { ...owner, text }, accountId: "fixture",
     target: { id: "target", name: "Target", answered_by: "install", fallback: "service", enabled: true, engine: "codex", model: "auto", effort: "low", project: null, concurrency: 1, hardCapMinutes: 3 },
     hardCapMs: 2000, onConversation: () => {}, ports: {
       launch: async () => ({ status: 202, body: { conversationId: "conversation_fixture" } }),
-      observe: async () => ({ state: "ended", finalText }),
+      observe: async () => ({ state: "ended", finalText, ...(finalTextTurnBound ? { finalTextTurnBound } : {}) }),
       stop: async () => {},
     },
   }).done;

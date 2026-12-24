@@ -143,7 +143,7 @@ export const DELIVERY_ECHO_MTIME_GRACE_MS = 2_000;
     pane, lost poll) cannot keep echoes around forever. */
 export const DELIVERY_ECHO_TTL_MS = 10 * 60_000;
 /** Runtime-host receipts carry a bounded display summary of the submitted text. */
-const RECEIPT_TEXT_SUMMARY_LIMIT = 240;
+export const RECEIPT_TEXT_SUMMARY_LIMIT = 240;
 const EMPTY_TRANSCRIPT_ECHO_COUNTS: ReadonlyMap<string, number> = new Map();
 const EMPTY_RESPONDED_KEYS: ReadonlySet<string> = new Set();
 
@@ -246,4 +246,40 @@ export function writeDismissedReceipts(id: string, operationIds: readonly string
 export function withDismissedReceipts(current: readonly string[], operationIds: readonly string[]): string[] {
   const adding = new Set(operationIds);
   return [...current.filter((id) => !adding.has(id)), ...operationIds].slice(-DISMISSED_RECEIPTS_LIMIT);
+}
+
+/* ------------------------------------------------------------------ *
+ * Server acknowledgement of unconfirmed deliveries                    *
+ * ------------------------------------------------------------------ */
+
+/* The recipient seat or the installation owner can acknowledge a delivery
+   whose fate nobody confirmed (`dismiss_attention` target
+   `unconfirmed-delivery`). The mark is written once on the operation's own
+   settlement record and never undone, and the composer learns it by reading
+   that record back by operation id. This list is only what this tab has read
+   from that record, so it cannot disagree with it, only lag behind it; the
+   session receipt tail keeps carrying an acknowledged operation's unknown
+   receipt, and this is what keeps the chip from counting it again. */
+export const ACKNOWLEDGED_DELIVERIES_LIMIT = 512;
+export const acknowledgedDeliveriesKey = (id: string) => "llvDeliveriesAcknowledged:" + id;
+
+export function readAcknowledgedDeliveries(id: string): string[] {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(acknowledgedDeliveriesKey(id)) ?? "[]") as unknown;
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((entry): entry is string => typeof entry === "string").slice(-ACKNOWLEDGED_DELIVERIES_LIMIT);
+  } catch {
+    return [];
+  }
+}
+
+/** Adds the operations to the stored list, newest last and bounded, and
+    answers the list as stored now. */
+export function rememberAcknowledgedDeliveries(id: string, operationIds: readonly string[]): string[] {
+  const adding = new Set(operationIds);
+  const next = [...readAcknowledgedDeliveries(id).filter((entry) => !adding.has(entry)), ...adding]
+    .slice(-ACKNOWLEDGED_DELIVERIES_LIMIT);
+  try { sessionStorage.setItem(acknowledgedDeliveriesKey(id), JSON.stringify(next)); }
+  catch { /* quota/opaque-origin: the in-memory list still holds for this mount */ }
+  return next;
 }

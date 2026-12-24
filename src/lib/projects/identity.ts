@@ -62,23 +62,55 @@ export function displayNameFromProjectIdentity(project: string): string {
   return project;
 }
 
+/* Every project lookup reads the same few git metadata files: the `.git`
+   pointer, `commondir` and the shared `config`. Their text is kept under the
+   file's stat identity, so an unchanged file costs one stat. Git replaces its
+   config through a rename, which changes the inode; an edit in place changes
+   the size or a timestamp. A file touched a moment ago is not kept, because a
+   second edit in the same clock tick could share its timestamps. */
+const MAX_METADATA_FILES = 1_024;
+const MAX_METADATA_CHARS = 64 * 1024;
+const METADATA_SETTLED_MS = 100;
+const metadataTexts = new Map<string, { identity: string; text: string }>();
+
+function statIdentity(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+/** Text of a small git metadata file. `observed` is a stat the caller already
+    made of this very path. Throws as `readFileSync` does when it is missing. */
+export function gitMetadataText(filename: string, observed?: fs.BigIntStats): string {
+  const stat = observed ?? fs.statSync(filename, { bigint: true });
+  const identity = statIdentity(stat);
+  const held = metadataTexts.get(filename);
+  if (held?.identity === identity) return held.text;
+  const text = fs.readFileSync(filename, "utf8");
+  metadataTexts.delete(filename);
+  if (text.length <= MAX_METADATA_CHARS && Date.now() - Number(stat.ctimeMs) > METADATA_SETTLED_MS) {
+    if (metadataTexts.size >= MAX_METADATA_FILES) metadataTexts.delete(metadataTexts.keys().next().value!);
+    metadataTexts.set(filename, { identity, text });
+  }
+  return text;
+}
+
 /* Every real git directory carries HEAD; tooling sometimes plants a vestigial
    `.git/` holding only auxiliary files (a bare `info/exclude` in the operator's
    home directory swallowed 1000+ conversations into "Unresolved project").
    Git itself refuses such a directory, so the identity walk must too — an
    unvalidated marker turns the whole subtree into a phantom repository root. */
 function looksLikeGitDirectory(directory: string): boolean {
-  try { return fs.statSync(path.join(directory, "HEAD")).isFile(); }
+  try { return fs.statSync(path.join(directory, "HEAD"), { throwIfNoEntry: false })?.isFile() ?? false; }
   catch { return false; }
 }
 
 function gitDirectory(root: string): string | null {
   const marker = path.join(root, ".git");
   try {
-    const stat = fs.lstatSync(marker);
+    const stat = fs.lstatSync(marker, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return null;
     if (stat.isDirectory()) return looksLikeGitDirectory(marker) ? marker : null;
     if (!stat.isFile()) return null;
-    const pointer = fs.readFileSync(marker, "utf8").slice(0, 4096);
+    const pointer = gitMetadataText(marker, stat).slice(0, 4096);
     const target = /^gitdir:\s*(.+?)\s*$/im.exec(pointer)?.[1];
     if (!target) return null;
     const resolved = path.resolve(root, target);
@@ -100,11 +132,19 @@ export function repositoryRootForPath(cwd: string): string | null {
 
 function commonGitDirectory(directory: string): string {
   try {
-    const common = fs.readFileSync(path.join(directory, "commondir"), "utf8").trim();
+    const pointer = path.join(directory, "commondir");
+    const stat = fs.statSync(pointer, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return directory;
+    const common = gitMetadataText(pointer, stat).trim();
     return common ? path.resolve(directory, common) : directory;
   } catch {
     return directory;
   }
+}
+
+export function repositoryGitDirectories(root: string): { gitDir: string; commonDir: string } | null {
+  const gitDir = gitDirectory(root);
+  return gitDir ? { gitDir, commonDir: commonGitDirectory(gitDir) } : null;
 }
 
 function originRemote(config: string): string | null {
@@ -155,15 +195,19 @@ function canonicalRemote(remote: string, root: string): string | null {
   }
 }
 
-function remoteDisplayName(remote: string): string | null {
-  const name = remote.replace(/^file:/, "").split("/").filter(Boolean).at(-1)?.trim();
+export function repositoryDisplayName(canonical: string, paths: Pick<typeof path, "basename"> = path): string | null {
+  if (canonical.startsWith("local:") || canonical.startsWith("file:")) {
+    const repositoryPath = canonical.slice(canonical.indexOf(":") + 1);
+    return paths.basename(repositoryPath).trim() || repositoryPath.trim() || null;
+  }
+  const name = canonical.split("/").filter(Boolean).at(-1)?.trim();
   return name || null;
 }
 
 /** The one place a canonical remote becomes a durable repository identity, so
     every entry point below mints the same id for the same remote. */
 function repositoryProjectIdentity(canonical: string): RepositoryProjectIdentity | null {
-  const displayName = remoteDisplayName(canonical);
+  const displayName = repositoryDisplayName(canonical);
   if (!displayName) return null;
   const digest = crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 32);
   return {
@@ -203,11 +247,11 @@ function realRoot(root: string): string {
 }
 
 export function projectIdentityFromRepositoryRoot(root: string): RepositoryProjectIdentity | null {
-  const directory = gitDirectory(root);
-  if (!directory) return null;
+  const directories = repositoryGitDirectories(root);
+  if (!directories) return null;
   let config: string;
   try {
-    config = fs.readFileSync(path.join(commonGitDirectory(directory), "config"), "utf8");
+    config = gitMetadataText(path.join(directories.commonDir, "config"));
   } catch {
     return null;
   }

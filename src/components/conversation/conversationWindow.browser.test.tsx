@@ -1,4 +1,3 @@
-import { fileConfirmationText, typesetFileConfirmation } from "@/lib/telegram/bot/fileConfirmationContract";
 import { afterAll, describe, expect } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -3543,7 +3542,7 @@ describe("the runtime pill offers only current models and keeps a saved one", ()
     { name: "phone-390", width: 390, height: 844, touch: true },
   ] as const;
   const reasoningLabel = (lang: "en" | "uk", tier: string) => translate(lang, `reasoningTier.${tier}` as Parameters<typeof translate>[1]);
-  const CODEX = ["GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6-Astra", "GPT-6.1-Sol", "GPT-6.1-Terra", "GPT-6-Luna"];
+  const CODEX = ["GPT-6.3-Astra", "GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6-Astra", "GPT-6.1-Sol", "GPT-6.1-Terra", "GPT-6-Luna"];
   const CLAUDE = ["Opus 5.5", "Fable 5.2", "Sonnet", "Claude Sonnet 5.5", "Haiku 5.5"];
   const FILES = {
     "legacy-sol": { models: [...CODEX, "GPT-5.6-Sol"], model: "GPT-5.6-Sol", tiers: 6, tier: "high" },
@@ -7164,610 +7163,6 @@ describe("streamed composer attachments", () => {
 });
 
 
-describe("owner confirmation of one Telegram file send", () => {
-  /* Variant 2 of docs/design/telegram-file-confirmation/prototype: the strongest warning is the heading,
-     «Don't send» is the primary answer and the send carries the warning tone. Each case frames one width
-     and language in both themes and records its readings once all of its frames pass; geometry.json is
-     written after the describe, and only when every case's frames are recorded. */
-  const output = path.resolve(".artifacts/telegram-file-confirmation");
-  const recorded = new Map<string, Record<string, unknown>>();
-  /* `gap-*`: the owner has not met a step this page needs yet, and the page says which and offers it (the server's `missing`). */
-  const GAPS = ["team", "owner", "pairing", "telegram_link", "telegram_account", "telegram_session"] as const;
-  /* `step-*`: a gap's Telegram step driven to one stage, with the gap that offers it: waiting for Start, the code form,
-     the name shown before the cookie is taken, and each way the step can end in an alert. */
-  const STEPS = { waiting: "telegram_link", code: "telegram_link", confirmed: "telegram_session", notLinked: "telegram_session", taken: "telegram_link", expired: "telegram_link", unavailable: "telegram_link" } as const;
-  type StepName = keyof typeof STEPS;
-  const STEP_NAMES = Object.keys(STEPS) as StepName[];
-  const STATES = ["pending", "details", "status", "sending", "sent", "rejected", "expired", "uncertain", "failed", "unavailable", "owner", ...GAPS.map(gap => `gap-${gap}` as const), ...STEP_NAMES.map(step => `step-${step}` as const)] as const;
-  const gapOf = (state: string) => GAPS.find(gap => state === `gap-${gap}`);
-  const stepOf = (state: string) => STEP_NAMES.find(step => state === `step-${step}`);
-  type Frame = { width: 390 | 600 | 820 | 1000 | 1440; lang: "en" | "uk"; theme: "light" | "dark"; state: (typeof STATES)[number]; data?: "media" | "long" };
-  const LONG_FILE = `quarterly-${"revenue-".repeat(5)}export-final-v2.json`;
-  const LONG_CHAT = "Fixture reports for the regional and international operations office";
-  /* Names, captions and code tokens a Ukrainian frame may carry in Latin letters; any other Latin word is an English fallback. */
-  const LATIN_ALLOWED = /^(?:Telegram|Delegatus|HTML|SHA-256|JWT|API|handoff|codex)$/;
-  const POSTED = { id: "fixture-confirmation", digest: "a".repeat(64) };
-  const frameName = ({ width, lang, theme, state, data }: Frame) => `${width}-${lang}-${theme}-${state}${data ? `-${data}` : ""}`;
-  async function frames(list: Frame[]) {
-    fs.mkdirSync(output, { recursive: true });
-    const served = await serveEvidenceFixture(output, FIXTURE);
-    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
-    const failures: string[] = [];
-    const readings: Array<Record<string, unknown>> = [];
-    try {
-      for (const frame of list) {
-        const { width, lang, theme, state, data } = frame;
-        const name = frameName(frame);
-        const words = fileConfirmationText[lang];
-        const phone = width === 390;
-        const viewport = { width, height: phone ? 844 : 900 };
-        const chat = data === "long" ? LONG_CHAT : "Fixture reports";
-        const step = stepOf(state);
-        const opened = ["pending", "details", "status", "sending", "sent", "rejected"].includes(state) ? "pending" : step ? `gap-${STEPS[step]}` : state;
-        const query = `case=file-confirmation&state=${opened}${step ? `&step=${step}` : ""}&lang=${lang}&id=fixture-confirmation${data ? `&data=${data}` : ""}${state === "sending" ? "&post=hold" : ""}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?${query}`, viewport, theme, lang, "reduce", phone);
-        try {
-          await page.locator("[data-file-confirmation-heading]").waitFor();
-          await page.evaluate(() => document.fonts.ready);
-          /* The decision's own words, from the stored view: the strongest reason leads. Ukrainian binds one-letter words to the next. */
-          const pendingHeading = typesetFileConfirmation(data === "media"
-            ? (lang === "uk" ? "Обидва зображення поза теками, з яких дозволено надсилати (handoff)" : "Both images are outside the folders files may be sent from (handoff)")
-            : (lang === "uk" ? "Схоже, у цьому файлі приватний ключ" : "This file looks like it holds a private key"), lang);
-          const gapHeadings = Object.fromEntries(GAPS.map(gap => [`gap-${gap}`, typesetFileConfirmation(words.missing[gap].title, lang)])) as Record<`gap-${(typeof GAPS)[number]}`, string>;
-          const heading = { pending: pendingHeading, details: pendingHeading, status: pendingHeading, sending: pendingHeading, sent: typesetFileConfirmation(words.sentTitle(chat), lang), rejected: typesetFileConfirmation(words.rejectedTitle(chat), lang), expired: words.expiredTitle, uncertain: words.uncertainTitle, failed: words.failedTitle, unavailable: words.unavailableTitle, owner: words.ownerTitle,
-            ...gapHeadings, ...Object.fromEntries(STEP_NAMES.map(name => [`step-${name}`, gapHeadings[`gap-${STEPS[name]}`]])) as Record<`step-${StepName}`, string> }[state];
-          const asking = ["pending", "details", "status", "sending"].includes(state);
-          if (step) {
-            /* The person presses the step, and what the bot answers is the fixture's; the page stays where it is and leads nowhere else. */
-            await page.click(`[data-telegram-step="${STEPS[step] === "telegram_session" ? "sign-in" : "link"}"]`);
-            const alert = { notLinked: words.notLinked, taken: translate(lang, "team.error.telegramTaken"), expired: translate(lang, "team.signIn.expired"), unavailable: translate(lang, "team.telegram.unavailable") } as Partial<Record<StepName, string>>;
-            if (step === "waiting") {
-              await page.locator('[data-telegram-step-stage="waiting"]').waitFor();
-              if (await page.locator("[data-telegram-step-open]").getAttribute("href") !== "https://t.me/fixture_bot?start=one-time") failures.push(`${name}: the Open Telegram link is missing`);
-            } else if (step !== "unavailable") {
-              await page.locator("[data-telegram-code]").waitFor();
-              if (step !== "code") { await page.fill("[data-telegram-code]", "123456"); await page.press("[data-telegram-code]", "Enter"); }
-            }
-            if (step === "confirmed") {
-              await page.locator('[data-telegram-step-stage="confirmed"]').waitFor();
-              if (!(await page.locator("[data-file-confirmation-card]").innerText()).includes(translate(lang, "team.signIn.signingInAs", { name: "Owner" }))) failures.push(`${name}: «Signing in as» is missing`);
-              if (await page.locator("[data-telegram-step-not-me]").count() !== 1) failures.push(`${name}: «Not me» is missing`);
-            } else if (alert[step]) {
-              await page.locator('[role="alert"]').waitFor();
-              if ((await page.locator('[role="alert"]').innerText()).trim() !== alert[step]) failures.push(`${name}: the alert reads «${await page.locator('[role="alert"]').innerText()}», expected «${alert[step]}»`);
-            }
-            if (await page.locator('a[href*="/sign-in"]').count() !== 0) failures.push(`${name}: a link leads to sign-in`);
-            if (await page.evaluate(() => location.pathname + location.search) !== `/?${query}`) failures.push(`${name}: the page navigated away`);
-          }
-          /* Before any press or scroll: the heading, and while the decision is open both answers and the real file, are whole on the first screen. */
-          const firstScreen = await page.evaluate((media) => {
-            const whole = (box: DOMRect | undefined) => box ? box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth : null;
-            /* A name in the intro, measured from its own text range. */
-            const inIntro = (token: string) => {
-              const intro = document.querySelector("[data-file-confirmation-intro]");
-              if (!intro) return undefined;
-              const walker = document.createTreeWalker(intro, NodeFilter.SHOW_TEXT);
-              while (walker.nextNode()) {
-                const at = walker.currentNode.textContent?.indexOf(token) ?? -1;
-                if (at < 0) continue;
-                const range = document.createRange();
-                range.setStart(walker.currentNode, at);
-                range.setEnd(walker.currentNode, at + token.length);
-                return range.getBoundingClientRect();
-              }
-              return undefined;
-            };
-            const real = inIntro(media ? "board-before.png" : "auth.json");
-            return {
-              secondImage: media ? whole(inIntro("board-after.png")) : null,
-              scrollTop: document.querySelector("main")!.scrollTop,
-              heading: whole(document.querySelector("[data-file-confirmation-heading]")?.getBoundingClientRect()),
-              headingText: document.querySelector("[data-file-confirmation-heading]")?.textContent ?? "",
-              refuse: whole(document.querySelector("[data-file-confirmation-refuse]")?.getBoundingClientRect()),
-              send: whole(document.querySelector("[data-file-confirmation-send]")?.getBoundingClientRect()),
-              realFile: whole(real),
-            };
-          }, data === "media");
-          if (firstScreen.scrollTop !== 0) failures.push(`${name}: opened scrolled`);
-          if (!firstScreen.heading) failures.push(`${name}: the heading is not whole on the first screen`);
-          if (opened === "pending") {
-            if (firstScreen.headingText !== pendingHeading) failures.push(`${name}: heading «${firstScreen.headingText}»`);
-            if (!firstScreen.refuse || !firstScreen.send) failures.push(`${name}: an answer is off the first screen (${JSON.stringify(firstScreen)})`);
-            if (!firstScreen.realFile) failures.push(`${name}: ${data === "media" ? "board-before.png" : "the real file"} is not whole on the first screen`);
-            if (data === "media" && !firstScreen.secondImage) failures.push(`${name}: board-after.png is not whole on the first screen`);
-            /* Both images share one reason: the heading says it for both, and no list repeats it. */
-            if (data === "media" && await page.locator("[data-file-confirmation-reasons]").count() !== 0) failures.push(`${name}: a reason the heading already says is listed again`);
-            const approve = data === "media" ? words.approve : words.approveRepeat;
-            if (await page.getByRole("button", { name: words.refuse, exact: true }).count() !== 1 || await page.getByRole("button", { name: approve, exact: true }).count() !== 1) failures.push(`${name}: expected decision buttons «${words.refuse}» and «${approve}»`);
-          } else if (firstScreen.refuse !== null || firstScreen.send !== null) failures.push(`${name}: a closed request still offers a decision`);
-          if (state === "details") {
-            await page.click("[data-file-confirmation-details] button");
-            await page.locator("[data-mobile2-menu-body]").waitFor();
-            /* The whole fold in one frame: the window grows to the page instead of scrolling it. */
-            const height = await page.evaluate(() => document.querySelector("main")!.scrollHeight);
-            await page.setViewportSize({ width, height: Math.max(viewport.height, height) });
-            const details = await page.locator("[data-mobile2-menu-body]").innerText();
-            for (const value of data === "media" ? ["/sandbox/shots/board-after.png", "1".repeat(64), "/sandbox/handoff"] : ["/sandbox/.codex/auth.json", "b".repeat(64), "a".repeat(64), "-1000000000101", "/sandbox/handoff", "document_secret (private_key"]) {
-              if (!details.includes(value)) failures.push(`${name}: Details omit ${value}`);
-            }
-            const codes = await page.locator("[data-mobile2-menu-body] dl > div", { has: page.locator("dt", { hasText: words.codes }) }).locator("dd").innerText();
-            if (data === "media" && codes !== "document_outside_roots") failures.push(`${name}: detector codes «${codes}»`);
-            /* Each image's group and the fields they share open on a hairline, so no field reads as the image above. */
-            if (data === "media") {
-              const groups = await page.evaluate(() => [...document.querySelectorAll("[data-mobile2-menu-body] [data-file-confirmation-group]")].map((group) => ({
-                head: (group.querySelector("h2") ?? group.querySelector("dt"))?.textContent ?? "",
-                rule: parseFloat(getComputedStyle(group).borderTopWidth),
-              })));
-              const heads = groups.map((group) => group.head);
-              if (heads.join("|") !== `board-before.png|board-after.png|${words.chat}`) failures.push(`${name}: Details groups «${heads.join(" | ")}»`);
-              if (groups.slice(1).some((group) => group.rule < 1)) failures.push(`${name}: a Details group opens without a hairline: ${JSON.stringify(groups)}`);
-            }
-          }
-          if (state === "status") {
-            await page.click("[data-file-confirmation-status]");
-            await page.locator("[data-file-confirmation-popover]").waitFor();
-            const popover = await page.locator("[data-file-confirmation-popover]").innerText();
-            const until = await page.evaluate(() => new Intl.DateTimeFormat(document.documentElement.lang === "uk" || localStorage.getItem("llv_lang") === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit" }).format(new Date("2026-10-22T12:10:00.000Z")));
-            if (!popover.includes(words.status.pending) || !popover.includes(words.minutesLeft(10, until))) failures.push(`${name}: popover «${popover}»`);
-          }
-          if (state === "sending") {
-            await page.click("[data-file-confirmation-send]");
-            await page.locator("[data-file-confirmation-send][aria-busy=true]").waitFor();
-            if (await page.locator("[data-file-confirmation-send]").innerText() !== words.sending) failures.push(`${name}: the pressed answer does not say ${words.sending}`);
-            if (!await page.locator("[data-file-confirmation-refuse]").isDisabled() || !await page.locator("[data-file-confirmation-send]").isDisabled()) failures.push(`${name}: an answer stays pressable while the send is in flight`);
-          }
-          if (state === "sent" || state === "rejected") {
-            await page.click(state === "sent" ? "[data-file-confirmation-send]" : "[data-file-confirmation-refuse]");
-            await page.getByRole("status").filter({ hasText: heading }).waitFor();
-            const posts = await page.evaluate(() => (window as unknown as { fileConfirmationPosts(): unknown[] }).fileConfirmationPosts());
-            expect(posts).toEqual([{ ...POSTED, approve: state === "sent" }]);
-            expect(await page.evaluate(() => (window as unknown as { fileConfirmationSends(): number }).fileConfirmationSends())).toBe(state === "sent" ? 1 : 0);
-            expect(await page.locator("[data-file-confirmation-send], [data-file-confirmation-refuse]").count()).toBe(0);
-            /* The time of the press (the fixture's clock), in the browser's own zone. */
-            const at = await page.evaluate(() => new Intl.DateTimeFormat(localStorage.getItem("llv_lang") === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit" }).format(new Date(Date.now())));
-            const body = await page.locator("[data-file-confirmation-card]").innerText();
-            const expected = state === "sent"
-              ? words.sentBody(at, data === "media" ? (lang === "uk" ? "два зображення" : "two images") : words.linkSubject(".codex/auth.json", data === "long" ? LONG_FILE : "weekly-report.json"), lang === "uk" ? (data === "media" ? "два застереження" : "три застереження") : (data === "media" ? "two warnings" : "three warnings"))
-              : words.rejectedBody(at, data === "media" ? (lang === "uk" ? "два зображення" : "two images") : data === "long" ? LONG_FILE : "weekly-report.json");
-            if (!body.replace(/\s+/g, " ").includes(expected)) failures.push(`${name}: body lacks «${expected}»: ${body}`);
-            if (!body.includes(words.usedUp)) failures.push(`${name}: the used-up line is missing`);
-          }
-          if (!asking) {
-            const shown = await page.locator("[data-file-confirmation-heading]").innerText();
-            if (shown.trim() !== heading) failures.push(`${name}: heading «${shown}», expected «${heading}»`);
-          }
-          if (state === "owner") {
-            const href = await page.getByRole("link", { name: words.signIn, exact: true }).getAttribute("href");
-            if (href !== `/sign-in?next=${encodeURIComponent(`/?${query}`)}`) failures.push(`${name}: sign-in link ${href}`);
-          }
-          const gap = gapOf(state);
-          if (gap) {
-            /* The body says why, the one action is the step itself, and no link on the page leads to sign-in unless it is the owner's own. */
-            const body = await page.locator("[data-file-confirmation-card]").innerText();
-            const reason = typesetFileConfirmation(words.missing[gap].body, lang);
-            if (!body.includes(reason)) failures.push(`${name}: the reason «${reason}» is missing`);
-            const actions = await page.locator("[data-file-confirmation-card] a, [data-file-confirmation-card] button:not([data-file-confirmation-status])").evaluateAll(nodes => nodes.map(node => ({ tag: node.tagName, text: (node.textContent ?? "").trim(), href: node.getAttribute("href") })));
-            const expected = {
-              team: [{ tag: "A", text: "action", href: "/team" }], owner: [{ tag: "A", text: "action", href: `/sign-in?next=${encodeURIComponent(`/?${query}`)}` }], pairing: [],
-              telegram_link: [{ tag: "BUTTON", text: translate(lang, "team.telegram.link"), href: null }], telegram_account: [{ tag: "BUTTON", text: translate(lang, "team.telegram.link"), href: null }],
-              telegram_session: [{ tag: "BUTTON", text: translate(lang, "team.signIn.telegram"), href: null }],
-            }[gap].map(action => action.text === "action" ? { ...action, text: (words.missing as Record<string, { action?: string }>)[gap]!.action! } : action);
-            if (JSON.stringify(actions) !== JSON.stringify(expected)) failures.push(`${name}: actions ${JSON.stringify(actions)}, expected ${JSON.stringify(expected)}`);
-            if (await page.evaluate(() => location.pathname + location.search) !== `/?${query}`) failures.push(`${name}: the page navigated away`);
-          }
-          await page.waitForTimeout(150);
-          const reading = await page.evaluate(({ coarse, uk, strip }) => {
-            const within = (rect: DOMRect, box: DOMRect, slack = 1) => rect.left >= box.left - slack && rect.right <= box.right + slack && rect.top >= box.top - slack && rect.bottom <= box.bottom + slack;
-            const screen = new DOMRect(0, 0, innerWidth, innerHeight);
-            const main = document.querySelector("main")!;
-            const card = document.querySelector("[data-file-confirmation-card]")!;
-            const popover = document.querySelector("[data-file-confirmation-popover]");
-            const offscreen: string[] = [], clipped: string[] = [], covered: string[] = [], cut: string[] = [], small: string[] = [], latin: string[] = [], orphans: string[] = [], danglers: string[] = [];
-            const clippers: DOMRect[] = [];
-            for (let node = card.parentElement; node && node !== document.body; node = node.parentElement) {
-              const style = getComputedStyle(node);
-              if (style.overflowX !== "visible" || style.overflowY !== "visible") clippers.push(node.getBoundingClientRect());
-            }
-            const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
-            while (walker.nextNode()) {
-              const node = walker.currentNode;
-              const text = node.textContent?.trim();
-              if (!text) continue;
-              const range = document.createRange();
-              range.selectNodeContents(node);
-              for (const rect of range.getClientRects()) {
-                if (rect.width === 0 || rect.height === 0) continue;
-                if (!within(rect, screen)) offscreen.push(text);
-                else if (clippers.some((box) => !within(rect, box))) clipped.push(text);
-                /* The popover stands beside the words, never on them. */
-                if (popover && !popover.contains(node)) {
-                  for (const x of [rect.left + 1, (rect.left + rect.right) / 2, rect.right - 1]) {
-                    const hit = document.elementFromPoint(x, (rect.top + rect.bottom) / 2);
-                    if (hit && popover.contains(hit)) covered.push(text);
-                  }
-                }
-              }
-              /* Code tokens (paths, hashes, detector codes) stay as they are in every language. */
-              if (!node.parentElement?.closest("[data-file-confirmation-code]")) {
-                let words = text;
-                for (const value of strip) words = words.split(value).join(" ");
-                latin.push(...words.split(/[\s·,;:()?!«»"/…]+/).filter((word) => /^[A-Za-z][A-Za-z-]*$/.test(word)));
-              }
-            }
-            for (const node of card.querySelectorAll<HTMLElement>(".truncate")) if (node.scrollWidth > node.clientWidth + 1) cut.push(node.textContent?.trim() ?? "");
-            /* Every control is reachable: 44 px under a finger, 24 under a pointer. */
-            for (const control of card.querySelectorAll<HTMLElement>("button, a")) {
-              const box = control.getBoundingClientRect();
-              if (box.width === 0 || box.height === 0) continue;
-              if (Math.min(box.width, box.height) < (coarse ? 44 : 24)) small.push(`${(control.textContent || control.getAttribute("aria-label") || "").trim()} ${Math.round(box.width)}×${Math.round(box.height)}`);
-            }
-            /* A paragraph never ends on a lone short word, and a short name never breaks. */
-            for (const block of card.querySelectorAll<HTMLElement>("h1, p, li")) {
-              const words: Array<{ text: string; top: number }> = [];
-              const inner = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
-              while (inner.nextNode()) {
-                const node = inner.currentNode;
-                for (const match of (node.textContent ?? "").matchAll(/\S+/g)) {
-                  const range = document.createRange();
-                  range.setStart(node, match.index!);
-                  range.setEnd(node, match.index! + match[0].length);
-                  const rect = range.getClientRects()[0];
-                  if (rect) words.push({ text: match[0], top: Math.round(rect.top) });
-                }
-              }
-              const lines = [...new Set(words.map((word) => word.top))];
-              if (lines.length < 2) continue;
-              /* Ukrainian typesetting: no line ends on a one-letter preposition or conjunction. */
-              if (uk) for (const top of lines.slice(0, -1)) {
-                const end = words.filter((word) => word.top === top).at(-1)!.text;
-                if (/^[звуіаоЗВУІАО]$/.test(end)) danglers.push(`«${end}» ends a line (${block.textContent?.trim().slice(0, 40)}…)`);
-              }
-              const last = words.filter((word) => word.top === lines.at(-1));
-              const tail = last.map((word) => word.text).join(" ");
-              if (last.length === 1 && tail.length < 10 || last.length === 2 && tail.length < 11) orphans.push(`${tail} (${block.textContent?.trim().slice(0, 40)}…)`);
-            }
-            for (const name of card.querySelectorAll(".whitespace-nowrap[data-file-confirmation-name]")) if (name.getClientRects().length > 1) orphans.push(`${name.textContent} broken across lines`);
-            /* Both answers read against their own fill: 4.5:1 or more. */
-            const channel = (value: number) => { const c = value / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
-            const luminance = (css: string) => { const [r, g, b] = (css.match(/[\d.]+/g) ?? []).map(Number); return 0.2126 * channel(r!) + 0.7152 * channel(g!) + 0.0722 * channel(b!); };
-            const fill = (element: Element) => {
-              for (let node: Element | null = element; node; node = node.parentElement) {
-                const value = getComputedStyle(node).backgroundColor;
-                if (!/^rgba\(.*,\s*0\)$/.test(value) && value !== "transparent") return value;
-              }
-              return "rgb(255, 255, 255)";
-            };
-            const contrast: Record<string, number> = {};
-            for (const control of card.querySelectorAll<HTMLButtonElement>("[data-file-confirmation-send]:enabled, [data-file-confirmation-refuse]:enabled, a")) {
-              const [a, b] = [luminance(getComputedStyle(control).color), luminance(fill(control))].sort((x, y) => y - x);
-              contrast[(control.textContent ?? "").trim()] = Math.round(((a! + 0.05) / (b! + 0.05)) * 100) / 100;
-            }
-            const cardBox = card.getBoundingClientRect();
-            const popoverBox = popover?.getBoundingClientRect();
-            const dot = document.querySelector("[data-file-confirmation-status] > span")?.getBoundingClientRect();
-            const chevron = document.querySelector("[data-file-confirmation-details] button svg")?.getBoundingClientRect();
-            return {
-              offscreen, clipped, covered, cut, small, latin, orphans, danglers, contrast,
-              popover: popoverBox ? { inCard: popoverBox.top >= cardBox.top + 4 && popoverBox.bottom <= cardBox.bottom - 4 && popoverBox.left >= cardBox.left + 4 && popoverBox.right <= cardBox.right - 4, text: popover!.textContent } : null,
-              dotOffChevron: dot && chevron ? Math.round(((dot.left + dot.right) / 2 - (chevron.left + chevron.right) / 2) * 10) / 10 : null,
-              detailsRow: document.querySelector("[data-file-confirmation-details] button")?.textContent?.trim() ?? null,
-              detailsOpen: Boolean(document.querySelector("[data-mobile2-menu-body]")),
-              iso: (main.innerText.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/g) ?? []),
-              overflow: main.scrollWidth - main.clientWidth,
-              cardWidth: Math.round(cardBox.width),
-              background: getComputedStyle(main).backgroundColor,
-            };
-          }, { coarse: phone, uk: lang === "uk", strip: [chat, "Fixture reports", data === "long" ? LONG_FILE : "weekly-report.json", "Requested file", "Before", "After", "Owner", "Stranger"] });
-          if (reading.offscreen.length) failures.push(`${name}: outside the window: ${reading.offscreen.join(" | ")}`);
-          if (reading.clipped.length) failures.push(`${name}: clipped: ${reading.clipped.join(" | ")}`);
-          if (reading.covered.length) failures.push(`${name}: the popover covers: ${reading.covered.join(" | ")}`);
-          if (reading.cut.length) failures.push(`${name}: ellipsis: ${reading.cut.join(" | ")}`);
-          if (reading.small.length) failures.push(`${name}: small controls: ${reading.small.join(" | ")}`);
-          if (reading.orphans.length) failures.push(`${name}: ${reading.orphans.join(" | ")}`);
-          if (reading.danglers.length) failures.push(`${name}: ${reading.danglers.join(" | ")}`);
-          if (reading.overflow > 1) failures.push(`${name}: sideways overflow ${reading.overflow}`);
-          if (reading.iso.length) failures.push(`${name}: ISO timestamps on the page: ${reading.iso.join(", ")}`);
-          for (const [label, ratio] of Object.entries(reading.contrast)) if (ratio < 4.5) failures.push(`${name}: «${label}» reads at ${ratio}:1`);
-          const latin = lang === "uk" ? reading.latin.filter((word) => !LATIN_ALLOWED.test(word)) : [];
-          if (latin.length) failures.push(`${name}: Latin words in a Ukrainian frame: ${[...new Set(latin)].join(", ")}`);
-          if (state === "status" && !reading.popover) failures.push(`${name}: no popover`);
-          if (reading.popover && !reading.popover.inCard) failures.push(`${name}: the popover crosses or touches the card's edge`);
-          if (state !== "owner" && !gap && !step) {
-            if (reading.dotOffChevron === null || Math.abs(reading.dotOffChevron) > 1) failures.push(`${name}: the status dot's centre is ${reading.dotOffChevron} px off the Details chevron's`);
-            if (!reading.detailsRow || /\d/.test(reading.detailsRow)) failures.push(`${name}: the Details row reads «${reading.detailsRow}»`);
-          }
-          if ((state === "details") !== reading.detailsOpen) failures.push(`${name}: Details open: ${reading.detailsOpen}`);
-          if (reading.background === "rgba(0, 0, 0, 0)") failures.push(`${name}: transparent page`);
-          if (pageErrors.length) failures.push(`${name}: page errors: ${pageErrors.join(" | ")}`);
-          await page.screenshot({ path: path.join(output, `${name}.png`) });
-          if (state === "sending") {
-            await page.evaluate(() => (window as unknown as { releaseFileConfirmation(): void }).releaseFileConfirmation());
-            await page.getByRole("status").filter({ hasText: words.sentTitle(chat) }).waitFor();
-            expect(await page.evaluate(() => (window as unknown as { fileConfirmationPosts(): unknown[] }).fileConfirmationPosts())).toEqual([{ ...POSTED, approve: true }]);
-          }
-          readings.push({ frame: name, firstScreen, ...reading, latin: undefined });
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); served.stop(); }
-    expect(failures).toEqual([]);
-    for (const reading of readings) recorded.set(reading.frame as string, reading);
-  }
-  const themed = (width: Frame["width"], lang: Frame["lang"]) => (["light", "dark"] as const).flatMap((theme) => STATES.map((state): Frame => ({ width, lang, theme, state })));
-  const CASES: Array<[title: string, list: Frame[]]> = [
-    ...([390, 1440] as const).flatMap((width) => (["en", "uk"] as const).map((lang): [string, Frame[]] => [`${width} px, ${lang}: every state in light and dark`, themed(width, lang)])),
-    /* One width between the phone and the desktop for every missing step and for each stage of the Telegram step. */
-    ["820 px: the missing steps and the Telegram step's stages in both languages and themes", (["en", "uk"] as const).flatMap(lang => (["light", "dark"] as const).flatMap(theme => STATES.filter(state => state.startsWith("gap-") || state.startsWith("step-")).map((state): Frame => ({ width: 820, lang, theme, state })))) ],
-    ["820 px pending in both languages; long names at 390 px", [
-      { width: 820, lang: "en", theme: "light", state: "pending" },
-      { width: 820, lang: "uk", theme: "light", state: "pending" },
-      { width: 390, lang: "uk", theme: "light", state: "pending", data: "long" },
-    ]],
-    /* Two images that share one reason: the intro names both, the heading says the reason for both, and Details
-       list its code once, under a hairline apart from each image. One width between each pair the prototype draws. */
-    ...([390, 600, 820, 1000, 1440] as const).map((width): [string, Frame[]] => [`two images at ${width} px: pending and Details in both languages and themes`, (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).flatMap((theme) => (["pending", "details"] as const).map((state): Frame => ({ width, lang, theme, state, data: "media" }))))]),
-  ];
-  for (const [title, list] of CASES) browserTest(title, () => frames(list), 300_000);
-  /* The record covers every frame or is left as committed: a filtered or failed run writes nothing. */
-  afterAll(async () => {
-    const expected = CASES.flatMap(([, list]) => list.map(frameName));
-    if (!expected.every((name) => recorded.has(name))) return;
-    fs.mkdirSync("evidence/telegram-file-confirmation", { recursive: true });
-    const { createHash } = await import("node:crypto");
-    const sources = ["src/components/telegram/TelegramFileConfirmation.tsx", "src/lib/telegram/bot/fileConfirmationContract.ts", "src/components/conversation/conversationWindowEvidence.fixture.tsx", "src/components/conversation/conversationWindow.browser.test.tsx"].map(file => ({ path: file, sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex") }));
-    fs.writeFileSync("evidence/telegram-file-confirmation/geometry.json", JSON.stringify({ sources, frames: expected.map((name) => recorded.get(name)) }, null, 2) + "\n");
-  });
-});
-
-/* docs/design/telegram-file-confirmation/prototype: three numbered variants of
-   the owner's file-send confirmation, redrawn on the product's components after
-   the visual audit ranked the page worst. The fixture lives beside the design
-   doc with a stylesheet of its own (the product's plus that directory as a
-   Tailwind source), which this block compiles and serves in place of
-   globals.css. Each frame is one variant, width, language, theme and state;
-   the opened states press the page's own controls. Frames and readings go to
-   .artifacts/telegram-file-confirmation-prototype/. Gated by
-   LLV_TELEGRAM_FILE_PROTOTYPE=1 beside the driver's own gate, so a plain driver
-   run skips it. */
-describe("telegram file confirmation prototype (docs/design/telegram-file-confirmation/prototype)", () => {
-  const prototypeTest = browserCase(process.env.LLV_CONVERSATION_BROWSER_TEST === "1" && process.env.LLV_TELEGRAM_FILE_PROTOTYPE === "1");
-  prototypeTest("three variants at 390, 820 and 1440, en and uk, light and dark, pending, details, status and sent", async () => {
-    const out = path.resolve(".artifacts/telegram-file-confirmation-prototype");
-    /* LLV_PROTO_FRAMES=variant-2-390-uk,sent renders only the frames whose
-       name contains one of the terms (a fix round's re-look). */
-    const only = (process.env.LLV_PROTO_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
-    const wanted = (name: string) => !only.length || only.some((term) => name.includes(term));
-    if (!only.length) fs.rmSync(out, { recursive: true, force: true });
-    fs.mkdirSync(out, { recursive: true });
-    const dir = "docs/design/telegram-file-confirmation/prototype";
-    const postcss = (await import("postcss")).default;
-    const tailwind = (await import("@tailwindcss/postcss")).default;
-    const css = await postcss([tailwind()]).process(fs.readFileSync(`${dir}/prototype.css`, "utf8"), { from: path.resolve(`${dir}/prototype.css`) });
-    const served = await serveEvidenceFixture(out, `${dir}/prototype.fixture.tsx`, {
-      "/style.css": () => new Response(css.css, { headers: { "content-type": "text/css" } }),
-    });
-    const browser = await chromium.launch(LAUNCH);
-    const readings: Record<string, unknown>[] = [];
-    const failures: string[] = [];
-    /* The card text that tells the variants apart, per language and state. */
-    const headings = new Map<string, Set<string>>();
-    /* Latin words a Ukrainian frame may carry: names, code tokens and units; everything else is a fallback to English. */
-    const LATIN_ALLOWED = /^(?:Telegram|Delegatus|Orbit|Reports|HTML|SHA-256|handoff|codex|json)$/;
-    const frames: Array<{ variant: 1 | 2 | 3; width: number; lang: "uk" | "en"; theme: "light" | "dark"; state: "pending" | "details" | "status" | "sent" }> = [];
-    for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 390]) for (const variant of [1, 2, 3] as const) {
-      for (const state of ["pending", "details", "status", "sent"] as const) frames.push({ variant, width, lang, theme, state });
-    }
-    for (const lang of ["uk", "en"] as const) for (const variant of [1, 2, 3] as const) frames.push({ variant, width: 820, lang, theme: "light", state: "pending" });
-    try {
-      for (const { variant, width, lang, theme, state } of frames) {
-        const name = `variant-${variant}-${width}-${lang}-${theme}-${state}`;
-        if (!wanted(name)) continue;
-        const phone = width === 390;
-        const viewport = { width, height: phone ? 844 : 900 };
-        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?variant=${variant}&lang=${lang}&theme=${theme}&state=${state === "sent" ? "sent" : "pending"}`, viewport, theme, lang, "reduce", phone);
-        try {
-          await page.waitForSelector("body[data-proto-ready]", { timeout: 180_000, state: "attached" });
-          await page.evaluate(() => document.fonts.ready);
-          /* Before any press or scroll: the decision and both of its answers are on the first screen. */
-          const firstScreen = await page.evaluate(() => {
-            const inside = (element: Element | null) => {
-              if (!element) return null;
-              const box = element.getBoundingClientRect();
-              return { top: Math.round(box.top), bottom: Math.round(box.bottom), whole: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth };
-            };
-            return {
-              scrollTop: document.querySelector("main")!.scrollTop,
-              heading: inside(document.querySelector("[data-proto-heading]")),
-              headingText: document.querySelector("[data-proto-heading]")?.textContent?.trim() ?? "",
-              send: inside(document.querySelector("[data-proto-send]")),
-              refuse: inside(document.querySelector("[data-proto-refuse]")),
-              caption: document.querySelector("[data-proto-caption]")?.textContent?.trim() ?? "",
-              /* The file that would really go (the requested name is a link to it), whole on the first screen. */
-              realFile: (() => {
-                for (const element of document.querySelectorAll("[data-proto-real-file]")) {
-                  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-                  while (walker.nextNode()) {
-                    const at = walker.currentNode.textContent?.indexOf("auth.json") ?? -1;
-                    if (at < 0) continue;
-                    const range = document.createRange();
-                    range.setStart(walker.currentNode, at);
-                    range.setEnd(walker.currentNode, at + "auth.json".length);
-                    const box = range.getBoundingClientRect();
-                    return { top: Math.round(box.top), bottom: Math.round(box.bottom), whole: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth };
-                  }
-                }
-                return null;
-              })(),
-              cardText: (document.querySelector("[data-proto-card]") as HTMLElement | null)?.innerText ?? "",
-            };
-          });
-          if (firstScreen.scrollTop !== 0) failures.push(`${name}: opened scrolled`);
-          if (!firstScreen.heading?.whole) failures.push(`${name}: the heading is not on the first screen`);
-          if (state !== "sent") {
-            if (!firstScreen.send?.whole || !firstScreen.refuse?.whole) failures.push(`${name}: a decision button is off the first screen (${JSON.stringify([firstScreen.send, firstScreen.refuse])})`);
-          } else if (firstScreen.send || firstScreen.refuse) failures.push(`${name}: a used-up confirmation still offers a decision`);
-          if (!firstScreen.caption.includes(String(variant))) failures.push(`${name}: the caption does not number the variant`);
-          if (!firstScreen.realFile?.whole) failures.push(`${name}: the real file (auth.json) is not named on the first screen (${JSON.stringify(firstScreen.realFile)})`);
-          /* One fact, one sentence: no sentence of the card is said twice. */
-          const sentences = firstScreen.cardText.split(/(?<=[.?!:])\s+|\n+/).map((text) => text.trim().toLowerCase()).filter((text) => text.length > 12);
-          const repeated = sentences.filter((text, index) => sentences.indexOf(text) !== index);
-          const privateKey = (firstScreen.cardText.match(lang === "uk" ? /приватний ключ/gi : /private key/gi) ?? []).length;
-          if (repeated.length || privateKey > 1) failures.push(`${name}: a fact is said twice: ${repeated.join(" | ") || `private key ×${privateKey}`}`);
-          const key = `${lang}-${state === "sent" ? "sent" : "pending"}`;
-          if (!headings.has(key)) headings.set(key, new Set());
-          headings.get(key)!.add(firstScreen.cardText);
-          if (state === "details") {
-            await page.click("[data-proto-details] button", { timeout: 60_000 });
-            await page.waitForSelector("[data-mobile2-menu-body]", { timeout: 60_000 });
-            /* The whole fold in one frame: the window grows to the page instead of scrolling it. */
-            const height = await page.evaluate(() => document.querySelector("main")!.scrollHeight);
-            await page.setViewportSize({ width, height: Math.max(viewport.height, height) });
-          }
-          if (state === "status") {
-            await page.click("[data-proto-status]", { timeout: 60_000 });
-            await page.waitForSelector("[data-proto-popover]", { timeout: 60_000 });
-          }
-          await page.waitForTimeout(250);
-          const reading = await page.evaluate((coarse) => {
-            const within = (rect: DOMRect, box: DOMRect, slack = 1) => rect.left >= box.left - slack && rect.right <= box.right + slack && rect.top >= box.top - slack && rect.bottom <= box.bottom + slack;
-            const screen = new DOMRect(0, 0, innerWidth, innerHeight);
-            const clipped: string[] = [];
-            const offscreen: string[] = [];
-            const cut: string[] = [];
-            const small: string[] = [];
-            const covered: string[] = [];
-            const texts: string[] = [];
-            const popover = document.querySelector("[data-proto-popover]");
-            for (const element of document.querySelectorAll<HTMLElement>("[data-proto-card], [data-proto-caption]")) {
-              const clippers: DOMRect[] = [];
-              for (let node = element.parentElement; node && node !== document.body; node = node.parentElement) {
-                const style = getComputedStyle(node);
-                if (style.overflowX !== "visible" || style.overflowY !== "visible") clippers.push(node.getBoundingClientRect());
-              }
-              const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-              while (walker.nextNode()) {
-                const node = walker.currentNode;
-                const text = node.textContent?.trim();
-                if (!text) continue;
-                const range = document.createRange();
-                range.selectNodeContents(node);
-                for (const rect of range.getClientRects()) {
-                  if (rect.width === 0 || rect.height === 0) continue;
-                  texts.push(text);
-                  if (!within(rect, screen)) offscreen.push(text);
-                  else if (clippers.some((box) => !within(rect, box))) clipped.push(text);
-                  /* The popover stands beside the words, never on them. */
-                  if (popover && !popover.contains(node)) {
-                    for (const x of [rect.left + 1, (rect.left + rect.right) / 2, rect.right - 1]) {
-                      const hit = document.elementFromPoint(x, (rect.top + rect.bottom) / 2);
-                      if (hit && popover.contains(hit)) covered.push(text);
-                    }
-                  }
-                }
-              }
-              /* No line ends in an ellipsis. */
-              for (const node of element.querySelectorAll<HTMLElement>(".truncate")) if (node.scrollWidth > node.clientWidth + 1) cut.push(node.textContent?.trim() ?? "");
-              /* Every control is reachable: 44 px under a finger, 24 under a pointer. */
-              for (const control of element.querySelectorAll<HTMLElement>("button")) {
-                const box = control.getBoundingClientRect();
-                if (box.width === 0 || box.height === 0) continue;
-                if (Math.min(box.width, box.height) < (coarse ? 44 : 24)) small.push(`${(control.textContent ?? control.getAttribute("aria-label") ?? "").trim()} ${Math.round(box.width)}×${Math.round(box.height)}`);
-              }
-            }
-            /* A paragraph never ends on a lone short word. */
-            const orphans: string[] = [];
-            for (const block of document.querySelectorAll<HTMLElement>("[data-proto-caption], [data-proto-card] :is(h1, p, li, dd)")) {
-              const words: Array<{ text: string; top: number }> = [];
-              const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
-              while (walker.nextNode()) {
-                const node = walker.currentNode;
-                for (const match of (node.textContent ?? "").matchAll(/\S+/g)) {
-                  const range = document.createRange();
-                  range.setStart(node, match.index!);
-                  range.setEnd(node, match.index! + match[0].length);
-                  const rect = range.getClientRects()[0];
-                  if (rect) words.push({ text: match[0], top: Math.round(rect.top) });
-                }
-              }
-              const lines = [...new Set(words.map((word) => word.top))];
-              if (lines.length < 2) continue;
-              const last = words.filter((word) => word.top === lines.at(-1));
-              const tail = last.map((word) => word.text).join(" ");
-              if (last.length === 1 && tail.length < 10 || last.length === 2 && tail.length < 11) orphans.push(`${tail} (${block.textContent?.trim().slice(0, 40)}…)`);
-            }
-            /* A file name in a sentence stays on one line. */
-            for (const name of document.querySelectorAll("[data-proto-name]")) if (name.getClientRects().length > 1) orphans.push(`${name.textContent} broken across lines`);
-            /* Both decision labels read against their own fill: 4.5:1 or more. */
-            const channel = (value: number) => { const c = value / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
-            const luminance = (css: string) => { const [r, g, b] = (css.match(/[\d.]+/g) ?? []).map(Number); return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b); };
-            const fill = (element: Element) => {
-              for (let node: Element | null = element; node; node = node.parentElement) {
-                const value = getComputedStyle(node).backgroundColor;
-                if (!/^rgba\(.*,\s*0\)$/.test(value) && value !== "transparent") return value;
-              }
-              return "rgb(255, 255, 255)";
-            };
-            const contrast: Record<string, number> = {};
-            for (const control of document.querySelectorAll("[data-proto-send], [data-proto-refuse]")) {
-              const [a, b] = [luminance(getComputedStyle(control).color), luminance(fill(control))].sort((x, y) => y - x);
-              contrast[(control.textContent ?? "").trim()] = Math.round(((a + 0.05) / (b + 0.05)) * 100) / 100;
-            }
-            const main = document.querySelector("main")!;
-            const card = document.querySelector("[data-proto-card]")!.getBoundingClientRect();
-            const caption = document.querySelector("[data-proto-caption]")!.getBoundingClientRect();
-            const popoverBox = popover?.getBoundingClientRect();
-            return {
-              texts, offscreen, clipped, cut, small, covered, orphans, contrast,
-              gap: Math.round(card.top - caption.bottom),
-              popoverInCard: popoverBox ? popoverBox.top >= card.top + 4 && popoverBox.bottom <= card.bottom - 4 && popoverBox.left >= card.left + 4 && popoverBox.right <= card.right - 4 : null,
-              /* The status dot and the Details chevron share one centre line on the right. */
-              dotOffChevron: (() => {
-                const dot = document.querySelector("[data-proto-status] > span")?.getBoundingClientRect();
-                const chevron = document.querySelector("[data-proto-details] button svg")?.getBoundingClientRect();
-                return dot && chevron ? Math.round(((dot.left + dot.right) / 2 - (chevron.left + chevron.right) / 2) * 10) / 10 : null;
-              })(),
-              detailsRow: document.querySelector("[data-proto-details] button")?.textContent?.trim() ?? "",
-              overflow: main.scrollWidth - main.clientWidth,
-              cardWidth: Math.round(card.width),
-              viewport: { width: innerWidth, height: innerHeight },
-              popover: popoverBox ? { top: Math.round(popoverBox.top), bottom: Math.round(popoverBox.bottom), left: Math.round(popoverBox.left), right: Math.round(popoverBox.right), text: popover!.textContent } : null,
-              detailsOpen: Boolean(document.querySelector("[data-mobile2-menu-body]")),
-              background: getComputedStyle(main).backgroundColor,
-            };
-          }, phone);
-          if (reading.offscreen.length) failures.push(`${name}: outside the window: ${reading.offscreen.join(" | ")}`);
-          if (reading.clipped.length) failures.push(`${name}: clipped: ${reading.clipped.join(" | ")}`);
-          if (reading.cut.length) failures.push(`${name}: ellipsis: ${reading.cut.join(" | ")}`);
-          if (reading.small.length) failures.push(`${name}: small controls: ${reading.small.join(" | ")}`);
-          if (reading.covered.length) failures.push(`${name}: the popover covers: ${reading.covered.join(" | ")}`);
-          if (reading.overflow > 1) failures.push(`${name}: sideways overflow ${reading.overflow}`);
-          if (state === "status" && !reading.popover) failures.push(`${name}: no popover`);
-          if (reading.popoverInCard === false) failures.push(`${name}: the popover crosses or touches the card's edge (${JSON.stringify(reading.popover)})`);
-          if (reading.dotOffChevron === null || Math.abs(reading.dotOffChevron) > 1) failures.push(`${name}: the status dot's centre is ${reading.dotOffChevron} px off the Details chevron's`);
-          if (reading.gap > 16) failures.push(`${name}: ${reading.gap} px of empty band between the caption and the card`);
-          if (/\d/.test(reading.detailsRow)) failures.push(`${name}: the Details row carries a number: ${reading.detailsRow}`);
-          if (reading.orphans.length) failures.push(`${name}: a line ends on a lone word: ${reading.orphans.join(" | ")}`);
-          for (const [label, ratio] of Object.entries(reading.contrast)) if (ratio < 4.5) failures.push(`${name}: «${label}» reads at ${ratio}:1`);
-          if (state === "details" && !reading.detailsOpen) failures.push(`${name}: the fold did not open`);
-          if (state === "pending" && reading.detailsOpen) failures.push(`${name}: the fold opened by itself`);
-          if (reading.background === "rgba(0, 0, 0, 0)") failures.push(`${name}: transparent page`);
-          /* A Ukrainian frame says everything in Ukrainian: a Latin word outside the names and code tokens is a silent English fallback. */
-          const latin = lang === "uk"
-            ? reading.texts.flatMap((text) => text.split(/[\s·,;:()?!«»"]+/)).filter((word) => /^[A-Za-z][A-Za-z-]*$/.test(word) && !LATIN_ALLOWED.test(word))
-            : [];
-          if (latin.length) failures.push(`${name}: Latin words in a Ukrainian frame: ${[...new Set(latin)].join(", ")}`);
-          if (pageErrors.length) failures.push(`${name}: page errors: ${pageErrors.join(" | ")}`);
-          await page.screenshot({ path: path.join(out, `${name}.png`) });
-          readings.push({ frame: name, variant, width, lang, theme, state, firstScreen, ...reading, texts: undefined, pageErrors });
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); served.stop(); }
-    for (const [key, texts] of headings) if (texts.size < 3 && !only.length) failures.push(`${key}: two variants read the same: ${[...texts].join(" | ")}`);
-    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ frames: readings, failures }, null, 2) + "\n");
-    expect(failures).toEqual([]);
-  }, 600_000);
-});
-
-
 describe("message document links", () => {
   browserTest("evidence HTML opens a sandboxed report only after a message link is activated", async () => {
     const { NextRequest } = await import("next/server");
@@ -8270,24 +7665,67 @@ describe("message document links", () => {
 
 
 describe("dictation recovery status", () => {
-  browserTest("the missing tail and buffer stop remain readable with the draft", async () => {
+  /* P0, 2026-12-19: a dropped connection erased the dictated words and kept no audio while the
+     notice claimed the text was in the draft. Each outcome now says exactly what is kept; a
+     recording whose transcription failed is offered again from this browser's storage, as a
+     reload finds it, and the retry replaces the kept words with the transcription. */
+  browserTest("lost words keep the shown text and the audio, retry replaces them, and every outcome says what is kept", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "dictation-status");
     fs.mkdirSync(out, { recursive: true });
     const served = await serveEvidenceFixture(out, FIXTURE);
     const sockets = ownedBrowserSocketEnvironment();
     let browser: Browser | null = null;
+    const draft = "Confirmed opening words remain in the draft.";
+    const shown = { en: "and these words were on screen when the connection dropped", uk: "а ці слова були на екрані, коли зʼєднання обірвалось" };
+    const recovered = { en: "and these words came back from the saved audio.", uk: "а ці слова повернулись зі збереженого аудіо." };
     try {
       browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [320, 1280]) for (const issue of ["tail", "buffer"] as const) {
+      const issues = ["stored", "retried", "unsaved", "buffer", "reconnecting", "recognizing", "offline"] as const;
+      const lost = (lang: "en" | "uk", saved: boolean) => [translate(lang, "dictation.notRecognized", { seconds: 14 }), translate(lang, "dictation.shownKept"),
+        translate(lang, saved ? "dictation.audioSaved" : "dictation.audioNotSaved")].join(" ");
+      const text = (lang: "en" | "uk", issue: typeof issues[number]) => issue === "stored" || issue === "retried" ? lost(lang, true)
+        : issue === "unsaved" ? lost(lang, false) : issue === "buffer" ? translate(lang, "dictation.bufferLimit")
+          : issue === "recognizing" ? translate(lang, "mic.recognizing")
+          : issue === "offline" ? translate(lang, "mic.offline") : translate(lang, "mic.reconnecting");
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [320, 390, 800, 1280]) for (const issue of issues) {
         const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=dictation-status&lang=${lang}&issue=${issue}`, { width, height: 844 }, theme, lang);
         try {
-          const message = page.getByText(translate(lang, issue === "tail" ? "dictation.tailMissing" : "dictation.bufferLimit"), { exact: true });
+          const message = page.getByText(text(lang, issue), { exact: true });
           await message.waitFor();
-          expect(await page.locator("textarea").inputValue()).toBe("Confirmed opening words remain in the draft.");
+          const field = page.locator("textarea");
+          if (issue === "recognizing" || issue === "reconnecting" || issue === "offline") {
+            // Recording continues: the stop control and its running timer stay beside the notice, inside the row.
+            const chip = page.locator(`[data-mic-${issue}]`);
+            expect(await chip.getAttribute("aria-label")).toBe(translate(lang, "mic.stopRecognize"));
+            expect(await chip.innerText()).toContain("1:13");
+            if (issue === "offline") expect(await chip.getAttribute("title")).toBe(translate(lang, "dictation.offline"));
+            const row = await chip.boundingBox(); expect(row).not.toBeNull();
+            expect(row!.x).toBeGreaterThanOrEqual(0); expect(row!.x + row!.width).toBeLessThanOrEqual(width);
+          }
+          const retry = page.getByRole("button", { name: translate(lang, "dictation.retry"), exact: true });
+          // A notice that says the shown words stay in the field is true: they are there.
+          if (issue === "unsaved") expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
+          if (issue === "stored" || issue === "retried") {
+            // The words that were on screen are in the field, and the retry sits beside the notice.
+            expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
+            const box = await retry.boundingBox(); expect(box).not.toBeNull();
+            expect(box!.x).toBeGreaterThanOrEqual(0); expect(box!.x + box!.width).toBeLessThanOrEqual(width);
+            expect(box!.y + box!.height).toBeLessThanOrEqual(844);
+            expect(box!.height).toBeGreaterThanOrEqual(width < 640 ? 44 : 32);
+          } else {
+            expect(await retry.count()).toBe(0);
+            if (issue !== "unsaved") expect(await field.inputValue()).toBe(draft);
+          }
           const bounds = await message.boundingBox(); expect(bounds).not.toBeNull();
           expect(bounds!.y).toBeGreaterThanOrEqual(0); expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(844);
           expect(await message.evaluate(element => element.scrollHeight <= element.clientHeight)).toBe(true);
           expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+          if (issue === "retried") {
+            await retry.click();
+            await page.waitForFunction(() => !document.querySelector("[data-testid='dictation-stored']"));
+            // The transcription replaces the kept words in place; nothing is doubled and the notice is gone.
+            expect(await field.inputValue()).toBe(`${draft} ${recovered[lang]}`);
+          }
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-${issue}.png`), fullPage: true });
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
@@ -8744,3 +8182,480 @@ describe("attached pictures on the phone", () => {
     expect(failures).toEqual([]);
   }, 900_000);
 });
+
+describe("operator delivery evidence", () => {
+  browserTest("each message shows its own evidence across reload and an explicit late check", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "operator-delivery");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(path.join(process.env.TMPDIR!, "delivery-browser"), FIXTURE);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const measurements = [];
+    try {
+      for (const width of [390, 768, 1280]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        const { page, context, pageErrors } = await openFixture(browser, `${served.base}?case=operator-delivery&lang=${lang}`,
+          { width, height: 844 }, theme, lang, "reduce", width === 390);
+        try {
+          const labels = lang === "en" ? ["Accepted", "Delivered", "Delivery unconfirmed", "Not delivered"]
+            : ["Прийнято", "Доставлено", "Доставку не підтверджено", "Не доставлено"];
+          const ready = async () => {
+            await page.locator("[data-operator-delivery=lost]").waitFor({ timeout: 5000 });
+            expect(await page.locator("[data-outbox-status]").allTextContents()).toEqual(labels);
+          };
+          await ready();
+          await page.reload();
+          await ready();
+          const reading = await page.evaluate(() => {
+            /* The indicators: a delivered message has none. */
+            const rows = [...document.querySelectorAll<HTMLElement>("[data-operator-delivery]")].filter((row) => row.querySelector(":scope > button"));
+            function luminance(color: string) {
+              const ctx = document.createElement("canvas").getContext("2d")!;
+              ctx.fillStyle = color;
+              ctx.fillRect(0, 0, 1, 1);
+              return Array.from(ctx.getImageData(0, 0, 1, 1).data.slice(0, 3)).reduce((sum, channel, index) => {
+                const c = channel / 255;
+                return sum + [0.2126, 0.7152, 0.0722][index]! * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+              }, 0);
+            }
+            const bg = luminance(getComputedStyle(document.querySelector("main")!).backgroundColor);
+            return rows.map((row, i) => {
+              const box = row.getBoundingClientRect();
+              const fg = luminance(getComputedStyle(row).color);
+              const target = row.querySelector("button")?.getBoundingClientRect();
+              return { top: box.top, bottom: box.bottom, clipped: box.left < 0 || box.right > innerWidth || row.scrollWidth > row.clientWidth,
+                overlap: i > 0 && rows[i - 1]!.getBoundingClientRect().bottom > box.top,
+                contrast: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05), target: target && Math.min(target.width, target.height) };
+            });
+          });
+          measurements.push({ width, theme, lang, reading });
+          await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}.png`) });
+          expect(reading.every(row => row.top >= 0 && row.bottom <= 844 && !row.clipped && !row.overlap && row.contrast >= 4.5)).toBe(true);
+          expect(reading).toHaveLength(3);
+          for (const row of reading) expect(row.target).toBeGreaterThanOrEqual(width === 390 ? 44 : 24);
+          /* Waiting, unconfirmed and failed carry the indicator; the delivered
+             message is drawn like every delivered row, its copy beside it. */
+          const triggers = page.locator("[data-user-bubble] [data-operator-delivery] > button");
+          expect(await triggers.count()).toBe(3);
+          const deliveredLook = () => page.evaluate(() => [...document.querySelectorAll("[data-operator-delivery=confirmed]")].map((marker) => {
+            const row = marker.closest("[data-message-row-root]")!;
+            return { indicator: Boolean(row.querySelector("[data-operator-delivery] > button")),
+              copy: [...row.querySelectorAll("button")].some((button) => !button.closest("[data-user-bubble]")) };
+          }));
+          expect(await deliveredLook()).toEqual([{ indicator: false, copy: true }]);
+          expect(await page.locator("[data-message-menu]:visible").count()).toBe(0);
+          /* The proven failure offers its one retry in its menu (the sheet on a phone). */
+          await page.locator("[data-operator-delivery=lost] > button").click();
+          expect(await page.locator("[data-message-menu]:visible [data-outbox-operation-retry]").count()).toBe(1);
+          await page.keyboard.press("Escape");
+          await page.locator("[data-message-menu]:visible").waitFor({ state: "hidden", timeout: 3000 });
+          expect(await page.locator("[data-message-menu]:visible").count()).toBe(0);
+          const openPanel = page.locator("[data-message-menu]:visible");
+          await page.locator("[data-operator-delivery=accepted] > button").click();
+          await page.locator("[data-outbox-interrupt=item-0]").waitFor({ timeout: 3000 });
+          await page.waitForTimeout(100);
+          /* The desktop menu stands at its indicator and over no letter of any
+             message, nor over another bubble. */
+          const menuReading = await page.evaluate(() => {
+            const overlay = document.querySelector<HTMLElement>("[data-message-menu][popover]:popover-open");
+            if (!overlay) return null;
+            const cover = overlay.getBoundingClientRect();
+            const at = overlay.parentElement!.querySelector(":scope > button")!.getBoundingClientRect();
+            const overlap = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+            const covered: string[] = [];
+            const words = document.createTreeWalker(document.querySelector("main")!, NodeFilter.SHOW_TEXT);
+            for (let node = words.nextNode(); node; node = words.nextNode()) {
+              if (!(node.textContent ?? "").trim() || overlay.contains(node) || node.parentElement?.closest(".sr-only")) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              if ([...range.getClientRects()].some((box) => box.width > 0 && overlap(box, cover))) covered.push((node.textContent ?? "").trim().slice(0, 40));
+            }
+            for (const bubble of document.querySelectorAll("[data-user-bubble]"))
+              if (overlap(bubble.getBoundingClientRect(), cover)) covered.push(`bubble «${(bubble.textContent ?? "").trim().slice(0, 40)}»`);
+            const dx = Math.max(0, at.left - cover.right, cover.left - at.right);
+            const dy = Math.max(0, at.top - cover.bottom, cover.top - at.bottom);
+            return { menu: [cover.left, cover.top, cover.right, cover.bottom].map(Math.round), indicator: [at.left, at.top, at.right, at.bottom].map(Math.round),
+              distance: Math.round(Math.hypot(dx, dy) * 10) / 10, covered,
+              inView: cover.left >= 0 && cover.top >= 0 && cover.right <= innerWidth && cover.bottom <= innerHeight };
+          });
+          measurements.push({ width, theme, lang, menu: menuReading });
+          await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-menu.png`) });
+          if (width > 390) {
+            expect(menuReading).not.toBeNull();
+            expect({ width, theme, lang, covered: menuReading!.covered, inView: menuReading!.inView }).toEqual({ width, theme, lang, covered: [], inView: true });
+            expect(menuReading!.distance).toBeLessThanOrEqual(8);
+          }
+          await page.locator("[data-outbox-interrupt=item-0]").click();
+          await page.locator("[data-interrupted=item-0]").waitFor({ state: "attached", timeout: 5000 });
+          await page.locator("[data-outbox-interrupt]").waitFor({ state: "detached", timeout: 5000 });
+          expect(await openPanel.count()).toBe(0);
+          /* Released and confirmed, it reads like the other delivered message. */
+          await page.locator("[data-operator-delivery=accepted]").waitFor({ state: "detached", timeout: 5000 });
+          expect(await deliveredLook()).toEqual([{ indicator: false, copy: true }, { indicator: false, copy: true }]);
+          await page.locator("[data-operator-delivery=unknown] > button").click();
+          await page.locator("[data-outbox-check]").click();
+          await page.locator("[data-delivery-evidence]").filter({ hasText: "Codex" }).waitFor({ state: "attached", timeout: 5000 });
+          expect(await page.locator("[data-method=GET]").count()).toBe(1);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "measurements.json"), JSON.stringify(measurements));
+      await browser.close(); sockets.close(); served.stop();
+    }
+  }, 180_000);
+});
+
+describe("an acknowledged unconfirmed delivery leaves the composer chip", () => {
+  /*
+   * The `unconfirmed-acknowledged` fixture: the production composer bar and
+   * receipt list over two sends whose fate nobody confirmed, behind the
+   * «Unconfirmed: 2» chip in the pane's own slot. First a Discard whose repeats
+   * were refused: the row says so in its own sentence and keeps Discard. Then
+   * the settlement record's acknowledgement for one operation, then for the
+   * other: the chip counts one, then is gone. Readings go to
+   * `evidence/unconfirmed-acknowledged/frames.json`; frames to
+   * `$LLV_EVIDENCE_DIR/unconfirmed-acknowledged/` (or `.artifacts/`), which is
+   * not committed.
+   */
+  const VIEWPORTS = [
+    { name: "desktop-1440", width: 1440, height: 900, touch: false },
+    { name: "phone-390", width: 390, height: 844, touch: true },
+  ] as const;
+
+  browserTest("before, with a refused Discard, and after each acknowledgement, en and uk, light and dark", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "unconfirmed-acknowledged");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(out, FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    try {
+      for (const viewport of VIEWPORTS) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=unconfirmed-acknowledged&lang=${lang}`,
+          { width: viewport.width, height: viewport.height }, scheme, lang, "reduce", viewport.touch);
+        const key = `${viewport.name}-${lang}-${scheme}`;
+        try {
+          await page.locator("[data-receipts-chip]").waitFor();
+          await page.evaluate(() => document.fonts.ready);
+          const read = () => page.evaluate(() => {
+            const chip = document.querySelector<HTMLElement>("[data-receipts-chip]");
+            const failed = document.querySelector<HTMLElement>("[data-receipt-discard-failed]");
+            const card = failed?.closest("[data-delivery-check-card]") ?? null;
+            const discard = card?.querySelector<HTMLButtonElement>("[data-receipt-discard]") ?? null;
+            const inView = (element: Element | null) => {
+              if (!element) return null;
+              const box = element.getBoundingClientRect();
+              return box.width > 0 && box.height > 0 && box.left >= -0.5 && box.right <= innerWidth + 0.5
+                && box.top >= -0.5 && box.bottom <= innerHeight + 0.5;
+            };
+            return {
+              chip: chip ? chip.textContent?.trim() ?? "" : null,
+              chipLabel: chip?.getAttribute("aria-label") ?? null,
+              cards: document.querySelectorAll("[data-delivery-check-card]").length,
+              failedText: failed?.textContent?.trim() ?? null,
+              failedRole: failed?.getAttribute("role") ?? null,
+              failedColor: failed ? getComputedStyle(failed).color : null,
+              failedInView: inView(failed),
+              discardEnabled: discard ? !discard.disabled : null,
+              discardInView: inView(discard),
+              overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+            };
+          });
+          const before = await read();
+          await page.screenshot({ path: path.join(out, `${key}-1-before.png`) });
+          await page.locator("[data-receipts-chip]").click();
+          await page.evaluate(() => (document.querySelector("[data-fail-discard]") as HTMLButtonElement).click());
+          await page.locator("[data-receipt-discard-failed]").waitFor();
+          const failed = await read();
+          await page.screenshot({ path: path.join(out, `${key}-2-discard-failed.png`) });
+          await page.evaluate(() => (document.querySelector("[data-acknowledge]") as HTMLButtonElement).click());
+          await page.waitForSelector("[data-evidence-case][data-acknowledged='1']");
+          const one = await read();
+          await page.screenshot({ path: path.join(out, `${key}-3-one-acknowledged.png`) });
+          await page.evaluate(() => (document.querySelector("[data-acknowledge]") as HTMLButtonElement).click());
+          await page.waitForSelector("[data-evidence-case][data-acknowledged='2']");
+          await page.waitForFunction(() => !document.querySelector("[data-runtime-receipt-stack]"));
+          const after = await read();
+          await page.screenshot({ path: path.join(out, `${key}-4-after.png`) });
+          readings[key] = { before, failed, one, after };
+
+          expect(pageErrors).toEqual([]);
+          expect(before.chip).toContain(translate(lang, "runtime.receipt.chipUnconfirmed", { count: 2 }));
+          expect(before.overflowX).toBe(0);
+          expect(failed.failedText).toBe(translate(lang, "composer.deliveryDiscardFailed"));
+          expect(failed.failedRole).toBe("alert");
+          expect(failed.discardEnabled).toBe(true);
+          expect(failed.failedInView).toBe(true);
+          expect(failed.discardInView).toBe(true);
+          expect(failed.overflowX).toBe(0);
+          /* The first acknowledgement takes the row with the refused Discard. */
+          expect(one.failedText).toBeNull();
+          expect(one.cards).toBe(1);
+          expect(after.chip).toBeNull();
+          expect(after.cards).toBe(0);
+          expect(after.overflowX).toBe(0);
+        } finally { await context.close(); }
+      }
+      const file = "evidence/unconfirmed-acknowledged/frames.json";
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); served.stop(); }
+  }, 300_000);
+});
+
+describe("unconfirmed and waiting messages: the indicator in the bubble, its menu and the counter", () => {
+  /*
+   * The `unconfirmed-delivery` fixture (variant 1, chosen 2026-12-19): history
+   * rows, one message waiting for the current turn, the unconfirmed messages
+   * painted by `UnconfirmedMessageRows`, and the production composer bar with
+   * the counter beside the own-message navigator. Nine states at a 390 px
+   * phone with touch, a 768 px tablet and desktops of 1280 and 1440 px, uk and
+   * en, light and dark: one waiting, one unconfirmed, three with the counter, the newest
+   * message's menu (the sheet on a phone), the counter pressed, after the
+   * interrupt, after the retry's check, after a discard, and one message longer than its
+   * receipt's summary. Every message still on its way shows all its words and
+   * says its state in words beside its time. Frames and
+   * `readings.json` go to `$LLV_EVIDENCE_DIR/unconfirmed-delivery`, never
+   * into the tree.
+   */
+  const DEVICES = [
+    { name: "phone-390", width: 390, height: 844, touch: true },
+    { name: "tablet-768", width: 768, height: 900, touch: false },
+    { name: "desktop-1280", width: 1280, height: 800, touch: false },
+    { name: "desktop-1440", width: 1440, height: 900, touch: false },
+  ] as const;
+  const STATES = ["waiting", "one", "three", "menu", "counter", "interrupt", "retry", "discard", "cut"] as const;
+  const MENU = "[data-message-menu]";
+
+  browserTest("waiting, one and three unconfirmed, menu and sheet, counter, after interrupt, retry check and discard", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? path.join(process.env.TMPDIR ?? os.tmpdir(), "evidence"), "unconfirmed-delivery");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "unconfirmed-browser"), FIXTURE);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const device of DEVICES) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        for (const [index, state] of STATES.entries()) {
+          const name = `${lang}-${device.name}-${theme}-${index + 1}-${state}`;
+          const count = state === "waiting" || state === "interrupt" ? 0 : state === "one" || state === "cut" ? 1 : 3;
+          const { context, page, pageErrors } = await openFixture(browser,
+            `${served.base}?case=unconfirmed-delivery&lang=${lang}&count=${count}${state === "counter" ? "&long=1" : state === "cut" ? "&cut=1" : ""}`,
+            { width: device.width, height: device.height }, theme, lang, "reduce", device.touch);
+          const fail = (why: string) => failures.push(`${name}: ${why}`);
+          try {
+            const phone = device.width < 640;
+            await page.locator("[data-operator-delivery] [data-waiting-turn]").waitFor({ timeout: 180_000 });
+            if (count) await page.locator("[data-unconfirmed-counter]").waitFor({ timeout: 10_000 });
+            await page.evaluate(() => document.fonts.ready);
+            const open = page.locator(`${MENU}:visible`);
+            const choose = async (id: string, attr: string) => {
+              await page.locator(`[data-unconfirmed-indicator='${id}']`).click();
+              await page.locator(`[${attr}='${id}']`).click();
+              await page.waitForFunction((target) => !document.querySelector(`[data-unconfirmed-message='${target}']`), id);
+            };
+            if (state === "menu") {
+              await page.locator("[data-unconfirmed-indicator='unconfirmed-m3']").click();
+              await open.waitFor();
+            } else if (state === "counter") {
+              /* The reader has scrolled away: the counter brings the oldest
+                 message back, and its own scroll must not close the menu. */
+              await page.evaluate(() => { document.querySelector("[data-log-feed-scroller]")!.scrollTop = 0; });
+              await page.waitForTimeout(100);
+              await page.locator("[data-unconfirmed-counter]").click();
+              await page.waitForTimeout(500);
+              await page.locator(`${MENU}[data-message-menu-for='unconfirmed-m1-key']`).waitFor({ state: "visible" });
+            } else if (state === "interrupt") {
+              await page.locator("[data-waiting-turn]").click();
+              await page.locator("[data-outbox-interrupt]").click();
+              await page.locator("[data-operator-delivery=confirmed]").waitFor({ timeout: 10_000 });
+            } else if (state === "cut") {
+              /* The whole text arrives after the first paint; the reading is taken at the feed's end. */
+              await page.waitForFunction(() => !document.querySelector("[data-unconfirmed-message] [data-user-bubble]")?.textContent?.includes("…"));
+              await page.evaluate(() => { const feed = document.querySelector("[data-log-feed-scroller]")!; feed.scrollTop = feed.scrollHeight; });
+            } else if (state === "retry") {
+              await choose("unconfirmed-m2", "data-unconfirmed-retry");
+            } else if (state === "discard") {
+              await choose("unconfirmed-m3", "data-unconfirmed-discard");
+            }
+            await page.waitForTimeout(200);
+            const reading = await page.evaluate(({ menu }) => {
+              const visible = (element: Element) => {
+                const box = element.getBoundingClientRect();
+                const style = getComputedStyle(element);
+                return box.width > 0 && box.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+              };
+              const inView = (box: DOMRect) => box.left >= -0.5 && box.top >= -0.5 && box.right <= innerWidth + 0.5 && box.bottom <= innerHeight + 0.5;
+              const overlap = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+              const latin: string[] = [];
+              const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+              for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                const text = node.textContent ?? "";
+                if (!/[A-Za-z]/.test(text.replace(/\b(Claude|Codex)\b/g, "")) || !node.parentElement || !visible(node.parentElement)) continue;
+                if (node.parentElement.closest("script, style, .sr-only")) continue;
+                latin.push(text.trim());
+              }
+              const overlays = [...document.querySelectorAll(menu)].filter(visible);
+              const controls = [...document.querySelectorAll("[data-unconfirmed-counter], [data-operator-delivery] > button, [data-own-steps] button")]
+                .concat(overlays.flatMap((overlay) => [...overlay.querySelectorAll("[role=menuitem]")]))
+                .filter(visible)
+                .filter((element) => !overlays.length || overlays.some((overlay) => overlay.contains(element)))
+                .map((element) => {
+                  const box = element.getBoundingClientRect();
+                  const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+                  return { what: [...element.attributes].filter((attr) => attr.name.startsWith("data-")).map((attr) => attr.name).join(" ") || (element.textContent ?? "").trim(),
+                    width: Math.round(box.width), height: Math.round(box.height), inView: inView(box), reached: Boolean(hit && element.contains(hit)) };
+                });
+              /* The desktop menu stands over no words outside itself. */
+              const covers = overlays.filter((overlay) => overlay.hasAttribute("popover")).flatMap((overlay) => {
+                const cover = overlay.getBoundingClientRect();
+                const hidden: string[] = [];
+                const words = document.createTreeWalker(document.querySelector("[data-evidence-case]")!, NodeFilter.SHOW_TEXT);
+                for (let node = words.nextNode(); node; node = words.nextNode()) {
+                  if (!(node.textContent ?? "").trim() || overlay.contains(node) || node.parentElement?.closest(".sr-only")) continue;
+                  const range = document.createRange();
+                  range.selectNodeContents(node);
+                  if ([...range.getClientRects()].some((box) => box.width > 0 && overlap(box, cover))) hidden.push((node.textContent ?? "").trim().slice(0, 40));
+                }
+                /* Nor over another message's bubble. */
+                for (const bubble of document.querySelectorAll("[data-user-bubble]"))
+                  if (overlap(bubble.getBoundingClientRect(), cover)) hidden.push(`bubble «${(bubble.textContent ?? "").trim().slice(0, 40)}»`);
+                return hidden;
+              });
+              /* The desktop menu stands at the indicator that opened it. */
+              const anchors = overlays.filter((overlay) => overlay.hasAttribute("popover")).map((overlay) => {
+                const menuBox = overlay.getBoundingClientRect();
+                const at = overlay.parentElement!.querySelector(":scope > button")!.getBoundingClientRect();
+                const dx = Math.max(0, at.left - menuBox.right, menuBox.left - at.right);
+                const dy = Math.max(0, at.top - menuBox.bottom, menuBox.top - at.bottom);
+                return { menu: [menuBox.left, menuBox.top, menuBox.right, menuBox.bottom].map(Math.round),
+                  indicator: [at.left, at.top, at.right, at.bottom].map(Math.round), distance: Math.round(Math.hypot(dx, dy) * 10) / 10 };
+              });
+              /* Every delivered own message: no indicator, the copy control outside the bubble. */
+              const delivered = [...document.querySelectorAll<HTMLElement>("[data-own-message]")]
+                .filter((row) => !row.hasAttribute("data-unconfirmed-message")
+                  && !row.querySelector("[data-operator-delivery]:not([data-operator-delivery=confirmed])"))
+                .map((row) => ({ text: (() => {
+                  /* The words drawn, without what only a screen reader hears. */
+                  const words = row.querySelector("[data-user-bubble]")?.cloneNode(true) as HTMLElement | undefined;
+                  words?.querySelectorAll(".sr-only").forEach((node) => node.remove());
+                  return (words?.textContent ?? "").trim().slice(0, 60);
+                })(),
+                  indicator: Boolean(row.querySelector("[data-operator-delivery] > button")),
+                  copy: [...row.querySelectorAll("button")].some((button) => !button.closest("[data-user-bubble]") && visible(button)) }));
+              const probe = document.createElement("span");
+              probe.className = "text-danger";
+              document.body.append(probe);
+              const danger = getComputedStyle(probe).color;
+              probe.remove();
+              const items = overlays.flatMap((overlay) => [...overlay.querySelectorAll<HTMLElement>("[role=menuitem]")]).map((item) => {
+                const words = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
+                let label: Text | null = null;
+                for (let node = words.nextNode(); node && !label; node = words.nextNode()) if ((node.textContent ?? "").trim()) label = node as Text;
+                return { text: (label?.textContent ?? "").trim(), danger: label?.parentElement ? getComputedStyle(label.parentElement).color === danger : false };
+              });
+              /* What stands at the foot of each message still on its way. */
+              const lines = [...document.querySelectorAll<HTMLElement>("[data-operator-delivery] > button")].map((button) => {
+                const line = button.querySelector<HTMLElement>("[data-delivery-line]");
+                return { words: (line?.textContent ?? "").trim(), time: line?.querySelector("time")?.textContent ?? "",
+                  glyphs: button.querySelectorAll("svg").length, cut: line ? line.scrollWidth > line.clientWidth + 1 && getComputedStyle(line).overflow !== "visible" : true };
+              });
+              const counter = document.querySelector("[data-unconfirmed-counter]");
+              const steps = document.querySelector("[data-own-steps]");
+              const root = document.getElementById("root")!;
+              return {
+                latin, controls, covers, anchors, delivered, items, lines,
+                owedText: [...document.querySelectorAll("[data-unconfirmed-message] [data-user-bubble]")].map((bubble) => {
+                  const words = bubble.cloneNode(true) as HTMLElement;
+                  words.querySelectorAll("[data-operator-delivery]").forEach((node) => node.remove());
+                  return (words.textContent ?? "").trim();
+                }),
+                overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                unconfirmed: [...document.querySelectorAll("[data-unconfirmed-message]")].map((row) => row.getAttribute("data-unconfirmed-message")),
+                history: [...document.querySelectorAll("[data-feed-key^='history-'] [data-user-bubble]")].map((bubble) => (bubble.textContent ?? "").trim()),
+                waiting: document.querySelector("[data-feed-key='msg:waiting'] [data-operator-delivery]")?.getAttribute("data-operator-delivery") ?? null,
+                indicatorsInBubbles: [...document.querySelectorAll("[data-operator-delivery]")].every((row) => row.closest("[data-user-bubble]")),
+                counter: counter ? { text: (counter.textContent ?? "").trim(), label: counter.getAttribute("aria-label"),
+                  besideSteps: Boolean(steps && counter.parentElement === steps.parentElement) } : null,
+                tray: document.querySelectorAll("[data-runtime-receipt-stack], [data-delivery-check-card], [data-receipts-chip]").length,
+                excerpt: [...document.querySelectorAll("[data-message-excerpt]")].filter(visible).map((node) => node.textContent)[0] ?? null,
+                menuFor: overlays.map((overlay) => overlay.getAttribute("data-message-menu-for")),
+                inDocumentRoot: overlays.every((overlay) => overlay.hasAttribute("popover") || !overlay.closest("[data-evidence-case]")),
+                overlaysInView: overlays.every((overlay) => inView(overlay.getBoundingClientRect())),
+                counts: { interrupts: root.dataset.interrupts ?? "{}", retries: root.dataset.retries ?? "{}", resends: root.dataset.resends ?? "{}", discards: root.dataset.discards ?? "{}" },
+              };
+            }, { menu: MENU });
+            readings[name] = reading;
+            await page.screenshot({ path: path.join(out, `${name}.png`) });
+            if (pageErrors.length) fail(`page errors ${JSON.stringify(pageErrors)}`);
+            if (reading.overflowX) fail(`page scrolls sideways by ${reading.overflowX}px`);
+            if (lang === "uk" && reading.latin.length) fail(`visible text not in Ukrainian: ${JSON.stringify(reading.latin)}`);
+            if (reading.tray) fail(`the list above the composer is drawn (${reading.tray} parts)`);
+            if (!reading.indicatorsInBubbles) fail("an indicator stands outside its bubble");
+            const owed = state === "one" || state === "cut" ? ["unconfirmed-m1"] : state === "retry" ? ["unconfirmed-m1", "unconfirmed-m3"]
+              : state === "discard" ? ["unconfirmed-m1", "unconfirmed-m2"] : count ? ["unconfirmed-m1", "unconfirmed-m2", "unconfirmed-m3"] : [];
+            if (JSON.stringify(reading.unconfirmed) !== JSON.stringify(owed)) fail(`unconfirmed rows ${JSON.stringify(reading.unconfirmed)}, expected ${JSON.stringify(owed)}`);
+            if (owed.length) {
+              if (reading.counter?.text !== String(owed.length)) fail(`counter reads «${reading.counter?.text}», expected ${owed.length}`);
+              if (reading.counter?.label !== translate(lang, "composer.unconfirmed.counterAria", { count: owed.length })) fail(`counter is named «${reading.counter?.label}»`);
+              if (!reading.counter?.besideSteps) fail("the counter is not beside the own-message navigator");
+            } else if (reading.counter) fail("a counter is drawn with nothing to count");
+            for (const line of reading.lines) if (!/\d/.test(line.time) || line.words.length < line.time.length + 8 || line.glyphs || line.cut) fail(`a message's state is not said in words: ${JSON.stringify(line)}`);
+            if (reading.lines.length !== owed.length + (state === "interrupt" ? 0 : 1)) fail(`${reading.lines.length} status lines are drawn`);
+            const owedWord = translate(lang, "composer.deliveryCheckEnded");
+            if (reading.lines.filter((line) => line.words === `${line.time} · ${owedWord}`).length !== owed.length) fail(`status lines ${JSON.stringify(reading.lines)}`);
+            if (state === "cut" && (reading.owedText[0]!.length <= 240 || reading.owedText[0]!.endsWith("…"))) fail(`the long message reads «${reading.owedText[0]}»`);
+            if (reading.waiting !== (state === "interrupt" ? "confirmed" : "accepted")) fail(`the waiting message reads ${reading.waiting}`);
+            const counts = Object.fromEntries(Object.entries(reading.counts).map(([key, value]) => [key, JSON.parse(value) as Record<string, number>]));
+            if (Object.keys(counts.resends!).length) fail(`a resend skipped the original-key check: ${JSON.stringify(counts.resends)}`);
+            const expectCounts = { interrupts: state === "interrupt" ? { "waiting-key": 1 } : {}, retries: state === "retry" ? { "unconfirmed-m2": 1 } : {},
+              discards: state === "discard" ? { "unconfirmed-m3": 1 } : {} };
+            for (const [key, value] of Object.entries(expectCounts)) if (JSON.stringify(counts[key]) !== JSON.stringify(value)) fail(`${key} ${JSON.stringify(counts[key])}, expected ${JSON.stringify(value)}`);
+            const retried = UNCONFIRMED_TEXT[lang][1];
+            if (state === "retry" && reading.history.filter((text) => text === retried).length !== 1) fail(`after the retry the history reads ${JSON.stringify(reading.history)}`);
+            if (!reading.overlaysInView) fail("a menu leaves the window");
+            if (!reading.inDocumentRoot) fail("the phone sheet is drawn inside the feed");
+            for (const what of reading.covers) fail(`the menu covers «${what}»`);
+            for (const anchor of reading.anchors) if (anchor.distance > 8) fail(`the menu stands ${anchor.distance}px from its indicator: ${JSON.stringify(anchor)}`);
+            for (const row of reading.delivered) if (row.indicator || !row.copy) fail(`delivered «${row.text}» is drawn apart: ${JSON.stringify(row)}`);
+            if (state === "interrupt" && !reading.delivered.some((row) => row.text === UNCONFIRMED_WAITING[lang])) fail("the released message is not drawn as delivered");
+            const opened = state === "menu" ? "unconfirmed-m3-key" : state === "counter" ? "unconfirmed-m1-key" : null;
+            if (opened) {
+              if (JSON.stringify(reading.menuFor) !== JSON.stringify([opened])) fail(`open menus ${JSON.stringify(reading.menuFor)}, expected ${opened}`);
+              const labels = reading.items.map((item) => item.text);
+              const expected = [translate(lang, "runtime.receipt.retry"), translate(lang, "runtime.receipt.discard"), translate(lang, "common.copy")];
+              if (JSON.stringify(labels) !== JSON.stringify(expected)) fail(`menu items ${JSON.stringify(labels)}, expected ${JSON.stringify(expected)}`);
+              if (!reading.items[1]?.danger || reading.items[0]?.danger || reading.items[2]?.danger) fail(`only Discard is red: ${JSON.stringify(reading.items)}`);
+              const first = UNCONFIRMED_TEXT[lang][opened === "unconfirmed-m3-key" ? 2 : 0];
+              if (phone && reading.excerpt !== first) fail(`the sheet pins «${reading.excerpt}», expected the message's first line`);
+            } else if (reading.menuFor.length) fail(`opened without a press: ${JSON.stringify(reading.menuFor)}`);
+            for (const control of reading.controls) {
+              if (!control.inView) continue;
+              if (phone && (control.width < 44 || control.height < 44)) fail(`${control.what} is ${control.width}x${control.height}, under 44x44`);
+              if (!control.reached) fail(`${control.what} is covered where it is pressed`);
+            }
+          } finally { await context.close(); }
+        }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+      await browser.close(); sockets.close(); served.stop();
+    }
+    expect(failures).toEqual([]);
+  }, 900_000);
+});
+
+const UNCONFIRMED_WAITING = { en: "Wait for the review, then publish.", uk: "Дочекайся рев’ю, тоді публікуй." } as const;
+
+const UNCONFIRMED_TEXT = {
+  en: [
+    "Publish after review and add a line about the migration for those who skipped a version.",
+    "And check whether the settings page broke on the phone.",
+    "Leave the nightly check schedule as it is.",
+  ],
+  uk: [
+    "Публікуй після рев’ю і додай рядок про міграцію для тих, хто пропустив версію.",
+    "І глянь, чи не зламалася сторінка налаштувань на телефоні.",
+    "Розклад нічних перевірок лиши як є.",
+  ],
+} as const;

@@ -137,3 +137,79 @@ test("overlapping refresh and eviction retain the byte bound", async () => {
   await (await respond(b, scope, after)).body?.cancel();
   expect(validators).toEqual([null, null]);
 });
+
+test("a member's board window counts only their projects' omitted tasks", async () => {
+  const scope = scopeFor(["alpha"]);
+  const summary: FilesResponse = {
+    ...board, readProjection: "board-summary",
+    boardWindow: { retainedAt: "2026-11-28T12:00:00.000Z", textClip: 600, omitted: { alpha: { tasks: 4, set: "a1" }, beta: { tasks: 900, set: "b1" } } },
+  };
+  const respond = createWorkspaceFilesResponder(async () => Response.json(summary, { headers: { etag: '"window"' } }), () => scope);
+  const response = await respond(new Request("http://localhost/api/files?view=summary"), scope, after);
+  const body = await response.json() as FilesResponse;
+  expect(body.boardWindow).toEqual({ retainedAt: "2026-11-28T12:00:00.000Z", textClip: 600, omitted: { alpha: { tasks: 4, set: "a1" } } });
+  // The owner reads the whole window.
+  const ownerScope = { ...scope, owner: true };
+  const owner = createWorkspaceFilesResponder(async () => Response.json(summary, { headers: { etag: '"window"' } }), () => ownerScope);
+  const whole = await (await owner(new Request("http://localhost/api/files?view=summary"), ownerScope, after)).json() as FilesResponse;
+  expect(whole.boardWindow?.omitted).toEqual({ alpha: { tasks: 4, set: "a1" }, beta: { tasks: 900, set: "b1" } });
+});
+
+test("a member's lanes name only their projects' left-out linked tasks", async () => {
+  const scope = scopeFor(["alpha"]);
+  const lane = (id: string, project: string, linked?: Record<string, string[]>) => ({ id, project, taskIds: [], ...(linked ? { boardLinkedTaskIds: linked } : {}) });
+  const summary = {
+    ...board, readProjection: "board-summary",
+    pipelines: [
+      lane("mixed", "alpha", { alpha: ["own-older"], beta: ["foreign-older"] }),
+      lane("foreign-only", "alpha", { beta: ["foreign-older"] }),
+      lane("plain", "alpha"),
+      lane("elsewhere", "beta", { alpha: ["own-older"] }),
+    ],
+  } as unknown as FilesResponse;
+  const respond = createWorkspaceFilesResponder(async () => Response.json(summary, { headers: { etag: '"linked"' } }), () => scope);
+  const body = await (await respond(new Request("http://localhost/api/files?view=summary"), scope, after)).json() as FilesResponse;
+  expect(body.pipelines.map(row => [row.id, row.boardLinkedTaskIds ?? null])).toEqual([
+    ["mixed", { alpha: ["own-older"] }], ["foreign-only", null], ["plain", null],
+  ]);
+  expect(JSON.stringify(body)).not.toContain("foreign-older");
+  // The owner reads every lane as the summary named it.
+  const ownerScope = { ...scope, owner: true };
+  const owner = createWorkspaceFilesResponder(async () => Response.json(summary, { headers: { etag: '"linked"' } }), () => ownerScope);
+  const whole = await (await owner(new Request("http://localhost/api/files?view=summary"), ownerScope, after)).json() as FilesResponse;
+  expect(whole.pipelines.map(row => row.boardLinkedTaskIds ?? null)).toEqual([{ alpha: ["own-older"], beta: ["foreign-older"] }, { beta: ["foreign-older"] }, null, { alpha: ["own-older"] }]);
+});
+
+test("a scanner cap warning and its stale status reach 200 and 304 answers, then clear after recovery", async () => {
+  const scope = scopeFor(["alpha"]);
+  let diagnostics: Record<string, string> = { "x-llv-files-warning": "memory-cap", "x-llv-files-cache": "stale" };
+  let sourceEtag = '"source-one"';
+  const respond = createWorkspaceFilesResponder(async request => {
+    if (request.headers.get("if-none-match") === sourceEtag) {
+      return new Response(null, { status: 304, headers: { etag: sourceEtag, ...diagnostics } });
+    }
+    return Response.json(board, { headers: { etag: sourceEtag, ...diagnostics } });
+  }, () => scope);
+  const request = (etag?: string) => new Request("http://localhost/api/files?view=summary", {
+    headers: etag ? { "if-none-match": etag } : {},
+  });
+  const first = await respond(request(), scope, after);
+  expect(first.status).toBe(200);
+  expect(first.headers.get("x-llv-files-warning")).toBe("memory-cap");
+  expect(first.headers.get("x-llv-files-cache")).toBe("stale");
+  const etag = first.headers.get("etag")!;
+  const unchanged = await respond(request(etag), scope, after);
+  expect(unchanged.status).toBe(304);
+  expect(unchanged.headers.get("x-llv-files-warning")).toBe("memory-cap");
+  expect(unchanged.headers.get("x-llv-files-cache")).toBe("stale");
+  // Only the two known names pass; nothing else a scanner reports does.
+  diagnostics = { "x-llv-files-warning": "unrecognized-warning-text", "x-llv-files-cache": "stale" };
+  const hostile = await respond(request(etag), scope, after);
+  expect(hostile.headers.get("x-llv-files-warning")).toBeNull();
+  expect(hostile.headers.get("x-llv-files-cache")).toBeNull();
+  diagnostics = { "x-llv-files-cache": "hit" };
+  sourceEtag = '"source-two"';
+  const recovered = await respond(request(etag), scope, after);
+  expect(recovered.headers.get("x-llv-files-warning")).toBeNull();
+  expect(recovered.headers.get("x-llv-files-cache")).toBeNull();
+});

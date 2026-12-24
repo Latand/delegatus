@@ -92,6 +92,8 @@ const positive = (value: unknown) => Number.isSafeInteger(value) && Number(value
 const matches = (value: unknown, expression: RegExp) => typeof value === "string" && expression.test(value);
 const loadNumbers = ["containerCpuSeconds", "outsideCores", "stealPercent", "swapInMiBPerSecond", "hostMemoryFullMax", "containerMemoryFullMax"] as const;
 export function candidateLoadSummaryValid(value: unknown): value is CandidateLoadSummary {
+  const partial = fields(value).partial;
+  if (partial !== undefined && partial !== false) return false;
   const load = fields(value);
   return positive(load.hostCpus) && positive(load.samples) && finite(load.durationMs) && Number(load.durationMs) > 0
     && typeof load.preflightTimedOut === "boolean" && loadNumbers.every(key => load[key] === null || finite(load[key]));
@@ -203,7 +205,7 @@ export function candidateArtifactAttemptBreaches(report: CandidatePerformanceEvi
  * candidate reading to a distinct measurement of the base on the same runner. */
 export function artifactTimingPairs(attempts: readonly CandidateArtifactAttempt[]): CandidateTimingPair[] {
   const clean = (attempt: CandidateArtifactAttempt) => !attempt.spoiled && !attempt.breaches.length
-    && attempt.load && !candidateLoadSignals(attempt.load, "ci").length;
+    && candidateLoadSummaryValid(attempt.load) && !candidateLoadSignals(attempt.load, "ci").length;
   const pairs: CandidateTimingPair[] = [];
   for (let index = 1; index < attempts.length; index++) {
     const base = attempts[index - 1]!;
@@ -235,6 +237,10 @@ export function candidateArtifactVerdict(
   }
   if (verdict !== "pass" && verdict !== "regression") return refuse(evidence.detail);
   if (!final) return refuse("artifact evidence has no final measurement");
+  if (!candidateLoadSummaryValid(final.load)) return refuse("artifact final load summary is incomplete or invalid");
+  if (confirmation && (!confirmationRunValid(confirmation.base) || !confirmationRunValid(confirmation.candidate))) {
+    return refuse("artifact confirmation load or timings are incomplete or invalid");
+  }
   const report = candidatePerformanceEvidence(final.report);
   if (!report.ok || !report.measurements) return refuse(report.detail ?? "the artifact scenario refused the release");
   if (report.scenario?.id !== scenario.id || report.scenario.version !== scenario.version
@@ -354,15 +360,29 @@ export async function readCandidateArtifactEvidence(
       .filter(run => run.name === CANDIDATE_ARTIFACT_CHECK && fields(run.app).id === ACTIONS_APP_ID);
     runs.sort((a, b) => Number(b.id) - Number(a.id));
     const check = runs[0];
+    const runResponse = options.pendingLookup === false ? {} : fields(await request("/actions/workflows/candidate-performance.yml/runs?per_page=100"));
+    const workflowRuns = Array.isArray(runResponse.workflow_runs) ? runResponse.workflow_runs.map(fields)
+      .filter(run => (run.event === "push" && run.head_sha === revision
+          || run.event === "workflow_dispatch" && run.display_title === `Candidate performance ${revision}`)
+        && ["push", "workflow_dispatch"].includes(String(run.event))
+        && run.head_branch === "main" && positive(run.id)) : [];
+    workflowRuns.sort((a, b) => Number(b.id) - Number(a.id) || Number(b.run_attempt ?? 0) - Number(a.run_attempt ?? 0));
+    const latestRun = workflowRuns[0];
+    const runIsActive = (run: Fields) => ["queued", "in_progress", "waiting", "pending", "requested"].includes(String(run.status));
     if (!check) {
-      if (options.pendingLookup === false) return missing();
-      const response = fields(await request(`/actions/workflows/candidate-performance.yml/runs?head_sha=${revision}&per_page=20`));
-      const active = Array.isArray(response.workflow_runs) && response.workflow_runs.map(fields).find(run =>
-        run.head_sha === revision && run.event === "push" && positive(run.id)
-        && ["queued", "in_progress", "waiting", "pending", "requested"].includes(String(run.status)));
-      return active ? { state: "pending", detail: `artifact evidence for ${revision} is still being measured (run ${active.id})` } : missing();
+      if (latestRun && runIsActive(latestRun)) return { state: "pending", detail: `artifact evidence for ${revision} is still being measured (run ${latestRun.id})` };
+      if (latestRun?.status === "completed" && latestRun.conclusion && latestRun.conclusion !== "success") {
+        return { state: "refused", detail: `artifact workflow run ${latestRun.id} failed before publishing evidence` };
+      }
+      return missing();
     }
-    if (check.status !== "completed") return { state: "pending", detail: `artifact evidence for ${revision} is still being measured` };
+    if (check.status !== "completed") {
+      if (latestRun && runIsActive(latestRun)) return { state: "pending", detail: `artifact evidence for ${revision} is still being measured (run ${latestRun.id})` };
+      if (latestRun?.status === "completed" && latestRun.conclusion && latestRun.conclusion !== "success") {
+        return { state: "refused", detail: `artifact workflow run ${latestRun.id} failed before publishing evidence` };
+      }
+      return { state: "pending", detail: `artifact evidence for ${revision} is still being measured` };
+    }
     const refusal = (cause: string): CandidateArtifactRefusal => ({
       state: "refused", detail: `artifact evidence for ${revision} ${cause}; dispatch the candidate-performance workflow for it`,
     });
@@ -371,6 +391,14 @@ export async function readCandidateArtifactEvidence(
     try { evidence = parseCandidateArtifactEvidence(typeof output === "string" ? output : ""); }
     catch (error) { return refusal(error instanceof Error ? error.message : "is malformed"); }
     const producer = evidence.producer;
+    if (latestRun && (Number(latestRun.id) > producer.runId
+      || Number(latestRun.id) === producer.runId && Number(latestRun.run_attempt ?? 1) > producer.runAttempt)) {
+      if (runIsActive(latestRun)) return { state: "pending", detail: `artifact evidence for ${revision} is still being measured (run ${latestRun.id})` };
+      if (latestRun.status === "completed" && latestRun.conclusion && latestRun.conclusion !== "success") {
+        return { state: "refused", detail: `artifact workflow run ${latestRun.id} failed before publishing evidence` };
+      }
+      return { state: "pending", detail: `artifact evidence for ${revision} is awaiting run ${latestRun.id}` };
+    }
     if (!publishedRef(producer) || check.head_sha !== revision || check.external_id !== candidateArtifactExternalId(producer)) {
       return refusal("came from an unexpected producer");
     }

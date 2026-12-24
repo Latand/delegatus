@@ -49,7 +49,7 @@ test("a message profile does not mutate the next message defaults", () => {
   expect(defaults).toEqual({ model: "model-a", effort: "high" });
 });
 
-for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
   test(`${model} forwards every advertised effort to the structured turn`, () => {
     const efforts = ["low", "medium", "high", "xhigh", "max", "ultra"];
     const models = { data: [{ id: model, supportedReasoningEfforts: efforts.map(reasoningEffort => ({ reasoningEffort })) }] };

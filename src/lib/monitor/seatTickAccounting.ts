@@ -12,7 +12,7 @@ type Base = { key: string; schemaVersion: 1; project: string };
     not changed is not read again, and one that could not be read keeps saying
     so until it changes. */
 type OwnerScan = { identity: string; gap: boolean };
-export type AccountingProject = Base & { kind: "project"; revision: number; sequence: number; catchUpPollThrough?: number | null; ownerScan?: OwnerScan; state: SeatTickProjectState; migration: "ready" | "pending" | "unknown"; gap: string | null };
+export type AccountingProject = Base & { kind: "project"; revision: number; sequence: number; /** Written by older versions only; nothing reads it. */ catchUpPollThrough?: number | null; ownerScan?: OwnerScan; state: SeatTickProjectState; migration: "ready" | "pending" | "unknown"; gap: string | null };
 /** A seat that owns children: the active one and every predecessor the seat
     file records. `after` is where its discovery sweep stands, and `pollKey`
     its ticket in the owner queue, so discovery can move the ticket without a
@@ -104,6 +104,7 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
         && (!string(state.lastTaskWakeAt) || !Number.isFinite(Date.parse(state.lastTaskWakeAt)))) return null;
       if (state.wakeDecidedSince !== undefined && state.wakeDecidedSince !== null
         && (typeof state.wakeDecidedSince !== "string" || !Number.isFinite(Date.parse(state.wakeDecidedSince)))) return null;
+      if (state.quotaAlarmPending !== undefined && typeof state.quotaAlarmPending !== "boolean") return null;
       if (state.checkErrorAlarmPending !== undefined && typeof state.checkErrorAlarmPending !== "boolean") return null;
       if (state.checkErrorAlarmVersion !== undefined && (!Number.isSafeInteger(state.checkErrorAlarmVersion) || state.checkErrorAlarmVersion < 0)) return null;
       if (state.catchUpProgress !== undefined && state.catchUpProgress !== null) {
@@ -147,7 +148,8 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
           || (wake.commit.itemLines !== undefined
             && (!Array.isArray(wake.commit.itemLines) || !wake.commit.itemLines.every(item => item && string(item.version) && string(item.line))))
           || (wake.commit.urgentLegatus !== undefined
-            && (!string(wake.commit.urgentLegatus?.project) || !string(wake.commit.urgentLegatus?.conversationId)))
+            && (!string(wake.commit.urgentLegatus?.project) || !string(wake.commit.urgentLegatus?.conversationId)
+              || (wake.commit.urgentLegatus.senderEpoch !== undefined && !integer(wake.commit.urgentLegatus.senderEpoch))))
           || (wake.commit.formPage !== undefined && !validFormPage(wake.commit.formPage))
           || (wake.commit.itemsShown !== undefined
             && (!Array.isArray(wake.commit.itemsShown) || !wake.commit.itemsShown.every(string)))
@@ -279,18 +281,6 @@ export class SeatTickAccounting {
     const row = this.get(key("project", this.project));
     if (row && row.kind !== "project") throw new Error("invalid project accounting row");
     return row;
-  }
-  /** Freeze the child tickets visible to one outage recovery. Tickets created
-      by successful polls move beyond this sequence, so later passes cover each
-      known child once while a cut ledger can still return at the priority head. */
-  beginCatchUpPoll(): number {
-    return this.mutate((_tx, row) => {
-      row.catchUpPollThrough ??= row.sequence;
-      return row.catchUpPollThrough;
-    });
-  }
-  endCatchUpPoll(): void {
-    this.mutate((_tx, row) => { row.catchUpPollThrough = null; });
   }
   page(kind: AccountingRow["kind"], limit: number, after?: string): AccountingRow[] {
     const prefix = key(kind, this.project);
@@ -463,23 +453,28 @@ export class SeatTickAccounting {
     if (opening.ownerScan?.identity === identity) return opening.ownerScan.gap;
     const revocations = source.revocations();
     const gap = revocations === null;
+    // Filter the recorded prefix before applying the batch limit. Reading it
+    // inside the bounded patch would eventually exhaust its row budget too.
+    // The revision check below fences these reads against concurrent changes.
     const owners: { conversationId: string; epoch: number }[] = [];
+    let capped = false;
     for (const candidate of revocations ?? []) {
       const row = (candidate ?? {}) as Record<string, unknown>;
       if (typeof row.project === "string" && matches(row.project)
         && typeof row.conversationId === "string" && row.conversationId.startsWith("conversation_")
         && Number.isSafeInteger(row.seatEpoch) && Number(row.seatEpoch) >= 1
         && typeof row.revokedAt === "string" && Number.isFinite(Date.parse(row.revokedAt))) {
+        const existing = this.get(key("owner", this.project, String(row.seatEpoch)));
+        if (existing?.kind === "owner" && existing.conversationId === row.conversationId) continue;
+        if (owners.length === OWNER_LIMIT) { capped = true; break; }
         owners.push({ conversationId: row.conversationId, epoch: Number(row.seatEpoch) });
       }
     }
-    const recorded = owners.slice(0, OWNER_LIMIT);
-    const capped = owners.length > recorded.length;
     let raced = false;
     this.mutate((tx, row) => {
       // Another controller may have progressed while the file was read.
       if (row.revision !== opening.revision) { raced = true; return; }
-      for (const owner of recorded) {
+      for (const owner of owners) {
         const id = key("owner", this.project, String(owner.epoch));
         const existing = tx.get(id);
         if (existing) {
@@ -490,9 +485,7 @@ export class SeatTickAccounting {
         predecessor.pollKey = this.ticket(tx, row, "owner-poll", id);
         tx.put(predecessor);
       }
-      /* A capped read is not remembered as this file: the next check reads it
-         again and records the owners past the cap, which already exist by then
-         and are skipped. */
+      // Only a complete pass can suppress another read of this revision.
       if (!capped) row.ownerScan = { identity, gap };
     });
     return gap || capped || raced;
@@ -638,14 +631,16 @@ export class SeatTickAccounting {
       return outcome.status === "owed" && !outcome.gap ? [outcome] : [];
     });
   }
-  defer(outcome: AccountingOutcome): void {
+  /** Move owed outcomes to the tail of the ready queue, still owed. */
+  defer(...outcomes: AccountingOutcome[]): void {
     this.mutate((tx, row) => {
-      const held = tx.get(outcome.key);
-      if (!held || held.kind !== "outcome" || held.status !== "owed" || held.readyKey !== outcome.readyKey) return;
-      tx.delete(held.readyKey);
-      held.readyKey = key("ready", this.project, String(row.sequence + 1).padStart(16, "0"));
-      this.ticket(tx, row, "ready", held.key);
-      tx.put(held);
+      for (const outcome of outcomes) {
+        const held = tx.get(outcome.key);
+        if (!held || held.kind !== "outcome" || held.status !== "owed" || held.readyKey !== outcome.readyKey) continue;
+        tx.delete(held.readyKey);
+        held.readyKey = this.ticket(tx, row, "ready", held.key);
+        tx.put(held);
+      }
     });
   }
   /** Freeze the attempt on the row, or refuse without touching it: a refusal

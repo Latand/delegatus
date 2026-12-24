@@ -1,5 +1,5 @@
 import { DeliveryProgressStore, readDeliveryProgress } from "./deliveryProgress";
-import { supportsClaudeNativeDelivery } from "./claudeNativeDelivery";
+import { CLAUDE_NATIVE_DELIVERY_VERSIONS, supportsClaudeNativeDelivery } from "./claudeNativeDelivery";
 import { admissionFixture } from "./fixtures/claudeNativeAdmission";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -12,6 +12,9 @@ import { ClaudeStreamBrokerHost, FileClaudeDeliveryLedger } from "./claudeStream
 import { FileRuntimeEventStore } from "./eventStore";
 import { projectEngineHostEvent } from "./engineHostEvents";
 import { StructuredDeliveryQueue } from "./structuredDeliveryQueue";
+import { claudeTranscriptPath } from "@/lib/agent/transcript";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
+import { procBackend } from "@/lib/proc";
 
 // A controlled stdio transport runs as an owned process; admission, persistence,
 // adoption, consumption and terminal handling all use the production broker.
@@ -57,6 +60,176 @@ test("adopted consumed inputs do not exhaust the replacement writer admission wi
   }
 }, 30_000);
 
+test.each(["consumed", "durable-arrival", "terminal", "digest-mismatch", "writer-unverified", "queued-origin"] as const)(
+  "an adopted Claude broker settles only proven arrival before draining the original queue (%s)", async proof => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-stalled-admission-"));
+    const sessionId = nativeUuid(990);
+    const conversationId = "conversation_claude_stall_fixture";
+    let now = 0;
+    let host: ClaudeStreamBrokerHost | undefined;
+    let journal: RuntimeJournal | undefined;
+    try {
+      const f = await admissionFixture(directory, sessionId, () => now);
+      const ledger = new FileClaudeDeliveryLedger(f.ledgerDirectory);
+      const original = { id: "fixture-incumbent", text: "fixture original task" };
+      const inputUuid = nativeUuid(991);
+      const writer = { sessionId, writerId: nativeUuid(992),
+        process: { pid: process.pid, startIdentity: proof === "writer-unverified"
+          ? procBackend.processIdentity(process.pid)! : "fixture-retired-process" },
+      };
+      await ledger.recordNativeIntent(sessionId, original, proof === "queued-origin" ? "queued-next-turn" : "turn-started", {
+        ...writer, version: 1, intent: "may-have-written", inputUuid,
+      });
+      const originalDigest = ledger.load(sessionId)[0]!.entry.contentDigest;
+      f.store.append(sessionId, { seq: 1, kind: "turn-started", turnId: original.id });
+      if (proof === "durable-arrival") expect(await ledger.recordNativeConsumed(sessionId, {
+        ...writer, version: 1, inputUuid, canonicalUuid: inputUuid,
+        entryId: original.id, turnId: original.id, contentDigest: originalDigest,
+      })).toBe("accepted");
+      if (proof === "terminal") expect(await ledger.confirmNativeResult(sessionId, {
+        ...writer, version: 1, resultUuid: nativeUuid(993), inputUuids: [inputUuid], turnId: original.id, status: "completed",
+      })).toBe("accepted");
+      const promptAt = Date.parse(ledger.load(sessionId)[0]!.queuedAt!) + 1;
+      const requestAt = promptAt + 1;
+      now = requestAt + (proof === "consumed" ? 3 * 60_000 : DEFAULT_STALL_AFTER_MS);
+      const transcript = claudeTranscriptPath(directory, sessionId, path.join(directory, "transcripts"));
+      fs.mkdirSync(path.dirname(transcript), { recursive: true });
+      fs.writeFileSync(transcript, [
+        { type: "user", uuid: inputUuid, sessionId, timestamp: new Date(promptAt).toISOString(),
+          message: { role: "user", content: proof === "digest-mismatch" ? "fixture unrelated prompt" : original.text } },
+        { type: "api-request", id: "fixture-stalled-api", timestamp: new Date(requestAt).toISOString() },
+        { type: "tools-used", tools: ["Read"] },
+        { type: "last-prompt", lastPrompt: original.text },
+        { type: "session-owner", sessionId },
+        { type: "atis-latch" },
+        { type: "api-request-route", route: "messages" },
+        { type: "data-flow-records", records: [] },
+      ].map(row => JSON.stringify(row)).join("\n") + "\n");
+      const runtimeFile = path.join(directory, "journal.sqlite");
+      journal = new RuntimeJournal(runtimeFile, { structuredHosts: true });
+      journal.append({ scope: `session:${conversationId}`, kind: "session-status", payload: {
+        conversationId, sessionKey: { engine: "claude", sessionId }, hostKind: "claude-broker", host: "hosted", turn: "idle",
+        activeTurnId: null, capabilities: { steer: false, structuredAttention: true },
+      } });
+      const followup = { kind: "send" as const, operationId: "fixture-followup", idempotencyKey: "fixture-followup",
+        conversationId, text: "fixture queued message", policy: "queue" as const };
+      journal.executeOperation(followup);
+      const drain = (current: RuntimeJournal) => new StructuredDeliveryQueue({
+        effects: async (kinds, after) => current.effectBatch(100, kinds, after),
+        status: async id => current.operationResult(id)?.receipt ?? null,
+        hostClaim: async () => "fixture-writer",
+        transition: async (...args) => { current.transitionOperation(...args); },
+      }, () => host!).drain();
+      const accepted = proof === "consumed" || proof === "durable-arrival" || proof === "terminal";
+      // A dead writer's unproven input stays fenced without holding the queue behind it.
+      const drains = proof !== "writer-unverified";
+      const held = proof === "consumed" || proof === "durable-arrival";
+      host = await f.open(true);
+      expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
+      expect(host.resumeDeliveryUnresolved).toBe(held || !drains);
+      await drain(journal);
+      if (drains) {
+        await f.until(() => journal!.operationResult(followup.operationId)?.receipt.status === "delivered");
+        if (accepted) expect(await host.send(original)).toMatchObject({ outcome: "turn-started", turnId: original.id });
+        else await expect(host.send(original)).rejects.toThrow("uncertain");
+        await f.finish(host, [followup.operationId]);
+        expect(host.resumeDeliveryUnresolved).toBe(false);
+        // Later progress on a different turn hides the original open request.
+        fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", timestamp: new Date(now).toISOString(),
+          message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Fixture follow-up completed." }] } }) + "\n");
+      } else {
+        expect(journal.operationResult(followup.operationId)?.receipt).toMatchObject({
+          status: "queued", reason: expect.stringContaining("native-evidence-uncertain"),
+        });
+        await expect(host.send(original)).rejects.toThrow("uncertain");
+      }
+      await host.release();
+      journal.close();
+      journal = new RuntimeJournal(runtimeFile, { structuredHosts: true });
+      f.store.invalidate(sessionId);
+      host = await f.open(true);
+      expect(host.resumeDeliveryUnresolved).toBe(!drains);
+      const heldTurns = f.store.load(sessionId).filter(event => event.kind === "item" && event.turnId === original.id);
+      expect(heldTurns).toHaveLength(held ? 1 : 0);
+      journal.executeOperation(followup);
+      await drain(journal);
+      expect(journal.operationResult(followup.operationId)?.receipt).toMatchObject({
+        conversationId, operationId: followup.operationId, status: drains ? "delivered" : "queued",
+      });
+      expect(new FileClaudeDeliveryLedger(f.ledgerDirectory).load(sessionId)[0]).toMatchObject({
+        entry: { id: original.id }, delivered: accepted, native: { inputUuid },
+      });
+      expect(f.wire.map(frame => frame.message)).toHaveLength(drains ? 1 : 0);
+    } finally {
+      await host?.release();
+      journal?.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+test.each(["tool-result", "tool-running", "answered", "no-transcript", "writer-alive"] as const)(
+  "a dead writer's unconfirmed inputs stay fenced while a later input is written once (%s)", async scenario => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-cut-"));
+    const sessionId = nativeUuid(700);
+    const f = await admissionFixture(directory, sessionId);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      const ledger = new FileClaudeDeliveryLedger(f.ledgerDirectory);
+      const wake = { id: "seat-wake", text: "fixture wake" };
+      const prior = { sessionId, writerId: nativeUuid(703), version: 1 as const, inputUuid: nativeUuid(704),
+        process: { pid: process.pid, startIdentity: "previous-writer" } };
+      await ledger.recordNativeIntent(sessionId, wake, "turn-started", { ...prior, intent: "may-have-written" });
+      expect(await ledger.recordNativeConsumed(sessionId, {
+        ...prior, canonicalUuid: prior.inputUuid, entryId: wake.id, turnId: wake.id,
+        contentDigest: ledger.load(sessionId)[0]!.entry.contentDigest,
+      })).toBe("accepted");
+      const old = { id: "resume-input", text: "fixture resume" };
+      const departed = { pid: process.pid, startIdentity: scenario === "writer-alive"
+        ? procBackend.processIdentity(process.pid)! : "departed-writer" };
+      await ledger.recordNativeIntent(sessionId, old, "turn-started", {
+        sessionId, writerId: nativeUuid(701), version: 1, inputUuid: nativeUuid(702), intent: "may-have-written",
+        process: departed });
+      const follower = { id: "resume-follower", text: "fixture follower" };
+      await ledger.recordNativeIntent(sessionId, follower, "queued-next-turn", {
+        sessionId, writerId: nativeUuid(701), version: 1, inputUuid: nativeUuid(705), intent: "may-have-written", process: departed });
+      f.store.append(sessionId, { seq: 1, kind: "turn-started", turnId: wake.id });
+      const transcript = claudeTranscriptPath(directory, sessionId, path.join(directory, "transcripts"));
+      fs.mkdirSync(path.dirname(transcript), { recursive: true });
+      if (scenario !== "no-transcript") fs.writeFileSync(transcript, [
+        { type: "assistant", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "lookup" }] } },
+        ...(scenario === "tool-running" ? [] : [
+          { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "lookup", content: "done" }] } },
+          { type: "api-request", id: "next" },
+        ]),
+        ...(scenario === "answered" ? [{ type: "assistant", message: { role: "assistant", stop_reason: "end_turn" } }] : []),
+      ].map(row => JSON.stringify({ sessionId, ...row, timestamp: "2026-07-12T12:00:00Z" })).join("\n") + "\n");
+      const next = { id: "operator-next", text: "fixture next", expectedTurnId: null };
+      host = await f.open(true, undefined, true);
+      expect(f.store.load(sessionId)[1]).toMatchObject({ seq: 2, kind: "delta" });
+      expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
+      expect(await host.send(wake)).toMatchObject({ outcome: "turn-started", turnId: wake.id });
+      for (const input of [old, follower]) await expect(host.send(input)).rejects.toThrow("uncertain");
+      if (scenario === "writer-alive") {
+        expect(await host.send(next)).toMatchObject({ outcome: "rejected", refusal: expect.stringContaining("native-evidence-uncertain") });
+        expect(f.wire).toHaveLength(0);
+        return;
+      }
+      expect(await host.send(next)).toMatchObject({ outcome: "turn-started" });
+      await f.finish(host, [next.id]);
+      await host.release();
+      f.store.invalidate(sessionId);
+      host = await f.open(true);
+      for (const input of [old, follower]) await expect(host.send(input)).rejects.toThrow("uncertain");
+      expect(host.resumeDeliveryUnresolved).toBeFalse();
+      expect(ledger.load(sessionId).map(row => [row.entry.id, row.delivered]))
+        .toEqual([[wake.id, true], [old.id, false], [follower.id, false], [next.id, true]]);
+      expect(f.wire).toHaveLength(1);
+    } finally {
+      await host?.release();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }, 30_000);
+
 test.each([false, true])("native intent refusal preserves the correct write fence (unknown append: %s)", async uncertain => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-intent-refusal-"));
   const sessionId = nativeUuid(91);
@@ -84,10 +257,6 @@ test.each([false, true])("native intent refusal preserves the correct write fenc
       expect(await host.send({ id: "later", text: "fixture later" })).toMatchObject({ outcome: "rejected", refusal: expect.stringContaining("native-evidence-uncertain") });
       expect(f.wire).toHaveLength(1);
       expect(ledger.load(sessionId).map(row => row.entry.id)).toEqual(["active", "rejected"]);
-      await host.release(); host = await f.open(true);
-      await expect(host.send({ id: "rejected", text: "fixture rejected" })).rejects.toThrow("uncertain");
-      expect(await host.send({ id: "fresh", text: "fixture fresh" })).toMatchObject({ outcome: "rejected", refusal: expect.stringContaining("native-evidence-uncertain") });
-      expect(f.wire).toHaveLength(1);
       const journal = new RuntimeJournal(path.join(directory, "receipt-runtime.sqlite"), { structuredHosts: true });
       const progressFile = path.join(directory, "progress.sqlite");
       const progress = new DeliveryProgressStore(progressFile);
@@ -107,6 +276,13 @@ test.each([false, true])("native intent refusal preserves the correct write fenc
         expect(readDeliveryProgress(["receipt-refusal"], progressFile).get("receipt-refusal")?.refusal)
           .toMatchObject({ component: "claude-native-broker", stage: "admission", reason: "native-evidence-uncertain" });
       } finally { progress.close(); journal.close(); }
+      expect(f.wire).toHaveLength(1);
+      // The successor of the dead writer keeps that input fenced and takes a new one.
+      await host.release(); host = await f.open(true);
+      await expect(host.send({ id: "rejected", text: "fixture rejected" })).rejects.toThrow("uncertain");
+      expect(await host.send({ id: "fresh", text: "fixture fresh" })).toMatchObject({ outcome: "turn-started", turnId: "fresh" });
+      await f.finish(host, ["fresh"]);
+      expect(f.wire).toHaveLength(2);
     } else {
       const follower = host.send({ id: "follower", text: "fixture follower" }); pending.push(follower);
       await f.until(() => f.wire.length === 2);
@@ -158,10 +334,19 @@ const installedVersion = binary ? execFileSync(binary, ["--version"], { cwd: os.
   env: { NODE_ENV: "test", PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR,
     XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
 }).toString().match(/\b\d+\.\d+\.\d+\b/)?.[0] ?? null : null;
+// A candidate release is checked before it is admitted: its real binary runs
+// behind a broker told an admitted version. Evidence keeps the real version.
+const admittedVersion = binary && process.env.LLV_CLAUDE_NATIVE_CANDIDATE === "1"
+  ? CLAUDE_NATIVE_DELIVERY_VERSIONS[0]! : installedVersion;
+
+// A 1px PNG with correct chunk checksums. Claude Code 2.1.354 replaces a
+// damaged image with a text notice before the request reaches the API.
+const fixturePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mM4YaMBAAL8AS3Bfun7AAAAAElFTkSuQmCC";
 
 // Preserve the boundary review's real broker/queue/journal/CLI probes here.
 // The fault changes only the second result's plural membership.
-test.skipIf(!binary).each([false, true])("combined B/C boundary ends running ownership (omit membership: %s)", async omit => {
+test.skipIf(!binary).each(["reported", "omitted"] as const)("combined B/C boundary ends running ownership (membership: %s)", async membership => {
+  const omit = membership === "omitted";
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-combined-boundary-"));
   const config = path.join(directory, ".claude"); fs.mkdirSync(config);
   fs.writeFileSync(path.join(directory, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }));
@@ -170,7 +355,7 @@ test.skipIf(!binary).each([false, true])("combined B/C boundary ends running own
   const store = new FileRuntimeEventStore(path.join(directory, "events"));
   const conversationId = "combined-boundary";
   const wire: Array<Record<string, unknown>> = [], raw: Array<Record<string, unknown>> = [];
-  let requests = 0, release!: () => void;
+  let requests = 0, readFence = false, engine: ReturnType<typeof spawn> | undefined, release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const event = (type: string, data: unknown) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
   const api = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
@@ -201,7 +386,7 @@ test.skipIf(!binary).each([false, true])("combined B/C boundary ends running own
       env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, XDG_CONFIG_HOME: path.join(directory, "config"),
         LLV_STATE_DIR: path.join(directory, "state"), NODE_ENV: "test" },
       deliveryLedger: ledger, readTranscript: () => [],
-      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: installedVersion }),
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: admittedVersion }),
       eventStore: { load: id => store.load(id), append: (id, frame) => {
         store.append(id, frame);
         const projected = projectEngineHostEvent(conversationId, `claude:${id}`, frame);
@@ -211,6 +396,7 @@ test.skipIf(!binary).each([false, true])("combined B/C boundary ends running own
         const child = spawn(command, [...args, "--setting-sources", ""], { ...options, stdio: ["pipe", "pipe", "pipe"],
           env: { ...options.env, NODE_ENV: "test", CLAUDE_CONFIG_DIR: config, ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.port}`,
             CLAUDE_CODE_OAUTH_TOKEN: "isolated-fixture-credential", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" } });
+        engine = child;
         const emit = child.stdout.emit.bind(child.stdout); let tail = "";
         child.stdout.emit = ((name: string, ...values: unknown[]) => {
           if (name !== "data") return Reflect.apply(emit, child.stdout, [name, ...values]);
@@ -219,6 +405,7 @@ test.skipIf(!binary).each([false, true])("combined B/C boundary ends running own
             const line = tail.slice(0, end); tail = tail.slice(end + 1);
             if (!line) continue;
             const frame = JSON.parse(line);
+            if (frame.type === "control_response" && frame.response?.request_id === "fixture-read-fence") { readFence = true; continue; }
             if (frame.type === "result") {
               raw.push(structuredClone(frame));
               if (omit && raw.length === 2) delete frame.user_message_uuids;
@@ -247,6 +434,10 @@ test.skipIf(!binary).each([false, true])("combined B/C boundary ends running own
     journal.executeOperation(command("A")); await queue.drain(); await until(() => requests === 1);
     for (const id of ["B", "C"]) journal.executeOperation(command(id));
     await queue.drain(); await until(() => wire.filter(frame => frame.type === "user").length === 3);
+    // Written to the pipe is not yet read by the CLI, which would rightly end B in
+    // a batch of its own. It reads stdin in order, so this reply proves it has C.
+    engine!.stdin!.write(JSON.stringify({ type: "control_request", request_id: "fixture-read-fence", request: { subtype: "mcp_status" } }) + "\n");
+    await until(() => readFence);
     release(); await until(() => raw.length === 2);
     await (host as unknown as { nativeWork: Promise<void> }).nativeWork;
     await queue.drain();
@@ -321,7 +512,7 @@ test.skipIf(!binary).each([undefined, "2.1.324"].flatMap(version =>
       const recordIntent = recoveredLedger.recordNativeIntent.bind(recoveredLedger);
       recoveredLedger.recordNativeIntent = async (...args) => { await recordIntent(...args); owns = false; };
       expect(await host.send({ id: "original", text: "fixture unwritten input", attemptTurnId: null }))
-        .toEqual({ outcome: "rejected", reason: "stale-turn" });
+        .toMatchObject({ outcome: "rejected", reason: "stale-turn" });
       expect(wire).toHaveLength(0);
       expect(ledger.load(sessionId)[0]).toMatchObject({ nativeNoWrite: true, native: { inputUuid: input.inputUuid } });
       owns = true;
@@ -338,6 +529,10 @@ test.skipIf(!binary).each([undefined, "2.1.324"].flatMap(version =>
     const command = { kind: "send" as const, operationId: "original", idempotencyKey: "original", conversationId,
       text: "fixture unwritten input", policy: "queue" as const };
     journal.executeOperation(command);
+    // The write follows the durable intent, so a pass can return before it.
+    for (let i = 0; i < 400 && (prior === "unresolved" ? !journal.operationResult("original")?.receipt.reason?.includes("input remains fenced") : wire.length === 0); i++) {
+      await queue.drain(); await Bun.sleep(5);
+    }
     for (let i = 0; i < 3; i++) await queue.drain();
     expect(wire).toHaveLength(prior === "unresolved" ? 0 : 1);
     expect(journal.operationResult("original")?.receipt).toMatchObject({ operationId: "original", idempotencyKey: "original" });
@@ -349,7 +544,7 @@ test.skipIf(!binary).each([undefined, "2.1.324"].flatMap(version =>
       expect(restored[0]).toMatchObject({ entry: { id: "original", expectedTurnId: null }, native: { inputUuid: input.inputUuid }, nativeNoWrite: false });
       expect(restored[0]!.native!.writerId).not.toBe(input.writerId);
       expect(await host.send({ id: "during-retry", text: "fixture follower", attemptTurnId: "original" }))
-        .toEqual({ outcome: "rejected", reason: "stale-turn" });
+        .toMatchObject({ outcome: "rejected", reason: "stale-turn" });
       expect(wire).toHaveLength(1);
       expect(host.supportsQueuedSend).toBe(false);
     }
@@ -396,8 +591,8 @@ test.skipIf(!binary).each([
     const enabled = mode.startsWith("native-enabled");
     const nativeEvidence = enabled || mode.startsWith("native-evidence") || mode === "seat-inbox-native";
     const permissionFile = path.join(directory, "permission.txt");
-    // Valid 1px PNG; both the original bytes and references survive delivery.
-    const imageBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
+    // Both the original bytes and references survive delivery.
+    const imageBytes = Buffer.from(fixturePng, "base64");
     const image = { sha256: crypto.createHash("sha256").update(imageBytes).digest("hex"), mime: "image/png" as const, bytes: imageBytes.length };
     const inputUuid = (ordinal: number) => `00000000-0000-4000-8000-${String(ordinal).padStart(12, "0")}`;
     let apiCalls = 0;
@@ -463,7 +658,7 @@ test.skipIf(!binary).each([
         model: "fixture-model", requestTimeoutMs: nativeEvidence ? 30_000 : 20_000, deliveryLedger: ledger,
         claudeProjectsDir: path.join(config, "projects"), readImage: () => imageBytes,
         readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max",
-          ...(nativeEvidence && (mode !== "native-evidence-review-legacy" || upgraded) ? { version: installedVersion } : {}) }),
+          ...(nativeEvidence && (mode !== "native-evidence-review-legacy" || upgraded) ? { version: admittedVersion } : {}) }),
         eventStore: {
           load: id => store.load(id),
           append: (id, frame) => {
@@ -698,6 +893,10 @@ test.skipIf(!binary).each([
           if (journal.operationResult(pending[2]!.operationId)?.receipt.status === "delivered") {
             expect(ledger.load(host.identity.sessionId)[3]!.delivered).toBe(true);
           }
+          // Stopping the running turn loses none of the inputs written behind it.
+          if (mode === "native-enabled-interruption") {
+            expect(pending.map(input => journal.operationResult(input.operationId)?.receipt.status)).toEqual(["delivered", "delivered", "delivered"]);
+          }
           for (const input of [incumbent, ...pending]) expect(journal.executeOperation(input).replayed).toBe(true);
           await queue.drain();
           expect(wireInputs.filter(frame => frame.type === "user")).toHaveLength(4);
@@ -788,7 +987,7 @@ test.skipIf(!binary).each([
         expect(rows.map(row => row.entry.id)).toEqual([incumbent, ...commands].map(input => input.operationId));
         expect(rows.every(row => row.delivered && (row.engineMessageId || row.nativeResult))).toBe(true);
         if (mode.startsWith("native-evidence")) {
-          expect(supportsClaudeNativeDelivery(installedVersion)).toBeTrue();
+          expect(supportsClaudeNativeDelivery(admittedVersion)).toBeTrue();
           expect(rows.every(row => row.native && (row.nativeResult || row.nativeTerminal))).toBe(true);
           expect(rows.map(row => row.native!.inputUuid)).toEqual(wireInputs.filter(frame => frame.type === "user").map(frame => String(frame.uuid)));
           expect(rows.map(row => (row.nativeResult ?? row.nativeTerminal)!.turnId)).toEqual(rows.map(row => row.entry.id));
@@ -890,9 +1089,12 @@ test.skipIf(!binary).each([
         await queue.drain();
         await wait(() => journal.operationResult(input.operationId)?.receipt.status === "delivered");
         await wait(() => store.load(host!.identity.sessionId).filter(frame => frame.kind === "turn-ended").length
-          === commands.indexOf(input) + 1);
-        expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
+          >= commands.indexOf(input) + 1);
       }
+      expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
+      // The queue may write the next input as soon as a turn ends, never before.
+      expect(store.load(host.identity.sessionId).flatMap(frame => frame.kind === "turn-started" || frame.kind === "turn-ended" ? [[frame.kind, frame.turnId]] : []))
+        .toEqual(commands.flatMap(input => [["turn-started", input.operationId], ["turn-ended", input.operationId]]));
       expect(rawKinds.filter(kind => kind === "result")).toHaveLength(3);
       const subsequent = command("native-subsequent", "interrupt-active");
       journal.executeOperation(subsequent);
@@ -945,7 +1147,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
   const ambiguous = admission === "native-ambiguous";
   const containedSeat = admission === "contained-seat";
   const observations: unknown[] = [];
-  const imageBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "base64");
+  const imageBytes = Buffer.from(fixturePng, "base64");
   const image = { sha256: crypto.createHash("sha256").update(imageBytes).digest("hex"), mime: "image/png" as const, bytes: imageBytes.length };
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-busy-send-"));
   const config = path.join(directory, ".claude");
@@ -998,7 +1200,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
         LLV_STATE_DIR: path.join(directory, "state"), NODE_ENV: "test" },
       tools: ["Bash"], model: "fixture-model", requestTimeoutMs: ambiguous ? 5_000 : 20_000, deliveryLedger: ledger, readImage: () => imageBytes, readTranscript: () => [],
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max",
-        ...(nativeEvidence ? { version: installedVersion } : {}) }),
+        ...(nativeEvidence ? { version: admittedVersion } : {}) }),
       eventStore: {
         load: id => store.load(id),
         append: (id, frame) => {
@@ -1100,7 +1302,20 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
       return;
     }
     if (ambiguous) {
-      await wait(() => journal.operationResult(quick!.operationId)?.receipt.status === "uncertain");
+      // The result without a member list ends the turn and stops new writes at
+      // once. It confirms neither follow-up; their receipts settle as uncertain
+      // when the confirmation budget ends, which the fixture brings forward.
+      await wait(() => results.length === 1 && !host!.supportsQueuedSend);
+      const followUps = [extra.operationId, quick!.operationId];
+      expect(followUps.map(id => journal.operationResult(id)?.receipt.status)).toEqual(["delivering", "delivering"]);
+      const port = host as unknown as { armDeliveryConfirmation(id: string, timeoutMs: number): void;
+        pendingDeliveries: Map<string, { timer: ReturnType<typeof setTimeout> | null }> };
+      for (const id of followUps) {
+        const pending = port.pendingDeliveries.get(id)!;
+        clearTimeout(pending.timer!); pending.timer = null; port.armDeliveryConfirmation(id, 0);
+      }
+      await wait(() => followUps.every(id => journal.operationResult(id)?.receipt.status === "uncertain"));
+      expect(ledger.load(host.identity.sessionId).slice(1).map(row => row.delivered)).toEqual([false, false]);
       expect(host.supportsQueuedSend).toBe(false);
       expect(host.acceptsInputDuringTurn).toBe(false);
       expect(wireInputs.filter(frame => frame.type === "user")).toHaveLength(3);
@@ -1141,7 +1356,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
     expect(JSON.stringify(requests[1]!.messages)).toContain(imageBytes.toString("base64"));
     expect(journal.operationResult(extra.operationId)?.receipt.turnId).toBe(incumbent.operationId);
     if (nativeEvidence) {
-      expect(supportsClaudeNativeDelivery(installedVersion)).toBeTrue();
+      expect(supportsClaudeNativeDelivery(admittedVersion)).toBeTrue();
       await wait(() => ledger.load(host!.identity.sessionId).every(row => row.nativeResult));
       const rows = ledger.load(host.identity.sessionId);
       expect(rows.every(row => row.delivered)).toBe(true);
@@ -1530,7 +1745,7 @@ test.skipIf(!binary).each([
         LLV_STATE_DIR: path.join(directory, "state"), NODE_ENV: "test" },
       tools: ["Bash", "Write"], permissionMode: permission ? "default" : "bypassPermissions", model: "fixture-model", requestTimeoutMs: 20000,
       deliveryLedger: ledger, readTranscript: () => [],
-      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: installedVersion }),
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: admittedVersion }),
       eventStore: { load: id => store.load(id), append: (id, frame) => {
         store.append(id, frame);
         const projected = projectEngineHostEvent(conversationId, `claude:${id}`, frame);
@@ -1680,7 +1895,7 @@ test.skipIf(!binary)("installed CLI burst retains terminal ownership", async () 
  try{
  host=await ClaudeStreamBrokerHost.start({binary,cwd:directory,tools:[],permissionMode:"bypassPermissions",model:"fixture-model",requestTimeoutMs:20000,
   env:{PATH:process.env.PATH,HOME:directory,TMPDIR:directory,XDG_CONFIG_HOME:path.join(directory,"config"),LLV_STATE_DIR:path.join(directory,"state"),NODE_ENV:"test"},
-  deliveryLedger:ledger,readTranscript:()=>[],readAuthStatus:()=>({loggedIn:true,authMethod:"claude.ai",subscriptionType:"max",version:installedVersion}),
+  deliveryLedger:ledger,readTranscript:()=>[],readAuthStatus:()=>({loggedIn:true,authMethod:"claude.ai",subscriptionType:"max",version:admittedVersion}),
   eventStore:{load:id=>store.load(id),append:(id,frame)=>{store.append(id,frame);const p=projectEngineHostEvent(conversationId,`claude:${id}`,frame);if(p)journal.append(p);}},
   spawnProcess:(command,args,options)=>{
    const child=spawn(command,[...args,"--setting-sources",""],{...options,stdio:["pipe","pipe","pipe"],env:{...options.env,NODE_ENV:"test",CLAUDE_CONFIG_DIR:config,ANTHROPIC_BASE_URL:`http://127.0.0.1:${api.port}`,CLAUDE_CODE_OAUTH_TOKEN:"isolated-fixture-credential",CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:"1"}});
@@ -1715,7 +1930,7 @@ test.skipIf(!binary)("installed CLI burst retains terminal ownership", async () 
 },60000);
 
 
-test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer delivery-controller process restart preserves %s originals", async cut => {
+test.skipIf(!binary).each(["completed", "unconfirmed", "held-response", "running-tool"] as const)("native Viewer delivery-controller process restart preserves %s originals", async cut => {
   const { startNativeClaudeRuntime } = await import("./fixtures/claudeNativeRuntime");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-controller-"));
   const requests: Array<{ messages: unknown[] }> = [];
@@ -1726,19 +1941,23 @@ test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer 
     const body = await request.json() as { tools?: unknown; messages: unknown[] };
     if (new URL(request.url).pathname !== "/v1/messages" || body.tools === undefined) return new Response("{}", { status: 404 });
     requests.push(body);
-    await held;
+    const tool = cut === "running-tool" && requests.length === 1;
+    if (!tool) await held;
     const message = { id: `msg_controller_${requests.length}`, type: "message", role: "assistant", model: "fixture-model", content: [],
       stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } };
     return new Response([
       event("message_start", { type: "message_start", message }),
-      event("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
-      event("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "fixture response" } }),
+      event("content_block_start", { type: "content_block_start", index: 0, content_block: tool
+        ? { type: "tool_use", id: "toolu_controller", name: "Bash", input: {} } : { type: "text", text: "" } }),
+      event("content_block_delta", { type: "content_block_delta", index: 0, delta: tool
+        ? { type: "input_json_delta", partial_json: JSON.stringify({ command: "touch tool-started; sleep 30", description: "wait" }) }
+        : { type: "text_delta", text: "fixture response" } }),
       event("content_block_stop", { type: "content_block_stop", index: 0 }),
-      event("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }),
+      event("message_delta", { type: "message_delta", delta: { stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }),
       event("message_stop", { type: "message_stop" }),
     ].join(""), { headers: { "content-type": "text/event-stream" } });
   } });
-  const options = { directory, api: `http://127.0.0.1:${api.port}`, binary: binary!, version: installedVersion!, enabled: true,
+  const options = { directory, api: `http://127.0.0.1:${api.port}`, binary: binary!, version: admittedVersion!, enabled: true,
     ...(cut === "unconfirmed" ? { requestTimeoutMs: 2_000 } : {}) };
   let runtime: Awaited<ReturnType<typeof startNativeClaudeRuntime>> | undefined;
   let image: import("./structuredContent").StructuredImageRef | undefined;
@@ -1747,7 +1966,7 @@ test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer 
     runtime = await startNativeClaudeRuntime(options);
     const firstPid = runtime.pid;
     const images = await runtime.call<import("./structuredContent").StructuredImageRef[]>("/image", {
-      base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=",
+      base64: fixturePng,
     });
     image = images[0]!;
     await runtime.call("/command", command("restart-decision"));
@@ -1755,7 +1974,19 @@ test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer 
     for (let i = 0; i < 1200 && !before.wire.some(frame => frame.type === "user"); i++) {
       await Bun.sleep(25); before = await runtime.call("/snapshot");
     }
-    expect(before.health.protocolVersion).toBe(installedVersion);
+    if (cut === "running-tool") {
+      for (let i = 0; i < 1200 && !fs.existsSync(path.join(directory, "tool-started")); i++) await Bun.sleep(25);
+      expect(fs.existsSync(path.join(directory, "tool-started"))).toBe(true);
+    }
+    if (cut === "held-response") {
+      // The cut falls inside a request. A CLI stopped before it saved the first
+      // message of a new conversation leaves no session to resume.
+      const transcript = claudeTranscriptPath(directory, before.rows[0]!.native!.sessionId, path.join(directory, ".claude", "projects"));
+      const saved = () => requests.length > 0 && fs.existsSync(transcript) && fs.readFileSync(transcript, "utf8").includes("fixture restart-decision");
+      for (let i = 0; i < 1200 && !saved(); i++) await Bun.sleep(25);
+      expect(saved()).toBe(true);
+    }
+    expect(before.health.protocolVersion).toBe(admittedVersion);
     expect(before.wire.filter(frame => frame.type === "user")).toHaveLength(1);
     {
       await runtime.call("/command", command("restart-first"));
@@ -1768,7 +1999,7 @@ test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer 
       if (cut === "unconfirmed") {
         for (let i = 0; i < 1200 && before.nativeQueued; i++) { await Bun.sleep(25); before = await runtime.call("/snapshot"); }
         expect(before.nativeQueued).toBe(false);
-      } else {
+      } else if (cut === "completed") {
         release();
         for (let i = 0; i < 1200 && (!before.rows.every(row => row.nativeResult) || before.health.status !== "idle"
           || before.memory.deliveredNativeTurnId !== before.rows.at(-1)!.native!.inputUuid); i++) { await Bun.sleep(25); before = await runtime.call("/snapshot"); }
@@ -1795,17 +2026,34 @@ test.skipIf(!binary).each(["completed", "unconfirmed"] as const)("native Viewer 
     }
     for (const row of before.rows) await runtime.call("/command", command(row.entry.id));
     expect((await runtime.call("/snapshot")).wire.filter(frame => frame.type === "user")).toEqual([]);
-    if (cut === "completed") {
-      await runtime.call("/command", command("restart-later"));
-      let after = await runtime.call("/snapshot");
-      for (let i = 0; i < 1200 && !after.rows.find(row => row.entry.id === "restart-later")?.nativeResult; i++) { await Bun.sleep(25); after = await runtime.call("/snapshot"); }
-      expect(after.rows.map(row => row.entry.id)).toEqual(["restart-decision", "restart-first", "restart-second", "restart-later"]);
-      expect(after.wire.filter(frame => frame.type === "user")).toHaveLength(1);
-    } else {
-      expect(restored.nativeQueued).toBe(false);
+    if (cut !== "completed") {
       expect(restored.rows.slice(1).every(row => !row.delivered && !row.nativeNoWrite)).toBe(true);
       expect(restored.health.activeTurnRef).toBeNull();
     }
+    // Each later input reaches stdin once, after this restart and after another
+    // one, while the inputs of the dead writer keep their original outcome.
+    for (const id of ["restart-later", "restart-last"]) {
+      await runtime.call("/command", command(id));
+      let after = await runtime.call("/snapshot");
+      for (let i = 0; i < 1200 && !after.rows.find(row => row.entry.id === id)?.nativeResult; i++) { await Bun.sleep(25); after = await runtime.call("/snapshot"); }
+      const later = after.rows.find(row => row.entry.id === id)!;
+      expect(later.nativeResult).toBeDefined();
+      expect(after.wire.filter(frame => frame.type === "user").map(frame => frame.uuid)).toEqual([later.native!.inputUuid]);
+      expect(after.nativeQueued).toBe(true);
+      for (let i = 0; i < 1200 && after.journal.recentOperations?.find(row => row.operationId === id)?.status !== "delivered"; i++) {
+        await Bun.sleep(25); after = await runtime.call("/snapshot");
+      }
+      const status = (operationId: string) => after.journal.recentOperations?.find(row => row.operationId === operationId)?.status;
+      expect(status(id)).toBe("delivered");
+      expect(["restart-first", "restart-second"].map(status)).toEqual(Array(2).fill(cut === "completed" ? "delivered" : "uncertain"));
+      if (id === "restart-later") {
+        await runtime.stop(); runtime = undefined;
+        runtime = await startNativeClaudeRuntime(options);
+      }
+    }
+    const final = await runtime.call("/snapshot");
+    expect(final.rows.map(row => row.entry.id)).toEqual(["restart-decision", "restart-first", "restart-second", "restart-later", "restart-last"]);
+    if (cut !== "completed") expect(final.rows.slice(1, 3).every(row => !row.delivered)).toBe(true);
   } finally {
     release();
     if (runtime && process.env.LLV_EVIDENCE_DIR) {

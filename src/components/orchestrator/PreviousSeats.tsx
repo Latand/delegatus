@@ -1,12 +1,13 @@
 "use client";
 
 import { ChevronLeft, ChevronRight, History } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { EngineMark } from "@/components/EngineMark";
 import { KanbanPopover } from "@/components/kanban/kanbanMenus";
 import { MobileSheetRow } from "@/components/mobile/MobileSheet";
+import { useTaskRecord } from "@/hooks/useFiles";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -105,52 +106,29 @@ export function seatSpan(t: TFunction, locale: Locale, row: Pick<SeatListRow, "h
     : t("orchPanel.seatHeldUntil", { to });
 }
 
-/* Notes a task list this page does not carry had to be fetched for; kept for
-   the tab so reopening a row does not fetch again. */
-const fetchedNotes = new Map<string, string>();
-
 type NotesState = { kind: "ready"; text: string } | { kind: "loading" } | { kind: "failed" };
 
-function useSeatNotes(taskId: string | null, tasks: readonly Pick<BoardTask, "id" | "details">[] | undefined, open: boolean): { state: NotesState | null; retry: () => void } {
+function useSeatNotes(taskId: string | null, tasks: readonly Pick<BoardTask, "id" | "details" | "omitted">[] | undefined, open: boolean): { state: NotesState | null; retry: () => void } {
   const local = taskId && tasks ? tasks.find((task) => task.id === taskId) : undefined;
-  const [fetched, setFetched] = useState<NotesState | null>(() => (taskId && fetchedNotes.has(taskId) ? { kind: "ready", text: fetchedNotes.get(taskId)! } : null));
-  const [attempt, setAttempt] = useState(0);
-  const needsFetch = open && Boolean(taskId) && !local && !(taskId && fetchedNotes.has(taskId));
-  useEffect(() => {
-    if (!needsFetch || !taskId) return;
-    const controller = new AbortController();
-    setFetched({ kind: "loading" });
-    fetch("/api/tasks", { signal: controller.signal })
-      .then(async (response) => {
-        if (!response.ok) throw new Error(String(response.status));
-        const body = (await response.json()) as { tasks?: Array<{ id?: string; details?: string }> };
-        const text = body.tasks?.find((task) => task.id === taskId)?.details ?? "";
-        fetchedNotes.set(taskId, text);
-        setFetched({ kind: "ready", text });
-      })
-      .catch((cause: unknown) => {
-        if ((cause as { name?: string }).name !== "AbortError") setFetched({ kind: "failed" });
-      });
-    return () => controller.abort();
-  }, [needsFetch, taskId, attempt]);
-  const retry = useCallback(() => setAttempt((value) => value + 1), []);
-  if (!taskId) return { state: null, retry };
-  if (local) return { state: { kind: "ready", text: local.details ?? "" }, retry };
-  return { state: fetched, retry };
+  const full = useTaskRecord(taskId, open && Boolean(taskId) && (!local || Boolean(local.omitted?.details)));
+  const retry = full.retry;
+  if (!taskId || !open) return { state: null, retry };
+  if (local && !local.omitted?.details) return { state: { kind: "ready", text: local.details ?? "" }, retry };
+  if (full.read === "ready" && full.task) return { state: { kind: "ready", text: full.task.details ?? "" }, retry };
+  return { state: { kind: full.read === "loading" ? "loading" : "failed" }, retry };
 }
 
 /**
  * Whether a row offers its notes. A task names it AND that task has notes —
  * never a guess: a surface that does not carry the task list reads the answer's
  * own `hasNotes`, so a seat with no notes draws no `Notes` button there either.
- * The freshest source wins: notes already fetched, then the page's task list,
- * then the status read.
+ * An omitted body confirms that the task has notes. Opening the row
+ * resolves its text through the same revision check as the task editor.
  */
-export function rowHasNotes(row: SeatListRow, tasks: readonly Pick<BoardTask, "id" | "details">[] | undefined): boolean {
+export function rowHasNotes(row: SeatListRow, tasks: readonly Pick<BoardTask, "id" | "details" | "omitted">[] | undefined): boolean {
   if (!row.taskId) return false;
-  if (fetchedNotes.has(row.taskId)) return Boolean(fetchedNotes.get(row.taskId));
   const local = tasks?.find((task) => task.id === row.taskId);
-  return local ? Boolean(local.details?.trim()) : row.hasNotes;
+  return local ? Boolean(local.omitted?.details || local.details?.trim()) : row.hasNotes;
 }
 
 /**
@@ -219,7 +197,7 @@ export function PreviousSeatsPopover({ project, anchor, rows, tasks, title, onCl
   project: string;
   anchor: HTMLElement;
   rows: readonly SeatListRow[];
-  tasks?: readonly Pick<BoardTask, "id" | "details">[];
+  tasks?: readonly Pick<BoardTask, "id" | "details" | "omitted">[];
   title: string;
   onClose: (refocus: boolean) => void;
   onOpenConversation?: (conversationId: string) => void;
@@ -272,7 +250,7 @@ export function PreviousSeatsPopover({ project, anchor, rows, tasks, title, onCl
 function SeatRow({ project, row, tasks, notesOpen, onToggleNotes, onOpen, openByLink }: {
   project: string;
   row: SeatListRow;
-  tasks?: readonly Pick<BoardTask, "id" | "details">[];
+  tasks?: readonly Pick<BoardTask, "id" | "details" | "omitted">[];
   notesOpen: boolean;
   onToggleNotes: () => void;
   onOpen: () => void;

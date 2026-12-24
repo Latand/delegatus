@@ -384,12 +384,14 @@ export function sessionProjectProjection(surfaceUnexpectedError = false): {
   archivedPaths: ReadonlySet<string>;
   latestPaths: readonly string[];
 } {
-  const projection = registryProjection(agentRegistry(), surfaceUnexpectedError);
-  if (!projection) return { projectByPath: new Map(), projectMetadataByPath: new Map(), archivedPaths: new Set(), latestPaths: [] };
-  return {
-    projectByPath: projection.projectByPath,
-    projectMetadataByPath: projection.projectMetadataByPath,
-    archivedPaths: projection.archivedPaths,
-    latestPaths: projection.latestPaths,
-  };
+  const registry = agentRegistry();
+  try {
+    return registry.readForFileScan(file => {
+      const { projectByPath, projectMetadataByPath, archivedPaths, latestPaths } = registryProjectionForSnapshot(file);
+      return { projectByPath, projectMetadataByPath, archivedPaths, latestPaths };
+    });
+  } catch (error) {
+    if (surfaceUnexpectedError && !(error instanceof RegistryReadError)) throw error;
+    return { projectByPath: new Map(), projectMetadataByPath: new Map(), archivedPaths: new Set(), latestPaths: [] };
+  }
 }

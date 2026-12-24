@@ -115,6 +115,10 @@ ports installed by `withStructuredSetupCustody`
 The early permit write marks every managed setup `executing` before its first
 process exists. Every later refusal therefore reads as a post-exec refusal.
 
+*Since #5115 each custody write has its own 5 s deadline from its first
+refusal, before and after exec alike. The limits quoted in this record describe
+the code at the time.*
+
 All five seats go through `writeSetupCustodyOffLoop`
 (`structuredSpawn.ts:3676-3716`). It replays a refused custody write with a
 bounded backoff (25 ms doubling to 250 ms; 5 s before exec, 2 s after). That
@@ -422,6 +426,24 @@ recorded identities.
 - The SIGKILL setup cut (`unstartedStageProcessRefusal`,
   `interruptedLaunch.ts:24`). A killed Viewer wrote neither the refused
   identity nor the withheld start, so its permit stays ambiguous.
+
+### A killed setup after the journal horizon
+
+The runtime journal keeps a bounded tail, about four hours at the observed
+rate. A lane parked on a SIGKILL setup cut (`interruptedLaunch.ts`) used to
+need its launch operation in that tail: once compaction removed it,
+`prepublicationStageJournalProof` answered false and retry-stage refused for
+good. The proof now accepts a missing launch operation for the setup cut only
+when the journal reports a non-zero retention floor, so compaction can explain
+the absence. Everything else still applies. The registry proof
+(`unstartedStageLaunchRefusal`) must hold before and after the read: no key,
+artifact path, conversation row or delivery record, every recorded setup
+process dead, no granted exec permit, and an executing phase only with the
+sandbox UID-map failure. The failure text that names the cut comes from the
+receipt or the parked attempt. Any session, turn or `spawn_message_<launch>`
+event in the retained tail still refuses. A missing launch operation in a
+journal that never compacted stays a refusal, because setup custody follows
+runtime admission. The before-admission cut keeps its refusal after compaction.
 
 ## Shared-path inventory
 

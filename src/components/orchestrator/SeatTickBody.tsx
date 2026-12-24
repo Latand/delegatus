@@ -21,6 +21,7 @@ function autonomyView(record: SeatTickSettingsAnswer | null): AutonomyView {
   return { state: !autonomyActive(episode, Date.now()) ? "off" : episode?.until ? "timed" : "unlimited", until: episode?.until ?? null, startedAt: episode?.startedAt ?? null, episode };
 }
 import { maintenanceReading, seatTickAge, seatTickLocalTime, seatTickReading, type MaintenanceReading, type SeatTickReading, type StatusSegment } from "./seatTickView";
+import { AntigravityConfirm } from "../onboarding/AntigravityConfirm";
 import { offeredModels, runtimeForEngine, runtimeForModel, useMaintainerRole, type MaintainerRoleRead, type MaintainerRuntime } from "./useMaintainerRole";
 import type { SeatTickChange, SeatTickSettingsRead } from "./useSeatTickSettings";
 
@@ -205,13 +206,14 @@ function maintenanceChangeOf(draft: MaintenanceDraft, maintenance: Pick<BoardMai
   return change;
 }
 
-export interface AutoRotateDraft { enabled: boolean; percent: string }
+export interface AutoRotateDraft { enabled: boolean; percent: string; hours: string }
 function autoRotateDraftOf(record: SeatTickSettingsAnswer | null): AutoRotateDraft {
-  return { enabled: record?.autoRotate?.enabled ?? false, percent: String(record?.autoRotate?.thresholdPercent ?? 50) };
+  return { enabled: record?.autoRotate?.enabled ?? false, percent: String(record?.autoRotate?.thresholdPercent ?? 50),
+    hours: String(record?.autoRotate?.maxAgeHours ?? record?.autoRotate?.defaultAgeHours ?? 6) };
 }
 function autoRotateSignatureOf(record: SeatTickSettingsAnswer | null): string {
   const a = record?.autoRotate;
-  return a ? [record?.project, a.enabled, a.thresholdPercent, a.updatedAt].join("") : "";
+  return a ? [record?.project, a.enabled, a.thresholdPercent, a.maxAgeHours, a.updatedAt].join("") : "";
 }
 function autoRotateChangeOf(draft: AutoRotateDraft, record: SeatTickSettingsAnswer | null): NonNullable<SeatTickChange["autoRotate"]> {
   const current = autoRotateDraftOf(record);
@@ -221,6 +223,11 @@ function autoRotateChangeOf(draft: AutoRotateDraft, record: SeatTickSettingsAnsw
     const raw = draft.percent.trim();
     const parsed = Number(raw);
     change.thresholdPercent = raw === "" ? null : Number.isFinite(parsed) ? parsed : raw;
+  }
+  if (draft.hours.trim() !== current.hours) {
+    const raw = draft.hours.trim();
+    const parsed = Number(raw);
+    change.maxAgeHours = raw === "" ? null : Number.isFinite(parsed) ? parsed : raw;
   }
   return change;
 }
@@ -273,6 +280,12 @@ export interface SeatTickDraftState {
   maintainer: MaintainerRoleRead;
   /** A refusal of the maintainer's runtime write, shown beside the picker. */
   runtimeError: string | null;
+  /** The drafted runtime moves the maintainer onto Antigravity (Gemini): nothing
+      is written until the operator confirms the move by name (`confirmAntigravity`)
+      or keeps the stored one. */
+  antigravityPending: boolean;
+  confirmAntigravity: () => void;
+  keepStoredRuntime: () => void;
   /** The tick and maintenance changes: one request. */
   change: SeatTickChange;
   /** Anything in the panel differs from what is stored. */
@@ -338,6 +351,8 @@ export function useSeatTickDraft(read: SeatTickSettingsRead): SeatTickDraftState
   const [runtimeDraft, setRuntimeDraft] = useState<MaintainerRuntime | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [roleSaving, setRoleSaving] = useState(false);
+  const [antigravityPending, setAntigravityPending] = useState(false);
+  const { t } = useLocale();
   const stored: MaintainerRuntime | null = maintainer.config
     ? { engine: maintainer.config.engine, model: maintainer.config.model, effort: maintainer.config.effort }
     : null;
@@ -360,17 +375,40 @@ export function useSeatTickDraft(read: SeatTickSettingsRead): SeatTickDraftState
        note that moved on the server refuses the whole save. */
     if (requestDirty && await read.save(change) && change.removeSeatNotes) setDraft(previous => ({ ...previous, removedNotes: [] }));
     if (roleDirty && runtimeDraft) {
-      /* The picker shows the new runtime as stored at once; a refusal puts the
-         operator's choice back as a draft beside the reason. A mapping that
-         moved under the panel shows the current value instead. */
-      const drafted = runtimeDraft;
-      setRuntimeDraft(null);
-      setRoleSaving(true);
-      const result = await maintainer.save(drafted);
-      setRoleSaving(false);
-      if (!result.ok) setRuntimeError(result.error);
-      if (!result.ok && !result.stale) setRuntimeDraft(drafted);
+      /* A role never lands on Antigravity (Gemini) without the operator's yes to
+         that move: the draft waits beside the picker, and nothing is sent. */
+      if (runtimeDraft.engine === "antigravity" && stored?.engine !== "antigravity") { setAntigravityPending(true); return; }
+      await writeRole(runtimeDraft, false);
     }
+  };
+
+  /* The picker shows the new runtime as stored at once; a refusal puts the
+     operator's choice back as a draft beside the reason. A mapping that moved
+     under the panel shows the current value instead. */
+  const writeRole = async (drafted: MaintainerRuntime, confirmed: boolean) => {
+    setRuntimeDraft(null);
+    setRoleSaving(true);
+    const result = await maintainer.save(drafted, { confirmAntigravity: confirmed });
+    setRoleSaving(false);
+    if (result.ok) return;
+    if (result.code === "antigravity_unconfirmed") {
+      /* The server saw a move the panel did not: ask, in the operator's words, rather than show its English. */
+      setRuntimeDraft(drafted);
+      setAntigravityPending(true);
+      return;
+    }
+    setRuntimeError(result.code === "role_presets_audit_unavailable" ? t("onboarding.agents.auditRefused") : result.error);
+    if (!result.stale) setRuntimeDraft(drafted);
+  };
+
+  const confirmAntigravity = () => {
+    if (!runtimeDraft || roleSaving) return;
+    setAntigravityPending(false);
+    void writeRole(runtimeDraft, true);
+  };
+  const keepStoredRuntime = () => {
+    setAntigravityPending(false);
+    setRuntimeDraft(null);
   };
 
   return {
@@ -388,10 +426,14 @@ export function useSeatTickDraft(read: SeatTickSettingsRead): SeatTickDraftState
     runtime,
     setRuntime: (next) => {
       setRuntimeError(null);
+      setAntigravityPending(false);
       setRuntimeDraft(next);
     },
     maintainer,
     runtimeError,
+    antigravityPending,
+    confirmAntigravity,
+    keepStoredRuntime,
     change,
     dirty: requestDirty || roleDirty || autonomyDirty,
     saving: read.saving || roleSaving,
@@ -401,6 +443,7 @@ export function useSeatTickDraft(read: SeatTickSettingsRead): SeatTickDraftState
 
 const DOT: Record<SeatTickReading["tone"], string> = {
   ok: "bg-success",
+  pending: "bg-accent",
   warn: "bg-warning",
   muted: "bg-muted",
   unknown: "border border-strong bg-transparent",
@@ -1003,6 +1046,16 @@ function SeatTickAutoRotate({ project, value, state, control, row, phone, now, l
         onChange={event => setDraft(previous => ({ ...previous, percent: event.target.value }))}
         className={`${control} ${phone ? "w-24" : "w-20"} shrink-0 text-right tabular-nums disabled:opacity-50`} />
     </label> : null}
+    {draft.enabled ? <label className={`flex min-w-0 items-center gap-2 ${row}`}>
+      <span className="min-w-0 flex-1 text-ui text-primary">{t("seatTick.autoRotate.ageLabel")}</span>
+      <input type="number" min={0} max={value.maxAgeLimit ?? 168} step={1} inputMode="numeric" data-seat-tick-auto-rotate-age
+        value={draft.hours} disabled={state.saving} placeholder={String(value.defaultAgeHours ?? 6)}
+        onChange={event => setDraft(previous => ({ ...previous, hours: event.target.value }))}
+        className={`${control} ${phone ? "w-24" : "w-20"} shrink-0 text-right tabular-nums disabled:opacity-50`} />
+    </label> : null}
+    {draft.enabled && value.compaction ? <p data-seat-tick-auto-rotate-compaction role="status" className="min-w-0 break-words text-caption leading-4 text-secondary">
+      {t("seatTick.autoRotate.compaction", { compact: Math.round(value.compaction.compactAtTokens / 1000), rotate: Math.round(value.compaction.rotateAtTokens / 1000) })}
+    </p> : null}
     {value.lastAttempt ? <p data-seat-tick-auto-rotate-failed role="status" className="min-w-0 break-words text-caption leading-4 text-warning">
       {/* The engine's error is English and technical; the reply keeps it for agents. */}
       {t("seatTick.autoRotate.lastFailed", { time: seatTickLocalTime(value.lastAttempt.startedAt, now, locale) ?? t("seatTick.unknown"),
@@ -1068,7 +1121,7 @@ function SeatTickCuration({ value, state, control, row, phone, now, locale, onOp
         <div className={`flex min-w-0 items-baseline gap-2 ${phone ? "min-h-6" : ""}`}>
           <span className="shrink-0 text-caption text-muted">{t("seatTick.maintenance.row.last")}</span>
           <span className="min-w-0 flex-1 break-words text-right text-ui text-primary">{run
-            ? t(run.state === "succeeded" ? "seatTick.maintenance.status.done" : "seatTick.maintenance.status.failed", { time: endedAt ?? t("seatTick.unknown") })
+            ? t(run.state === "partial" ? "seatTick.curation.partial" : run.state === "succeeded" ? "seatTick.maintenance.status.done" : "seatTick.maintenance.status.failed", { time: endedAt ?? t("seatTick.unknown") })
             : t(value.runsError ? "seatTick.unknown" : "seatTick.curation.never")}</span>
         </div>
         {counts ? <span data-seat-tick-curation-counts className="break-words text-right text-caption text-secondary">{counts}</span> : null}
@@ -1130,6 +1183,9 @@ function SeatTickMaintenance({ maintenance, view, state, control, row, phone, on
         <AgentPicker runtime={runtime} maintainer={maintainer} state={state} phone={phone} />
       ) : maintainer.failed ? (
         <p role="status" data-seat-tick-agent-unreadable className="text-caption leading-4 text-warning">{t("seatTick.maintenance.agentUnreadable")}</p>
+      ) : null}
+      {state.antigravityPending ? (
+        <AntigravityConfirm labels={[t("onboarding.agents.role.maintainer")]} onConfirm={state.confirmAntigravity} onCancel={state.keepStoredRuntime} />
       ) : null}
       {state.runtimeError ? (
         <p role="alert" data-seat-tick-agent-error className="rounded-control border border-danger/40 bg-danger/10 px-2 py-1.5 text-ui leading-4 text-danger">

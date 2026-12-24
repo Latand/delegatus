@@ -141,6 +141,7 @@ function isProviderWait(value: unknown): boolean {
     && (wait.receiptWaitStartedAt === undefined || dated(wait.receiptWaitStartedAt))
     && (wait.capacityProbes === undefined || Number.isSafeInteger(wait.capacityProbes) && Number(wait.capacityProbes) >= 0)
     && (wait.retryCancelled === undefined || typeof wait.retryCancelled === "boolean")
+    && (wait.hostRetirementBlockedBy === undefined || typeof wait.hostRetirementBlockedBy === "string" && wait.hostRetirementBlockedBy.length <= 300)
     && (wait.stageRetry === undefined || (
       wait.stageRetry !== null && typeof wait.stageRetry === "object" && !Array.isArray(wait.stageRetry)
       && isNullableString((wait.stageRetry as Record<string, unknown>).controlGeneration)
@@ -353,6 +354,15 @@ function isAttempt(value: unknown, index: number): boolean {
       && ["attempt", "round"].every(key => Number.isSafeInteger((attempt.publicationRepairFrom as Record<string, unknown>)[key])
         && Number((attempt.publicationRepairFrom as Record<string, unknown>)[key]) > 0)
     )) &&
+    (attempt.publicationMetadataRewrite === undefined || (
+      attempt.publicationMetadataRewrite !== null && typeof attempt.publicationMetadataRewrite === "object"
+      && !Array.isArray(attempt.publicationMetadataRewrite)
+      && typeof (attempt.publicationMetadataRewrite as Record<string, unknown>).stageId === "string"
+      && ["attempt", "round"].every(key => Number.isSafeInteger((attempt.publicationMetadataRewrite as Record<string, unknown>)[key])
+        && Number((attempt.publicationMetadataRewrite as Record<string, unknown>)[key]) > 0)
+      && typeof (attempt.publicationMetadataRewrite as Record<string, unknown>).publishedSha === "string"
+      && /^[0-9a-f]{40}$/i.test((attempt.publicationMetadataRewrite as Record<string, string>).publishedSha)
+    )) &&
     (attempt.publicationRetry === undefined || (
       attempt.publicationRetry !== null && typeof attempt.publicationRetry === "object"
       && !Array.isArray(attempt.publicationRetry)
@@ -377,6 +387,7 @@ function isAttempt(value: unknown, index: number): boolean {
     (attempt.accountHolds === undefined || Array.isArray(attempt.accountHolds) && attempt.accountHolds.every(isSuspensionHold)) &&
     (attempt.runtimeEvidenceSince === undefined || typeof attempt.runtimeEvidenceSince === "string" && Number.isFinite(Date.parse(attempt.runtimeEvidenceSince))) &&
     (attempt.runtimeAccountPin === undefined || isNullableString(attempt.runtimeAccountPin)) &&
+    (attempt.claudeAccountKept === undefined || typeof attempt.claudeAccountKept === "string") &&
     (attempt.memoryCap === undefined || normalizeAgentMemoryCap(attempt.memoryCap) !== null) &&
     isAttemptDefinition(attempt.definition) &&
     isSpawnActivation(attempt.activation) &&
@@ -649,6 +660,8 @@ function isUnconfirmedHost(value: unknown): value is PipelineUnconfirmedHost {
     && isNullableString(host.conversationId)
     && isNullableString(host.agentPath)
     && (host.paneId === undefined || isNullableString(host.paneId))
+    && (host.launchId === undefined || isNullableString(host.launchId))
+    && (host.parkedRefusal === undefined || host.parkedRefusal === true)
     && isNullableString(host.operationId)
     && typeof host.detail === "string"
     && typeof host.at === "string";
@@ -856,6 +869,7 @@ function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> 
       && /^[0-9a-f]{40}$/i.test(delivery.pendingPullRequestRefresh.sha)
       && Number.isSafeInteger(delivery.pendingPullRequestRefresh.number) && delivery.pendingPullRequestRefresh.number > 0
       && typeof delivery.pendingPullRequestRefresh.summary === "string" && delivery.pendingPullRequestRefresh.summary.length <= 60 * 1024
+      && (delivery.pendingPullRequestRefresh.kind === undefined || delivery.pendingPullRequestRefresh.kind === "review-pass")
       && (delivery.pendingPullRequestRefresh.nextAttemptAt === undefined || Number.isFinite(Date.parse(delivery.pendingPullRequestRefresh.nextAttemptAt)))))
     && (delivery.pendingFirstPullRequest === undefined || Boolean(delivery.pendingFirstPullRequest
       && Number.isSafeInteger(delivery.pendingFirstPullRequest.epoch) && delivery.pendingFirstPullRequest.epoch === delivery.epoch
@@ -966,10 +980,14 @@ function isMergeRefresh(value: unknown): boolean {
 }
 
 /** The merge runner's record (#2187 §4.4). */
-function isPipelineMerge(value: unknown): boolean {
+export function isPipelineMerge(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const merge = value as Record<string, unknown>;
+  const retry = merge.authorRetry as Record<string, unknown> | undefined;
   return MERGE_STATES.has(String(merge.state))
+    && (retry === undefined || Boolean(retry && typeof retry.repository === "string" && retry.repository
+      && Number.isSafeInteger(retry.prNumber) && Number(retry.prNumber) > 0
+      && typeof retry.head === "string" && Number.isSafeInteger(retry.attempt)))
     && (merge.effectUncertain === undefined || typeof merge.effectUncertain === "boolean")
     && (merge.gitOnly === undefined || merge.gitOnly === true)
     && (merge.refresh === undefined || isMergeRefresh(merge.refresh))

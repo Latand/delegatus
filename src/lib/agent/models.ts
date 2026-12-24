@@ -14,6 +14,7 @@ export type AgentModelOption = {
   retired?: true;
 };
 
+export const CODEX_GPT63_ASTRA_MODEL = "gpt-6.3-astra";
 export const CODEX_GPT62_SOL_MODEL = "gpt-6.2-sol";
 export const CODEX_GPT62_ASTRA_MODEL = "gpt-6.2-astra";
 export const CODEX_ASTRA_MODEL = "gpt-6-astra";
@@ -26,14 +27,15 @@ export const CODEX_TERRA_MODEL = "gpt-5.6-terra";
 export const CODEX_LUNA_MODEL = "gpt-5.6-luna";
 
 // Wire admission remains stable when a picker retires an older choice.
-const CODEX_LAUNCH_MODEL_IDS = [CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL, CODEX_ASTRA_MODEL, CODEX_GPT61_SOL_MODEL,
+const CODEX_LAUNCH_MODEL_IDS = [CODEX_GPT63_ASTRA_MODEL, CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL, CODEX_ASTRA_MODEL, CODEX_GPT61_SOL_MODEL,
   CODEX_GPT6_SOL_MODEL, CODEX_GPT6_LUNA_MODEL, CODEX_SOL_MODEL,
   CODEX_TERRA_MODEL, CODEX_LUNA_MODEL, CODEX_GPT61_TERRA_MODEL] as const;
 
 /** Models offered by Codex Cloud transports; the existing default stays Sol 6.1. */
-export const CODEX_CLOUD_MODEL_IDS: readonly string[] = [CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL, CODEX_GPT61_SOL_MODEL];
+export const CODEX_CLOUD_MODEL_IDS: readonly string[] = [CODEX_GPT63_ASTRA_MODEL, CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL, CODEX_GPT61_SOL_MODEL];
 
 const CODEX_IMAGE_INPUT_MODELS = new Set([
+  CODEX_GPT63_ASTRA_MODEL,
   CODEX_GPT62_SOL_MODEL,
   CODEX_GPT62_ASTRA_MODEL,
   CODEX_ASTRA_MODEL,
@@ -68,9 +70,16 @@ const ANTIGRAVITY_MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 
 export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity", readonly AgentModelOption[]> = {
   claude: [
+    // Opus 5.6 and Sonnet 5.6 ship in Claude Code 2.1.354, whose `opus` and
+    // `sonnet` aliases still launch the 5.5 releases. Fresh menus offer the
+    // pinned 5.6 rows; the alias and 5.5 rows are retired, so saved selections
+    // and pins keep reading and launching what they named.
+    { id: "claude-opus-5-6", label: "Opus 5.6", shortLabel: "Opus 5.6", use: "review" },
+    { id: "claude-sonnet-5-6", label: "Sonnet 5.6", shortLabel: "Sonnet 5.6", use: "implement" },
     // Claude Code 2.1.280 resolves the `opus` alias to claude-opus-5-5 on
     // first-party auth, so the alias row names what it launches.
-    { id: "opus", label: "Opus 5.5", shortLabel: "Opus 5.5", use: "review" },
+    { id: "opus", label: "Opus 5.5", shortLabel: "Opus 5.5", use: "review", retired: true },
+    { id: "claude-opus-5-5", label: "Claude Opus 5.5", shortLabel: "Opus 5.5", use: "review", retired: true },
     // What `fable` runs depends on the installed Claude Code: 2.1.318 resolves
     // it to claude-fable-5-1, 2.1.321 to claude-fable-5-2. Its label names no
     // version, and fresh menus offer the pinned Fable 5.2 row instead, which
@@ -79,10 +88,10 @@ export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity
     { id: "fable", label: "Fable", shortLabel: "Fable", use: "general", retired: true },
     { id: "claude-fable-5-2", label: "Fable 5.2", shortLabel: "Fable 5.2", use: "general" },
     { id: "claude-fable-5-1", label: "Fable 5.1", shortLabel: "Fable 5.1", use: "general", retired: true },
-    { id: "sonnet", label: "Sonnet", shortLabel: "Sonnet", use: "implement" },
+    { id: "sonnet", label: "Sonnet", shortLabel: "Sonnet", use: "implement", retired: true },
     // Pinned id of the Sonnet the `sonnet` alias resolves to in Claude Code
     // 2.1.284. The alias moves when the next Sonnet ships; this row does not.
-    { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", shortLabel: "Sonnet 5.5", use: "implement" },
+    { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", shortLabel: "Sonnet 5.5", use: "implement", retired: true },
     // Claude Code 2.1.296 resolves `haiku` to claude-haiku-5-5 on
     // first-party auth. Haiku 4.5 is retired: saved selections still read and launch.
     { id: "haiku", label: "Haiku 5.5", shortLabel: "Haiku 5.5", use: "general", duplicateOf: "claude-haiku-5-5" },
@@ -93,6 +102,7 @@ export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity
     // Catalogue order is independent of the shipped launch fallback below.
     // Fresh menus offer the current rows; the retired rows keep saved
     // selections and transcript provenance readable.
+    { id: CODEX_GPT63_ASTRA_MODEL, label: "GPT-6.3-Astra", shortLabel: "6.3-Astra", use: "review" },
     { id: CODEX_GPT62_SOL_MODEL, label: "GPT-6.2-Sol", shortLabel: "6.2-Sol", use: "review" },
     { id: CODEX_GPT62_ASTRA_MODEL, label: "GPT-6.2-Astra", shortLabel: "6.2-Astra", use: "review" },
     { id: CODEX_ASTRA_MODEL, label: "GPT-6-Astra", shortLabel: "6-Astra", use: "review" },
@@ -176,7 +186,7 @@ export function validateLaunchModel(engine: "claude" | "codex" | "copilot" | "an
 export function defaultModelFor(engine: "claude" | "codex" | "copilot" | "antigravity"): string {
   if (engine === "copilot") return COPILOT_AUTO_MODEL;
   if (engine === "antigravity") return ANTIGRAVITY_DEFAULT_MODEL;
-  return engine === "codex" ? CODEX_GPT61_SOL_MODEL : "opus";
+  return engine === "codex" ? CODEX_GPT61_SOL_MODEL : "claude-opus-5-6";
 }
 
 const CLAUDE_MODEL_FAMILIES = ["fable", "opus", "sonnet", "haiku"] as const;
@@ -265,7 +275,7 @@ export function modelDisplayName(engine: string, model: string): string {
     absent model resolves to the launch default. An unknown explicit model has
     no known tier and uses only the general windows. */
 export function claudeSpawnTier(model: string | null | undefined): string | null {
-  return model?.trim() ? normalizeClaudeLaunchModel(model) : defaultModelFor("claude");
+  return normalizeClaudeLaunchModel(model?.trim() ? model : defaultModelFor("claude"));
 }
 
 const CLAUDE_TIER_DISPLAY: Record<string, string> = { fable: "Fable", mythos: "Mythos", opus: "Opus", sonnet: "Sonnet", haiku: "Haiku" };

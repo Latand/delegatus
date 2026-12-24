@@ -344,7 +344,9 @@ test.each(["completed", "needs_decision"] as const)("Timeline expands resumed wo
   expect(q(host, '[data-timeline-task="resumed"]')?.getAttribute("data-expanded")).toBe("1");
   expect(qa(host, '[data-live="1"] [data-timeline-bar]')).toHaveLength(1);
   expect(qa(host, '[data-live="0"] [data-timeline-bar]')).toHaveLength(1);
-  expect(qa(host, '[data-timeline-strip]')).toHaveLength(2);
+  // Only the resumed turn has a recorded interval. The completed attempt
+  // ended ten minutes ago, before the current turn began.
+  expect(qa(host, '[data-timeline-strip]')).toHaveLength(1);
 });
 
 test("a card opens its task, and a row no task owns opens its conversation", () => {
@@ -500,7 +502,7 @@ test("Done opens twenty cards at a time and counts them all", () => {
   expect(q(host, "[data-phone-kanban-more]")).toBeNull();
 });
 
-test("a card whose pipeline waits on the operator says the lane's state and draws the chain", () => {
+test("a card whose pipeline parked draws the chain and asks nothing: the stop is its seat's", () => {
   const files = [file(1)];
   const parked = {
     id: "parked", task: "Mobile data: stop repeated full-board downloads", project: "fixture", state: "needs_decision", taskIds: ["t1"],
@@ -514,10 +516,11 @@ test("a card whose pipeline waits on the operator says the lane's state and draw
   } as unknown as Pipeline;
   const { host } = mount({ files, tasks: [task("t1", "assigned", [files[0]!.path], "Mobile data: stop repeated full-board downloads and hidden-tab traffic")], pipelines: [parked], attention: [attentionKey.pipeline("parked")] });
   const card = q(host, '[data-phone-card="task:t1"]')!;
-  expect(card.getAttribute("data-edge")).toBe("warning");
-  expect(q(card, "[data-phone-card-badge]")!.getAttribute("data-pstate")).toBe("needs_decision");
+  /* «Needs you» holds forms only (operator, 2026-12-04): no edge, no badge, no ⚠. */
+  expect(card.getAttribute("data-edge")).toBeNull();
+  expect(q(card, "[data-phone-card-badge]")).toBeNull();
   expect(q(card, '[data-density="card"]')!.getAttribute("data-pipeline")).toBe("parked");
-  expect(q(host, "[data-phone-kanban-tab=assigned] [data-phone-tab-needs]")!.textContent).toBe("1");
+  expect(q(host, "[data-phone-kanban-tab=assigned] [data-phone-tab-needs]")).toBeNull();
 });
 
 test("a tap on a stage pill of the card's lane opens that stage's agent, within 11 px of it; any other tap opens the task (2026-10-16)", () => {
@@ -949,8 +952,408 @@ test("a phone card with a shown lane and stopped work with no reason keeps its s
     runs: [{ stageId: "implement", attempts: [{ n: 1, state: "passed", startedAt: new Date((NOW - 2_460) * 1000).toISOString(), completedAt: new Date((NOW - 600) * 1000).toISOString(), effectiveRole: {} }] }],
     createdAt: "2026-09-14T10:00:00.000Z",
   } as unknown as Pipeline;
-  const { host } = mount({ files, tasks: [task("t1", "assigned", [files[0]!.path], "Mobile data: stop repeated full-board downloads")], pipelines: [finished] });
+  // A terminal lane sends an ordinary assignment back to Inbox. Exercise
+  // the stopped state on a task that the operator explicitly blocked.
+  const { host } = mount({ files, tasks: [task("t1", "blocked", [files[0]!.path], "Mobile data: stop repeated full-board downloads")], pipelines: [finished] });
   const card = q(host, '[data-phone-card="task:t1"]')!;
   expect(q(card, '[data-density="card"]')).not.toBeNull();
   expect(q(card, "[data-card-state-text]")!.textContent).toMatch(/^Stopped, no reason given/);
+});
+
+/* The board summary leaves older finished tasks out and counts them
+   (docs/design/board-cold-load-summary.md): ⋯ › Hidden tasks counts them too
+   and pages them in from /api/tasks. */
+test("⋯ › Hidden tasks counts the finished tasks the summary left out and pages them in", async () => {
+  const { resetFilesClientCacheForTests, useFiles } = await import("@/hooks/useFiles");
+  const realFetch = globalThis.fetch;
+  const asked: string[] = [];
+  globalThis.fetch = ((input: string) => {
+    const url = String(input);
+    asked.push(url);
+    if (url.startsWith("/api/files")) return Promise.resolve(Response.json({ files: [], tasks: [], pipelines: [], flows: [], workflows: [], readProjection: "board-summary",
+      boardWindow: { retainedAt: "2026-11-28T12:00:00.000Z", textClip: 600, omitted: { fixture: { tasks: 2 }, elsewhere: { tasks: 9 } } } }, { headers: { ETag: '"summary"' } }));
+    return Promise.resolve(Response.json({ tasks: [{ ...task("old1", "done", [], "Finished long ago"), doneAt: "2026-11-01T00:00:00.000Z" }], nextCursor: null }));
+  }) as typeof fetch;
+  resetFilesClientCacheForTests();
+  const feedHost = dom.document.createElement("div");
+  const feed = createRoot(feedHost as unknown as Element);
+  roots.push(feed);
+  function Feed() { useFiles(); return null; }
+  try {
+    flushSync(() => feed.render(<Feed />));
+    const until = async (ready: () => boolean) => {
+      const deadline = performance.now() + 2000;
+      while (!ready()) {
+        if (performance.now() > deadline) throw new Error("Older tasks did not settle");
+        await sleep(0);
+      }
+    };
+    const counts: number[] = [];
+    const { nav } = mount({ files: [], tasks: [], onHiddenCount: (count) => counts.push(count) });
+    await until(() => counts.at(-1) === 2);
+    // This project's count only; another project's omissions are not this board's.
+    expect(counts.at(-1)).toBe(2);
+    flushSync(() => nav.openSheet("hidden"));
+    await until(() => Boolean(dom.document.querySelector("[data-phone-older-row]")));
+    const older = q(dom.document.body as unknown as HTMLElement, "[data-phone-older]")!;
+    expect(older.getAttribute("data-phone-older")).toBe("2");
+    expect(older.textContent).toContain(en("kanban.trayOlderCount", { count: 2 }));
+    expect(asked.filter((url) => url.startsWith("/api/tasks"))).toEqual(["/api/tasks?status=done&doneBefore=2026-11-28T12%3A00%3A00.000Z&limit=50&project=fixture"]);
+    expect(qa(older, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row"))).toEqual(["old1"]);
+    expect(q(older, "[data-phone-older-more]")).toBeNull();
+    // Every target on the row is a phone-sized control.
+    expect(q(older, "[data-phone-hidden-show]")!.className).toContain("min-h-11");
+  } finally {
+    globalThis.fetch = realFetch;
+    resetFilesClientCacheForTests();
+  }
+});
+
+test("the open Hidden tasks sheet draws an older task only while the server's answer for it stands, and offers Retry when it does not answer", async () => {
+  const { CatalogFeed, olderListStaysConfirmed, scriptOlderTasks, until } = await import("@/hooks/olderTaskReads.fixture");
+  const board = scriptOlderTasks("fixture");
+  const feed = createRoot(dom.document.createElement("div") as unknown as Element);
+  roots.push(feed);
+  const body = dom.document.body as unknown as HTMLElement;
+  try {
+    flushSync(() => feed.render(<CatalogFeed />));
+    const counts: number[] = [];
+    const { nav, opened } = mount({ files: [], tasks: [], onHiddenCount: (count) => counts.push(count) });
+    await until(() => counts.at(-1) === 2, "the omitted count");
+    flushSync(() => nav.openSheet("hidden"));
+    await olderListStaysConfirmed({
+      board, project: "fixture", opened: () => opened.tasks, text: () => q(body, "[data-phone-older]")?.textContent ?? "",
+      rows: () => qa(body, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row")),
+      hold: (id) => { const open = q(body, `[data-phone-older-row="${id}"] button`)!; return () => flushSync(() => open.click()); },
+      loading: () => q(body, "[data-phone-older-more=loading]") !== null,
+      failed: () => q(body, "[data-phone-older-failed]") !== null,
+      retry: () => flushSync(() => q(body, "[data-phone-older-failed] button")!.click()),
+    });
+  } finally { board.restore(); }
+});
+
+/* Show on an older finished row is the desktop tray's read, never the stored
+   `board` preference: that write cannot bring back a task past its retention,
+   so it would announce a card that never stands. */
+test("Show on an older finished task reads its record and stands its card in Done past the Done window: the receipt follows the card, a refused read offers Retry, a task that is gone says so, and nothing is written", async () => {
+  const { olderTask, scriptOlderTasks, tasksAnswer, until } = await import("@/hooks/olderTaskReads.fixture");
+  const { useFiles } = await import("@/hooks/useFiles");
+  const { resetOpenedOlderTasksForTests } = await import("./phoneOpenedOlder");
+  /* The summary carries no task of the project and leaves two older ones out;
+     twenty-one tasks finished just now fill the Done window of twenty. */
+  const board = scriptOlderTasks("fixture", 2);
+  const recent = Array.from({ length: 21 }, (_, index) => task(`recent-${String(index).padStart(2, "0")}`, "done"));
+  const patches: string[] = [];
+  const ports: TaskMutationPorts = {
+    async patch(id): Promise<PatchResult> { patches.push(id); return { ok: false, status: 500, error: "no write belongs to this" }; },
+    async read() { return null; },
+    changed() {},
+  };
+  const host = dom.document.createElement("div");
+  dom.document.body.appendChild(host);
+  const root = createRoot(host as unknown as Element);
+  roots.push(root);
+  const { nav } = fakeNav();
+  const counts: number[] = [];
+  function Page({ shown }: { shown: boolean }) {
+    const data = useFiles();
+    return (
+      <MobileNavContext.Provider value={nav}>
+        {shown ? <MobileKanban layout={layout([])} project="fixture" groups={[]} manual={[]} files={[]} flows={[]} pipelines={[]} tasks={[]}
+          allTasks={[...recent, ...data.tasks]} drafts={[]} now={NOW} seatRefs={null} attention={[]} mutationPorts={ports}
+          onOpenTask={() => {}} onOpenConversation={() => {}} onOpenPipeline={() => {}} onHiddenCount={(count) => counts.push(count)} /> : null}
+        <Receipt />
+      </MobileNavContext.Provider>
+    );
+  }
+  const body = dom.document.body as unknown as HTMLElement;
+  const view = host as unknown as HTMLElement;
+  const receipt = () => q(view, "[data-test-receipt]");
+  const receiptText = () => receipt()?.childNodes[0]?.textContent ?? null;
+  const card = (id: string) => q(view, `[data-phone-kanban-column="done"] [data-phone-card="task:${id}"]`);
+  const doneCount = () => q(view, '[data-phone-kanban-tab="done"] [data-phone-tab-count]')!.getAttribute("data-phone-tab-count");
+  const olderRows = () => qa(body, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row"));
+  const openSheet = async () => {
+    flushSync(() => nav.openSheet("hidden"));
+    await until(() => board.waiting() > 0, "the older page");
+  };
+  const full = (id: string) => ({ ...olderTask(id, "fixture"), details: `Full details of ${id}`, revision: `task-v1:${id}` });
+  try {
+    flushSync(() => root.render(<Page shown />));
+    await until(() => counts.at(-1) === 2, "the count of older tasks");
+    expect(doneCount()).toBe("21");
+    expect(q(view, "[data-phone-kanban-more]")?.getAttribute("data-phone-kanban-more")).toBe("1");
+    await openSheet();
+    await board.answer(tasksAnswer(olderTask("kept", "fixture"), olderTask("gone", "fixture")));
+    expect(olderRows()).toEqual(["kept", "gone"]);
+
+    // Show closes the sheet and reads the full record; until it answers nothing is claimed.
+    click(q(body, '[data-phone-older-row="kept"] [data-phone-older-show]'));
+    await until(() => board.waiting() > 0, "the full record read");
+    expect(new URL(board.asked.at(-1)!, "http://localhost").searchParams.getAll("id")).toEqual(["kept"]);
+    expect(nav.getState().sheet).toBeNull();
+    expect({ receipt: receipt(), card: card("kept"), done: doneCount() }).toEqual({ receipt: null, card: null, done: "21" });
+
+    // A refused read says so with Retry, and still draws no card.
+    await board.answer(new Response("busy", { status: 503 }));
+    await until(() => receipt() !== null, "the failure receipt");
+    expect(receiptText()).toBe("Couldn't show «Invoice kept»: The task could not be read.");
+    expect({ card: card("kept"), done: doneCount() }).toEqual({ card: null, done: "21" });
+
+    // Retry reads again: the card stands in Done, past its window of twenty, and only then the board says so.
+    click(q(view, "[data-test-undo]"));
+    await until(() => board.waiting() > 0, "the retried read");
+    expect(receipt()).toBeNull();
+    await board.answer(Response.json({ tasks: [full("kept")] }));
+    await until(() => receipt() !== null, "the receipt");
+    expect(receiptText()).toBe("«Invoice kept» is back on the board");
+    expect(q(view, "[data-test-undo]")).toBeNull();
+    expect(card("kept")).not.toBeNull();
+    expect(doneCount()).toBe("22");
+    expect(q(view, "[data-phone-kanban]")!.getAttribute("data-phone-kanban-active")).toBe("done");
+    // It was a read: no board preference, no completion date, nothing else was sent.
+    expect(patches).toEqual([]);
+    expect(board.asked.every((url) => url.startsWith("/api/tasks?"))).toBe(true);
+
+    // The card stands for the document: the board leaves the screen for a task and comes back with it.
+    flushSync(() => root.render(<Page shown={false} />));
+    flushSync(() => root.render(<Page shown />));
+    expect(card("kept")).not.toBeNull();
+    expect(doneCount()).toBe("22");
+
+    // A task the server no longer answers is said to be gone, with no Retry and no card.
+    flushSync(() => receipts.dismiss());
+    await openSheet();
+    await board.answer(tasksAnswer(olderTask("kept", "fixture"), olderTask("gone", "fixture")));
+    expect(olderRows()).toEqual(["gone"]);
+    click(q(body, '[data-phone-older-row="gone"] [data-phone-older-show]'));
+    await board.answer(Response.json({ tasks: [] }));
+    await until(() => receipt() !== null, "the gone receipt");
+    expect(receiptText()).toBe("Couldn't show «Invoice gone»: This task is no longer available.");
+    expect(q(view, "[data-test-undo]")).toBeNull();
+    expect({ card: card("gone"), done: doneCount() }).toEqual({ card: null, done: "22" });
+    expect(card("kept")).not.toBeNull();
+    expect(patches).toEqual([]);
+    expect(board.waiting()).toBe(0);
+  } finally {
+    flushSync(() => root.unmount());
+    roots.splice(roots.indexOf(root), 1);
+    resetOpenedOlderTasksForTests();
+    board.restore();
+  }
+});
+
+test("Show on a finished task past its retention reads its record whichever list its row is in: a task this document opened by its id stands in Done once with nothing written, a stalled read offers Retry and a task that is gone says so, while a task inside its retention keeps the stored preference", async () => {
+  const { olderTask, scriptOlderTasks, tasksAnswer, until } = await import("@/hooks/olderTaskReads.fixture");
+  const { openOlderTaskRecord, useFiles } = await import("@/hooks/useFiles");
+  const { resetOpenedOlderTasksForTests } = await import("./phoneOpenedOlder");
+  /* The summary leaves three older tasks out. One finished card stands in
+     Done, and one task finished inside its retention was taken off the board. */
+  const board = scriptOlderTasks("fixture", 3);
+  const full = (id: string) => ({ ...olderTask(id, "fixture"), details: `Full details of ${id}`, revision: `task-v1:${id}` });
+  const recent = [task("c3", "done"), { ...task("n1", "done", [], "Taken off the board"), board: "hidden" } as BoardTask];
+  const patches: Array<{ id: string; board: unknown }> = [];
+  const ports: TaskMutationPorts = {
+    async patch(id, body): Promise<PatchResult> {
+      patches.push({ id, board: (body as { board?: unknown }).board });
+      return { ok: false, status: 500, error: "the write was refused" };
+    },
+    async read() { return null; },
+    changed() {},
+  };
+  const host = dom.document.createElement("div");
+  dom.document.body.appendChild(host);
+  const root = createRoot(host as unknown as Element);
+  roots.push(root);
+  const { nav } = fakeNav();
+  const counts: number[] = [];
+  function Page() {
+    const data = useFiles();
+    return (
+      <MobileNavContext.Provider value={nav}>
+        <MobileKanban layout={layout([])} project="fixture" groups={[]} manual={[]} files={[]} flows={[]} pipelines={[]} tasks={[]}
+          allTasks={[...recent, ...data.tasks]} drafts={[]} now={NOW} seatRefs={null} attention={[]} mutationPorts={ports}
+          onOpenTask={() => {}} onOpenConversation={() => {}} onOpenPipeline={() => {}} onHiddenCount={(count) => counts.push(count)} />
+        <Receipt />
+      </MobileNavContext.Provider>
+    );
+  }
+  const body = dom.document.body as unknown as HTMLElement;
+  const view = host as unknown as HTMLElement;
+  const receipt = () => q(view, "[data-test-receipt]");
+  const receiptText = () => receipt()?.childNodes[0]?.textContent ?? null;
+  const cards = (id: string) => qa(view, `[data-phone-kanban-column="done"] [data-phone-card="task:${id}"]`).length;
+  const doneCount = () => q(view, '[data-phone-kanban-tab="done"] [data-phone-tab-count]')!.getAttribute("data-phone-tab-count");
+  const ordinaryRows = () => qa(body, "[data-phone-hidden-row]").map((row) => row.getAttribute("data-phone-hidden-row"));
+  const olderRows = () => qa(body, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row"));
+  /* The task is opened by its id, as the Tasks list, a link and a restored screen open it. */
+  const openById = async (id: string) => {
+    const read = openOlderTaskRecord(id);
+    await board.answer(Response.json({ tasks: [full(id)] }));
+    expect(await read).toBe(true);
+  };
+  const openSheet = async () => {
+    flushSync(() => nav.openSheet("hidden"));
+    await until(() => board.waiting() > 0, "the older page");
+    await board.answer(tasksAnswer(olderTask("other", "fixture")));
+  };
+  const show = (id: string) => click(q(body, `[data-phone-hidden-row="${id}"] [data-phone-hidden-show]`));
+  try {
+    flushSync(() => root.render(<Page />));
+    await until(() => counts.at(-1) === 4, "the count of hidden tasks");
+    await openById("byid");
+    await openById("lost");
+    // Each is one of the sheet's own rows now, and no longer one of the older count.
+    expect({ hidden: counts.at(-1), done: doneCount(), card: cards("byid") }).toEqual({ hidden: 4, done: "1", card: 0 });
+    await openSheet();
+    expect({ ordinary: ordinaryRows(), older: olderRows() }).toEqual({ ordinary: ["n1", "byid", "lost"], older: ["other"] });
+
+    // Show reads the record again and closes the sheet. Nothing is written and nothing is claimed.
+    show("byid");
+    await until(() => board.waiting() > 0, "the record read");
+    expect(new URL(board.asked.at(-1)!, "http://localhost").searchParams.getAll("id")).toEqual(["byid"]);
+    expect(nav.getState().sheet).toBeNull();
+    expect({ patches, receipt: receipt(), card: cards("byid"), done: doneCount() }).toEqual({ patches: [], receipt: null, card: 0, done: "1" });
+
+    // The read is never answered: its deadline passes, and the receipt offers Retry.
+    await board.expire();
+    await until(() => receipt() !== null, "the failure receipt");
+    expect(receiptText()).toBe("Couldn't show «Invoice byid»: The task could not be read.");
+    expect({ card: cards("byid"), done: doneCount() }).toEqual({ card: 0, done: "1" });
+
+    // Retry reads again. The card stands in Done once, counted once, and only then the board says so.
+    click(q(view, "[data-test-undo]"));
+    await until(() => board.waiting() > 0, "the retried read");
+    await board.answer(Response.json({ tasks: [full("byid")] }));
+    await until(() => receipt() !== null, "the receipt");
+    expect(receiptText()).toBe("«Invoice byid» is back on the board");
+    expect({ card: cards("byid"), done: doneCount(), hidden: counts.at(-1), patches }).toEqual({ card: 1, done: "2", hidden: 3, patches: [] });
+    expect(q(view, "[data-phone-kanban]")!.getAttribute("data-phone-kanban-active")).toBe("done");
+
+    // A task the server no longer answers is said to be gone, with no Retry and no card.
+    flushSync(() => receipts.dismiss());
+    await openSheet();
+    expect(ordinaryRows()).toEqual(["n1", "lost"]);
+    show("lost");
+    await board.answer(Response.json({ tasks: [] }));
+    await until(() => receipt() !== null, "the gone receipt");
+    expect(receiptText()).toBe("Couldn't show «Invoice lost»: This task is no longer available.");
+    expect(q(view, "[data-test-undo]")).toBeNull();
+    expect({ card: cards("lost"), done: doneCount(), patches }).toEqual({ card: 0, done: "2", patches: [] });
+
+    // A task inside its retention keeps the stored preference: one write and no read, and its refusal says why.
+    flushSync(() => receipts.dismiss());
+    await openSheet();
+    const asked = board.asked.length;
+    show("n1");
+    await until(() => receiptText()?.startsWith("Couldn't show") === true, "the refused write");
+    expect(receiptText()).toBe("Couldn't show «Taken off the board»: the write was refused");
+    expect(patches).toEqual([{ id: "n1", board: "shown" }]);
+    expect(board.asked).toHaveLength(asked);
+    expect(board.waiting()).toBe(0);
+  } finally {
+    flushSync(() => root.unmount());
+    roots.splice(roots.indexOf(root), 1);
+    resetOpenedOlderTasksForTests();
+    board.restore();
+  }
+});
+
+test("Show on an older finished task whose group was hidden stands its card in Done once, after another older card, with the stored hide untouched; a hide recorded after it hides the group again", async () => {
+  const { olderTask, scriptOlderTasks, tasksAnswer, until } = await import("@/hooks/olderTaskReads.fixture");
+  const { readBoardTasks, useFiles } = await import("@/hooks/useFiles");
+  const { resetOpenedOlderTasksForTests } = await import("./phoneOpenedOlder");
+  /* The summary carries no task of the project and leaves two older ones out;
+     one of them finished in a group the operator had hidden. */
+  const board = scriptOlderTasks("fixture", 2);
+  const hiddenAt = "2026-11-03T00:00:00.000Z";
+  const plain = (id: string) => ({ ...olderTask(id, "fixture"), details: `Full details of ${id}`, revision: `task-v1:${id}` }) as BoardTask;
+  const grouped = (id: string, at = hiddenAt) => ({ ...plain(id), revision: `task-v1:${id}:${at}`, groupHidden: { at, by: "operator", admitted: [] } }) as BoardTask;
+  const patches: string[] = [];
+  const ports: TaskMutationPorts = {
+    async patch(id): Promise<PatchResult> { patches.push(id); return { ok: false, status: 500, error: "no write belongs to this" }; },
+    async read() { return null; },
+    changed() {},
+  };
+  const host = dom.document.createElement("div");
+  dom.document.body.appendChild(host);
+  const root = createRoot(host as unknown as Element);
+  roots.push(root);
+  const { nav } = fakeNav();
+  const counts: number[] = [];
+  function Page() {
+    const data = useFiles();
+    return (
+      <MobileNavContext.Provider value={nav}>
+        <MobileKanban layout={layout([])} project="fixture" groups={[]} manual={[]} files={[]} flows={[]} pipelines={[]} tasks={[]}
+          allTasks={data.tasks} drafts={[]} now={NOW} seatRefs={null} attention={[]} mutationPorts={ports}
+          onOpenTask={() => {}} onOpenConversation={() => {}} onOpenPipeline={() => {}} onHiddenCount={(count) => counts.push(count)} />
+        <Receipt />
+      </MobileNavContext.Provider>
+    );
+  }
+  const body = dom.document.body as unknown as HTMLElement;
+  const view = host as unknown as HTMLElement;
+  const receiptText = () => q(view, "[data-test-receipt]")?.childNodes[0]?.textContent ?? null;
+  const card = (id: string) => q(view, `[data-phone-kanban-column="done"] [data-phone-card="task:${id}"]`);
+  const doneCount = () => q(view, '[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.getAttribute("data-phone-tab-count") ?? null;
+  const hiddenGroups = () => qa(body, "[data-phone-hidden-row]").map((row) => row.getAttribute("data-phone-hidden-row"));
+  const olderRows = () => qa(body, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row"));
+  const openSheet = async () => {
+    flushSync(() => nav.openSheet("hidden"));
+    await until(() => board.waiting() > 0, "the older page");
+  };
+  /* Answer every waiting read of one record with what the server now holds for it. */
+  const answerRecords = async (records: Record<string, BoardTask | null>) => {
+    while (board.waiting() > 0) {
+      const ids = new URL(board.asked[board.asked.length - board.waiting()]!, "http://localhost").searchParams.getAll("id");
+      await board.answer(Response.json({ tasks: ids.flatMap((id) => records[id] ?? []) }));
+    }
+  };
+  try {
+    flushSync(() => root.render(<Page />));
+    await until(() => counts.at(-1) === 2, "the count of older tasks");
+    expect(doneCount()).toBe("0");
+
+    // Another older card is opened first.
+    await openSheet();
+    await board.answer(tasksAnswer(plain("other"), grouped("kept")));
+    expect({ older: olderRows(), groups: hiddenGroups() }).toEqual({ older: ["other", "kept"], groups: [] });
+    click(q(body, '[data-phone-older-row="other"] [data-phone-older-show]'));
+    await board.answer(Response.json({ tasks: [plain("other")] }));
+    await until(() => receiptText() !== null, "the first receipt");
+    expect({ receipt: receiptText(), done: doneCount(), hidden: counts.at(-1) }).toEqual({ receipt: "«Invoice other» is back on the board", done: "1", hidden: 1 });
+
+    // One tap on the hidden group's row: the card itself stands in Done, counted once, and only then the board says so.
+    flushSync(() => receipts.dismiss());
+    await openSheet();
+    await board.answer(tasksAnswer(grouped("kept")));
+    expect({ older: olderRows(), groups: hiddenGroups() }).toEqual({ older: ["kept"], groups: [] });
+    click(q(body, '[data-phone-older-row="kept"] [data-phone-older-show]'));
+    await board.answer(Response.json({ tasks: [grouped("kept")] }));
+    await until(() => receiptText() !== null, "the receipt");
+    expect(receiptText()).toBe("«Invoice kept» is back on the board");
+    expect({ kept: card("kept") !== null, other: card("other") !== null, done: doneCount(), hidden: counts.at(-1) }).toEqual({ kept: true, other: true, done: "2", hidden: 0 });
+    // The stored hide stands as it was: the Show wrote nothing.
+    expect(patches).toEqual([]);
+    expect(readBoardTasks().find((row) => row.id === "kept")?.groupHidden?.at).toBe(hiddenAt);
+
+    // The catalog changes, and each opened record is read again. The group was
+    // hidden once more elsewhere after the Show, and the other task is no
+    // longer answered: neither card stands, and nothing claims it does.
+    flushSync(() => receipts.dismiss());
+    await board.unrelated();
+    await until(() => board.waiting() > 0, "the opened records read again");
+    await answerRecords({ kept: grouped("kept", "2026-12-01T12:00:00.000Z"), other: null });
+    await until(() => card("kept") === null && card("other") === null, "both cards leaving Done");
+    expect({ done: doneCount(), hidden: counts.at(-1), receipt: receiptText() }).toEqual({ done: "0", hidden: 2, receipt: null });
+    flushSync(() => nav.openSheet("hidden"));
+    expect(hiddenGroups()).toEqual(["kept"]);
+    expect(patches).toEqual([]);
+  } finally {
+    flushSync(() => root.unmount());
+    roots.splice(roots.indexOf(root), 1);
+    resetOpenedOlderTasksForTests();
+    board.restore();
+  }
 });

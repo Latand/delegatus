@@ -11,7 +11,7 @@ import { AttemptTempStore } from "@/lib/runtime/attemptTempRetention";
 import { finishedLane } from "@/lib/runtime/attemptTempRetention.testSupport";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { createCleanerJournal, cleanerJournalFile, diskCleanerStateFile } from "./diskJournal";
-import { ProcessOwnersUnreadable, runCleanerSweep } from "./diskSweep";
+import { OWNERS_UNREADABLE_HOLD, ProcessOwnersUnreadable, runCleanerSweep } from "./diskSweep";
 import * as attemptTempFilesystem from "@/lib/runtime/attemptTempFilesystem";
 import { diskCleanerAllowed } from "./diskState";
 import { createTask } from "@/lib/tasks/commands";
@@ -58,7 +58,7 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
   delete process.env.LLV_CLEANER;
   const now = Date.UTC(2031, 10, 23), closed = new Date(now - 5 * 3600_000).toISOString();
   const id = createHash("sha256").update("cleaner scratch fixture").digest("hex").slice(0, 36);
-  const scan = { ownNamespace: "fixture", processes: [] as Array<{ pid: number; namespace: string; stamped: boolean; paths: string[] }> };
+  const scan = { ownNamespace: "fixture", processes: [] as Array<{ pid: number; namespace: string; stamped: boolean; cwd?: string; paths: string[] }> };
   let openFd: number | undefined;
   try {
     const repo = path.join(root, "repo");
@@ -71,7 +71,9 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
     }] }];
     const parked = { ...closedLane, ...pipelineIdentity("parked-fixture", closedLane.task, repo),
       id: "parked-fixture", state: "paused", pausedState: "running", closedAt: null } as const;
-    fs.mkdirSync(path.join(parked.worktreeDir!, ".git"), { recursive: true });
+    // Both the terminal producer and an established paused consumer lost their checkouts.
+    expect(fs.existsSync(parked.worktreeDir!)).toBeFalse();
+    expect(fs.existsSync(closedLane.worktreeDir!)).toBeFalse();
     const foreign = { ...closedLane, ...pipelineIdentity("foreign-fixture", closedLane.task, repo),
       id: "foreign-fixture", project: "foreign-project" };
     const alias = { ...closedLane, ...pipelineIdentity("alias-fixture", closedLane.task, repo),
@@ -98,7 +100,7 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
         if (name === "open-fd") {
           openFd = fs.openSync(file, "r");
           scan.processes.push({ pid: process.pid, namespace: "fixture", stamped: false,
-            paths: [repo, fs.readlinkSync(`/proc/self/fd/${openFd}`)] });
+            cwd: repo, paths: [repo, fs.readlinkSync(`/proc/self/fd/${openFd}`)] });
         }
         const lane = lanes[name] ?? closedLane;
         store.register({ directory, pipelineId: lane.id,
@@ -122,6 +124,8 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
       },
     });
     expect(result.errors, JSON.stringify(result.kept)).toBe(0);
+    // Progress counts the roots this page removed, never a refused attempt.
+    expect(result.removed).toBe(2);
     expect(reboundWhileQuarantined).toBeTrue();
     expect(fs.lstatSync(movingRoot).ino).toBe(inode);
     expect(fs.existsSync(dirs.get("clear")!), JSON.stringify(result.kept)).toBe(false);
@@ -131,11 +135,23 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
       path: dirs.get(name), reason: "scratch owner project unproven or outside Cleaner pass",
     }));
     expect(result.kept.map(row => row.reason).join("\n")).toContain("touched within three hours");
-    const rows = fs.readFileSync(cleanerJournalFile(id), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const rows = fs.readFileSync(cleanerJournalFile(id), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
     expect(rows.slice(0, 4)).toEqual((["clear", "alias"] as const).flatMap(name => ["intent", "removed"].map(phase => expect.objectContaining({
       phase, class: "attempt-temp", path: dirs.get(name), bytes: expect.any(Number), proof: expect.stringContaining("settled lane"),
     }))));
     expect(rows.slice(4)).toEqual(["intent", "refused"].map(phase => expect.objectContaining({ phase, path: movingRoot })));
+    // A new installation pass admits a proven foreign owner, while an
+    // unbound launch and an open lane stay protected.
+    const next = createHash("sha256").update("installation scope").digest("hex").slice(0, 36);
+    createCleanerJournal(next);
+    writeJsonDurably(diskCleanerStateFile(), { id: next, startedAt: now, project: "fixture", mode: "on",
+      scratchScope: "installation", episode: null, before: [] });
+    expect(diskCleanerAllowed(next, { project: "fixture", mode: "on" })).toBeFalse();
+    const all = await runCleanerSweep({ id: next, class: "attempt-temp", after: "" },
+      { scan: () => scan, now: () => now, containerReferences: async () => true });
+    expect(fs.existsSync(dirs.get("foreign")!), JSON.stringify(all.kept)).toBeFalse();
+    for (const name of ["unknown", "live", "open-fd", "keep", "git"] as const)
+      expect(fs.existsSync(dirs.get(name)!)).toBeTrue();
   } finally {
     if (openFd !== undefined) fs.closeSync(openFd);
     closeAgentRegistryForTests();
@@ -260,7 +276,7 @@ test.skipIf(process.platform !== "linux")("aged evidence is reclaimed while a ta
     ]));
     const oldLaneFolder = path.dirname(evidence.old!);
     expect(fs.existsSync(oldLaneFolder)).toBe(false);
-    expect(fs.readFileSync(cleanerJournalFile(id), "utf8").trim().split("\n").map(line => JSON.parse(line)))
+    expect(fs.readFileSync(cleanerJournalFile(id), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)))
       .toEqual([evidence.old, oldLaneFolder].flatMap(directory => ["intent", "removed"].map(phase =>
         expect.objectContaining({ phase, class: "evidence", path: directory }))));
   } finally {
@@ -300,7 +316,7 @@ test.skipIf(process.platform !== "linux")("a bare Git evidence repository is pre
     expect(fs.existsSync(path.join(bare, "objects", object.stdout.trim().slice(0, 2), object.stdout.trim().slice(2)))).toBeTrue();
     expect(fs.existsSync(capture)).toBeFalse();
     expect(reports.flatMap(report => report.kept)).toContainEqual(expect.objectContaining({ path: bare, reason: expect.stringContaining("git-data") }));
-    const journal = fs.readFileSync(cleanerJournalFile(id), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const journal = fs.readFileSync(cleanerJournalFile(id), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
     expect(journal.filter(row => row.path === capture).map(row => row.phase)).toEqual(["intent", "removed"]);
     expect(journal.some(row => row.path === bare)).toBeFalse();
   } finally {
@@ -310,7 +326,7 @@ test.skipIf(process.platform !== "linux")("a bare Git evidence repository is pre
   }
 }, 30_000);
 
-test.skipIf(process.platform !== "linux")("a slice that cannot read owners walks nothing, and one that loses them stops at that root", async () => {
+test.skipIf(process.platform !== "linux")("an unreadable owner holds the items it may hold and the slice goes on to every later root", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-owners-"));
   const saved = { state: process.env.LLV_STATE_DIR, port: process.env.PORT, cleaner: process.env.LLV_CLEANER };
   process.env.LLV_STATE_DIR = path.join(root, "state"); delete process.env.PORT; delete process.env.LLV_CLEANER;
@@ -327,7 +343,7 @@ test.skipIf(process.platform !== "linux")("a slice that cannot read owners walks
       input: null, activatedBy: null, output: null, verdict: null, error: null,
     }] }];
     savePipelines([lane]);
-    const directories = ["first", "second", "third"].map(name => statePath("scratch", `llv-stage-${name}`));
+    const directories = ["root01", "root02", "root03"].map(name => statePath("scratch", `llv-stage-${name}`));
     const store = new AttemptTempStore();
     try {
       for (const directory of directories) {
@@ -342,19 +358,25 @@ test.skipIf(process.platform !== "linux")("a slice that cannot read owners walks
     let containers = 0;
     const ports = (scan: NonNullable<Parameters<typeof runCleanerSweep>[1]>["scan"]) =>
       ({ scan, now: () => now, containerReferences: async () => { containers++; return true; } });
+    const hold = expect.objectContaining({ reason: expect.stringContaining(OWNERS_UNREADABLE_HOLD) });
     for (const request of [{ id, class: "owners" }, { id, class: "attempt-temp", after: "" }, { id, class: "evidence" }] as const) {
-      expect(await runCleanerSweep(request, ports(unreadable))).toEqual({ kept: [], errors: 1, next: null, more: false, ownersUnreadable: true });
+      const result = await runCleanerSweep(request, ports(unreadable));
+      // The pass goes on: an unreadable owner holds its items and ends nothing.
+      expect(result.ownersUnreadable).toBeUndefined();
+      // The evidence class has no candidate here, so it never asks.
+      if (request.class !== "evidence") expect(result.kept).toContainEqual(hold);
     }
-    expect(measure).not.toHaveBeenCalled();
     expect(containers).toBe(0);
-    expect(fs.readFileSync(cleanerJournalFile(id), "utf8")).toBe("");
-    // Readable at the start, unreadable at the first root's proof: the later roots are not walked.
+    expect(fs.readFileSync(cleanerJournalFile(id), "utf8")).not.toContain("removed");
+    // Readable at the start, unreadable at the first root's proof: every root
+    // is still asked about, each with a fresh inventory, and each is held.
     const readable = { ownNamespace: "fixture", processes: [] };
+    let asked = 0;
     const result = await runCleanerSweep({ id, class: "attempt-temp", after: "" },
-      ports(roots => roots.length > 1 ? unreadable() : readable));
-    expect(result).toMatchObject({ ownersUnreadable: true, next: null, more: false });
-    expect(result.errors).toBeGreaterThan(0);
-    expect(measure).toHaveBeenCalledTimes(1);
+      ports(roots => roots.length > 1 ? (asked++, unreadable()) : readable));
+    expect(result.ownersUnreadable).toBeUndefined();
+    expect(result.kept).toContainEqual(hold);
+    expect(asked).toBeGreaterThanOrEqual(directories.length);
     for (const directory of directories) expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("preserve");
     expect(await runCleanerSweep({ id, class: "owners" }, ports(() => readable))).toEqual({ kept: [], errors: 0, next: null, more: false });
   } finally {

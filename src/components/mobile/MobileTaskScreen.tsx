@@ -31,7 +31,7 @@ import { PhoneTaskSpend } from "@/components/kanban/TaskSpend";
 import { PhonePrototypeRow } from "@/components/prototypeReview/PrototypeReviewButton";
 import { finishesTaskOffer, toggleFinishesTask } from "@/components/pipelines/finishesTask";
 import { taskFinishWaitCount } from "@/lib/pipelines/taskFinish";
-import { blockAgeSeconds, laneMergeUnsettled, pipelineEnded, pipelineNeedsYou, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
+import { blockAgeSeconds, laneMergeUnsettled, pipelineEnded, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
 import { attemptNavTarget, latestAttempt, resolveStageNavFile, stageConfigurable, stageNames } from "@/components/pipelines/pipelineModel";
 import { humanizeDuration } from "@/components/turnDuration";
 import { fileModelLabel } from "@/components/utils";
@@ -52,7 +52,8 @@ import { attentionReason } from "../attention";
 import { takeRequestedLane } from "./taskLaneRequest";
 import { requestPipelineStage } from "./pipelineStageRequest";
 import { TaskChronology } from "@/components/kanban/TaskChronology";
-import { laneState } from "@/components/kanban/cardState";
+import { cardState, laneState } from "@/components/kanban/cardState";
+import { CardStateLine } from "@/components/kanban/CardStateLine";
 import { progressLine } from "@/components/kanban/TaskProgressBar";
 import { laneAnswerItems, stopLinkAnswers } from "@/components/kanban/laneAnswerMenu";
 import { hasTaskMeta, TaskMeta } from "@/components/kanban/TaskMeta";
@@ -62,6 +63,8 @@ import { showReceipt } from "./MobileReceipt";
 import type { MobileRowActionTarget } from "./MobileRowActions";
 import { MobileSheet, MobileSheetCell, MobileSheetCells, MobileSheetDivider, MobileSheetRow } from "./MobileSheet";
 import { MobileSeatTickSheet } from "./MobileSeatTickSheet";
+import { TaskReadNotice } from "@/components/kanban/FullRecordReader";
+import { useTaskRecord } from "@/hooks/useFiles";
 import { MobileShell, type MobileShellHost, type SheetRenderer } from "./MobileShell";
 import { MobileSwipeRow, type MobileRowAction } from "./MobileSwipeRow";
 import { useMobileNav, useMobileNavStore, useMobileScreenState, useMobileScrollMemory, useSheetSelection } from "./mobileNav";
@@ -129,6 +132,7 @@ function RemoteHostPill({ remote }: { remote: RemoteCard }) {
 }
 
 export interface MobileTaskScreenProps extends PhoneBoardInput {
+  catalogReady?: boolean;
   taskId: string;
   /** The task mutations the phone's screens share; absent, the screen keeps its own. */
   mutations?: TaskMutations;
@@ -162,6 +166,7 @@ export interface MobileTaskScreenProps extends PhoneBoardInput {
 type EditField = "title" | "description" | "details";
 
 interface Editing {
+  baseline?: BoardTask;
   field: EditField;
   draft: string;
   /** The field as the edit found it: a save whose stored field still reads
@@ -209,7 +214,7 @@ function FieldEditor({ field, editing, onDraft, onSave, onCancel, onUseTheirs }:
   field: EditField;
   editing: Editing;
   onDraft: (draft: string) => void;
-  onSave: () => void;
+  onSave: (blur?: boolean) => void;
   onCancel: () => void;
   onUseTheirs: () => void;
 }) {
@@ -259,7 +264,7 @@ function FieldEditor({ field, editing, onDraft, onSave, onCancel, onUseTheirs }:
         }}
         onBlur={(event) => {
           if (wrap.current && event.relatedTarget instanceof Node && wrap.current.contains(event.relatedTarget)) return;
-          onSave();
+          onSave(true);
         }}
       />
       {editing.note ? (
@@ -280,7 +285,7 @@ function FieldEditor({ field, editing, onDraft, onSave, onCancel, onUseTheirs }:
         <button type="button" data-phone-task-edit-cancel className={`${button} text-secondary active:bg-sunken`} onPointerDown={keep} onMouseDown={keep} onClick={onCancel}>
           {t("kanban.editCancel")}
         </button>
-        <button type="button" data-phone-task-edit-save className={`${button} bg-accent text-white active:opacity-90`} onPointerDown={keep} onMouseDown={keep} onClick={onSave}>
+        <button type="button" data-phone-task-edit-save className={`${button} bg-accent text-white active:opacity-90`} onPointerDown={keep} onMouseDown={keep} onClick={() => onSave()}>
           {t("kanban.editSave")}
         </button>
       </div>
@@ -568,6 +573,9 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   const card = useMemo(() => cardOfTask(model, taskId), [model, taskId]);
   const status: TaskStatus = card?.status ?? statuses.get(taskId) ?? task?.status ?? "inbox";
   const nowMs = now * 1000;
+  /* The head's status when a lane waits on the operator's answer or launches with it (#5088). */
+  const headState = card ? cardState(card, now) : null;
+  const answerHead = headState?.subject.kind === "lane" && headState.subject.lane.answer ? headState : null;
 
   const lane = usePhonePipelineActs({ ports: props.ports ?? browserPipelinePorts, acts: props.acts ?? pendingPipelineActs });
 
@@ -617,7 +625,8 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
     }
     return list.sort((a, b) => agentRank(a.file, now) - agentRank(b.file, now) || agentAt(b.file) - agentAt(a.file));
   }, [card, task, files, now]);
-  const notLoadedRefs = card?.notLoadedRefs ?? [];
+  const partialRefs = Boolean(task?.omitted?.recorded);
+  const notLoadedRefs = partialRefs ? [] : card?.notLoadedRefs ?? [];
   const unstarted = card?.unstarted ?? [];
   const asks = agents.filter(({ file }) => {
     const badge = mobileRowState(file, now).badge;
@@ -636,6 +645,12 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   const description = task ? textField(task.text, "description") : "";
   const tickNotice = task ? isSeatTickNotice(task.text) : false;
   const details = task?.details ?? "";
+  /* The screen is the opened card: it reads the full task, and the details
+     stay closed to edits until that record is here
+     (docs/design/board-cold-load-summary.md, "Card open"). A restored screen
+     whose task the summary left out reads it the same way. */
+  const fullTask = useTaskRecord(taskId, task ? Boolean(task.omitted) : props.catalogReady !== false);
+  const detailsOmitted = Boolean(task?.omitted?.details);
   const receiptTitle = cleanTitle(title, 48);
   const chipTitle = taskChipTitle(title);
 
@@ -646,22 +661,31 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   const activeEdit = useRef<Editing | null>(null);
   activeEdit.current = editing;
   const [detailsOpen, setDetailsOpen] = useMobileScreenState({ kind: "task", id: taskId }, "details", false);
+  const readingDetails = detailsOpen && detailsOmitted;
   const startEdit = (field: EditField) => {
     if (!task) return;
+    /* Until the full record is here the row opens and says it is loading. */
+    if (field === "details" && task.omitted?.details) { setDetailsOpen(true); return; }
     const base = field === "details" ? details : textField(task.text, field);
-    setEditing({ field, draft: field === "title" ? (pendingTitle ? "" : title) : base, base, note: null });
+    setEditing({ field, baseline: field === "details" ? task : undefined, draft: field === "title" ? (pendingTitle ? "" : title) : base, base, note: null });
     if (field === "details") setDetailsOpen(true);
   };
   const save = async (entry: Editing): Promise<void> => {
     const raw = stored.current.get(taskId);
     if (!raw || !task || activeEdit.current !== entry) return;
+    if (entry.field === "details" && (raw.omitted?.details || task.omitted?.details)) return;
     activeEdit.current = null;
     const value = entry.draft.trim();
     setEditing(null);
     let outcome: FieldEditOutcome;
     if (entry.field === "details") {
       if ((task.details ?? "") === value) return;
-      outcome = await controller.edit(raw, { field: "details", value });
+      const theirs = task.details ?? "";
+      if (entry.base !== theirs) {
+        setEditing({ ...entry, base: theirs, baseline: task, note: { kind: "incoming", value: theirs } });
+        return;
+      }
+      outcome = await controller.edit(entry.baseline ?? raw, { field: "details", value });
     } else {
       const field = entry.field;
       if (field === "title" && !value) {
@@ -683,7 +707,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
          operator's draft, and their text beside it. */
       const server = typeof outcome.serverValue === "string" ? outcome.serverValue : "";
       const theirs = entry.field === "details" ? server : textField(server, entry.field);
-      if (theirs !== value) setEditing({ ...entry, base: theirs, note: { kind: "incoming", value: theirs } });
+      if (theirs !== value) setEditing({ ...entry, base: theirs, baseline: outcome.task, note: { kind: "incoming", value: theirs } });
     }
   };
   const editorFor = (field: EditField) => (editing?.field === field ? (
@@ -691,8 +715,8 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
       field={field}
       editing={editing}
       onDraft={(draft) => setEditing((current) => (current ? { ...current, draft } : current))}
-      onSave={() => {
-        if (editing) void save(editing);
+      onSave={(blur) => {
+        if (editing && !(blur && editing.note?.kind === "incoming")) void save(editing);
       }}
       onCancel={() => setEditing(null)}
       onUseTheirs={() => setEditing((current) => (current?.note?.kind === "incoming" ? { ...current, draft: current.note.value, base: current.note.value, note: null } : current))}
@@ -817,7 +841,8 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   }, [landed, drafts, projectPipelines, onOpenPipeline, taskId]);
   const laneBlock = (summary: KanbanPipeline) => {
     const { pipeline } = summary;
-    const needs = pipelineNeedsYou(pipeline);
+    /* Amber only where a form waits on the operator; a parked lane is its seat's. */
+    const needs = laneState(pipeline).owner === "you";
     /* A live lane shows its stages as the pipeline screen draws them (#2148):
        numbered rows with who runs each, and the current stage's report and
        "Open conversation", so the usual next tap is on this screen. A
@@ -830,6 +855,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
             density="screen"
             embedded
             nowMs={nowMs}
+            ports={props.ports}
             taskId={taskId}
             acting={lane.acting(pipeline)}
             onOpenStage={openStage}
@@ -853,6 +879,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
           summary={summary}
           density="task"
           nowMs={nowMs}
+          ports={props.ports}
           taskTitle={pendingTitle ? null : title}
           taskId={taskId}
           acting={lane.acting(pipeline)}
@@ -1180,7 +1207,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   /* Back to this task lands where the operator left it (#2105). */
   useMobileScrollMemory(body, { kind: "task", id: taskId }, Boolean(task));
   const context = contextLine(t, status, agents.length, lanes.length);
-  const barTitle = (
+  const barTitle = task && (
     <span className="flex min-w-0 flex-1 flex-col">
       {titleAway ? <span data-mobile2-title-text className="min-w-0 truncate text-title font-semibold leading-tight text-primary">{title}</span> : null}
       <span data-phone-task-context="" className={`min-w-0 truncate tabular-nums ${titleAway ? "text-label text-muted" : "text-ui text-secondary"}`}>{context}</span>
@@ -1238,7 +1265,11 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
     <MobileShell screen="task" screenId={taskId} back title={barTitle} host={props.host} renderSheet={sheets} dock={bottomBar}>
       <div ref={body} data-phone-task-body={taskId} className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden overscroll-y-contain px-3 pb-4 pt-3">
         {!task ? (
-          <p data-phone-task-gone="" className="m-0 px-1 py-8 text-center text-body text-muted">{t("mobile2.task.gone")}</p>
+          fullTask.read === "missing" ? (
+            <p data-phone-task-gone="" className="m-0 px-1 py-8 text-center text-body text-muted">{t("mobile2.task.gone")}</p>
+          ) : (
+            <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} />
+          )
         ) : (
           <>
             {/* 1. The title, whole; a tap edits it in place. The wrapper stays
@@ -1256,13 +1287,16 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                 </button></h1>
               )}
               {card ? <>
-                <TaskMotionLine motion={card.motion} working={card.working} nowMs={now * 1000} full taskTitle={card.holdTarget?.title} cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)}
+                {/* A lane's question waiting on the operator, or their accepted
+                    answer waiting for its launch (#5088), is the screen's status:
+                    the card's own line says it, in place of the motion. */}
+                {answerHead ? <CardStateLine state={answerHead} nowMs={now * 1000} title={title} phone motion={null} /> : <TaskMotionLine motion={card.motion} working={card.working} nowMs={now * 1000} full taskTitle={card.holdTarget?.title} cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)}
                   onOpenTask={task?.hold?.kind === "task" && task.hold.ref ? () => nav.push({ kind: "task", id: task.hold!.ref! }) : undefined}
                   referenceUrl={task?.hold && ["pr", "issue"].includes(task.hold.kind)
                     ? taskLinks?.links.find(link => String(link.number) === task.hold!.ref && link.kind === task.hold!.kind)?.url
                       ?? (taskLinks?.repository && /^\d+$/.test(task.hold.ref ?? "") ? workLinkUrl(taskLinks.repository, Number(task.hold.ref), task.hold.kind as "pr" | "issue") : null)
                     : null}
-                />
+                />}
                 {task && hasTaskMeta(task) ? <span className="card-meta-line phone"><TaskMeta task={task} nowMs={now * 1000} /></span> : null}
                 {/* The card's bar prints no number: its value, age and author are said here. */}
                 {task?.progress ? <span className="card-meta-line phone" data-phone-task-progress={task.progress.value}>{progressLine(t, task.progress, now * 1000)}</span> : null}
@@ -1429,14 +1463,15 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                       error, and opens its launch view, where Retry lives. Two or
                       more fold behind one summary row. */}
                   {unstarted.length ? <UnstartedLaunches taskId={taskId} title={title} launches={unstarted} onOpen={props.onOpenConversation} /> : null}
-                  {!remote && !agents.length && !unstarted.length && !card?.drafts.length && !notLoadedRefs.length ? (
+                  {!remote && !agents.length && !unstarted.length && !card?.drafts.length && !partialRefs && !notLoadedRefs.length ? (
                     <p className="m-0 px-1 text-ui text-muted">{t("mobile2.kanban.noAgents")}</p>
                   ) : null}
                 </section>
               </div>
               <div data-phone-task-group="history" className="flex shrink-0 flex-col gap-2 empty:hidden">
                 {/* 7. The agent's context and the earlier attempts, folded. */}
-                {editorFor("details") ?? (details ? (
+                {editing?.field === "details" && detailsOmitted ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
+                {editorFor("details") ?? (details || detailsOmitted ? (
                   <section data-phone-task-details="" className="shrink-0 overflow-hidden rounded-[12px] bg-card shadow-1">
                     <button
                       type="button"
@@ -1450,7 +1485,9 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                       <span className="min-w-0 flex-1 truncate">{t("kanban.details")}</span>
                       <ChevronRight className={`h-[18px] w-[18px] shrink-0 text-muted transition-transform motion-reduce:transition-none ${detailsOpen ? "rotate-90" : ""}`} aria-hidden />
                     </button>
-                    {detailsOpen ? (
+                    {readingDetails ? (
+                      <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} />
+                    ) : detailsOpen ? (
                       <button
                         type="button"
                         data-phone-task-details-text=""
@@ -1496,6 +1533,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                   />
                 ) : null}
                 {/* Attempts and rounds are the timeline's; the helpers and the conversations not loaded stay here. */}
+                {partialRefs && !readingDetails ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
                 <EarlierAttempts taskId={taskId} lanes={lanes} past={(card?.past ?? []).filter((row) => row.kind === "helper")} elsewhere={notLoadedRefs} files={files} nowMs={nowMs} onOpen={props.onOpenConversation} />
               </div>
             </div>

@@ -552,6 +552,25 @@ empty («Nobody has answered anything for you yet»), busy (seven rows, two
 after the deadline, two without a memory line), and the chat lines; kanban
 and phone drivers at every width, language and theme.
 
+**As built.** `src/components/decisions/AnsweredForYou.tsx` reads
+`GET /api/legatus/decisions` on opening, on a board change and every 15 s
+while the page is visible, with «Show older» on the log's cursor. The read
+adds three fields so a row never says something false: each choice's
+`recommended` («Why» names the form's recommendation only when every option
+Legatus took was the recommended one, else «No reason recorded»), the card's
+`taskTitle`, and `current` when the operator or a member changed the decision
+afterwards (the row then shows that choice and drops «It's mine»). «Change»
+reads the one round and opens its questions under the row, held in the row's
+own state because the draft store drops drafts of decided rounds, with the
+shared comment seeded from the decision and «Save change» held until the
+answers pass the server's own check («Other» needs the comment). A round that
+is gone (404 or no round), replaced or has variants becomes the composer draft;
+a failed read says so on the row and «Change» tries again. A saved change shows
+on its row at once, on any page shown. A member is not
+offered the tab, because the read answers the owner alone; a refused read says
+so apart from the empty list. The chat lines moved to slice 7, which owns
+Legatus's feed.
+
 ---
 
 ## Slice 9 — Direct answers and the installation switch (#4490)
@@ -589,14 +608,39 @@ it remains the operator's action.
   from the web or an authenticated Telegram reply can amend Legatus's choice.
   Local reads include the author kind. The decision delivery worker presents
   the saved Legatus author and message key when it sends or recovers the answer.
-  A successor Legatus seat receives unresolved forms even if its predecessor
-  already received them in a wake.
+  A successor Legatus seat inherits pending form notifications and delivery
+  acknowledgements. Each wake checks the current form and project access when
+  it is composed and again at delivery. A taskless question that a Legatus
+  seat, current or former, put to the operator stays in the operator's column
+  and wakes no Legatus; only its own answer timer can settle it.
 - `GET /api/legatus/decisions?limit=50&before=` is an operator-only log of
   Legatus's own decisions. It returns newest entries first, with a cursor
   in `nextBefore`, each answer's selected labels and its attributed author.
   The same SQLite transaction records the form decision and its log entry.
   Retention caps the log at 2,000 decisions and the read window at 90 days.
   Operator amendments preserve the original Legatus entry.
+- The Legatus screen's «How far Legatus decides alone» block states the
+  switch's mode from `GET /api/operator/settings` (a failed read is
+  «unknown», never «off»). Off: it says so and names the switch
+  (Settings → Roles and workers). On with a running seat: it explains that
+  Legatus answers waiting forms, that an earlier operator answer stands, and
+  what stays with the operator (prototype variants, secrets, app approvals,
+  issue reports, forms of another machine). On with no seat: it says both
+  facts and leaves «Start Legatus» in place. It is closed on arrival in
+  every state; its summary names the mode, so with no seat «Legatus is not
+  running» and «… · on» stand together, and an open body would push the
+  first waiting form out of the fixed-height placeholder. While the
+  issue-report policy of #4739 is on, it names that exception: Legatus may
+  approve a report for Delegatus's own repository once the preview is clear
+  of privacy hints; reports for any other repository stay with the operator.
+  Opened, it counts the log's rows whose author is Legatus (the last 90 days,
+  newest 2,000 rows; the count is the log walked to its end in pages of 100,
+  and a count cut at the log's limit or at the 20-page bound is drawn as
+  «at least N»). The block lists none of the answers: slice 8's «Answered
+  for you» shows them under it. The log is the owner's: a
+  refused read leaves the count out. Stopped agents, redelivery, open
+  questions and the operator's own answers add nothing to the count; an
+  answer the operator changed afterwards still counts.
 
 **Tests.** Prove the default and operator-only switch, each refusal, the
 operator-first race, delivery to the seat and an independently retained log
