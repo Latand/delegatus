@@ -34,6 +34,7 @@ const DIFF_LIMIT_BYTES = 16 * 1024 * 1024;
 /** A follow-up of 129,939 bytes arrived whole. A session reads one message in one turn, so fewer parts are safer. */
 const PART_BYTES = 120_000;
 const INPUT_MISMATCH = "Claude Cloud recovered input differs from its saved digest";
+const UNKNOWN_FORMAT = "Claude Cloud submission was saved in a format this version does not know";
 const TERMINAL_STATUSES = new Set(["failed", "cancelled", "canceled", "archived"]);
 /** The two errors seen to leave nothing queued. Any other refusal may have landed. */
 const NOTHING_QUEUED = /invalid session ID|need a claude\.ai sign-in|is not a cloud session ID/;
@@ -378,8 +379,8 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
         return { state: "found", receipt };
       } catch (error) {
         // A failed read, empty list or missing event has no absence guarantee.
-        // A digest mismatch is named: no later attempt can rebuild that input.
-        const cause = error instanceof HostedCloudError && error.message === INPUT_MISMATCH ? `${INPUT_MISMATCH}; ` : "";
+        // These two are named: this version cannot rebuild that input on any later attempt.
+        const cause = error instanceof HostedCloudError && [INPUT_MISMATCH, UNKNOWN_FORMAT].includes(error.message) ? `${error.message}; ` : "";
         return { state: "unknown", reason: `${cause}Claude Cloud submission remains unknown after one bounded recovery attempt; use resolve-decision to accept duplicate execution risk, or override-stage runtime=local then retry-stage` };
       }
     },
@@ -407,6 +408,8 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
   };
 
   async function submit(input: CloudStageSubmitInput, recovering: boolean): Promise<CloudSubmissionReceipt> {
+    /* A later version's text cannot be rebuilt here, so nothing is read or sent for it. */
+    if (![undefined, CLAUDE_SUBMISSION_FORMAT].includes(input.claudeSubmission?.format)) throw new HostedCloudError(UNKNOWN_FORMAT, "invalid");
     const repository = input.environmentScope?.repository;
     if (!repository) throw never("Claude Cloud requires a GitHub repository", "cloud-limit");
     const auth = await login(input.account);

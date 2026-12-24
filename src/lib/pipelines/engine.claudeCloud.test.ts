@@ -508,6 +508,32 @@ test("a retained interrupted submission without a nonce records unknown and can 
   } finally { fake.stop(); }
 });
 
+test("a submission saved in a later format leaves the lane readable and only itself unresolved", async () => {
+  const { h, fake } = await interruptedSubmission();
+  try {
+    const record = lane(); record.runs[0]!.attempts[0]!.cloud!.claudeSubmission!.format = 3; savePipelines([record]);
+    /* A new controller process reads the whole record back. */
+    const reread = restartCloud("read", h);
+    expect(reread.status, reread.stderr).toBe(0);
+    expect(JSON.parse(reread.stdout).claudeSubmission).toEqual(attempt().cloud!.claudeSubmission);
+    const calls = fake.calls.length;
+    for (let i = 0; i < 4 && advancing(); i++) await step(h);
+    expect(lane().state).toBe("needs_decision");
+    expect(attempt().error).toContain("format this version does not know");
+    expect(attempt().cloud).toMatchObject({ phase: "failed", submissionUnresolved: true, submissionRecovery: { state: "unknown" }, claudeSubmission: { format: 3 } });
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeDefined();
+    await step(h);
+    expect(fake.calls).toHaveLength(calls);
+    expect(fake.sent).toHaveLength(3);
+    expect(h.spawnInputs).toHaveLength(0);
+    expect((await patchPipeline(lane().id, { action: "resolve-decision", clientRequestId: "later-format-release", answer: "Checked the later version's submission and accepted its unknown outcome.",
+      expectedStageId: "review", expectedAttempt: 1, expectedRevision: pipelineRevision(lane()) }, h.ports)).error).toBeUndefined();
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    for (let i = 0; i < 10 && !attempt().verdict; i++) await step(h);
+    expect(attempt()).toMatchObject({ n: 2, verdict: { status: "pass" }, cloud: { claudeSubmission: { format: 2 } } });
+  } finally { fake.stop(); }
+});
+
 test.each(["expired deadline", "changed task binding"])("interrupted custody recovers its original session despite %s", async change => {
   const { h, fake } = await interruptedSubmission();
   try {

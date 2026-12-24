@@ -1060,7 +1060,9 @@ and S3 timings.
   answer without that line. Part digests cover these lines, and recovery
   rebuilds the parts to compare them. A submission journal therefore records the
   text it began with (`ClaudeSubmission.format`), and a journal without the
-  number is rebuilt without the sentence about a hook.
+  number is rebuilt without the sentence about a hook. After a rollback a
+  journal can carry a number from a later version. The record stays readable,
+  and recovery leaves that submission unresolved without contacting its session.
 - Learned rules arrive as the first assignment part. Local
   Claude gets them in the system prompt and Codex in developer instructions; a
   cloud session has neither channel. Delivery is recorded in the memory

@@ -926,6 +926,20 @@ test("an installed journal whose assignment changed stays unknown and names the 
   expect(fake.sent).toHaveLength(0);
 });
 
-test("a journal in an unknown format is refused", () => {
-  expect(validClaudeSubmission({ ...submissionJournal(), format: 3 })).toBe(false);
+test.each([
+  ["before its run was known", {}],
+  ["with parts still to send", { sessionId: "cse_fixture0001", sent: COMMANDS }],
+  ["with a part in flight", { sessionId: "cse_fixture0001", sent: COMMANDS, sending: { digest: "c".repeat(64), token: partToken(0), final: true } }],
+  ["after its last part", { sessionId: "cse_fixture0001", sent: INSTALLED["one-part"].sent, lastToken: partToken(0), complete: true }],
+])("a journal in a later format, saved %s, stays unknown with its reason and reaches no session", async (_name, saved) => {
+  for (const format of [1, 3]) {
+    const fake = provider(), before: ClaudeSubmission = { ...submissionJournal(), ...saved, format };
+    fake.open(fake.sessionId, `Delegatus stage run, nonce ${before.nonce}`);
+    const { result, journal } = await recoverJournal(fake, before, {});
+    expect(result.state === "unknown" && result.reason).toContain("saved in a format this version does not know");
+    await expect(createClaudeCloudStageClient(fake.dependencies).submit(submitInput({ claudeSubmission: before }))).rejects.toThrow("format this version does not know");
+    expect(journal).toEqual(before);
+    expect(fake.calls).toHaveLength(0);
+    expect(fake.sent).toHaveLength(0);
+  }
 });
